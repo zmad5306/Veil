@@ -1,0 +1,137 @@
+name: CI Auto-Retry (Runner Acquisition)
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-runner-acquisition:
+    name: Retry CI on hosted runner acquisition failure
+    # Only consider failed runs (concurrency-cancelled PR runs have conclusion
+    # 'cancelled', not 'failure'). Cap at 3 total attempts (up to 2 retries).
+    # Note: GitHub's anti-recursion rules for GITHUB_TOKEN guarantee at least 1
+    # automatic retry (attempt 1 -> 2) without a PAT or GitHub App token.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-run failed jobs if cancelled solely due to hosted runner acquisition
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || '' }}
+        run: |
+          set -euo pipefail
+
+          # 1. Skip stale commits (closed PRs or branches that have moved on).
+          if [[ "${RUN_EVENT}" == "pull_request" ]]; then
+            if [[ -n "${PR_NUMBER}" ]]; then
+              pr_json="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+              pr_state="$(jq -r '.state' <<< "${pr_json}")"
+              pr_head_sha="$(jq -r '.head.sha' <<< "${pr_json}")"
+              if [[ "${pr_state}" != "open" || "${pr_head_sha}" != "${HEAD_SHA}" ]]; then
+                echo "Skipping retry: PR #${PR_NUMBER} is ${pr_state} at ${pr_head_sha} (run head ${HEAD_SHA})."
+                exit 0
+              fi
+            else
+              matching_open_pr="$(
+                gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+                  | jq -s --arg sha "${HEAD_SHA}" '[add[]? | select(.head.sha == $sha)] | length'
+              )"
+              if [[ "${matching_open_pr}" -eq 0 ]]; then
+                echo "Skipping retry: no open PR currently points to ${HEAD_SHA}."
+                exit 0
+              fi
+            fi
+          elif [[ "${RUN_EVENT}" == "push" && "${HEAD_REPO}" == "${REPO}" && -n "${HEAD_BRANCH}" ]]; then
+            encoded_branch="$(jq -rn --arg b "${HEAD_BRANCH}" '$b | @uri')"
+            branch_sha="$(gh api "repos/${REPO}/branches/${encoded_branch}" --jq '.commit.sha' 2>/dev/null || true)"
+            if [[ -z "${branch_sha}" || "${branch_sha}" != "${HEAD_SHA}" ]]; then
+              echo "Skipping retry: branch '${HEAD_BRANCH}' is now at '${branch_sha:-deleted}' (run head ${HEAD_SHA})."
+              exit 0
+            fi
+          fi
+
+          # 2. Inspect all jobs from this attempt.
+          jobs_json="$(
+            gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" \
+              --jq '.jobs' \
+              | jq -s 'add // []'
+          )"
+
+          # Do not retry if any job failed for a real reason (compile/test/lint/timeout).
+          real_failures="$(
+            jq -r '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "cancelled") | "\(.name) (\(.conclusion))"] | join(", ")' \
+              <<< "${jobs_json}"
+          )"
+          if [[ -n "${real_failures}" ]]; then
+            echo "Skipping retry: non-acquisition job failure(s) present: ${real_failures}."
+            exit 0
+          fi
+
+          cancelled_jobs="$(
+            jq -c '[.[] | select(.conclusion == "cancelled")]' <<< "${jobs_json}"
+          )"
+          cancelled_count="$(jq 'length' <<< "${cancelled_jobs}")"
+          if [[ "${cancelled_count}" -eq 0 ]]; then
+            echo "Skipping retry: no cancelled jobs found in run ${RUN_ID} attempt ${RUN_ATTEMPT}."
+            exit 0
+          fi
+
+          # 3. Verify every cancelled job failed to acquire a hosted runner before any step ran.
+          retried_names=()
+          while IFS= read -r job; do
+            job_id="$(jq -r '.id' <<< "${job}")"
+            job_name="$(jq -r '.name' <<< "${job}")"
+            runner_id="$(jq -r '.runner_id // 0' <<< "${job}")"
+            runner_name="$(jq -r '.runner_name // ""' <<< "${job}")"
+            step_count="$(jq -r '(.steps // []) | length' <<< "${job}")"
+
+            if [[ "${runner_id}" != "0" || -n "${runner_name}" || "${step_count}" != "0" ]]; then
+              echo "Skipping retry: job '${job_name}' (${job_id}) was cancelled after acquiring runner '${runner_name}' (runner_id=${runner_id}, steps=${step_count})."
+              exit 0
+            fi
+
+            annotations_json="$(gh api "repos/${REPO}/check-runs/${job_id}/annotations")"
+            is_acquisition_failure="$(
+              jq -r '[.[] | .message // "" | ascii_downcase | contains("not acquired by runner")] | any' \
+                <<< "${annotations_json}"
+            )"
+            if [[ "${is_acquisition_failure}" != "true" ]]; then
+              echo "Skipping retry: job '${job_name}' (${job_id}) lacks a hosted runner acquisition annotation."
+              exit 0
+            fi
+
+            retried_names+=("${job_name}")
+          done < <(jq -c '.[]' <<< "${cancelled_jobs}")
+
+          # 4. Trigger re-run of only the failed/unacquired job(s).
+          echo "Re-running failed jobs for run ${RUN_ID} (attempt ${RUN_ATTEMPT}) due to hosted runner acquisition failure: ${retried_names[*]}"
+          gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
+
+          {
+            echo "### Auto-Retry Triggered"
+            echo ""
+            echo "- **Run:** \`${RUN_ID}\` (attempt \`${RUN_ATTEMPT}\`)"
+            echo "- **Reason:** Hosted runner was not acquired before any steps executed"
+            echo "- **Retried job(s):** ${retried_names[*]}"
+          } >> "${GITHUB_STEP_SUMMARY}"
