@@ -16,6 +16,16 @@ pub enum CryptoError {
     UnsupportedFormat(String),
     /// OS memory-pinning (`mlock` / `VirtualLock`) failed under a strict policy.
     MemoryLockFailed(String),
+    /// Page-aligned secure buffer layout or heap allocation failed.
+    MemoryAllocationFailed(String),
+    /// Attempted to access or operate on a secret buffer or key after explicit purge.
+    SecretPurged,
+    /// Key derivation parameters or salt failed validation or execution.
+    KeyDerivationFailed(String),
+    /// Provided public key is malformed or yielded a non-contributory shared secret.
+    InvalidPublicKey(String),
+    /// Key envelope metadata or scope invariants failed validation.
+    EnvelopeValidationFailed(String),
     /// Configured plaintext chunk size fell outside allowed streaming bounds.
     InvalidChunkSize {
         requested: usize,
@@ -64,6 +74,15 @@ impl fmt::Display for CryptoError {
             Self::AuthenticationFailed => f.write_str("AEAD authentication verification failed"),
             Self::UnsupportedFormat(detail) => write!(f, "unsupported crypto format: {detail}"),
             Self::MemoryLockFailed(detail) => write!(f, "failed to lock secret memory: {detail}"),
+            Self::MemoryAllocationFailed(detail) => {
+                write!(f, "failed to allocate secure memory buffer: {detail}")
+            }
+            Self::SecretPurged => f.write_str("secret material has already been purged"),
+            Self::KeyDerivationFailed(detail) => write!(f, "key derivation failed: {detail}"),
+            Self::InvalidPublicKey(detail) => write!(f, "invalid public key: {detail}"),
+            Self::EnvelopeValidationFailed(detail) => {
+                write!(f, "key envelope validation failed: {detail}")
+            }
             Self::InvalidChunkSize {
                 requested,
                 min,

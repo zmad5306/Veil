@@ -20,9 +20,19 @@ pub use aead::{
     generate_nonce, inspect_header, reencrypt_with_nonce_rotation, rotate_payload_key,
     rotate_stream,
 };
-pub use envelope::{KeyWrapAlgorithm, WrappedKeyEnvelope};
+pub use envelope::{
+    ClientKeyPair, EnvelopeScope, FileKeyEnvelope, KEY_ENVELOPE_VERSION, KdfParams,
+    KeyWrapAlgorithm, MAX_HKDF_OUTPUT_LEN, MIN_KDF_SALT_LEN, WorkspaceFileKeyEnvelope,
+    WorkspaceKeyEnvelope, WrapOptions, WrappedKeyEnvelope, X25519_PUBLIC_KEY_LEN,
+    X25519_SECRET_KEY_LEN, X25519PublicKey, X25519SecretKey, derive_master_key, derive_subkey,
+    generate_symmetric_key, unwrap_key, unwrap_key_with_policy, wrap_key, wrap_key_with_options,
+};
 pub use error::CryptoError;
-pub use memory::{MemoryLockPolicy, SecretBytes};
+pub use memory::{
+    LockedBuffer, MemoryLockPolicy, PurgeReason, PurgeRegistry, PurgeReport, Purgeable,
+    SecretBuffer, SecretBytes, SharedSecretHandle, SignalPurgeGuard, TerminationPurgeGuard,
+    record_termination_signal,
+};
 pub use metadata::{
     BlobNamingKey, DocumentMetadata, EncryptedMetadata, MAX_OPAQUE_BLOB_NAME_LEN, METADATA_MAGIC,
     METADATA_SCHEMA_VERSION, OPAQUE_BLOB_PREFIX, OpaqueBlobName, SEALED_BLOB_MAGIC,
