@@ -57,8 +57,8 @@ static TERMINATION_SIGNAL_RAW: AtomicI32 = AtomicI32::new(0);
 /// Monotonic counter for [`PurgeRegistry`] callback registrations.
 static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Policy governing how OS memory-pinning failures (e.g. `RLIMIT_MEMLOCK` or
-/// Windows working-set quota exhaustion) are handled.
+/// Policy governing OS memory-pinning (`mlock` / `VirtualLock`) and quota-exhaustion handling
+/// (e.g. `RLIMIT_MEMLOCK` on Unix or process working-set quota on Windows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MemoryLockPolicy {
     /// Fail closed with [`CryptoError::MemoryLockFailed`] if backing pages cannot
@@ -68,16 +68,24 @@ pub enum MemoryLockPolicy {
     /// page isolation and [`ZeroizeOnDrop`] scrubbing if OS limits reject pinning.
     #[default]
     BestEffort,
+    /// Allocate page-isolated, core-dump-excluded (`MADV_DONTDUMP`), [`ZeroizeOnDrop`],
+    /// and [`Purgeable`] memory **without** calling `mlock` / `VirtualLock`.
+    ///
+    /// Intended for bulk plaintext and streaming chunk buffers (multi-KiB to multi-MiB)
+    /// so they never starve the tight process-wide `RLIMIT_MEMLOCK` / Windows `VirtualLock`
+    /// working-set quotas reserved for cryptographic keys.
+    NoLock,
 }
 
 impl MemoryLockPolicy {
-    /// Returns [`MemoryLockPolicy::Required`] if either `self` or `other` is `Required`,
+    /// Returns the stricter of `self` and `other` (`Required > BestEffort > NoLock`),
     /// ensuring composite secret operations never downgrade a strict lock policy.
     #[must_use]
     pub const fn strictest(self, other: Self) -> Self {
         match (self, other) {
             (Self::Required, _) | (_, Self::Required) => Self::Required,
-            (Self::BestEffort, Self::BestEffort) => Self::BestEffort,
+            (Self::BestEffort, _) | (_, Self::BestEffort) => Self::BestEffort,
+            (Self::NoLock, Self::NoLock) => Self::NoLock,
         }
     }
 }
@@ -393,26 +401,34 @@ impl LockedBuffer {
         let ptr = alloc_page_aligned_zeroed(layout)?;
         let core_dump_excluded = os_exclude_core_dump(ptr, layout.size());
 
-        let outcome = match locker(ptr, layout.size()) {
-            Ok(()) => OsPinOutcome {
-                locked: true,
+        let outcome = match policy {
+            MemoryLockPolicy::NoLock => OsPinOutcome {
+                locked: false,
                 core_dump_excluded,
             },
-            Err(reason) => match policy {
-                MemoryLockPolicy::Required => {
-                    // SAFETY: `ptr` was freshly allocated via `alloc_zeroed(layout)` and has no aliases.
-                    unsafe { zeroize_raw_pages(ptr, layout.size()) };
-                    if core_dump_excluded {
-                        os_restore_core_dump(ptr, layout.size());
-                    }
-                    dealloc_page_aligned(ptr, layout);
-                    return Err(CryptoError::MemoryLockFailed(reason));
+            MemoryLockPolicy::Required | MemoryLockPolicy::BestEffort => {
+                match locker(ptr, layout.size()) {
+                    Ok(()) => OsPinOutcome {
+                        locked: true,
+                        core_dump_excluded,
+                    },
+                    Err(reason) => match policy {
+                        MemoryLockPolicy::Required => {
+                            // SAFETY: `ptr` was freshly allocated via `alloc_zeroed(layout)` and has no aliases.
+                            unsafe { zeroize_raw_pages(ptr, layout.size()) };
+                            if core_dump_excluded {
+                                os_restore_core_dump(ptr, layout.size());
+                            }
+                            dealloc_page_aligned(ptr, layout);
+                            return Err(CryptoError::MemoryLockFailed(reason));
+                        }
+                        MemoryLockPolicy::BestEffort | MemoryLockPolicy::NoLock => OsPinOutcome {
+                            locked: false,
+                            core_dump_excluded,
+                        },
+                    },
                 }
-                MemoryLockPolicy::BestEffort => OsPinOutcome {
-                    locked: false,
-                    core_dump_excluded,
-                },
-            },
+            }
         };
 
         Ok(Self {
@@ -1644,5 +1660,44 @@ mod tests {
 
         #[cfg(unix)]
         assert_eq!(current_sigterm_handler(), original_handler);
+    }
+
+    #[test]
+    fn no_lock_policy_skips_os_pinning_while_preserving_page_isolation_and_scrubbing() {
+        assert_eq!(
+            MemoryLockPolicy::NoLock.strictest(MemoryLockPolicy::NoLock),
+            MemoryLockPolicy::NoLock
+        );
+        assert_eq!(
+            MemoryLockPolicy::NoLock.strictest(MemoryLockPolicy::BestEffort),
+            MemoryLockPolicy::BestEffort
+        );
+        assert_eq!(
+            MemoryLockPolicy::NoLock.strictest(MemoryLockPolicy::Required),
+            MemoryLockPolicy::Required
+        );
+
+        let mut locker_invoked = false;
+        let mut buf =
+            LockedBuffer::allocate_with_locker(64 * 1024, MemoryLockPolicy::NoLock, |_, _| {
+                locker_invoked = true;
+                Err("locker must not be called for NoLock".to_owned())
+            })
+            .unwrap();
+
+        assert!(!locker_invoked);
+        assert!(!buf.is_locked());
+        assert_eq!(buf.policy(), MemoryLockPolicy::NoLock);
+        assert!(buf.allocated_bytes() >= 64 * 1024);
+        assert_eq!(buf.as_slice().as_ptr() as usize % system_page_size(), 0);
+        #[cfg(target_os = "linux")]
+        assert!(buf.is_core_dump_excluded());
+
+        buf.as_mut_slice().fill(0xA5);
+        buf.zeroize();
+        assert!(buf.as_slice().iter().all(|&b| b == 0));
+        buf.purge();
+        assert!(buf.is_purged());
+        assert_eq!(buf.try_as_slice(), Err(CryptoError::SecretPurged));
     }
 }

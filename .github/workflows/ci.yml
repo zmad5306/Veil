@@ -47,6 +47,18 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
+  memory-scrubbing-valgrind:
+    name: Memory Scrubbing & Valgrind Audit (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Valgrind
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+      - name: Run Valgrind & /proc/self/mem memory-scrubbing verification suite
+        run: bash scripts/verify-memory-scrubbing.sh
+
   docker-dev-validate:
     name: Validate Isolated Docker Dev Stack
     runs-on: ubuntu-latest
@@ -59,3 +71,4 @@ jobs:
           bash -n docker/postgres/init-databases.sh
           bash -n docker/nextcloud/post-installation.sh
           bash -n scripts/audit-unsafe.sh
+          bash -n scripts/verify-memory-scrubbing.sh

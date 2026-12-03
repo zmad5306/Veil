@@ -207,6 +207,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn end_to_end_nextcloud_blob_roundtrip_leaks_zero_plaintext_and_rejects_cross_workspace_transplant()
      {
         let tmp = tempdir().unwrap();
@@ -214,21 +215,23 @@ mod tests {
             NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(tmp.path()))
                 .unwrap();
 
-        let naming_key = BlobNamingKey::generate();
+        let naming_key = BlobNamingKey::generate().unwrap();
         let board_ws =
-            veil_crypto::WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Board_M&A");
+            veil_crypto::WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Board_M&A")
+                .unwrap();
         let marketing_ws = veil_crypto::WorkspaceId::derive_for_workspace(
             &naming_key,
             "org_acme",
             "Public_Marketing",
-        );
+        )
+        .unwrap();
 
         let board_storage_ws = veil_storage::WorkspaceId::new(board_ws.as_str()).unwrap();
         let marketing_storage_ws = veil_storage::WorkspaceId::new(marketing_ws.as_str()).unwrap();
         driver.mount_workspace(&board_storage_ws).await.unwrap();
         driver.mount_workspace(&marketing_storage_ws).await.unwrap();
 
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let meta = DocumentMetadata::from_virtual_path(
             "/Board/2026/Acquisition_Term_Sheet.docx",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -332,7 +335,7 @@ mod tests {
         let board_storage_ws = veil_storage::WorkspaceId::new(board_ws.as_str()).unwrap();
         driver.mount_workspace(&board_storage_ws).await.unwrap();
 
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let doc_meta = DocumentMetadata::from_virtual_path(
             "/Board/2026/Acquisition_Term_Sheet.docx",
             "application/octet-stream",

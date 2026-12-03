@@ -7,14 +7,19 @@
 //! - [`OpaqueBlobName`] & [`BlobNamingKey`]: random (`UUIDv4`) and keyed-hash (HKDF-SHA256)
 //!   opaque storage identifiers with zero leakage of original filenames, extensions, or
 //!   directory hierarchies.
-//! - [`DocumentMetadata`] & [`EncryptedMetadata`]: client-side document manifest padded to
-//!   fixed blocks inside [`zeroize::Zeroizing`] buffers and sealed with AEAD binding
+//! - [`DocumentMetadata`] & [`EncryptedMetadata`]: client-side document manifest (original
+//!   filename, normalized virtual path, MIME/content-type hint, monotonic version, UTC
+//!   timestamps, optional plaintext size, and custom attributes) padded to fixed blocks directly
+//!   inside page-isolated, core-dump-excluded [`SecretBuffer`] pages and sealed with AEAD binding
 //!   [`WorkspaceId`] into domain-separated AAD.
 //! - [`WorkspaceManifest`] & [`EncryptedWorkspaceManifest`]: client-side workspace catalog
-//!   manifest binding [`WorkspaceId`] into AEAD AAD to prevent cross-workspace substitution.
+//!   manifest padded directly inside page-isolated [`SecretBuffer`] pages and sealed with AEAD
+//!   binding [`WorkspaceId`] into AAD to prevent cross-workspace substitution.
 //! - [`SealedBlob`]: atomic persisted storage envelope binding [`WorkspaceId`],
 //!   [`OpaqueBlobName`], [`EncryptedMetadata`], and a streaming AEAD payload into a single
-//!   opaque `application/octet-stream` object stored at `<workspace-id>/<blob-id>`.
+//!   opaque `application/octet-stream` object stored at `<workspace-id>/<blob-id>` whose
+//!   decrypted body lives strictly in page-isolated [`ZeroizingPlaintext`] ([`SecretBuffer`])
+//!   memory.
 
 use core::fmt;
 use core::str::FromStr;
@@ -29,13 +34,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::{Uuid, Version as UuidVersion};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::CryptoError;
 use crate::aead::{
-    CipherSuite, DEFAULT_CHUNK_SIZE, KEY_LEN, PayloadKey, ZeroizingPlaintext, decrypt_bytes,
-    decrypt_stream, encrypt_bytes, encrypt_stream,
+    BULK_PAYLOAD_LOCK_POLICY, CipherSuite, DEFAULT_CHUNK_SIZE, KEY_LEN, PayloadKey,
+    ZeroizingPlaintext, decrypt_bytes, decrypt_slice_to_secret_buffer, decrypt_stream,
+    encrypt_bytes, encrypt_stream,
 };
+use crate::memory::{MemoryLockPolicy, Purgeable, SecretBuffer};
 
 /// Current binary schema version for [`EncryptedMetadata`].
 pub const METADATA_SCHEMA_VERSION: u16 = 1;
@@ -87,55 +94,186 @@ const WORKSPACE_MANIFEST_AAD_DOMAIN: &[u8] = b"veil-encrypted-workspace-manifest
 const SEALED_BLOB_META_DOMAIN: &[u8] = b"veil-sealed-blob-meta-v1";
 const SEALED_BLOB_BODY_DOMAIN: &[u8] = b"veil-sealed-blob-body-v1";
 
-/// 256-bit secret key used to derive deterministic, uncorrelatable [`OpaqueBlobName`]s.
+/// 256-bit secret key used to derive deterministic, uncorrelatable [`OpaqueBlobName`]s,
+/// stored inside a swap-pinned [`SecretBuffer`] (backed by [`crate::memory::LockedBuffer`]).
 ///
-/// Backed by [`zeroize::Zeroizing`], constant-time in equality checks, and redacted in
-/// [`fmt::Debug`].
-#[derive(Clone)]
+/// Redacts key bytes in [`fmt::Debug`], compares in constant time, integrates with
+/// [`crate::memory::PurgeRegistry`] via [`Purgeable`], and scrubs/unlocks backing pages on drop.
 pub struct BlobNamingKey {
-    bytes: Zeroizing<[u8; KEY_LEN]>,
+    bytes: SecretBuffer,
 }
 
 impl BlobNamingKey {
-    /// Generates a fresh 256-bit [`BlobNamingKey`] from [`OsRng`].
-    #[must_use]
-    pub fn generate() -> Self {
-        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
-        OsRng.fill_bytes(&mut *raw);
-        Self { bytes: raw }
+    /// Generates a fresh 256-bit [`BlobNamingKey`] from [`OsRng`] using [`MemoryLockPolicy::BestEffort`].
+    pub fn generate() -> Result<Self, CryptoError> {
+        Self::generate_with_policy(MemoryLockPolicy::BestEffort)
     }
 
-    /// Wraps an owned 32-byte array in a zeroizing [`BlobNamingKey`].
-    #[must_use]
-    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
-        Self {
-            bytes: Zeroizing::new(bytes),
-        }
+    /// Generates a fresh 256-bit [`BlobNamingKey`] from [`OsRng`] inside a [`SecretBuffer`]
+    /// governed by `policy`.
+    pub fn generate_with_policy(policy: MemoryLockPolicy) -> Result<Self, CryptoError> {
+        let mut bytes = SecretBuffer::zeroed(KEY_LEN, policy)?;
+        OsRng.fill_bytes(bytes.as_mut_slice());
+        Ok(Self { bytes })
     }
 
-    /// Copies a 32-byte slice into a zeroizing [`BlobNamingKey`].
+    /// Wraps an existing 32-byte [`SecretBuffer`] (e.g. derived via [`crate::envelope::derive_subkey`])
+    /// without copying key bytes.
+    pub fn from_secret_buffer(bytes: SecretBuffer) -> Result<Self, CryptoError> {
+        let _ = bytes.try_as_array::<KEY_LEN>()?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrows the underlying pinned [`SecretBuffer`].
+    #[must_use]
+    pub const fn as_secret_buffer(&self) -> &SecretBuffer {
+        &self.bytes
+    }
+
+    /// Consumes this [`BlobNamingKey`] and returns its underlying pinned [`SecretBuffer`].
+    #[must_use]
+    pub fn into_secret_buffer(self) -> SecretBuffer {
+        self.bytes
+    }
+
+    /// Copies a 32-byte array into a pinned [`BlobNamingKey`] using [`MemoryLockPolicy::BestEffort`]
+    /// and immediately zeroizes the caller-passed stack copy.
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Result<Self, CryptoError> {
+        Self::from_bytes_with_policy(bytes, MemoryLockPolicy::BestEffort)
+    }
+
+    /// Copies a 32-byte array into a pinned [`BlobNamingKey`] under `policy` and immediately
+    /// zeroizes the stack copy, even if strict pinning fails.
+    pub fn from_bytes_with_policy(
+        mut bytes: [u8; KEY_LEN],
+        policy: MemoryLockPolicy,
+    ) -> Result<Self, CryptoError> {
+        let secret = SecretBuffer::from_mut_slice(&mut bytes, policy)?;
+        Ok(Self { bytes: secret })
+    }
+
+    /// Copies a 32-byte slice into a pinned [`BlobNamingKey`] using [`MemoryLockPolicy::BestEffort`].
     pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
+        Self::from_slice_with_policy(slice, MemoryLockPolicy::BestEffort)
+    }
+
+    /// Copies a 32-byte slice into a pinned [`BlobNamingKey`] under `policy`.
+    pub fn from_slice_with_policy(
+        slice: &[u8],
+        policy: MemoryLockPolicy,
+    ) -> Result<Self, CryptoError> {
         if slice.len() != KEY_LEN {
             return Err(CryptoError::InvalidKeyLength {
                 expected: KEY_LEN,
                 actual: slice.len(),
             });
         }
-        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
-        raw.copy_from_slice(slice);
-        Ok(Self { bytes: raw })
+        let bytes = SecretBuffer::with_policy(slice, policy)?;
+        Ok(Self { bytes })
     }
 
-    /// Borrows the underlying 32-byte naming key slice.
+    /// Clones this key into a distinct page-isolated [`BlobNamingKey`] under the same policy.
+    pub fn try_clone(&self) -> Result<Self, CryptoError> {
+        Ok(Self {
+            bytes: self.bytes.try_clone()?,
+        })
+    }
+
+    /// Borrows the underlying 32-byte key array, failing closed with [`CryptoError::SecretPurged`]
+    /// if the key has been purged.
+    pub fn try_as_bytes(&self) -> Result<&[u8; KEY_LEN], CryptoError> {
+        self.bytes.try_as_array::<KEY_LEN>()
+    }
+
+    /// Borrows the underlying naming key slice (`&[]` if purged).
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         self.bytes.as_slice()
+    }
+
+    /// Borrows the underlying naming key slice, failing closed with [`CryptoError::SecretPurged`]
+    /// if the key has been purged.
+    pub fn try_as_slice(&self) -> Result<&[u8], CryptoError> {
+        self.bytes.try_as_slice()
+    }
+
+    /// Returns `true` if the backing OS pages are currently pinned against swap.
+    #[must_use]
+    pub const fn is_locked(&self) -> bool {
+        self.bytes.is_locked()
+    }
+
+    /// Returns `true` if core-dump exclusion was applied to the backing pages.
+    #[must_use]
+    pub const fn is_core_dump_excluded(&self) -> bool {
+        self.bytes.is_core_dump_excluded()
+    }
+
+    /// Returns the active [`MemoryLockPolicy`] for this key.
+    #[must_use]
+    pub const fn policy(&self) -> MemoryLockPolicy {
+        self.bytes.policy()
+    }
+
+    /// Returns `true` if [`BlobNamingKey::purge`] has been invoked.
+    #[must_use]
+    pub const fn is_purged(&self) -> bool {
+        self.bytes.is_purged()
+    }
+
+    /// Immediately overwrites, unlocks, and releases the key's backing pages.
+    pub fn purge(&mut self) {
+        self.bytes.purge();
+    }
+}
+
+impl TryFrom<SecretBuffer> for BlobNamingKey {
+    type Error = CryptoError;
+
+    fn try_from(bytes: SecretBuffer) -> Result<Self, Self::Error> {
+        Self::from_secret_buffer(bytes)
+    }
+}
+
+impl From<BlobNamingKey> for SecretBuffer {
+    fn from(key: BlobNamingKey) -> Self {
+        key.into_secret_buffer()
+    }
+}
+
+impl AsRef<[u8]> for BlobNamingKey {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Zeroize for BlobNamingKey {
+    fn zeroize(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for BlobNamingKey {}
+
+impl Purgeable for BlobNamingKey {
+    fn purge(&mut self) {
+        Self::purge(self);
+    }
+
+    fn is_purged(&self) -> bool {
+        Self::is_purged(self)
+    }
+}
+
+impl ConstantTimeEq for BlobNamingKey {
+    fn ct_eq(&self, other: &Self) -> subtle::Choice {
+        self.bytes.ct_eq(&other.bytes)
     }
 }
 
 impl PartialEq for BlobNamingKey {
     fn eq(&self, other: &Self) -> bool {
-        self.bytes.ct_eq(&*other.bytes).into()
+        self.ct_eq(other).into()
     }
 }
 
@@ -143,7 +281,13 @@ impl Eq for BlobNamingKey {}
 
 impl fmt::Debug for BlobNamingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "BlobNamingKey([REDACTED; {KEY_LEN} bytes])")
+        write!(
+            f,
+            "BlobNamingKey([REDACTED; {} bytes, locked={}, purged={}])",
+            self.bytes.len(),
+            self.is_locked(),
+            self.is_purged()
+        )
     }
 }
 
@@ -184,46 +328,72 @@ impl WorkspaceId {
 
     /// Deterministically derives a 256-bit keyed-hash opaque workspace identifier
     /// (`ws_<64-lowercase-hex>`) from `key` and arbitrary `domain_input` bytes using
-    /// HKDF-SHA256.
-    #[must_use]
-    pub fn derive_keyed(key: &BlobNamingKey, domain_input: &[u8]) -> Self {
-        let hk = Hkdf::<Sha256>::new(Some(WORKSPACE_ID_SALT), key.as_slice());
+    /// HKDF-SHA256 inside page-isolated [`SecretBuffer`] intermediate storage.
+    pub fn derive_keyed(key: &BlobNamingKey, domain_input: &[u8]) -> Result<Self, CryptoError> {
+        let key_bytes = key.try_as_bytes()?;
+        let hk = Hkdf::<Sha256>::new(Some(WORKSPACE_ID_SALT), key_bytes);
         let input_len = u64::try_from(domain_input.len()).unwrap_or(u64::MAX);
 
-        let mut info = Zeroizing::new(Vec::with_capacity(
-            WORKSPACE_ID_DOMAIN.len() + 8 + domain_input.len(),
-        ));
-        info.extend_from_slice(WORKSPACE_ID_DOMAIN);
-        info.extend_from_slice(&input_len.to_be_bytes());
-        info.extend_from_slice(domain_input);
+        let info_len = WORKSPACE_ID_DOMAIN
+            .len()
+            .checked_add(8)
+            .and_then(|n| n.checked_add(domain_input.len()))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "workspace id naming domain input length overflow".to_owned(),
+                )
+            })?;
+        let mut info = SecretBuffer::zeroed(info_len, BULK_PAYLOAD_LOCK_POLICY)?;
+        {
+            let dst = info.as_mut_slice();
+            let dlen = WORKSPACE_ID_DOMAIN.len();
+            dst[..dlen].copy_from_slice(WORKSPACE_ID_DOMAIN);
+            dst[dlen..dlen + 8].copy_from_slice(&input_len.to_be_bytes());
+            dst[dlen + 8..].copy_from_slice(domain_input);
+        }
 
         let mut digest = [0u8; 32];
-        let _ = hk.expand(&info, &mut digest);
-        Self(format!("{OPAQUE_WORKSPACE_PREFIX}{}", hex::encode(digest)))
+        hk.expand(info.as_slice(), &mut digest).map_err(|_| {
+            CryptoError::KeyDerivationFailed(
+                "HKDF-SHA256 workspace id naming expansion failed".to_owned(),
+            )
+        })?;
+        Ok(Self(format!(
+            "{OPAQUE_WORKSPACE_PREFIX}{}",
+            hex::encode(digest)
+        )))
     }
 
     /// Deterministically derives an uncorrelatable opaque [`WorkspaceId`] from an
     /// organization identifier and client-side workspace label, leaking zero plaintext
     /// workspace name.
-    #[must_use]
     pub fn derive_for_workspace(
         key: &BlobNamingKey,
         organization_id: &str,
         workspace_label: &str,
-    ) -> Self {
+    ) -> Result<Self, CryptoError> {
         let org_bytes = organization_id.as_bytes();
         let label_bytes = workspace_label.as_bytes();
         let org_len = u64::try_from(org_bytes.len()).unwrap_or(u64::MAX);
         let label_len = u64::try_from(label_bytes.len()).unwrap_or(u64::MAX);
 
-        let mut input = Zeroizing::new(Vec::with_capacity(
-            8 + org_bytes.len() + 8 + label_bytes.len(),
-        ));
-        input.extend_from_slice(&org_len.to_be_bytes());
-        input.extend_from_slice(org_bytes);
-        input.extend_from_slice(&label_len.to_be_bytes());
-        input.extend_from_slice(label_bytes);
-        Self::derive_keyed(key, &input)
+        let input_len = 8usize
+            .checked_add(org_bytes.len())
+            .and_then(|n| n.checked_add(8))
+            .and_then(|n| n.checked_add(label_bytes.len()))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata("workspace naming input length overflow".to_owned())
+            })?;
+        let mut input = SecretBuffer::zeroed(input_len, BULK_PAYLOAD_LOCK_POLICY)?;
+        {
+            let dst = input.as_mut_slice();
+            let org_end = 8 + org_bytes.len();
+            dst[..8].copy_from_slice(&org_len.to_be_bytes());
+            dst[8..org_end].copy_from_slice(org_bytes);
+            dst[org_end..org_end + 8].copy_from_slice(&label_len.to_be_bytes());
+            dst[org_end + 8..].copy_from_slice(label_bytes);
+        }
+        Self::derive_keyed(key, input.as_slice())
     }
 
     /// Validates that `raw` conforms to Veil's strict opaque workspace identifier grammar
@@ -319,22 +489,34 @@ impl OpaqueBlobName {
     }
 
     /// Deterministically derives a 256-bit keyed-hash opaque blob name (`blob_<64-hex>`)
-    /// from `key` and arbitrary `domain_input` bytes using HKDF-SHA256.
-    #[must_use]
-    pub fn derive_keyed(key: &BlobNamingKey, domain_input: &[u8]) -> Self {
-        let hk = Hkdf::<Sha256>::new(Some(BLOB_NAMING_SALT), key.as_slice());
+    /// from `key` and arbitrary `domain_input` bytes using HKDF-SHA256 inside swap-pinned
+    /// intermediate buffers.
+    pub fn derive_keyed(key: &BlobNamingKey, domain_input: &[u8]) -> Result<Self, CryptoError> {
+        let key_bytes = key.try_as_bytes()?;
+        let hk = Hkdf::<Sha256>::new(Some(BLOB_NAMING_SALT), key_bytes);
         let input_len = u64::try_from(domain_input.len()).unwrap_or(u64::MAX);
 
-        let mut info = Zeroizing::new(Vec::with_capacity(
-            BLOB_NAMING_DOMAIN.len() + 8 + domain_input.len(),
-        ));
-        info.extend_from_slice(BLOB_NAMING_DOMAIN);
-        info.extend_from_slice(&input_len.to_be_bytes());
-        info.extend_from_slice(domain_input);
+        let info_len = BLOB_NAMING_DOMAIN
+            .len()
+            .checked_add(8)
+            .and_then(|n| n.checked_add(domain_input.len()))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata("blob naming domain input length overflow".to_owned())
+            })?;
+        let mut info = SecretBuffer::zeroed(info_len, BULK_PAYLOAD_LOCK_POLICY)?;
+        {
+            let dst = info.as_mut_slice();
+            let dlen = BLOB_NAMING_DOMAIN.len();
+            dst[..dlen].copy_from_slice(BLOB_NAMING_DOMAIN);
+            dst[dlen..dlen + 8].copy_from_slice(&input_len.to_be_bytes());
+            dst[dlen + 8..].copy_from_slice(domain_input);
+        }
 
         let mut digest = [0u8; 32];
-        let _ = hk.expand(&info, &mut digest);
-        Self(format!("{OPAQUE_BLOB_PREFIX}{}", hex::encode(digest)))
+        hk.expand(info.as_slice(), &mut digest).map_err(|_| {
+            CryptoError::KeyDerivationFailed("HKDF-SHA256 blob naming expansion failed".to_owned())
+        })?;
+        Ok(Self(format!("{OPAQUE_BLOB_PREFIX}{}", hex::encode(digest))))
     }
 
     /// Derives an uncorrelatable version-scoped [`OpaqueBlobName`] from a document's
@@ -342,41 +524,65 @@ impl OpaqueBlobName {
     ///
     /// Sibling files in the same virtual directory and distinct versions of the same file
     /// map to completely independent 256-bit opaque identifiers.
-    #[must_use]
-    pub fn derive_for_document(key: &BlobNamingKey, virtual_path: &str, version: u64) -> Self {
+    pub fn derive_for_document(
+        key: &BlobNamingKey,
+        virtual_path: &str,
+        version: u64,
+    ) -> Result<Self, CryptoError> {
         let path_bytes = virtual_path.as_bytes();
         let path_len = u64::try_from(path_bytes.len()).unwrap_or(u64::MAX);
-        let mut input = Zeroizing::new(Vec::with_capacity(8 + path_bytes.len() + 8));
-        input.extend_from_slice(&path_len.to_be_bytes());
-        input.extend_from_slice(path_bytes);
-        input.extend_from_slice(&version.to_be_bytes());
-        Self::derive_keyed(key, &input)
+        let input_len = 8usize
+            .checked_add(path_bytes.len())
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata("virtual path length overflow".to_owned())
+            })?;
+        let mut input = SecretBuffer::zeroed(input_len, BULK_PAYLOAD_LOCK_POLICY)?;
+        {
+            let dst = input.as_mut_slice();
+            dst[..8].copy_from_slice(&path_len.to_be_bytes());
+            dst[8..8 + path_bytes.len()].copy_from_slice(path_bytes);
+            dst[8 + path_bytes.len()..].copy_from_slice(&version.to_be_bytes());
+        }
+        Self::derive_keyed(key, input.as_slice())
     }
 
     /// Derives an uncorrelatable workspace- and version-scoped [`OpaqueBlobName`] so
     /// identical virtual paths in different workspaces always yield independent opaque IDs.
-    #[must_use]
     pub fn derive_for_workspace_document(
         key: &BlobNamingKey,
         workspace_id: &WorkspaceId,
         virtual_path: &str,
         version: u64,
-    ) -> Self {
+    ) -> Result<Self, CryptoError> {
         let ws_bytes = workspace_id.as_str().as_bytes();
         let ws_len = u64::try_from(ws_bytes.len()).unwrap_or(u64::MAX);
         let path_bytes = virtual_path.as_bytes();
         let path_len = u64::try_from(path_bytes.len()).unwrap_or(u64::MAX);
 
-        let mut input = Zeroizing::new(Vec::with_capacity(
-            WORKSPACE_BLOB_NAMING_DOMAIN.len() + 8 + ws_bytes.len() + 8 + path_bytes.len() + 8,
-        ));
-        input.extend_from_slice(WORKSPACE_BLOB_NAMING_DOMAIN);
-        input.extend_from_slice(&ws_len.to_be_bytes());
-        input.extend_from_slice(ws_bytes);
-        input.extend_from_slice(&path_len.to_be_bytes());
-        input.extend_from_slice(path_bytes);
-        input.extend_from_slice(&version.to_be_bytes());
-        Self::derive_keyed(key, &input)
+        let input_len = WORKSPACE_BLOB_NAMING_DOMAIN
+            .len()
+            .checked_add(8)
+            .and_then(|n| n.checked_add(ws_bytes.len()))
+            .and_then(|n| n.checked_add(8))
+            .and_then(|n| n.checked_add(path_bytes.len()))
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata("workspace document naming length overflow".to_owned())
+            })?;
+        let mut input = SecretBuffer::zeroed(input_len, BULK_PAYLOAD_LOCK_POLICY)?;
+        {
+            let dst = input.as_mut_slice();
+            let mut offset = 0usize;
+            write_slice_bytes(dst, &mut offset, WORKSPACE_BLOB_NAMING_DOMAIN)?;
+            write_slice_bytes(dst, &mut offset, &ws_len.to_be_bytes())?;
+            write_slice_bytes(dst, &mut offset, ws_bytes)?;
+            write_slice_bytes(dst, &mut offset, &path_len.to_be_bytes())?;
+            write_slice_bytes(dst, &mut offset, path_bytes)?;
+            write_slice_bytes(dst, &mut offset, &version.to_be_bytes())?;
+            debug_assert_eq!(offset, input_len);
+        }
+        Self::derive_keyed(key, input.as_slice())
     }
 
     /// Validates that `raw` conforms to Veil's strict opaque blob naming grammar
@@ -579,6 +785,22 @@ impl DocumentMetadata {
         self.plaintext_size = plaintext_size;
         Ok(())
     }
+    /// Immediately scrubs all sensitive fields, timestamps, and custom attributes.
+    pub fn purge(&mut self) {
+        self.zeroize();
+    }
+
+    /// Returns `true` if [`DocumentMetadata::purge`] or [`Zeroize::zeroize`] has scrubbed
+    /// all fields of this manifest.
+    #[must_use]
+    pub fn is_purged(&self) -> bool {
+        self.original_filename.is_empty()
+            && self.virtual_path.is_empty()
+            && self.mime_hint.is_empty()
+            && self.version == 0
+            && self.plaintext_size.is_none()
+            && self.custom_attributes.is_empty()
+    }
 }
 
 impl Zeroize for DocumentMetadata {
@@ -587,6 +809,8 @@ impl Zeroize for DocumentMetadata {
         self.virtual_path.zeroize();
         self.mime_hint.zeroize();
         self.version.zeroize();
+        self.created_at = DateTime::UNIX_EPOCH;
+        self.modified_at = DateTime::UNIX_EPOCH;
         if let Some(size) = &mut self.plaintext_size {
             size.zeroize();
         }
@@ -601,6 +825,18 @@ impl Zeroize for DocumentMetadata {
 impl Drop for DocumentMetadata {
     fn drop(&mut self) {
         self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for DocumentMetadata {}
+
+impl Purgeable for DocumentMetadata {
+    fn purge(&mut self) {
+        Self::purge(self);
+    }
+
+    fn is_purged(&self) -> bool {
+        Self::is_purged(self)
     }
 }
 
@@ -634,8 +870,9 @@ pub struct EncryptedMetadata {
 }
 
 impl EncryptedMetadata {
-    /// Validates, block-pads inside a [`Zeroizing`] buffer, and AEAD-encrypts `metadata`
-    /// with a fresh CSPRNG nonce, binding `workspace_id` and `context_aad` into AEAD AAD.
+    /// Validates, block-pads directly inside a page-isolated, core-dump-excluded
+    /// [`SecretBuffer`] (`MemoryLockPolicy::NoLock`), and AEAD-encrypts `metadata` with a
+    /// fresh CSPRNG nonce, binding `workspace_id` and `context_aad` into AEAD AAD.
     pub fn seal(
         workspace_id: &WorkspaceId,
         metadata: &DocumentMetadata,
@@ -644,14 +881,9 @@ impl EncryptedMetadata {
         context_aad: &[u8],
     ) -> Result<Self, CryptoError> {
         metadata.validate()?;
-        let padded = serialize_and_pad_metadata(metadata)?;
-        if padded.len() > MAX_ENCRYPTED_METADATA_LEN {
-            return Err(CryptoError::InvalidMetadata(
-                "padded metadata manifest exceeds maximum frame size".to_owned(),
-            ));
-        }
+        let padded = serialize_and_pad_metadata(metadata, BULK_PAYLOAD_LOCK_POLICY)?;
         let aad = build_metadata_aad(METADATA_SCHEMA_VERSION, workspace_id, context_aad);
-        let ciphertext = encrypt_bytes(cipher_suite, key, &aad, &padded)?;
+        let ciphertext = encrypt_bytes(cipher_suite, key, &aad, padded.as_slice())?;
         if ciphertext.len() > MAX_ENCRYPTED_METADATA_LEN {
             return Err(CryptoError::InvalidMetadata(
                 "encrypted metadata ciphertext exceeds maximum frame size".to_owned(),
@@ -663,8 +895,9 @@ impl EncryptedMetadata {
         })
     }
 
-    /// Authenticates, decrypts, unpads, and validates the client-side [`DocumentMetadata`]
-    /// bound to `workspace_id` and `context_aad`.
+    /// Authenticates, decrypts into a page-isolated, core-dump-excluded
+    /// [`ZeroizingPlaintext`] ([`SecretBuffer`]), unpads, and validates the client-side
+    /// [`DocumentMetadata`] bound to `workspace_id` and `context_aad`.
     pub fn open(
         &self,
         workspace_id: &WorkspaceId,
@@ -684,7 +917,7 @@ impl EncryptedMetadata {
         }
         let aad = build_metadata_aad(self.schema_version, workspace_id, context_aad);
         let decrypted = decrypt_bytes(key, &aad, &self.ciphertext)?;
-        unpad_and_deserialize_metadata(&decrypted)
+        unpad_and_deserialize_metadata(decrypted.as_slice())
     }
 
     /// Re-encrypts this metadata manifest under a new workspace binding, key, cipher suite,
@@ -890,12 +1123,29 @@ impl WorkspaceManifest {
         self.modified_at = modified_at;
         Ok(())
     }
+
+    /// Immediately scrubs all sensitive fields, timestamps, entries, and custom attributes.
+    pub fn purge(&mut self) {
+        self.zeroize();
+    }
+
+    /// Returns `true` if [`WorkspaceManifest::purge`] or [`Zeroize::zeroize`] has scrubbed
+    /// all sensitive fields of this manifest.
+    #[must_use]
+    pub fn is_purged(&self) -> bool {
+        self.display_name.is_empty()
+            && self.revision == 0
+            && self.entries.is_empty()
+            && self.custom_attributes.is_empty()
+    }
 }
 
 impl Zeroize for WorkspaceManifest {
     fn zeroize(&mut self) {
         self.display_name.zeroize();
         self.revision.zeroize();
+        self.created_at = DateTime::UNIX_EPOCH;
+        self.modified_at = DateTime::UNIX_EPOCH;
         while let Some((mut path, mut blob)) = self.entries.pop_first() {
             path.zeroize();
             blob.0.zeroize();
@@ -910,6 +1160,18 @@ impl Zeroize for WorkspaceManifest {
 impl Drop for WorkspaceManifest {
     fn drop(&mut self) {
         self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for WorkspaceManifest {}
+
+impl Purgeable for WorkspaceManifest {
+    fn purge(&mut self) {
+        Self::purge(self);
+    }
+
+    fn is_purged(&self) -> bool {
+        Self::is_purged(self)
     }
 }
 
@@ -941,7 +1203,8 @@ pub struct EncryptedWorkspaceManifest {
 }
 
 impl EncryptedWorkspaceManifest {
-    /// Validates, block-pads inside a [`Zeroizing`] buffer, and AEAD-encrypts `manifest`,
+    /// Validates, block-pads directly inside a page-isolated, core-dump-excluded
+    /// [`SecretBuffer`] (`MemoryLockPolicy::NoLock`), and AEAD-encrypts `manifest`,
     /// binding `workspace_id` and `context_aad` into AEAD AAD.
     pub fn seal(
         workspace_id: &WorkspaceId,
@@ -956,18 +1219,13 @@ impl EncryptedWorkspaceManifest {
             ));
         }
         manifest.validate()?;
-        let padded = serialize_and_pad_workspace_manifest(manifest)?;
-        if padded.len() > MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN {
-            return Err(CryptoError::InvalidMetadata(
-                "padded workspace manifest exceeds maximum frame size".to_owned(),
-            ));
-        }
+        let padded = serialize_and_pad_workspace_manifest(manifest, BULK_PAYLOAD_LOCK_POLICY)?;
         let aad = build_workspace_manifest_aad(
             WORKSPACE_MANIFEST_SCHEMA_VERSION,
             workspace_id,
             context_aad,
         );
-        let ciphertext = encrypt_bytes(cipher_suite, key, &aad, &padded)?;
+        let ciphertext = encrypt_bytes(cipher_suite, key, &aad, padded.as_slice())?;
         if ciphertext.len() > MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN {
             return Err(CryptoError::InvalidMetadata(
                 "encrypted workspace manifest ciphertext exceeds maximum frame size".to_owned(),
@@ -979,8 +1237,9 @@ impl EncryptedWorkspaceManifest {
         })
     }
 
-    /// Authenticates, decrypts, unpads, and validates the [`WorkspaceManifest`] bound to
-    /// `workspace_id` and `context_aad`.
+    /// Authenticates, decrypts into a page-isolated, core-dump-excluded
+    /// [`ZeroizingPlaintext`] ([`SecretBuffer`]), unpads, and validates the
+    /// [`WorkspaceManifest`] bound to `workspace_id` and `context_aad`.
     pub fn open(
         &self,
         workspace_id: &WorkspaceId,
@@ -1003,7 +1262,7 @@ impl EncryptedWorkspaceManifest {
         }
         let aad = build_workspace_manifest_aad(self.schema_version, workspace_id, context_aad);
         let decrypted = decrypt_bytes(key, &aad, &self.ciphertext)?;
-        let manifest = unpad_and_deserialize_workspace_manifest(&decrypted)?;
+        let manifest = unpad_and_deserialize_workspace_manifest(decrypted.as_slice())?;
         if &manifest.workspace_id != workspace_id {
             return Err(CryptoError::AuthenticationFailed);
         }
@@ -1143,7 +1402,7 @@ impl SealedBlob {
             &workspace_id,
             &metadata.virtual_path,
             metadata.version,
-        );
+        )?;
         Self::seal_with_name(
             workspace_id,
             blob_name,
@@ -1205,21 +1464,35 @@ impl SealedBlob {
     }
 
     /// Authenticates and decrypts both the [`DocumentMetadata`] manifest and the
-    /// [`ZeroizingPlaintext`] payload bound to `self.workspace_id` and `self.blob_name`.
+    /// page-isolated, core-dump-excluded [`ZeroizingPlaintext`] ([`SecretBuffer`]) payload
+    /// bound to `self.workspace_id` and `self.blob_name` in a single `1.0x` allocation without
+    /// staging plaintext in an unpinned `Vec<u8>`.
     pub fn open(
         &self,
         key: &PayloadKey,
         external_aad: &[u8],
     ) -> Result<(DocumentMetadata, ZeroizingPlaintext), CryptoError> {
-        let mut payload = Zeroizing::new(Vec::new());
-        let metadata = open_blob_stream(
+        let mut cursor = Cursor::new(&self.bytes);
+        let (version, enc_meta, meta_digest) = read_sealed_blob_metadata_frame(&mut cursor)?;
+        let meta_aad =
+            build_sealed_blob_meta_aad(version, &self.workspace_id, &self.blob_name, external_aad);
+        let body_aad = build_sealed_blob_body_aad(
+            version,
             &self.workspace_id,
             &self.blob_name,
-            key,
+            &meta_digest,
             external_aad,
-            Cursor::new(&self.bytes),
-            &mut *payload,
-        )?;
+        );
+
+        let metadata = enc_meta.open(&self.workspace_id, key, &meta_aad)?;
+        let body_offset = usize::try_from(cursor.position()).map_err(|_| {
+            CryptoError::MalformedStream("sealed blob body offset overflows usize".to_owned())
+        })?;
+        let body_slice = self
+            .bytes
+            .get(body_offset..)
+            .ok_or(CryptoError::TruncatedStream)?;
+        let payload = decrypt_slice_to_secret_buffer(key, &body_aad, body_slice)?;
         Ok((metadata, payload))
     }
 }
@@ -1367,13 +1640,82 @@ fn read_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, Cr
 
 const INNER_MANIFEST_VERSION: u8 = 1;
 
-fn write_len_prefixed_str(buf: &mut Vec<u8>, value: &str) -> Result<(), CryptoError> {
+fn write_slice_bytes(dst: &mut [u8], offset: &mut usize, bytes: &[u8]) -> Result<(), CryptoError> {
+    let end = offset.checked_add(bytes.len()).ok_or_else(|| {
+        CryptoError::InvalidMetadata("metadata serialization offset overflow".to_owned())
+    })?;
+    if end > dst.len() {
+        return Err(CryptoError::InvalidMetadata(
+            "metadata serialization buffer under-allocated".to_owned(),
+        ));
+    }
+    dst[*offset..end].copy_from_slice(bytes);
+    *offset = end;
+    Ok(())
+}
+
+fn write_len_prefixed_str_to_slice(
+    dst: &mut [u8],
+    offset: &mut usize,
+    value: &str,
+) -> Result<(), CryptoError> {
     let len = u32::try_from(value.len()).map_err(|_| {
         CryptoError::InvalidMetadata("metadata string field exceeds u32 length".to_owned())
     })?;
-    buf.extend_from_slice(&len.to_be_bytes());
-    buf.extend_from_slice(value.as_bytes());
-    Ok(())
+    write_slice_bytes(dst, offset, &len.to_be_bytes())?;
+    write_slice_bytes(dst, offset, value.as_bytes())
+}
+
+fn encoded_len_prefixed_str(value: &str) -> Result<usize, CryptoError> {
+    let _ = u32::try_from(value.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("metadata string field exceeds u32 length".to_owned())
+    })?;
+    4usize.checked_add(value.len()).ok_or_else(|| {
+        CryptoError::InvalidMetadata("metadata string field length overflow".to_owned())
+    })
+}
+
+fn encoded_metadata_binary_len(metadata: &DocumentMetadata) -> Result<usize, CryptoError> {
+    let mut total = 1usize; // INNER_MANIFEST_VERSION
+    for field in [
+        metadata.original_filename.as_str(),
+        metadata.virtual_path.as_str(),
+        metadata.mime_hint.as_str(),
+    ] {
+        total = total
+            .checked_add(encoded_len_prefixed_str(field)?)
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata("serialized metadata length overflow".to_owned())
+            })?;
+    }
+    // version (8) + created_at (8 + 4) + modified_at (8 + 4) + plaintext_size (1 or 9) + attr_count (4)
+    let fixed_tail = 8
+        + 12
+        + 12
+        + if metadata.plaintext_size.is_some() {
+            9
+        } else {
+            1
+        }
+        + 4;
+    total = total.checked_add(fixed_tail).ok_or_else(|| {
+        CryptoError::InvalidMetadata("serialized metadata length overflow".to_owned())
+    })?;
+
+    let _ = u32::try_from(metadata.custom_attributes.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("custom_attributes count overflows u32".to_owned())
+    })?;
+    for (key, val) in &metadata.custom_attributes {
+        let key_len = encoded_len_prefixed_str(key)?;
+        let val_len = encoded_len_prefixed_str(val)?;
+        total = total
+            .checked_add(key_len)
+            .and_then(|n| n.checked_add(val_len))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata("serialized metadata length overflow".to_owned())
+            })?;
+    }
+    Ok(total)
 }
 
 fn read_exact_slice<'a>(cursor: &mut &'a [u8], len: usize) -> Result<&'a [u8], CryptoError> {
@@ -1425,38 +1767,6 @@ fn read_timestamp_utc(cursor: &mut &[u8]) -> Result<DateTime<Utc>, CryptoError> 
     })
 }
 
-fn encode_metadata_binary(metadata: &DocumentMetadata) -> Result<ZeroizingPlaintext, CryptoError> {
-    let mut raw = Zeroizing::new(Vec::with_capacity(128));
-    raw.push(INNER_MANIFEST_VERSION);
-    write_len_prefixed_str(&mut raw, &metadata.original_filename)?;
-    write_len_prefixed_str(&mut raw, &metadata.virtual_path)?;
-    write_len_prefixed_str(&mut raw, &metadata.mime_hint)?;
-    raw.extend_from_slice(&metadata.version.to_be_bytes());
-    raw.extend_from_slice(&metadata.created_at.timestamp().to_be_bytes());
-    raw.extend_from_slice(&metadata.created_at.timestamp_subsec_nanos().to_be_bytes());
-    raw.extend_from_slice(&metadata.modified_at.timestamp().to_be_bytes());
-    raw.extend_from_slice(&metadata.modified_at.timestamp_subsec_nanos().to_be_bytes());
-
-    match metadata.plaintext_size {
-        None => raw.push(0),
-        Some(size) => {
-            raw.push(1);
-            raw.extend_from_slice(&size.to_be_bytes());
-        }
-    }
-
-    let attr_count = u32::try_from(metadata.custom_attributes.len()).map_err(|_| {
-        CryptoError::InvalidMetadata("custom_attributes count overflows u32".to_owned())
-    })?;
-    raw.extend_from_slice(&attr_count.to_be_bytes());
-    for (key, val) in &metadata.custom_attributes {
-        write_len_prefixed_str(&mut raw, key)?;
-        write_len_prefixed_str(&mut raw, val)?;
-    }
-
-    Ok(raw)
-}
-
 fn decode_metadata_binary(mut cursor: &[u8]) -> Result<DocumentMetadata, CryptoError> {
     let ver = read_exact_slice(&mut cursor, 1)?[0];
     if ver != INNER_MANIFEST_VERSION {
@@ -1465,14 +1775,27 @@ fn decode_metadata_binary(mut cursor: &[u8]) -> Result<DocumentMetadata, CryptoE
         )));
     }
 
-    let original_filename = read_len_prefixed_string(&mut cursor)?;
-    let virtual_path = read_len_prefixed_string(&mut cursor)?;
-    let mime_hint = read_len_prefixed_string(&mut cursor)?;
-    let version = read_u64_be(&mut cursor)?;
-    let created_at = read_timestamp_utc(&mut cursor)?;
-    let modified_at = read_timestamp_utc(&mut cursor)?;
+    // Populate directly inside a `DocumentMetadata` so its `Drop` implementation scrubs
+    // any already-decoded strings if a subsequent field or validation step returns `Err`.
+    let mut manifest = DocumentMetadata {
+        original_filename: String::new(),
+        virtual_path: String::new(),
+        mime_hint: String::new(),
+        version: 0,
+        created_at: DateTime::UNIX_EPOCH,
+        modified_at: DateTime::UNIX_EPOCH,
+        plaintext_size: None,
+        custom_attributes: BTreeMap::new(),
+    };
 
-    let plaintext_size = match read_exact_slice(&mut cursor, 1)?[0] {
+    manifest.original_filename = read_len_prefixed_string(&mut cursor)?;
+    manifest.virtual_path = read_len_prefixed_string(&mut cursor)?;
+    manifest.mime_hint = read_len_prefixed_string(&mut cursor)?;
+    manifest.version = read_u64_be(&mut cursor)?;
+    manifest.created_at = read_timestamp_utc(&mut cursor)?;
+    manifest.modified_at = read_timestamp_utc(&mut cursor)?;
+
+    manifest.plaintext_size = match read_exact_slice(&mut cursor, 1)?[0] {
         0 => None,
         1 => Some(read_u64_be(&mut cursor)?),
         flag => {
@@ -1483,11 +1806,12 @@ fn decode_metadata_binary(mut cursor: &[u8]) -> Result<DocumentMetadata, CryptoE
     };
 
     let attr_count = read_u32_be(&mut cursor)?;
-    let mut custom_attributes = BTreeMap::new();
     for _ in 0..attr_count {
-        let key = read_len_prefixed_string(&mut cursor)?;
+        let mut key = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
         let val = read_len_prefixed_string(&mut cursor)?;
-        if custom_attributes.insert(key, val).is_some() {
+        let owned_key = core::mem::take(&mut *key);
+        if let Some(mut previous) = manifest.custom_attributes.insert(owned_key, val) {
+            previous.zeroize();
             return Err(CryptoError::MalformedStream(
                 "duplicate custom attribute key in metadata manifest".to_owned(),
             ));
@@ -1500,34 +1824,87 @@ fn decode_metadata_binary(mut cursor: &[u8]) -> Result<DocumentMetadata, CryptoE
         ));
     }
 
-    let manifest = DocumentMetadata {
-        original_filename,
-        virtual_path,
-        mime_hint,
-        version,
-        created_at,
-        modified_at,
-        plaintext_size,
-        custom_attributes,
-    };
     manifest.validate()?;
     Ok(manifest)
 }
 
-const INNER_WORKSPACE_MANIFEST_VERSION: u8 = 1;
+fn serialize_and_pad_metadata(
+    metadata: &DocumentMetadata,
+    policy: MemoryLockPolicy,
+) -> Result<ZeroizingPlaintext, CryptoError> {
+    let raw_len = encoded_metadata_binary_len(metadata)?;
+    let payload_len_u32 = u32::try_from(raw_len)
+        .map_err(|_| CryptoError::InvalidMetadata("serialized metadata exceeds u32".to_owned()))?;
 
-fn pad_to_block(raw_payload: &[u8]) -> Result<ZeroizingPlaintext, CryptoError> {
-    let payload_len_u32 = u32::try_from(raw_payload.len())
-        .map_err(|_| CryptoError::InvalidMetadata("serialized manifest exceeds u32".to_owned()))?;
+    let unpadded_len = 4usize.checked_add(raw_len).ok_or_else(|| {
+        CryptoError::InvalidMetadata("serialized metadata length overflow".to_owned())
+    })?;
+    let padded_len = unpadded_len
+        .div_ceil(METADATA_PADDING_BLOCK)
+        .checked_mul(METADATA_PADDING_BLOCK)
+        .ok_or_else(|| {
+            CryptoError::InvalidMetadata("padded metadata length overflow".to_owned())
+        })?;
+    if padded_len > MAX_ENCRYPTED_METADATA_LEN {
+        return Err(CryptoError::InvalidMetadata(
+            "padded metadata manifest exceeds maximum frame size".to_owned(),
+        ));
+    }
 
-    let unpadded_len = 4 + raw_payload.len();
-    let padded_len = unpadded_len.div_ceil(METADATA_PADDING_BLOCK) * METADATA_PADDING_BLOCK;
+    // Encode directly into one page-isolated, zero-initialized SecretBuffer (zero Vec reallocations).
+    let mut padded = SecretBuffer::zeroed(padded_len, policy)?;
+    let dst = padded.as_mut_slice();
+    let mut offset = 0usize;
 
-    let mut padded = Zeroizing::new(vec![0u8; padded_len]);
-    padded[0..4].copy_from_slice(&payload_len_u32.to_be_bytes());
-    padded[4..unpadded_len].copy_from_slice(raw_payload);
+    write_slice_bytes(dst, &mut offset, &payload_len_u32.to_be_bytes())?;
+    write_slice_bytes(dst, &mut offset, &[INNER_MANIFEST_VERSION])?;
+    write_len_prefixed_str_to_slice(dst, &mut offset, &metadata.original_filename)?;
+    write_len_prefixed_str_to_slice(dst, &mut offset, &metadata.virtual_path)?;
+    write_len_prefixed_str_to_slice(dst, &mut offset, &metadata.mime_hint)?;
+    write_slice_bytes(dst, &mut offset, &metadata.version.to_be_bytes())?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &metadata.created_at.timestamp().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &metadata.created_at.timestamp_subsec_nanos().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &metadata.modified_at.timestamp().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &metadata.modified_at.timestamp_subsec_nanos().to_be_bytes(),
+    )?;
+
+    match metadata.plaintext_size {
+        None => write_slice_bytes(dst, &mut offset, &[0])?,
+        Some(size) => {
+            write_slice_bytes(dst, &mut offset, &[1])?;
+            write_slice_bytes(dst, &mut offset, &size.to_be_bytes())?;
+        }
+    }
+
+    let attr_count = u32::try_from(metadata.custom_attributes.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("custom_attributes count overflows u32".to_owned())
+    })?;
+    write_slice_bytes(dst, &mut offset, &attr_count.to_be_bytes())?;
+    for (key, val) in &metadata.custom_attributes {
+        write_len_prefixed_str_to_slice(dst, &mut offset, key)?;
+        write_len_prefixed_str_to_slice(dst, &mut offset, val)?;
+    }
+
+    debug_assert_eq!(offset, unpadded_len);
     Ok(padded)
 }
+
+const INNER_WORKSPACE_MANIFEST_VERSION: u8 = 1;
 
 fn unpad_from_block(padded: &[u8]) -> Result<&[u8], CryptoError> {
     if padded.len() < METADATA_PADDING_BLOCK || padded.len() % METADATA_PADDING_BLOCK != 0 {
@@ -1563,50 +1940,142 @@ fn unpad_from_block(padded: &[u8]) -> Result<&[u8], CryptoError> {
     Ok(&padded[4..end])
 }
 
-fn serialize_and_pad_metadata(
-    metadata: &DocumentMetadata,
-) -> Result<ZeroizingPlaintext, CryptoError> {
-    let raw_manifest = encode_metadata_binary(metadata)?;
-    pad_to_block(&raw_manifest)
-}
-
 fn unpad_and_deserialize_metadata(padded: &[u8]) -> Result<DocumentMetadata, CryptoError> {
     let inner = unpad_from_block(padded)?;
     decode_metadata_binary(inner)
 }
 
-fn encode_workspace_manifest_binary(
+fn encoded_workspace_manifest_binary_len(
     manifest: &WorkspaceManifest,
+) -> Result<usize, CryptoError> {
+    let mut total = 1usize; // INNER_WORKSPACE_MANIFEST_VERSION
+    for field in [
+        manifest.workspace_id.as_str(),
+        manifest.display_name.as_str(),
+    ] {
+        total = total
+            .checked_add(encoded_len_prefixed_str(field)?)
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "serialized workspace manifest length overflow".to_owned(),
+                )
+            })?;
+    }
+    // revision (8) + created_at (8 + 4) + modified_at (8 + 4) + entry_count (4) + attr_count (4)
+    total = total.checked_add(8 + 12 + 12 + 4 + 4).ok_or_else(|| {
+        CryptoError::InvalidMetadata("serialized workspace manifest length overflow".to_owned())
+    })?;
+
+    let _ = u32::try_from(manifest.entries.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("workspace manifest entry count overflows u32".to_owned())
+    })?;
+    for (virtual_path, blob_name) in &manifest.entries {
+        let path_len = encoded_len_prefixed_str(virtual_path)?;
+        let blob_len = encoded_len_prefixed_str(blob_name.as_str())?;
+        total = total
+            .checked_add(path_len)
+            .and_then(|n| n.checked_add(blob_len))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "serialized workspace manifest length overflow".to_owned(),
+                )
+            })?;
+    }
+
+    let _ = u32::try_from(manifest.custom_attributes.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("workspace custom_attributes count overflows u32".to_owned())
+    })?;
+    for (key, val) in &manifest.custom_attributes {
+        let key_len = encoded_len_prefixed_str(key)?;
+        let val_len = encoded_len_prefixed_str(val)?;
+        total = total
+            .checked_add(key_len)
+            .and_then(|n| n.checked_add(val_len))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "serialized workspace manifest length overflow".to_owned(),
+                )
+            })?;
+    }
+
+    Ok(total)
+}
+
+fn serialize_and_pad_workspace_manifest(
+    manifest: &WorkspaceManifest,
+    policy: MemoryLockPolicy,
 ) -> Result<ZeroizingPlaintext, CryptoError> {
-    let mut raw = Zeroizing::new(Vec::with_capacity(256));
-    raw.push(INNER_WORKSPACE_MANIFEST_VERSION);
-    write_len_prefixed_str(&mut raw, manifest.workspace_id.as_str())?;
-    write_len_prefixed_str(&mut raw, &manifest.display_name)?;
-    raw.extend_from_slice(&manifest.revision.to_be_bytes());
-    raw.extend_from_slice(&manifest.created_at.timestamp().to_be_bytes());
-    raw.extend_from_slice(&manifest.created_at.timestamp_subsec_nanos().to_be_bytes());
-    raw.extend_from_slice(&manifest.modified_at.timestamp().to_be_bytes());
-    raw.extend_from_slice(&manifest.modified_at.timestamp_subsec_nanos().to_be_bytes());
+    let raw_len = encoded_workspace_manifest_binary_len(manifest)?;
+    let payload_len_u32 = u32::try_from(raw_len).map_err(|_| {
+        CryptoError::InvalidMetadata("serialized workspace manifest exceeds u32".to_owned())
+    })?;
+
+    let unpadded_len = 4usize.checked_add(raw_len).ok_or_else(|| {
+        CryptoError::InvalidMetadata("serialized workspace manifest length overflow".to_owned())
+    })?;
+    let padded_len = unpadded_len
+        .div_ceil(METADATA_PADDING_BLOCK)
+        .checked_mul(METADATA_PADDING_BLOCK)
+        .ok_or_else(|| {
+            CryptoError::InvalidMetadata("padded workspace manifest length overflow".to_owned())
+        })?;
+    if padded_len > MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN {
+        return Err(CryptoError::InvalidMetadata(
+            "padded workspace manifest exceeds maximum frame size".to_owned(),
+        ));
+    }
+
+    // Encode directly into one page-isolated, zero-initialized SecretBuffer (zero Vec reallocations).
+    let mut padded = SecretBuffer::zeroed(padded_len, policy)?;
+    let dst = padded.as_mut_slice();
+    let mut offset = 0usize;
+
+    write_slice_bytes(dst, &mut offset, &payload_len_u32.to_be_bytes())?;
+    write_slice_bytes(dst, &mut offset, &[INNER_WORKSPACE_MANIFEST_VERSION])?;
+    write_len_prefixed_str_to_slice(dst, &mut offset, manifest.workspace_id.as_str())?;
+    write_len_prefixed_str_to_slice(dst, &mut offset, &manifest.display_name)?;
+    write_slice_bytes(dst, &mut offset, &manifest.revision.to_be_bytes())?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &manifest.created_at.timestamp().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &manifest.created_at.timestamp_subsec_nanos().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &manifest.modified_at.timestamp().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &manifest.modified_at.timestamp_subsec_nanos().to_be_bytes(),
+    )?;
 
     let entry_count = u32::try_from(manifest.entries.len()).map_err(|_| {
         CryptoError::InvalidMetadata("workspace manifest entry count overflows u32".to_owned())
     })?;
-    raw.extend_from_slice(&entry_count.to_be_bytes());
+    write_slice_bytes(dst, &mut offset, &entry_count.to_be_bytes())?;
     for (virtual_path, blob_name) in &manifest.entries {
-        write_len_prefixed_str(&mut raw, virtual_path)?;
-        write_len_prefixed_str(&mut raw, blob_name.as_str())?;
+        write_len_prefixed_str_to_slice(dst, &mut offset, virtual_path)?;
+        write_len_prefixed_str_to_slice(dst, &mut offset, blob_name.as_str())?;
     }
 
     let attr_count = u32::try_from(manifest.custom_attributes.len()).map_err(|_| {
         CryptoError::InvalidMetadata("workspace custom_attributes count overflows u32".to_owned())
     })?;
-    raw.extend_from_slice(&attr_count.to_be_bytes());
+    write_slice_bytes(dst, &mut offset, &attr_count.to_be_bytes())?;
     for (key, val) in &manifest.custom_attributes {
-        write_len_prefixed_str(&mut raw, key)?;
-        write_len_prefixed_str(&mut raw, val)?;
+        write_len_prefixed_str_to_slice(dst, &mut offset, key)?;
+        write_len_prefixed_str_to_slice(dst, &mut offset, val)?;
     }
 
-    Ok(raw)
+    debug_assert_eq!(offset, unpadded_len);
+    Ok(padded)
 }
 
 fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManifest, CryptoError> {
@@ -1619,18 +2088,32 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
 
     let raw_workspace_id = read_len_prefixed_string(&mut cursor)?;
     let workspace_id = WorkspaceId::parse(raw_workspace_id)?;
-    let display_name = read_len_prefixed_string(&mut cursor)?;
-    let revision = read_u64_be(&mut cursor)?;
-    let created_at = read_timestamp_utc(&mut cursor)?;
-    let modified_at = read_timestamp_utc(&mut cursor)?;
+
+    // Populate directly inside a `WorkspaceManifest` so its `Drop` implementation scrubs
+    // any already-decoded strings if a subsequent field or validation step returns `Err`.
+    let mut manifest = WorkspaceManifest {
+        workspace_id,
+        display_name: String::new(),
+        revision: 0,
+        created_at: DateTime::UNIX_EPOCH,
+        modified_at: DateTime::UNIX_EPOCH,
+        entries: BTreeMap::new(),
+        custom_attributes: BTreeMap::new(),
+    };
+
+    manifest.display_name = read_len_prefixed_string(&mut cursor)?;
+    manifest.revision = read_u64_be(&mut cursor)?;
+    manifest.created_at = read_timestamp_utc(&mut cursor)?;
+    manifest.modified_at = read_timestamp_utc(&mut cursor)?;
 
     let entry_count = read_u32_be(&mut cursor)?;
-    let mut entries = BTreeMap::new();
     for _ in 0..entry_count {
-        let virtual_path = read_len_prefixed_string(&mut cursor)?;
+        let mut virtual_path = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
         let raw_blob = read_len_prefixed_string(&mut cursor)?;
         let blob_name = OpaqueBlobName::parse(raw_blob)?;
-        if entries.insert(virtual_path, blob_name).is_some() {
+        let owned_path = core::mem::take(&mut *virtual_path);
+        if let Some(mut previous) = manifest.entries.insert(owned_path, blob_name) {
+            previous.0.zeroize();
             return Err(CryptoError::MalformedStream(
                 "duplicate virtual_path in workspace manifest".to_owned(),
             ));
@@ -1638,11 +2121,12 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
     }
 
     let attr_count = read_u32_be(&mut cursor)?;
-    let mut custom_attributes = BTreeMap::new();
     for _ in 0..attr_count {
-        let key = read_len_prefixed_string(&mut cursor)?;
+        let mut key = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
         let val = read_len_prefixed_string(&mut cursor)?;
-        if custom_attributes.insert(key, val).is_some() {
+        let owned_key = core::mem::take(&mut *key);
+        if let Some(mut previous) = manifest.custom_attributes.insert(owned_key, val) {
+            previous.zeroize();
             return Err(CryptoError::MalformedStream(
                 "duplicate custom attribute key in workspace manifest".to_owned(),
             ));
@@ -1655,24 +2139,8 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
         ));
     }
 
-    let manifest = WorkspaceManifest {
-        workspace_id,
-        display_name,
-        revision,
-        created_at,
-        modified_at,
-        entries,
-        custom_attributes,
-    };
     manifest.validate()?;
     Ok(manifest)
-}
-
-fn serialize_and_pad_workspace_manifest(
-    manifest: &WorkspaceManifest,
-) -> Result<ZeroizingPlaintext, CryptoError> {
-    let raw = encode_workspace_manifest_binary(manifest)?;
-    pad_to_block(&raw)
 }
 
 fn unpad_and_deserialize_workspace_manifest(
@@ -1888,14 +2356,18 @@ mod tests {
         assert!(!rand_a.as_str().contains('/'));
         assert!(!rand_a.as_str().contains('.'));
 
-        let naming_key = BlobNamingKey::generate();
+        let naming_key = BlobNamingKey::generate().unwrap();
         let ws_fin =
-            WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "Executive_M&A_2026");
+            WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "Executive_M&A_2026")
+                .unwrap();
         let ws_fin_again =
-            WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "Executive_M&A_2026");
-        let ws_hr = WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "HR_Payroll");
+            WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "Executive_M&A_2026")
+                .unwrap();
+        let ws_hr =
+            WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "HR_Payroll").unwrap();
         let ws_other_org =
-            WorkspaceId::derive_for_workspace(&naming_key, "org_globex", "Executive_M&A_2026");
+            WorkspaceId::derive_for_workspace(&naming_key, "org_globex", "Executive_M&A_2026")
+                .unwrap();
 
         assert_eq!(ws_fin, ws_fin_again);
         assert_ne!(ws_fin, ws_hr);
@@ -1919,13 +2391,15 @@ mod tests {
             &ws_fin,
             "/Board/Strategy.pdf",
             1,
-        );
+        )
+        .unwrap();
         let blob_hr = OpaqueBlobName::derive_for_workspace_document(
             &naming_key,
             &ws_hr,
             "/Board/Strategy.pdf",
             1,
-        );
+        )
+        .unwrap();
         assert_ne!(blob_fin, blob_hr);
 
         for forbidden in [
@@ -1953,15 +2427,19 @@ mod tests {
         assert!(!rand_a.as_str().contains('.'));
         assert!(!rand_a.as_str().contains('/'));
 
-        let naming_key = BlobNamingKey::generate();
+        let naming_key = BlobNamingKey::generate().unwrap();
         let derived_v1 =
-            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 1);
+            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 1)
+                .unwrap();
         let derived_v1_again =
-            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 1);
+            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 1)
+                .unwrap();
         let derived_v2 =
-            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 2);
+            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 2)
+                .unwrap();
         let sibling =
-            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Forecast.xlsx", 1);
+            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Forecast.xlsx", 1)
+                .unwrap();
 
         assert_eq!(derived_v1, derived_v1_again);
         assert_ne!(derived_v1, derived_v2);
@@ -1997,7 +2475,7 @@ mod tests {
     fn encrypted_metadata_round_trips_pads_length_redacts_debug_and_binds_workspace_id() {
         let ws_a = WorkspaceId::random();
         let ws_b = WorkspaceId::random();
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let aad = b"resource:res_01JVEIL";
         let meta = sample_metadata();
 
@@ -2050,7 +2528,7 @@ mod tests {
     fn workspace_manifest_round_trips_hides_plaintext_and_rejects_cross_workspace_transplant() {
         let ws_a = WorkspaceId::random();
         let ws_b = WorkspaceId::random();
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let aad = b"manifest-aad";
         let created = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
         let modified = Utc.with_ymd_and_hms(2026, 12, 3, 11, 30, 0).unwrap();
@@ -2130,11 +2608,13 @@ mod tests {
 
     #[test]
     fn persisted_sealed_blob_reveals_zero_metadata_or_plaintext_and_prevents_swaps() {
-        let naming_key = BlobNamingKey::generate();
+        let naming_key = BlobNamingKey::generate().unwrap();
         let ws_a =
-            WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Executive_Board_2026");
-        let ws_b = WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Engineering_Shared");
-        let key = PayloadKey::generate();
+            WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Executive_Board_2026")
+                .unwrap();
+        let ws_b = WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Engineering_Shared")
+            .unwrap();
+        let key = PayloadKey::generate().unwrap();
         let aad = b"context:v1";
         let meta = sample_metadata();
         let body = b"TOP SECRET MERGER VALUATION: $4.2B ACQUISITION TARGET ACME CORP";
@@ -2225,7 +2705,7 @@ mod tests {
         );
 
         // Wrong key or wrong external AAD must fail AEAD verification.
-        let wrong_key = PayloadKey::generate();
+        let wrong_key = PayloadKey::generate().unwrap();
         assert_eq!(
             blob.open(&wrong_key, aad),
             Err(CryptoError::AuthenticationFailed)
@@ -2240,8 +2720,8 @@ mod tests {
     fn metadata_rotation_and_validation_reject_invalid_inputs() {
         let ws_old = WorkspaceId::random();
         let ws_new = WorkspaceId::random();
-        let old_key = PayloadKey::generate();
-        let new_key = PayloadKey::generate();
+        let old_key = PayloadKey::generate().unwrap();
+        let new_key = PayloadKey::generate().unwrap();
         let mut meta = sample_metadata();
 
         let sealed_v1 =
@@ -2289,7 +2769,7 @@ mod tests {
 
         let workspace_id = WorkspaceId::random();
         let blob_name = OpaqueBlobName::random();
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let aad = b"splice-guard";
 
         let meta_v1 = sample_metadata();
@@ -2398,7 +2878,7 @@ mod tests {
     #[test]
     fn oversized_metadata_rejected_consistently_across_seal_open_and_to_bytes() {
         let ws = WorkspaceId::random();
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let mut oversized_meta = sample_metadata();
         oversized_meta.custom_attributes.insert(
             "huge_blob".to_owned(),
@@ -2433,6 +2913,99 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn blob_naming_key_and_document_metadata_integrate_with_purge_registry() {
+        use crate::memory::{PurgeReason, PurgeRegistry};
+
+        let registry = PurgeRegistry::new();
+        let naming_key = BlobNamingKey::generate_with_policy(MemoryLockPolicy::BestEffort).unwrap();
+        let payload_key = PayloadKey::generate_with_policy(MemoryLockPolicy::BestEffort).unwrap();
+        let ws = WorkspaceId::derive_for_workspace(&naming_key, "org_purge", "Pinned_Workspace")
+            .unwrap();
+        let meta = sample_metadata();
+        let body = b"pinned-sealed-blob-document-body-contents";
+
+        let sealed = SealedBlob::seal_keyed(
+            ws.clone(),
+            &naming_key,
+            &meta,
+            body,
+            CipherSuite::ChaCha20Poly1305,
+            &payload_key,
+            b"ws:pinned",
+        )
+        .unwrap();
+        let (opened_meta, opened_body) = sealed.open(&payload_key, b"ws:pinned").unwrap();
+        assert_eq!(opened_meta, meta);
+        assert_eq!(opened_body.as_slice(), body);
+        assert_eq!(opened_body.policy(), MemoryLockPolicy::NoLock);
+        assert!(!opened_body.is_locked());
+
+        let now = Utc::now();
+        let mut ws_manifest =
+            WorkspaceManifest::new(ws.clone(), "Confidential War Room", 1, now, now).unwrap();
+        ws_manifest
+            .record_entry(&meta.virtual_path, sealed.blob_name.clone())
+            .unwrap();
+        let sealed_ws = EncryptedWorkspaceManifest::seal(
+            &ws,
+            &ws_manifest,
+            CipherSuite::Aes256Gcm,
+            &payload_key,
+            b"ws:manifest",
+        )
+        .unwrap();
+        let opened_ws_manifest = sealed_ws.open(&ws, &payload_key, b"ws:manifest").unwrap();
+        assert_eq!(opened_ws_manifest, ws_manifest);
+
+        let naming_handle = registry.register_secret(naming_key);
+        let meta_handle = registry.register_secret(opened_meta);
+        let body_handle = registry.register_secret(opened_body);
+        let ws_manifest_handle = registry.register_secret(opened_ws_manifest);
+
+        let report = registry.on_document_transition();
+        assert_eq!(report.reason, PurgeReason::DocumentTransition);
+        assert_eq!(report.purged_targets, 4);
+        assert!(naming_handle.is_purged());
+        assert!(meta_handle.is_purged());
+        assert!(body_handle.is_purged());
+        assert!(ws_manifest_handle.is_purged());
+
+        naming_handle.with_lock(|nk| {
+            assert_eq!(nk.try_as_bytes(), Err(CryptoError::SecretPurged));
+            assert_eq!(
+                WorkspaceId::derive_for_workspace(nk, "org_purge", "Pinned_Workspace"),
+                Err(CryptoError::SecretPurged)
+            );
+            assert_eq!(
+                OpaqueBlobName::derive_for_document(nk, "/Finance/2026/Budget.xlsx", 1),
+                Err(CryptoError::SecretPurged)
+            );
+            assert_eq!(
+                OpaqueBlobName::derive_for_workspace_document(
+                    nk,
+                    &ws,
+                    "/Finance/2026/Budget.xlsx",
+                    1
+                ),
+                Err(CryptoError::SecretPurged)
+            );
+        });
+        meta_handle.with_lock(|m| {
+            assert!(m.is_purged());
+            assert_eq!(m.original_filename, "");
+            assert!(m.custom_attributes.is_empty());
+        });
+        body_handle.with_lock(|b| {
+            assert_eq!(b.try_as_slice(), Err(CryptoError::SecretPurged));
+        });
+        ws_manifest_handle.with_lock(|wm| {
+            assert!(wm.is_purged());
+            assert_eq!(wm.display_name, "");
+            assert!(wm.entries.is_empty());
+        });
+    }
+
     proptest! {
         #[test]
         fn prop_metadata_and_blob_zero_leakage_and_roundtrip(
@@ -2461,9 +3034,9 @@ mod tests {
                 now,
             ).unwrap();
 
-            let naming_key = BlobNamingKey::generate();
-            let payload_key = PayloadKey::generate();
-            let ws_a = WorkspaceId::derive_for_workspace(&naming_key, "org_prop", &ws_label);
+            let naming_key = BlobNamingKey::generate().unwrap();
+            let payload_key = PayloadKey::generate().unwrap();
+            let ws_a = WorkspaceId::derive_for_workspace(&naming_key, "org_prop", &ws_label).unwrap();
             let ws_b = WorkspaceId::random();
             let aad = b"prop-aad";
 

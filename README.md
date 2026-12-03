@@ -8,7 +8,7 @@ Veil uses a multi-crate Cargo workspace that enforces zero-knowledge and memory-
 
 | Crate | Purpose | Unsafe Policy |
 | :--- | :--- | :--- |
-| `crates/veil-crypto` | AEAD cipher suites (AES-256-GCM / ChaCha20-Poly1305), KDF, key envelopes, and audited memory hygiene (`SecretBytes`, future `mlock`/`VirtualLock`) | `deny(unsafe_code)` by default; only `src/memory.rs` is an audited FFI boundary |
+| `crates/veil-crypto` | AEAD cipher suites (AES-256-GCM / ChaCha20-Poly1305), KDF, key envelopes, zero-knowledge metadata, and audited memory hygiene (`LockedBuffer`/`SecretBuffer` with `mlock`/`VirtualLock` & `PurgeRegistry`) | `deny(unsafe_code)` by default; only `src/memory.rs` is an audited FFI boundary |
 | `crates/veil-storage` | Pluggable blind storage abstractions (`BlobId`, `SyncState`, `InMemoryBlobStore`, upcoming Nextcloud driver) — intentionally zero dependency on `veil-crypto` | `#![forbid(unsafe_code)]` |
 | `crates/veil-core` | Unified cross-platform Rust core (`ClientEnvironmentConfig`, opaque domain IDs, wrapped-key descriptors) — compiles cleanly on Windows, macOS, and Linux with no UI dependencies | `#![forbid(unsafe_code)]` |
 | `crates/veil-server` | Standalone Orchestration & Key Management Server (identity, TOTP MFA, RBAC/ABAC, wrapped-key vault backed by PostgreSQL) | `#![forbid(unsafe_code)]` |
@@ -33,6 +33,29 @@ Or run the full local CI suite via `make`:
 ```bash
 make ci
 ```
+
+## Memory-Scrubbing Verification (Valgrind & Heap Inspection)
+
+Veil continuously proves that symmetric keys, X25519 private keys, KDF passphrases, decrypted `DocumentMetadata` manifests, and decrypted `ZeroizingPlaintext` (`SecretBuffer`) payloads are scrubbed from process memory after close/purge/drop and leak zero secret allocations (HLR §7, Issue #9).
+
+### Single Reproducible Command (Linux)
+
+Run on any Linux host with Rust and Valgrind installed (or inside `make dev-shell` on macOS/Windows):
+
+```bash
+make verify-memory
+# equivalent direct invocation:
+bash scripts/verify-memory-scrubbing.sh
+```
+
+### Verification Stages & Pass/Fail Criteria
+
+| Stage | Command / Mode | Pass Criteria |
+| :--- | :--- | :--- |
+| **1. Scanner Calibration** | `memory_scrub_harness --self-test-detect-leak` | Exits with code `2` after dropping an intentionally unzeroized 4 KiB heap `Vec<u8>`, proving `/proc/self/mem` scanning catches freed-heap residual bytes (zero false negatives). |
+| **2. Native Linux Sentinel & Pinning Audit** | `memory_scrub_harness --mode=full-scan` | Exercises Argon2id derivation, `WorkspaceKeyEnvelope`/`WorkspaceFileKeyEnvelope`/`FileKeyEnvelope` unwrap, `SealedBlob` (AES-256-GCM & ChaCha20-Poly1305) decrypt, `rotate_stream`, tamper-failure paths, and `PurgeRegistry`/`SignalPurgeGuard`/`TerminationPurgeGuard` lifecycles using XOR-masked sentinels (never stored raw in `.rodata` or scanner scratch buffers). **PASS** requires `mlock` + `MADV_DONTDUMP` active on cryptographic keys under `MemoryLockPolicy::Required` (reproducible even under a 64 KiB `RLIMIT_MEMLOCK`), `MADV_DONTDUMP` + page isolation (`MemoryLockPolicy::NoLock`) on bulk payloads so keys are never starved, positive-control detection of every live sentinel while open, and **0 residual sentinel bytes** across `[heap]`, anonymous `rw-p`, and `.data`/`.bss` post-purge/drop. |
+| **3. Valgrind `memcheck` Audit** | `valgrind --tool=memcheck --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=101 memory_scrub_harness --mode=valgrind` | **PASS** requires exit code `0`, `ERROR SUMMARY: 0 errors from 0 contexts`, `0 bytes` definitely/indirectly/possibly lost, and zero `veil_crypto` stack frames in any Valgrind loss record. |
+| **4. Integration Tests** | `cargo test -p veil-crypto --test memory_scrub_verification` | All cross-module pinned/purged lifecycle and Linux `/proc/self/mem` integration tests pass. |
 
 ## Isolated Local Development Environment (Docker)
 
