@@ -1,0 +1,15 @@
+[package]
+name = "veil-server"
+description = "Zero-knowledge Rust Orchestration and Key Management Server for Veil (identity, TOTP MFA, RBAC/ABAC, wrapped-key vault)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+veil-core.workspace = true
+
+[lints]
+workspace = true

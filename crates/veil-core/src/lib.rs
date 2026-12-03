@@ -1,0 +1,23 @@
+//! Shared cross-platform Rust core for Veil.
+//!
+//! `veil-core` compiles cleanly for Windows, macOS, and Linux targets without
+//! any OS-specific UI or windowing dependencies so that both the Phase 1 CLI
+//! and the Phase 2 Tauri desktop client share one audited core runtime.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod domain;
+pub mod error;
+
+pub use config::ClientEnvironmentConfig;
+pub use domain::{DeviceId, ResourceId, UserId, WorkspaceId, WrappedKeyEnvelopeDescriptor};
+pub use error::CoreError;
+pub use veil_crypto as crypto;
+pub use veil_storage as storage;
+
+/// Returns the workspace crate version string.
+#[must_use]
+pub const fn core_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}

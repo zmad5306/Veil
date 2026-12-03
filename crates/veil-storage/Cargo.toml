@@ -1,0 +1,18 @@
+[package]
+name = "veil-storage"
+description = "Pluggable blind encrypted-blob storage abstractions and sync drivers (Nextcloud, S3, OneDrive, Google Drive) for Veil."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Storage drivers intentionally do NOT depend on `veil-crypto`, enforcing the
+# zero-knowledge blind-storage boundary at the crate graph level.
+# Async / HTTP / filesystem-watch dependencies (`tokio`, `async-trait`, `reqwest`,
+# `notify`) are pinned in root [workspace.dependencies] for Phase 1 stories #25 and #26.
+
+[lints]
+workspace = true

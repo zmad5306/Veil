@@ -1,0 +1,124 @@
+name: veil-dev
+
+# Completely isolated local development environment for Veil:
+# - Dedicated bridge network (`veil-dev-net`)
+# - Named Docker volumes scoped strictly to `veil-dev` (zero host DB/file pollution)
+# - Loopback-only (`127.0.0.1`) port bindings on non-default ports to avoid host collisions
+# - Least-privilege PostgreSQL roles separating `veil` / `veil_test` from `nextcloud`
+#
+# Quick start:
+#   cp .env.dev.example .env.dev   # optional; defaults work out of the box
+#   make dev-up                    # starts isolated Postgres + Nextcloud
+#   make dev-shell                 # optional isolated Rust + Valgrind container
+#   make dev-reset                 # tears down containers AND wipes all volumes
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${VEIL_PG_SUPERUSER_PASSWORD:-veil_dev_pg_super}
+      POSTGRES_DB: postgres
+      VEIL_DB_USER: ${VEIL_DB_USER:-veil}
+      VEIL_DB_PASSWORD: ${VEIL_DB_PASSWORD:-veil_dev_db_pass}
+      VEIL_DB_NAME: ${VEIL_DB_NAME:-veil}
+      VEIL_TEST_DB_NAME: ${VEIL_TEST_DB_NAME:-veil_test}
+      NEXTCLOUD_DB_USER: ${NEXTCLOUD_DB_USER:-nextcloud}
+      NEXTCLOUD_DB_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:-veil_dev_nc_db_pass}
+      NEXTCLOUD_DB_NAME: ${NEXTCLOUD_DB_NAME:-nextcloud}
+    ports:
+      - "127.0.0.1:${VEIL_PG_PORT:-54329}:5432"
+    volumes:
+      - veil_pg_data:/var/lib/postgresql/data
+      - ./docker/postgres/init-databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro
+    networks:
+      - veil-dev-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${VEIL_DB_NAME:-veil}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+  nextcloud:
+    image: nextcloud:30-apache
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${NEXTCLOUD_DB_NAME:-nextcloud}
+      POSTGRES_USER: ${NEXTCLOUD_DB_USER:-nextcloud}
+      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:-veil_dev_nc_db_pass}
+      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER:-veil_admin}
+      NEXTCLOUD_ADMIN_PASSWORD: ${NEXTCLOUD_ADMIN_PASSWORD:-veil_dev_admin_pass}
+      NEXTCLOUD_DEV_USER: ${NEXTCLOUD_DEV_USER:-veil_dev}
+      NEXTCLOUD_DEV_PASSWORD: ${NEXTCLOUD_DEV_PASSWORD:-veil_dev_user_pass}
+      NEXTCLOUD_TRUSTED_DOMAINS: "localhost 127.0.0.1 nextcloud"
+    ports:
+      - "127.0.0.1:${VEIL_NEXTCLOUD_PORT:-8088}:80"
+    volumes:
+      - veil_nextcloud_html:/var/www/html
+      - veil_nextcloud_data:/var/www/html/data
+      - ./docker/nextcloud/post-installation.sh:/docker-entrypoint-hooks.d/post-installation/10-veil-setup.sh:ro
+    networks:
+      - veil-dev-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost/status.php | grep -q '\"installed\":true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  dev:
+    profiles: ["dev"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dev
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nextcloud:
+        condition: service_healthy
+    environment:
+      VEIL_SERVER_BIND: 0.0.0.0:8443
+      VEIL_SERVER_URL: http://127.0.0.1:8443
+      DATABASE_URL: postgres://${VEIL_DB_USER:-veil}:${VEIL_DB_PASSWORD:-veil_dev_db_pass}@postgres:5432/${VEIL_DB_NAME:-veil}
+      VEIL_TEST_DATABASE_URL: postgres://${VEIL_DB_USER:-veil}:${VEIL_DB_PASSWORD:-veil_dev_db_pass}@postgres:5432/${VEIL_TEST_DB_NAME:-veil_test}
+      VEIL_NEXTCLOUD_URL: http://nextcloud
+      VEIL_NEXTCLOUD_WEBDAV_URL: http://nextcloud/remote.php/dav/files/${NEXTCLOUD_DEV_USER:-veil_dev}/Veil
+      VEIL_NEXTCLOUD_USER: ${NEXTCLOUD_DEV_USER:-veil_dev}
+      VEIL_NEXTCLOUD_PASSWORD: ${NEXTCLOUD_DEV_PASSWORD:-veil_dev_user_pass}
+      VEIL_NEXTCLOUD_SYNC_DIR: /workspace/.dev-data/nextcloud-sync
+      CARGO_TARGET_DIR: /cargo-target
+    volumes:
+      - .:/workspace
+      - veil_cargo_registry:/usr/local/cargo/registry
+      - veil_cargo_git:/usr/local/cargo/git
+      - veil_target_cache:/cargo-target
+    networks:
+      - veil-dev-net
+    command: ["bash"]
+
+networks:
+  veil-dev-net:
+    driver: bridge
+
+volumes:
+  veil_pg_data:
+  veil_nextcloud_html:
+  veil_nextcloud_data:
+  veil_cargo_registry:
+  veil_cargo_git:
+  veil_target_cache:

@@ -1,0 +1,17 @@
+[package]
+name = "veil-cli"
+description = "Phase 1 standalone Rust CLI for Veil authentication, TOTP MFA, client-side encryption, and blind storage sync."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+veil-core.workspace = true
+veil-crypto.workspace = true
+veil-storage.workspace = true
+
+[lints]
+workspace = true

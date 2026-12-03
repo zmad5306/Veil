@@ -1,0 +1,23 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# Isolated local dev environment secrets & runtime scratch data
+.env
+.env.dev
+.env.local
+.env.*.local
+/.dev-data/
+
+# Editor / IDE files
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*~
+
+# OS artifacts
+.DS_Store
+Thumbs.db
