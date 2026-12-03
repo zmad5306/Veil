@@ -43,7 +43,7 @@ mod tests {
         let status = HealthStatus::new(true);
         assert_eq!(status.service, "veil-server");
         assert!(status.ready);
-        assert_ne!(status.version, "");
+        assert!(!status.version.is_empty());
         assert!(!status.tls_configured);
     }
 }

@@ -1,6 +1,9 @@
 //! Async Axum HTTP router, protocol-level authentication & TOTP step-up
 //! middleware, and secret-safe request/response handlers.
 
+// Axum extractors (`State`, `Extension`, `Json`, `Path`, `HeaderMap`) must be taken by value.
+#![allow(clippy::needless_pass_by_value)]
+
 use core::fmt;
 use std::sync::Arc;
 use std::time::Duration;

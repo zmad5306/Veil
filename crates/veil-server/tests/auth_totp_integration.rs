@@ -521,7 +521,7 @@ async fn totp_enrollment_step_up_middleware_replay_rejection_and_rate_limiting()
 async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_key_access() {
     let srv = TestServer::spawn().await;
 
-    let _admin = srv
+    let _ = srv
         .bootstrap_admin("admin@veil.test", "AdminSuperSecretPass!1")
         .await;
     let (admin_status, admin_login) = srv.login("admin@veil.test", "AdminSuperSecretPass!1").await;

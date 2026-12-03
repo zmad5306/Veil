@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, TimeZone as _, Utc};
+use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use sqlx::{PgPool, Row as _};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -701,11 +701,10 @@ fn apply_rate_limit_failure(
         };
     }
 
-    let window_duration = Duration::seconds(window_secs);
-    let reset_window = match record.window_started_at {
-        Some(started) => now - started >= window_duration,
-        None => true,
-    };
+    let window_duration = TimeDelta::seconds(window_secs);
+    let reset_window = record
+        .window_started_at
+        .is_none_or(|started| now - started >= window_duration);
 
     if reset_window {
         record.window_started_at = Some(now);

@@ -289,37 +289,35 @@ fn parse_hex_key32(name: &str, raw: &str) -> Result<SecretBytes32, CoreError> {
 }
 
 fn parse_positive_i64(name: &str, raw: Option<String>, default: i64) -> Result<i64, CoreError> {
-    match raw.filter(|v| !v.trim().is_empty()) {
-        None => Ok(default),
-        Some(value) => {
-            let parsed = value.trim().parse::<i64>().map_err(|err| {
-                CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}"))
-            })?;
-            if parsed <= 0 {
-                return Err(CoreError::InvalidConfig(format!(
-                    "{name} must be a positive integer"
-                )));
-            }
-            Ok(parsed)
-        }
+    let Some(value) = raw.filter(|v| !v.trim().is_empty()) else {
+        return Ok(default);
+    };
+    let parsed = value
+        .trim()
+        .parse::<i64>()
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))?;
+    if parsed <= 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must be a positive integer"
+        )));
     }
+    Ok(parsed)
 }
 
 fn parse_positive_u32(name: &str, raw: Option<String>, default: u32) -> Result<u32, CoreError> {
-    match raw.filter(|v| !v.trim().is_empty()) {
-        None => Ok(default),
-        Some(value) => {
-            let parsed = value.trim().parse::<u32>().map_err(|err| {
-                CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}"))
-            })?;
-            if parsed == 0 {
-                return Err(CoreError::InvalidConfig(format!(
-                    "{name} must be a positive integer"
-                )));
-            }
-            Ok(parsed)
-        }
+    let Some(value) = raw.filter(|v| !v.trim().is_empty()) else {
+        return Ok(default);
+    };
+    let parsed = value
+        .trim()
+        .parse::<u32>()
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))?;
+    if parsed == 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must be a positive integer"
+        )));
     }
+    Ok(parsed)
 }
 
 impl fmt::Debug for ServerConfig {

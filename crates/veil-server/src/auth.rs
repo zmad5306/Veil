@@ -9,7 +9,7 @@ use argon2::password_hash::rand_core::OsRng as ArgonOsRng;
 use argon2::{
     Algorithm, Argon2, Params, PasswordHash, PasswordHasher as _, PasswordVerifier as _, Version,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use veil_core::UserId;
@@ -24,7 +24,7 @@ use crate::store::{
 /// Minimum allowed plaintext password length.
 pub const MIN_PASSWORD_LEN: usize = 12;
 
-/// Maximum allowed plaintext password length (prevents DoS on Argon2id).
+/// Maximum allowed plaintext password length (prevents denial-of-service on Argon2id).
 pub const MAX_PASSWORD_LEN: usize = 256;
 
 /// Account lifecycle state managed by the Orchestration Server.
@@ -322,8 +322,8 @@ impl AuthService {
         let now = self.clock.now();
         let access_token = generate_opaque_token();
         let refresh_token = generate_opaque_token();
-        let access_expires_at = now + Duration::seconds(self.config.access_token_ttl_secs);
-        let refresh_expires_at = now + Duration::seconds(self.config.refresh_token_ttl_secs);
+        let access_expires_at = now + TimeDelta::seconds(self.config.access_token_ttl_secs);
+        let refresh_expires_at = now + TimeDelta::seconds(self.config.refresh_token_ttl_secs);
         let session_id = Uuid::new_v4();
 
         let session = SessionRecord {
@@ -449,8 +449,8 @@ impl AuthService {
 
         let new_access_token = generate_opaque_token();
         let new_refresh_token = generate_opaque_token();
-        let new_access_expires_at = now + Duration::seconds(self.config.access_token_ttl_secs);
-        let new_refresh_expires_at = now + Duration::seconds(self.config.refresh_token_ttl_secs);
+        let new_access_expires_at = now + TimeDelta::seconds(self.config.access_token_ttl_secs);
+        let new_refresh_expires_at = now + TimeDelta::seconds(self.config.refresh_token_ttl_secs);
 
         self.store
             .rotate_session_tokens(SessionRotation {
@@ -642,10 +642,10 @@ pub fn hash_password_argon2id(password: &str, cfg: Argon2Config) -> Result<Strin
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let salt = SaltString::generate(&mut ArgonOsRng);
 
-    argon2
+    let hash = argon2
         .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|err| ServerError::Internal(format!("Argon2id hashing failed: {err}")))
+        .map_err(|err| ServerError::Internal(format!("Argon2id hashing failed: {err}")))?;
+    Ok(hash.to_string())
 }
 
 /// Verifies a plaintext password against a stored PHC-formatted Argon2id hash.

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use aes_gcm::aead::{Aead as _, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use hkdf::Hkdf;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
@@ -105,12 +105,12 @@ impl TotpSeedCipher {
             .map_err(|_| ServerError::Internal("failed to initialize AES-256-GCM".to_owned()))?;
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let aad = seed_aad(user_id);
 
         let ciphertext = cipher
             .encrypt(
-                nonce,
+                &nonce,
                 Payload {
                     msg: raw_seed,
                     aad: aad.as_bytes(),
@@ -134,12 +134,12 @@ impl TotpSeedCipher {
     ) -> Result<Zeroizing<Vec<u8>>, ServerError> {
         let cipher = Aes256Gcm::new_from_slice(self.subkey.as_slice())
             .map_err(|_| ServerError::Internal("failed to initialize AES-256-GCM".to_owned()))?;
-        let nonce = Nonce::from_slice(&encrypted.nonce);
+        let nonce = Nonce::from(encrypted.nonce);
         let aad = seed_aad(user_id);
 
         let plaintext = cipher
             .decrypt(
-                nonce,
+                &nonce,
                 Payload {
                     msg: encrypted.ciphertext.as_slice(),
                     aad: aad.as_bytes(),
@@ -534,7 +534,7 @@ impl TotpService {
         now: DateTime<Utc>,
     ) -> Result<StepUpAssertionResponse, ServerError> {
         let step_up_token = generate_opaque_token();
-        let expires_at = now + Duration::seconds(self.config.step_up_ttl_secs);
+        let expires_at = now + TimeDelta::seconds(self.config.step_up_ttl_secs);
         let assertion = StepUpRecord {
             assertion_id: Uuid::new_v4(),
             session_id,
@@ -691,7 +691,7 @@ mod tests {
             TotpVerification::Rejected
         );
         // Even 30 seconds later (when step0 is within -1 skew), step0 must still be rejected.
-        let t1 = t0 + Duration::seconds(30);
+        let t1 = t0 + TimeDelta::seconds(30);
         assert_eq!(
             verify_totp_code(raw_seed, "Veil", "alice", &code0, t1, Some(step0)).unwrap(),
             TotpVerification::Rejected
