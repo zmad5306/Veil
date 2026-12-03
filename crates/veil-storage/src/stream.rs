@@ -129,11 +129,32 @@ impl BlobStream {
 
     /// Consumes the stream and collects all ciphertext bytes into a single buffer.
     ///
-    /// Fails immediately if any chunk yields a [`StorageError`].
+    /// Fails immediately if any chunk yields a [`StorageError`]. For untrusted
+    /// storage backends, prefer [`Self::collect_bounded`] to cap memory growth.
     pub async fn collect_all(mut self) -> Result<Vec<u8>, StorageError> {
         let mut buffer = Vec::new();
         while let Some(chunk) = self.next_chunk().await {
             buffer.extend_from_slice(&chunk?);
+        }
+        Ok(buffer)
+    }
+
+    /// Consumes the stream into a contiguous ciphertext buffer, aborting immediately
+    /// with [`StorageError::StreamError`] if incoming chunks would exceed `max_bytes`.
+    ///
+    /// Provides defense-in-depth against compromised or corrupted storage backends
+    /// streaming unbounded payloads.
+    pub async fn collect_bounded(mut self, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
+        let mut buffer = Vec::new();
+        while let Some(chunk) = self.next_chunk().await {
+            let chunk = chunk?;
+            let remaining = max_bytes.saturating_sub(buffer.len());
+            if chunk.len() > remaining {
+                return Err(StorageError::StreamError(format!(
+                    "opaque byte stream exceeded maximum allowed size of {max_bytes} byte(s)"
+                )));
+            }
+            buffer.extend_from_slice(&chunk);
         }
         Ok(buffer)
     }
@@ -231,5 +252,30 @@ mod tests {
             err,
             StorageError::StreamError("connection reset".to_owned())
         );
+    }
+
+    #[test]
+    fn blob_stream_collect_bounded_enforces_exact_byte_cap() {
+        // Exact boundary succeeds.
+        let exact = BlobStream::from_bytes_chunked(b"0123456789", 4);
+        assert_eq!(
+            poll_ready(exact.collect_bounded(10)).unwrap(),
+            b"0123456789"
+        );
+
+        // One byte over cap fails immediately with StreamError.
+        let over = BlobStream::from_bytes_chunked(b"0123456789", 4);
+        let err = poll_ready(over.collect_bounded(9)).unwrap_err();
+        assert!(matches!(err, StorageError::StreamError(msg) if msg.contains("9 byte(s)")));
+
+        // Zero cap allows empty stream and rejects any non-empty chunk.
+        assert_eq!(
+            poll_ready(BlobStream::empty().collect_bounded(0)).unwrap(),
+            Vec::<u8>::new()
+        );
+        assert!(matches!(
+            poll_ready(BlobStream::from_bytes(b"x".to_vec()).collect_bounded(0)),
+            Err(StorageError::StreamError(_))
+        ));
     }
 }

@@ -272,6 +272,17 @@ impl BlobObject {
         let bytes = self.stream.collect_all().await?;
         Ok((bytes, self.metadata))
     }
+
+    /// Consumes the stream into a contiguous ciphertext buffer alongside its metadata,
+    /// aborting immediately with [`StorageError::StreamError`] if the payload exceeds
+    /// `max_bytes` bytes.
+    pub async fn into_bytes_bounded(
+        self,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, BlobMetadata), StorageError> {
+        let bytes = self.stream.collect_bounded(max_bytes).await?;
+        Ok((bytes, self.metadata))
+    }
 }
 
 /// Asynchronous blind storage backend trait for opaque encrypted blobs.

@@ -466,6 +466,25 @@ impl InMemoryBlobStore {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| StorageError::NotFound(id.as_str().to_owned()))?;
+
+            if let Some(ref conflict_id) = conflicting_blob_id {
+                if conflict_id == id {
+                    return Err(StorageError::InvalidBlobId(format!(
+                        "{} (conflicting_blob_id must differ from target blob id)",
+                        conflict_id.as_str()
+                    )));
+                }
+                if let Some(existing_conflict) = state.entries.get(conflict_id) {
+                    return Err(StorageError::Conflict {
+                        blob_id: conflict_id.as_str().to_owned(),
+                        expected: None,
+                        actual: Some(
+                            VersionToken::from_revision(existing_conflict.revision).into_inner(),
+                        ),
+                    });
+                }
+            }
+
             let local_version = VersionToken::from_revision(local_entry.revision);
 
             let remote_revision = state.next_revision_for(id);
@@ -562,6 +581,11 @@ impl StorageBackend for InMemoryBlobStore {
         Box::pin(async move {
             self.check_fault_or_offline("get_blob")?;
             let state = self.read_state_infallible();
+            if state.offline {
+                return Err(StorageError::Offline(
+                    "cannot execute `get_blob` while backend is offline".to_owned(),
+                ));
+            }
             let entry = state
                 .entries
                 .get(id)
@@ -606,9 +630,11 @@ impl StorageBackend for InMemoryBlobStore {
                     verify_write_condition(id, existing_version.as_ref(), &condition)
                 {
                     if state.auto_sync_events {
-                        state
-                            .blob_sync_states
-                            .insert(id.clone(), SyncState::Conflict);
+                        if existing_version.is_some() {
+                            state
+                                .blob_sync_states
+                                .insert(id.clone(), SyncState::Conflict);
+                        }
                         let ts = state.tick_clock();
                         let expected_tok = match condition {
                             WriteCondition::IfMatch(tok) => Some(tok),
@@ -677,11 +703,17 @@ impl StorageBackend for InMemoryBlobStore {
         expected_version: Option<&'a VersionToken>,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
-            self.check_fault_or_offline("delete_blob")?;
-
             let mut wakers_to_notify = Vec::new();
             let result = {
                 let mut state = self.write_state_infallible();
+                if let Some(fault) = state.take_fault() {
+                    return Err(fault);
+                }
+                if state.offline {
+                    return Err(StorageError::Offline(
+                        "cannot execute `delete_blob` while backend is offline".to_owned(),
+                    ));
+                }
                 let Some(existing) = state.entries.get(id) else {
                     return Err(StorageError::NotFound(id.as_str().to_owned()));
                 };
@@ -750,6 +782,11 @@ impl StorageBackend for InMemoryBlobStore {
         Box::pin(async move {
             self.check_fault_or_offline("list_blobs")?;
             let state = self.read_state_infallible();
+            if state.offline {
+                return Err(StorageError::Offline(
+                    "cannot execute `list_blobs` while backend is offline".to_owned(),
+                ));
+            }
             Ok(state
                 .entries
                 .iter()
@@ -1087,6 +1124,113 @@ mod tests {
             assert_eq!(store.current_sync_state(), SyncState::Synced);
             assert_eq!(watcher.next_event().await.unwrap().unwrap(), online_evt);
             assert_eq!(store.list_blobs().await.unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn simulate_conflict_rejects_colliding_conflict_ids_without_mutating_state() {
+        block_on(async {
+            let store = InMemoryBlobStore::new();
+            let id = BlobId::new("target_blob").unwrap();
+            let existing_other = BlobId::new("unrelated_existing_blob").unwrap();
+
+            let target_v1 = store
+                .put_blob_atomic(
+                    &id,
+                    BlobStream::from_bytes(b"target-original".to_vec()),
+                    WriteCondition::IfNotExists,
+                )
+                .await
+                .unwrap();
+            let other_v1 = store
+                .put_blob_atomic(
+                    &existing_other,
+                    BlobStream::from_bytes(b"other-original".to_vec()),
+                    WriteCondition::IfNotExists,
+                )
+                .await
+                .unwrap();
+
+            let mut watcher = store.watch_sync_state().await.unwrap();
+            let clock_before = store.now_ms();
+
+            // 1. conflicting_blob_id == Some(id) must be rejected with InvalidBlobId.
+            let same_id_err = store
+                .simulate_conflict(&id, b"remote-overwrite".to_vec(), Some(id.clone()))
+                .unwrap_err();
+            assert!(matches!(same_id_err, StorageError::InvalidBlobId(_)));
+
+            // 2. conflicting_blob_id matching an existing unrelated blob must fail with Conflict.
+            let existing_id_err = store
+                .simulate_conflict(
+                    &id,
+                    b"remote-overwrite".to_vec(),
+                    Some(existing_other.clone()),
+                )
+                .unwrap_err();
+            assert_eq!(
+                existing_id_err,
+                StorageError::Conflict {
+                    blob_id: existing_other.as_str().to_owned(),
+                    expected: None,
+                    actual: Some(other_v1.version.as_str().to_owned()),
+                }
+            );
+
+            // Neither rejected call may have mutated entries, revisions, clock, sync state, or watchers.
+            assert_eq!(store.now_ms(), clock_before);
+            assert_eq!(store.blob_sync_state(&id), Some(SyncState::Synced));
+            assert_eq!(
+                store.blob_sync_state(&existing_other),
+                Some(SyncState::Synced)
+            );
+            assert!(watcher.try_next_event().is_none());
+
+            let (target_bytes, target_meta) = store
+                .get_blob(&id)
+                .await
+                .unwrap()
+                .into_bytes()
+                .await
+                .unwrap();
+            assert_eq!(target_bytes, b"target-original");
+            assert_eq!(target_meta, target_v1);
+
+            let (other_bytes, other_meta) = store
+                .get_blob(&existing_other)
+                .await
+                .unwrap()
+                .into_bytes()
+                .await
+                .unwrap();
+            assert_eq!(other_bytes, b"other-original");
+            assert_eq!(other_meta, other_v1);
+        });
+    }
+
+    #[test]
+    fn if_match_failure_on_absent_blob_does_not_insert_phantom_sync_state() {
+        block_on(async {
+            let store = InMemoryBlobStore::new();
+            let mut watcher = store.watch_sync_state().await.unwrap();
+            let missing_id = BlobId::new("never_created_blob").unwrap();
+
+            let err = store
+                .put_blob_atomic(
+                    &missing_id,
+                    BlobStream::from_bytes(b"orphan-write".to_vec()),
+                    WriteCondition::IfMatch(VersionToken::from_revision(1)),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.is_conflict());
+
+            // Conflict event is still emitted for observers, but no phantom entry exists in blob_sync_states.
+            let evt = watcher.next_event().await.unwrap().unwrap();
+            assert_eq!(evt.blob_id, Some(missing_id.clone()));
+            assert_eq!(evt.state, SyncState::Conflict);
+            assert_eq!(store.blob_sync_state(&missing_id), None);
+            assert!(store.is_empty());
         });
     }
 }

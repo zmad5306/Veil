@@ -579,3 +579,123 @@ fn fault_injection_offline_recovery_and_manual_clock_control() {
         assert_eq!(store.list_blobs().await.unwrap(), Vec::new());
     });
 }
+
+#[test]
+fn bounded_blob_object_read_aborts_when_stream_exceeds_limit() {
+    block_on(async {
+        let store = InMemoryBlobStore::with_read_chunk_size(8);
+        let id = BlobId::new("bounded_blob_01").unwrap();
+        let payload: Vec<u8> = (0_u8..32).collect();
+
+        store
+            .put_blob_atomic(
+                &id,
+                BlobStream::from_bytes(payload.clone()),
+                WriteCondition::if_not_exists(),
+            )
+            .await
+            .unwrap();
+
+        // Exact limit succeeds and preserves metadata.
+        let (bytes, meta) = store
+            .get_blob(&id)
+            .await
+            .unwrap()
+            .into_bytes_bounded(32)
+            .await
+            .unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(meta.size_bytes, 32);
+
+        // One byte smaller aborts immediately with StreamError.
+        let err = store
+            .get_blob(&id)
+            .await
+            .unwrap()
+            .into_bytes_bounded(31)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::StreamError(msg) if msg.contains("31")));
+    });
+}
+
+#[test]
+fn concurrent_offline_toggle_enforces_consistent_read_and_list_errors() {
+    let store = InMemoryBlobStore::new();
+    let id = BlobId::new("offline_race_blob").unwrap();
+
+    block_on(async {
+        store
+            .put_blob_atomic(
+                &id,
+                BlobStream::from_bytes(b"stable-ciphertext".to_vec()),
+                WriteCondition::if_not_exists(),
+            )
+            .await
+            .unwrap();
+    });
+
+    // While strictly offline, all four CRUD operations must reject with StorageError::Offline.
+    store.set_offline(true);
+    block_on(async {
+        assert!(matches!(
+            store.get_blob(&id).await,
+            Err(StorageError::Offline(_))
+        ));
+        assert!(matches!(
+            store.list_blobs().await,
+            Err(StorageError::Offline(_))
+        ));
+        assert!(matches!(
+            store
+                .put_blob_atomic(
+                    &id,
+                    BlobStream::from_bytes(b"x".to_vec()),
+                    WriteCondition::any()
+                )
+                .await,
+            Err(StorageError::Offline(_))
+        ));
+        assert!(matches!(
+            store.delete_blob(&id, None).await,
+            Err(StorageError::Offline(_))
+        ));
+    });
+
+    // Concurrent online/offline toggling alongside get_blob and list_blobs yields only valid outcomes.
+    let toggler_store = store.clone();
+    let reader_store = store.clone();
+    let reader_id = id.clone();
+
+    let toggler = thread::spawn(move || {
+        for i in 0..100 {
+            toggler_store.set_offline(i % 2 == 0);
+        }
+        toggler_store.set_offline(false);
+    });
+
+    let reader = thread::spawn(move || {
+        block_on(async move {
+            for _ in 0..100 {
+                match reader_store.get_blob(&reader_id).await {
+                    Ok(obj) => {
+                        let (bytes, _) = obj.into_bytes_bounded(64).await.unwrap();
+                        assert_eq!(bytes, b"stable-ciphertext");
+                    }
+                    Err(StorageError::Offline(_)) => {}
+                    Err(other) => panic!("unexpected error during concurrent get_blob: {other}"),
+                }
+
+                match reader_store.list_blobs().await {
+                    Ok(list) => assert_eq!(list.len(), 1),
+                    Err(StorageError::Offline(_)) => {}
+                    Err(other) => panic!("unexpected error during concurrent list_blobs: {other}"),
+                }
+            }
+        });
+    });
+
+    toggler.join().unwrap();
+    reader.join().unwrap();
+    assert!(!store.is_offline());
+}
