@@ -6,7 +6,13 @@
 //! - Monotonic time-step replay rejection & brute-force rate limiting
 //! - Zero-leakage log audit proving no passwords, TOTP seeds, or session secrets are logged
 
-#![allow(clippy::too_many_lines)]
+// Match clippy.toml's test policy for helper methods inside integration test crates.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
