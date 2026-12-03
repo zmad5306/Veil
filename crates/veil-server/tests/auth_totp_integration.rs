@@ -959,8 +959,8 @@ async fn no_passwords_totp_seeds_or_session_secrets_are_ever_logged() {
         .unwrap();
 
     let all_logs = captured_logs.lock().unwrap().join("\n");
-    assert!(
-        !all_logs.is_empty(),
+    assert_ne!(
+        all_logs, "",
         "expected tracing events to be captured during audit test"
     );
     for forbidden in [

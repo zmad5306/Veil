@@ -831,13 +831,13 @@ impl PostgresIdentityStore {
             .pool
             .begin()
             .await
-            .map_err(|err| map_sqlx_err("begin migration tx", err))?;
+            .map_err(|err| map_sqlx_err("begin migration tx", &err))?;
 
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(MIGRATION_ADVISORY_LOCK_KEY)
             .execute(&mut *tx)
             .await
-            .map_err(|err| map_sqlx_err("acquire migration advisory lock", err))?;
+            .map_err(|err| map_sqlx_err("acquire migration advisory lock", &err))?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS _veil_schema_migrations (\
@@ -848,7 +848,7 @@ impl PostgresIdentityStore {
         )
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("create _veil_schema_migrations", err))?;
+        .map_err(|err| map_sqlx_err("create _veil_schema_migrations", &err))?;
 
         for &(version, name, sql) in EMBEDDED_MIGRATIONS {
             let already_applied =
@@ -856,7 +856,7 @@ impl PostgresIdentityStore {
                     .bind(version)
                     .fetch_optional(&mut *tx)
                     .await
-                    .map_err(|err| map_sqlx_err("check migration version", err))?
+                    .map_err(|err| map_sqlx_err("check migration version", &err))?
                     .is_some();
 
             if already_applied {
@@ -867,7 +867,7 @@ impl PostgresIdentityStore {
                 sqlx::query(&stmt)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|err| map_sqlx_err("execute migration statement", err))?;
+                    .map_err(|err| map_sqlx_err("execute migration statement", &err))?;
             }
 
             sqlx::query("INSERT INTO _veil_schema_migrations (version, name) VALUES ($1, $2)")
@@ -875,12 +875,12 @@ impl PostgresIdentityStore {
                 .bind(name)
                 .execute(&mut *tx)
                 .await
-                .map_err(|err| map_sqlx_err("record applied migration", err))?;
+                .map_err(|err| map_sqlx_err("record applied migration", &err))?;
         }
 
         tx.commit()
             .await
-            .map_err(|err| map_sqlx_err("commit migration tx", err))?;
+            .map_err(|err| map_sqlx_err("commit migration tx", &err))?;
 
         Ok(())
     }
@@ -907,8 +907,8 @@ fn split_sql_statements(script: &str) -> Vec<String> {
         .collect()
 }
 
-fn map_sqlx_err(context: &'static str, err: sqlx::Error) -> ServerError {
-    if let sqlx::Error::Database(db_err) = &err
+fn map_sqlx_err(context: &'static str, err: &sqlx::Error) -> ServerError {
+    if let sqlx::Error::Database(db_err) = err
         && db_err.code().as_deref() == Some("23505")
         && db_err.constraint() == Some("accounts_username_key")
     {
@@ -932,146 +932,146 @@ fn bytes_to_array<const N: usize>(
 fn parse_account_row(row: &sqlx::postgres::PgRow) -> Result<AccountRecord, ServerError> {
     let raw_user_id: String = row
         .try_get("user_id")
-        .map_err(|e| map_sqlx_err("read account.user_id", e))?;
+        .map_err(|e| map_sqlx_err("read account.user_id", &e))?;
     let user_id = UserId::new(raw_user_id)?;
     let raw_role: String = row
         .try_get("role")
-        .map_err(|e| map_sqlx_err("read account.role", e))?;
+        .map_err(|e| map_sqlx_err("read account.role", &e))?;
     let raw_status: String = row
         .try_get("status")
-        .map_err(|e| map_sqlx_err("read account.status", e))?;
+        .map_err(|e| map_sqlx_err("read account.status", &e))?;
 
     Ok(AccountRecord {
         user_id,
         username: row
             .try_get("username")
-            .map_err(|e| map_sqlx_err("read account.username", e))?,
+            .map_err(|e| map_sqlx_err("read account.username", &e))?,
         password_hash: row
             .try_get("password_hash")
-            .map_err(|e| map_sqlx_err("read account.password_hash", e))?,
+            .map_err(|e| map_sqlx_err("read account.password_hash", &e))?,
         role: AccountRole::from_db_str(&raw_role)?,
         status: AccountStatus::from_db_str(&raw_status)?,
         credentials_version: row
             .try_get("credentials_version")
-            .map_err(|e| map_sqlx_err("read account.credentials_version", e))?,
+            .map_err(|e| map_sqlx_err("read account.credentials_version", &e))?,
         created_at: row
             .try_get("created_at")
-            .map_err(|e| map_sqlx_err("read account.created_at", e))?,
+            .map_err(|e| map_sqlx_err("read account.created_at", &e))?,
         updated_at: row
             .try_get("updated_at")
-            .map_err(|e| map_sqlx_err("read account.updated_at", e))?,
+            .map_err(|e| map_sqlx_err("read account.updated_at", &e))?,
         status_changed_at: row
             .try_get("status_changed_at")
-            .map_err(|e| map_sqlx_err("read account.status_changed_at", e))?,
+            .map_err(|e| map_sqlx_err("read account.status_changed_at", &e))?,
     })
 }
 
 fn parse_session_row(row: &sqlx::postgres::PgRow) -> Result<SessionRecord, ServerError> {
     let raw_user_id: String = row
         .try_get("user_id")
-        .map_err(|e| map_sqlx_err("read session.user_id", e))?;
+        .map_err(|e| map_sqlx_err("read session.user_id", &e))?;
     let access_vec: Vec<u8> = row
         .try_get("access_token_hash")
-        .map_err(|e| map_sqlx_err("read session.access_token_hash", e))?;
+        .map_err(|e| map_sqlx_err("read session.access_token_hash", &e))?;
     let refresh_vec: Vec<u8> = row
         .try_get("refresh_token_hash")
-        .map_err(|e| map_sqlx_err("read session.refresh_token_hash", e))?;
+        .map_err(|e| map_sqlx_err("read session.refresh_token_hash", &e))?;
 
     Ok(SessionRecord {
         session_id: row
             .try_get("session_id")
-            .map_err(|e| map_sqlx_err("read session.session_id", e))?,
+            .map_err(|e| map_sqlx_err("read session.session_id", &e))?,
         user_id: UserId::new(raw_user_id)?,
         access_token_hash: bytes_to_array(&access_vec, "access_token_hash")?,
         refresh_token_hash: bytes_to_array(&refresh_vec, "refresh_token_hash")?,
         access_expires_at: row
             .try_get("access_expires_at")
-            .map_err(|e| map_sqlx_err("read session.access_expires_at", e))?,
+            .map_err(|e| map_sqlx_err("read session.access_expires_at", &e))?,
         refresh_expires_at: row
             .try_get("refresh_expires_at")
-            .map_err(|e| map_sqlx_err("read session.refresh_expires_at", e))?,
+            .map_err(|e| map_sqlx_err("read session.refresh_expires_at", &e))?,
         revoked_at: row
             .try_get("revoked_at")
-            .map_err(|e| map_sqlx_err("read session.revoked_at", e))?,
+            .map_err(|e| map_sqlx_err("read session.revoked_at", &e))?,
         created_at: row
             .try_get("created_at")
-            .map_err(|e| map_sqlx_err("read session.created_at", e))?,
+            .map_err(|e| map_sqlx_err("read session.created_at", &e))?,
         last_refreshed_at: row
             .try_get("last_refreshed_at")
-            .map_err(|e| map_sqlx_err("read session.last_refreshed_at", e))?,
+            .map_err(|e| map_sqlx_err("read session.last_refreshed_at", &e))?,
     })
 }
 
 fn parse_totp_row(row: &sqlx::postgres::PgRow) -> Result<TotpEnrollmentRecord, ServerError> {
     let raw_user_id: String = row
         .try_get("user_id")
-        .map_err(|e| map_sqlx_err("read totp.user_id", e))?;
+        .map_err(|e| map_sqlx_err("read totp.user_id", &e))?;
     let nonce_vec: Vec<u8> = row
         .try_get("seed_nonce")
-        .map_err(|e| map_sqlx_err("read totp.seed_nonce", e))?;
+        .map_err(|e| map_sqlx_err("read totp.seed_nonce", &e))?;
 
     Ok(TotpEnrollmentRecord {
         user_id: UserId::new(raw_user_id)?,
         encrypted_seed: row
             .try_get("encrypted_seed")
-            .map_err(|e| map_sqlx_err("read totp.encrypted_seed", e))?,
+            .map_err(|e| map_sqlx_err("read totp.encrypted_seed", &e))?,
         seed_nonce: bytes_to_array(&nonce_vec, "seed_nonce")?,
         key_version: row
             .try_get("key_version")
-            .map_err(|e| map_sqlx_err("read totp.key_version", e))?,
+            .map_err(|e| map_sqlx_err("read totp.key_version", &e))?,
         confirmed: row
             .try_get("confirmed")
-            .map_err(|e| map_sqlx_err("read totp.confirmed", e))?,
+            .map_err(|e| map_sqlx_err("read totp.confirmed", &e))?,
         last_used_time_step: row
             .try_get("last_used_time_step")
-            .map_err(|e| map_sqlx_err("read totp.last_used_time_step", e))?,
+            .map_err(|e| map_sqlx_err("read totp.last_used_time_step", &e))?,
         failed_attempts: row
             .try_get("failed_attempts")
-            .map_err(|e| map_sqlx_err("read totp.failed_attempts", e))?,
+            .map_err(|e| map_sqlx_err("read totp.failed_attempts", &e))?,
         window_started_at: row
             .try_get("window_started_at")
-            .map_err(|e| map_sqlx_err("read totp.window_started_at", e))?,
+            .map_err(|e| map_sqlx_err("read totp.window_started_at", &e))?,
         locked_until: row
             .try_get("locked_until")
-            .map_err(|e| map_sqlx_err("read totp.locked_until", e))?,
+            .map_err(|e| map_sqlx_err("read totp.locked_until", &e))?,
         created_at: row
             .try_get("created_at")
-            .map_err(|e| map_sqlx_err("read totp.created_at", e))?,
+            .map_err(|e| map_sqlx_err("read totp.created_at", &e))?,
         confirmed_at: row
             .try_get("confirmed_at")
-            .map_err(|e| map_sqlx_err("read totp.confirmed_at", e))?,
+            .map_err(|e| map_sqlx_err("read totp.confirmed_at", &e))?,
     })
 }
 
 fn parse_step_up_row(row: &sqlx::postgres::PgRow) -> Result<StepUpRecord, ServerError> {
     let raw_user_id: String = row
         .try_get("user_id")
-        .map_err(|e| map_sqlx_err("read step_up.user_id", e))?;
+        .map_err(|e| map_sqlx_err("read step_up.user_id", &e))?;
     let hash_vec: Vec<u8> = row
         .try_get("token_hash")
-        .map_err(|e| map_sqlx_err("read step_up.token_hash", e))?;
+        .map_err(|e| map_sqlx_err("read step_up.token_hash", &e))?;
 
     Ok(StepUpRecord {
         assertion_id: row
             .try_get("assertion_id")
-            .map_err(|e| map_sqlx_err("read step_up.assertion_id", e))?,
+            .map_err(|e| map_sqlx_err("read step_up.assertion_id", &e))?,
         session_id: row
             .try_get("session_id")
-            .map_err(|e| map_sqlx_err("read step_up.session_id", e))?,
+            .map_err(|e| map_sqlx_err("read step_up.session_id", &e))?,
         user_id: UserId::new(raw_user_id)?,
         token_hash: bytes_to_array(&hash_vec, "token_hash")?,
         verified_time_step: row
             .try_get("verified_time_step")
-            .map_err(|e| map_sqlx_err("read step_up.verified_time_step", e))?,
+            .map_err(|e| map_sqlx_err("read step_up.verified_time_step", &e))?,
         issued_at: row
             .try_get("issued_at")
-            .map_err(|e| map_sqlx_err("read step_up.issued_at", e))?,
+            .map_err(|e| map_sqlx_err("read step_up.issued_at", &e))?,
         expires_at: row
             .try_get("expires_at")
-            .map_err(|e| map_sqlx_err("read step_up.expires_at", e))?,
+            .map_err(|e| map_sqlx_err("read step_up.expires_at", &e))?,
         revoked_at: row
             .try_get("revoked_at")
-            .map_err(|e| map_sqlx_err("read step_up.revoked_at", e))?,
+            .map_err(|e| map_sqlx_err("read step_up.revoked_at", &e))?,
     })
 }
 
@@ -1094,7 +1094,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(account.status_changed_at)
         .execute(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("create_account", err))?;
+        .map_err(|err| map_sqlx_err("create_account", &err))?;
         Ok(())
     }
 
@@ -1103,18 +1103,18 @@ impl IdentityStore for PostgresIdentityStore {
             .pool
             .begin()
             .await
-            .map_err(|err| map_sqlx_err("begin create_initial_admin tx", err))?;
+            .map_err(|err| map_sqlx_err("begin create_initial_admin tx", &err))?;
 
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(ADMIN_BOOTSTRAP_ADVISORY_LOCK_KEY)
             .execute(&mut *tx)
             .await
-            .map_err(|err| map_sqlx_err("acquire admin bootstrap advisory lock", err))?;
+            .map_err(|err| map_sqlx_err("acquire admin bootstrap advisory lock", &err))?;
 
         let admin_exists = sqlx::query("SELECT 1 FROM accounts WHERE role = 'admin' LIMIT 1")
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|err| map_sqlx_err("check existing admin", err))?
+            .map_err(|err| map_sqlx_err("check existing admin", &err))?
             .is_some();
 
         if admin_exists {
@@ -1140,11 +1140,11 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(account.status_changed_at)
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("create_initial_admin", err))?;
+        .map_err(|err| map_sqlx_err("create_initial_admin", &err))?;
 
         tx.commit()
             .await
-            .map_err(|err| map_sqlx_err("commit create_initial_admin tx", err))?;
+            .map_err(|err| map_sqlx_err("commit create_initial_admin tx", &err))?;
         Ok(())
     }
 
@@ -1160,7 +1160,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(username)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("find_account_by_username", err))?;
+        .map_err(|err| map_sqlx_err("find_account_by_username", &err))?;
 
         row.as_ref().map(parse_account_row).transpose()
     }
@@ -1177,7 +1177,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(user_id.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("find_account_by_id", err))?;
+        .map_err(|err| map_sqlx_err("find_account_by_id", &err))?;
 
         row.as_ref().map(parse_account_row).transpose()
     }
@@ -1193,7 +1193,7 @@ impl IdentityStore for PostgresIdentityStore {
             .pool
             .begin()
             .await
-            .map_err(|err| map_sqlx_err("begin rotate_password_hash tx", err))?;
+            .map_err(|err| map_sqlx_err("begin rotate_password_hash tx", &err))?;
 
         let row = sqlx::query(
             "UPDATE accounts \
@@ -1206,12 +1206,12 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(now)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("update password_hash", err))?
+        .map_err(|err| map_sqlx_err("update password_hash", &err))?
         .ok_or_else(|| ServerError::NotFound("account not found".to_owned()))?;
 
         let version: i64 = row
             .try_get("credentials_version")
-            .map_err(|err| map_sqlx_err("read credentials_version", err))?;
+            .map_err(|err| map_sqlx_err("read credentials_version", &err))?;
 
         let revoked_sessions = sqlx::query(
             "UPDATE sessions SET revoked_at = $3 \
@@ -1222,7 +1222,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("revoke other sessions", err))?
+        .map_err(|err| map_sqlx_err("revoke other sessions", &err))?
         .rows_affected();
 
         sqlx::query(
@@ -1234,11 +1234,11 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("revoke other step_up_assertions", err))?;
+        .map_err(|err| map_sqlx_err("revoke other step_up_assertions", &err))?;
 
         tx.commit()
             .await
-            .map_err(|err| map_sqlx_err("commit rotate_password_hash tx", err))?;
+            .map_err(|err| map_sqlx_err("commit rotate_password_hash tx", &err))?;
 
         Ok((version, revoked_sessions))
     }
@@ -1253,18 +1253,18 @@ impl IdentityStore for PostgresIdentityStore {
             .pool
             .begin()
             .await
-            .map_err(|err| map_sqlx_err("begin set_account_status tx", err))?;
+            .map_err(|err| map_sqlx_err("begin set_account_status tx", &err))?;
 
         let existing = sqlx::query("SELECT status FROM accounts WHERE user_id = $1 FOR UPDATE")
             .bind(user_id.as_str())
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|err| map_sqlx_err("lock account for status update", err))?
+            .map_err(|err| map_sqlx_err("lock account for status update", &err))?
             .ok_or_else(|| ServerError::NotFound("account not found".to_owned()))?;
 
         let raw_status: String = existing
             .try_get("status")
-            .map_err(|err| map_sqlx_err("read existing status", err))?;
+            .map_err(|err| map_sqlx_err("read existing status", &err))?;
         let current_status = AccountStatus::from_db_str(&raw_status)?;
 
         if current_status == AccountStatus::Revoked && new_status != AccountStatus::Revoked {
@@ -1283,7 +1283,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("update account status", err))?;
+        .map_err(|err| map_sqlx_err("update account status", &err))?;
 
         let mut revoked_sessions = 0u64;
         if new_status != AccountStatus::Active {
@@ -1294,7 +1294,7 @@ impl IdentityStore for PostgresIdentityStore {
             .bind(now)
             .execute(&mut *tx)
             .await
-            .map_err(|err| map_sqlx_err("revoke user sessions", err))?
+            .map_err(|err| map_sqlx_err("revoke user sessions", &err))?
             .rows_affected();
 
             sqlx::query(
@@ -1305,12 +1305,12 @@ impl IdentityStore for PostgresIdentityStore {
             .bind(now)
             .execute(&mut *tx)
             .await
-            .map_err(|err| map_sqlx_err("revoke user step_up_assertions", err))?;
+            .map_err(|err| map_sqlx_err("revoke user step_up_assertions", &err))?;
         }
 
         tx.commit()
             .await
-            .map_err(|err| map_sqlx_err("commit set_account_status tx", err))?;
+            .map_err(|err| map_sqlx_err("commit set_account_status tx", &err))?;
 
         Ok(StatusTransitionResult {
             status: new_status,
@@ -1336,7 +1336,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(session.last_refreshed_at)
         .execute(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("create_session", err))?;
+        .map_err(|err| map_sqlx_err("create_session", &err))?;
         Ok(())
     }
 
@@ -1352,7 +1352,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(token_hash.as_slice())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("find_session_by_access_hash", err))?;
+        .map_err(|err| map_sqlx_err("find_session_by_access_hash", &err))?;
 
         row.as_ref().map(parse_session_row).transpose()
     }
@@ -1369,7 +1369,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(token_hash.as_slice())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("find_session_by_refresh_hash", err))?;
+        .map_err(|err| map_sqlx_err("find_session_by_refresh_hash", &err))?;
 
         row.as_ref().map(parse_session_row).transpose()
     }
@@ -1392,7 +1392,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(rotation.now)
         .execute(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("rotate_session_tokens", err))?
+        .map_err(|err| map_sqlx_err("rotate_session_tokens", &err))?
         .rows_affected();
 
         if affected == 0 {
@@ -1410,7 +1410,7 @@ impl IdentityStore for PostgresIdentityStore {
             .pool
             .begin()
             .await
-            .map_err(|err| map_sqlx_err("begin revoke_session tx", err))?;
+            .map_err(|err| map_sqlx_err("begin revoke_session tx", &err))?;
 
         sqlx::query(
             "UPDATE sessions SET revoked_at = $2 WHERE session_id = $1 AND revoked_at IS NULL",
@@ -1419,7 +1419,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("revoke session", err))?;
+        .map_err(|err| map_sqlx_err("revoke session", &err))?;
 
         sqlx::query(
             "UPDATE step_up_assertions SET revoked_at = $2 \
@@ -1429,11 +1429,11 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("revoke session step_up_assertions", err))?;
+        .map_err(|err| map_sqlx_err("revoke session step_up_assertions", &err))?;
 
         tx.commit()
             .await
-            .map_err(|err| map_sqlx_err("commit revoke_session tx", err))?;
+            .map_err(|err| map_sqlx_err("commit revoke_session tx", &err))?;
         Ok(())
     }
 
@@ -1471,7 +1471,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(record.confirmed_at)
         .execute(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("upsert_totp_enrollment", err))?;
+        .map_err(|err| map_sqlx_err("upsert_totp_enrollment", &err))?;
         Ok(())
     }
 
@@ -1488,7 +1488,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(user_id.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("find_totp_enrollment", err))?;
+        .map_err(|err| map_sqlx_err("find_totp_enrollment", &err))?;
 
         row.as_ref().map(parse_totp_row).transpose()
     }
@@ -1504,7 +1504,7 @@ impl IdentityStore for PostgresIdentityStore {
             .pool
             .begin()
             .await
-            .map_err(|err| map_sqlx_err("begin record_totp_success tx", err))?;
+            .map_err(|err| map_sqlx_err("begin record_totp_success tx", &err))?;
 
         let row = sqlx::query(
             "SELECT last_used_time_step, locked_until \
@@ -1513,12 +1513,12 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(user_id.as_str())
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("lock totp enrollment for success", err))?
+        .map_err(|err| map_sqlx_err("lock totp enrollment for success", &err))?
         .ok_or(ServerError::TotpEnrollmentRequired)?;
 
         let locked_until: Option<DateTime<Utc>> = row
             .try_get("locked_until")
-            .map_err(|err| map_sqlx_err("read totp.locked_until", err))?;
+            .map_err(|err| map_sqlx_err("read totp.locked_until", &err))?;
         if let Some(until) = locked_until
             && until > now
         {
@@ -1530,7 +1530,7 @@ impl IdentityStore for PostgresIdentityStore {
 
         let last_used: Option<i64> = row
             .try_get("last_used_time_step")
-            .map_err(|err| map_sqlx_err("read totp.last_used_time_step", err))?;
+            .map_err(|err| map_sqlx_err("read totp.last_used_time_step", &err))?;
         if let Some(last) = last_used
             && time_step <= last
         {
@@ -1555,12 +1555,12 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("record_totp_success", err))?
+        .map_err(|err| map_sqlx_err("record_totp_success", &err))?
         .rows_affected();
 
         tx.commit()
             .await
-            .map_err(|err| map_sqlx_err("commit record_totp_success tx", err))?;
+            .map_err(|err| map_sqlx_err("commit record_totp_success tx", &err))?;
 
         if affected == 1 {
             Ok(TotpCommitOutcome::Accepted)
@@ -1580,7 +1580,7 @@ impl IdentityStore for PostgresIdentityStore {
             .pool
             .begin()
             .await
-            .map_err(|err| map_sqlx_err("begin record_totp_failure tx", err))?;
+            .map_err(|err| map_sqlx_err("begin record_totp_failure tx", &err))?;
 
         let row = sqlx::query(
             "SELECT user_id, encrypted_seed, seed_nonce, key_version, confirmed, \
@@ -1591,7 +1591,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(user_id.as_str())
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("lock totp enrollment", err))?
+        .map_err(|err| map_sqlx_err("lock totp enrollment", &err))?
         .ok_or(ServerError::TotpEnrollmentRequired)?;
 
         let mut record = parse_totp_row(&row)?;
@@ -1608,11 +1608,11 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(record.locked_until)
         .execute(&mut *tx)
         .await
-        .map_err(|err| map_sqlx_err("update totp rate limit state", err))?;
+        .map_err(|err| map_sqlx_err("update totp rate limit state", &err))?;
 
         tx.commit()
             .await
-            .map_err(|err| map_sqlx_err("commit record_totp_failure tx", err))?;
+            .map_err(|err| map_sqlx_err("commit record_totp_failure tx", &err))?;
 
         Ok(outcome)
     }
@@ -1633,7 +1633,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(record.revoked_at)
         .execute(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("create_step_up_assertion", err))?;
+        .map_err(|err| map_sqlx_err("create_step_up_assertion", &err))?;
         Ok(())
     }
 
@@ -1649,7 +1649,7 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(token_hash.as_slice())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| map_sqlx_err("find_step_up_by_token_hash", err))?;
+        .map_err(|err| map_sqlx_err("find_step_up_by_token_hash", &err))?;
 
         row.as_ref().map(parse_step_up_row).transpose()
     }

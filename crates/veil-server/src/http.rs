@@ -189,7 +189,6 @@ struct SensitiveActionAck {
 /// Builds the complete Axum HTTP router for `veil-server` with secret-safe
 /// tracing, security headers, session authentication, admin authorization, and
 /// mandatory protocol-level TOTP step-up enforcement on sensitive routes.
-#[must_use]
 pub fn build_router(state: AppState) -> Router {
     let public_routes = Router::new()
         .route("/v1/health", get(health_handler))
