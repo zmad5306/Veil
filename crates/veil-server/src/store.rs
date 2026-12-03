@@ -732,7 +732,10 @@ fn apply_rate_limit_failure(
 // PostgreSQL Identity Store (SQLx + Embedded Migrations)
 // ---------------------------------------------------------------------------
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_identity_and_totp.sql");
+
+const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] =
+    &[(1, "0001_identity_and_totp", MIGRATION_0001_SQL)];
 
 /// Production PostgreSQL [`IdentityStore`] backed by `sqlx::PgPool`.
 #[derive(Debug, Clone)]
@@ -747,12 +750,62 @@ impl PostgresIdentityStore {
         Self { pool }
     }
 
-    /// Runs all embedded SQL migrations from `crates/veil-server/migrations/`.
+    /// Runs all embedded SQL migrations from `crates/veil-server/migrations/`
+    /// inside idempotent PostgreSQL transactions tracked in `_veil_schema_migrations`.
     pub async fn migrate(&self) -> Result<(), ServerError> {
-        MIGRATOR
-            .run(&self.pool)
-            .await
-            .map_err(|err| ServerError::Internal(format!("database migration failed: {err}")))
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _veil_schema_migrations (\
+                 version BIGINT PRIMARY KEY, \
+                 name TEXT NOT NULL, \
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\
+             )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_sqlx_err("create _veil_schema_migrations", err))?;
+
+        for &(version, name, sql) in EMBEDDED_MIGRATIONS {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|err| map_sqlx_err("begin migration tx", err))?;
+
+            let already_applied =
+                sqlx::query("SELECT 1 FROM _veil_schema_migrations WHERE version = $1")
+                    .bind(version)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|err| map_sqlx_err("check migration version", err))?
+                    .is_some();
+
+            if already_applied {
+                tx.commit()
+                    .await
+                    .map_err(|err| map_sqlx_err("commit noop migration tx", err))?;
+                continue;
+            }
+
+            for stmt in split_sql_statements(sql) {
+                sqlx::query(&stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| map_sqlx_err("execute migration statement", err))?;
+            }
+
+            sqlx::query("INSERT INTO _veil_schema_migrations (version, name) VALUES ($1, $2)")
+                .bind(version)
+                .bind(name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_sqlx_err("record applied migration", err))?;
+
+            tx.commit()
+                .await
+                .map_err(|err| map_sqlx_err("commit migration tx", err))?;
+        }
+
+        Ok(())
     }
 
     /// Returns a reference to the underlying `PgPool`.
@@ -760,6 +813,21 @@ impl PostgresIdentityStore {
     pub const fn pool(&self) -> &PgPool {
         &self.pool
     }
+}
+
+fn split_sql_statements(script: &str) -> Vec<String> {
+    let cleaned: String = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    cleaned
+        .split(';')
+        .map(str::trim)
+        .filter(|stmt| !stmt.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn map_sqlx_err(context: &'static str, err: sqlx::Error) -> ServerError {
@@ -1408,5 +1476,27 @@ impl IdentityStore for PostgresIdentityStore {
         .map_err(|err| map_sqlx_err("find_step_up_by_token_hash", err))?;
 
         row.as_ref().map(parse_step_up_row).transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_migration_splits_into_expected_ddl_statements() {
+        let statements = split_sql_statements(MIGRATION_0001_SQL);
+        assert_eq!(statements.len(), 9);
+        assert!(statements[0].starts_with("CREATE TABLE IF NOT EXISTS accounts"));
+        assert!(
+            statements
+                .iter()
+                .any(|s| s.starts_with("CREATE TABLE IF NOT EXISTS totp_enrollments"))
+        );
+        assert!(
+            statements
+                .iter()
+                .any(|s| s.starts_with("CREATE TABLE IF NOT EXISTS step_up_assertions"))
+        );
     }
 }

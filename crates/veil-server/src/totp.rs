@@ -105,12 +105,12 @@ impl TotpSeedCipher {
             .map_err(|_| ServerError::Internal("failed to initialize AES-256-GCM".to_owned()))?;
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from(nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
         let aad = seed_aad(user_id);
 
         let ciphertext = cipher
             .encrypt(
-                &nonce,
+                nonce,
                 Payload {
                     msg: raw_seed,
                     aad: aad.as_bytes(),
@@ -134,12 +134,12 @@ impl TotpSeedCipher {
     ) -> Result<Zeroizing<Vec<u8>>, ServerError> {
         let cipher = Aes256Gcm::new_from_slice(self.subkey.as_slice())
             .map_err(|_| ServerError::Internal("failed to initialize AES-256-GCM".to_owned()))?;
-        let nonce = Nonce::from(encrypted.nonce);
+        let nonce = Nonce::from_slice(&encrypted.nonce);
         let aad = seed_aad(user_id);
 
         let plaintext = cipher
             .decrypt(
-                &nonce,
+                nonce,
                 Payload {
                     msg: encrypted.ciphertext.as_slice(),
                     aad: aad.as_bytes(),

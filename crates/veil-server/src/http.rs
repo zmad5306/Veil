@@ -141,7 +141,7 @@ struct PolicyUpdateRequest {
     policy_revision: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct SessionProfileResponse {
     user_id: String,
     username: String,
@@ -152,14 +152,14 @@ struct SessionProfileResponse {
     expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct AccountStatusResponse {
     user_id: String,
     status: AccountStatus,
     revoked_sessions: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct KeyEnvelopeAccessResponse {
     resource_id: String,
     user_id: String,
@@ -168,7 +168,7 @@ struct KeyEnvelopeAccessResponse {
     envelopes: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct SensitiveActionAck {
     action: &'static str,
     target_id: String,
@@ -208,7 +208,44 @@ pub fn build_router(state: AppState) -> Router {
             require_session,
         ));
 
-    let admin_routes = Router::new()
+    // Secret-safe HTTP tracing: logs ONLY method, path (no query string), status, and latency.
+    // Never logs Authorization, X-Veil-Step-Up, X-Veil-Bootstrap-Token, or request/response bodies.
+    let trace_layer = TraceLayer::new_for_http()
+        .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
+            tracing::info_span!(
+                "http_request",
+                method = %request.method(),
+                path = %request.uri().path(),
+            )
+        })
+        .on_request(|_request: &axum::http::Request<axum::body::Body>, _span: &tracing::Span| {})
+        .on_response(
+            |response: &axum::http::Response<axum::body::Body>,
+             latency: Duration,
+             _span: &tracing::Span| {
+                tracing::info!(
+                    status = response.status().as_u16(),
+                    latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
+                    "completed request"
+                );
+            },
+        );
+
+    Router::new()
+        .merge(public_routes)
+        .merge(session_routes)
+        .merge(admin_routes(&state))
+        .merge(sensitive_routes(&state))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
+        .layer(trace_layer)
+        .with_state(state)
+}
+
+fn admin_routes(state: &AppState) -> Router<AppState> {
+    Router::new()
         .route("/v1/admin/accounts", post(admin_create_account_handler))
         .route(
             "/v1/admin/accounts/{user_id}",
@@ -230,8 +267,10 @@ pub fn build_router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_session,
-        ));
+        ))
+}
 
+fn sensitive_routes(state: &AppState) -> Router<AppState> {
     // Sensitive operational flows gated behind protocol-level TOTP step-up MFA (Story #16):
     // key envelope retrieval, key rotation, device enrollment.
     let sensitive_user_routes = Router::new()
@@ -263,41 +302,9 @@ pub fn build_router(state: AppState) -> Router {
             require_session,
         ));
 
-    // Secret-safe HTTP tracing: logs ONLY method, path (no query string), status, and latency.
-    // Never logs Authorization, X-Veil-Step-Up, X-Veil-Bootstrap-Token, or request/response bodies.
-    let trace_layer = TraceLayer::new_for_http()
-        .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
-            tracing::info_span!(
-                "http_request",
-                method = %request.method(),
-                path = %request.uri().path(),
-            )
-        })
-        .on_request(|_request: &axum::http::Request<axum::body::Body>, _span: &tracing::Span| {})
-        .on_response(
-            |response: &axum::http::Response<axum::body::Body>,
-             latency: Duration,
-             _span: &tracing::Span| {
-                tracing::info!(
-                    status = response.status().as_u16(),
-                    latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
-                    "completed request"
-                );
-            },
-        );
-
     Router::new()
-        .merge(public_routes)
-        .merge(session_routes)
-        .merge(admin_routes)
         .merge(sensitive_user_routes)
         .merge(sensitive_policy_routes)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            security_headers_middleware,
-        ))
-        .layer(trace_layer)
-        .with_state(state)
 }
 
 // ---------------------------------------------------------------------------

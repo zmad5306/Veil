@@ -232,21 +232,7 @@ impl ServerConfig {
             .filter(|v| !v.trim().is_empty())
             .map(SecretString::new);
 
-        let tls = match (
-            lookup("VEIL_TLS_CERT_PATH").filter(|v| !v.trim().is_empty()),
-            lookup("VEIL_TLS_KEY_PATH").filter(|v| !v.trim().is_empty()),
-        ) {
-            (Some(cert), Some(key)) => Some(TlsConfig {
-                cert_path: PathBuf::from(cert),
-                key_path: PathBuf::from(key),
-            }),
-            (None, None) => None,
-            _ => {
-                return Err(CoreError::InvalidConfig(
-                    "both VEIL_TLS_CERT_PATH and VEIL_TLS_KEY_PATH must be set together".to_owned(),
-                ));
-            }
-        };
+        let tls = parse_tls_config(lookup("VEIL_TLS_CERT_PATH"), lookup("VEIL_TLS_KEY_PATH"))?;
 
         Ok(Self {
             bind_addr,
@@ -269,6 +255,25 @@ impl ServerConfig {
     #[must_use]
     pub const fn tls_configured(&self) -> bool {
         self.tls.is_some()
+    }
+}
+
+fn parse_tls_config(
+    raw_cert: Option<String>,
+    raw_key: Option<String>,
+) -> Result<Option<TlsConfig>, CoreError> {
+    match (
+        raw_cert.filter(|v| !v.trim().is_empty()),
+        raw_key.filter(|v| !v.trim().is_empty()),
+    ) {
+        (Some(cert), Some(key)) => Ok(Some(TlsConfig {
+            cert_path: PathBuf::from(cert),
+            key_path: PathBuf::from(key),
+        })),
+        (None, None) => Ok(None),
+        _ => Err(CoreError::InvalidConfig(
+            "both VEIL_TLS_CERT_PATH and VEIL_TLS_KEY_PATH must be set together".to_owned(),
+        )),
     }
 }
 
