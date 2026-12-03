@@ -1,0 +1,1224 @@
+//! Automated memory-scrubbing verification harness for `veil-crypto` (Issue #9, HLR §7).
+//!
+//! Exercises full zero-knowledge cryptographic lifecycles using unique XOR-masked sentinel
+//! patterns (so raw sentinel bytes never reside in `.rodata` or scanner buffers):
+//! 1. Argon2id master key derivation & X25519 client keypair derivation
+//! 2. Hierarchical key envelope wrap/unwrap (`WorkspaceKeyEnvelope`, `WorkspaceFileKeyEnvelope`,
+//!    `FileKeyEnvelope`) -> zero-copy `PayloadKey` -> `SealedBlob` (AES-256-GCM & ChaCha20-Poly1305)
+//!    decrypt -> `PurgeRegistry::on_file_close()` -> drop
+//! 3. Streaming AEAD (`encrypt_stream`, `rotate_stream`, `ChunkEncryptor`, `ChunkDecryptor`)
+//! 4. Tamper/authentication-failure path scrubbing across multi-chunk decryption
+//! 5. `SignalPurgeGuard` and `TerminationPurgeGuard` RAII teardown
+//!
+//! On Linux, inspects writable process memory (`/proc/self/maps` + `/proc/self/mem`) to verify:
+//! - Positive control: live sentinels ARE detectable while the session is open.
+//! - Negative assertion: ZERO residual sentinel bytes remain across heap/anonymous/data memory
+//!   after purge and drop.
+//! - Calibration (`--self-test-detect-leak`): intentionally unzeroized heap bytes trigger a
+//!   non-zero leak failure (exit code 2), proving zero false negatives.
+
+use std::io::Cursor;
+use std::process::ExitCode;
+
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+use veil_crypto::{
+    BlobNamingKey, ChunkDecryptor, ChunkEncryptor, CipherSuite, ClientKeyPair, CryptoError,
+    DocumentMetadata, FileKeyEnvelope, HEADER_LEN, KEY_LEN, KdfParams, KeyWrapAlgorithm,
+    MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeReason, PurgeRegistry, SealedBlob,
+    SecretBuffer, SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceKeyEnvelope,
+    X25519SecretKey, ZeroizingPlaintext, decrypt_bytes, encrypt_bytes_chunked, encrypt_stream,
+    record_termination_signal, rotate_stream,
+};
+
+const EXIT_OK: u8 = 0;
+const EXIT_HARNESS_ERROR: u8 = 1;
+const EXIT_RESIDUAL_SENTINEL: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    /// Full native Linux verification: strict `mlock` checks + `/proc/self/mem` positive control
+    /// and post-purge zero-residual sentinel assertions.
+    FullScan,
+    /// Full lifecycle verification tailored for Valgrind `memcheck` (zero memory errors,
+    /// zero uninitialized reads, zero secret allocation leaks).
+    Valgrind,
+    /// Calibration negative test: allocates an unzeroized heap sentinel and asserts the
+    /// `/proc/self/mem` scanner detects it and returns exit code `2`.
+    SelfTestDetectLeak,
+}
+
+/// Sentinel pattern stored strictly in XOR-masked form so the raw secret bytes never
+/// materialize in `.rodata` or in the scanner's search buffers.
+struct MaskedSentinel {
+    label: &'static str,
+    mask: u8,
+    masked: Vec<u8>,
+}
+
+impl MaskedSentinel {
+    /// Derives a unique 32-byte binary sentinel from `domain` via SHA-256 and stores it
+    /// exclusively XOR-masked with `mask`.
+    fn binary_32(label: &'static str, domain: &[u8], mask: u8) -> Self {
+        let digest: [u8; 32] = Sha256::digest(domain).into();
+        let masked = digest.iter().map(|&b| b ^ mask).collect();
+        Self {
+            label,
+            mask,
+            masked,
+        }
+    }
+
+    /// Derives a unique ASCII token (`prefix` + 32 lowercase hex chars + `suffix`) and stores
+    /// it exclusively XOR-masked with `mask`.
+    fn ascii_token(
+        label: &'static str,
+        domain: &[u8],
+        prefix: &str,
+        suffix: &str,
+        mask: u8,
+    ) -> Self {
+        let digest: [u8; 32] = Sha256::digest(domain).into();
+        let hex_part = hex::encode(&digest[..16]);
+        let mut masked = Vec::with_capacity(prefix.len() + hex_part.len() + suffix.len());
+        for b in prefix.bytes().chain(hex_part.bytes()).chain(suffix.bytes()) {
+            masked.push(b ^ mask);
+        }
+        Self {
+            label,
+            mask,
+            masked,
+        }
+    }
+
+    /// Materializes the unmasked sentinel directly into a page-pinned [`SecretBuffer`].
+    fn materialize_secret(&self, policy: MemoryLockPolicy) -> Result<SecretBuffer, String> {
+        let mut buf = SecretBuffer::zeroed(self.masked.len(), policy)
+            .map_err(|e| format!("failed to allocate SecretBuffer for {}: {e}", self.label))?;
+        for (dst, &m) in buf.as_mut_slice().iter_mut().zip(self.masked.iter()) {
+            *dst = m ^ self.mask;
+        }
+        Ok(buf)
+    }
+
+    /// Materializes a tiled multi-chunk payload of `total_len` bytes directly inside a
+    /// page-pinned [`SecretBuffer`] so plaintext never enters an unpinned `Vec<u8>`.
+    fn materialize_tiled_secret(
+        &self,
+        total_len: usize,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, String> {
+        let mut buf = SecretBuffer::zeroed(total_len, policy).map_err(|e| {
+            format!(
+                "failed to allocate {total_len}-byte SecretBuffer for {}: {e}",
+                self.label
+            )
+        })?;
+        let n = self.masked.len();
+        if n == 0 {
+            return Ok(buf);
+        }
+        for (idx, dst) in buf.as_mut_slice().iter_mut().enumerate() {
+            *dst = self.masked[idx % n] ^ self.mask;
+        }
+        Ok(buf)
+    }
+
+    /// Materializes an ASCII sentinel into a `String` intended to be immediately moved
+    /// into a zeroizing [`DocumentMetadata`] manifest.
+    fn materialize_string(&self) -> Result<String, String> {
+        let mut bytes = Vec::with_capacity(self.masked.len());
+        for &m in &self.masked {
+            bytes.push(m ^ self.mask);
+        }
+        String::from_utf8(bytes).map_err(|e| format!("non-UTF-8 sentinel for {}: {e}", self.label))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_mem_scan {
+    use std::fs::{self, File};
+    use std::io::{Read, Seek, SeekFrom};
+
+    use veil_crypto::{MemoryLockPolicy, SecretBuffer};
+
+    use super::MaskedSentinel;
+
+    /// Read chunk size for scanning `/proc/self/mem` (64 KiB).
+    const SCAN_CHUNK_SIZE: usize = 64 * 1024;
+
+    #[derive(Debug, Clone)]
+    struct MemoryRegion {
+        start: usize,
+        end: usize,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct ScanReport {
+        pub(super) regions_scanned: usize,
+        pub(super) bytes_scanned: u64,
+        pub(super) hits: Vec<(&'static str, usize)>,
+    }
+
+    fn parse_writable_regions() -> Result<Vec<MemoryRegion>, String> {
+        let stack_anchor: u8 = 0;
+        let current_stack_addr = core::ptr::from_ref(&stack_anchor) as usize;
+        let maps = fs::read_to_string("/proc/self/maps")
+            .map_err(|e| format!("failed to read /proc/self/maps: {e}"))?;
+        let mut regions = Vec::new();
+
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(range) = parts.next() else {
+                continue;
+            };
+            let Some(perms) = parts.next() else {
+                continue;
+            };
+            // Skip offset, dev, inode.
+            let _offset = parts.next();
+            let _dev = parts.next();
+            let _inode = parts.next();
+            let pathname = parts.next().unwrap_or("");
+
+            // Only readable, writable private mappings (`rw-p`).
+            if !perms.starts_with("rw") || !perms.ends_with('p') {
+                continue;
+            }
+            // Skip kernel special mappings and the active execution stack.
+            if matches!(pathname, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]") {
+                continue;
+            }
+            // Scan heap, anonymous mappings (including glibc mmap arenas & LockedBuffer pages),
+            // and writable data/bss segments.
+            let Some((start_hex, end_hex)) = range.split_once('-') else {
+                continue;
+            };
+            let Ok(start) = usize::from_str_radix(start_hex, 16) else {
+                continue;
+            };
+            let Ok(end) = usize::from_str_radix(end_hex, 16) else {
+                continue;
+            };
+            if end <= start || (start <= current_stack_addr && current_stack_addr < end) {
+                continue;
+            }
+            regions.push(MemoryRegion { start, end });
+        }
+
+        Ok(regions)
+    }
+
+    fn count_masked_matches(haystack: &[u8], sentinel: &MaskedSentinel) -> usize {
+        let nlen = sentinel.masked.len();
+        if nlen == 0 || haystack.len() < nlen {
+            return 0;
+        }
+        let first_expected = sentinel.masked[0] ^ sentinel.mask;
+        let last_idx = nlen - 1;
+        let last_expected = sentinel.masked[last_idx] ^ sentinel.mask;
+
+        let mut count = 0usize;
+        let limit = haystack.len() - nlen;
+        let mut i = 0usize;
+        while i <= limit {
+            if haystack[i] == first_expected && haystack[i + last_idx] == last_expected {
+                let mut matched = true;
+                for j in 1..last_idx {
+                    if (haystack[i + j] ^ sentinel.mask) != sentinel.masked[j] {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    count += 1;
+                    i += nlen;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        count
+    }
+
+    fn scan_subrange(
+        mem: &mut File,
+        start: usize,
+        end: usize,
+        read_buf: &mut SecretBuffer,
+        sentinels: &[&MaskedSentinel],
+        max_sentinel_len: usize,
+        hits: &mut [usize],
+    ) -> u64 {
+        let overlap = max_sentinel_len.saturating_sub(1);
+        let mut pos = start;
+        let mut scanned = 0u64;
+        let mut carry = 0usize;
+
+        while pos < end {
+            let chunk_cap = read_buf.len().saturating_sub(carry);
+            if chunk_cap == 0 {
+                break;
+            }
+            let to_read = (end - pos).min(chunk_cap);
+            let Ok(pos_u64) = u64::try_from(pos) else {
+                break;
+            };
+            if mem.seek(SeekFrom::Start(pos_u64)).is_err() {
+                break;
+            }
+            let slice = read_buf.as_mut_slice();
+            let Ok(n) = mem.read(&mut slice[carry..carry + to_read]) else {
+                // Mapping may have guard pages or become unreadable mid-scan; skip cleanly.
+                carry = 0;
+                pos = pos.saturating_add(4096);
+                continue;
+            };
+            if n == 0 {
+                break;
+            }
+            scanned = scanned.saturating_add(u64::try_from(n).unwrap_or(0));
+
+            let valid_len = carry + n;
+            {
+                let window = &read_buf.as_slice()[..valid_len];
+                for (idx, sentinel) in sentinels.iter().enumerate() {
+                    hits[idx] = hits[idx].saturating_add(count_masked_matches(window, sentinel));
+                }
+            }
+
+            // Preserve overlap tail across contiguous reads to detect boundary-straddling sentinels.
+            if overlap > 0 && valid_len > overlap {
+                let tail_start = valid_len - overlap;
+                read_buf
+                    .as_mut_slice()
+                    .copy_within(tail_start..valid_len, 0);
+                carry = overlap;
+            } else {
+                carry = valid_len.min(overlap);
+            }
+            pos = pos.saturating_add(n);
+        }
+
+        // Scrub the scan scratch buffer before moving to the next region.
+        read_buf.as_mut_slice().fill(0);
+        scanned
+    }
+
+    /// Scans all writable heap, anonymous, and data regions of the current process via
+    /// `/proc/self/maps` + `/proc/self/mem`, using a page-pinned [`SecretBuffer`] scratch
+    /// window that is excluded from its own scan and zeroized on return.
+    pub(super) fn scan_process_memory(sentinels: &[&MaskedSentinel]) -> Result<ScanReport, String> {
+        let max_sentinel_len = sentinels.iter().map(|s| s.masked.len()).max().unwrap_or(0);
+        let buf_len = SCAN_CHUNK_SIZE + max_sentinel_len;
+        let mut read_buf = SecretBuffer::zeroed(buf_len, MemoryLockPolicy::BestEffort)
+            .map_err(|e| format!("failed to allocate scanner SecretBuffer: {e}"))?;
+
+        let self_start = read_buf.as_slice().as_ptr() as usize;
+        let self_end = self_start.saturating_add(read_buf.allocated_bytes());
+
+        let regions = parse_writable_regions()?;
+        let mut mem = File::open("/proc/self/mem")
+            .map_err(|e| format!("failed to open /proc/self/mem: {e}"))?;
+
+        let mut hit_counts = vec![0usize; sentinels.len()];
+        let mut bytes_scanned = 0u64;
+        let mut regions_scanned = 0usize;
+
+        for region in &regions {
+            regions_scanned += 1;
+            // Exclude the scanner's own scratch buffer so live reads cannot self-match.
+            if region.end <= self_start || region.start >= self_end {
+                bytes_scanned = bytes_scanned.saturating_add(scan_subrange(
+                    &mut mem,
+                    region.start,
+                    region.end,
+                    &mut read_buf,
+                    sentinels,
+                    max_sentinel_len,
+                    &mut hit_counts,
+                ));
+            } else {
+                if region.start < self_start {
+                    bytes_scanned = bytes_scanned.saturating_add(scan_subrange(
+                        &mut mem,
+                        region.start,
+                        self_start,
+                        &mut read_buf,
+                        sentinels,
+                        max_sentinel_len,
+                        &mut hit_counts,
+                    ));
+                }
+                if self_end < region.end {
+                    bytes_scanned = bytes_scanned.saturating_add(scan_subrange(
+                        &mut mem,
+                        self_end,
+                        region.end,
+                        &mut read_buf,
+                        sentinels,
+                        max_sentinel_len,
+                        &mut hit_counts,
+                    ));
+                }
+            }
+        }
+
+        read_buf.purge();
+
+        let hits = sentinels
+            .iter()
+            .zip(hit_counts)
+            .map(|(s, count)| (s.label, count))
+            .collect();
+
+        Ok(ScanReport {
+            regions_scanned,
+            bytes_scanned,
+            hits,
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod linux_mem_scan {
+    use super::MaskedSentinel;
+
+    #[derive(Debug)]
+    pub(super) struct ScanReport {
+        pub(super) regions_scanned: usize,
+        pub(super) bytes_scanned: u64,
+        pub(super) hits: Vec<(&'static str, usize)>,
+    }
+
+    pub(super) fn scan_process_memory(
+        _sentinels: &[&MaskedSentinel],
+    ) -> Result<ScanReport, String> {
+        Err("Linux /proc/self/mem inspection is only supported on Linux".to_owned())
+    }
+}
+
+enum VerificationFailure {
+    HarnessError(String),
+    ResidualSentinel(String),
+}
+
+impl From<String> for VerificationFailure {
+    fn from(value: String) -> Self {
+        Self::HarnessError(value)
+    }
+}
+
+fn assert_positive_control(
+    stage: &str,
+    sentinels: &[&MaskedSentinel],
+) -> Result<(), VerificationFailure> {
+    let report = linux_mem_scan::scan_process_memory(sentinels)?;
+    let mut missing = Vec::new();
+    for (label, count) in &report.hits {
+        if *count == 0 {
+            missing.push(*label);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(VerificationFailure::HarnessError(format!(
+            "[{stage}] positive-control scan failed: expected live sentinels in writable memory, \
+             missing: {missing:?} (scanned {} regions, {} bytes)",
+            report.regions_scanned, report.bytes_scanned
+        )));
+    }
+    println!(
+        "  [PASS] {stage} positive control: all {} live sentinel(s) detected across {} regions ({} KiB)",
+        sentinels.len(),
+        report.regions_scanned,
+        report.bytes_scanned / 1024
+    );
+    Ok(())
+}
+
+fn assert_zero_residual(
+    stage: &str,
+    sentinels: &[&MaskedSentinel],
+) -> Result<(), VerificationFailure> {
+    let report = linux_mem_scan::scan_process_memory(sentinels)?;
+    let leaks: Vec<(&str, usize)> = report
+        .hits
+        .iter()
+        .copied()
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    if !leaks.is_empty() {
+        return Err(VerificationFailure::ResidualSentinel(format!(
+            "[{stage}] RESIDUAL SECRET BYTES DETECTED in process memory: {leaks:?} \
+             (scanned {} regions, {} KiB)",
+            report.regions_scanned,
+            report.bytes_scanned / 1024
+        )));
+    }
+    println!(
+        "  [PASS] {stage} post-scrub scan: 0 residual sentinel bytes across {} regions ({} KiB)",
+        report.regions_scanned,
+        report.bytes_scanned / 1024
+    );
+    Ok(())
+}
+
+fn run_self_test_detect_leak() -> Result<(), VerificationFailure> {
+    println!("[Calibration] Running intentional freed-heap-leak self-test...");
+    let sentinel = MaskedSentinel::binary_32(
+        "calibration_unzeroized_freed_heap_secret",
+        b"veil-issue-9-calibration-leak-sentinel",
+        0x5C,
+    );
+
+    // Allocate a 4 KiB unzeroized Vec<u8> (below glibc MMAP_THRESHOLD -> placed in [heap])
+    // tiled with the sentinel and explicitly drop it WITHOUT zeroizing. The freed chunk stays
+    // mapped in [heap], proving our /proc/self/mem scanner catches residual bytes even after free().
+    {
+        let mut unzeroized = Vec::with_capacity(4096);
+        for i in 0..4096 {
+            unzeroized.push(sentinel.masked[i % sentinel.masked.len()] ^ sentinel.mask);
+        }
+        std::hint::black_box(&unzeroized);
+    }
+
+    assert_zero_residual("calibration_freed_heap_leak_check", &[&sentinel])
+}
+
+/// Scenario 1: Argon2id master key derivation + deterministic X25519 client keypair lifecycle.
+fn scenario_master_key_and_keypair(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!("[Scenario 1] Argon2id master key derivation & X25519 keypair lifecycle");
+    let passphrase_sentinel = MaskedSentinel::binary_32(
+        "argon2_passphrase",
+        b"veil-issue-9-passphrase-sentinel",
+        0x3D,
+    );
+    let client_sk_sentinel = MaskedSentinel::binary_32(
+        "x25519_client_secret",
+        b"veil-issue-9-x25519-sk-sentinel",
+        0x6B,
+    );
+
+    let registry = PurgeRegistry::new();
+    let salt = b"veil-verify-kdf-salt-0123456789ab";
+    let kdf_params =
+        KdfParams::new(1024, 1, 1).map_err(|e| format!("failed to construct KdfParams: {e}"))?;
+
+    {
+        let passphrase_buf = passphrase_sentinel.materialize_secret(policy)?;
+        let master_key =
+            veil_crypto::derive_master_key(passphrase_buf.as_slice(), salt, &kdf_params, policy)
+                .map_err(|e| format!("derive_master_key failed: {e}"))?;
+
+        if policy == MemoryLockPolicy::Required && !master_key.is_locked() {
+            return Err(VerificationFailure::HarnessError(
+                "expected master_key to be mlock-pinned under MemoryLockPolicy::Required"
+                    .to_owned(),
+            ));
+        }
+
+        let derived_kp =
+            ClientKeyPair::derive_from_master_key(&master_key, b"device:linux-ci-01", policy)
+                .map_err(|e| format!("derive_from_master_key failed: {e}"))?;
+        let explicit_sk =
+            X25519SecretKey::from_secret_buffer(client_sk_sentinel.materialize_secret(policy)?)
+                .map_err(|e| format!("X25519SecretKey::from_secret_buffer failed: {e}"))?;
+        let explicit_kp = ClientKeyPair::from_secret_key(explicit_sk)
+            .map_err(|e| format!("ClientKeyPair::from_secret_key failed: {e}"))?;
+
+        let pass_handle = registry.register_secret(passphrase_buf);
+        let mk_handle = registry.register_secret(master_key);
+        let derived_handle = registry.register_secret(derived_kp);
+        let explicit_handle = registry.register_secret(explicit_kp);
+
+        if scan_memory {
+            assert_positive_control(
+                "scenario-1-live",
+                &[&passphrase_sentinel, &client_sk_sentinel],
+            )?;
+        }
+
+        let report = registry.on_app_termination();
+        if report.purged_targets != 4 {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 4 purged targets in Scenario 1, got {}",
+                report.purged_targets
+            )));
+        }
+        if !(pass_handle.is_purged()
+            && mk_handle.is_purged()
+            && derived_handle.is_purged()
+            && explicit_handle.is_purged())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "not all Scenario 1 handles reported purged".to_owned(),
+            ));
+        }
+    }
+
+    if scan_memory {
+        assert_zero_residual(
+            "scenario-1-post-purge",
+            &[&passphrase_sentinel, &client_sk_sentinel],
+        )?;
+    }
+
+    Ok(())
+}
+
+struct SealedTestArtifacts {
+    ws_envelope: WorkspaceKeyEnvelope,
+    ws_file_envelope: WorkspaceFileKeyEnvelope,
+    direct_file_envelope: FileKeyEnvelope,
+    aes_blob: SealedBlob,
+    chacha_blob: SealedBlob,
+}
+
+/// Builds encrypted envelopes and sealed blobs in a dedicated scope and drops all setup
+/// keys and plaintext buffers before returning ONLY public/ciphertext artifacts.
+#[allow(clippy::too_many_arguments)]
+fn prepare_sealed_artifacts(
+    policy: MemoryLockPolicy,
+    recipient_pk: &veil_crypto::X25519PublicKey,
+    wkek_sentinel: &MaskedSentinel,
+    dek_sentinel: &MaskedSentinel,
+    naming_key_sentinel: &MaskedSentinel,
+    aes_pt_sentinel: &MaskedSentinel,
+    chacha_pt_sentinel: &MaskedSentinel,
+    meta_filename_sentinel: &MaskedSentinel,
+    meta_vpath_sentinel: &MaskedSentinel,
+    meta_attr_sentinel: &MaskedSentinel,
+) -> Result<SealedTestArtifacts, VerificationFailure> {
+    let wk = wkek_sentinel.materialize_secret(policy)?;
+    let dek = dek_sentinel.materialize_secret(policy)?;
+
+    let ws_envelope = WorkspaceKeyEnvelope::wrap(
+        &wk,
+        "ws_verify_01",
+        "dev_verify_01",
+        1,
+        KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        recipient_pk,
+    )
+    .map_err(|e| format!("WorkspaceKeyEnvelope::wrap failed: {e}"))?;
+
+    let ws_file_envelope = WorkspaceFileKeyEnvelope::wrap(
+        &dek,
+        &wk,
+        "ws_verify_01",
+        "res_verify_01",
+        CipherSuite::ChaCha20Poly1305,
+        CipherSuite::Aes256Gcm,
+        1,
+        1,
+    )
+    .map_err(|e| format!("WorkspaceFileKeyEnvelope::wrap failed: {e}"))?;
+
+    let direct_file_envelope = FileKeyEnvelope::wrap(
+        &dek,
+        "ws_verify_01",
+        "res_verify_01",
+        "dev_verify_01",
+        CipherSuite::ChaCha20Poly1305,
+        1,
+        KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305,
+        recipient_pk,
+    )
+    .map_err(|e| format!("FileKeyEnvelope::wrap failed: {e}"))?;
+
+    let payload_key = PayloadKey::from_secret_buffer(dek)
+        .map_err(|e| format!("PayloadKey::from_secret_buffer failed: {e}"))?;
+    let naming_key =
+        BlobNamingKey::from_secret_buffer(naming_key_sentinel.materialize_secret(policy)?)
+            .map_err(|e| format!("BlobNamingKey::from_secret_buffer failed: {e}"))?;
+
+    let now = Utc::now();
+    let mut meta = DocumentMetadata::new(
+        meta_filename_sentinel.materialize_string()?,
+        meta_vpath_sentinel.materialize_string()?,
+        "application/pdf",
+        1,
+        now,
+        now,
+    )
+    .map_err(|e| format!("DocumentMetadata::new failed: {e}"))?;
+    meta.plaintext_size = Some(32 * 1024);
+    meta.custom_attributes.insert(
+        "classification".to_owned(),
+        meta_attr_sentinel.materialize_string()?,
+    );
+
+    // 32 KiB payload (below glibc MMAP_THRESHOLD -> lives inside [heap] even after free)
+    let aes_pt = aes_pt_sentinel.materialize_tiled_secret(32 * 1024, policy)?;
+    let aes_blob = SealedBlob::seal_keyed(
+        &naming_key,
+        &meta,
+        aes_pt.as_slice(),
+        CipherSuite::Aes256Gcm,
+        &payload_key,
+        b"ws:ws_verify_01",
+    )
+    .map_err(|e| format!("SealedBlob::seal_keyed (AES) failed: {e}"))?;
+
+    // 192 KiB multi-chunk payload (above glibc MMAP_THRESHOLD -> spans multiple 64 KiB chunks)
+    let chacha_pt = chacha_pt_sentinel.materialize_tiled_secret(192 * 1024, policy)?;
+    let chacha_blob_name = OpaqueBlobName::derive_for_document(&naming_key, &meta.virtual_path, 2)
+        .map_err(|e| format!("OpaqueBlobName::derive_for_document failed: {e}"))?;
+    let chacha_blob = SealedBlob::seal_with_name(
+        chacha_blob_name,
+        &meta,
+        chacha_pt.as_slice(),
+        CipherSuite::ChaCha20Poly1305,
+        &payload_key,
+        b"ws:ws_verify_01",
+        64 * 1024,
+    )
+    .map_err(|e| format!("SealedBlob::seal_with_name (ChaCha) failed: {e}"))?;
+
+    Ok(SealedTestArtifacts {
+        ws_envelope,
+        ws_file_envelope,
+        direct_file_envelope,
+        aes_blob,
+        chacha_blob,
+    })
+}
+
+/// Scenario 2: Full key unwrap -> `SealedBlob` decrypt (AES-256-GCM + ChaCha20-Poly1305)
+/// -> `PurgeRegistry::on_file_close()` -> drop lifecycle.
+#[allow(clippy::too_many_lines)]
+fn scenario_full_unwrap_decrypt_close(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!("[Scenario 2] Full key unwrap -> SealedBlob decrypt -> close/drop lifecycle");
+
+    let client_sk_sentinel =
+        MaskedSentinel::binary_32("recipient_x25519_sk", b"veil-issue-9-s2-recipient-sk", 0x4A);
+    let wk_sentinel = MaskedSentinel::binary_32("workspace_wkek", b"veil-issue-9-s2-wkek", 0x5B);
+    let dek_sentinel = MaskedSentinel::binary_32("file_dek", b"veil-issue-9-s2-dek", 0x6C);
+    let naming_sentinel =
+        MaskedSentinel::binary_32("blob_naming_key", b"veil-issue-9-s2-naming-key", 0x7D);
+    let aes_pt_sentinel = MaskedSentinel::binary_32(
+        "aes_decrypted_plaintext",
+        b"veil-issue-9-s2-aes-plaintext",
+        0x8E,
+    );
+    let chacha_pt_sentinel = MaskedSentinel::binary_32(
+        "chacha_decrypted_plaintext",
+        b"veil-issue-9-s2-chacha-plaintext",
+        0x9F,
+    );
+    let meta_filename_sentinel = MaskedSentinel::ascii_token(
+        "metadata_original_filename",
+        b"veil-issue-9-s2-meta-fn",
+        "veil_fn_",
+        ".pdf",
+        0x21,
+    );
+    let meta_vpath_sentinel = MaskedSentinel::ascii_token(
+        "metadata_virtual_path",
+        b"veil-issue-9-s2-meta-vp",
+        "/Vault/Sentinel/",
+        "/report.pdf",
+        0x32,
+    );
+    let meta_attr_sentinel = MaskedSentinel::ascii_token(
+        "metadata_custom_attr",
+        b"veil-issue-9-s2-meta-attr",
+        "tier_",
+        "_eyes_only",
+        0x43,
+    );
+
+    let all_setup_sentinels: [&MaskedSentinel; 8] = [
+        &wk_sentinel,
+        &dek_sentinel,
+        &naming_sentinel,
+        &aes_pt_sentinel,
+        &chacha_pt_sentinel,
+        &meta_filename_sentinel,
+        &meta_vpath_sentinel,
+        &meta_attr_sentinel,
+    ];
+
+    // Phase A: Generate encrypted artifacts, then drop all setup secrets while keeping
+    // the ciphertext envelopes and blobs live in memory.
+    let recipient_kp = ClientKeyPair::from_secret_key(
+        X25519SecretKey::from_secret_buffer(client_sk_sentinel.materialize_secret(policy)?)
+            .map_err(|e| format!("recipient sk init failed: {e}"))?,
+    )
+    .map_err(|e| format!("recipient keypair init failed: {e}"))?;
+
+    let artifacts = prepare_sealed_artifacts(
+        policy,
+        recipient_kp.public_key(),
+        &wk_sentinel,
+        &dek_sentinel,
+        &naming_sentinel,
+        &aes_pt_sentinel,
+        &chacha_pt_sentinel,
+        &meta_filename_sentinel,
+        &meta_vpath_sentinel,
+        &meta_attr_sentinel,
+    )?;
+
+    if scan_memory {
+        assert_zero_residual("scenario-2-post-seal-ciphertext-live", &all_setup_sentinels)?;
+    }
+
+    // Phase B: Open document session — unwrap WKEK & DEK, decrypt both blobs into
+    // swap-pinned ZeroizingPlaintext (SecretBuffer), verify live positive control,
+    // trigger PurgeRegistry::on_file_close(), verify fail-closed, and drop.
+    let registry = PurgeRegistry::new();
+    {
+        let unwrapped_wk = artifacts
+            .ws_envelope
+            .unwrap(
+                recipient_kp.secret_key(),
+                "ws_verify_01",
+                "dev_verify_01",
+                policy,
+            )
+            .map_err(|e| format!("WorkspaceKeyEnvelope::unwrap failed: {e}"))?;
+
+        let unwrapped_dek_via_ws = artifacts
+            .ws_file_envelope
+            .unwrap(&unwrapped_wk, "ws_verify_01", "res_verify_01", policy)
+            .map_err(|e| format!("WorkspaceFileKeyEnvelope::unwrap failed: {e}"))?;
+
+        let unwrapped_dek_direct = artifacts
+            .direct_file_envelope
+            .unwrap(
+                recipient_kp.secret_key(),
+                "ws_verify_01",
+                "res_verify_01",
+                "dev_verify_01",
+                policy,
+            )
+            .map_err(|e| format!("FileKeyEnvelope::unwrap failed: {e}"))?;
+
+        if unwrapped_dek_via_ws != unwrapped_dek_direct {
+            return Err(VerificationFailure::HarnessError(
+                "unwrapped DEKs from workspace and direct envelopes diverged".to_owned(),
+            ));
+        }
+
+        let payload_key = PayloadKey::from_secret_buffer(unwrapped_dek_via_ws)
+            .map_err(|e| format!("PayloadKey::from_secret_buffer failed: {e}"))?;
+        drop(unwrapped_dek_direct);
+
+        if policy == MemoryLockPolicy::Required
+            && !(payload_key.is_locked() && payload_key.is_core_dump_excluded())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "PayloadKey failed strict mlock or MADV_DONTDUMP assertion".to_owned(),
+            ));
+        }
+
+        let (aes_meta, aes_plain): (DocumentMetadata, ZeroizingPlaintext) = artifacts
+            .aes_blob
+            .open(&payload_key, b"ws:ws_verify_01")
+            .map_err(|e| format!("SealedBlob::open (AES) failed: {e}"))?;
+
+        let (chacha_meta, chacha_plain): (DocumentMetadata, ZeroizingPlaintext) = artifacts
+            .chacha_blob
+            .open(&payload_key, b"ws:ws_verify_01")
+            .map_err(|e| format!("SealedBlob::open (ChaCha) failed: {e}"))?;
+
+        if aes_plain.len() != 32 * 1024 || chacha_plain.len() != 192 * 1024 {
+            return Err(VerificationFailure::HarnessError(
+                "decrypted payload sizes did not match expected sentinel sizes".to_owned(),
+            ));
+        }
+        if policy == MemoryLockPolicy::Required
+            && !(aes_plain.is_locked() && chacha_plain.is_locked())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "decrypted ZeroizingPlaintext buffers were not mlock-pinned under Required policy"
+                    .to_owned(),
+            ));
+        }
+
+        let kp_handle = registry.register_secret(recipient_kp);
+        let wk_handle = registry.register_secret(unwrapped_wk);
+        let key_handle = registry.register_secret(payload_key);
+        let aes_meta_handle = registry.register_secret(aes_meta);
+        let chacha_meta_handle = registry.register_secret(chacha_meta);
+        let aes_plain_handle = registry.register_secret(aes_plain);
+        let chacha_plain_handle = registry.register_secret(chacha_plain);
+
+        if scan_memory {
+            assert_positive_control(
+                "scenario-2-live-session",
+                &[
+                    &client_sk_sentinel,
+                    &wk_sentinel,
+                    &dek_sentinel,
+                    &aes_pt_sentinel,
+                    &chacha_pt_sentinel,
+                    &meta_filename_sentinel,
+                    &meta_vpath_sentinel,
+                    &meta_attr_sentinel,
+                ],
+            )?;
+        }
+
+        // Document close triggers immediate zeroization of all live secret material.
+        let report = registry.on_file_close();
+        if report.reason != PurgeReason::FileClose || report.purged_targets != 7 {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 7 purged targets on FileClose, got {report:?}"
+            )));
+        }
+
+        // Verify fail-closed semantics on purged key and plaintext buffers.
+        key_handle.with_lock(|k| {
+            if k.try_as_bytes() != Err(CryptoError::SecretPurged) {
+                return Err(VerificationFailure::HarnessError(
+                    "purged PayloadKey did not fail closed with SecretPurged".to_owned(),
+                ));
+            }
+            Ok(())
+        })?;
+        aes_plain_handle.with_lock(|pt| {
+            if pt.try_as_slice() != Err(CryptoError::SecretPurged) {
+                return Err(VerificationFailure::HarnessError(
+                    "purged ZeroizingPlaintext did not fail closed with SecretPurged".to_owned(),
+                ));
+            }
+            Ok(())
+        })?;
+        if !(kp_handle.is_purged()
+            && wk_handle.is_purged()
+            && aes_meta_handle.is_purged()
+            && chacha_meta_handle.is_purged()
+            && chacha_plain_handle.is_purged())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "one or more session handles were not marked purged after on_file_close".to_owned(),
+            ));
+        }
+    }
+
+    // Ciphertext artifacts are STILL alive here; verify zero residual key/metadata/plaintext bytes.
+    std::hint::black_box(&artifacts.aes_blob.bytes);
+    std::hint::black_box(&artifacts.chacha_blob.bytes);
+
+    if scan_memory {
+        assert_zero_residual(
+            "scenario-2-post-close-drop",
+            &[
+                &client_sk_sentinel,
+                &wk_sentinel,
+                &dek_sentinel,
+                &naming_sentinel,
+                &aes_pt_sentinel,
+                &chacha_pt_sentinel,
+                &meta_filename_sentinel,
+                &meta_vpath_sentinel,
+                &meta_attr_sentinel,
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Scenario 3: Streaming AEAD (`encrypt_stream`, `rotate_stream`, `ChunkEncryptor`, `ChunkDecryptor`).
+fn scenario_streaming_and_rotation(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!("[Scenario 3] Streaming AEAD, key/suite rotation, and ChunkEncryptor/ChunkDecryptor");
+
+    let old_key_sentinel =
+        MaskedSentinel::binary_32("stream_old_key", b"veil-issue-9-s3-old-key", 0xB1);
+    let new_key_sentinel =
+        MaskedSentinel::binary_32("stream_new_key", b"veil-issue-9-s3-new-key", 0xC2);
+    let stream_pt_sentinel = MaskedSentinel::binary_32(
+        "stream_plaintext",
+        b"veil-issue-9-s3-stream-plaintext",
+        0xD3,
+    );
+
+    let mut rotated_ct = Vec::new();
+    {
+        let old_key = PayloadKey::from_secret_buffer(old_key_sentinel.materialize_secret(policy)?)
+            .map_err(|e| format!("old PayloadKey init failed: {e}"))?;
+        let new_key = PayloadKey::from_secret_buffer(new_key_sentinel.materialize_secret(policy)?)
+            .map_err(|e| format!("new PayloadKey init failed: {e}"))?;
+        let pt = stream_pt_sentinel.materialize_tiled_secret(48 * 1024, policy)?;
+
+        let mut ct_v1 = Vec::new();
+        encrypt_stream(
+            CipherSuite::Aes256Gcm,
+            &old_key,
+            b"stream-aad-v1",
+            8 * 1024,
+            Cursor::new(pt.as_slice()),
+            &mut ct_v1,
+        )
+        .map_err(|e| format!("encrypt_stream failed: {e}"))?;
+
+        rotate_stream(
+            &old_key,
+            b"stream-aad-v1",
+            CipherSuite::ChaCha20Poly1305,
+            &new_key,
+            b"stream-aad-v2",
+            4 * 1024,
+            Cursor::new(&ct_v1),
+            &mut rotated_ct,
+        )
+        .map_err(|e| format!("rotate_stream failed: {e}"))?;
+
+        // Also exercise incremental ChunkEncryptor / ChunkDecryptor + PurgeRegistry.
+        let mut enc = ChunkEncryptor::new(CipherSuite::Aes256Gcm, &new_key, b"chunk-aad", 1024)
+            .map_err(|e| format!("ChunkEncryptor::new failed: {e}"))?;
+        let header = *enc.header_bytes();
+        let frame = enc
+            .encrypt_chunk(&pt.as_slice()[..1024], true)
+            .map_err(|e| format!("encrypt_chunk failed: {e}"))?;
+        let mut dec = ChunkDecryptor::from_header_bytes(&new_key, b"chunk-aad", &header)
+            .map_err(|e| format!("ChunkDecryptor::from_header_bytes failed: {e}"))?;
+        let (chunk_pt, is_final) = dec
+            .decrypt_chunk(&frame)
+            .map_err(|e| format!("decrypt_chunk failed: {e}"))?;
+        if !is_final || chunk_pt.len() != 1024 {
+            return Err(VerificationFailure::HarnessError(
+                "incremental ChunkDecryptor returned unexpected chunk metadata".to_owned(),
+            ));
+        }
+
+        let registry = PurgeRegistry::new();
+        let _enc_h = registry.register_secret(enc);
+        let _dec_h = registry.register_secret(dec);
+        let _pt_h = registry.register_secret(chunk_pt);
+
+        if scan_memory {
+            assert_positive_control(
+                "scenario-3-live",
+                &[&old_key_sentinel, &new_key_sentinel, &stream_pt_sentinel],
+            )?;
+        }
+
+        let report = registry.on_document_transition();
+        if report.purged_targets != 3 {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 3 purged targets on DocumentTransition, got {}",
+                report.purged_targets
+            )));
+        }
+    }
+
+    std::hint::black_box(&rotated_ct);
+    if scan_memory {
+        assert_zero_residual(
+            "scenario-3-post-drop",
+            &[&old_key_sentinel, &new_key_sentinel, &stream_pt_sentinel],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Scenario 4: Tamper / authentication-failure scrubbing across multi-chunk decryption.
+fn scenario_tamper_path_scrubbing(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!("[Scenario 4] Multi-chunk tamper/auth-failure scrubbing verification");
+
+    let key_sentinel = MaskedSentinel::binary_32("tamper_test_key", b"veil-issue-9-s4-key", 0xE4);
+    let pt_sentinel =
+        MaskedSentinel::binary_32("tamper_test_plaintext", b"veil-issue-9-s4-pt", 0xF5);
+
+    let mut tampered_ct = {
+        let key = PayloadKey::from_secret_buffer(key_sentinel.materialize_secret(policy)?)
+            .map_err(|e| format!("tamper key init failed: {e}"))?;
+        let pt = pt_sentinel.materialize_tiled_secret(12 * 1024, policy)?;
+        encrypt_bytes_chunked(
+            CipherSuite::Aes256Gcm,
+            &key,
+            b"tamper-aad",
+            4 * 1024,
+            pt.as_slice(),
+        )
+        .map_err(|e| format!("encrypt_bytes_chunked failed: {e}"))?
+    };
+
+    // Corrupt the very last authentication tag byte so chunks 0 and 1 decrypt cleanly
+    // before chunk 2 fails authentication.
+    if let Some(last) = tampered_ct.last_mut() {
+        *last ^= 0x01;
+    }
+
+    {
+        let key = PayloadKey::from_secret_buffer(key_sentinel.materialize_secret(policy)?)
+            .map_err(|e| format!("tamper decrypt key init failed: {e}"))?;
+        let result = decrypt_bytes(&key, b"tamper-aad", &tampered_ct);
+        if result != Err(CryptoError::AuthenticationFailed) {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected AuthenticationFailed on tampered multi-chunk ciphertext, got {result:?}"
+            )));
+        }
+        // Verify HEADER_LEN is sane and ciphertext stays opaque.
+        if tampered_ct.len() <= HEADER_LEN {
+            return Err(VerificationFailure::HarnessError(
+                "unexpectedly short tampered ciphertext".to_owned(),
+            ));
+        }
+    }
+
+    if scan_memory {
+        assert_zero_residual(
+            "scenario-4-post-tamper-failure",
+            &[&key_sentinel, &pt_sentinel],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Scenario 5: `SignalPurgeGuard` + `TerminationPurgeGuard` RAII teardown lifecycle.
+fn scenario_signal_and_termination_guards(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!("[Scenario 5] SignalPurgeGuard & TerminationPurgeGuard RAII teardown");
+
+    let sig_key_sentinel =
+        MaskedSentinel::binary_32("signal_guard_key", b"veil-issue-9-s5-signal-key", 0x2A);
+    let term_pt_sentinel = MaskedSentinel::binary_32(
+        "termination_guard_plaintext",
+        b"veil-issue-9-s5-term-plaintext",
+        0x3B,
+    );
+
+    {
+        let _sig_guard = SignalPurgeGuard::install()
+            .map_err(|e| format!("SignalPurgeGuard::install failed: {e}"))?;
+        let registry = PurgeRegistry::new();
+        let _term_guard = registry.termination_guard();
+
+        let key = PayloadKey::from_secret_buffer(sig_key_sentinel.materialize_secret(policy)?)
+            .map_err(|e| format!("signal key init failed: {e}"))?;
+        let pt = term_pt_sentinel.materialize_tiled_secret(8 * 1024, policy)?;
+
+        let key_handle = registry.register_secret(key);
+        let pt_handle = registry.register_secret(pt);
+
+        if scan_memory {
+            assert_positive_control("scenario-5-live", &[&sig_key_sentinel, &term_pt_sentinel])?;
+        }
+
+        // Simulate graceful SIGTERM arrival via async-signal-safe recorder and verify purge.
+        record_termination_signal(15);
+        let Some((sig, report)) = registry.poll_signal_and_purge() else {
+            return Err(VerificationFailure::HarnessError(
+                "expected poll_signal_and_purge to observe recorded termination signal".to_owned(),
+            ));
+        };
+        if sig != 15
+            || report.purged_targets != 2
+            || !(key_handle.is_purged() && pt_handle.is_purged())
+        {
+            return Err(VerificationFailure::HarnessError(format!(
+                "unexpected signal purge result: sig={sig}, report={report:?}"
+            )));
+        }
+
+        // Verify key length constant matches KEY_LEN.
+        let fresh = PayloadKey::generate_with_policy(policy)
+            .map_err(|e| format!("PayloadKey::generate_with_policy failed: {e}"))?;
+        if fresh.as_slice().len() != KEY_LEN {
+            return Err(VerificationFailure::HarnessError(
+                "generated PayloadKey length mismatch".to_owned(),
+            ));
+        }
+        let _fresh_h = registry.register_secret(fresh);
+        // Dropping `_term_guard` here automatically purges `_fresh_h`.
+    }
+
+    if scan_memory {
+        assert_zero_residual(
+            "scenario-5-post-termination-guard",
+            &[&sig_key_sentinel, &term_pt_sentinel],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn parse_args() -> Result<RunMode, String> {
+    let mut mode = RunMode::FullScan;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--mode=full-scan" => mode = RunMode::FullScan,
+            "--mode=valgrind" => mode = RunMode::Valgrind,
+            "--self-test-detect-leak" => mode = RunMode::SelfTestDetectLeak,
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` (expected --mode=full-scan, --mode=valgrind, or --self-test-detect-leak)"
+                ));
+            }
+        }
+    }
+    Ok(mode)
+}
+
+fn run(mode: RunMode) -> Result<(), VerificationFailure> {
+    match mode {
+        RunMode::SelfTestDetectLeak => run_self_test_detect_leak(),
+        RunMode::FullScan => {
+            println!("=== Veil Memory-Scrubbing Verification Harness (mode: full-scan) ===");
+            let policy = MemoryLockPolicy::Required;
+            scenario_master_key_and_keypair(policy, true)?;
+            scenario_full_unwrap_decrypt_close(policy, true)?;
+            scenario_streaming_and_rotation(policy, true)?;
+            scenario_tamper_path_scrubbing(policy, true)?;
+            scenario_signal_and_termination_guards(policy, true)?;
+            println!("=== ALL 5 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
+            Ok(())
+        }
+        RunMode::Valgrind => {
+            println!("=== Veil Memory-Scrubbing Verification Harness (mode: valgrind) ===");
+            // Under Valgrind, exercise full lifecycles with BestEffort lock policy so
+            // Valgrind memcheck inspects every allocation/zeroization/deallocation path.
+            let policy = MemoryLockPolicy::BestEffort;
+            scenario_master_key_and_keypair(policy, false)?;
+            scenario_full_unwrap_decrypt_close(policy, false)?;
+            scenario_streaming_and_rotation(policy, false)?;
+            scenario_tamper_path_scrubbing(policy, false)?;
+            scenario_signal_and_termination_guards(policy, false)?;
+            println!("=== ALL 5 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let mode = match parse_args() {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("ERROR: {msg}");
+            return ExitCode::from(EXIT_HARNESS_ERROR);
+        }
+    };
+
+    match run(mode) {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(VerificationFailure::ResidualSentinel(msg)) => {
+            eprintln!("FAIL: {msg}");
+            ExitCode::from(EXIT_RESIDUAL_SENTINEL)
+        }
+        Err(VerificationFailure::HarnessError(msg)) => {
+            eprintln!("ERROR: {msg}");
+            ExitCode::from(EXIT_HARNESS_ERROR)
+        }
+    }
+}

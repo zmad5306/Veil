@@ -26,9 +26,11 @@ veil-storage = { path = "crates/veil-storage" }
 veil-core = { path = "crates/veil-core" }
 
 # Cryptography, KDF, MFA & memory hygiene (Phase 1: #4, #5, #7, #8, #15, #16)
-aes-gcm = "0.10"
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
-argon2 = "0.5"
+ghash = { version = "0.5", features = ["zeroize"] }
+argon2 = { version = "0.5", features = ["zeroize"] }
 hkdf = "0.12"
 sha2 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }

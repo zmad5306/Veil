@@ -8,8 +8,9 @@
 //! - Unique 96-bit CSPRNG stream nonces (`OsRng`), HKDF-SHA256 per-stream subkeys, monotonic
 //!   per-chunk nonces, and domain-separated AAD binding of header, sequence number, finality
 //!   flag, chunk length, and caller context.
-//! - `zeroize::Zeroizing` wrappers for symmetric keys, derived subkeys, and decrypted plaintext
-//!   slices so Story #8 `LockedBuffer` types can drop in seamlessly.
+//! - Swap-pinned, page-isolated [`SecretBuffer`] (backed by [`crate::memory::LockedBuffer`])
+//!   containers for symmetric keys, derived subkeys, chunk buffers, and decrypted plaintext so
+//!   all secret material shares one unified pinned/zeroized/[`Purgeable`] lifecycle.
 
 use core::fmt;
 use std::io::{self, Cursor, Read, Write};
@@ -25,9 +26,10 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::CryptoError;
+use crate::memory::{MemoryLockPolicy, Purgeable, SecretBuffer};
 
 /// Current binary envelope format version for encrypted Veil payloads.
 pub const ENVELOPE_FORMAT_VERSION: u16 = 1;
@@ -68,11 +70,12 @@ const CHUNK_FLAG_FINAL: u8 = 0x01;
 const STREAM_SUBKEY_DOMAIN: &[u8] = b"veil-aead-stream-subkey-v1";
 const CHUNK_AAD_DOMAIN: &[u8] = b"veil-aead-chunk-aad-v1";
 
-/// Self-scrubbing plaintext byte buffer backed by [`zeroize::Zeroizing`].
+/// Self-scrubbing, OS-pinned (`mlock` / `VirtualLock`) plaintext byte buffer backed by
+/// [`SecretBuffer`] (which wraps [`crate::memory::LockedBuffer`]).
 ///
-/// Designed as a transitional alias that can seamlessly adopt OS-pinned
-/// `LockedBuffer` containers from Story #8.
-pub type ZeroizingPlaintext = Zeroizing<Vec<u8>>;
+/// Shares the unified page-isolated, core-dump-excluded, [`Purgeable`], and
+/// [`ZeroizeOnDrop`] lifecycle with all cryptographic keys in `veil-crypto`.
+pub type ZeroizingPlaintext = SecretBuffer;
 
 /// Supported authenticated encryption cipher suites for binary-agnostic payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -180,61 +183,160 @@ impl fmt::Display for CipherSuite {
     }
 }
 
-/// 256-bit symmetric AEAD payload key backed by [`zeroize::Zeroizing`].
+/// 256-bit symmetric AEAD payload key stored inside a swap-pinned [`SecretBuffer`]
+/// (backed by [`crate::memory::LockedBuffer`]).
 ///
-/// Redacts key bytes from [`fmt::Debug`], compares in constant time, and automatically
-/// overwrites backing key material when dropped.
-#[derive(Clone)]
+/// Redacts key bytes from [`fmt::Debug`], omits `Serialize` and `Clone` so keys cannot
+/// accidentally leave pinned memory, compares in constant time, integrates with
+/// [`crate::memory::PurgeRegistry`] via [`Purgeable`], and automatically scrubs and
+/// unlocks backing pages on drop.
 pub struct PayloadKey {
-    bytes: Zeroizing<[u8; KEY_LEN]>,
+    bytes: SecretBuffer,
 }
 
 impl PayloadKey {
-    /// Generates a fresh cryptographically random 256-bit symmetric key via [`OsRng`].
-    #[must_use]
-    pub fn generate() -> Self {
-        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
-        OsRng.fill_bytes(&mut *raw);
-        Self { bytes: raw }
+    /// Generates a fresh cryptographically random 256-bit symmetric key via [`OsRng`]
+    /// using [`MemoryLockPolicy::BestEffort`].
+    pub fn generate() -> Result<Self, CryptoError> {
+        Self::generate_with_policy(MemoryLockPolicy::BestEffort)
     }
 
-    /// Generates a fresh independent symmetric key for key-rotation workflows.
-    #[must_use]
-    pub fn rotate(&self) -> Self {
-        Self::generate()
+    /// Generates a fresh cryptographically random 256-bit symmetric key via [`OsRng`]
+    /// directly inside a [`SecretBuffer`] governed by `policy`.
+    pub fn generate_with_policy(policy: MemoryLockPolicy) -> Result<Self, CryptoError> {
+        let mut bytes = SecretBuffer::zeroed(KEY_LEN, policy)?;
+        OsRng.fill_bytes(bytes.as_mut_slice());
+        Ok(Self { bytes })
     }
 
-    /// Wraps an owned 32-byte array in a zeroizing [`PayloadKey`].
-    #[must_use]
-    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
-        Self {
-            bytes: Zeroizing::new(bytes),
-        }
+    /// Generates a fresh independent symmetric key for key-rotation workflows,
+    /// preserving this key's [`MemoryLockPolicy`].
+    pub fn rotate(&self) -> Result<Self, CryptoError> {
+        Self::generate_with_policy(self.policy())
     }
 
-    /// Copies a 32-byte key slice into a zeroizing [`PayloadKey`].
+    /// Wraps an existing 32-byte [`SecretBuffer`] (e.g. returned by [`crate::envelope::unwrap_key`]
+    /// or [`crate::envelope::FileKeyEnvelope::unwrap`]) without copying key bytes.
+    pub fn from_secret_buffer(bytes: SecretBuffer) -> Result<Self, CryptoError> {
+        let _ = bytes.try_as_array::<KEY_LEN>()?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrows the underlying pinned [`SecretBuffer`] (for passing directly into key-envelope
+    /// wrapping APIs without copying key material).
+    #[must_use]
+    pub const fn as_secret_buffer(&self) -> &SecretBuffer {
+        &self.bytes
+    }
+
+    /// Consumes this [`PayloadKey`] and returns its underlying pinned [`SecretBuffer`].
+    #[must_use]
+    pub fn into_secret_buffer(self) -> SecretBuffer {
+        self.bytes
+    }
+
+    /// Copies a 32-byte array into a pinned [`PayloadKey`] using [`MemoryLockPolicy::BestEffort`]
+    /// and immediately zeroizes the caller-passed stack copy.
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Result<Self, CryptoError> {
+        Self::from_bytes_with_policy(bytes, MemoryLockPolicy::BestEffort)
+    }
+
+    /// Copies a 32-byte array into a pinned [`PayloadKey`] under `policy` and immediately
+    /// zeroizes the stack copy, even if strict pinning fails.
+    pub fn from_bytes_with_policy(
+        mut bytes: [u8; KEY_LEN],
+        policy: MemoryLockPolicy,
+    ) -> Result<Self, CryptoError> {
+        let secret = SecretBuffer::from_mut_slice(&mut bytes, policy)?;
+        Ok(Self { bytes: secret })
+    }
+
+    /// Copies a 32-byte key slice into a pinned [`PayloadKey`] using [`MemoryLockPolicy::BestEffort`].
     pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
+        Self::from_slice_with_policy(slice, MemoryLockPolicy::BestEffort)
+    }
+
+    /// Copies a 32-byte key slice into a pinned [`PayloadKey`] under `policy`.
+    pub fn from_slice_with_policy(
+        slice: &[u8],
+        policy: MemoryLockPolicy,
+    ) -> Result<Self, CryptoError> {
         if slice.len() != KEY_LEN {
             return Err(CryptoError::InvalidKeyLength {
                 expected: KEY_LEN,
                 actual: slice.len(),
             });
         }
-        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
-        raw.copy_from_slice(slice);
-        Ok(Self { bytes: raw })
+        let bytes = SecretBuffer::with_policy(slice, policy)?;
+        Ok(Self { bytes })
     }
 
-    /// Borrows the underlying 32-byte key array.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
-        &self.bytes
+    /// Clones this key into a distinct page-isolated [`PayloadKey`] under the same policy.
+    pub fn try_clone(&self) -> Result<Self, CryptoError> {
+        Ok(Self {
+            bytes: self.bytes.try_clone()?,
+        })
     }
 
-    /// Borrows the underlying 32-byte key slice.
+    /// Borrows the underlying 32-byte key array, failing closed with [`CryptoError::SecretPurged`]
+    /// if the key has been purged.
+    pub fn try_as_bytes(&self) -> Result<&[u8; KEY_LEN], CryptoError> {
+        self.bytes.try_as_array::<KEY_LEN>()
+    }
+
+    /// Borrows the underlying key slice (`&[]` if purged).
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         self.bytes.as_slice()
+    }
+
+    /// Borrows the underlying key slice, failing closed with [`CryptoError::SecretPurged`]
+    /// if the key has been purged.
+    pub fn try_as_slice(&self) -> Result<&[u8], CryptoError> {
+        self.bytes.try_as_slice()
+    }
+
+    /// Returns `true` if the backing OS pages are currently pinned against swap.
+    #[must_use]
+    pub const fn is_locked(&self) -> bool {
+        self.bytes.is_locked()
+    }
+
+    /// Returns `true` if core-dump exclusion was applied to the backing pages.
+    #[must_use]
+    pub const fn is_core_dump_excluded(&self) -> bool {
+        self.bytes.is_core_dump_excluded()
+    }
+
+    /// Returns the active [`MemoryLockPolicy`] for this key.
+    #[must_use]
+    pub const fn policy(&self) -> MemoryLockPolicy {
+        self.bytes.policy()
+    }
+
+    /// Returns `true` if [`PayloadKey::purge`] has been invoked.
+    #[must_use]
+    pub const fn is_purged(&self) -> bool {
+        self.bytes.is_purged()
+    }
+
+    /// Immediately overwrites, unlocks, and releases the key's backing pages.
+    pub fn purge(&mut self) {
+        self.bytes.purge();
+    }
+}
+
+impl TryFrom<SecretBuffer> for PayloadKey {
+    type Error = CryptoError;
+
+    fn try_from(bytes: SecretBuffer) -> Result<Self, Self::Error> {
+        Self::from_secret_buffer(bytes)
+    }
+}
+
+impl From<PayloadKey> for SecretBuffer {
+    fn from(key: PayloadKey) -> Self {
+        key.into_secret_buffer()
     }
 }
 
@@ -244,9 +346,33 @@ impl AsRef<[u8]> for PayloadKey {
     }
 }
 
+impl Zeroize for PayloadKey {
+    fn zeroize(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PayloadKey {}
+
+impl Purgeable for PayloadKey {
+    fn purge(&mut self) {
+        Self::purge(self);
+    }
+
+    fn is_purged(&self) -> bool {
+        Self::is_purged(self)
+    }
+}
+
+impl ConstantTimeEq for PayloadKey {
+    fn ct_eq(&self, other: &Self) -> subtle::Choice {
+        self.bytes.ct_eq(&other.bytes)
+    }
+}
+
 impl PartialEq for PayloadKey {
     fn eq(&self, other: &Self) -> bool {
-        self.bytes.ct_eq(&*other.bytes).into()
+        self.ct_eq(other).into()
     }
 }
 
@@ -254,7 +380,13 @@ impl Eq for PayloadKey {}
 
 impl fmt::Debug for PayloadKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "PayloadKey([REDACTED; {KEY_LEN} bytes])")
+        write!(
+            f,
+            "PayloadKey([REDACTED; {} bytes, locked={}, purged={}])",
+            self.bytes.len(),
+            self.is_locked(),
+            self.is_purged()
+        )
     }
 }
 
@@ -398,18 +530,24 @@ enum CipherEngine {
 }
 
 impl CipherEngine {
-    fn new(suite: CipherSuite, master_key: &PayloadKey, base_nonce: &[u8; NONCE_LEN]) -> Self {
-        let subkey = derive_stream_subkey(suite, master_key, base_nonce);
-        match suite {
+    fn new(
+        suite: CipherSuite,
+        master_key: &PayloadKey,
+        base_nonce: &[u8; NONCE_LEN],
+    ) -> Result<Self, CryptoError> {
+        let subkey = derive_stream_subkey(suite, master_key, base_nonce)?;
+        let subkey_bytes = subkey.try_as_array::<KEY_LEN>()?;
+        let engine = match suite {
             CipherSuite::Aes256Gcm => {
-                let key = AesKey::<Aes256Gcm>::from_slice(&*subkey);
+                let key = AesKey::<Aes256Gcm>::from_slice(subkey_bytes);
                 Self::Aes(Box::new(Aes256Gcm::new(key)))
             }
             CipherSuite::ChaCha20Poly1305 => {
-                let key = ChaChaKey::from_slice(&*subkey);
+                let key = ChaChaKey::from_slice(subkey_bytes);
                 Self::ChaCha(Box::new(ChaCha20Poly1305::new(key)))
             }
-        }
+        };
+        Ok(engine)
     }
 
     fn encrypt_in_place(
@@ -467,21 +605,23 @@ impl CipherEngine {
 }
 
 /// Derives a per-stream 256-bit AEAD subkey from `(master_key, base_nonce, cipher_suite)`
-/// using HKDF-SHA256 so repeated saves/rotations never share stream keys.
+/// using HKDF-SHA256 directly into a swap-pinned [`SecretBuffer`] honoring `master_key.policy()`.
 fn derive_stream_subkey(
     suite: CipherSuite,
     master_key: &PayloadKey,
     base_nonce: &[u8; NONCE_LEN],
-) -> Zeroizing<[u8; KEY_LEN]> {
-    let hk = Hkdf::<Sha256>::new(Some(base_nonce), master_key.as_slice());
+) -> Result<SecretBuffer, CryptoError> {
+    let key_bytes = master_key.try_as_bytes()?;
+    let hk = Hkdf::<Sha256>::new(Some(base_nonce), key_bytes);
     let mut info = [0u8; STREAM_SUBKEY_DOMAIN.len() + 1];
     info[..STREAM_SUBKEY_DOMAIN.len()].copy_from_slice(STREAM_SUBKEY_DOMAIN);
     info[STREAM_SUBKEY_DOMAIN.len()] = suite.id();
 
-    let mut subkey = Zeroizing::new([0u8; KEY_LEN]);
-    // Expanding 32 bytes (<= 255 * HashLen) with HKDF-SHA256 is infallible.
-    let _ = hk.expand(&info, &mut *subkey);
-    subkey
+    let mut subkey = SecretBuffer::zeroed(KEY_LEN, master_key.policy())?;
+    hk.expand(&info, subkey.as_mut_slice()).map_err(|_| {
+        CryptoError::KeyDerivationFailed("HKDF-SHA256 stream subkey expansion failed".to_owned())
+    })?;
+    Ok(subkey)
 }
 
 /// Builds the canonical per-chunk AAD binding the stream header, 64-bit sequence index,
@@ -508,11 +648,16 @@ fn build_chunk_aad(
 }
 
 /// Stateful chunked AEAD encryptor for incremental push/async pipelines.
+///
+/// Shares the crate's unified [`Purgeable`] / [`ZeroizeOnDrop`] lifecycle: calling
+/// [`ChunkEncryptor::purge`] or dropping the encryptor immediately zeroes its cipher
+/// key schedule and pinned AAD buffer.
 pub struct ChunkEncryptor {
     header: StreamHeader,
     header_bytes: [u8; HEADER_LEN],
-    engine: CipherEngine,
-    external_aad: Zeroizing<Vec<u8>>,
+    engine: Option<CipherEngine>,
+    external_aad: SecretBuffer,
+    policy: MemoryLockPolicy,
     chunk_index: u64,
     finalized: bool,
 }
@@ -523,27 +668,32 @@ impl fmt::Debug for ChunkEncryptor {
             .field("header", &self.header)
             .field("chunk_index", &self.chunk_index)
             .field("finalized", &self.finalized)
+            .field("purged", &self.is_purged())
             .field("engine", &"[REDACTED]")
             .finish_non_exhaustive()
     }
 }
 
 impl ChunkEncryptor {
-    /// Initializes a new [`ChunkEncryptor`] with a fresh CSPRNG 96-bit stream nonce.
+    /// Initializes a new [`ChunkEncryptor`] with a fresh CSPRNG 96-bit stream nonce,
+    /// inheriting `key.policy()` for all internal secret buffers.
     pub fn new(
         cipher_suite: CipherSuite,
         key: &PayloadKey,
         aad: &[u8],
         chunk_size: usize,
     ) -> Result<Self, CryptoError> {
+        let policy = key.policy();
         let header = StreamHeader::new(cipher_suite, chunk_size)?;
         let header_bytes = header.to_bytes();
-        let engine = CipherEngine::new(cipher_suite, key, &header.base_nonce);
+        let engine = CipherEngine::new(cipher_suite, key, &header.base_nonce)?;
+        let external_aad = SecretBuffer::with_policy(aad, policy)?;
         Ok(Self {
             header,
             header_bytes,
-            engine,
-            external_aad: Zeroizing::new(aad.to_vec()),
+            engine: Some(engine),
+            external_aad,
+            policy,
             chunk_index: 0,
             finalized: false,
         })
@@ -573,13 +723,39 @@ impl ChunkEncryptor {
         self.finalized
     }
 
-    /// Encrypts a single plaintext chunk and returns its framed wire bytes
-    /// (`[flags: 1B][plaintext_len: 4B BE][ciphertext][tag: 16B]`).
+    /// Returns the [`MemoryLockPolicy`] inherited from the initializing [`PayloadKey`].
+    #[must_use]
+    pub const fn policy(&self) -> MemoryLockPolicy {
+        self.policy
+    }
+
+    /// Returns `true` if [`ChunkEncryptor::purge`] has been invoked.
+    #[must_use]
+    pub const fn is_purged(&self) -> bool {
+        self.engine.is_none()
+    }
+
+    /// Immediately drops and zeroizes the active cipher state and pinned AAD buffer.
+    pub fn purge(&mut self) {
+        self.engine = None;
+        self.external_aad.purge();
+        self.header_bytes.zeroize();
+        self.finalized = true;
+    }
+
+    /// Encrypts a single plaintext chunk inside a page-pinned [`SecretBuffer`] and returns
+    /// its framed wire bytes (`[flags: 1B][plaintext_len: 4B BE][ciphertext][tag: 16B]`).
+    ///
+    /// Plaintext is never copied into an unpinned `Vec<u8>`; only authenticated ciphertext
+    /// bytes are emitted into the returned wire frame.
     pub fn encrypt_chunk(
         &mut self,
         plaintext: &[u8],
         is_final: bool,
     ) -> Result<Vec<u8>, CryptoError> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Err(CryptoError::SecretPurged);
+        };
         if self.finalized {
             return Err(CryptoError::SequenceOverflow);
         }
@@ -611,25 +787,16 @@ impl ChunkEncryptor {
             self.chunk_index,
             flags,
             plaintext_len,
-            &self.external_aad,
+            self.external_aad.try_as_slice()?,
         );
+
+        let mut seal_buf = SecretBuffer::with_policy(plaintext, self.policy)?;
+        let tag = engine.encrypt_in_place(&nonce, &chunk_aad, seal_buf.as_mut_slice())?;
 
         let mut frame = Vec::with_capacity(CHUNK_PREFIX_LEN + plaintext.len() + TAG_LEN);
         frame.push(flags);
         frame.extend_from_slice(&plaintext_len.to_be_bytes());
-        frame.extend_from_slice(plaintext);
-
-        let tag =
-            match self
-                .engine
-                .encrypt_in_place(&nonce, &chunk_aad, &mut frame[CHUNK_PREFIX_LEN..])
-            {
-                Ok(tag) => tag,
-                Err(err) => {
-                    frame.zeroize();
-                    return Err(err);
-                }
-            };
+        frame.extend_from_slice(seal_buf.as_slice());
         frame.extend_from_slice(&tag);
 
         if is_final {
@@ -646,12 +813,40 @@ impl ChunkEncryptor {
     }
 }
 
+impl Zeroize for ChunkEncryptor {
+    fn zeroize(&mut self) {
+        self.purge();
+    }
+}
+
+impl Drop for ChunkEncryptor {
+    fn drop(&mut self) {
+        self.purge();
+    }
+}
+
+impl ZeroizeOnDrop for ChunkEncryptor {}
+
+impl Purgeable for ChunkEncryptor {
+    fn purge(&mut self) {
+        Self::purge(self);
+    }
+
+    fn is_purged(&self) -> bool {
+        Self::is_purged(self)
+    }
+}
+
 /// Stateful chunked AEAD decryptor for incremental frame verification and decryption.
+///
+/// Decrypts every chunk directly inside a swap-pinned [`ZeroizingPlaintext`] ([`SecretBuffer`])
+/// and shares the crate's unified [`Purgeable`] / [`ZeroizeOnDrop`] lifecycle.
 pub struct ChunkDecryptor {
     header: StreamHeader,
     header_bytes: [u8; HEADER_LEN],
-    engine: CipherEngine,
-    external_aad: Zeroizing<Vec<u8>>,
+    engine: Option<CipherEngine>,
+    external_aad: SecretBuffer,
+    policy: MemoryLockPolicy,
     chunk_index: u64,
     finalized: bool,
 }
@@ -662,26 +857,31 @@ impl fmt::Debug for ChunkDecryptor {
             .field("header", &self.header)
             .field("chunk_index", &self.chunk_index)
             .field("finalized", &self.finalized)
+            .field("purged", &self.is_purged())
             .field("engine", &"[REDACTED]")
             .finish_non_exhaustive()
     }
 }
 
 impl ChunkDecryptor {
-    /// Initializes a [`ChunkDecryptor`] from a raw 23-byte wire header.
+    /// Initializes a [`ChunkDecryptor`] from a raw 23-byte wire header,
+    /// inheriting `key.policy()` for all decrypted [`ZeroizingPlaintext`] chunks.
     pub fn from_header_bytes(
         key: &PayloadKey,
         aad: &[u8],
         raw_header: &[u8],
     ) -> Result<Self, CryptoError> {
+        let policy = key.policy();
         let header = StreamHeader::from_bytes(raw_header)?;
         let header_bytes = header.to_bytes();
-        let engine = CipherEngine::new(header.cipher_suite, key, &header.base_nonce);
+        let engine = CipherEngine::new(header.cipher_suite, key, &header.base_nonce)?;
+        let external_aad = SecretBuffer::with_policy(aad, policy)?;
         Ok(Self {
             header,
             header_bytes,
-            engine,
-            external_aad: Zeroizing::new(aad.to_vec()),
+            engine: Some(engine),
+            external_aad,
+            policy,
             chunk_index: 0,
             finalized: false,
         })
@@ -699,12 +899,35 @@ impl ChunkDecryptor {
         self.finalized
     }
 
+    /// Returns the [`MemoryLockPolicy`] inherited from the initializing [`PayloadKey`].
+    #[must_use]
+    pub const fn policy(&self) -> MemoryLockPolicy {
+        self.policy
+    }
+
+    /// Returns `true` if [`ChunkDecryptor::purge`] has been invoked.
+    #[must_use]
+    pub const fn is_purged(&self) -> bool {
+        self.engine.is_none()
+    }
+
+    /// Immediately drops and zeroizes the active cipher state and pinned AAD buffer.
+    pub fn purge(&mut self) {
+        self.engine = None;
+        self.external_aad.purge();
+        self.header_bytes.zeroize();
+        self.finalized = true;
+    }
+
     /// Authenticates and decrypts a single framed chunk (`[flags][len][ciphertext][tag]`),
-    /// returning `(ZeroizingPlaintext, is_final)`.
+    /// returning `(ZeroizingPlaintext, is_final)` in a swap-pinned [`SecretBuffer`].
     pub fn decrypt_chunk(
         &mut self,
         frame: &[u8],
     ) -> Result<(ZeroizingPlaintext, bool), CryptoError> {
+        if self.engine.is_none() {
+            return Err(CryptoError::SecretPurged);
+        }
         if self.finalized {
             return Err(CryptoError::MalformedStream(
                 "unexpected chunk after authenticated final frame".to_owned(),
@@ -755,35 +978,31 @@ impl ChunkDecryptor {
         let mut tag_bytes = [0u8; TAG_LEN];
         tag_bytes.copy_from_slice(&frame[ct_end..expected_frame_len]);
 
-        self.decrypt_raw_parts(
-            flags,
-            is_final,
-            plaintext_len,
-            &frame[CHUNK_PREFIX_LEN..ct_end],
-            &tag_bytes,
-        )
+        let buffer = SecretBuffer::with_policy(&frame[CHUNK_PREFIX_LEN..ct_end], self.policy)?;
+        self.decrypt_in_place_buffer(flags, is_final, plaintext_len, buffer, &tag_bytes)
     }
 
-    fn decrypt_raw_parts(
+    fn decrypt_in_place_buffer(
         &mut self,
         flags: u8,
         is_final: bool,
         plaintext_len: u32,
-        ciphertext: &[u8],
+        mut buffer: ZeroizingPlaintext,
         tag_bytes: &[u8; TAG_LEN],
     ) -> Result<(ZeroizingPlaintext, bool), CryptoError> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Err(CryptoError::SecretPurged);
+        };
         let nonce = derive_chunk_nonce(&self.header.base_nonce, self.chunk_index);
         let chunk_aad = build_chunk_aad(
             &self.header_bytes,
             self.chunk_index,
             flags,
             plaintext_len,
-            &self.external_aad,
+            self.external_aad.try_as_slice()?,
         );
 
-        let mut buffer = Zeroizing::new(ciphertext.to_vec());
-        self.engine
-            .decrypt_in_place(&nonce, &chunk_aad, &mut buffer, tag_bytes)?;
+        engine.decrypt_in_place(&nonce, &chunk_aad, buffer.as_mut_slice(), tag_bytes)?;
 
         if is_final {
             self.finalized = true;
@@ -799,11 +1018,35 @@ impl ChunkDecryptor {
     }
 }
 
+impl Zeroize for ChunkDecryptor {
+    fn zeroize(&mut self) {
+        self.purge();
+    }
+}
+
+impl Drop for ChunkDecryptor {
+    fn drop(&mut self) {
+        self.purge();
+    }
+}
+
+impl ZeroizeOnDrop for ChunkDecryptor {}
+
+impl Purgeable for ChunkDecryptor {
+    fn purge(&mut self) {
+        Self::purge(self);
+    }
+
+    fn is_purged(&self) -> bool {
+        Self::is_purged(self)
+    }
+}
+
 /// Encrypts an arbitrary raw binary stream (`Read` -> `Write`) using chunked AEAD framing
 /// and a fresh 96-bit CSPRNG stream nonce.
 ///
-/// Plaintext read buffers are wrapped in [`Zeroizing`] so intermediate chunks are scrubbed
-/// on drop regardless of success or error.
+/// Plaintext read buffers live inside a swap-pinned [`SecretBuffer`] so intermediate
+/// chunks are scrubbed and unlocked on drop regardless of success or error.
 pub fn encrypt_stream<R: Read, W: Write>(
     cipher_suite: CipherSuite,
     key: &PayloadKey,
@@ -815,16 +1058,21 @@ pub fn encrypt_stream<R: Read, W: Write>(
     let mut encryptor = ChunkEncryptor::new(cipher_suite, key, aad, chunk_size)?;
     writer.write_all(encryptor.header_bytes())?;
 
-    let mut chunk_buf = Zeroizing::new(vec![0u8; chunk_size]);
-    let mut lookahead = Zeroizing::new([0u8; 1]);
+    // Allocate `chunk_size + 1` bytes inside a single page-pinned SecretBuffer:
+    // `[..chunk_size]` holds the current plaintext chunk and `[chunk_size]` holds the
+    // 1-byte lookahead probe used to identify the final frame without extra page locks.
+    let mut scratch = SecretBuffer::zeroed(chunk_size + 1, key.policy())?;
     let mut has_lookahead = false;
 
     loop {
         let filled = if has_lookahead {
-            chunk_buf[0] = lookahead[0];
-            1 + read_up_to_eof(&mut reader, &mut chunk_buf[1..])?
+            let buf = scratch.as_mut_slice();
+            buf[0] = buf[chunk_size];
+            buf[chunk_size] = 0;
+            1 + read_up_to_eof(&mut reader, &mut buf[1..chunk_size])?
         } else {
-            read_up_to_eof(&mut reader, &mut chunk_buf[..])?
+            let buf = scratch.as_mut_slice();
+            read_up_to_eof(&mut reader, &mut buf[..chunk_size])?
         };
 
         if filled == 0 {
@@ -834,19 +1082,22 @@ pub fn encrypt_stream<R: Read, W: Write>(
         }
 
         if filled < chunk_size {
-            let final_frame = encryptor.encrypt_chunk(&chunk_buf[..filled], true)?;
-            chunk_buf[..filled].zeroize();
+            let final_frame = encryptor.encrypt_chunk(&scratch.as_slice()[..filled], true)?;
+            scratch.as_mut_slice()[..filled].zeroize();
             writer.write_all(&final_frame)?;
             break;
         }
 
         // `filled == chunk_size`: probe 1 byte to determine whether EOF immediately follows.
-        let probe_n = read_up_to_eof(&mut reader, &mut lookahead[..])?;
+        let probe_n = read_up_to_eof(
+            &mut reader,
+            &mut scratch.as_mut_slice()[chunk_size..=chunk_size],
+        )?;
         let is_final = probe_n == 0;
         has_lookahead = !is_final;
 
-        let frame = encryptor.encrypt_chunk(&chunk_buf[..chunk_size], is_final)?;
-        chunk_buf.as_mut_slice().zeroize();
+        let frame = encryptor.encrypt_chunk(&scratch.as_slice()[..chunk_size], is_final)?;
+        scratch.as_mut_slice()[..chunk_size].zeroize();
         writer.write_all(&frame)?;
 
         if is_final {
@@ -860,9 +1111,10 @@ pub fn encrypt_stream<R: Read, W: Write>(
 
 /// Authenticates and decrypts an encrypted binary stream (`Read` -> `Write`).
 ///
-/// Each chunk is verified inside a [`Zeroizing`] buffer before any plaintext bytes from
-/// that chunk are written to `writer`. Truncated streams, reordered chunks, wrong keys,
-/// header tampering, and trailing unauthenticated bytes all fail deterministically.
+/// Each chunk is verified directly inside a swap-pinned [`ZeroizingPlaintext`]
+/// ([`SecretBuffer`]) before any plaintext bytes from that chunk are written to `writer`.
+/// Truncated streams, reordered chunks, wrong keys, header tampering, and trailing
+/// unauthenticated bytes all fail deterministically.
 pub fn decrypt_stream<R: Read, W: Write>(
     key: &PayloadKey,
     aad: &[u8],
@@ -877,19 +1129,66 @@ pub fn decrypt_stream<R: Read, W: Write>(
         if is_final {
             // Verify clean EOF before flushing final chunk bytes.
             ensure_clean_eof(&mut reader)?;
-            writer.write_all(&plaintext)?;
+            writer.write_all(plaintext.as_slice())?;
             writer.flush()?;
             return Ok(*decryptor.header());
         }
-        writer.write_all(&plaintext)?;
+        writer.write_all(plaintext.as_slice())?;
     }
+}
+
+/// Authenticates and decrypts an encrypted stream directly into a single swap-pinned
+/// [`ZeroizingPlaintext`] ([`SecretBuffer`]) without ever staging plaintext in an
+/// unpinned growing `Vec<u8>`.
+pub(crate) fn decrypt_reader_to_secret_buffer<R: Read>(
+    key: &PayloadKey,
+    aad: &[u8],
+    mut reader: R,
+) -> Result<ZeroizingPlaintext, CryptoError> {
+    let raw_header = read_stream_header_bytes(&mut reader)?;
+    let mut decryptor = ChunkDecryptor::from_header_bytes(key, aad, &raw_header)?;
+    let policy = decryptor.policy();
+
+    let mut chunks: Vec<ZeroizingPlaintext> = Vec::new();
+    let mut total_len = 0usize;
+
+    loop {
+        let (plaintext, is_final) = read_and_decrypt_next_chunk(&mut reader, &mut decryptor)?;
+        if is_final {
+            ensure_clean_eof(&mut reader)?;
+        }
+        total_len = total_len.checked_add(plaintext.len()).ok_or_else(|| {
+            CryptoError::MemoryAllocationFailed("decrypted payload length overflowed".to_owned())
+        })?;
+        chunks.push(plaintext);
+        if is_final {
+            break;
+        }
+    }
+
+    if chunks.len() == 1 {
+        return chunks.pop().ok_or_else(|| {
+            CryptoError::MalformedStream("missing decrypted final chunk".to_owned())
+        });
+    }
+
+    let mut combined = SecretBuffer::zeroed(total_len, policy)?;
+    let dst = combined.as_mut_slice();
+    let mut offset = 0usize;
+    for chunk in &chunks {
+        let slice = chunk.as_slice();
+        dst[offset..offset + slice.len()].copy_from_slice(slice);
+        offset += slice.len();
+    }
+    Ok(combined)
 }
 
 /// Streams an encrypted payload under `(old_key, old_aad)` directly into a newly encrypted
 /// stream under `(new_cipher, new_key, new_aad, new_chunk_size)` with a fresh CSPRNG nonce.
 ///
-/// Operates in bounded `O(old_chunk_size + new_chunk_size)` [`Zeroizing`] memory so multi-MB
-/// and multi-GB blobs can rotate keys, nonces, or cipher suites without full-file buffering.
+/// Operates in bounded `O(old_chunk_size + new_chunk_size)` swap-pinned [`SecretBuffer`]
+/// memory so multi-MB and multi-GB blobs can rotate keys, nonces, or cipher suites without
+/// full-file buffering or unpinned plaintext staging.
 #[allow(clippy::too_many_arguments)]
 pub fn rotate_stream<R: Read, W: Write>(
     old_key: &PayloadKey,
@@ -906,7 +1205,9 @@ pub fn rotate_stream<R: Read, W: Write>(
     let mut encryptor = ChunkEncryptor::new(new_cipher, new_key, new_aad, new_chunk_size)?;
     writer.write_all(encryptor.header_bytes())?;
 
-    let mut accumulator = Zeroizing::new(Vec::with_capacity(new_chunk_size));
+    let effective_policy = old_key.policy().strictest(new_key.policy());
+    let mut accumulator = SecretBuffer::zeroed(new_chunk_size, effective_policy)?;
+    let mut acc_len = 0usize;
 
     loop {
         let (plaintext, is_final) = read_and_decrypt_next_chunk(&mut reader, &mut decryptor)?;
@@ -914,25 +1215,25 @@ pub fn rotate_stream<R: Read, W: Write>(
             ensure_clean_eof(&mut reader)?;
         }
 
-        let mut remaining: &[u8] = &plaintext;
+        let mut remaining = plaintext.as_slice();
         while !remaining.is_empty() {
-            if accumulator.len() == new_chunk_size {
+            if acc_len == new_chunk_size {
                 // At least 1 byte follows in `remaining`, so `accumulator` is strictly non-final.
-                let frame = encryptor.encrypt_chunk(&accumulator, false)?;
-                accumulator.zeroize();
-                accumulator.clear();
+                let frame = encryptor.encrypt_chunk(&accumulator.as_slice()[..acc_len], false)?;
+                accumulator.as_mut_slice()[..acc_len].zeroize();
+                acc_len = 0;
                 writer.write_all(&frame)?;
             }
-            let space = new_chunk_size - accumulator.len();
+            let space = new_chunk_size - acc_len;
             let take = space.min(remaining.len());
-            accumulator.extend_from_slice(&remaining[..take]);
+            accumulator.as_mut_slice()[acc_len..acc_len + take].copy_from_slice(&remaining[..take]);
+            acc_len += take;
             remaining = &remaining[take..];
         }
 
         if is_final {
-            let final_frame = encryptor.encrypt_chunk(&accumulator, true)?;
-            accumulator.zeroize();
-            accumulator.clear();
+            let final_frame = encryptor.encrypt_chunk(&accumulator.as_slice()[..acc_len], true)?;
+            accumulator.as_mut_slice()[..acc_len].zeroize();
             writer.write_all(&final_frame)?;
             writer.flush()?;
             return Ok(*encryptor.header());
@@ -976,17 +1277,14 @@ pub fn encrypt_bytes_chunked(
     Ok(out)
 }
 
-/// Authenticates and decrypts an in-memory encrypted payload into a [`ZeroizingPlaintext`] buffer.
+/// Authenticates and decrypts an in-memory encrypted payload directly into a swap-pinned
+/// [`ZeroizingPlaintext`] ([`SecretBuffer`]) inheriting `key.policy()`.
 pub fn decrypt_bytes(
     key: &PayloadKey,
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<ZeroizingPlaintext, CryptoError> {
-    let mut out = Zeroizing::new(Vec::with_capacity(
-        ciphertext.len().saturating_sub(HEADER_LEN),
-    ));
-    decrypt_stream(key, aad, Cursor::new(ciphertext), &mut *out)?;
-    Ok(out)
+    decrypt_reader_to_secret_buffer(key, aad, Cursor::new(ciphertext))
 }
 
 /// Re-encrypts `ciphertext` under the same [`PayloadKey`] and [`CipherSuite`] with a freshly
@@ -1012,8 +1310,9 @@ pub fn reencrypt_with_nonce_rotation(
     Ok(rotated)
 }
 
-/// Generates a brand-new CSPRNG [`PayloadKey`] and re-encrypts `ciphertext` under the new key
-/// and a fresh CSPRNG stream nonce (atomic key + nonce rotation on save).
+/// Generates a brand-new CSPRNG [`PayloadKey`] (preserving `old_key.policy()`) and
+/// re-encrypts `ciphertext` under the new key and a fresh CSPRNG stream nonce
+/// (atomic key + nonce rotation on save).
 pub fn rotate_payload_key(
     old_key: &PayloadKey,
     old_aad: &[u8],
@@ -1024,7 +1323,7 @@ pub fn rotate_payload_key(
     let old_header = inspect_header(ciphertext)?;
     let suite = new_cipher.unwrap_or(old_header.cipher_suite);
     let chunk_size = usize::try_from(old_header.chunk_size).unwrap_or(DEFAULT_CHUNK_SIZE);
-    let new_key = old_key.rotate();
+    let new_key = old_key.rotate()?;
     let mut rotated = Vec::with_capacity(ciphertext.len());
     rotate_stream(
         old_key,
@@ -1113,13 +1412,13 @@ fn read_and_decrypt_next_chunk<R: Read>(
         CryptoError::MalformedStream("chunk length overflows target usize".to_owned())
     })?;
 
-    let mut ciphertext_buf = Zeroizing::new(vec![0u8; plain_len_usize]);
-    read_exact_or_truncated(reader, &mut ciphertext_buf)?;
+    let mut chunk_buf = SecretBuffer::zeroed(plain_len_usize, decryptor.policy())?;
+    read_exact_or_truncated(reader, chunk_buf.as_mut_slice())?;
 
     let mut tag_bytes = [0u8; TAG_LEN];
     read_exact_or_truncated(reader, &mut tag_bytes)?;
 
-    decryptor.decrypt_raw_parts(flags, is_final, plaintext_len, &ciphertext_buf, &tag_bytes)
+    decryptor.decrypt_in_place_buffer(flags, is_final, plaintext_len, chunk_buf, &tag_bytes)
 }
 
 fn ensure_clean_eof<R: Read>(reader: &mut R) -> Result<(), CryptoError> {
@@ -1181,7 +1480,7 @@ mod tests {
 
     #[test]
     fn payload_key_validates_lengths_and_redacts_debug() {
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let debug_str = format!("{key:?}");
         assert!(debug_str.contains("REDACTED"));
         assert!(!debug_str.contains(&hex::encode(key.as_slice())));
@@ -1199,7 +1498,7 @@ mod tests {
 
     #[test]
     fn round_trip_empty_small_exact_boundary_and_arbitrary_binaries() {
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let aad = b"res_01JVEIL:blob_001:v1";
         let chunk_size = 64;
 
@@ -1250,7 +1549,7 @@ mod tests {
         let mut payload = vec![0u8; payload_len];
         OsRng.fill_bytes(&mut payload);
 
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let aad = b"multi-mb-binary-stream";
 
         for suite in ALL_SUITES {
@@ -1262,7 +1561,7 @@ mod tests {
 
     #[test]
     fn csprng_nonces_are_unique_across_encryptions_and_rotations() {
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let aad = b"nonce-uniqueness-test";
         let plaintext = b"identical plaintext saved repeatedly";
 
@@ -1291,7 +1590,7 @@ mod tests {
 
     #[test]
     fn key_and_suite_and_chunk_rotation_invalidates_old_key() {
-        let old_key = PayloadKey::generate();
+        let old_key = PayloadKey::generate().unwrap();
         let old_aad = b"resource:v1";
         let new_aad = b"resource:v2";
         let mut payload = vec![0u8; 4096 + 33];
@@ -1352,8 +1651,8 @@ mod tests {
 
     #[test]
     fn tamper_resistance_wrong_key_aad_header_ciphertext_reordering_and_truncation() {
-        let key = PayloadKey::generate();
-        let wrong_key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
+        let wrong_key = PayloadKey::generate().unwrap();
         let aad = b"bound-aad-v1";
         let chunk_size = 32;
         // 3 chunks: 32B + 32B + 16B = 80B
@@ -1449,7 +1748,7 @@ mod tests {
 
     #[test]
     fn invalid_chunk_sizes_fail_before_allocation() {
-        let key = PayloadKey::generate();
+        let key = PayloadKey::generate().unwrap();
         let payload = vec![0xAB; 256 * 1024];
 
         for bad_chunk_size in [0, 1, MIN_CHUNK_SIZE - 1, MAX_CHUNK_SIZE + 1, usize::MAX] {
@@ -1470,6 +1769,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pinned_lifecycle_and_purge_fail_closed_across_aead_types() {
+        use crate::memory::{PurgeReason, PurgeRegistry};
+
+        let registry = PurgeRegistry::new();
+        let key = PayloadKey::generate_with_policy(MemoryLockPolicy::BestEffort).unwrap();
+        let aad = b"pinned-lifecycle-aad";
+        let plaintext = b"classified-pinned-document-body-payload";
+
+        let ct = encrypt_bytes_chunked(CipherSuite::Aes256Gcm, &key, aad, 16, plaintext).unwrap();
+        let decrypted: ZeroizingPlaintext = decrypt_bytes(&key, aad, &ct).unwrap();
+        assert_eq!(decrypted.as_slice(), plaintext);
+        assert_eq!(decrypted.policy(), key.policy());
+
+        let mut encryptor =
+            ChunkEncryptor::new(CipherSuite::ChaCha20Poly1305, &key, aad, 32).unwrap();
+        let mut decryptor =
+            ChunkDecryptor::from_header_bytes(&key, aad, &ct[..HEADER_LEN]).unwrap();
+
+        let key_handle = registry.register_secret(key);
+        let pt_handle = registry.register_secret(decrypted);
+
+        let report = registry.on_file_close();
+        assert_eq!(report.reason, PurgeReason::FileClose);
+        assert_eq!(report.purged_targets, 2);
+        assert!(key_handle.is_purged());
+        assert!(pt_handle.is_purged());
+
+        key_handle.with_lock(|k| {
+            assert_eq!(k.try_as_bytes(), Err(CryptoError::SecretPurged));
+            assert_eq!(
+                encrypt_bytes(CipherSuite::Aes256Gcm, k, aad, plaintext),
+                Err(CryptoError::SecretPurged)
+            );
+            assert_eq!(decrypt_bytes(k, aad, &ct), Err(CryptoError::SecretPurged));
+        });
+
+        pt_handle.with_lock(|pt| {
+            assert_eq!(pt.try_as_slice(), Err(CryptoError::SecretPurged));
+            assert!(pt.is_empty());
+        });
+
+        encryptor.purge();
+        assert!(encryptor.is_purged());
+        assert_eq!(
+            encryptor.encrypt_chunk(b"after-purge", true),
+            Err(CryptoError::SecretPurged)
+        );
+
+        decryptor.purge();
+        assert!(decryptor.is_purged());
+        assert_eq!(
+            decryptor.decrypt_chunk(&ct[HEADER_LEN..]),
+            Err(CryptoError::SecretPurged)
+        );
+    }
+
     proptest! {
         #[test]
         fn prop_streaming_roundtrip_and_tamper_detection(
@@ -1484,7 +1840,7 @@ mod tests {
             } else {
                 CipherSuite::Aes256Gcm
             };
-            let key = PayloadKey::generate();
+            let key = PayloadKey::generate().unwrap();
 
             let ciphertext = encrypt_bytes_chunked(suite, &key, &aad, chunk_size, &plaintext).unwrap();
             let recovered = decrypt_bytes(&key, &aad, &ciphertext).unwrap();

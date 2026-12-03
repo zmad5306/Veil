@@ -4,7 +4,7 @@ SHELL := /usr/bin/env bash
 ENV_FILE := $(if $(wildcard .env.dev),.env.dev,.env.dev.example)
 COMPOSE  := docker compose --env-file $(ENV_FILE) -f docker-compose.yml
 
-.PHONY: help build test check clippy fmt fmt-check audit-unsafe ci \
+.PHONY: help build test check clippy fmt fmt-check audit-unsafe verify-memory ci \
         dev-up dev-down dev-reset dev-status dev-logs dev-psql dev-shell dev-validate
 
 help: ## Show available workspace and isolated local dev targets
@@ -32,6 +32,9 @@ fmt-check: ## Verify formatting without modifying files
 
 audit-unsafe: ## Verify unsafe code only exists in explicitly audited FFI/memory-pinning modules
 	bash scripts/audit-unsafe.sh
+
+verify-memory: ## Run automated Valgrind memcheck and Linux /proc/self/mem sentinel scrubbing suite
+	bash scripts/verify-memory-scrubbing.sh
 
 ci: fmt-check clippy audit-unsafe build test dev-validate ## Run all local CI checks
 
@@ -72,3 +75,4 @@ dev-validate: ## Validate docker-compose.yml and shell init scripts without star
 	bash -n docker/postgres/init-databases.sh
 	bash -n docker/nextcloud/post-installation.sh
 	bash -n scripts/audit-unsafe.sh
+	bash -n scripts/verify-memory-scrubbing.sh
