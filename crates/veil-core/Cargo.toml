@@ -12,5 +12,9 @@ authors.workspace = true
 veil-crypto.workspace = true
 veil-storage.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
 [lints]
 workspace = true

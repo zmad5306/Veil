@@ -11,10 +11,12 @@ authors.workspace = true
 [dependencies]
 # Storage drivers intentionally do NOT depend on `veil-crypto`, enforcing the
 # zero-knowledge blind-storage boundary at the crate graph level.
-# The core async `StorageBackend` trait, `BlobStream`, normalized `SyncState`,
-# and deterministic `InMemoryBlobStore` (Story #25) are runtime-agnostic and
-# rely solely on Rust `std`. Driver-specific dependencies (`tokio`, `reqwest`,
-# `notify`) are pinned in root [workspace.dependencies] for Story #26+ drivers.
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

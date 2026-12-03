@@ -15,6 +15,7 @@ pub use domain::{DeviceId, ResourceId, UserId, WorkspaceId, WrappedKeyEnvelopeDe
 pub use error::CoreError;
 pub use veil_crypto as crypto;
 pub use veil_storage as storage;
+pub use veil_storage::BlobAddress;
 
 /// Returns the workspace crate version string.
 #[must_use]

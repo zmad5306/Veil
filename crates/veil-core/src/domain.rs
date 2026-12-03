@@ -4,7 +4,7 @@
 use core::fmt;
 
 use veil_crypto::CipherSuite;
-use veil_storage::BlobId;
+use veil_storage::{BlobAddress, BlobId};
 
 use crate::CoreError;
 
@@ -68,12 +68,50 @@ define_opaque_id!(
     "Opaque identifier mapping an encrypted document to its wrapped key envelopes."
 );
 
+impl WorkspaceId {
+    /// Generates a fresh random CSPRNG opaque workspace identifier (`ws_<uuid-v4>`).
+    #[must_use]
+    pub fn random() -> Self {
+        Self(veil_crypto::WorkspaceId::random().as_str().to_owned())
+    }
+
+    /// Converts this domain [`WorkspaceId`] into a `veil_storage::WorkspaceId`.
+    pub fn to_storage_id(&self) -> Result<veil_storage::WorkspaceId, CoreError> {
+        Ok(veil_storage::WorkspaceId::new(&self.0)?)
+    }
+
+    /// Converts this domain [`WorkspaceId`] into a strict `veil_crypto::WorkspaceId`
+    /// (`ws_<uuid-v4>` or `ws_<64-lowercase-hex>`).
+    pub fn to_crypto_id(&self) -> Result<veil_crypto::WorkspaceId, CoreError> {
+        Ok(veil_crypto::WorkspaceId::parse(&self.0)?)
+    }
+
+    /// Builds a scoped [`BlobAddress`] (`<workspace-id>/<blob-id>`) for `blob_id`.
+    pub fn blob_address(&self, blob_id: BlobId) -> Result<BlobAddress, CoreError> {
+        Ok(BlobAddress::new(self.to_storage_id()?, blob_id))
+    }
+}
+
+impl From<veil_storage::WorkspaceId> for WorkspaceId {
+    fn from(id: veil_storage::WorkspaceId) -> Self {
+        Self(id.into_inner())
+    }
+}
+
+impl From<veil_crypto::WorkspaceId> for WorkspaceId {
+    fn from(id: veil_crypto::WorkspaceId) -> Self {
+        Self(String::from(id))
+    }
+}
+
 /// Server-storable metadata for a client-wrapped document key envelope.
 ///
 /// Contains strictly opaque identifiers, algorithm/version metadata, and wrapped
 /// ciphertext — never plaintext filenames, document content, or raw symmetric keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrappedKeyEnvelopeDescriptor {
+    /// Opaque workspace partition owning this resource and blob.
+    pub workspace_id: WorkspaceId,
     /// Opaque resource identifier protected by this wrapped key.
     pub resource_id: ResourceId,
     /// Corresponding opaque blob identifier stored in the blind storage layer.
@@ -86,9 +124,34 @@ pub struct WrappedKeyEnvelopeDescriptor {
     pub key_version: u32,
 }
 
+impl WrappedKeyEnvelopeDescriptor {
+    /// Returns the workspace-partitioned [`BlobAddress`] (`<workspace-id>/<blob-id>`).
+    pub fn blob_address(&self) -> Result<BlobAddress, CoreError> {
+        self.workspace_id.blob_address(self.blob_id.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+    use veil_crypto::{
+        BlobNamingKey, CryptoError, DocumentMetadata, EncryptedWorkspaceManifest, OpaqueBlobName,
+        PayloadKey, SealedBlob, WorkspaceManifest, open_blob_stream,
+    };
+    use veil_storage::{
+        BlobStream, NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend, WriteCondition,
+    };
+
     use super::*;
+
+    fn contains_subsequence(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
 
     #[test]
     fn opaque_domain_ids_validate_and_reject_unsafe_chars() {
@@ -106,8 +169,10 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_envelope_descriptor_links_opaque_ids() {
+    fn wrapped_envelope_descriptor_links_opaque_ids_and_blob_address() {
+        let ws = WorkspaceId::random();
         let desc = WrappedKeyEnvelopeDescriptor {
+            workspace_id: ws.clone(),
             resource_id: ResourceId::new("res_001").unwrap(),
             blob_id: BlobId::new("blob_001").unwrap(),
             recipient_device_id: DeviceId::new("dev_laptop_01").unwrap(),
@@ -116,5 +181,218 @@ mod tests {
         };
         assert_eq!(desc.key_version, 1);
         assert_eq!(desc.cipher_suite, CipherSuite::Aes256Gcm);
+        let addr = desc.blob_address().unwrap();
+        assert_eq!(addr.workspace_id.as_str(), ws.as_str());
+        assert_eq!(addr.blob_id.as_str(), "blob_001");
+    }
+
+    fn assert_dir_has_zero_plaintext(dir: &std::path::Path, secrets: &[&str]) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = fs::read(entry.path()).unwrap();
+            for secret in secrets {
+                assert!(
+                    !name
+                        .to_ascii_lowercase()
+                        .contains(&secret.to_ascii_lowercase()),
+                    "on-disk filename `{name}` leaked `{secret}`"
+                );
+                assert!(
+                    !contains_subsequence(&bytes, secret.as_bytes()),
+                    "on-disk ciphertext file `{name}` leaked `{secret}`"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_nextcloud_blob_roundtrip_leaks_zero_plaintext_and_rejects_cross_workspace_transplant()
+     {
+        let tmp = tempdir().unwrap();
+        let driver =
+            NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(tmp.path()))
+                .unwrap();
+
+        let naming_key = BlobNamingKey::generate();
+        let board_ws =
+            veil_crypto::WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Board_M&A");
+        let marketing_ws = veil_crypto::WorkspaceId::derive_for_workspace(
+            &naming_key,
+            "org_acme",
+            "Public_Marketing",
+        );
+
+        let board_storage_ws = veil_storage::WorkspaceId::new(board_ws.as_str()).unwrap();
+        let marketing_storage_ws = veil_storage::WorkspaceId::new(marketing_ws.as_str()).unwrap();
+        driver.mount_workspace(&board_storage_ws).await.unwrap();
+        driver.mount_workspace(&marketing_storage_ws).await.unwrap();
+
+        let key = PayloadKey::generate();
+        let meta = DocumentMetadata::from_virtual_path(
+            "/Board/2026/Acquisition_Term_Sheet.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            Some(54),
+        )
+        .unwrap();
+        let plaintext = b"STRICTLY CONFIDENTIAL: ACQUISITION OFFER $2.5B USD!!!!";
+
+        let sealed = SealedBlob::seal_keyed(
+            board_ws.clone(),
+            &naming_key,
+            &meta,
+            plaintext,
+            CipherSuite::Aes256Gcm,
+            &key,
+            b"tenant:acme",
+        )
+        .unwrap();
+
+        let blob_id = BlobId::new(sealed.blob_name.as_str()).unwrap();
+        let board_addr = BlobAddress::new(board_storage_ws.clone(), blob_id.clone());
+        driver
+            .put_blob_atomic(
+                &board_addr,
+                BlobStream::from_bytes(sealed.bytes.clone()),
+                WriteCondition::if_not_exists(),
+            )
+            .await
+            .unwrap();
+
+        let board_dir = driver.workspace_dir(&board_storage_ws).unwrap();
+        assert_dir_has_zero_plaintext(
+            &board_dir,
+            &[
+                "Board_M&A",
+                "Acquisition_Term_Sheet",
+                ".docx",
+                "STRICTLY CONFIDENTIAL",
+                "ACQUISITION OFFER",
+            ],
+        );
+
+        let (fetched_bytes, _) = driver
+            .get_blob(&board_addr)
+            .await
+            .unwrap()
+            .into_bytes()
+            .await
+            .unwrap();
+        let mut decrypted = Vec::new();
+        let opened_meta = open_blob_stream(
+            &board_ws,
+            &sealed.blob_name,
+            &key,
+            b"tenant:acme",
+            std::io::Cursor::new(&fetched_bytes),
+            &mut decrypted,
+        )
+        .unwrap();
+        assert_eq!(opened_meta, meta);
+        assert_eq!(decrypted, plaintext);
+
+        let marketing_addr = BlobAddress::new(marketing_storage_ws.clone(), blob_id);
+        let marketing_dir = driver.workspace_dir(&marketing_storage_ws).unwrap();
+        fs::copy(
+            driver.blob_path(&board_addr).unwrap(),
+            marketing_dir.join(marketing_addr.blob_id.as_str()),
+        )
+        .unwrap();
+
+        let (transplanted_bytes, _) = driver
+            .get_blob(&marketing_addr)
+            .await
+            .unwrap()
+            .into_bytes()
+            .await
+            .unwrap();
+        let mut out_marketing = Vec::new();
+        let transplant_err = open_blob_stream(
+            &marketing_ws,
+            &sealed.blob_name,
+            &key,
+            b"tenant:acme",
+            std::io::Cursor::new(&transplanted_bytes),
+            &mut out_marketing,
+        )
+        .unwrap_err();
+        assert_eq!(transplant_err, CryptoError::AuthenticationFailed);
+        assert_eq!(out_marketing, Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn end_to_end_nextcloud_workspace_manifest_rejects_cross_workspace_transplant() {
+        let tmp = tempdir().unwrap();
+        let driver =
+            NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(tmp.path()))
+                .unwrap();
+
+        let board_ws = veil_crypto::WorkspaceId::random();
+        let marketing_ws = veil_crypto::WorkspaceId::random();
+        let board_storage_ws = veil_storage::WorkspaceId::new(board_ws.as_str()).unwrap();
+        driver.mount_workspace(&board_storage_ws).await.unwrap();
+
+        let key = PayloadKey::generate();
+        let doc_meta = DocumentMetadata::from_virtual_path(
+            "/Board/2026/Acquisition_Term_Sheet.docx",
+            "application/octet-stream",
+            Some(54),
+        )
+        .unwrap();
+        let mut ws_manifest = WorkspaceManifest::new(
+            board_ws.clone(),
+            "Board M&A Secret War Room",
+            1,
+            doc_meta.created_at,
+            doc_meta.created_at,
+        )
+        .unwrap();
+        ws_manifest
+            .record_entry(
+                "/Board/2026/Acquisition_Term_Sheet.docx",
+                OpaqueBlobName::random(),
+            )
+            .unwrap();
+
+        let sealed_manifest = EncryptedWorkspaceManifest::seal(
+            &board_ws,
+            &ws_manifest,
+            CipherSuite::Aes256Gcm,
+            &key,
+            b"manifest:v1",
+        )
+        .unwrap();
+        let manifest_addr = BlobAddress::new(
+            board_storage_ws.clone(),
+            BlobId::new(OpaqueBlobName::random().as_str()).unwrap(),
+        );
+        driver
+            .put_blob_atomic(
+                &manifest_addr,
+                BlobStream::from_bytes(sealed_manifest.to_bytes().unwrap()),
+                WriteCondition::if_not_exists(),
+            )
+            .await
+            .unwrap();
+
+        let board_dir = driver.workspace_dir(&board_storage_ws).unwrap();
+        assert_dir_has_zero_plaintext(&board_dir, &["War Room", "Acquisition_Term_Sheet", ".docx"]);
+
+        let (manifest_wire, _) = driver
+            .get_blob(&manifest_addr)
+            .await
+            .unwrap()
+            .into_bytes()
+            .await
+            .unwrap();
+        let parsed = EncryptedWorkspaceManifest::from_bytes(&manifest_wire).unwrap();
+        assert_eq!(
+            parsed.open(&board_ws, &key, b"manifest:v1").unwrap(),
+            ws_manifest
+        );
+        assert_eq!(
+            parsed.open(&marketing_ws, &key, b"manifest:v1"),
+            Err(CryptoError::AuthenticationFailed)
+        );
     }
 }
