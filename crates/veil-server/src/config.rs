@@ -177,20 +177,22 @@ impl ServerConfig {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_DEV_DATABASE_URL.to_owned());
 
-        let (totp_encryption_key, using_dev_totp_key) =
-            match lookup("VEIL_TOTP_ENCRYPTION_KEY").filter(|v| !v.trim().is_empty()) {
-                Some(raw_hex) => (
-                    parse_hex_key32("VEIL_TOTP_ENCRYPTION_KEY", &raw_hex)?,
-                    false,
-                ),
-                None => (
-                    parse_hex_key32(
-                        "DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX",
-                        DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX,
-                    )?,
-                    true,
-                ),
-            };
+        let (totp_encryption_key, using_dev_totp_key) = if let Some(raw_hex) =
+            lookup("VEIL_TOTP_ENCRYPTION_KEY").filter(|v| !v.trim().is_empty())
+        {
+            (
+                parse_hex_key32("VEIL_TOTP_ENCRYPTION_KEY", &raw_hex)?,
+                false,
+            )
+        } else {
+            (
+                parse_hex_key32(
+                    "DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX",
+                    DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX,
+                )?,
+                true,
+            )
+        };
 
         let totp_issuer = lookup("VEIL_TOTP_ISSUER")
             .filter(|v| !v.trim().is_empty())
@@ -369,9 +371,8 @@ mod tests {
 
     #[test]
     fn server_config_rejects_malformed_bind_addr() {
-        let err = ServerConfig::from_lookup(|key| match key {
-            "VEIL_SERVER_BIND" => Some("not-a-socket-addr".to_owned()),
-            _ => None,
+        let err = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_SERVER_BIND").then(|| "not-a-socket-addr".to_owned())
         })
         .unwrap_err();
         assert!(matches!(err, CoreError::InvalidConfig(_)));
@@ -379,15 +380,13 @@ mod tests {
 
     #[test]
     fn server_config_rejects_partial_tls_and_short_totp_key() {
-        let partial_tls = ServerConfig::from_lookup(|key| match key {
-            "VEIL_TLS_CERT_PATH" => Some("/tmp/cert.pem".to_owned()),
-            _ => None,
+        let partial_tls = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TLS_CERT_PATH").then(|| "/tmp/cert.pem".to_owned())
         });
         assert!(matches!(partial_tls, Err(CoreError::InvalidConfig(_))));
 
-        let short_key = ServerConfig::from_lookup(|key| match key {
-            "VEIL_TOTP_ENCRYPTION_KEY" => Some("deadbeef".to_owned()),
-            _ => None,
+        let short_key = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "deadbeef".to_owned())
         });
         assert!(matches!(short_key, Err(CoreError::InvalidConfig(_))));
     }

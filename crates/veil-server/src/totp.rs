@@ -469,8 +469,8 @@ impl TotpService {
         now: DateTime<Utc>,
     ) -> Result<Option<i64>, ServerError> {
         let trimmed_code = code.expose_secret().trim();
-        let format_valid =
-            trimmed_code.len() == TOTP_DIGITS && trimmed_code.bytes().all(|b| b.is_ascii_digit());
+        let format_valid = trimmed_code.len() == TOTP_DIGITS
+            && trimmed_code.as_bytes().iter().all(u8::is_ascii_digit);
         if !format_valid {
             return Ok(None);
         }

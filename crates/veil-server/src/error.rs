@@ -110,9 +110,6 @@ impl ServerError {
             Self::AccountInactive {
                 status: AccountStatus::Revoked,
             } => (StatusCode::FORBIDDEN, "ACCOUNT_REVOKED"),
-            Self::AccountInactive {
-                status: AccountStatus::Active,
-            } => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
             Self::AdminRequired => (StatusCode::FORBIDDEN, "ADMIN_REQUIRED"),
             Self::TotpEnrollmentRequired => (StatusCode::FORBIDDEN, "TOTP_ENROLLMENT_REQUIRED"),
@@ -123,16 +120,20 @@ impl ServerError {
             Self::TotpReplayDetected => (StatusCode::UNAUTHORIZED, "TOTP_REPLAY_DETECTED"),
             Self::TotpRateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "TOTP_RATE_LIMITED"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
-            Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
+            Self::AccountInactive {
+                status: AccountStatus::Active,
+            }
+            | Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         }
     }
 
     /// Returns a client-safe message, redacting internal failure details.
     #[must_use]
     pub fn client_message(&self) -> String {
-        match self {
-            Self::Internal(_) => "internal server error".to_owned(),
-            other => other.to_string(),
+        if matches!(self, Self::Internal(_)) {
+            "internal server error".to_owned()
+        } else {
+            self.to_string()
         }
     }
 }
@@ -140,9 +141,10 @@ impl ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let (status, code) = self.http_parts();
-        let retry_after_seconds = match self {
-            Self::TotpRateLimited { retry_after_secs } => Some(retry_after_secs),
-            _ => None,
+        let retry_after_seconds = if let Self::TotpRateLimited { retry_after_secs } = self {
+            Some(retry_after_secs)
+        } else {
+            None
         };
 
         if let Self::Internal(ref detail) = self {
@@ -222,9 +224,10 @@ impl fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Core(err) => Some(err),
-            _ => None,
+        if let Self::Core(err) = self {
+            Some(err)
+        } else {
+            None
         }
     }
 }

@@ -8,6 +8,7 @@
 
 #![allow(clippy::too_many_lines)]
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -657,7 +658,6 @@ struct FieldVisitor(String);
 
 impl tracing::field::Visit for FieldVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write as _;
         let _ = write!(self.0, "{}={value:?} ", field.name());
     }
 }

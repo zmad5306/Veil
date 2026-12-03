@@ -287,9 +287,10 @@ impl AuthService {
 
         let maybe_account = self.store.find_account_by_username(&normalized).await?;
 
-        let (stored_hash, account_opt) = match maybe_account {
-            Some(account) => (account.password_hash.clone(), Some(account)),
-            None => (self.dummy_hash.clone(), None),
+        let (stored_hash, account_opt) = if let Some(account) = maybe_account {
+            (account.password_hash.clone(), Some(account))
+        } else {
+            (self.dummy_hash.clone(), None)
         };
 
         let password_clone = password.clone();
