@@ -1,15 +1,1381 @@
-//! Zero-knowledge encrypted metadata and opaque blob naming schema.
+//! Zero-knowledge encrypted document metadata and opaque blob naming schema.
 //!
-//! Full implementation is delivered in Phase 1 Story #5.
+//! Implements Story #5 (HLR §1, §2):
+//! - [`OpaqueBlobName`] & [`BlobNamingKey`]: random (`UUIDv4`) and keyed-hash (HKDF-SHA256)
+//!   opaque storage identifiers with zero leakage of original filenames, extensions, or
+//!   directory hierarchies.
+//! - [`DocumentMetadata`] & [`EncryptedMetadata`]: client-side document manifest (original
+//!   filename, normalized virtual path, MIME/content-type hint, monotonic version, UTC
+//!   timestamps, optional plaintext size, and custom attributes) padded to fixed blocks inside
+//!   [`zeroize::Zeroizing`] buffers and sealed with AEAD + domain-separated AAD.
+//! - [`SealedBlob`]: atomic persisted storage envelope binding an [`OpaqueBlobName`], an
+//!   [`EncryptedMetadata`] header, and a streaming AEAD payload into a single opaque
+//!   `application/octet-stream` object.
 
-/// Placeholder descriptor for an encrypted document metadata header.
+use core::fmt;
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+
+use chrono::{DateTime, Utc};
+use hkdf::Hkdf;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use uuid::{Uuid, Version as UuidVersion};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::CryptoError;
+use crate::aead::{
+    CipherSuite, DEFAULT_CHUNK_SIZE, KEY_LEN, PayloadKey, ZeroizingPlaintext, decrypt_bytes,
+    decrypt_stream, encrypt_bytes, encrypt_stream,
+};
+
+/// Current binary schema version for [`EncryptedMetadata`].
+pub const METADATA_SCHEMA_VERSION: u16 = 1;
+
+/// 4-byte wire magic prefix for standalone [`EncryptedMetadata`] headers.
+pub const METADATA_MAGIC: [u8; 4] = *b"VMET";
+
+/// 4-byte wire magic prefix for combined [`SealedBlob`] objects.
+pub const SEALED_BLOB_MAGIC: [u8; 4] = *b"VBLB";
+
+/// Current wire format version for [`SealedBlob`] objects.
+pub const SEALED_BLOB_VERSION: u16 = 1;
+
+/// Mandatory prefix on every [`OpaqueBlobName`].
+pub const OPAQUE_BLOB_PREFIX: &str = "blob_";
+
+/// Maximum byte length of an [`OpaqueBlobName`] (matches `veil-storage` `MAX_BLOB_ID_LEN`).
+pub const MAX_OPAQUE_BLOB_NAME_LEN: usize = 128;
+
+/// Block-padding quantum (256 bytes) applied to serialized metadata prior to encryption
+/// to conceal exact filename and virtual-path lengths.
+const METADATA_PADDING_BLOCK: usize = 256;
+
+/// Hard upper bound on serialized metadata wire size (1 MiB) to reject malformed frames early.
+const MAX_ENCRYPTED_METADATA_LEN: usize = 1024 * 1024;
+
+const BLOB_NAMING_SALT: &[u8] = b"veil-opaque-blob-naming-salt-v1";
+const BLOB_NAMING_DOMAIN: &[u8] = b"veil-opaque-blob-name-v1";
+const METADATA_AAD_DOMAIN: &[u8] = b"veil-encrypted-metadata-aad-v1";
+const SEALED_BLOB_META_DOMAIN: &[u8] = b"veil-sealed-blob-meta-v1";
+const SEALED_BLOB_BODY_DOMAIN: &[u8] = b"veil-sealed-blob-body-v1";
+
+/// 256-bit secret key used to derive deterministic, uncorrelatable [`OpaqueBlobName`]s.
 ///
-/// Plaintext filenames, folder paths, and MIME metadata are encrypted client-side
-/// before leaving the trusted client execution context.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Backed by [`zeroize::Zeroizing`], constant-time in equality checks, and redacted in
+/// [`fmt::Debug`].
+#[derive(Clone)]
+pub struct BlobNamingKey {
+    bytes: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl BlobNamingKey {
+    /// Generates a fresh 256-bit [`BlobNamingKey`] from [`OsRng`].
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
+        OsRng.fill_bytes(&mut *raw);
+        Self { bytes: raw }
+    }
+
+    /// Wraps an owned 32-byte array in a zeroizing [`BlobNamingKey`].
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self {
+            bytes: Zeroizing::new(bytes),
+        }
+    }
+
+    /// Copies a 32-byte slice into a zeroizing [`BlobNamingKey`].
+    pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
+        if slice.len() != KEY_LEN {
+            return Err(CryptoError::InvalidKeyLength {
+                expected: KEY_LEN,
+                actual: slice.len(),
+            });
+        }
+        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
+        raw.copy_from_slice(slice);
+        Ok(Self { bytes: raw })
+    }
+
+    /// Borrows the underlying 32-byte naming key slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl PartialEq for BlobNamingKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes.ct_eq(&*other.bytes).into()
+    }
+}
+
+impl Eq for BlobNamingKey {}
+
+impl fmt::Debug for BlobNamingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BlobNamingKey([REDACTED; {KEY_LEN} bytes])")
+    }
+}
+
+/// Validated opaque identifier for an encrypted storage blob.
+///
+/// Guarantees zero syntactic or semantic leakage of filenames, file extensions, or folder
+/// structures: only `blob_<uuid-v4>` (random) and `blob_<64-lowercase-hex>` (keyed SHA-256
+/// HKDF digest) forms are accepted. Compatible with `veil_storage::BlobId`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OpaqueBlobName(String);
+
+impl OpaqueBlobName {
+    /// Generates a random CSPRNG `UUIDv4`-backed opaque blob name (`blob_<uuid-v4>`).
+    #[must_use]
+    pub fn random() -> Self {
+        let id = Uuid::new_v4();
+        Self(format!("{OPAQUE_BLOB_PREFIX}{id}"))
+    }
+
+    /// Deterministically derives a 256-bit keyed-hash opaque blob name (`blob_<64-hex>`)
+    /// from `key` and arbitrary `domain_input` bytes using HKDF-SHA256.
+    #[must_use]
+    pub fn derive_keyed(key: &BlobNamingKey, domain_input: &[u8]) -> Self {
+        let hk = Hkdf::<Sha256>::new(Some(BLOB_NAMING_SALT), key.as_slice());
+        let input_len = u64::try_from(domain_input.len()).unwrap_or(u64::MAX);
+
+        let mut info = Zeroizing::new(Vec::with_capacity(
+            BLOB_NAMING_DOMAIN.len() + 8 + domain_input.len(),
+        ));
+        info.extend_from_slice(BLOB_NAMING_DOMAIN);
+        info.extend_from_slice(&input_len.to_be_bytes());
+        info.extend_from_slice(domain_input);
+
+        let mut digest = [0u8; 32];
+        let _ = hk.expand(&info, &mut digest);
+        Self(format!("{OPAQUE_BLOB_PREFIX}{}", hex::encode(digest)))
+    }
+
+    /// Derives an uncorrelatable version-scoped [`OpaqueBlobName`] from a document's
+    /// virtual path and monotonic revision number.
+    ///
+    /// Sibling files in the same virtual directory and distinct versions of the same file
+    /// map to completely independent 256-bit opaque identifiers.
+    #[must_use]
+    pub fn derive_for_document(key: &BlobNamingKey, virtual_path: &str, version: u64) -> Self {
+        let path_bytes = virtual_path.as_bytes();
+        let path_len = u64::try_from(path_bytes.len()).unwrap_or(u64::MAX);
+        let mut input = Zeroizing::new(Vec::with_capacity(8 + path_bytes.len() + 8));
+        input.extend_from_slice(&path_len.to_be_bytes());
+        input.extend_from_slice(path_bytes);
+        input.extend_from_slice(&version.to_be_bytes());
+        Self::derive_keyed(key, &input)
+    }
+
+    /// Validates that `raw` conforms to Veil's strict opaque blob naming grammar
+    /// (`blob_<uuid-v4>` or `blob_<64-lowercase-hex>`), rejecting any extensions,
+    /// path separators, or human-readable words.
+    pub fn parse(raw: impl Into<String>) -> Result<Self, CryptoError> {
+        let candidate = raw.into();
+        if candidate.len() > MAX_OPAQUE_BLOB_NAME_LEN {
+            return Err(CryptoError::InvalidMetadata(
+                "opaque blob name exceeds maximum length".to_owned(),
+            ));
+        }
+        let Some(suffix) = candidate.strip_prefix(OPAQUE_BLOB_PREFIX) else {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "opaque blob name must start with `{OPAQUE_BLOB_PREFIX}`"
+            )));
+        };
+
+        let is_keyed_digest = suffix.len() == 64
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+
+        let is_canonical_uuid_v4 = suffix.len() == 36
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+            && Uuid::try_parse(suffix).is_ok_and(|u| u.get_version() == Some(UuidVersion::Random));
+
+        if !is_keyed_digest && !is_canonical_uuid_v4 {
+            return Err(CryptoError::InvalidMetadata(
+                "opaque blob name must be `blob_<uuid-v4>` or `blob_<64-lowercase-hex>`".to_owned(),
+            ));
+        }
+
+        Ok(Self(candidate))
+    }
+
+    /// Returns the opaque blob identifier as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for OpaqueBlobName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for OpaqueBlobName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for OpaqueBlobName {
+    type Error = CryptoError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<OpaqueBlobName> for String {
+    fn from(name: OpaqueBlobName) -> Self {
+        name.0
+    }
+}
+
+/// Client-side plaintext document metadata manifest.
+///
+/// Never transmitted in plaintext to the Orchestration Server or storage backends.
+/// Automatically zeroizes all string fields and attributes when dropped, and redacts
+/// sensitive fields in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentMetadata {
+    /// Original leaf filename including extension (e.g. `"Q4_Financials.xlsx"`).
+    pub original_filename: String,
+    /// Canonical normalized client-side virtual path (e.g. `"/Finance/2026/Q4_Financials.xlsx"`).
+    pub virtual_path: String,
+    /// Client-side MIME / content-type rendering hint (e.g. `"application/pdf"`).
+    #[serde(alias = "content_type")]
+    pub mime_hint: String,
+    /// Monotonic document revision starting at `1`.
+    pub version: u64,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// UTC last-modification timestamp (`>= created_at`).
+    pub modified_at: DateTime<Utc>,
+    /// Optional exact plaintext payload size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plaintext_size: Option<u64>,
+    /// Optional client-only key/value metadata tags.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_attributes: BTreeMap<String, String>,
+}
+
+impl DocumentMetadata {
+    /// Constructs and validates a [`DocumentMetadata`] manifest.
+    pub fn new(
+        original_filename: impl Into<String>,
+        virtual_path: impl Into<String>,
+        mime_hint: impl Into<String>,
+        version: u64,
+        created_at: DateTime<Utc>,
+        modified_at: DateTime<Utc>,
+    ) -> Result<Self, CryptoError> {
+        let meta = Self {
+            original_filename: original_filename.into(),
+            virtual_path: virtual_path.into(),
+            mime_hint: mime_hint.into(),
+            version,
+            created_at,
+            modified_at,
+            plaintext_size: None,
+            custom_attributes: BTreeMap::new(),
+        };
+        meta.validate()?;
+        Ok(meta)
+    }
+
+    /// Creates a version-1 [`DocumentMetadata`] manifest from a normalized virtual path,
+    /// extracting the leaf filename automatically and stamping `Utc::now()`.
+    pub fn from_virtual_path(
+        virtual_path: impl Into<String>,
+        mime_hint: impl Into<String>,
+        plaintext_size: Option<u64>,
+    ) -> Result<Self, CryptoError> {
+        let vpath = virtual_path.into();
+        let filename = vpath
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "virtual path must contain a non-empty leaf filename".to_owned(),
+                )
+            })?
+            .to_owned();
+        let now = Utc::now();
+        let mut meta = Self::new(filename, vpath, mime_hint, 1, now, now)?;
+        meta.plaintext_size = plaintext_size;
+        Ok(meta)
+    }
+
+    /// Returns the client-side MIME / content-type hint.
+    #[must_use]
+    pub fn content_type(&self) -> &str {
+        &self.mime_hint
+    }
+
+    /// Validates all structural invariants of this metadata manifest.
+    pub fn validate(&self) -> Result<(), CryptoError> {
+        validate_filename(&self.original_filename)?;
+        validate_virtual_path(&self.virtual_path)?;
+        validate_mime_hint(&self.mime_hint)?;
+        if self.version == 0 {
+            return Err(CryptoError::InvalidMetadata(
+                "document metadata version must be >= 1".to_owned(),
+            ));
+        }
+        if self.modified_at < self.created_at {
+            return Err(CryptoError::InvalidMetadata(
+                "modified_at timestamp precedes created_at".to_owned(),
+            ));
+        }
+        for (k, v) in &self.custom_attributes {
+            if k.is_empty() || k.contains('\0') || v.contains('\0') {
+                return Err(CryptoError::InvalidMetadata(
+                    "custom metadata attributes must not contain empty keys or NUL bytes"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Increments `version` monotonically and updates `modified_at` and `plaintext_size`.
+    pub fn record_revision(
+        &mut self,
+        modified_at: DateTime<Utc>,
+        plaintext_size: Option<u64>,
+    ) -> Result<(), CryptoError> {
+        if modified_at < self.created_at {
+            return Err(CryptoError::InvalidMetadata(
+                "modified_at timestamp precedes created_at".to_owned(),
+            ));
+        }
+        self.version = self.version.checked_add(1).ok_or_else(|| {
+            CryptoError::InvalidMetadata("document metadata version overflow".to_owned())
+        })?;
+        self.modified_at = modified_at;
+        self.plaintext_size = plaintext_size;
+        Ok(())
+    }
+}
+
+impl Zeroize for DocumentMetadata {
+    fn zeroize(&mut self) {
+        self.original_filename.zeroize();
+        self.virtual_path.zeroize();
+        self.mime_hint.zeroize();
+        self.version.zeroize();
+        if let Some(size) = &mut self.plaintext_size {
+            size.zeroize();
+        }
+        self.plaintext_size = None;
+        let keys: Vec<String> = self.custom_attributes.keys().cloned().collect();
+        for mut key in keys {
+            if let Some(mut val) = self.custom_attributes.remove(&key) {
+                val.zeroize();
+            }
+            key.zeroize();
+        }
+    }
+}
+
+impl Drop for DocumentMetadata {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for DocumentMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentMetadata")
+            .field("original_filename", &"[REDACTED]")
+            .field("virtual_path", &"[REDACTED]")
+            .field("mime_hint", &"[REDACTED]")
+            .field("version", &self.version)
+            .field("created_at", &self.created_at)
+            .field("modified_at", &self.modified_at)
+            .field("plaintext_size", &"[REDACTED]")
+            .field("custom_attributes_count", &self.custom_attributes.len())
+            .finish()
+    }
+}
+
+/// AEAD-encrypted client-side document metadata header.
+///
+/// Plaintext filenames, folder paths, and MIME metadata are padded to fixed blocks and
+/// encrypted client-side before leaving the trusted client execution context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedMetadata {
-    /// Version of the encrypted metadata binary schema.
+    /// Version of the encrypted metadata binary schema ([`METADATA_SCHEMA_VERSION`]).
     pub schema_version: u16,
-    /// Opaque authenticated ciphertext bytes representing serialized metadata.
+    /// Opaque authenticated ciphertext bytes representing block-padded serialized metadata.
     pub ciphertext: Vec<u8>,
+}
+
+impl EncryptedMetadata {
+    /// Validates, block-pads inside a [`Zeroizing`] buffer, and AEAD-encrypts `metadata`
+    /// with a fresh CSPRNG nonce and domain-separated `context_aad` binding.
+    pub fn seal(
+        metadata: &DocumentMetadata,
+        cipher_suite: CipherSuite,
+        key: &PayloadKey,
+        context_aad: &[u8],
+    ) -> Result<Self, CryptoError> {
+        metadata.validate()?;
+        let padded = serialize_and_pad_metadata(metadata)?;
+        let aad = build_metadata_aad(METADATA_SCHEMA_VERSION, context_aad);
+        let ciphertext = encrypt_bytes(cipher_suite, key, &aad, &padded)?;
+        Ok(Self {
+            schema_version: METADATA_SCHEMA_VERSION,
+            ciphertext,
+        })
+    }
+
+    /// Authenticates, decrypts, unpads, and validates the client-side [`DocumentMetadata`].
+    pub fn open(
+        &self,
+        key: &PayloadKey,
+        context_aad: &[u8],
+    ) -> Result<DocumentMetadata, CryptoError> {
+        if self.schema_version != METADATA_SCHEMA_VERSION {
+            return Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported encrypted metadata schema version {}",
+                self.schema_version
+            )));
+        }
+        let aad = build_metadata_aad(self.schema_version, context_aad);
+        let decrypted = decrypt_bytes(key, &aad, &self.ciphertext)?;
+        unpad_and_deserialize_metadata(&decrypted)
+    }
+
+    /// Re-encrypts this metadata manifest under a new key, cipher suite, and/or context AAD
+    /// with a freshly generated CSPRNG nonce.
+    pub fn rotate(
+        &self,
+        old_key: &PayloadKey,
+        old_context_aad: &[u8],
+        new_cipher: CipherSuite,
+        new_key: &PayloadKey,
+        new_context_aad: &[u8],
+    ) -> Result<Self, CryptoError> {
+        let manifest = self.open(old_key, old_context_aad)?;
+        Self::seal(&manifest, new_cipher, new_key, new_context_aad)
+    }
+
+    /// Serializes [`EncryptedMetadata`] into its wire framing:
+    /// `[magic: "VMET"][schema_version: u16 BE][ciphertext_len: u32 BE][ciphertext]`.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        if self.ciphertext.len() > MAX_ENCRYPTED_METADATA_LEN {
+            return Err(CryptoError::InvalidMetadata(
+                "encrypted metadata ciphertext exceeds maximum frame size".to_owned(),
+            ));
+        }
+        let ct_len = u32::try_from(self.ciphertext.len()).map_err(|_| {
+            CryptoError::InvalidMetadata("encrypted metadata length overflows u32".to_owned())
+        })?;
+        let mut out = Vec::with_capacity(10 + self.ciphertext.len());
+        out.extend_from_slice(&METADATA_MAGIC);
+        out.extend_from_slice(&self.schema_version.to_be_bytes());
+        out.extend_from_slice(&ct_len.to_be_bytes());
+        out.extend_from_slice(&self.ciphertext);
+        Ok(out)
+    }
+
+    /// Parses [`EncryptedMetadata`] from its wire framing and ensures no trailing bytes remain.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let (parsed, consumed) = Self::read_from_slice(bytes)?;
+        if consumed != bytes.len() {
+            return Err(CryptoError::MalformedStream(
+                "unexpected trailing bytes after encrypted metadata frame".to_owned(),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    fn read_from_slice(bytes: &[u8]) -> Result<(Self, usize), CryptoError> {
+        if bytes.len() < 4 {
+            return Err(CryptoError::TruncatedStream);
+        }
+        if bytes[0..4] != METADATA_MAGIC {
+            return Err(CryptoError::MalformedStream(
+                "metadata magic mismatch (expected `VMET`)".to_owned(),
+            ));
+        }
+        if bytes.len() < 10 {
+            return Err(CryptoError::TruncatedStream);
+        }
+
+        let schema_version = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if schema_version != METADATA_SCHEMA_VERSION {
+            return Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported encrypted metadata schema version {schema_version}"
+            )));
+        }
+
+        let ct_len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+        let ct_len_usize = usize::try_from(ct_len).map_err(|_| {
+            CryptoError::MalformedStream("metadata length overflows usize".to_owned())
+        })?;
+        if ct_len_usize == 0 || ct_len_usize > MAX_ENCRYPTED_METADATA_LEN {
+            return Err(CryptoError::MalformedStream(format!(
+                "invalid encrypted metadata ciphertext length {ct_len_usize}"
+            )));
+        }
+
+        let total = 10 + ct_len_usize;
+        if bytes.len() < total {
+            return Err(CryptoError::TruncatedStream);
+        }
+
+        Ok((
+            Self {
+                schema_version,
+                ciphertext: bytes[10..total].to_vec(),
+            },
+            total,
+        ))
+    }
+}
+
+/// Complete zero-knowledge storage object pairing an [`OpaqueBlobName`] with an atomic
+/// binary payload (`application/octet-stream`) containing both the AEAD-encrypted metadata
+/// header and the chunked AEAD-encrypted document stream.
+///
+/// Both the metadata header and the payload stream bind `blob_name` in their AAD so an
+/// untrusted storage provider cannot swap blob names or splice headers across documents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedBlob {
+    /// Opaque storage identifier (`blob_<uuid-v4>` or `blob_<64-hex>`).
+    pub blob_name: OpaqueBlobName,
+    /// Self-contained encrypted wire bytes (`VBLB` header + [`EncryptedMetadata`] + AEAD stream).
+    pub bytes: Vec<u8>,
+}
+
+impl SealedBlob {
+    /// Seals `metadata` and `plaintext` into a [`SealedBlob`] with a freshly generated
+    /// random `UUIDv4` [`OpaqueBlobName`].
+    pub fn seal_random(
+        metadata: &DocumentMetadata,
+        plaintext: &[u8],
+        cipher_suite: CipherSuite,
+        key: &PayloadKey,
+        external_aad: &[u8],
+    ) -> Result<Self, CryptoError> {
+        Self::seal_with_name(
+            OpaqueBlobName::random(),
+            metadata,
+            plaintext,
+            cipher_suite,
+            key,
+            external_aad,
+            DEFAULT_CHUNK_SIZE,
+        )
+    }
+
+    /// Seals `metadata` and `plaintext` into a [`SealedBlob`] using a keyed-hash
+    /// [`OpaqueBlobName`] derived from `(naming_key, metadata.virtual_path, metadata.version)`.
+    pub fn seal_keyed(
+        naming_key: &BlobNamingKey,
+        metadata: &DocumentMetadata,
+        plaintext: &[u8],
+        cipher_suite: CipherSuite,
+        key: &PayloadKey,
+        external_aad: &[u8],
+    ) -> Result<Self, CryptoError> {
+        metadata.validate()?;
+        let blob_name = OpaqueBlobName::derive_for_document(
+            naming_key,
+            &metadata.virtual_path,
+            metadata.version,
+        );
+        Self::seal_with_name(
+            blob_name,
+            metadata,
+            plaintext,
+            cipher_suite,
+            key,
+            external_aad,
+            DEFAULT_CHUNK_SIZE,
+        )
+    }
+
+    /// Seals `metadata` and `plaintext` into a [`SealedBlob`] bound to an explicit
+    /// [`OpaqueBlobName`] and `chunk_size`.
+    pub fn seal_with_name(
+        blob_name: OpaqueBlobName,
+        metadata: &DocumentMetadata,
+        plaintext: &[u8],
+        cipher_suite: CipherSuite,
+        key: &PayloadKey,
+        external_aad: &[u8],
+        chunk_size: usize,
+    ) -> Result<Self, CryptoError> {
+        let mut bytes = Vec::new();
+        seal_blob_stream(
+            &blob_name,
+            metadata,
+            cipher_suite,
+            key,
+            external_aad,
+            chunk_size,
+            Cursor::new(plaintext),
+            &mut bytes,
+        )?;
+        Ok(Self { blob_name, bytes })
+    }
+
+    /// Authenticates and decrypts ONLY the [`DocumentMetadata`] header from this blob
+    /// without decrypting the document payload stream.
+    pub fn open_metadata(
+        &self,
+        key: &PayloadKey,
+        external_aad: &[u8],
+    ) -> Result<DocumentMetadata, CryptoError> {
+        decrypt_sealed_blob_metadata(&self.blob_name, key, external_aad, Cursor::new(&self.bytes))
+    }
+
+    /// Authenticates and decrypts both the [`DocumentMetadata`] manifest and the
+    /// [`ZeroizingPlaintext`] payload bound to `self.blob_name`.
+    pub fn open(
+        &self,
+        key: &PayloadKey,
+        external_aad: &[u8],
+    ) -> Result<(DocumentMetadata, ZeroizingPlaintext), CryptoError> {
+        let mut payload = Zeroizing::new(Vec::new());
+        let metadata = open_blob_stream(
+            &self.blob_name,
+            key,
+            external_aad,
+            Cursor::new(&self.bytes),
+            &mut *payload,
+        )?;
+        Ok((metadata, payload))
+    }
+}
+
+/// Streams `metadata` and `reader` into an atomic `VBLB`-framed encrypted blob on `writer`,
+/// binding `blob_name` and `external_aad` to both the metadata header and payload chunks.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_blob_stream<R: Read, W: Write>(
+    blob_name: &OpaqueBlobName,
+    metadata: &DocumentMetadata,
+    cipher_suite: CipherSuite,
+    key: &PayloadKey,
+    external_aad: &[u8],
+    chunk_size: usize,
+    reader: R,
+    mut writer: W,
+) -> Result<(), CryptoError> {
+    let meta_aad = build_sealed_blob_domain_aad(
+        SEALED_BLOB_META_DOMAIN,
+        SEALED_BLOB_VERSION,
+        blob_name,
+        external_aad,
+    );
+    let body_aad = build_sealed_blob_domain_aad(
+        SEALED_BLOB_BODY_DOMAIN,
+        SEALED_BLOB_VERSION,
+        blob_name,
+        external_aad,
+    );
+
+    let enc_meta = EncryptedMetadata::seal(metadata, cipher_suite, key, &meta_aad)?;
+    let meta_wire = enc_meta.to_bytes()?;
+    let meta_wire_len = u32::try_from(meta_wire.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("encrypted metadata wire frame overflows u32".to_owned())
+    })?;
+
+    writer.write_all(&SEALED_BLOB_MAGIC)?;
+    writer.write_all(&SEALED_BLOB_VERSION.to_be_bytes())?;
+    writer.write_all(&meta_wire_len.to_be_bytes())?;
+    writer.write_all(&meta_wire)?;
+
+    encrypt_stream(
+        cipher_suite,
+        key,
+        &body_aad,
+        chunk_size,
+        reader,
+        &mut writer,
+    )?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Reads and decrypts ONLY the [`EncryptedMetadata`] header from the start of a `VBLB`
+/// blob stream without reading or decrypting the trailing document payload chunks.
+pub fn decrypt_sealed_blob_metadata<R: Read>(
+    blob_name: &OpaqueBlobName,
+    key: &PayloadKey,
+    external_aad: &[u8],
+    mut reader: R,
+) -> Result<DocumentMetadata, CryptoError> {
+    let (version, enc_meta) = read_sealed_blob_metadata_frame(&mut reader)?;
+    let meta_aad =
+        build_sealed_blob_domain_aad(SEALED_BLOB_META_DOMAIN, version, blob_name, external_aad);
+    enc_meta.open(key, &meta_aad)
+}
+
+/// Authenticates and decrypts an entire `VBLB` blob stream, returning the verified
+/// [`DocumentMetadata`] manifest and streaming verified payload bytes into `writer`.
+pub fn open_blob_stream<R: Read, W: Write>(
+    blob_name: &OpaqueBlobName,
+    key: &PayloadKey,
+    external_aad: &[u8],
+    mut reader: R,
+    writer: W,
+) -> Result<DocumentMetadata, CryptoError> {
+    let (version, enc_meta) = read_sealed_blob_metadata_frame(&mut reader)?;
+    let meta_aad =
+        build_sealed_blob_domain_aad(SEALED_BLOB_META_DOMAIN, version, blob_name, external_aad);
+    let body_aad =
+        build_sealed_blob_domain_aad(SEALED_BLOB_BODY_DOMAIN, version, blob_name, external_aad);
+
+    let metadata = enc_meta.open(key, &meta_aad)?;
+    decrypt_stream(key, &body_aad, reader, writer)?;
+    Ok(metadata)
+}
+
+fn read_sealed_blob_metadata_frame<R: Read>(
+    reader: &mut R,
+) -> Result<(u16, EncryptedMetadata), CryptoError> {
+    let mut prefix = [0u8; 10];
+    let magic_n = read_full_or_eof(reader, &mut prefix[0..4])?;
+    if magic_n < 4 {
+        return Err(CryptoError::TruncatedStream);
+    }
+    if prefix[0..4] != SEALED_BLOB_MAGIC {
+        return Err(CryptoError::MalformedStream(
+            "sealed blob magic mismatch (expected `VBLB`)".to_owned(),
+        ));
+    }
+    let rem_n = read_full_or_eof(reader, &mut prefix[4..10])?;
+    if rem_n < 6 {
+        return Err(CryptoError::TruncatedStream);
+    }
+
+    let version = u16::from_be_bytes([prefix[4], prefix[5]]);
+    if version != SEALED_BLOB_VERSION {
+        return Err(CryptoError::UnsupportedFormat(format!(
+            "unsupported sealed blob version {version}"
+        )));
+    }
+
+    let meta_wire_len = u32::from_be_bytes([prefix[6], prefix[7], prefix[8], prefix[9]]);
+    let meta_len_usize = usize::try_from(meta_wire_len).map_err(|_| {
+        CryptoError::MalformedStream("sealed blob metadata length overflows usize".to_owned())
+    })?;
+    if meta_len_usize == 0 || meta_len_usize > MAX_ENCRYPTED_METADATA_LEN + 10 {
+        return Err(CryptoError::MalformedStream(format!(
+            "invalid sealed blob metadata length {meta_len_usize}"
+        )));
+    }
+
+    let mut meta_wire = vec![0u8; meta_len_usize];
+    if read_full_or_eof(reader, &mut meta_wire)? < meta_len_usize {
+        return Err(CryptoError::TruncatedStream);
+    }
+
+    let enc_meta = EncryptedMetadata::from_bytes(&meta_wire)?;
+    Ok((version, enc_meta))
+}
+
+fn read_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, CryptoError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(CryptoError::from(err)),
+        }
+    }
+    Ok(filled)
+}
+
+const INNER_MANIFEST_VERSION: u8 = 1;
+
+fn write_len_prefixed_str(buf: &mut Vec<u8>, value: &str) -> Result<(), CryptoError> {
+    let len = u32::try_from(value.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("metadata string field exceeds u32 length".to_owned())
+    })?;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+fn read_exact_slice<'a>(cursor: &mut &'a [u8], len: usize) -> Result<&'a [u8], CryptoError> {
+    if cursor.len() < len {
+        return Err(CryptoError::MalformedStream(
+            "truncated binary metadata field".to_owned(),
+        ));
+    }
+    let (head, tail) = cursor.split_at(len);
+    *cursor = tail;
+    Ok(head)
+}
+
+fn read_u32_be(cursor: &mut &[u8]) -> Result<u32, CryptoError> {
+    let b = read_exact_slice(cursor, 4)?;
+    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_u64_be(cursor: &mut &[u8]) -> Result<u64, CryptoError> {
+    let b = read_exact_slice(cursor, 8)?;
+    Ok(u64::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn read_i64_be(cursor: &mut &[u8]) -> Result<i64, CryptoError> {
+    let b = read_exact_slice(cursor, 8)?;
+    Ok(i64::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn read_len_prefixed_string(cursor: &mut &[u8]) -> Result<String, CryptoError> {
+    let len_u32 = read_u32_be(cursor)?;
+    let len = usize::try_from(len_u32).map_err(|_| {
+        CryptoError::MalformedStream("metadata string length overflows usize".to_owned())
+    })?;
+    let raw = read_exact_slice(cursor, len)?;
+    let s = core::str::from_utf8(raw)
+        .map_err(|err| CryptoError::InvalidMetadata(format!("invalid UTF-8 in metadata: {err}")))?;
+    Ok(s.to_owned())
+}
+
+fn read_timestamp_utc(cursor: &mut &[u8]) -> Result<DateTime<Utc>, CryptoError> {
+    let secs = read_i64_be(cursor)?;
+    let nanos = read_u32_be(cursor)?;
+    DateTime::from_timestamp(secs, nanos).ok_or_else(|| {
+        CryptoError::InvalidMetadata(format!("out-of-range UTC timestamp ({secs}s, {nanos}ns)"))
+    })
+}
+
+fn encode_metadata_binary(metadata: &DocumentMetadata) -> Result<ZeroizingPlaintext, CryptoError> {
+    let mut raw = Zeroizing::new(Vec::with_capacity(128));
+    raw.push(INNER_MANIFEST_VERSION);
+    write_len_prefixed_str(&mut raw, &metadata.original_filename)?;
+    write_len_prefixed_str(&mut raw, &metadata.virtual_path)?;
+    write_len_prefixed_str(&mut raw, &metadata.mime_hint)?;
+    raw.extend_from_slice(&metadata.version.to_be_bytes());
+    raw.extend_from_slice(&metadata.created_at.timestamp().to_be_bytes());
+    raw.extend_from_slice(&metadata.created_at.timestamp_subsec_nanos().to_be_bytes());
+    raw.extend_from_slice(&metadata.modified_at.timestamp().to_be_bytes());
+    raw.extend_from_slice(&metadata.modified_at.timestamp_subsec_nanos().to_be_bytes());
+
+    match metadata.plaintext_size {
+        None => raw.push(0),
+        Some(size) => {
+            raw.push(1);
+            raw.extend_from_slice(&size.to_be_bytes());
+        }
+    }
+
+    let attr_count = u32::try_from(metadata.custom_attributes.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("custom_attributes count overflows u32".to_owned())
+    })?;
+    raw.extend_from_slice(&attr_count.to_be_bytes());
+    for (key, val) in &metadata.custom_attributes {
+        write_len_prefixed_str(&mut raw, key)?;
+        write_len_prefixed_str(&mut raw, val)?;
+    }
+
+    Ok(raw)
+}
+
+fn decode_metadata_binary(mut cursor: &[u8]) -> Result<DocumentMetadata, CryptoError> {
+    let ver = read_exact_slice(&mut cursor, 1)?[0];
+    if ver != INNER_MANIFEST_VERSION {
+        return Err(CryptoError::UnsupportedFormat(format!(
+            "unsupported inner metadata manifest encoding v{ver}"
+        )));
+    }
+
+    let original_filename = read_len_prefixed_string(&mut cursor)?;
+    let virtual_path = read_len_prefixed_string(&mut cursor)?;
+    let mime_hint = read_len_prefixed_string(&mut cursor)?;
+    let version = read_u64_be(&mut cursor)?;
+    let created_at = read_timestamp_utc(&mut cursor)?;
+    let modified_at = read_timestamp_utc(&mut cursor)?;
+
+    let plaintext_size = match read_exact_slice(&mut cursor, 1)?[0] {
+        0 => None,
+        1 => Some(read_u64_be(&mut cursor)?),
+        flag => {
+            return Err(CryptoError::MalformedStream(format!(
+                "invalid metadata plaintext_size presence flag 0x{flag:02x}"
+            )));
+        }
+    };
+
+    let attr_count = read_u32_be(&mut cursor)?;
+    let mut custom_attributes = BTreeMap::new();
+    for _ in 0..attr_count {
+        let key = read_len_prefixed_string(&mut cursor)?;
+        let val = read_len_prefixed_string(&mut cursor)?;
+        if custom_attributes.insert(key, val).is_some() {
+            return Err(CryptoError::MalformedStream(
+                "duplicate custom attribute key in metadata manifest".to_owned(),
+            ));
+        }
+    }
+
+    if !cursor.is_empty() {
+        return Err(CryptoError::MalformedStream(
+            "unexpected trailing bytes inside binary metadata manifest".to_owned(),
+        ));
+    }
+
+    let manifest = DocumentMetadata {
+        original_filename,
+        virtual_path,
+        mime_hint,
+        version,
+        created_at,
+        modified_at,
+        plaintext_size,
+        custom_attributes,
+    };
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+fn serialize_and_pad_metadata(
+    metadata: &DocumentMetadata,
+) -> Result<ZeroizingPlaintext, CryptoError> {
+    let raw_manifest = encode_metadata_binary(metadata)?;
+    let payload_len_u32 = u32::try_from(raw_manifest.len())
+        .map_err(|_| CryptoError::InvalidMetadata("serialized metadata exceeds u32".to_owned()))?;
+
+    let unpadded_len = 4 + raw_manifest.len();
+    let padded_len = unpadded_len.div_ceil(METADATA_PADDING_BLOCK) * METADATA_PADDING_BLOCK;
+
+    let mut padded = Zeroizing::new(vec![0u8; padded_len]);
+    padded[0..4].copy_from_slice(&payload_len_u32.to_be_bytes());
+    padded[4..unpadded_len].copy_from_slice(&raw_manifest);
+    Ok(padded)
+}
+
+fn unpad_and_deserialize_metadata(padded: &[u8]) -> Result<DocumentMetadata, CryptoError> {
+    if padded.len() < METADATA_PADDING_BLOCK || padded.len() % METADATA_PADDING_BLOCK != 0 {
+        return Err(CryptoError::MalformedStream(
+            "decrypted metadata payload failed block-alignment invariant".to_owned(),
+        ));
+    }
+
+    let payload_len = u32::from_be_bytes([padded[0], padded[1], padded[2], padded[3]]);
+    let payload_len_usize = usize::try_from(payload_len).map_err(|_| {
+        CryptoError::MalformedStream("decrypted metadata length overflows usize".to_owned())
+    })?;
+    let end = 4usize
+        .checked_add(payload_len_usize)
+        .ok_or_else(|| CryptoError::MalformedStream("metadata length overflow".to_owned()))?;
+    if end > padded.len() {
+        return Err(CryptoError::MalformedStream(
+            "decrypted metadata length prefix exceeds padded buffer".to_owned(),
+        ));
+    }
+
+    // Verify all padding bytes are strictly zero across the remainder.
+    let mut non_zero_acc = 0u8;
+    for &byte in &padded[end..] {
+        non_zero_acc |= byte;
+    }
+    if non_zero_acc != 0 {
+        return Err(CryptoError::MalformedStream(
+            "non-zero byte found in metadata block padding".to_owned(),
+        ));
+    }
+
+    decode_metadata_binary(&padded[4..end])
+}
+
+fn build_metadata_aad(schema_version: u16, context_aad: &[u8]) -> Vec<u8> {
+    let ctx_len = u64::try_from(context_aad.len()).unwrap_or(u64::MAX);
+    let mut aad = Vec::with_capacity(METADATA_AAD_DOMAIN.len() + 2 + 8 + context_aad.len());
+    aad.extend_from_slice(METADATA_AAD_DOMAIN);
+    aad.extend_from_slice(&schema_version.to_be_bytes());
+    aad.extend_from_slice(&ctx_len.to_be_bytes());
+    aad.extend_from_slice(context_aad);
+    aad
+}
+
+fn build_sealed_blob_domain_aad(
+    domain: &[u8],
+    blob_version: u16,
+    blob_name: &OpaqueBlobName,
+    external_aad: &[u8],
+) -> Vec<u8> {
+    let name_bytes = blob_name.as_str().as_bytes();
+    let name_len = u64::try_from(name_bytes.len()).unwrap_or(u64::MAX);
+    let ext_len = u64::try_from(external_aad.len()).unwrap_or(u64::MAX);
+
+    let mut aad =
+        Vec::with_capacity(domain.len() + 2 + 8 + name_bytes.len() + 8 + external_aad.len());
+    aad.extend_from_slice(domain);
+    aad.extend_from_slice(&blob_version.to_be_bytes());
+    aad.extend_from_slice(&name_len.to_be_bytes());
+    aad.extend_from_slice(name_bytes);
+    aad.extend_from_slice(&ext_len.to_be_bytes());
+    aad.extend_from_slice(external_aad);
+    aad
+}
+
+fn validate_filename(filename: &str) -> Result<(), CryptoError> {
+    if filename.is_empty() || filename == "." || filename == ".." {
+        return Err(CryptoError::InvalidMetadata(
+            "original_filename must be non-empty and not `.` or `..`".to_owned(),
+        ));
+    }
+    if filename
+        .chars()
+        .any(|ch| ch == '\0' || ch == '/' || ch == '\\')
+    {
+        return Err(CryptoError::InvalidMetadata(
+            "original_filename must not contain path separators or NUL bytes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_virtual_path(path: &str) -> Result<(), CryptoError> {
+    if !path.starts_with('/') || path.len() < 2 {
+        return Err(CryptoError::InvalidMetadata(
+            "virtual_path must start with `/` and include a document name".to_owned(),
+        ));
+    }
+    if path.ends_with('/') || path.contains('\0') || path.contains('\\') {
+        return Err(CryptoError::InvalidMetadata(
+            "virtual_path must not contain backslashes, NUL bytes, or trailing `/`".to_owned(),
+        ));
+    }
+    for segment in path[1..].split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(CryptoError::InvalidMetadata(
+                "virtual_path must not contain empty, `.`, or `..` segments".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mime_hint(mime: &str) -> Result<(), CryptoError> {
+    if mime.is_empty()
+        || mime
+            .bytes()
+            .any(|b| b <= 0x1F || b == 0x7F || b.is_ascii_whitespace())
+    {
+        return Err(CryptoError::InvalidMetadata(
+            "mime_hint must be a non-empty token without control characters or whitespace"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn sample_metadata() -> DocumentMetadata {
+        let created = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
+        let modified = Utc.with_ymd_and_hms(2026, 12, 3, 14, 30, 0).unwrap();
+        let mut meta = DocumentMetadata::new(
+            "Project_Titan_M&A_TermSheet_FINAL.docx",
+            "/Executive/Board/2026-Q4/Project_Titan_M&A_TermSheet_FINAL.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            3,
+            created,
+            modified,
+        )
+        .unwrap();
+        meta.plaintext_size = Some(248_912);
+        meta.custom_attributes.insert(
+            "classification".to_owned(),
+            "strictly-confidential".to_owned(),
+        );
+        meta
+    }
+
+    fn contains_subsequence(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn opaque_blob_names_are_valid_and_reject_extensions_paths_and_words() {
+        let rand_a = OpaqueBlobName::random();
+        let rand_b = OpaqueBlobName::random();
+        assert_ne!(rand_a, rand_b);
+        assert_eq!(OpaqueBlobName::parse(rand_a.as_str()).unwrap(), rand_a);
+        assert!(!rand_a.as_str().contains('.'));
+        assert!(!rand_a.as_str().contains('/'));
+
+        let naming_key = BlobNamingKey::generate();
+        let derived_v1 =
+            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 1);
+        let derived_v1_again =
+            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 1);
+        let derived_v2 =
+            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Budget.xlsx", 2);
+        let sibling =
+            OpaqueBlobName::derive_for_document(&naming_key, "/Finance/2026/Forecast.xlsx", 1);
+
+        assert_eq!(derived_v1, derived_v1_again);
+        assert_ne!(derived_v1, derived_v2);
+        assert_ne!(derived_v1, sibling);
+        assert_eq!(
+            OpaqueBlobName::parse(derived_v1.as_str()).unwrap(),
+            derived_v1
+        );
+
+        // Sibling files in `/Finance/2026/` must NOT share directory prefixes beyond `blob_`.
+        let suffix_a = &derived_v1.as_str()[OPAQUE_BLOB_PREFIX.len()..];
+        let suffix_b = &sibling.as_str()[OPAQUE_BLOB_PREFIX.len()..];
+        assert_ne!(&suffix_a[..8], &suffix_b[..8]);
+
+        // Plaintext filenames, extensions, path traversal, and short human tokens must be rejected.
+        for forbidden in [
+            "",
+            "Budget.xlsx",
+            "blob_Budget.xlsx",
+            "blob_budget_xlsx",
+            "blob_../etc/passwd",
+            "/Finance/blob_0123456789abcdef",
+            "blob_UPPERCASE0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF01234567",
+        ] {
+            assert!(
+                OpaqueBlobName::parse(forbidden).is_err(),
+                "expected `{forbidden}` to be rejected by OpaqueBlobName::parse"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_metadata_round_trips_pads_length_and_redacts_debug() {
+        let key = PayloadKey::generate();
+        let aad = b"resource:res_01JVEIL";
+        let meta = sample_metadata();
+
+        // Ensure Debug output of DocumentMetadata never leaks filenames, paths, or MIME hints.
+        let debug_repr = format!("{meta:?}");
+        assert!(!debug_repr.contains("Project_Titan"));
+        assert!(!debug_repr.contains("Executive"));
+        assert!(!debug_repr.contains("openxmlformats"));
+        assert!(debug_repr.contains("REDACTED"));
+
+        for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
+            let sealed = EncryptedMetadata::seal(&meta, suite, &key, aad).unwrap();
+            assert_eq!(sealed.schema_version, METADATA_SCHEMA_VERSION);
+
+            let wire = sealed.to_bytes().unwrap();
+            let parsed = EncryptedMetadata::from_bytes(&wire).unwrap();
+            assert_eq!(parsed, sealed);
+
+            let opened = parsed.open(&key, aad).unwrap();
+            assert_eq!(opened, meta);
+            assert_eq!(
+                opened.content_type(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            );
+        }
+
+        // Verify block padding hides short vs medium filename lengths within the same 256B bucket.
+        let short_meta =
+            DocumentMetadata::from_virtual_path("/a/b.txt", "text/plain", Some(5)).unwrap();
+        let med_meta = DocumentMetadata::from_virtual_path(
+            "/engineering/designs/architecture_overview_v2.txt",
+            "text/plain",
+            Some(5),
+        )
+        .unwrap();
+        let short_ct =
+            EncryptedMetadata::seal(&short_meta, CipherSuite::Aes256Gcm, &key, aad).unwrap();
+        let med_ct = EncryptedMetadata::seal(&med_meta, CipherSuite::Aes256Gcm, &key, aad).unwrap();
+        assert_eq!(short_ct.ciphertext.len(), med_ct.ciphertext.len());
+    }
+
+    #[test]
+    fn persisted_sealed_blob_reveals_zero_metadata_or_plaintext_and_prevents_swaps() {
+        let naming_key = BlobNamingKey::generate();
+        let key = PayloadKey::generate();
+        let aad = b"workspace:ws_enterprise_01";
+        let meta = sample_metadata();
+        let body = b"TOP SECRET MERGER VALUATION: $4.2B ACQUISITION TARGET ACME CORP";
+
+        let blob =
+            SealedBlob::seal_keyed(&naming_key, &meta, body, CipherSuite::Aes256Gcm, &key, aad)
+                .unwrap();
+
+        // Zero-leakage assertions across BOTH persisted blob identifier and persisted wire bytes!
+        let name_str = blob.blob_name.as_str();
+        for secret_token in [
+            "Project_Titan",
+            "TermSheet",
+            "FINAL",
+            ".docx",
+            "docx",
+            "Executive",
+            "Board",
+            "2026-Q4",
+            "openxmlformats",
+            "wordprocessingml",
+            "strictly-confidential",
+            "ACQUISITION TARGET",
+            "ACME CORP",
+        ] {
+            assert!(
+                !name_str
+                    .to_ascii_lowercase()
+                    .contains(&secret_token.to_ascii_lowercase()),
+                "blob identifier `{name_str}` leaked `{secret_token}`"
+            );
+            assert!(
+                !contains_subsequence(&blob.bytes, secret_token.as_bytes()),
+                "persisted blob bytes leaked `{secret_token}`"
+            );
+        }
+
+        // Verify metadata-only inspection works without decrypting the payload stream.
+        let header_only = blob.open_metadata(&key, aad).unwrap();
+        assert_eq!(header_only, meta);
+
+        // Verify full open recovers both metadata and payload.
+        let (opened_meta, opened_body) = blob.open(&key, aad).unwrap();
+        assert_eq!(opened_meta, meta);
+        assert_eq!(opened_body.as_slice(), body);
+
+        // Swapping the blob onto a different OpaqueBlobName on storage must fail AEAD verification.
+        let swapped = SealedBlob {
+            blob_name: OpaqueBlobName::random(),
+            bytes: blob.bytes.clone(),
+        };
+        assert_eq!(
+            swapped.open_metadata(&key, aad),
+            Err(CryptoError::AuthenticationFailed)
+        );
+        assert_eq!(
+            swapped.open(&key, aad),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        // Wrong key or wrong workspace AAD must fail AEAD verification.
+        let wrong_key = PayloadKey::generate();
+        assert_eq!(
+            blob.open(&wrong_key, aad),
+            Err(CryptoError::AuthenticationFailed)
+        );
+        assert_eq!(
+            blob.open(&key, b"workspace:ws_other"),
+            Err(CryptoError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn metadata_rotation_and_validation_reject_invalid_inputs() {
+        let old_key = PayloadKey::generate();
+        let new_key = PayloadKey::generate();
+        let mut meta = sample_metadata();
+
+        let sealed_v1 =
+            EncryptedMetadata::seal(&meta, CipherSuite::Aes256Gcm, &old_key, b"v1").unwrap();
+        let sealed_v2 = sealed_v1
+            .rotate(
+                &old_key,
+                b"v1",
+                CipherSuite::ChaCha20Poly1305,
+                &new_key,
+                b"v2",
+            )
+            .unwrap();
+
+        assert!(sealed_v2.open(&old_key, b"v2").is_err());
+        assert_eq!(sealed_v2.open(&new_key, b"v2").unwrap(), meta);
+
+        let later = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
+        meta.record_revision(later, Some(300_000)).unwrap();
+        assert_eq!(meta.version, 4);
+        assert_eq!(meta.plaintext_size, Some(300_000));
+
+        // Reject path traversal in virtual_path and separators in original_filename.
+        let now = Utc::now();
+        assert!(DocumentMetadata::new("a/b.txt", "/a/b.txt", "text/plain", 1, now, now).is_err());
+        assert!(DocumentMetadata::new("b.txt", "/a/../b.txt", "text/plain", 1, now, now).is_err());
+        assert!(
+            DocumentMetadata::new("b.txt", "relative/b.txt", "text/plain", 1, now, now).is_err()
+        );
+        assert!(DocumentMetadata::new("b.txt", "/a/b.txt", "text/plain", 0, now, now).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn prop_metadata_and_blob_zero_leakage_and_roundtrip(
+            dir_seg in "[a-zA-Z0-9_-]{4,16}",
+            stem in "[a-zA-Z0-9_-]{5,20}",
+            ext in prop_oneof![Just("pdf"), Just("docx"), Just("xlsx"), Just("png"), Just("pptx")],
+            version in 1u64..10_000,
+            payload in proptest::collection::vec(any::<u8>(), 0..512),
+            use_chacha in any::<bool>(),
+        ) {
+            let suite = if use_chacha {
+                CipherSuite::ChaCha20Poly1305
+            } else {
+                CipherSuite::Aes256Gcm
+            };
+            let filename = format!("{stem}.{ext}");
+            let virtual_path = format!("/{dir_seg}/{filename}");
+            let now = Utc::now();
+            let meta = DocumentMetadata::new(
+                &filename,
+                &virtual_path,
+                "application/octet-stream",
+                version,
+                now,
+                now,
+            ).unwrap();
+
+            let naming_key = BlobNamingKey::generate();
+            let payload_key = PayloadKey::generate();
+            let aad = b"prop-aad";
+
+            let sealed = SealedBlob::seal_keyed(
+                &naming_key,
+                &meta,
+                &payload,
+                suite,
+                &payload_key,
+                aad,
+            ).unwrap();
+
+            // Opaque blob name must never contain `.`, `/`, or the stem/dir_seg.
+            prop_assert!(!sealed.blob_name.as_str().contains('.'));
+            prop_assert!(!sealed.blob_name.as_str().contains('/'));
+            prop_assert!(!contains_subsequence(&sealed.bytes, virtual_path.as_bytes()));
+            prop_assert!(!contains_subsequence(&sealed.bytes, filename.as_bytes()));
+
+            let (recovered_meta, recovered_payload) = sealed.open(&payload_key, aad).unwrap();
+            prop_assert_eq!(recovered_meta, meta);
+            prop_assert_eq!(recovered_payload.as_slice(), payload.as_slice());
+        }
+    }
 }
