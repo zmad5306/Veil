@@ -2,15 +2,17 @@
 //!
 //! Every storage driver (Nextcloud, S3, `OneDrive`, Google Drive, and the
 //! deterministic in-memory mock) translates provider-specific notifications into
-//! this normalized [`SyncState`] / [`SyncEvent`] model so `veil-core` and client
-//! UIs never depend on vendor-specific sync semantics (HLR §2, §4).
+//! this normalized [`SyncState`] / [`SyncEvent`] model scoped by [`WorkspaceId`]
+//! so `veil-core` and client UIs never depend on vendor-specific sync semantics (HLR §2, §4).
 
 use core::fmt;
 use core::future::poll_fn;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{BlobId, StorageError, VersionToken};
+use crate::{BlobAddress, BlobId, StorageError, VersionToken, WorkspaceId};
 
 /// High-level normalized synchronization posture reported by a storage backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,8 +113,10 @@ impl ConflictDetail {
 /// Normalized event emitted by [`crate::StorageBackend::watch_sync_state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncEvent {
-    /// Opaque blob affected by this transition, or `None` for backend-wide
-    /// posture changes (for example, transitioning the whole driver to `Offline`).
+    /// Opaque workspace partition this event belongs to.
+    pub workspace_id: WorkspaceId,
+    /// Opaque blob affected by this transition, or `None` for workspace-wide
+    /// posture changes (for example, transitioning the workspace to `Offline`).
     pub blob_id: Option<BlobId>,
     /// Normalized synchronization state observed by the driver.
     pub state: SyncState,
@@ -120,22 +124,24 @@ pub struct SyncEvent {
     pub version: Option<VersionToken>,
     /// Structured divergence metadata populated when `state` is [`SyncState::Conflict`].
     pub conflict: Option<ConflictDetail>,
-    /// Strictly monotonic sequence number assigned by the storage driver.
+    /// Strictly monotonic per-workspace sequence number assigned by the storage driver.
     pub sequence: u64,
     /// UTC observation timestamp in milliseconds since the Unix epoch.
     pub timestamp_ms: u64,
 }
 
 impl SyncEvent {
-    /// Creates a blob-scoped synchronization event.
+    /// Creates a blob-scoped synchronization event within `workspace_id`.
     #[must_use]
     pub const fn for_blob(
+        workspace_id: WorkspaceId,
         blob_id: BlobId,
         state: SyncState,
         sequence: u64,
         timestamp_ms: u64,
     ) -> Self {
         Self {
+            workspace_id,
             blob_id: Some(blob_id),
             state,
             version: None,
@@ -145,10 +151,16 @@ impl SyncEvent {
         }
     }
 
-    /// Creates a backend-wide synchronization posture event (not tied to a single blob).
+    /// Creates a workspace-wide synchronization posture event (not tied to a single blob).
     #[must_use]
-    pub const fn backend(state: SyncState, sequence: u64, timestamp_ms: u64) -> Self {
+    pub const fn for_workspace(
+        workspace_id: WorkspaceId,
+        state: SyncState,
+        sequence: u64,
+        timestamp_ms: u64,
+    ) -> Self {
         Self {
+            workspace_id,
             blob_id: None,
             state,
             version: None,
@@ -156,6 +168,14 @@ impl SyncEvent {
             sequence,
             timestamp_ms,
         }
+    }
+
+    /// Returns the scoped [`BlobAddress`] if this event targets a specific blob.
+    #[must_use]
+    pub fn address(&self) -> Option<BlobAddress> {
+        self.blob_id
+            .as_ref()
+            .map(|blob_id| BlobAddress::new(self.workspace_id.clone(), blob_id.clone()))
     }
 
     /// Attaches a backend version token to this event.
@@ -230,6 +250,163 @@ impl fmt::Debug for SyncEventStream {
     }
 }
 
+/// Reusable, runtime-agnostic bounded broadcast channel shared by storage drivers
+/// (`InMemoryBlobStore`, `NextcloudSyncBackend`, etc.) for per-workspace sync watchers.
+#[derive(Debug)]
+pub(crate) struct WorkspaceEventBroker {
+    workspace_id: WorkspaceId,
+    inner: Arc<Mutex<BrokerState>>,
+}
+
+#[derive(Debug)]
+struct BrokerState {
+    capacity: usize,
+    next_sequence: u64,
+    next_subscriber_id: u64,
+    closed: bool,
+    buffer: VecDeque<(u64, SyncEvent)>,
+    wakers: BTreeMap<u64, Waker>,
+}
+
+impl WorkspaceEventBroker {
+    pub(crate) fn new(workspace_id: WorkspaceId, capacity: usize) -> Self {
+        Self {
+            workspace_id,
+            inner: Arc::new(Mutex::new(BrokerState {
+                capacity: capacity.max(1),
+                next_sequence: 1,
+                next_subscriber_id: 1,
+                closed: false,
+                buffer: VecDeque::new(),
+                wakers: BTreeMap::new(),
+            })),
+        }
+    }
+
+    /// Publishes an event into the ring buffer and returns `(event, wakers)` so the caller
+    /// can wake subscribers after releasing any outer locks.
+    pub(crate) fn publish_locked(
+        &self,
+        blob_id: Option<BlobId>,
+        state: SyncState,
+        version: Option<VersionToken>,
+        conflict: Option<ConflictDetail>,
+        timestamp_ms: u64,
+    ) -> (SyncEvent, Vec<Waker>) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let sequence = guard.next_sequence;
+        guard.next_sequence = guard.next_sequence.saturating_add(1);
+
+        let event = SyncEvent {
+            workspace_id: self.workspace_id.clone(),
+            blob_id,
+            state,
+            version,
+            conflict,
+            sequence,
+            timestamp_ms,
+        };
+
+        guard.buffer.push_back((sequence, event.clone()));
+        while guard.buffer.len() > guard.capacity {
+            let _ = guard.buffer.pop_front();
+        }
+
+        let wakers = drain_wakers(&mut guard.wakers);
+        (event, wakers)
+    }
+
+    /// Opens a new live subscription starting at the broker's current sequence cursor.
+    pub(crate) fn subscribe(&self) -> SyncEventStream {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let subscriber_id = guard.next_subscriber_id;
+        guard.next_subscriber_id = guard.next_subscriber_id.saturating_add(1);
+        let next_cursor = guard.next_sequence;
+        drop(guard);
+
+        SyncEventStream::from_stream(BrokerStream {
+            inner: Arc::clone(&self.inner),
+            subscriber_id,
+            next_cursor,
+        })
+    }
+
+    /// Re-opens a closed broker (used when a previously unmounted workspace is re-mounted).
+    pub(crate) fn reopen(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = false;
+    }
+
+    /// Marks the broker closed and returns all registered wakers to notify immediately.
+    pub(crate) fn close_locked(&self) -> Vec<Waker> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        drain_wakers(&mut guard.wakers)
+    }
+}
+
+pub(crate) fn wake_all(wakers: Vec<Waker>) {
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+fn drain_wakers(wakers: &mut BTreeMap<u64, Waker>) -> Vec<Waker> {
+    let mut drained = Vec::with_capacity(wakers.len());
+    while let Some((_, waker)) = wakers.pop_first() {
+        drained.push(waker);
+    }
+    drained
+}
+
+struct BrokerStream {
+    inner: Arc<Mutex<BrokerState>>,
+    subscriber_id: u64,
+    next_cursor: u64,
+}
+
+impl AsyncSyncEventStream for BrokerStream {
+    fn poll_next_event(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<SyncEvent, StorageError>>> {
+        let this = self.get_mut();
+        let mut broker = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some((oldest_seq, _)) = broker.buffer.front() {
+            let oldest = *oldest_seq;
+            if this.next_cursor < oldest {
+                let skipped = oldest - this.next_cursor;
+                this.next_cursor = oldest;
+                return Poll::Ready(Some(Err(StorageError::WatchLagged { skipped })));
+            }
+
+            if this.next_cursor < broker.next_sequence
+                && let Ok(offset) = usize::try_from(this.next_cursor - oldest)
+                && let Some((_, event)) = broker.buffer.get(offset)
+            {
+                let cloned = event.clone();
+                this.next_cursor = this.next_cursor.saturating_add(1);
+                return Poll::Ready(Some(Ok(cloned)));
+            }
+        }
+
+        if broker.closed {
+            return Poll::Ready(None);
+        }
+
+        broker.wakers.insert(this.subscriber_id, cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for BrokerStream {
+    fn drop(&mut self) {
+        let mut broker = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = broker.wakers.remove(&self.subscriber_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,28 +431,33 @@ mod tests {
     }
 
     #[test]
-    fn sync_event_builders_populate_opaque_fields() {
+    fn sync_event_builders_populate_workspace_and_opaque_fields() {
+        let ws = WorkspaceId::new("ws_sync_01").unwrap();
         let blob_id = BlobId::new("blob_sync_01").unwrap();
-        let conflict_blob = BlobId::new("blob_sync_01_conflict").unwrap();
+        let conflict_blob = BlobId::new("blob_sync_01_conflict-20261203").unwrap();
         let v1 = VersionToken::from_revision(1);
         let v2 = VersionToken::from_revision(2);
 
-        let detail = ConflictDetail::new(Some(v1.clone()), Some(v2.clone()))
-            .with_conflicting_blob_id(conflict_blob.clone());
-        let event = SyncEvent::for_blob(blob_id.clone(), SyncState::Conflict, 7, 1_000)
+        let detail =
+            ConflictDetail::new(Some(v1), Some(v2.clone())).with_conflicting_blob_id(conflict_blob);
+        let event = SyncEvent::for_blob(ws.clone(), blob_id.clone(), SyncState::Conflict, 7, 1_000)
             .with_version(v2.clone())
             .with_conflict(detail.clone());
 
-        assert_eq!(event.blob_id, Some(blob_id));
+        assert_eq!(event.workspace_id, ws);
+        assert_eq!(event.blob_id, Some(blob_id.clone()));
+        assert_eq!(event.address(), Some(BlobAddress::new(ws.clone(), blob_id)));
         assert_eq!(event.state, SyncState::Conflict);
         assert_eq!(event.version, Some(v2));
         assert_eq!(event.conflict, Some(detail));
         assert_eq!(event.sequence, 7);
         assert_eq!(event.timestamp_ms, 1_000);
 
-        let global = SyncEvent::backend(SyncState::Offline, 8, 2_000);
-        assert!(global.blob_id.is_none());
-        assert!(global.state.is_offline());
-        assert_eq!(global.sequence, 8);
+        let ws_evt = SyncEvent::for_workspace(ws.clone(), SyncState::Offline, 8, 2_000);
+        assert_eq!(ws_evt.workspace_id, ws);
+        assert!(ws_evt.blob_id.is_none());
+        assert!(ws_evt.address().is_none());
+        assert!(ws_evt.state.is_offline());
+        assert_eq!(ws_evt.sequence, 8);
     }
 }

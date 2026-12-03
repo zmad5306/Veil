@@ -34,8 +34,10 @@ pub use memory::{
     record_termination_signal,
 };
 pub use metadata::{
-    BlobNamingKey, DocumentMetadata, EncryptedMetadata, MAX_OPAQUE_BLOB_NAME_LEN, METADATA_MAGIC,
-    METADATA_SCHEMA_VERSION, OPAQUE_BLOB_PREFIX, OpaqueBlobName, SEALED_BLOB_MAGIC,
-    SEALED_BLOB_VERSION, SealedBlob, decrypt_sealed_blob_metadata, open_blob_stream,
+    BlobNamingKey, DocumentMetadata, EncryptedMetadata, EncryptedWorkspaceManifest,
+    MAX_OPAQUE_BLOB_NAME_LEN, MAX_OPAQUE_WORKSPACE_ID_LEN, METADATA_MAGIC, METADATA_SCHEMA_VERSION,
+    OPAQUE_BLOB_PREFIX, OPAQUE_WORKSPACE_PREFIX, OpaqueBlobName, SEALED_BLOB_MAGIC,
+    SEALED_BLOB_VERSION, SealedBlob, WORKSPACE_MANIFEST_MAGIC, WORKSPACE_MANIFEST_SCHEMA_VERSION,
+    WorkspaceId, WorkspaceManifest, decrypt_sealed_blob_metadata, open_blob_stream,
     seal_blob_stream,
 };
