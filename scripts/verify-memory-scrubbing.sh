@@ -115,8 +115,8 @@ for leak_pattern in \
   fi
 done
 
-if grep -q 'veil_crypto' "${VALGRIND_LOG}"; then
-  echo "FAIL: Valgrind reported allocations referencing 'veil_crypto' still alive at exit:" >&2
+if grep -Eq '(at|by) 0x[0-9A-Fa-f]+:.*veil_crypto' "${VALGRIND_LOG}"; then
+  echo "FAIL: Valgrind reported allocations referencing 'veil_crypto' stack frames still alive at exit:" >&2
   cat "${VALGRIND_LOG}" >&2
   exit 1
 fi

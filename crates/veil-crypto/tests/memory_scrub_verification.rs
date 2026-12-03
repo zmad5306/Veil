@@ -119,7 +119,8 @@ fn end_to_end_key_unwrap_to_sealed_blob_decrypt_shares_pinned_purge_lifecycle() 
         blob.open(&payload_key, b"ws:ws_integ_01").unwrap();
     assert_eq!(opened_meta, meta);
     assert_eq!(opened_body.as_slice(), plaintext);
-    assert_eq!(opened_body.policy(), policy);
+    assert_eq!(opened_body.policy(), MemoryLockPolicy::NoLock);
+    assert!(!opened_body.is_locked());
 
     // Register every active secret type in one unified PurgeRegistry.
     let registry = PurgeRegistry::new();
@@ -165,8 +166,9 @@ fn end_to_end_key_unwrap_to_sealed_blob_decrypt_shares_pinned_purge_lifecycle() 
 
 #[test]
 fn memory_lock_policy_propagates_across_aead_rotation_and_chunk_engines() {
-    // Use BestEffort as baseline; also verify explicit policy preservation across rotate_payload_key
-    // and ChunkEncryptor/ChunkDecryptor.
+    // Verify key lock policy is preserved across rotate_payload_key and ChunkEncryptor/ChunkDecryptor,
+    // while bulk decrypted plaintext buffers use MemoryLockPolicy::NoLock so they do not exhaust
+    // OS mlock/VirtualLock quotas reserved for cryptographic keys.
     let key = PayloadKey::generate_with_policy(MemoryLockPolicy::BestEffort).unwrap();
     let aad = b"policy-prop-aad";
     let ct = encrypt_bytes_chunked(CipherSuite::Aes256Gcm, &key, aad, 64, b"hello pinned world")
@@ -183,7 +185,8 @@ fn memory_lock_policy_propagates_across_aead_rotation_and_chunk_engines() {
     assert_eq!(rotated_key.policy(), key.policy());
 
     let decrypted = decrypt_bytes(&rotated_key, b"policy-prop-aad-v2", &rotated_ct).unwrap();
-    assert_eq!(decrypted.policy(), rotated_key.policy());
+    assert_eq!(decrypted.policy(), MemoryLockPolicy::NoLock);
+    assert!(!decrypted.is_locked());
     assert_eq!(decrypted.as_slice(), b"hello pinned world");
 
     let mut enc =
@@ -197,7 +200,8 @@ fn memory_lock_policy_propagates_across_aead_rotation_and_chunk_engines() {
     assert_eq!(dec.policy(), rotated_key.policy());
     let (pt, is_final) = dec.decrypt_chunk(&frame).unwrap();
     assert!(is_final);
-    assert_eq!(pt.policy(), rotated_key.policy());
+    assert_eq!(pt.policy(), MemoryLockPolicy::NoLock);
+    assert!(!pt.is_locked());
     assert_eq!(pt.as_slice(), b"chunk-data");
 
     let mut streamed_ct = Vec::new();
@@ -211,6 +215,7 @@ fn memory_lock_policy_propagates_across_aead_rotation_and_chunk_engines() {
     )
     .unwrap();
     let recovered = decrypt_bytes(&rotated_key, b"stream-policy", &streamed_ct).unwrap();
+    assert_eq!(recovered.policy(), MemoryLockPolicy::NoLock);
     assert_eq!(recovered.as_slice(), b"streamed-pinned-bytes");
 }
 
@@ -253,8 +258,7 @@ fn linux_proc_mem_scan_proves_zero_residual_sentinel_bytes_after_close_and_drop(
     fn count_sentinel_in_process_memory(needle: &Masked) -> usize {
         let stack_anchor: u8 = 0;
         let current_stack_addr = core::ptr::from_ref(&stack_anchor) as usize;
-        let mut read_buf =
-            SecretBuffer::zeroed(64 * 1024 + 32, MemoryLockPolicy::BestEffort).unwrap();
+        let mut read_buf = SecretBuffer::zeroed(64 * 1024 + 32, MemoryLockPolicy::NoLock).unwrap();
         let self_start = read_buf.as_slice().as_ptr() as usize;
         let self_end = self_start + read_buf.allocated_bytes();
 
@@ -388,7 +392,7 @@ fn linux_proc_mem_scan_proves_zero_residual_sentinel_bytes_after_close_and_drop(
             now,
         )
         .unwrap();
-        let pt = pt_sentinel.to_secret(16 * 1024, policy);
+        let pt = pt_sentinel.to_secret(16 * 1024, MemoryLockPolicy::NoLock);
         let blob = SealedBlob::seal_random(
             &meta,
             pt.as_slice(),

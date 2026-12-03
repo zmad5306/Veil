@@ -311,7 +311,7 @@ mod linux_mem_scan {
     pub(super) fn scan_process_memory(sentinels: &[&MaskedSentinel]) -> Result<ScanReport, String> {
         let max_sentinel_len = sentinels.iter().map(|s| s.masked.len()).max().unwrap_or(0);
         let buf_len = SCAN_CHUNK_SIZE + max_sentinel_len;
-        let mut read_buf = SecretBuffer::zeroed(buf_len, MemoryLockPolicy::BestEffort)
+        let mut read_buf = SecretBuffer::zeroed(buf_len, MemoryLockPolicy::NoLock)
             .map_err(|e| format!("failed to allocate scanner SecretBuffer: {e}"))?;
 
         let self_start = read_buf.as_slice().as_ptr() as usize;
@@ -652,7 +652,7 @@ fn prepare_sealed_artifacts(
     );
 
     // 32 KiB payload (below glibc MMAP_THRESHOLD -> lives inside [heap] even after free)
-    let aes_pt = aes_pt_sentinel.materialize_tiled_secret(32 * 1024, policy)?;
+    let aes_pt = aes_pt_sentinel.materialize_tiled_secret(32 * 1024, MemoryLockPolicy::NoLock)?;
     let aes_blob = SealedBlob::seal_keyed(
         &naming_key,
         &meta,
@@ -664,7 +664,8 @@ fn prepare_sealed_artifacts(
     .map_err(|e| format!("SealedBlob::seal_keyed (AES) failed: {e}"))?;
 
     // 192 KiB multi-chunk payload (above glibc MMAP_THRESHOLD -> spans multiple 64 KiB chunks)
-    let chacha_pt = chacha_pt_sentinel.materialize_tiled_secret(192 * 1024, policy)?;
+    let chacha_pt =
+        chacha_pt_sentinel.materialize_tiled_secret(192 * 1024, MemoryLockPolicy::NoLock)?;
     let chacha_blob_name = OpaqueBlobName::derive_for_document(&naming_key, &meta.virtual_path, 2)
         .map_err(|e| format!("OpaqueBlobName::derive_for_document failed: {e}"))?;
     let chacha_blob = SealedBlob::seal_with_name(
@@ -812,10 +813,14 @@ fn scenario_full_unwrap_decrypt_close(
         drop(unwrapped_dek_direct);
 
         if policy == MemoryLockPolicy::Required
-            && !(payload_key.is_locked() && payload_key.is_core_dump_excluded())
+            && !(unwrapped_wk.is_locked()
+                && unwrapped_wk.is_core_dump_excluded()
+                && recipient_kp.is_locked()
+                && payload_key.is_locked()
+                && payload_key.is_core_dump_excluded())
         {
             return Err(VerificationFailure::HarnessError(
-                "PayloadKey failed strict mlock or MADV_DONTDUMP assertion".to_owned(),
+                "Key material failed strict mlock or MADV_DONTDUMP assertion".to_owned(),
             ));
         }
 
@@ -834,11 +839,21 @@ fn scenario_full_unwrap_decrypt_close(
                 "decrypted payload sizes did not match expected sentinel sizes".to_owned(),
             ));
         }
-        if policy == MemoryLockPolicy::Required
-            && !(aes_plain.is_locked() && chacha_plain.is_locked())
+        if aes_plain.policy() != MemoryLockPolicy::NoLock
+            || chacha_plain.policy() != MemoryLockPolicy::NoLock
+            || aes_plain.is_locked()
+            || chacha_plain.is_locked()
         {
             return Err(VerificationFailure::HarnessError(
-                "decrypted ZeroizingPlaintext buffers were not mlock-pinned under Required policy"
+                "bulk decrypted ZeroizingPlaintext buffers must use MemoryLockPolicy::NoLock \
+                 so they do not starve OS mlock/VirtualLock key quotas"
+                    .to_owned(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if !(aes_plain.is_core_dump_excluded() && chacha_plain.is_core_dump_excluded()) {
+            return Err(VerificationFailure::HarnessError(
+                "decrypted ZeroizingPlaintext buffers failed MADV_DONTDUMP core-dump exclusion"
                     .to_owned(),
             ));
         }
@@ -951,7 +966,8 @@ fn scenario_streaming_and_rotation(
             .map_err(|e| format!("old PayloadKey init failed: {e}"))?;
         let new_key = PayloadKey::from_secret_buffer(new_key_sentinel.materialize_secret(policy)?)
             .map_err(|e| format!("new PayloadKey init failed: {e}"))?;
-        let pt = stream_pt_sentinel.materialize_tiled_secret(48 * 1024, policy)?;
+        let pt =
+            stream_pt_sentinel.materialize_tiled_secret(48 * 1024, MemoryLockPolicy::NoLock)?;
 
         let mut ct_v1 = Vec::new();
         encrypt_stream(
@@ -1040,7 +1056,7 @@ fn scenario_tamper_path_scrubbing(
     let mut tampered_ct = {
         let key = PayloadKey::from_secret_buffer(key_sentinel.materialize_secret(policy)?)
             .map_err(|e| format!("tamper key init failed: {e}"))?;
-        let pt = pt_sentinel.materialize_tiled_secret(12 * 1024, policy)?;
+        let pt = pt_sentinel.materialize_tiled_secret(12 * 1024, MemoryLockPolicy::NoLock)?;
         encrypt_bytes_chunked(
             CipherSuite::Aes256Gcm,
             &key,
@@ -1107,7 +1123,7 @@ fn scenario_signal_and_termination_guards(
 
         let key = PayloadKey::from_secret_buffer(sig_key_sentinel.materialize_secret(policy)?)
             .map_err(|e| format!("signal key init failed: {e}"))?;
-        let pt = term_pt_sentinel.materialize_tiled_secret(8 * 1024, policy)?;
+        let pt = term_pt_sentinel.materialize_tiled_secret(8 * 1024, MemoryLockPolicy::NoLock)?;
 
         let key_handle = registry.register_secret(key);
         let pt_handle = registry.register_secret(pt);

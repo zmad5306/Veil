@@ -25,12 +25,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::{Uuid, Version as UuidVersion};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::CryptoError;
 use crate::aead::{
-    CipherSuite, DEFAULT_CHUNK_SIZE, KEY_LEN, PayloadKey, ZeroizingPlaintext, decrypt_bytes,
-    decrypt_reader_to_secret_buffer, decrypt_stream, encrypt_bytes, encrypt_stream,
+    BULK_PAYLOAD_LOCK_POLICY, CipherSuite, DEFAULT_CHUNK_SIZE, KEY_LEN, PayloadKey,
+    ZeroizingPlaintext, decrypt_bytes, decrypt_slice_to_secret_buffer, decrypt_stream,
+    encrypt_bytes, encrypt_stream,
 };
 use crate::memory::{MemoryLockPolicy, Purgeable, SecretBuffer};
 
@@ -294,7 +295,7 @@ impl OpaqueBlobName {
             .ok_or_else(|| {
                 CryptoError::InvalidMetadata("blob naming domain input length overflow".to_owned())
             })?;
-        let mut info = SecretBuffer::zeroed(info_len, key.policy())?;
+        let mut info = SecretBuffer::zeroed(info_len, BULK_PAYLOAD_LOCK_POLICY)?;
         {
             let dst = info.as_mut_slice();
             let dlen = BLOB_NAMING_DOMAIN.len();
@@ -328,7 +329,7 @@ impl OpaqueBlobName {
             .ok_or_else(|| {
                 CryptoError::InvalidMetadata("virtual path length overflow".to_owned())
             })?;
-        let mut input = SecretBuffer::zeroed(input_len, key.policy())?;
+        let mut input = SecretBuffer::zeroed(input_len, BULK_PAYLOAD_LOCK_POLICY)?;
         {
             let dst = input.as_mut_slice();
             dst[..8].copy_from_slice(&path_len.to_be_bytes());
@@ -616,9 +617,9 @@ pub struct EncryptedMetadata {
 }
 
 impl EncryptedMetadata {
-    /// Validates, block-pads directly inside a swap-pinned [`SecretBuffer`] inheriting
-    /// `key.policy()`, and AEAD-encrypts `metadata` with a fresh CSPRNG nonce and
-    /// domain-separated `context_aad` binding.
+    /// Validates, block-pads directly inside a page-isolated, core-dump-excluded
+    /// [`SecretBuffer`] (`MemoryLockPolicy::NoLock`), and AEAD-encrypts `metadata` with a
+    /// fresh CSPRNG nonce and domain-separated `context_aad` binding.
     pub fn seal(
         metadata: &DocumentMetadata,
         cipher_suite: CipherSuite,
@@ -626,7 +627,7 @@ impl EncryptedMetadata {
         context_aad: &[u8],
     ) -> Result<Self, CryptoError> {
         metadata.validate()?;
-        let padded = serialize_and_pad_metadata(metadata, key.policy())?;
+        let padded = serialize_and_pad_metadata(metadata, BULK_PAYLOAD_LOCK_POLICY)?;
         let aad = build_metadata_aad(METADATA_SCHEMA_VERSION, context_aad);
         let ciphertext = encrypt_bytes(cipher_suite, key, &aad, padded.as_slice())?;
         if ciphertext.len() > MAX_ENCRYPTED_METADATA_LEN {
@@ -850,8 +851,9 @@ impl SealedBlob {
     }
 
     /// Authenticates and decrypts both the [`DocumentMetadata`] manifest and the
-    /// swap-pinned [`ZeroizingPlaintext`] ([`SecretBuffer`]) payload bound to `self.blob_name`
-    /// without ever staging plaintext in an unpinned `Vec<u8>`.
+    /// page-isolated, core-dump-excluded [`ZeroizingPlaintext`] ([`SecretBuffer`]) payload
+    /// bound to `self.blob_name` in a single `1.0x` allocation without staging plaintext
+    /// in an unpinned `Vec<u8>`.
     pub fn open(
         &self,
         key: &PayloadKey,
@@ -864,7 +866,14 @@ impl SealedBlob {
             build_sealed_blob_body_aad(version, &self.blob_name, &meta_digest, external_aad);
 
         let metadata = enc_meta.open(key, &meta_aad)?;
-        let payload = decrypt_reader_to_secret_buffer(key, &body_aad, cursor)?;
+        let body_offset = usize::try_from(cursor.position()).map_err(|_| {
+            CryptoError::MalformedStream("sealed blob body offset overflows usize".to_owned())
+        })?;
+        let body_slice = self
+            .bytes
+            .get(body_offset..)
+            .ok_or(CryptoError::TruncatedStream)?;
+        let payload = decrypt_slice_to_secret_buffer(key, &body_aad, body_slice)?;
         Ok((metadata, payload))
     }
 }
@@ -1169,9 +1178,10 @@ fn decode_metadata_binary(mut cursor: &[u8]) -> Result<DocumentMetadata, CryptoE
 
     let attr_count = read_u32_be(&mut cursor)?;
     for _ in 0..attr_count {
-        let key = read_len_prefixed_string(&mut cursor)?;
+        let mut key = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
         let val = read_len_prefixed_string(&mut cursor)?;
-        if let Some(mut previous) = manifest.custom_attributes.insert(key, val) {
+        let owned_key = core::mem::take(&mut *key);
+        if let Some(mut previous) = manifest.custom_attributes.insert(owned_key, val) {
             previous.zeroize();
             return Err(CryptoError::MalformedStream(
                 "duplicate custom attribute key in metadata manifest".to_owned(),
@@ -1817,7 +1827,8 @@ mod tests {
         let (opened_meta, opened_body) = sealed.open(&payload_key, b"ws:pinned").unwrap();
         assert_eq!(opened_meta, meta);
         assert_eq!(opened_body.as_slice(), body);
-        assert_eq!(opened_body.policy(), payload_key.policy());
+        assert_eq!(opened_body.policy(), MemoryLockPolicy::NoLock);
+        assert!(!opened_body.is_locked());
 
         let naming_handle = registry.register_secret(naming_key);
         let meta_handle = registry.register_secret(opened_meta);
