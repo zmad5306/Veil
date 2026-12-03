@@ -291,6 +291,12 @@ impl X25519SecretKey {
         self.scalar.is_locked()
     }
 
+    /// Returns the [`MemoryLockPolicy`] governing this private key.
+    #[must_use]
+    pub const fn policy(&self) -> MemoryLockPolicy {
+        self.scalar.policy()
+    }
+
     /// Returns `true` if the private key has been purged.
     #[must_use]
     pub const fn is_purged(&self) -> bool {
@@ -416,6 +422,12 @@ impl ClientKeyPair {
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         self.secret_key.is_locked()
+    }
+
+    /// Returns the [`MemoryLockPolicy`] governing the underlying private key.
+    #[must_use]
+    pub const fn policy(&self) -> MemoryLockPolicy {
+        self.secret_key.policy()
     }
 
     /// Returns `true` if the private key has been explicitly purged.
@@ -559,10 +571,15 @@ pub struct WrapOptions<'a> {
     pub key_version: u32,
     /// Caller-supplied Associated Data (e.g. workspace ID, resource ID, recipient device ID).
     pub aad: &'a [u8],
+    /// Optional explicit lock policy for ephemeral/intermediate secret buffers.
+    /// Combined via [`MemoryLockPolicy::strictest`] with `key_to_wrap.policy()` so a
+    /// `Required` key's intermediates are never downgraded.
+    pub lock_policy: Option<MemoryLockPolicy>,
 }
 
 impl<'a> WrapOptions<'a> {
-    /// Creates default file-scoped wrapping options with `key_version = 1` and `aad`.
+    /// Creates default file-scoped wrapping options with `key_version = 1` and `aad`,
+    /// inheriting the wrapped key's [`MemoryLockPolicy`].
     #[must_use]
     pub const fn new(aad: &'a [u8]) -> Self {
         Self {
@@ -570,7 +587,15 @@ impl<'a> WrapOptions<'a> {
             scope: EnvelopeScope::File,
             key_version: 1,
             aad,
+            lock_policy: None,
         }
+    }
+
+    /// Sets an explicit minimum [`MemoryLockPolicy`] for ephemeral/intermediate wrap buffers.
+    #[must_use]
+    pub const fn with_lock_policy(mut self, policy: MemoryLockPolicy) -> Self {
+        self.lock_policy = Some(policy);
+        self
     }
 }
 
@@ -607,7 +632,7 @@ pub fn wrap_key(
 }
 
 /// Seals a 256-bit symmetric key (`key_to_wrap`) for `recipient_pubkey` using explicit
-/// [`WrapOptions`] (algorithm, scope, key version, and AAD).
+/// [`WrapOptions`] (algorithm, scope, key version, AAD, and memory-lock policy).
 pub fn wrap_key_with_options(
     key_to_wrap: &SecretBuffer,
     recipient_pubkey: &X25519PublicKey,
@@ -619,12 +644,15 @@ pub fn wrap_key_with_options(
         ));
     }
     let dek_bytes = key_to_wrap.try_as_array::<KEY_LEN>()?;
+    let effective_policy = options.lock_policy.map_or_else(
+        || key_to_wrap.policy(),
+        |p| key_to_wrap.policy().strictest(p),
+    );
 
-    // Ephemeral X25519 secret scalar lives inside swap-pinned memory and is scrubbed on drop.
-    let ephemeral_secret = X25519SecretKey::generate(MemoryLockPolicy::BestEffort)?;
+    // Ephemeral X25519 secret scalar and all KEM/AEAD intermediates honor `effective_policy`.
+    let ephemeral_secret = X25519SecretKey::generate(effective_policy)?;
     let ephemeral_public = ephemeral_secret.public_key()?;
-    let shared_secret =
-        ephemeral_secret.diffie_hellman(recipient_pubkey, MemoryLockPolicy::BestEffort)?;
+    let shared_secret = ephemeral_secret.diffie_hellman(recipient_pubkey, effective_policy)?;
 
     let wrapping_key = derive_kem_wrapping_key(
         &shared_secret,
@@ -633,7 +661,7 @@ pub fn wrap_key_with_options(
         options.scope,
         &ephemeral_public,
         recipient_pubkey,
-        MemoryLockPolicy::BestEffort,
+        effective_policy,
     )?;
 
     let canonical_aad = build_envelope_aad(
@@ -650,8 +678,8 @@ pub fn wrap_key_with_options(
     OsRng.fill_bytes(&mut nonce);
 
     // Copy plaintext key into a temporary pinned buffer that is encrypted in-place,
-    // ensuring plaintext bytes never sit in an unpinned Vec<u8>.
-    let mut seal_buf = SecretBuffer::with_policy(dek_bytes, MemoryLockPolicy::BestEffort)?;
+    // ensuring plaintext bytes never sit in an unpinned Vec<u8> or downgrade lock policy.
+    let mut seal_buf = SecretBuffer::with_policy(dek_bytes, effective_policy)?;
     let tag = aead_encrypt_in_place(
         options.algorithm,
         &wrapping_key,
@@ -676,13 +704,13 @@ pub fn wrap_key_with_options(
 }
 
 /// Unwraps `envelope` using `client_privkey` and verifies `aad`, returning the
-/// recovered 256-bit key in a swap-pinned [`SecretBuffer`] under [`MemoryLockPolicy::BestEffort`].
+/// recovered 256-bit key in a swap-pinned [`SecretBuffer`] inheriting `client_privkey.policy()`.
 pub fn unwrap_key(
     envelope: &WrappedKeyEnvelope,
     client_privkey: &X25519SecretKey,
     aad: &[u8],
 ) -> Result<SecretBuffer, CryptoError> {
-    unwrap_key_with_policy(envelope, client_privkey, aad, MemoryLockPolicy::BestEffort)
+    unwrap_key_with_policy(envelope, client_privkey, aad, client_privkey.policy())
 }
 
 /// Unwraps `envelope` using `client_privkey` and verifies `aad`, writing the recovered
@@ -714,9 +742,10 @@ pub fn unwrap_key_with_policy(
         return Err(CryptoError::AuthenticationFailed);
     }
 
+    let intermediate_policy = policy.strictest(client_privkey.policy());
     let ephemeral_public = X25519PublicKey::try_from_slice(&envelope.ephemeral_public_key)?;
     let recipient_public = client_privkey.public_key()?;
-    let shared_secret = client_privkey.diffie_hellman(&ephemeral_public, policy)?;
+    let shared_secret = client_privkey.diffie_hellman(&ephemeral_public, intermediate_policy)?;
 
     let wrapping_key = derive_kem_wrapping_key(
         &shared_secret,
@@ -725,7 +754,7 @@ pub fn unwrap_key_with_policy(
         envelope.scope,
         &ephemeral_public,
         &recipient_public,
-        policy,
+        intermediate_policy,
     )?;
 
     let canonical_aad = build_envelope_aad(
@@ -815,6 +844,7 @@ impl WorkspaceKeyEnvelope {
                 scope: EnvelopeScope::Workspace,
                 key_version: workspace_key_version,
                 aad: &aad,
+                lock_policy: Some(workspace_key.policy()),
             },
         )?;
 
@@ -827,10 +857,13 @@ impl WorkspaceKeyEnvelope {
         })
     }
 
-    /// Validates version/scope invariants and unwraps the workspace key into a pinned [`SecretBuffer`].
+    /// Verifies caller-expected workspace and device context against the envelope metadata,
+    /// validates version/scope invariants, and unwraps the workspace key into a pinned [`SecretBuffer`].
     pub fn unwrap(
         &self,
         client_privkey: &X25519SecretKey,
+        expected_workspace_id: &str,
+        expected_device_id: &str,
         policy: MemoryLockPolicy,
     ) -> Result<SecretBuffer, CryptoError> {
         if self.format_version != KEY_ENVELOPE_VERSION {
@@ -839,8 +872,14 @@ impl WorkspaceKeyEnvelope {
                 self.format_version
             )));
         }
-        validate_non_empty_id("workspace_id", &self.workspace_id)?;
-        validate_non_empty_id("recipient_device_id", &self.recipient_device_id)?;
+        validate_non_empty_id("expected_workspace_id", expected_workspace_id)?;
+        validate_non_empty_id("expected_device_id", expected_device_id)?;
+        validate_expected_id("workspace_id", expected_workspace_id, &self.workspace_id)?;
+        validate_expected_id(
+            "recipient_device_id",
+            expected_device_id,
+            &self.recipient_device_id,
+        )?;
         if self.wrapped_key.scope != EnvelopeScope::Workspace {
             return Err(CryptoError::EnvelopeValidationFailed(format!(
                 "expected workspace envelope scope, got {}",
@@ -856,8 +895,8 @@ impl WorkspaceKeyEnvelope {
 
         let aad = build_workspace_context_aad(
             self.format_version,
-            &self.workspace_id,
-            &self.recipient_device_id,
+            expected_workspace_id,
+            expected_device_id,
             self.workspace_key_version,
         );
         unwrap_key_with_policy(&self.wrapped_key, client_privkey, &aad, policy)
@@ -952,6 +991,7 @@ impl FileKeyEnvelope {
                 scope: EnvelopeScope::File,
                 key_version: file_key_version,
                 aad: &aad,
+                lock_policy: Some(dek.policy()),
             },
         )?;
 
@@ -966,10 +1006,14 @@ impl FileKeyEnvelope {
         })
     }
 
-    /// Validates version/scope metadata and unwraps the file DEK into a pinned [`SecretBuffer`].
+    /// Verifies caller-expected workspace, resource, and device context against the envelope,
+    /// validates version/scope metadata, and unwraps the file DEK into a pinned [`SecretBuffer`].
     pub fn unwrap(
         &self,
         client_privkey: &X25519SecretKey,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
+        expected_device_id: &str,
         policy: MemoryLockPolicy,
     ) -> Result<SecretBuffer, CryptoError> {
         if self.format_version != KEY_ENVELOPE_VERSION {
@@ -978,9 +1022,16 @@ impl FileKeyEnvelope {
                 self.format_version
             )));
         }
-        validate_non_empty_id("workspace_id", &self.workspace_id)?;
-        validate_non_empty_id("resource_id", &self.resource_id)?;
-        validate_non_empty_id("recipient_device_id", &self.recipient_device_id)?;
+        validate_non_empty_id("expected_workspace_id", expected_workspace_id)?;
+        validate_non_empty_id("expected_resource_id", expected_resource_id)?;
+        validate_non_empty_id("expected_device_id", expected_device_id)?;
+        validate_expected_id("workspace_id", expected_workspace_id, &self.workspace_id)?;
+        validate_expected_id("resource_id", expected_resource_id, &self.resource_id)?;
+        validate_expected_id(
+            "recipient_device_id",
+            expected_device_id,
+            &self.recipient_device_id,
+        )?;
         if self.wrapped_key.scope != EnvelopeScope::File {
             return Err(CryptoError::EnvelopeValidationFailed(format!(
                 "expected file envelope scope, got {}",
@@ -995,9 +1046,9 @@ impl FileKeyEnvelope {
 
         let aad = build_file_context_aad(
             self.format_version,
-            &self.workspace_id,
-            &self.resource_id,
-            &self.recipient_device_id,
+            expected_workspace_id,
+            expected_resource_id,
+            expected_device_id,
             self.payload_cipher_suite,
             self.file_key_version,
         );
@@ -1033,7 +1084,8 @@ pub struct WorkspaceFileKeyEnvelope {
 }
 
 impl WorkspaceFileKeyEnvelope {
-    /// Symmetrically wraps a 256-bit file `dek` under a 256-bit `workspace_key` with AAD binding.
+    /// Symmetrically wraps a 256-bit file `dek` under a 256-bit `workspace_key` with AAD binding,
+    /// preserving the stricter [`MemoryLockPolicy`] of `dek` and `workspace_key` for all intermediates.
     #[allow(clippy::too_many_arguments)]
     pub fn wrap(
         dek: &SecretBuffer,
@@ -1057,6 +1109,7 @@ impl WorkspaceFileKeyEnvelope {
 
         let dek_bytes = dek.try_as_array::<KEY_LEN>()?;
         let _ = workspace_key.try_as_array::<KEY_LEN>()?;
+        let effective_policy = dek.policy().strictest(workspace_key.policy());
 
         // Domain-separate a dedicated wrapping subkey from the workspace key via HKDF-SHA256.
         let subkey = derive_subkey(
@@ -1064,7 +1117,7 @@ impl WorkspaceFileKeyEnvelope {
             Some(WORKSPACE_FILE_WRAP_DOMAIN),
             resource_id.as_bytes(),
             KEY_LEN,
-            MemoryLockPolicy::BestEffort,
+            effective_policy,
         )?;
 
         let aad = build_workspace_file_aad(
@@ -1080,7 +1133,7 @@ impl WorkspaceFileKeyEnvelope {
         let mut nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
 
-        let mut seal_buf = SecretBuffer::with_policy(dek_bytes, MemoryLockPolicy::BestEffort)?;
+        let mut seal_buf = SecretBuffer::with_policy(dek_bytes, effective_policy)?;
         let alg = cipher_suite_to_wrap_alg(wrap_cipher_suite);
         let tag = aead_encrypt_in_place(alg, &subkey, &nonce, &aad, seal_buf.as_mut_slice())?;
 
@@ -1101,10 +1154,13 @@ impl WorkspaceFileKeyEnvelope {
         })
     }
 
-    /// Unwraps the per-file DEK using `workspace_key` into a swap-pinned [`SecretBuffer`].
+    /// Verifies caller-expected workspace and resource context against the envelope and
+    /// unwraps the per-file DEK using `workspace_key` into a swap-pinned [`SecretBuffer`].
     pub fn unwrap(
         &self,
         workspace_key: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
         policy: MemoryLockPolicy,
     ) -> Result<SecretBuffer, CryptoError> {
         if self.format_version != KEY_ENVELOPE_VERSION {
@@ -1113,8 +1169,10 @@ impl WorkspaceFileKeyEnvelope {
                 self.format_version
             )));
         }
-        validate_non_empty_id("workspace_id", &self.workspace_id)?;
-        validate_non_empty_id("resource_id", &self.resource_id)?;
+        validate_non_empty_id("expected_workspace_id", expected_workspace_id)?;
+        validate_non_empty_id("expected_resource_id", expected_resource_id)?;
+        validate_expected_id("workspace_id", expected_workspace_id, &self.workspace_id)?;
+        validate_expected_id("resource_id", expected_resource_id, &self.resource_id)?;
         if self.workspace_key_version == 0 || self.file_key_version == 0 {
             return Err(CryptoError::EnvelopeValidationFailed(
                 "workspace_key_version and file_key_version must be >= 1".to_owned(),
@@ -1130,19 +1188,20 @@ impl WorkspaceFileKeyEnvelope {
             return Err(CryptoError::AuthenticationFailed);
         }
         let _ = workspace_key.try_as_array::<KEY_LEN>()?;
+        let intermediate_policy = policy.strictest(workspace_key.policy());
 
         let subkey = derive_subkey(
             workspace_key,
             Some(WORKSPACE_FILE_WRAP_DOMAIN),
-            self.resource_id.as_bytes(),
+            expected_resource_id.as_bytes(),
             KEY_LEN,
-            policy,
+            intermediate_policy,
         )?;
 
         let aad = build_workspace_file_aad(
             self.format_version,
-            &self.workspace_id,
-            &self.resource_id,
+            expected_workspace_id,
+            expected_resource_id,
             self.wrap_cipher_suite,
             self.payload_cipher_suite,
             self.workspace_key_version,
@@ -1175,6 +1234,20 @@ fn validate_non_empty_id(field: &'static str, value: &str) -> Result<(), CryptoE
     if value.is_empty() {
         return Err(CryptoError::EnvelopeValidationFailed(format!(
             "{field} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_expected_id(
+    field: &'static str,
+    expected: &str,
+    actual: &str,
+) -> Result<(), CryptoError> {
+    validate_non_empty_id(field, actual)?;
+    if actual != expected {
+        return Err(CryptoError::EnvelopeValidationFailed(format!(
+            "{field} mismatch: expected `{expected}`, envelope contained `{actual}`"
         )));
     }
     Ok(())
@@ -1479,6 +1552,7 @@ mod tests {
                     scope: EnvelopeScope::File,
                     key_version: 3,
                     aad,
+                    lock_policy: None,
                 },
             )
             .unwrap();
@@ -1490,6 +1564,7 @@ mod tests {
                     scope: EnvelopeScope::File,
                     key_version: 3,
                     aad,
+                    lock_policy: Some(MemoryLockPolicy::Required),
                 },
             )
             .unwrap();
@@ -1505,13 +1580,9 @@ mod tests {
                     .any(|window| window == dek.as_slice())
             );
 
-            let recovered = unwrap_key_with_policy(
-                &env1,
-                recipient.secret_key(),
-                aad,
-                MemoryLockPolicy::Required,
-            )
-            .unwrap();
+            // Convenience `unwrap_key` inherits `recipient.secret_key().policy()` (`Required`).
+            let recovered = unwrap_key(&env1, recipient.secret_key(), aad).unwrap();
+            assert_eq!(recovered.policy(), MemoryLockPolicy::Required);
             assert!(recovered.is_locked());
             assert_eq!(recovered, dek);
         }
@@ -1659,14 +1730,24 @@ mod tests {
         let ws_json = serde_json::to_string(&ws_env).unwrap();
         let ws_decoded: WorkspaceKeyEnvelope = serde_json::from_str(&ws_json).unwrap();
         let unwrapped_ws_key = ws_decoded
-            .unwrap(member_device.secret_key(), MemoryLockPolicy::Required)
+            .unwrap(
+                member_device.secret_key(),
+                "ws_finance_01",
+                "dev_macbook_01",
+                MemoryLockPolicy::Required,
+            )
             .unwrap();
         assert_eq!(unwrapped_ws_key, workspace_key);
 
         let mut swapped_ws = ws_decoded.clone();
         swapped_ws.workspace_id = "ws_hr_02".to_owned();
         assert_eq!(
-            swapped_ws.unwrap(member_device.secret_key(), MemoryLockPolicy::BestEffort),
+            swapped_ws.unwrap(
+                member_device.secret_key(),
+                "ws_hr_02",
+                "dev_macbook_01",
+                MemoryLockPolicy::BestEffort,
+            ),
             Err(CryptoError::AuthenticationFailed)
         );
 
@@ -1686,7 +1767,13 @@ mod tests {
         let file_json = serde_json::to_string(&file_env).unwrap();
         let file_decoded: FileKeyEnvelope = serde_json::from_str(&file_json).unwrap();
         let unwrapped_dek = file_decoded
-            .unwrap(member_device.secret_key(), MemoryLockPolicy::Required)
+            .unwrap(
+                member_device.secret_key(),
+                "ws_finance_01",
+                "res_q4_board_deck",
+                "dev_macbook_01",
+                MemoryLockPolicy::Required,
+            )
             .unwrap();
         assert_eq!(unwrapped_dek, file_dek);
 
@@ -1694,14 +1781,26 @@ mod tests {
         let mut wrong_res = file_decoded.clone();
         wrong_res.resource_id = "res_other_doc".to_owned();
         assert_eq!(
-            wrong_res.unwrap(member_device.secret_key(), MemoryLockPolicy::BestEffort),
+            wrong_res.unwrap(
+                member_device.secret_key(),
+                "ws_finance_01",
+                "res_other_doc",
+                "dev_macbook_01",
+                MemoryLockPolicy::BestEffort,
+            ),
             Err(CryptoError::AuthenticationFailed)
         );
 
         let mut downgraded_suite = file_decoded.clone();
         downgraded_suite.payload_cipher_suite = CipherSuite::Aes256Gcm;
         assert_eq!(
-            downgraded_suite.unwrap(member_device.secret_key(), MemoryLockPolicy::BestEffort),
+            downgraded_suite.unwrap(
+                member_device.secret_key(),
+                "ws_finance_01",
+                "res_q4_board_deck",
+                "dev_macbook_01",
+                MemoryLockPolicy::BestEffort,
+            ),
             Err(CryptoError::AuthenticationFailed)
         );
 
@@ -1709,14 +1808,25 @@ mod tests {
         let mut cross_scope = file_decoded;
         cross_scope.wrapped_key = ws_decoded.wrapped_key;
         assert!(matches!(
-            cross_scope.unwrap(member_device.secret_key(), MemoryLockPolicy::BestEffort),
+            cross_scope.unwrap(
+                member_device.secret_key(),
+                "ws_finance_01",
+                "res_q4_board_deck",
+                "dev_macbook_01",
+                MemoryLockPolicy::BestEffort,
+            ),
             Err(CryptoError::EnvelopeValidationFailed(_))
         ));
+    }
 
-        // 3. Hierarchical WorkspaceFileKeyEnvelope (DEK wrapped under unwrapped Workspace Key).
+    #[test]
+    fn hierarchical_workspace_file_key_envelope_round_trips_and_rejects_wrong_key() {
+        let workspace_key = generate_symmetric_key(MemoryLockPolicy::Required).unwrap();
+        let file_dek = generate_symmetric_key(MemoryLockPolicy::Required).unwrap();
+
         let hier_env = WorkspaceFileKeyEnvelope::wrap(
             &file_dek,
-            &unwrapped_ws_key,
+            &workspace_key,
             "ws_finance_01",
             "res_q4_board_deck",
             CipherSuite::Aes256Gcm,
@@ -1726,14 +1836,212 @@ mod tests {
         )
         .unwrap();
         let recovered_hier_dek = hier_env
-            .unwrap(&unwrapped_ws_key, MemoryLockPolicy::Required)
+            .unwrap(
+                &workspace_key,
+                "ws_finance_01",
+                "res_q4_board_deck",
+                MemoryLockPolicy::Required,
+            )
             .unwrap();
         assert_eq!(recovered_hier_dek, file_dek);
 
         let wrong_ws_key = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
         assert_eq!(
-            hier_env.unwrap(&wrong_ws_key, MemoryLockPolicy::BestEffort),
+            hier_env.unwrap(
+                &wrong_ws_key,
+                "ws_finance_01",
+                "res_q4_board_deck",
+                MemoryLockPolicy::BestEffort,
+            ),
             Err(CryptoError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn rejects_server_substituted_valid_envelopes_across_workspaces_resources_and_devices() {
+        // Alice's keypair is registered, and Alice has legitimate envelopes in `ws_public` / `res_decoy`.
+        // A malicious server returns those valid, untampered envelopes when Alice requests `ws_secret` / `res_target`.
+        let alice_device = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let decoy_ws_key = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+        let decoy_dek = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+
+        let valid_decoy_ws_env = WorkspaceKeyEnvelope::wrap(
+            &decoy_ws_key,
+            "ws_public",
+            "dev_alice_01",
+            1,
+            KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+            alice_device.public_key(),
+        )
+        .unwrap();
+
+        // Cross-workspace and cross-device substitution rejected on WorkspaceKeyEnvelope::unwrap.
+        assert!(matches!(
+            valid_decoy_ws_env.unwrap(
+                alice_device.secret_key(),
+                "ws_secret",
+                "dev_alice_01",
+                MemoryLockPolicy::BestEffort,
+            ),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            valid_decoy_ws_env.unwrap(
+                alice_device.secret_key(),
+                "ws_public",
+                "dev_alice_02",
+                MemoryLockPolicy::BestEffort,
+            ),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        let valid_decoy_file_env = FileKeyEnvelope::wrap(
+            &decoy_dek,
+            "ws_public",
+            "res_decoy",
+            "dev_alice_01",
+            CipherSuite::Aes256Gcm,
+            1,
+            KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+            alice_device.public_key(),
+        )
+        .unwrap();
+
+        // Cross-workspace, cross-resource, and cross-device substitution rejected on FileKeyEnvelope::unwrap.
+        assert!(matches!(
+            valid_decoy_file_env.unwrap(
+                alice_device.secret_key(),
+                "ws_secret",
+                "res_decoy",
+                "dev_alice_01",
+                MemoryLockPolicy::BestEffort,
+            ),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            valid_decoy_file_env.unwrap(
+                alice_device.secret_key(),
+                "ws_public",
+                "res_target",
+                "dev_alice_01",
+                MemoryLockPolicy::BestEffort,
+            ),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            valid_decoy_file_env.unwrap(
+                alice_device.secret_key(),
+                "ws_public",
+                "res_decoy",
+                "dev_alice_02",
+                MemoryLockPolicy::BestEffort,
+            ),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        let valid_decoy_hier_env = WorkspaceFileKeyEnvelope::wrap(
+            &decoy_dek,
+            &decoy_ws_key,
+            "ws_public",
+            "res_decoy",
+            CipherSuite::Aes256Gcm,
+            CipherSuite::Aes256Gcm,
+            1,
+            1,
+        )
+        .unwrap();
+
+        // Cross-workspace and cross-resource substitution rejected on WorkspaceFileKeyEnvelope::unwrap.
+        assert!(matches!(
+            valid_decoy_hier_env.unwrap(
+                &decoy_ws_key,
+                "ws_secret",
+                "res_decoy",
+                MemoryLockPolicy::BestEffort,
+            ),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            valid_decoy_hier_env.unwrap(
+                &decoy_ws_key,
+                "ws_public",
+                "res_target",
+                MemoryLockPolicy::BestEffort,
+            ),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrap_operations_preserve_required_memory_lock_policy_under_rlimit_zero_in_subprocess() {
+        const CHILD_ENV: &str = "VEIL_TEST_ENVELOPE_LOCK_POLICY_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Allocate `Required` keys before lowering soft RLIMIT_MEMLOCK to 0.
+            let recipient = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+            let required_dek = generate_symmetric_key(MemoryLockPolicy::Required).unwrap();
+            let best_effort_dek = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+            let best_effort_ws_key = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+
+            let lowered = crate::memory::lower_soft_rlimit_memlock_to_zero_for_test();
+
+            if lowered
+                && matches!(
+                    SecretBuffer::zeroed(32, MemoryLockPolicy::Required),
+                    Err(CryptoError::MemoryLockFailed(_))
+                )
+            {
+                // 1. `wrap_key` on a `Required` DEK must fail closed instead of downgrading intermediates.
+                assert!(matches!(
+                    wrap_key(&required_dek, recipient.public_key(), b"aad"),
+                    Err(CryptoError::MemoryLockFailed(_))
+                ));
+
+                // 2. `WrapOptions::with_lock_policy(Required)` upgrades a `BestEffort` DEK's intermediates.
+                assert!(matches!(
+                    wrap_key_with_options(
+                        &best_effort_dek,
+                        recipient.public_key(),
+                        WrapOptions::new(b"aad").with_lock_policy(MemoryLockPolicy::Required),
+                    ),
+                    Err(CryptoError::MemoryLockFailed(_))
+                ));
+
+                // 3. `WorkspaceFileKeyEnvelope::wrap` propagates `Required` if either DEK or WKEK is `Required`.
+                assert!(matches!(
+                    WorkspaceFileKeyEnvelope::wrap(
+                        &required_dek,
+                        &best_effort_ws_key,
+                        "ws_01",
+                        "res_01",
+                        CipherSuite::Aes256Gcm,
+                        CipherSuite::Aes256Gcm,
+                        1,
+                        1,
+                    ),
+                    Err(CryptoError::MemoryLockFailed(_))
+                ));
+
+                // 4. Pure `BestEffort` keys continue to succeed under `RLIMIT_MEMLOCK=0`.
+                let ok_env = wrap_key(&best_effort_dek, recipient.public_key(), b"aad").unwrap();
+                let recovered = unwrap_key(&ok_env, recipient.secret_key(), b"aad").unwrap();
+                assert_eq!(recovered, best_effort_dek);
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .arg("--exact")
+            .arg("envelope::tests::wrap_operations_preserve_required_memory_lock_policy_under_rlimit_zero_in_subprocess")
+            .arg("--nocapture")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "isolated envelope lock-policy subprocess test failed"
         );
     }
 

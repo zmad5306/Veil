@@ -70,6 +70,18 @@ pub enum MemoryLockPolicy {
     BestEffort,
 }
 
+impl MemoryLockPolicy {
+    /// Returns [`MemoryLockPolicy::Required`] if either `self` or `other` is `Required`,
+    /// ensuring composite secret operations never downgrade a strict lock policy.
+    #[must_use]
+    pub const fn strictest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Required, _) | (_, Self::Required) => Self::Required,
+            (Self::BestEffort, Self::BestEffort) => Self::BestEffort,
+        }
+    }
+}
+
 /// Internal outcome of OS page-pinning and core-dump exclusion calls.
 #[derive(Debug, Clone, Copy)]
 struct OsPinOutcome {
@@ -264,26 +276,21 @@ fn dealloc_page_aligned(ptr: NonNull<u8>, layout: Layout) {
     unsafe { std::alloc::dealloc(raw_ptr, layout) };
 }
 
-/// Forms an immutable byte slice over `[ptr, ptr + len)`.
+/// Overwrites `[ptr, ptr + len)` with zeros and emits a sequential-consistency compiler fence.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to a valid, initialized, aligned, and uniquely accessed
+/// allocation of at least `len` writable bytes.
 #[allow(unsafe_code)]
-fn raw_bytes_ref<'a>(ptr: NonNull<u8>, len: usize) -> &'a [u8] {
+unsafe fn zeroize_raw_pages(ptr: NonNull<u8>, len: usize) {
     if len == 0 {
-        return &[];
-    }
-    let raw_ptr = ptr.as_ptr().cast_const();
-    // SAFETY: `raw_ptr` is valid, initialized, aligned, and borrowed immutably for lifetime `'a` over `len` bytes.
-    unsafe { core::slice::from_raw_parts(raw_ptr, len) }
-}
-
-/// Forms a mutable byte slice over `[ptr, ptr + len)`.
-#[allow(unsafe_code)]
-fn raw_bytes_mut<'a>(ptr: NonNull<u8>, len: usize) -> &'a mut [u8] {
-    if len == 0 {
-        return &mut [];
+        return;
     }
     let raw_ptr = ptr.as_ptr();
-    // SAFETY: `raw_ptr` is valid, initialized, aligned, and uniquely borrowed mutably for `'a` over `len` bytes.
-    unsafe { core::slice::from_raw_parts_mut(raw_ptr, len) }
+    // SAFETY: Caller guarantees `[raw_ptr, raw_ptr + len)` is valid, initialized, and uniquely borrowed.
+    let slice = unsafe { core::slice::from_raw_parts_mut(raw_ptr, len) };
+    slice.zeroize();
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Computes a whole-page-rounded [`Layout`] for `len` bytes (`len > 0`).
@@ -361,6 +368,7 @@ impl LockedBuffer {
 
     /// Internal constructor accepting an injectable page-locking function so unit tests
     /// can deterministically exercise `RLIMIT_MEMLOCK` failure handling on every OS.
+    #[allow(unsafe_code)]
     fn allocate_with_locker<F>(
         len: usize,
         policy: MemoryLockPolicy,
@@ -392,8 +400,8 @@ impl LockedBuffer {
             },
             Err(reason) => match policy {
                 MemoryLockPolicy::Required => {
-                    raw_bytes_mut(ptr, layout.size()).zeroize();
-                    compiler_fence(Ordering::SeqCst);
+                    // SAFETY: `ptr` was freshly allocated via `alloc_zeroed(layout)` and has no aliases.
+                    unsafe { zeroize_raw_pages(ptr, layout.size()) };
                     if core_dump_excluded {
                         os_restore_core_dump(ptr, layout.size());
                     }
@@ -426,16 +434,30 @@ impl LockedBuffer {
         Self::from_slice(self.as_slice(), self.policy)
     }
 
-    /// Borrows the underlying initialized bytes. Returns `&[]` if empty or purged.
+    /// Borrows the underlying initialized bytes, binding the slice lifetime directly to `&self`.
+    /// Returns `&[]` if empty or purged.
     #[must_use]
+    #[allow(unsafe_code)]
     pub fn as_slice(&self) -> &[u8] {
-        raw_bytes_ref(self.ptr, self.len)
+        if self.len == 0 {
+            return &[];
+        }
+        let raw_ptr = self.ptr.as_ptr().cast_const();
+        // SAFETY: `self.ptr` owns at least `self.len` initialized bytes and `&self` prevents mutable aliasing.
+        unsafe { core::slice::from_raw_parts(raw_ptr, self.len) }
     }
 
-    /// Mutably borrows the underlying initialized bytes. Returns `&mut []` if empty or purged.
+    /// Mutably borrows the underlying initialized bytes, binding the slice lifetime directly to `&mut self`.
+    /// Returns `&mut []` if empty or purged.
     #[must_use]
+    #[allow(unsafe_code)]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        raw_bytes_mut(self.ptr, self.len)
+        if self.len == 0 {
+            return &mut [];
+        }
+        let raw_ptr = self.ptr.as_ptr();
+        // SAFETY: `self.ptr` owns at least `self.len` initialized bytes and `&mut self` guarantees exclusivity.
+        unsafe { core::slice::from_raw_parts_mut(raw_ptr, self.len) }
     }
 
     /// Borrows the underlying bytes, returning [`CryptoError::SecretPurged`] if [`Self::purge`] ran.
@@ -490,10 +512,11 @@ impl LockedBuffer {
 
     /// Immediately overwrites all backing pages (including slack capacity) with zeros,
     /// unlocks physical RAM pages, restores page attributes, and deallocates the buffer.
+    #[allow(unsafe_code)]
     pub fn purge(&mut self) {
         if let Some(layout) = self.layout.take() {
-            raw_bytes_mut(self.ptr, layout.size()).zeroize();
-            compiler_fence(Ordering::SeqCst);
+            // SAFETY: `&mut self` holds unique ownership of `self.ptr` over `layout.size()` bytes.
+            unsafe { zeroize_raw_pages(self.ptr, layout.size()) };
             if self.core_dump_excluded {
                 os_restore_core_dump(self.ptr, layout.size());
                 self.core_dump_excluded = false;
@@ -511,10 +534,11 @@ impl LockedBuffer {
 }
 
 impl Zeroize for LockedBuffer {
+    #[allow(unsafe_code)]
     fn zeroize(&mut self) {
         if let Some(layout) = self.layout {
-            raw_bytes_mut(self.ptr, layout.size()).zeroize();
-            compiler_fence(Ordering::SeqCst);
+            // SAFETY: `&mut self` holds unique ownership of `self.ptr` over `layout.size()` bytes.
+            unsafe { zeroize_raw_pages(self.ptr, layout.size()) };
         }
     }
 }
@@ -898,7 +922,7 @@ type PurgeHookFn = Box<dyn FnMut(PurgeReason) + Send + 'static>;
 #[derive(Default)]
 struct PurgeRegistryState {
     targets: Vec<Weak<Mutex<dyn Purgeable + Send>>>,
-    hooks: Vec<(u64, PurgeHookFn)>,
+    hooks: Vec<(u64, Arc<Mutex<PurgeHookFn>>)>,
 }
 
 /// Coordinates deterministic, immediate zeroization of registered [`Purgeable`] secrets
@@ -945,11 +969,12 @@ impl PurgeRegistry {
         F: FnMut(PurgeReason) + Send + 'static,
     {
         let id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+        let hook_arc: Arc<Mutex<PurgeHookFn>> = Arc::new(Mutex::new(Box::new(callback)));
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.hooks.push((id, Box::new(callback)));
+        guard.hooks.push((id, hook_arc));
         id
     }
 
@@ -966,22 +991,37 @@ impl PurgeRegistry {
     }
 
     /// Immediately zeroizes all live registered secrets and runs all registered hooks.
+    ///
+    /// Snapshots targets and hooks under `self.state` and releases the registry mutex
+    /// **before** acquiring any target mutex or invoking user callbacks, preventing both
+    /// AB-BA lock-order inversion with [`SharedSecretHandle::with_lock`] and re-entrant
+    /// deadlocks when callbacks mutate or format the [`PurgeRegistry`].
     #[allow(clippy::must_use_candidate)]
     pub fn trigger(&self, reason: PurgeReason) -> PurgeReport {
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let (live_targets, live_hooks) = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
 
-        let mut live_targets = Vec::new();
-        guard.targets.retain(|weak| {
-            if let Some(strong) = weak.upgrade() {
-                live_targets.push(strong);
-                true
-            } else {
-                false
-            }
-        });
+            let mut targets = Vec::with_capacity(guard.targets.len());
+            guard.targets.retain(|weak| {
+                if let Some(strong) = weak.upgrade() {
+                    targets.push(strong);
+                    true
+                } else {
+                    false
+                }
+            });
+
+            let hooks: Vec<Arc<Mutex<PurgeHookFn>>> = guard
+                .hooks
+                .iter()
+                .map(|(_, hook)| Arc::clone(hook))
+                .collect();
+
+            (targets, hooks)
+        };
 
         let mut purged_targets = 0usize;
         for target in &live_targets {
@@ -994,8 +1034,12 @@ impl PurgeRegistry {
         }
 
         let mut callbacks_invoked = 0usize;
-        for (_, hook) in &mut guard.hooks {
-            hook(reason);
+        for hook in &live_hooks {
+            let mut hook_guard = match hook.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            (hook_guard)(reason);
             callbacks_invoked += 1;
         }
 
@@ -1092,14 +1136,25 @@ extern "C" fn handle_posix_termination_signal(sig: libc::c_int) {
     TERMINATION_SIGNAL_RAW.store(sig, Ordering::SeqCst);
 }
 
-/// Guard that installs async-signal-safe POSIX `SIGINT` and `SIGTERM` handlers
-/// setting the termination purge flag, and restores the prior OS signal dispositions on drop.
+#[derive(Default)]
+struct SignalInstallState {
+    ref_count: usize,
+    #[cfg(unix)]
+    saved_dispositions: Option<(libc::sigaction, libc::sigaction)>,
+}
+
+fn global_signal_install_state() -> &'static Mutex<SignalInstallState> {
+    static STATE: OnceLock<Mutex<SignalInstallState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(SignalInstallState::default()))
+}
+
+/// Ref-counted guard that installs async-signal-safe POSIX `SIGINT` and `SIGTERM`
+/// handlers on the `0 -> 1` transition and restores the original OS dispositions
+/// when the last active guard drops (`1 -> 0`), remaining safe under concurrent or
+/// out-of-order guard lifetimes.
 #[derive(Debug)]
 pub struct SignalPurgeGuard {
-    #[cfg(unix)]
-    prev_sigint: libc::sigaction,
-    #[cfg(unix)]
-    prev_sigterm: libc::sigaction,
+    _private: (),
 }
 
 #[cfg(unix)]
@@ -1141,39 +1196,72 @@ fn restore_single_posix_handler(sig: libc::c_int, previous: &libc::sigaction) {
 }
 
 impl SignalPurgeGuard {
-    /// Installs graceful termination signal tracking (`SIGINT` and `SIGTERM` on Unix).
-    /// Pair with [`PurgeRegistry::poll_signal_and_purge`] to scrub secrets immediately.
+    /// Installs graceful termination signal tracking (`SIGINT` and `SIGTERM` on Unix),
+    /// coordinated via a process-wide reference count so overlapping guards never
+    /// clobber the saved OS dispositions or wipe an already-pending signal.
     pub fn install() -> Result<Self, CryptoError> {
-        TERMINATION_SIGNAL_RAW.store(0, Ordering::SeqCst);
-        #[cfg(unix)]
-        {
-            let prev_sigint = install_single_posix_handler(libc::SIGINT)?;
-            match install_single_posix_handler(libc::SIGTERM) {
-                Ok(prev_sigterm) => Ok(Self {
-                    prev_sigint,
-                    prev_sigterm,
-                }),
-                Err(err) => {
-                    restore_single_posix_handler(libc::SIGINT, &prev_sigint);
-                    Err(err)
+        let mut state = match global_signal_install_state().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if state.ref_count == 0 {
+            TERMINATION_SIGNAL_RAW.store(0, Ordering::SeqCst);
+            #[cfg(unix)]
+            {
+                let prev_sigint = install_single_posix_handler(libc::SIGINT)?;
+                match install_single_posix_handler(libc::SIGTERM) {
+                    Ok(prev_sigterm) => {
+                        state.saved_dispositions = Some((prev_sigint, prev_sigterm));
+                    }
+                    Err(err) => {
+                        restore_single_posix_handler(libc::SIGINT, &prev_sigint);
+                        return Err(err);
+                    }
                 }
             }
         }
-        #[cfg(not(unix))]
-        {
-            Ok(Self {})
-        }
+
+        state.ref_count += 1;
+        Ok(Self { _private: () })
     }
 }
 
 impl Drop for SignalPurgeGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            restore_single_posix_handler(libc::SIGINT, &self.prev_sigint);
-            restore_single_posix_handler(libc::SIGTERM, &self.prev_sigterm);
+        let mut state = match global_signal_install_state().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        state.ref_count = state.ref_count.saturating_sub(1);
+        if state.ref_count == 0 {
+            #[cfg(unix)]
+            if let Some((prev_sigint, prev_sigterm)) = state.saved_dispositions.take() {
+                restore_single_posix_handler(libc::SIGINT, &prev_sigint);
+                restore_single_posix_handler(libc::SIGTERM, &prev_sigterm);
+            }
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[allow(unsafe_code)]
+pub(crate) fn lower_soft_rlimit_memlock_to_zero_for_test() -> bool {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let rlim_ptr = &raw mut rlim;
+    // SAFETY: `rlim_ptr` points to a valid `libc::rlimit` struct for `getrlimit`.
+    let got = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, rlim_ptr) };
+    if got != 0 {
+        return false;
+    }
+    rlim.rlim_cur = 0;
+    let set_ptr = &raw const rlim;
+    // SAFETY: Lowering soft limit `rlim_cur` to 0 with unchanged `rlim_max` is valid for any user.
+    unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, set_ptr) == 0 }
 }
 
 #[cfg(test)]
@@ -1278,27 +1366,7 @@ mod tests {
         const CHILD_ENV: &str = "VEIL_TEST_RLIMIT_MEMLOCK_CHILD";
 
         if std::env::var_os(CHILD_ENV).is_some() {
-            // Inside isolated single-threaded child process: lower soft RLIMIT_MEMLOCK to 0.
-            #[allow(unsafe_code)]
-            let lowered = {
-                let mut rlim = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                let rlim_ptr = &raw mut rlim;
-                // SAFETY: `rlim_ptr` points to a valid `libc::rlimit` struct for `getrlimit`.
-                let got = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, rlim_ptr) };
-                if got == 0 {
-                    rlim.rlim_cur = 0;
-                    let set_ptr = &raw const rlim;
-                    // SAFETY: Lowering soft limit `rlim_cur` to 0 with unchanged `rlim_max` is valid for any user.
-                    unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, set_ptr) == 0 }
-                } else {
-                    false
-                }
-            };
-
-            if lowered {
+            if lower_soft_rlimit_memlock_to_zero_for_test() {
                 // Note: If running with CAP_IPC_LOCK, the kernel permits mlock even with RLIMIT_MEMLOCK=0.
                 match LockedBuffer::new_zeroed(64, MemoryLockPolicy::Required) {
                     Err(CryptoError::MemoryLockFailed(_)) => {
@@ -1404,8 +1472,13 @@ mod tests {
         assert!(session_secret.is_purged());
     }
 
+    static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn graceful_signal_purge_guard_handles_termination_signal_and_scrubs_secrets() {
+        let _serial = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let registry = PurgeRegistry::new();
         let key_handle = registry.register_secret(SecretBuffer::new([0xAB; 32]).unwrap());
 
@@ -1437,5 +1510,139 @@ mod tests {
         assert_eq!(report.purged_targets, 1);
         assert!(key_handle.is_purged());
         drop(sig_guard);
+    }
+
+    #[test]
+    fn memory_lock_policy_strictest_never_downgrades_required() {
+        assert_eq!(
+            MemoryLockPolicy::BestEffort.strictest(MemoryLockPolicy::BestEffort),
+            MemoryLockPolicy::BestEffort
+        );
+        assert_eq!(
+            MemoryLockPolicy::Required.strictest(MemoryLockPolicy::BestEffort),
+            MemoryLockPolicy::Required
+        );
+        assert_eq!(
+            MemoryLockPolicy::BestEffort.strictest(MemoryLockPolicy::Required),
+            MemoryLockPolicy::Required
+        );
+        assert_eq!(
+            MemoryLockPolicy::Required.strictest(MemoryLockPolicy::Required),
+            MemoryLockPolicy::Required
+        );
+    }
+
+    #[test]
+    fn purge_registry_allows_reentrant_hooks_and_concurrent_lock_orders_without_deadlock() {
+        let registry = PurgeRegistry::new();
+        let initial_secret = registry.register_secret(SecretBuffer::new([0x11; 32]).unwrap());
+
+        let hook_id_slot = Arc::new(Mutex::new(0u64));
+        let hook_id_reader = Arc::clone(&hook_id_slot);
+        let reg_inside_hook = registry.clone();
+
+        let hook_id = registry.register_hook(move |_reason| {
+            // Re-entrantly format Debug, register a new secret, and unregister self inside trigger().
+            let dbg = format!("{reg_inside_hook:?}");
+            assert!(dbg.contains("PurgeRegistry"));
+            let _nested = reg_inside_hook.register_secret(SecretBuffer::new([0x22; 16]).unwrap());
+            let my_id = *hook_id_reader.lock().unwrap();
+            assert!(reg_inside_hook.unregister_hook(my_id));
+        });
+        *hook_id_slot.lock().unwrap() = hook_id;
+
+        let first_report = registry.on_file_close();
+        assert_eq!(first_report.purged_targets, 1);
+        assert_eq!(first_report.callbacks_invoked, 1);
+        assert!(initial_secret.is_purged());
+
+        // Because the hook unregistered itself re-entrantly, a second trigger invokes 0 hooks.
+        let second_report = registry.on_file_close();
+        assert_eq!(second_report.callbacks_invoked, 0);
+
+        // Concurrent opposite-order stress: Thread A holds target lock while calling registry methods,
+        // while Thread B repeatedly calls registry.trigger(...).
+        let shared_handle = registry.register_secret(SecretBuffer::new([0x33; 32]).unwrap());
+        let reg_thread_a = registry.clone();
+        let handle_thread_a = shared_handle.clone();
+        let reg_thread_b = registry.clone();
+
+        let t_a = std::thread::spawn(move || {
+            for _ in 0..100 {
+                handle_thread_a.with_lock(|_| {
+                    let _extra =
+                        reg_thread_a.register_secret(SecretBuffer::new([0x44; 16]).unwrap());
+                });
+            }
+        });
+
+        let t_b = std::thread::spawn(move || {
+            for _ in 0..100 {
+                let _ = reg_thread_b.on_idle_timeout();
+            }
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+    }
+
+    #[test]
+    fn overlapping_signal_purge_guards_ref_count_and_restore_original_os_disposition() {
+        #[cfg(unix)]
+        #[allow(unsafe_code)]
+        fn current_sigterm_handler() -> usize {
+            use core::mem::MaybeUninit;
+            let mut current = MaybeUninit::<libc::sigaction>::zeroed();
+            let out_ptr = current.as_mut_ptr();
+            // SAFETY: Querying current `SIGTERM` disposition with null new-action pointer is valid.
+            let rc = unsafe { libc::sigaction(libc::SIGTERM, core::ptr::null(), out_ptr) };
+            assert_eq!(rc, 0);
+            // SAFETY: `sigaction` populated `current` on `rc == 0`.
+            let initialized = unsafe { current.assume_init() };
+            initialized.sa_sigaction
+        }
+
+        let _serial = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = PurgeRegistry::new();
+        let secret = registry.register_secret(SecretBuffer::new([0x55; 32]).unwrap());
+
+        #[cfg(unix)]
+        let original_handler = current_sigterm_handler();
+
+        let guard_first = SignalPurgeGuard::install().unwrap();
+        let guard_second = SignalPurgeGuard::install().unwrap();
+
+        // Drop the first guard out-of-order while `guard_second` remains active.
+        drop(guard_first);
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                current_sigterm_handler(),
+                handle_posix_termination_signal as *const () as usize
+            );
+            #[allow(unsafe_code)]
+            // SAFETY: `guard_second` keeps our async-signal-safe `SIGTERM` handler active.
+            let rc = unsafe { libc::raise(libc::SIGTERM) };
+            assert_eq!(rc, 0);
+        }
+        #[cfg(not(unix))]
+        {
+            record_termination_signal(15);
+        }
+
+        let (_sig, report) = registry
+            .poll_signal_and_purge()
+            .expect("second guard must keep signal flag active");
+        assert_eq!(report.purged_targets, 1);
+        assert!(secret.is_purged());
+
+        // Dropping the final guard transitions ref_count 1 -> 0 and restores the original OS handler.
+        drop(guard_second);
+
+        #[cfg(unix)]
+        assert_eq!(current_sigterm_handler(), original_handler);
     }
 }
