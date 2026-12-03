@@ -35,22 +35,20 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Some(tls) = &config.tls
-        && let Err(err) = tls.validate_files()
-    {
+    if let Err(err) = config.ensure_transport_supported() {
         eprintln!("veil-server TLS configuration error: {err}");
         return ExitCode::FAILURE;
     }
 
     if args.iter().any(|arg| arg == "--check-config") {
-        let status = HealthStatus::with_tls(true, config.tls_configured());
+        let status = HealthStatus::with_tls_proxy(true, config.behind_tls_proxy);
         println!(
-            "{} v{} initialized (bind={}, core=v{}, tls_configured={}, ready={})",
+            "{} v{} initialized (bind={}, core=v{}, tls_terminated_by_proxy={}, ready={})",
             status.service,
             status.version,
             config.bind_addr,
             veil_core::core_version(),
-            status.tls_configured,
+            status.tls_terminated_by_proxy,
             status.ready
         );
         println!("Configuration validated cleanly.");
@@ -65,7 +63,7 @@ async fn main() -> ExitCode {
         );
     }
 
-    if let Err(err) = run_server(Arc::new(config)).await {
+    if let Err(err) = Box::pin(run_server(Arc::new(config))).await {
         tracing::error!(error = %err, "veil-server exited with error");
         return ExitCode::FAILURE;
     }
@@ -80,18 +78,21 @@ fn print_help() {
     println!("    veil-server [--check-config | --version | --help]");
     println!();
     println!("ENVIRONMENT:");
-    println!("    VEIL_SERVER_BIND               Bind address (default: 127.0.0.1:8443)");
-    println!("    DATABASE_URL                   PostgreSQL DSN");
-    println!("    VEIL_TOTP_ENCRYPTION_KEY       64-hex-char (256-bit) master key for TOTP seeds");
-    println!("    VEIL_TOTP_ISSUER               TOTP issuer label (default: Veil)");
-    println!("    VEIL_ACCESS_TOKEN_TTL_SECS     Short-lived access token TTL (default: 900)");
-    println!("    VEIL_REFRESH_TOKEN_TTL_SECS    Refresh token TTL (default: 86400)");
-    println!("    VEIL_STEP_UP_TTL_SECS          Fresh TOTP step-up TTL (default: 300)");
-    println!("    VEIL_TOTP_MAX_ATTEMPTS         Max failed TOTP attempts per window (default: 5)");
+    println!("    VEIL_SERVER_BIND                 Bind address (default: 127.0.0.1:8443)");
+    println!("    DATABASE_URL                     PostgreSQL DSN");
+    println!(
+        "    VEIL_TOTP_ENCRYPTION_KEY         64-hex-char (256-bit) master key for TOTP seeds"
+    );
+    println!("    VEIL_TOTP_ISSUER                 TOTP issuer label (default: Veil)");
+    println!("    VEIL_ACCESS_TOKEN_TTL_SECS       Short-lived access token TTL (default: 900)");
+    println!("    VEIL_REFRESH_TOKEN_TTL_SECS      Refresh token TTL (default: 86400)");
+    println!("    VEIL_STEP_UP_TTL_SECS            Fresh TOTP step-up TTL (default: 300)");
+    println!(
+        "    VEIL_TOTP_MAX_ATTEMPTS           Max failed TOTP attempts per window (default: 5)"
+    );
     println!("    VEIL_TOTP_RATE_LIMIT_WINDOW_SECS Rate-limit window in seconds (default: 300)");
-    println!("    VEIL_ADMIN_BOOTSTRAP_TOKEN     Optional bootstrap secret for initial admin");
-    println!("    VEIL_TLS_CERT_PATH             Optional PEM TLS certificate chain path");
-    println!("    VEIL_TLS_KEY_PATH              Optional PEM TLS private key path");
+    println!("    VEIL_ADMIN_BOOTSTRAP_TOKEN       Optional bootstrap secret for initial admin");
+    println!("    VEIL_BEHIND_TLS_PROXY            Set true when fronted by a TLS reverse proxy");
 }
 
 fn init_tracing() {
@@ -118,7 +119,7 @@ async fn run_server(config: Arc<ServerConfig>) -> Result<(), veil_server::Server
     store.migrate().await?;
 
     let bind_addr = config.bind_addr;
-    let tls_configured = config.tls_configured();
+    let tls_terminated_by_proxy = config.behind_tls_proxy;
     let state = AppState::new(config, store, Arc::new(SystemClock))?;
     let router = build_router(state);
 
@@ -128,7 +129,7 @@ async fn run_server(config: Arc<ServerConfig>) -> Result<(), veil_server::Server
 
     tracing::info!(
         bind_addr = %bind_addr,
-        tls_configured,
+        tls_terminated_by_proxy,
         core_version = veil_core::core_version(),
         "veil-server listening"
     );

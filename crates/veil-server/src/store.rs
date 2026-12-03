@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use sqlx::{PgPool, Row as _};
+use subtle::ConstantTimeEq as _;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 use veil_core::UserId;
@@ -247,6 +248,20 @@ pub enum TotpRateLimitState {
     },
 }
 
+/// Atomic outcome of committing a verified TOTP time-step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TotpCommitOutcome {
+    /// Time-step was strictly newer and account was not locked; state updated.
+    Accepted,
+    /// Time-step was already consumed (`time_step <= last_used_time_step`).
+    ReplayDetected,
+    /// Account is currently locked out due to prior failed TOTP attempts.
+    RateLimited {
+        /// Seconds remaining until lockout expires.
+        retry_after_secs: u64,
+    },
+}
+
 /// Result of transitioning an account's lifecycle status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusTransitionResult {
@@ -256,11 +271,13 @@ pub struct StatusTransitionResult {
     pub revoked_sessions: u64,
 }
 
-/// Parameters for rotating a session's access and refresh tokens.
+/// Parameters for atomically rotating a session's access and refresh tokens.
 #[derive(Clone, Copy)]
 pub struct SessionRotation {
     /// Session to rotate.
     pub session_id: Uuid,
+    /// Expected SHA-256 digest of the currently active refresh token (CAS guard).
+    pub expected_refresh_hash: [u8; 32],
     /// SHA-256 digest of the newly issued access token.
     pub new_access_hash: [u8; 32],
     /// SHA-256 digest of the newly issued refresh token.
@@ -277,6 +294,7 @@ impl fmt::Debug for SessionRotation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionRotation")
             .field("session_id", &self.session_id)
+            .field("expected_refresh_hash", &"[REDACTED]")
             .field("new_access_hash", &"[REDACTED]")
             .field("new_refresh_hash", &"[REDACTED]")
             .field("new_access_expires_at", &self.new_access_expires_at)
@@ -292,6 +310,10 @@ impl fmt::Debug for SessionRotation {
 pub trait IdentityStore: Send + Sync + fmt::Debug {
     /// Inserts a new user account, failing with `USERNAME_TAKEN` on duplicate username.
     async fn create_account(&self, account: AccountRecord) -> Result<(), ServerError>;
+
+    /// Atomically inserts the initial administrator account, failing with
+    /// `ADMIN_ALREADY_BOOTSTRAPPED` if any administrator account already exists.
+    async fn create_initial_admin(&self, account: AccountRecord) -> Result<(), ServerError>;
 
     /// Looks up an account by normalized lowercase username.
     async fn find_account_by_username(
@@ -340,7 +362,8 @@ pub trait IdentityStore: Send + Sync + fmt::Debug {
         token_hash: &[u8; 32],
     ) -> Result<Option<SessionRecord>, ServerError>;
 
-    /// Rotates access and refresh token hashes for an active session.
+    /// Atomically rotates access and refresh token hashes for an active session
+    /// only if its stored refresh token hash matches `expected_refresh_hash`.
     async fn rotate_session_tokens(&self, rotation: SessionRotation) -> Result<(), ServerError>;
 
     /// Revokes a single session and any step-up assertions bound to it.
@@ -357,16 +380,17 @@ pub trait IdentityStore: Send + Sync + fmt::Debug {
         user_id: &UserId,
     ) -> Result<Option<TotpEnrollmentRecord>, ServerError>;
 
-    /// Atomically verifies `last_used_time_step < time_step` (or `None`),
-    /// updates `last_used_time_step`, optionally marks `confirmed = true`, and
-    /// clears failed-attempt counters. Returns `Ok(false)` on replay.
+    /// Atomically verifies the account is not locked out (`locked_until <= now`)
+    /// and `last_used_time_step < time_step` (or `None`), updates
+    /// `last_used_time_step`, optionally marks `confirmed = true`, and clears
+    /// failed-attempt counters.
     async fn record_totp_success(
         &self,
         user_id: &UserId,
         time_step: i64,
         confirm: bool,
         now: DateTime<Utc>,
-    ) -> Result<bool, ServerError>;
+    ) -> Result<TotpCommitOutcome, ServerError>;
 
     /// Increments failed TOTP attempts within the rate-limit window and locks
     /// the account's TOTP verification once `max_attempts` is reached.
@@ -419,6 +443,32 @@ impl InMemoryIdentityStore {
 impl IdentityStore for InMemoryIdentityStore {
     async fn create_account(&self, account: AccountRecord) -> Result<(), ServerError> {
         let mut guard = self.state.write().await;
+        if guard.user_id_by_username.contains_key(&account.username) {
+            return Err(ServerError::Conflict {
+                code: "USERNAME_TAKEN",
+                message: "username is already registered".to_owned(),
+            });
+        }
+        let id_str = account.user_id.as_str().to_owned();
+        guard
+            .user_id_by_username
+            .insert(account.username.clone(), id_str.clone());
+        guard.accounts_by_id.insert(id_str, account);
+        Ok(())
+    }
+
+    async fn create_initial_admin(&self, account: AccountRecord) -> Result<(), ServerError> {
+        let mut guard = self.state.write().await;
+        if guard
+            .accounts_by_id
+            .values()
+            .any(|existing| existing.role == AccountRole::Admin)
+        {
+            return Err(ServerError::Conflict {
+                code: "ADMIN_ALREADY_BOOTSTRAPPED",
+                message: "initial administrator account has already been bootstrapped".to_owned(),
+            });
+        }
         if guard.user_id_by_username.contains_key(&account.username) {
             return Err(ServerError::Conflict {
                 code: "USERNAME_TAKEN",
@@ -576,6 +626,14 @@ impl IdentityStore for InMemoryIdentityStore {
         if session.revoked_at.is_some() {
             return Err(ServerError::SessionRevoked);
         }
+        let hash_matches: bool = session
+            .refresh_token_hash
+            .as_slice()
+            .ct_eq(rotation.expected_refresh_hash.as_slice())
+            .into();
+        if !hash_matches {
+            return Err(ServerError::SessionInvalid);
+        }
         session.access_token_hash = rotation.new_access_hash;
         session.refresh_token_hash = rotation.new_refresh_hash;
         session.access_expires_at = rotation.new_access_expires_at;
@@ -628,17 +686,26 @@ impl IdentityStore for InMemoryIdentityStore {
         time_step: i64,
         confirm: bool,
         now: DateTime<Utc>,
-    ) -> Result<bool, ServerError> {
+    ) -> Result<TotpCommitOutcome, ServerError> {
         let mut guard = self.state.write().await;
         let record = guard
             .totp_by_user
             .get_mut(user_id.as_str())
             .ok_or(ServerError::TotpEnrollmentRequired)?;
 
+        if let Some(locked_until) = record.locked_until
+            && locked_until > now
+        {
+            let remaining = (locked_until - now).num_seconds().max(1);
+            return Ok(TotpCommitOutcome::RateLimited {
+                retry_after_secs: u64::try_from(remaining).unwrap_or(1),
+            });
+        }
+
         if let Some(last) = record.last_used_time_step
             && time_step <= last
         {
-            return Ok(false);
+            return Ok(TotpCommitOutcome::ReplayDetected);
         }
 
         record.last_used_time_step = Some(time_step);
@@ -651,7 +718,7 @@ impl IdentityStore for InMemoryIdentityStore {
         record.failed_attempts = 0;
         record.window_started_at = None;
         record.locked_until = None;
-        Ok(true)
+        Ok(TotpCommitOutcome::Accepted)
     }
 
     async fn record_totp_failure(
@@ -736,6 +803,13 @@ const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_identity_and_t
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] =
     &[(1, "0001_identity_and_totp", MIGRATION_0001_SQL)];
 
+/// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
+/// across concurrent `veil-server` replicas.
+const MIGRATION_ADVISORY_LOCK_KEY: i64 = 7_423_891_001;
+
+/// Fixed PostgreSQL advisory transaction lock key serializing initial admin bootstrap.
+const ADMIN_BOOTSTRAP_ADVISORY_LOCK_KEY: i64 = 7_423_891_002;
+
 /// Production PostgreSQL [`IdentityStore`] backed by `sqlx::PgPool`.
 #[derive(Debug, Clone)]
 pub struct PostgresIdentityStore {
@@ -750,8 +824,21 @@ impl PostgresIdentityStore {
     }
 
     /// Runs all embedded SQL migrations from `crates/veil-server/migrations/`
-    /// inside idempotent PostgreSQL transactions tracked in `_veil_schema_migrations`.
+    /// inside an advisory-locked PostgreSQL transaction tracked in
+    /// `_veil_schema_migrations` so concurrent multi-replica startups never collide.
     pub async fn migrate(&self) -> Result<(), ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin migration tx", err))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(MIGRATION_ADVISORY_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("acquire migration advisory lock", err))?;
+
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS _veil_schema_migrations (\
                  version BIGINT PRIMARY KEY, \
@@ -759,17 +846,11 @@ impl PostgresIdentityStore {
                  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\
              )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("create _veil_schema_migrations", err))?;
 
         for &(version, name, sql) in EMBEDDED_MIGRATIONS {
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .map_err(|err| map_sqlx_err("begin migration tx", err))?;
-
             let already_applied =
                 sqlx::query("SELECT 1 FROM _veil_schema_migrations WHERE version = $1")
                     .bind(version)
@@ -779,9 +860,6 @@ impl PostgresIdentityStore {
                     .is_some();
 
             if already_applied {
-                tx.commit()
-                    .await
-                    .map_err(|err| map_sqlx_err("commit noop migration tx", err))?;
                 continue;
             }
 
@@ -798,11 +876,11 @@ impl PostgresIdentityStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(|err| map_sqlx_err("record applied migration", err))?;
-
-            tx.commit()
-                .await
-                .map_err(|err| map_sqlx_err("commit migration tx", err))?;
         }
+
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit migration tx", err))?;
 
         Ok(())
     }
@@ -1017,6 +1095,56 @@ impl IdentityStore for PostgresIdentityStore {
         .execute(&self.pool)
         .await
         .map_err(|err| map_sqlx_err("create_account", err))?;
+        Ok(())
+    }
+
+    async fn create_initial_admin(&self, account: AccountRecord) -> Result<(), ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin create_initial_admin tx", err))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(ADMIN_BOOTSTRAP_ADVISORY_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("acquire admin bootstrap advisory lock", err))?;
+
+        let admin_exists = sqlx::query("SELECT 1 FROM accounts WHERE role = 'admin' LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("check existing admin", err))?
+            .is_some();
+
+        if admin_exists {
+            return Err(ServerError::Conflict {
+                code: "ADMIN_ALREADY_BOOTSTRAPPED",
+                message: "initial administrator account has already been bootstrapped".to_owned(),
+            });
+        }
+
+        sqlx::query(
+            "INSERT INTO accounts \
+             (user_id, username, password_hash, role, status, credentials_version, created_at, updated_at, status_changed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(account.user_id.as_str())
+        .bind(&account.username)
+        .bind(&account.password_hash)
+        .bind(account.role.as_db_str())
+        .bind(account.status.as_db_str())
+        .bind(account.credentials_version)
+        .bind(account.created_at)
+        .bind(account.updated_at)
+        .bind(account.status_changed_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("create_initial_admin", err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit create_initial_admin tx", err))?;
         Ok(())
     }
 
@@ -1249,11 +1377,14 @@ impl IdentityStore for PostgresIdentityStore {
     async fn rotate_session_tokens(&self, rotation: SessionRotation) -> Result<(), ServerError> {
         let affected = sqlx::query(
             "UPDATE sessions \
-             SET access_token_hash = $2, refresh_token_hash = $3, \
-                 access_expires_at = $4, refresh_expires_at = $5, last_refreshed_at = $6 \
-             WHERE session_id = $1 AND revoked_at IS NULL",
+             SET access_token_hash = $3, refresh_token_hash = $4, \
+                 access_expires_at = $5, refresh_expires_at = $6, last_refreshed_at = $7 \
+             WHERE session_id = $1 \
+               AND refresh_token_hash = $2 \
+               AND revoked_at IS NULL",
         )
         .bind(rotation.session_id)
+        .bind(rotation.expected_refresh_hash.as_slice())
         .bind(rotation.new_access_hash.as_slice())
         .bind(rotation.new_refresh_hash.as_slice())
         .bind(rotation.new_access_expires_at)
@@ -1265,7 +1396,7 @@ impl IdentityStore for PostgresIdentityStore {
         .rows_affected();
 
         if affected == 0 {
-            return Err(ServerError::SessionRevoked);
+            return Err(ServerError::SessionInvalid);
         }
         Ok(())
     }
@@ -1368,7 +1499,44 @@ impl IdentityStore for PostgresIdentityStore {
         time_step: i64,
         confirm: bool,
         now: DateTime<Utc>,
-    ) -> Result<bool, ServerError> {
+    ) -> Result<TotpCommitOutcome, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin record_totp_success tx", err))?;
+
+        let row = sqlx::query(
+            "SELECT last_used_time_step, locked_until \
+             FROM totp_enrollments WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("lock totp enrollment for success", err))?
+        .ok_or(ServerError::TotpEnrollmentRequired)?;
+
+        let locked_until: Option<DateTime<Utc>> = row
+            .try_get("locked_until")
+            .map_err(|err| map_sqlx_err("read totp.locked_until", err))?;
+        if let Some(until) = locked_until
+            && until > now
+        {
+            let remaining = (until - now).num_seconds().max(1);
+            return Ok(TotpCommitOutcome::RateLimited {
+                retry_after_secs: u64::try_from(remaining).unwrap_or(1),
+            });
+        }
+
+        let last_used: Option<i64> = row
+            .try_get("last_used_time_step")
+            .map_err(|err| map_sqlx_err("read totp.last_used_time_step", err))?;
+        if let Some(last) = last_used
+            && time_step <= last
+        {
+            return Ok(TotpCommitOutcome::ReplayDetected);
+        }
+
         let affected = sqlx::query(
             "UPDATE totp_enrollments \
              SET last_used_time_step = $2, \
@@ -1378,18 +1546,27 @@ impl IdentityStore for PostgresIdentityStore {
                  window_started_at = NULL, \
                  locked_until = NULL \
              WHERE user_id = $1 \
+               AND (locked_until IS NULL OR locked_until <= $4) \
                AND (last_used_time_step IS NULL OR last_used_time_step < $2)",
         )
         .bind(user_id.as_str())
         .bind(time_step)
         .bind(confirm)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("record_totp_success", err))?
         .rows_affected();
 
-        Ok(affected == 1)
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit record_totp_success tx", err))?;
+
+        if affected == 1 {
+            Ok(TotpCommitOutcome::Accepted)
+        } else {
+            Ok(TotpCommitOutcome::ReplayDetected)
+        }
     }
 
     async fn record_totp_failure(

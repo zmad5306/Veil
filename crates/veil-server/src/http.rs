@@ -268,6 +268,10 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
             "/v1/admin/accounts/{user_id}/activate",
             post(admin_activate_account_handler),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_totp_step_up,
+        ))
         .route_layer(middleware::from_fn(require_admin))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -334,7 +338,7 @@ async fn security_headers_middleware(
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    if state.config.tls_configured() {
+    if state.config.behind_tls_proxy {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=63072000; includeSubDomains"),
@@ -427,7 +431,10 @@ fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Result<&str, ServerE
 
 #[allow(clippy::unused_async)] // Axum route handlers must be async
 async fn health_handler(State(state): State<AppState>) -> Json<HealthStatus> {
-    Json(HealthStatus::with_tls(true, state.config.tls_configured()))
+    Json(HealthStatus::with_tls_proxy(
+        true,
+        state.config.behind_tls_proxy,
+    ))
 }
 
 async fn register_handler(
@@ -465,7 +472,7 @@ async fn bootstrap_admin_handler(
 
     let summary = state
         .auth
-        .register(&payload.username, &payload.password, AccountRole::Admin)
+        .bootstrap_initial_admin(&payload.username, &payload.password)
         .await?;
     Ok((StatusCode::CREATED, Json(summary)))
 }

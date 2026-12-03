@@ -1,5 +1,5 @@
 //! Orchestration Server configuration with secret-safe debug formatting and
-//! TLS transport readiness validation.
+//! fail-closed TLS transport posture validation.
 
 use core::fmt;
 use std::net::SocketAddr;
@@ -149,8 +149,12 @@ pub struct ServerConfig {
     pub totp_rate_limit_window_secs: i64,
     /// Optional bootstrap secret enabling initial admin account provisioning.
     pub admin_bootstrap_token: Option<SecretString>,
-    /// Optional TLS certificate/key paths for transport security readiness.
+    /// Optional TLS certificate/key paths (currently rejected fail-closed until
+    /// an in-process TLS acceptor is wired).
     pub tls: Option<TlsConfig>,
+    /// Explicitly declares that a TLS-terminating reverse proxy fronts this server,
+    /// enabling `Strict-Transport-Security` response headers.
+    pub behind_tls_proxy: bool,
     /// Memory-hard Argon2id parameters for password hashing.
     pub argon2: Argon2Config,
 }
@@ -235,6 +239,10 @@ impl ServerConfig {
             .map(SecretString::new);
 
         let tls = parse_tls_config(lookup("VEIL_TLS_CERT_PATH"), lookup("VEIL_TLS_KEY_PATH"))?;
+        let behind_tls_proxy = parse_bool_flag(
+            "VEIL_BEHIND_TLS_PROXY",
+            lookup("VEIL_BEHIND_TLS_PROXY").as_deref(),
+        )?;
 
         Ok(Self {
             bind_addr,
@@ -249,14 +257,25 @@ impl ServerConfig {
             totp_rate_limit_window_secs,
             admin_bootstrap_token,
             tls,
+            behind_tls_proxy,
             argon2: Argon2Config::default(),
         })
     }
 
-    /// Returns whether TLS certificate/key paths are configured.
-    #[must_use]
-    pub const fn tls_configured(&self) -> bool {
-        self.tls.is_some()
+    /// Fails closed if in-process TLS certificate/key paths are configured,
+    /// because the current listener binds plaintext TCP and relies on an
+    /// external TLS-terminating reverse proxy (`VEIL_BEHIND_TLS_PROXY=true`).
+    pub fn ensure_transport_supported(&self) -> Result<(), CoreError> {
+        if let Some(tls) = &self.tls {
+            tls.validate_files()?;
+            return Err(CoreError::InvalidConfig(
+                "in-process TLS termination is not yet enabled; refuse to serve plaintext HTTP \
+                 with VEIL_TLS_CERT_PATH/VEIL_TLS_KEY_PATH set — terminate TLS at a reverse \
+                 proxy with VEIL_BEHIND_TLS_PROXY=true and unset VEIL_TLS_*_PATH"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -276,6 +295,19 @@ fn parse_tls_config(
         _ => Err(CoreError::InvalidConfig(
             "both VEIL_TLS_CERT_PATH and VEIL_TLS_KEY_PATH must be set together".to_owned(),
         )),
+    }
+}
+
+fn parse_bool_flag(name: &str, raw: Option<&str>) -> Result<bool, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(false);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(CoreError::InvalidConfig(format!(
+            "invalid {name} `{value}`: expected true/false"
+        ))),
     }
 }
 
@@ -338,6 +370,7 @@ impl fmt::Debug for ServerConfig {
             )
             .field("admin_bootstrap_token", &self.admin_bootstrap_token)
             .field("tls", &self.tls)
+            .field("behind_tls_proxy", &self.behind_tls_proxy)
             .field("argon2", &self.argon2)
             .finish()
     }
@@ -355,6 +388,7 @@ mod tests {
             }
             "VEIL_TOTP_ENCRYPTION_KEY" => Some("aa".repeat(32)),
             "VEIL_ADMIN_BOOTSTRAP_TOKEN" => Some("bootstrap_secret_value".to_owned()),
+            "VEIL_BEHIND_TLS_PROXY" => Some("true".to_owned()),
             _ => None,
         })
         .unwrap();
@@ -365,6 +399,7 @@ mod tests {
         assert!(!rendered.contains("bootstrap_secret_value"));
         assert!(!rendered.contains(&"aa".repeat(32)));
         assert!(!cfg.using_dev_totp_key);
+        assert!(cfg.behind_tls_proxy);
     }
 
     #[test]
@@ -387,5 +422,19 @@ mod tests {
             (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "deadbeef".to_owned())
         });
         assert!(matches!(short_key, Err(CoreError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn server_config_fails_closed_when_in_process_tls_paths_are_configured() {
+        let cfg = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TLS_CERT_PATH" => Some("/nonexistent/cert.pem".to_owned()),
+            "VEIL_TLS_KEY_PATH" => Some("/nonexistent/key.pem".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(matches!(
+            cfg.ensure_transport_supported(),
+            Err(CoreError::InvalidConfig(_))
+        ));
     }
 }

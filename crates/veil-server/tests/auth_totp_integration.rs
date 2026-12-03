@@ -11,7 +11,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::too_many_lines
+    clippy::too_many_lines,
+    clippy::large_futures
 )]
 
 use std::fmt::Write as _;
@@ -30,7 +31,7 @@ use veil_core::UserId;
 use veil_server::{
     AccountStatus, AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, IdentityStore as _,
     InMemoryIdentityStore, STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, TestClock,
-    build_router,
+    TotpCommitOutcome, build_router,
 };
 
 struct TestServer {
@@ -44,6 +45,10 @@ struct TestServer {
 
 impl TestServer {
     async fn spawn() -> Self {
+        Self::spawn_with_tls_proxy(false).await
+    }
+
+    async fn spawn_with_tls_proxy(behind_tls_proxy: bool) -> Self {
         let initial_time = Utc.timestamp_opt(1_700_000_010, 0).single().unwrap();
         let clock = Arc::new(TestClock::new(initial_time));
         let store = Arc::new(InMemoryIdentityStore::new());
@@ -59,6 +64,7 @@ impl TestServer {
         config.totp_max_attempts = 3;
         config.totp_rate_limit_window_secs = 180;
         config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
+        config.behind_tls_proxy = behind_tls_proxy;
 
         let state = AppState::new(
             Arc::new(config),
@@ -531,6 +537,26 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
     let _ = srv
         .bootstrap_admin("admin@veil.test", "AdminSuperSecretPass!1")
         .await;
+
+    // Second bootstrap attempt with the same valid token must be rejected once an admin exists.
+    let second_bootstrap = srv
+        .client
+        .post(srv.url("/v1/admin/bootstrap"))
+        .header(BOOTSTRAP_TOKEN_HEADER, &srv.bootstrap_token)
+        .json(&json!({
+            "username": "rogue_admin@veil.test",
+            "password": "RogueAdminPassword!99"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_bootstrap.status(), StatusCode::CONFLICT);
+    let second_bootstrap_body: Value = second_bootstrap.json().await.unwrap();
+    assert_eq!(
+        second_bootstrap_body["error"]["code"],
+        "ADMIN_ALREADY_BOOTSTRAPPED"
+    );
+
     let (admin_status, admin_login) = srv.login("admin@veil.test", "AdminSuperSecretPass!1").await;
     assert_eq!(admin_status, StatusCode::OK);
     let admin_token = admin_login["access_token"].as_str().unwrap().to_owned();
@@ -555,6 +581,61 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
     assert_eq!(non_admin.status(), StatusCode::FORBIDDEN);
     let non_admin_body: Value = non_admin.json().await.unwrap();
     assert_eq!(non_admin_body["error"]["code"], "ADMIN_REQUIRED");
+
+    // Admin without TOTP enrollment cannot mint new admin accounts or revoke accounts.
+    let unverified_admin_create = srv
+        .client
+        .post(srv.url("/v1/admin/accounts"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "username": "bypass_admin@veil.test",
+            "password": "BypassAdminPassword!99",
+            "role": "admin"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unverified_admin_create.status(), StatusCode::FORBIDDEN);
+    let unverified_body: Value = unverified_admin_create.json().await.unwrap();
+    assert_eq!(unverified_body["error"]["code"], "TOTP_ENROLLMENT_REQUIRED");
+
+    // Enroll & confirm TOTP for admin to obtain a fresh step-up assertion.
+    let admin_enroll: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_secret = admin_enroll["secret_base32"].as_str().unwrap();
+    let admin_code = srv.generate_totp_code(admin_secret);
+    let admin_confirm: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "code": admin_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_step_up = admin_confirm["step_up_token"].as_str().unwrap().to_owned();
+
+    // Admin enrolled in TOTP still cannot mutate accounts without X-Veil-Step-Up header.
+    let missing_admin_step_up = srv
+        .client
+        .post(srv.url(&format!("/v1/admin/accounts/{victim_id}/revoke")))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_admin_step_up.status(), StatusCode::FORBIDDEN);
+    let missing_admin_body: Value = missing_admin_step_up.json().await.unwrap();
+    assert_eq!(missing_admin_body["error"]["code"], "TOTP_STEP_UP_REQUIRED");
 
     // Enroll & confirm TOTP for victim.
     let enroll: Value = srv
@@ -593,11 +674,12 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
         .unwrap();
     assert_eq!(pre_revoke.status(), StatusCode::OK);
 
-    // Admin revokes victim account -> active sessions immediately invalidated.
+    // Admin with valid TOTP step-up revokes victim account -> active sessions immediately invalidated.
     let revoke = srv
         .client
         .post(srv.url(&format!("/v1/admin/accounts/{victim_id}/revoke")))
         .bearer_auth(&admin_token)
+        .header(STEP_UP_HEADER, &admin_step_up)
         .send()
         .await
         .unwrap();
@@ -639,6 +721,7 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
         .client
         .post(srv.url(&format!("/v1/admin/accounts/{victim_id}/activate")))
         .bearer_auth(&admin_token)
+        .header(STEP_UP_HEADER, &admin_step_up)
         .send()
         .await
         .unwrap();
@@ -653,6 +736,144 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
     let uid = UserId::new(victim_id).unwrap();
     let stored = srv.store.find_account_by_id(&uid).await.unwrap().unwrap();
     assert_eq!(stored.status, AccountStatus::Revoked);
+}
+
+#[tokio::test]
+async fn concurrent_refresh_token_replay_allows_only_one_rotation() {
+    let srv = TestServer::spawn().await;
+    srv.register_user("race_user@veil.test", "RaceStrongPass!123")
+        .await;
+    let (_, login) = srv.login("race_user@veil.test", "RaceStrongPass!123").await;
+    let refresh_token = login["refresh_token"].as_str().unwrap().to_owned();
+
+    let url = srv.url("/v1/auth/refresh");
+    let req1 = srv
+        .client
+        .post(&url)
+        .json(&json!({ "refresh_token": &refresh_token }))
+        .send();
+    let req2 = srv
+        .client
+        .post(&url)
+        .json(&json!({ "refresh_token": &refresh_token }))
+        .send();
+    let req3 = srv
+        .client
+        .post(&url)
+        .json(&json!({ "refresh_token": &refresh_token }))
+        .send();
+
+    let (r1, r2, r3) = tokio::join!(req1, req2, req3);
+    let statuses = [
+        r1.unwrap().status(),
+        r2.unwrap().status(),
+        r3.unwrap().status(),
+    ];
+    let ok_count = statuses.iter().filter(|&&s| s == StatusCode::OK).count();
+    let unauth_count = statuses
+        .iter()
+        .filter(|&&s| s == StatusCode::UNAUTHORIZED)
+        .count();
+
+    assert_eq!(
+        ok_count, 1,
+        "exactly one concurrent refresh must succeed: {statuses:?}"
+    );
+    assert_eq!(
+        unauth_count, 2,
+        "all duplicate concurrent refreshes must fail with 401: {statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn atomic_totp_commit_rejects_when_locked_out() {
+    let srv = TestServer::spawn().await;
+    let reg = srv
+        .register_user("lock_race@veil.test", "LockRaceStrongPass!1")
+        .await;
+    let user_id = UserId::new(reg["user_id"].as_str().unwrap()).unwrap();
+    let (_, login) = srv
+        .login("lock_race@veil.test", "LockRaceStrongPass!1")
+        .await;
+    let access = login["access_token"].as_str().unwrap();
+
+    let enroll: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = enroll["secret_base32"].as_str().unwrap();
+    let code = srv.generate_totp_code(secret);
+    let confirm = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(access)
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm.status(), StatusCode::OK);
+
+    // Lock the account via 3 failed attempts.
+    let now = srv.clock.now();
+    for _ in 0..3 {
+        let _ = srv
+            .store
+            .record_totp_failure(&user_id, now, 3, 180)
+            .await
+            .unwrap();
+    }
+
+    // Even with a strictly newer time-step, atomic record_totp_success must refuse while locked.
+    let future_step = (now.timestamp() / 30) + 5;
+    let outcome = srv
+        .store
+        .record_totp_success(&user_id, future_step, false, now)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TotpCommitOutcome::RateLimited { .. }));
+}
+
+#[tokio::test]
+async fn hsts_and_health_reflect_explicit_tls_proxy_posture() {
+    // Plaintext HTTP without reverse-proxy TLS must NOT emit HSTS and reports false.
+    let plain_srv = TestServer::spawn_with_tls_proxy(false).await;
+    let plain_resp = plain_srv
+        .client
+        .get(plain_srv.url("/v1/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_resp.status(), StatusCode::OK);
+    assert!(
+        !plain_resp
+            .headers()
+            .contains_key("strict-transport-security")
+    );
+    let plain_body: Value = plain_resp.json().await.unwrap();
+    assert_eq!(plain_body["tls_terminated_by_proxy"], false);
+
+    // Explicit behind_tls_proxy=true emits HSTS and reports tls_terminated_by_proxy: true.
+    let proxy_srv = TestServer::spawn_with_tls_proxy(true).await;
+    let proxy_resp = proxy_srv
+        .client
+        .get(proxy_srv.url("/v1/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxy_resp.status(), StatusCode::OK);
+    assert!(
+        proxy_resp
+            .headers()
+            .contains_key("strict-transport-security")
+    );
+    let proxy_body: Value = proxy_resp.json().await.unwrap();
+    assert_eq!(proxy_body["tls_terminated_by_proxy"], true);
 }
 
 #[derive(Clone, Default)]

@@ -30,6 +30,7 @@ pub use policy::PolicyDecision;
 pub use secret::{SecretBytes32, SecretString};
 pub use store::{
     Clock, IdentityStore, InMemoryIdentityStore, PostgresIdentityStore, SystemClock, TestClock,
+    TotpCommitOutcome,
 };
 pub use totp::{
     EncryptedTotpSeed, StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload,

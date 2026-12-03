@@ -273,6 +273,46 @@ impl AuthService {
         Ok(AccountSummary::from(&record))
     }
 
+    /// Bootstraps the initial administrator account atomically, succeeding only
+    /// when no administrator account exists yet.
+    pub async fn bootstrap_initial_admin(
+        &self,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<AccountSummary, ServerError> {
+        let normalized = normalize_and_validate_username(username)?;
+        validate_password_policy(password.expose_secret())?;
+
+        let password_clone = password.clone();
+        let argon2_cfg = self.config.argon2;
+        let password_hash = tokio::task::spawn_blocking(move || {
+            hash_password_argon2id(password_clone.expose_secret(), argon2_cfg)
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("password hashing worker failed: {err}")))??;
+
+        let now = self.clock.now();
+        let user_id = UserId::new(format!("usr_{}", Uuid::new_v4().simple()))?;
+        let record = AccountRecord {
+            user_id: user_id.clone(),
+            username: normalized,
+            password_hash,
+            role: AccountRole::Admin,
+            status: AccountStatus::Active,
+            credentials_version: 1,
+            created_at: now,
+            updated_at: now,
+            status_changed_at: None,
+        };
+
+        self.store.create_initial_admin(record.clone()).await?;
+        tracing::info!(
+            user_id = %record.user_id,
+            "bootstrapped initial administrator account"
+        );
+        Ok(AccountSummary::from(&record))
+    }
+
     /// Authenticates a user via Argon2id password verification and issues a
     /// short-lived session token pair.
     pub async fn login(
@@ -456,6 +496,7 @@ impl AuthService {
         self.store
             .rotate_session_tokens(SessionRotation {
                 session_id: session.session_id,
+                expected_refresh_hash: token_hash,
                 new_access_hash: hash_token(new_access_token.expose_secret()),
                 new_refresh_hash: hash_token(new_refresh_token.expose_secret()),
                 new_access_expires_at,

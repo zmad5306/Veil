@@ -23,7 +23,9 @@ use crate::error::ServerError;
 use crate::secret::{
     SecretBytes32, SecretString, constant_time_str_eq, generate_opaque_token, hash_token,
 };
-use crate::store::{Clock, IdentityStore, StepUpRecord, TotpEnrollmentRecord, TotpRateLimitState};
+use crate::store::{
+    Clock, IdentityStore, StepUpRecord, TotpCommitOutcome, TotpEnrollmentRecord, TotpRateLimitState,
+};
 
 /// Standard RFC 6238 TOTP digit count.
 pub const TOTP_DIGITS: usize = 6;
@@ -445,16 +447,27 @@ impl TotpService {
             return Err(ServerError::TotpReplayDetected);
         }
 
-        let accepted = self
+        match self
             .store
             .record_totp_success(&record.user_id, time_step, confirm, now)
-            .await?;
-        if !accepted {
-            tracing::warn!(
-                user_id = %record.user_id,
-                "TOTP verification rejected: concurrent replay detected"
-            );
-            return Err(ServerError::TotpReplayDetected);
+            .await?
+        {
+            TotpCommitOutcome::Accepted => {}
+            TotpCommitOutcome::ReplayDetected => {
+                tracing::warn!(
+                    user_id = %record.user_id,
+                    "TOTP verification rejected: concurrent replay detected"
+                );
+                return Err(ServerError::TotpReplayDetected);
+            }
+            TotpCommitOutcome::RateLimited { retry_after_secs } => {
+                tracing::warn!(
+                    user_id = %record.user_id,
+                    retry_after_secs,
+                    "TOTP verification rejected: locked out during commit"
+                );
+                return Err(ServerError::TotpRateLimited { retry_after_secs });
+            }
         }
 
         self.issue_step_up_assertion(&record.user_id, session_id, time_step, confirm, now)

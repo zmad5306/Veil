@@ -11,25 +11,25 @@ pub struct HealthStatus {
     pub version: String,
     /// Whether the server is ready to serve requests.
     pub ready: bool,
-    /// Whether TLS certificate and key paths are configured.
-    pub tls_configured: bool,
+    /// Whether the server is explicitly configured behind a TLS-terminating reverse proxy.
+    pub tls_terminated_by_proxy: bool,
 }
 
 impl HealthStatus {
     /// Constructs a baseline health status snapshot.
     #[must_use]
     pub fn new(ready: bool) -> Self {
-        Self::with_tls(ready, false)
+        Self::with_tls_proxy(ready, false)
     }
 
-    /// Constructs a health status snapshot with explicit TLS readiness state.
+    /// Constructs a health status snapshot with explicit reverse-proxy TLS state.
     #[must_use]
-    pub fn with_tls(ready: bool, tls_configured: bool) -> Self {
+    pub fn with_tls_proxy(ready: bool, tls_terminated_by_proxy: bool) -> Self {
         Self {
             service: "veil-server".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             ready,
-            tls_configured,
+            tls_terminated_by_proxy,
         }
     }
 }
@@ -44,6 +44,6 @@ mod tests {
         assert_eq!(status.service, "veil-server");
         assert!(status.ready);
         assert!(!status.version.is_empty());
-        assert!(!status.tls_configured);
+        assert!(!status.tls_terminated_by_proxy);
     }
 }
