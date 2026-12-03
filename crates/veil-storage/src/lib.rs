@@ -1,6 +1,7 @@
 //! Pluggable blind encrypted-blob storage layer for Veil.
 //!
-//! This crate operates exclusively on opaque [`BlobId`]s and raw ciphertext byte
+//! This crate operates exclusively on opaque [`WorkspaceId`]s, scoped
+//! [`BlobAddress`]es (`<workspace-id>/<blob-id>`), and raw ciphertext byte
 //! streams (`application/octet-stream`). It never handles plaintext filenames,
 //! document content, or cryptographic keys (HLR §2, §4, §6).
 
@@ -9,16 +10,23 @@
 pub mod backend;
 pub mod error;
 pub mod mock;
+pub mod nextcloud;
 pub mod stream;
 pub mod sync;
 
 pub use backend::{
-    BlobId, BlobMetadata, BlobObject, MAX_BLOB_ID_LEN, MAX_VERSION_TOKEN_LEN, StorageBackend,
-    VersionToken, WriteCondition,
+    BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BlobObject, MAX_BLOB_ID_LEN,
+    MAX_VERSION_TOKEN_LEN, MAX_WORKSPACE_ID_LEN, OPAQUE_WORKSPACE_PREFIX, StorageBackend,
+    VersionToken, WorkspaceId, WriteCondition,
 };
 pub use error::StorageError;
 pub use mock::{
     DEFAULT_CLOCK_STEP_MS, DEFAULT_EPOCH_MS, DEFAULT_EVENT_CAPACITY, InMemoryBlobStore, MockConfig,
+};
+pub use nextcloud::{
+    DEFAULT_READ_CHUNK_SIZE, DEFAULT_WATCH_INTERVAL, NEXTCLOUD_CONFLICT_MARKER,
+    NEXTCLOUD_VEIL_ROOT_DIR, NEXTCLOUD_VFS_SUFFIX, NextcloudSyncBackend, NextcloudSyncConfig,
+    NextcloudWebDavConfig, NextcloudWebDavHook, parse_nextcloud_conflict_filename,
 };
 pub use stream::{AsyncByteStream, BLOB_CONTENT_TYPE, BlobStream, BoxFuture};
 pub use sync::{AsyncSyncEventStream, ConflictDetail, SyncEvent, SyncEventStream, SyncState};

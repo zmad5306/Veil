@@ -26,7 +26,7 @@ use veil_crypto::{
     BlobNamingKey, ChunkDecryptor, ChunkEncryptor, CipherSuite, ClientKeyPair, CryptoError,
     DocumentMetadata, FileKeyEnvelope, HEADER_LEN, KEY_LEN, KdfParams, KeyWrapAlgorithm,
     MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeReason, PurgeRegistry, SealedBlob,
-    SecretBuffer, SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceKeyEnvelope,
+    SecretBuffer, SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceId, WorkspaceKeyEnvelope,
     X25519SecretKey, ZeroizingPlaintext, decrypt_bytes, encrypt_bytes_chunked, encrypt_stream,
     record_termination_signal, rotate_stream,
 };
@@ -651,9 +651,14 @@ fn prepare_sealed_artifacts(
         meta_attr_sentinel.materialize_string()?,
     );
 
+    let workspace_id =
+        WorkspaceId::derive_for_workspace(&naming_key, "org_verify", "Verify_Workspace")
+            .map_err(|e| format!("WorkspaceId::derive_for_workspace failed: {e}"))?;
+
     // 32 KiB payload (below glibc MMAP_THRESHOLD -> lives inside [heap] even after free)
     let aes_pt = aes_pt_sentinel.materialize_tiled_secret(32 * 1024, MemoryLockPolicy::NoLock)?;
     let aes_blob = SealedBlob::seal_keyed(
+        workspace_id.clone(),
         &naming_key,
         &meta,
         aes_pt.as_slice(),
@@ -666,9 +671,15 @@ fn prepare_sealed_artifacts(
     // 192 KiB multi-chunk payload (above glibc MMAP_THRESHOLD -> spans multiple 64 KiB chunks)
     let chacha_pt =
         chacha_pt_sentinel.materialize_tiled_secret(192 * 1024, MemoryLockPolicy::NoLock)?;
-    let chacha_blob_name = OpaqueBlobName::derive_for_document(&naming_key, &meta.virtual_path, 2)
-        .map_err(|e| format!("OpaqueBlobName::derive_for_document failed: {e}"))?;
+    let chacha_blob_name = OpaqueBlobName::derive_for_workspace_document(
+        &naming_key,
+        &workspace_id,
+        &meta.virtual_path,
+        2,
+    )
+    .map_err(|e| format!("OpaqueBlobName::derive_for_workspace_document failed: {e}"))?;
     let chacha_blob = SealedBlob::seal_with_name(
+        workspace_id,
         chacha_blob_name,
         &meta,
         chacha_pt.as_slice(),

@@ -1,19 +1,28 @@
-//! Zero-knowledge encrypted document metadata and opaque blob naming schema.
+//! Zero-knowledge encrypted document metadata, workspace manifests, and opaque naming schema.
 //!
-//! Implements Story #5 (HLR §1, §2):
+//! Implements Story #5 & Story #62 (HLR §1, §2, §4):
+//! - [`WorkspaceId`]: random (`UUIDv4`) and keyed-hash (HKDF-SHA256) opaque workspace
+//!   identifiers (`ws_<uuid-v4>` or `ws_<64-lowercase-hex>`) leaking zero plaintext
+//!   workspace names.
 //! - [`OpaqueBlobName`] & [`BlobNamingKey`]: random (`UUIDv4`) and keyed-hash (HKDF-SHA256)
 //!   opaque storage identifiers with zero leakage of original filenames, extensions, or
 //!   directory hierarchies.
 //! - [`DocumentMetadata`] & [`EncryptedMetadata`]: client-side document manifest (original
 //!   filename, normalized virtual path, MIME/content-type hint, monotonic version, UTC
-//!   timestamps, optional plaintext size, and custom attributes) padded to fixed blocks inside
-//!   swap-pinned [`SecretBuffer`] pages and sealed with AEAD + domain-separated AAD.
-//! - [`SealedBlob`]: atomic persisted storage envelope binding an [`OpaqueBlobName`], an
-//!   [`EncryptedMetadata`] header, and a streaming AEAD payload into a single opaque
-//!   `application/octet-stream` object whose decrypted body lives strictly in pinned
-//!   [`ZeroizingPlaintext`] ([`SecretBuffer`]) memory.
+//!   timestamps, optional plaintext size, and custom attributes) padded to fixed blocks directly
+//!   inside page-isolated, core-dump-excluded [`SecretBuffer`] pages and sealed with AEAD binding
+//!   [`WorkspaceId`] into domain-separated AAD.
+//! - [`WorkspaceManifest`] & [`EncryptedWorkspaceManifest`]: client-side workspace catalog
+//!   manifest padded directly inside page-isolated [`SecretBuffer`] pages and sealed with AEAD
+//!   binding [`WorkspaceId`] into AAD to prevent cross-workspace substitution.
+//! - [`SealedBlob`]: atomic persisted storage envelope binding [`WorkspaceId`],
+//!   [`OpaqueBlobName`], [`EncryptedMetadata`], and a streaming AEAD payload into a single
+//!   opaque `application/octet-stream` object stored at `<workspace-id>/<blob-id>` whose
+//!   decrypted body lives strictly in page-isolated [`ZeroizingPlaintext`] ([`SecretBuffer`])
+//!   memory.
 
 use core::fmt;
+use core::str::FromStr;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
@@ -41,11 +50,23 @@ pub const METADATA_SCHEMA_VERSION: u16 = 1;
 /// 4-byte wire magic prefix for standalone [`EncryptedMetadata`] headers.
 pub const METADATA_MAGIC: [u8; 4] = *b"VMET";
 
+/// Current binary schema version for [`EncryptedWorkspaceManifest`].
+pub const WORKSPACE_MANIFEST_SCHEMA_VERSION: u16 = 1;
+
+/// 4-byte wire magic prefix for standalone [`EncryptedWorkspaceManifest`] frames.
+pub const WORKSPACE_MANIFEST_MAGIC: [u8; 4] = *b"VWSM";
+
 /// 4-byte wire magic prefix for combined [`SealedBlob`] objects.
 pub const SEALED_BLOB_MAGIC: [u8; 4] = *b"VBLB";
 
 /// Current wire format version for [`SealedBlob`] objects.
 pub const SEALED_BLOB_VERSION: u16 = 1;
+
+/// Mandatory prefix on every [`WorkspaceId`].
+pub const OPAQUE_WORKSPACE_PREFIX: &str = "ws_";
+
+/// Maximum byte length of an opaque [`WorkspaceId`] (matches `veil-storage` `MAX_WORKSPACE_ID_LEN`).
+pub const MAX_OPAQUE_WORKSPACE_ID_LEN: usize = 128;
 
 /// Mandatory prefix on every [`OpaqueBlobName`].
 pub const OPAQUE_BLOB_PREFIX: &str = "blob_";
@@ -60,9 +81,16 @@ const METADATA_PADDING_BLOCK: usize = 256;
 /// Hard upper bound on serialized metadata wire size (1 MiB) to reject malformed frames early.
 const MAX_ENCRYPTED_METADATA_LEN: usize = 1024 * 1024;
 
+/// Hard upper bound on serialized workspace manifest wire size (8 MiB).
+const MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN: usize = 8 * 1024 * 1024;
+
+const WORKSPACE_ID_SALT: &[u8] = b"veil-opaque-workspace-id-salt-v1";
+const WORKSPACE_ID_DOMAIN: &[u8] = b"veil-opaque-workspace-id-v1";
 const BLOB_NAMING_SALT: &[u8] = b"veil-opaque-blob-naming-salt-v1";
 const BLOB_NAMING_DOMAIN: &[u8] = b"veil-opaque-blob-name-v1";
+const WORKSPACE_BLOB_NAMING_DOMAIN: &[u8] = b"veil-workspace-blob-name-v1";
 const METADATA_AAD_DOMAIN: &[u8] = b"veil-encrypted-metadata-aad-v1";
+const WORKSPACE_MANIFEST_AAD_DOMAIN: &[u8] = b"veil-encrypted-workspace-manifest-aad-v1";
 const SEALED_BLOB_META_DOMAIN: &[u8] = b"veil-sealed-blob-meta-v1";
 const SEALED_BLOB_BODY_DOMAIN: &[u8] = b"veil-sealed-blob-body-v1";
 
@@ -263,6 +291,186 @@ impl fmt::Debug for BlobNamingKey {
     }
 }
 
+fn is_valid_opaque_suffix(suffix: &str) -> bool {
+    let is_keyed_digest = suffix.len() == 64
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+
+    let is_canonical_uuid_v4 = suffix.len() == 36
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+        && Uuid::try_parse(suffix).is_ok_and(|u| u.get_version() == Some(UuidVersion::Random));
+
+    is_keyed_digest || is_canonical_uuid_v4
+}
+
+/// Validated opaque identifier for a workspace storage partition.
+///
+/// Guarantees zero syntactic or semantic leakage of plaintext workspace names,
+/// organizational units, or folder paths: only `ws_<uuid-v4>` (random) and
+/// `ws_<64-lowercase-hex>` (keyed HKDF-SHA256 digest) forms are accepted.
+/// Compatible with `veil_storage::WorkspaceId` and maps 1-to-1 to Nextcloud
+/// shared folders (`/Veil/<workspace-id>/<blob-id>`), S3 prefixes, `OneDrive`
+/// libraries, and Google Shared Drives.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WorkspaceId(String);
+
+impl WorkspaceId {
+    /// Generates a random CSPRNG `UUIDv4`-backed opaque workspace identifier (`ws_<uuid-v4>`).
+    #[must_use]
+    pub fn random() -> Self {
+        let id = Uuid::new_v4();
+        Self(format!("{OPAQUE_WORKSPACE_PREFIX}{id}"))
+    }
+
+    /// Deterministically derives a 256-bit keyed-hash opaque workspace identifier
+    /// (`ws_<64-lowercase-hex>`) from `key` and arbitrary `domain_input` bytes using
+    /// HKDF-SHA256 inside page-isolated [`SecretBuffer`] intermediate storage.
+    pub fn derive_keyed(key: &BlobNamingKey, domain_input: &[u8]) -> Result<Self, CryptoError> {
+        let key_bytes = key.try_as_bytes()?;
+        let hk = Hkdf::<Sha256>::new(Some(WORKSPACE_ID_SALT), key_bytes);
+        let input_len = u64::try_from(domain_input.len()).unwrap_or(u64::MAX);
+
+        let info_len = WORKSPACE_ID_DOMAIN
+            .len()
+            .checked_add(8)
+            .and_then(|n| n.checked_add(domain_input.len()))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "workspace id naming domain input length overflow".to_owned(),
+                )
+            })?;
+        let mut info = SecretBuffer::zeroed(info_len, BULK_PAYLOAD_LOCK_POLICY)?;
+        {
+            let dst = info.as_mut_slice();
+            let dlen = WORKSPACE_ID_DOMAIN.len();
+            dst[..dlen].copy_from_slice(WORKSPACE_ID_DOMAIN);
+            dst[dlen..dlen + 8].copy_from_slice(&input_len.to_be_bytes());
+            dst[dlen + 8..].copy_from_slice(domain_input);
+        }
+
+        let mut digest = [0u8; 32];
+        hk.expand(info.as_slice(), &mut digest).map_err(|_| {
+            CryptoError::KeyDerivationFailed(
+                "HKDF-SHA256 workspace id naming expansion failed".to_owned(),
+            )
+        })?;
+        Ok(Self(format!(
+            "{OPAQUE_WORKSPACE_PREFIX}{}",
+            hex::encode(digest)
+        )))
+    }
+
+    /// Deterministically derives an uncorrelatable opaque [`WorkspaceId`] from an
+    /// organization identifier and client-side workspace label, leaking zero plaintext
+    /// workspace name.
+    pub fn derive_for_workspace(
+        key: &BlobNamingKey,
+        organization_id: &str,
+        workspace_label: &str,
+    ) -> Result<Self, CryptoError> {
+        let org_bytes = organization_id.as_bytes();
+        let label_bytes = workspace_label.as_bytes();
+        let org_len = u64::try_from(org_bytes.len()).unwrap_or(u64::MAX);
+        let label_len = u64::try_from(label_bytes.len()).unwrap_or(u64::MAX);
+
+        let input_len = 8usize
+            .checked_add(org_bytes.len())
+            .and_then(|n| n.checked_add(8))
+            .and_then(|n| n.checked_add(label_bytes.len()))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata("workspace naming input length overflow".to_owned())
+            })?;
+        let mut input = SecretBuffer::zeroed(input_len, BULK_PAYLOAD_LOCK_POLICY)?;
+        {
+            let dst = input.as_mut_slice();
+            let org_end = 8 + org_bytes.len();
+            dst[..8].copy_from_slice(&org_len.to_be_bytes());
+            dst[8..org_end].copy_from_slice(org_bytes);
+            dst[org_end..org_end + 8].copy_from_slice(&label_len.to_be_bytes());
+            dst[org_end + 8..].copy_from_slice(label_bytes);
+        }
+        Self::derive_keyed(key, input.as_slice())
+    }
+
+    /// Validates that `raw` conforms to Veil's strict opaque workspace identifier grammar
+    /// (`ws_<uuid-v4>` or `ws_<64-lowercase-hex>`), rejecting plaintext names, extensions,
+    /// path separators, or traversal tokens.
+    pub fn parse(raw: impl Into<String>) -> Result<Self, CryptoError> {
+        let candidate = raw.into();
+        if candidate.len() > MAX_OPAQUE_WORKSPACE_ID_LEN {
+            return Err(CryptoError::InvalidMetadata(
+                "opaque workspace identifier exceeds maximum length".to_owned(),
+            ));
+        }
+        let Some(suffix) = candidate.strip_prefix(OPAQUE_WORKSPACE_PREFIX) else {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "opaque workspace identifier must start with `{OPAQUE_WORKSPACE_PREFIX}`"
+            )));
+        };
+
+        if !is_valid_opaque_suffix(suffix) {
+            return Err(CryptoError::InvalidMetadata(
+                "opaque workspace identifier must be `ws_<uuid-v4>` or `ws_<64-lowercase-hex>`"
+                    .to_owned(),
+            ));
+        }
+
+        Ok(Self(candidate))
+    }
+
+    /// Returns the opaque workspace identifier as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for WorkspaceId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for WorkspaceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for WorkspaceId {
+    type Err = CryptoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for WorkspaceId {
+    type Error = CryptoError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<&str> for WorkspaceId {
+    type Error = CryptoError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<WorkspaceId> for String {
+    fn from(id: WorkspaceId) -> Self {
+        id.0
+    }
+}
+
 /// Validated opaque identifier for an encrypted storage blob.
 ///
 /// Guarantees zero syntactic or semantic leakage of filenames, file extensions, or folder
@@ -339,6 +547,44 @@ impl OpaqueBlobName {
         Self::derive_keyed(key, input.as_slice())
     }
 
+    /// Derives an uncorrelatable workspace- and version-scoped [`OpaqueBlobName`] so
+    /// identical virtual paths in different workspaces always yield independent opaque IDs.
+    pub fn derive_for_workspace_document(
+        key: &BlobNamingKey,
+        workspace_id: &WorkspaceId,
+        virtual_path: &str,
+        version: u64,
+    ) -> Result<Self, CryptoError> {
+        let ws_bytes = workspace_id.as_str().as_bytes();
+        let ws_len = u64::try_from(ws_bytes.len()).unwrap_or(u64::MAX);
+        let path_bytes = virtual_path.as_bytes();
+        let path_len = u64::try_from(path_bytes.len()).unwrap_or(u64::MAX);
+
+        let input_len = WORKSPACE_BLOB_NAMING_DOMAIN
+            .len()
+            .checked_add(8)
+            .and_then(|n| n.checked_add(ws_bytes.len()))
+            .and_then(|n| n.checked_add(8))
+            .and_then(|n| n.checked_add(path_bytes.len()))
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata("workspace document naming length overflow".to_owned())
+            })?;
+        let mut input = SecretBuffer::zeroed(input_len, BULK_PAYLOAD_LOCK_POLICY)?;
+        {
+            let dst = input.as_mut_slice();
+            let mut offset = 0usize;
+            write_slice_bytes(dst, &mut offset, WORKSPACE_BLOB_NAMING_DOMAIN)?;
+            write_slice_bytes(dst, &mut offset, &ws_len.to_be_bytes())?;
+            write_slice_bytes(dst, &mut offset, ws_bytes)?;
+            write_slice_bytes(dst, &mut offset, &path_len.to_be_bytes())?;
+            write_slice_bytes(dst, &mut offset, path_bytes)?;
+            write_slice_bytes(dst, &mut offset, &version.to_be_bytes())?;
+            debug_assert_eq!(offset, input_len);
+        }
+        Self::derive_keyed(key, input.as_slice())
+    }
+
     /// Validates that `raw` conforms to Veil's strict opaque blob naming grammar
     /// (`blob_<uuid-v4>` or `blob_<64-lowercase-hex>`), rejecting any extensions,
     /// path separators, or human-readable words.
@@ -355,18 +601,7 @@ impl OpaqueBlobName {
             )));
         };
 
-        let is_keyed_digest = suffix.len() == 64
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-
-        let is_canonical_uuid_v4 = suffix.len() == 36
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
-            && Uuid::try_parse(suffix).is_ok_and(|u| u.get_version() == Some(UuidVersion::Random));
-
-        if !is_keyed_digest && !is_canonical_uuid_v4 {
+        if !is_valid_opaque_suffix(suffix) {
             return Err(CryptoError::InvalidMetadata(
                 "opaque blob name must be `blob_<uuid-v4>` or `blob_<64-lowercase-hex>`".to_owned(),
             ));
@@ -394,10 +629,26 @@ impl fmt::Display for OpaqueBlobName {
     }
 }
 
+impl FromStr for OpaqueBlobName {
+    type Err = CryptoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 impl TryFrom<String> for OpaqueBlobName {
     type Error = CryptoError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<&str> for OpaqueBlobName {
+    type Error = CryptoError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
         Self::parse(value)
     }
 }
@@ -607,7 +858,9 @@ impl fmt::Debug for DocumentMetadata {
 /// AEAD-encrypted client-side document metadata header.
 ///
 /// Plaintext filenames, folder paths, and MIME metadata are padded to fixed blocks and
-/// encrypted client-side before leaving the trusted client execution context.
+/// encrypted client-side before leaving the trusted client execution context. Every
+/// metadata frame binds its owning opaque [`WorkspaceId`] into AEAD Associated Data (AAD)
+/// so metadata headers cannot be transplanted across workspaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedMetadata {
     /// Version of the encrypted metadata binary schema ([`METADATA_SCHEMA_VERSION`]).
@@ -619,8 +872,9 @@ pub struct EncryptedMetadata {
 impl EncryptedMetadata {
     /// Validates, block-pads directly inside a page-isolated, core-dump-excluded
     /// [`SecretBuffer`] (`MemoryLockPolicy::NoLock`), and AEAD-encrypts `metadata` with a
-    /// fresh CSPRNG nonce and domain-separated `context_aad` binding.
+    /// fresh CSPRNG nonce, binding `workspace_id` and `context_aad` into AEAD AAD.
     pub fn seal(
+        workspace_id: &WorkspaceId,
         metadata: &DocumentMetadata,
         cipher_suite: CipherSuite,
         key: &PayloadKey,
@@ -628,7 +882,7 @@ impl EncryptedMetadata {
     ) -> Result<Self, CryptoError> {
         metadata.validate()?;
         let padded = serialize_and_pad_metadata(metadata, BULK_PAYLOAD_LOCK_POLICY)?;
-        let aad = build_metadata_aad(METADATA_SCHEMA_VERSION, context_aad);
+        let aad = build_metadata_aad(METADATA_SCHEMA_VERSION, workspace_id, context_aad);
         let ciphertext = encrypt_bytes(cipher_suite, key, &aad, padded.as_slice())?;
         if ciphertext.len() > MAX_ENCRYPTED_METADATA_LEN {
             return Err(CryptoError::InvalidMetadata(
@@ -641,10 +895,12 @@ impl EncryptedMetadata {
         })
     }
 
-    /// Authenticates, decrypts into a swap-pinned [`ZeroizingPlaintext`] ([`SecretBuffer`]),
-    /// unpads, and validates the client-side [`DocumentMetadata`].
+    /// Authenticates, decrypts into a page-isolated, core-dump-excluded
+    /// [`ZeroizingPlaintext`] ([`SecretBuffer`]), unpads, and validates the client-side
+    /// [`DocumentMetadata`] bound to `workspace_id` and `context_aad`.
     pub fn open(
         &self,
+        workspace_id: &WorkspaceId,
         key: &PayloadKey,
         context_aad: &[u8],
     ) -> Result<DocumentMetadata, CryptoError> {
@@ -659,23 +915,32 @@ impl EncryptedMetadata {
                 "encrypted metadata ciphertext length outside permitted bounds".to_owned(),
             ));
         }
-        let aad = build_metadata_aad(self.schema_version, context_aad);
+        let aad = build_metadata_aad(self.schema_version, workspace_id, context_aad);
         let decrypted = decrypt_bytes(key, &aad, &self.ciphertext)?;
         unpad_and_deserialize_metadata(decrypted.as_slice())
     }
 
-    /// Re-encrypts this metadata manifest under a new key, cipher suite, and/or context AAD
-    /// with a freshly generated CSPRNG nonce.
+    /// Re-encrypts this metadata manifest under a new workspace binding, key, cipher suite,
+    /// and/or context AAD with a freshly generated CSPRNG nonce.
+    #[allow(clippy::too_many_arguments)]
     pub fn rotate(
         &self,
+        old_workspace_id: &WorkspaceId,
         old_key: &PayloadKey,
         old_context_aad: &[u8],
+        new_workspace_id: &WorkspaceId,
         new_cipher: CipherSuite,
         new_key: &PayloadKey,
         new_context_aad: &[u8],
     ) -> Result<Self, CryptoError> {
-        let manifest = self.open(old_key, old_context_aad)?;
-        Self::seal(&manifest, new_cipher, new_key, new_context_aad)
+        let manifest = self.open(old_workspace_id, old_key, old_context_aad)?;
+        Self::seal(
+            new_workspace_id,
+            &manifest,
+            new_cipher,
+            new_key,
+            new_context_aad,
+        )
     }
 
     /// Serializes [`EncryptedMetadata`] into its wire framing:
@@ -753,14 +1018,337 @@ impl EncryptedMetadata {
     }
 }
 
-/// Complete zero-knowledge storage object pairing an [`OpaqueBlobName`] with an atomic
-/// binary payload (`application/octet-stream`) containing both the AEAD-encrypted metadata
-/// header and the chunked AEAD-encrypted document stream.
+/// Client-side plaintext workspace manifest mapping virtual document paths to opaque
+/// [`OpaqueBlobName`] identifiers within a single workspace partition.
 ///
-/// Both the metadata header and the payload stream bind `blob_name` in their AAD so an
-/// untrusted storage provider cannot swap blob names or splice headers across documents.
+/// Never transmitted in plaintext to the Orchestration Server or storage backends.
+/// Automatically zeroizes sensitive strings and virtual-path mappings when dropped, and
+/// redacts plaintext workspace names and entries in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceManifest {
+    /// Opaque workspace identifier that owns this manifest.
+    pub workspace_id: WorkspaceId,
+    /// Client-side plaintext workspace display name (never exposed on untrusted storage).
+    pub display_name: String,
+    /// Monotonic manifest revision starting at `1`.
+    pub revision: u64,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// UTC last-modification timestamp (`>= created_at`).
+    pub modified_at: DateTime<Utc>,
+    /// Client-side mapping from normalized virtual paths to opaque blob identifiers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entries: BTreeMap<String, OpaqueBlobName>,
+    /// Optional client-only key/value workspace attributes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_attributes: BTreeMap<String, String>,
+}
+
+impl WorkspaceManifest {
+    /// Constructs and validates a new [`WorkspaceManifest`].
+    pub fn new(
+        workspace_id: WorkspaceId,
+        display_name: impl Into<String>,
+        revision: u64,
+        created_at: DateTime<Utc>,
+        modified_at: DateTime<Utc>,
+    ) -> Result<Self, CryptoError> {
+        let manifest = Self {
+            workspace_id,
+            display_name: display_name.into(),
+            revision,
+            created_at,
+            modified_at,
+            entries: BTreeMap::new(),
+            custom_attributes: BTreeMap::new(),
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Validates all structural invariants of this workspace manifest.
+    pub fn validate(&self) -> Result<(), CryptoError> {
+        if self.display_name.is_empty() || self.display_name.contains('\0') {
+            return Err(CryptoError::InvalidMetadata(
+                "workspace display_name must be non-empty and must not contain NUL bytes"
+                    .to_owned(),
+            ));
+        }
+        if self.revision == 0 {
+            return Err(CryptoError::InvalidMetadata(
+                "workspace manifest revision must be >= 1".to_owned(),
+            ));
+        }
+        if self.modified_at < self.created_at {
+            return Err(CryptoError::InvalidMetadata(
+                "workspace manifest modified_at timestamp precedes created_at".to_owned(),
+            ));
+        }
+        for virtual_path in self.entries.keys() {
+            validate_virtual_path(virtual_path)?;
+        }
+        for (k, v) in &self.custom_attributes {
+            if k.is_empty() || k.contains('\0') || v.contains('\0') {
+                return Err(CryptoError::InvalidMetadata(
+                    "custom workspace attributes must not contain empty keys or NUL bytes"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts or updates a virtual-path entry in this workspace manifest.
+    pub fn record_entry(
+        &mut self,
+        virtual_path: impl Into<String>,
+        blob_name: OpaqueBlobName,
+    ) -> Result<(), CryptoError> {
+        let path = virtual_path.into();
+        validate_virtual_path(&path)?;
+        self.entries.insert(path, blob_name);
+        Ok(())
+    }
+
+    /// Increments `revision` monotonically and updates `modified_at`.
+    pub fn bump_revision(&mut self, modified_at: DateTime<Utc>) -> Result<(), CryptoError> {
+        if modified_at < self.created_at {
+            return Err(CryptoError::InvalidMetadata(
+                "workspace manifest modified_at timestamp precedes created_at".to_owned(),
+            ));
+        }
+        self.revision = self.revision.checked_add(1).ok_or_else(|| {
+            CryptoError::InvalidMetadata("workspace manifest revision overflow".to_owned())
+        })?;
+        self.modified_at = modified_at;
+        Ok(())
+    }
+
+    /// Immediately scrubs all sensitive fields, timestamps, entries, and custom attributes.
+    pub fn purge(&mut self) {
+        self.zeroize();
+    }
+
+    /// Returns `true` if [`WorkspaceManifest::purge`] or [`Zeroize::zeroize`] has scrubbed
+    /// all sensitive fields of this manifest.
+    #[must_use]
+    pub fn is_purged(&self) -> bool {
+        self.display_name.is_empty()
+            && self.revision == 0
+            && self.entries.is_empty()
+            && self.custom_attributes.is_empty()
+    }
+}
+
+impl Zeroize for WorkspaceManifest {
+    fn zeroize(&mut self) {
+        self.display_name.zeroize();
+        self.revision.zeroize();
+        self.created_at = DateTime::UNIX_EPOCH;
+        self.modified_at = DateTime::UNIX_EPOCH;
+        while let Some((mut path, mut blob)) = self.entries.pop_first() {
+            path.zeroize();
+            blob.0.zeroize();
+        }
+        while let Some((mut key, mut val)) = self.custom_attributes.pop_first() {
+            key.zeroize();
+            val.zeroize();
+        }
+    }
+}
+
+impl Drop for WorkspaceManifest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for WorkspaceManifest {}
+
+impl Purgeable for WorkspaceManifest {
+    fn purge(&mut self) {
+        Self::purge(self);
+    }
+
+    fn is_purged(&self) -> bool {
+        Self::is_purged(self)
+    }
+}
+
+impl fmt::Debug for WorkspaceManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceManifest")
+            .field("workspace_id", &self.workspace_id)
+            .field("display_name", &"[REDACTED]")
+            .field("revision", &self.revision)
+            .field("created_at", &self.created_at)
+            .field("modified_at", &self.modified_at)
+            .field("entries_count", &self.entries.len())
+            .field("custom_attributes_count", &self.custom_attributes.len())
+            .finish()
+    }
+}
+
+/// AEAD-encrypted client-side workspace manifest bound to an opaque [`WorkspaceId`].
+///
+/// The owning [`WorkspaceId`] is authenticated in AEAD Associated Data (AAD) and verified
+/// against the embedded manifest `workspace_id`, preventing cross-workspace manifest
+/// substitution or transplant attacks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedWorkspaceManifest {
+    /// Version of the encrypted workspace manifest schema ([`WORKSPACE_MANIFEST_SCHEMA_VERSION`]).
+    pub schema_version: u16,
+    /// Opaque authenticated ciphertext bytes representing block-padded serialized workspace manifest.
+    pub ciphertext: Vec<u8>,
+}
+
+impl EncryptedWorkspaceManifest {
+    /// Validates, block-pads directly inside a page-isolated, core-dump-excluded
+    /// [`SecretBuffer`] (`MemoryLockPolicy::NoLock`), and AEAD-encrypts `manifest`,
+    /// binding `workspace_id` and `context_aad` into AEAD AAD.
+    pub fn seal(
+        workspace_id: &WorkspaceId,
+        manifest: &WorkspaceManifest,
+        cipher_suite: CipherSuite,
+        key: &PayloadKey,
+        context_aad: &[u8],
+    ) -> Result<Self, CryptoError> {
+        if &manifest.workspace_id != workspace_id {
+            return Err(CryptoError::InvalidMetadata(
+                "workspace manifest workspace_id does not match target WorkspaceId".to_owned(),
+            ));
+        }
+        manifest.validate()?;
+        let padded = serialize_and_pad_workspace_manifest(manifest, BULK_PAYLOAD_LOCK_POLICY)?;
+        let aad = build_workspace_manifest_aad(
+            WORKSPACE_MANIFEST_SCHEMA_VERSION,
+            workspace_id,
+            context_aad,
+        );
+        let ciphertext = encrypt_bytes(cipher_suite, key, &aad, padded.as_slice())?;
+        if ciphertext.len() > MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN {
+            return Err(CryptoError::InvalidMetadata(
+                "encrypted workspace manifest ciphertext exceeds maximum frame size".to_owned(),
+            ));
+        }
+        Ok(Self {
+            schema_version: WORKSPACE_MANIFEST_SCHEMA_VERSION,
+            ciphertext,
+        })
+    }
+
+    /// Authenticates, decrypts into a page-isolated, core-dump-excluded
+    /// [`ZeroizingPlaintext`] ([`SecretBuffer`]), unpads, and validates the
+    /// [`WorkspaceManifest`] bound to `workspace_id` and `context_aad`.
+    pub fn open(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: &PayloadKey,
+        context_aad: &[u8],
+    ) -> Result<WorkspaceManifest, CryptoError> {
+        if self.schema_version != WORKSPACE_MANIFEST_SCHEMA_VERSION {
+            return Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported encrypted workspace manifest schema version {}",
+                self.schema_version
+            )));
+        }
+        if self.ciphertext.is_empty()
+            || self.ciphertext.len() > MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN
+        {
+            return Err(CryptoError::InvalidMetadata(
+                "encrypted workspace manifest ciphertext length outside permitted bounds"
+                    .to_owned(),
+            ));
+        }
+        let aad = build_workspace_manifest_aad(self.schema_version, workspace_id, context_aad);
+        let decrypted = decrypt_bytes(key, &aad, &self.ciphertext)?;
+        let manifest = unpad_and_deserialize_workspace_manifest(decrypted.as_slice())?;
+        if &manifest.workspace_id != workspace_id {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        Ok(manifest)
+    }
+
+    /// Serializes [`EncryptedWorkspaceManifest`] into its wire framing:
+    /// `[magic: "VWSM"][schema_version: u16 BE][ciphertext_len: u32 BE][ciphertext]`.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        if self.ciphertext.len() > MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN {
+            return Err(CryptoError::InvalidMetadata(
+                "encrypted workspace manifest ciphertext exceeds maximum frame size".to_owned(),
+            ));
+        }
+        let ct_len = u32::try_from(self.ciphertext.len()).map_err(|_| {
+            CryptoError::InvalidMetadata(
+                "encrypted workspace manifest length overflows u32".to_owned(),
+            )
+        })?;
+        let mut out = Vec::with_capacity(10 + self.ciphertext.len());
+        out.extend_from_slice(&WORKSPACE_MANIFEST_MAGIC);
+        out.extend_from_slice(&self.schema_version.to_be_bytes());
+        out.extend_from_slice(&ct_len.to_be_bytes());
+        out.extend_from_slice(&self.ciphertext);
+        Ok(out)
+    }
+
+    /// Parses [`EncryptedWorkspaceManifest`] from its wire framing and ensures no trailing bytes remain.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() < 4 {
+            return Err(CryptoError::TruncatedStream);
+        }
+        if bytes[0..4] != WORKSPACE_MANIFEST_MAGIC {
+            return Err(CryptoError::MalformedStream(
+                "workspace manifest magic mismatch (expected `VWSM`)".to_owned(),
+            ));
+        }
+        if bytes.len() < 10 {
+            return Err(CryptoError::TruncatedStream);
+        }
+
+        let schema_version = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if schema_version != WORKSPACE_MANIFEST_SCHEMA_VERSION {
+            return Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported encrypted workspace manifest schema version {schema_version}"
+            )));
+        }
+
+        let ct_len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+        let ct_len_usize = usize::try_from(ct_len).map_err(|_| {
+            CryptoError::MalformedStream("workspace manifest length overflows usize".to_owned())
+        })?;
+        if ct_len_usize == 0 || ct_len_usize > MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN {
+            return Err(CryptoError::MalformedStream(format!(
+                "invalid encrypted workspace manifest ciphertext length {ct_len_usize}"
+            )));
+        }
+
+        let total = 10 + ct_len_usize;
+        if bytes.len() < total {
+            return Err(CryptoError::TruncatedStream);
+        }
+        if bytes.len() > total {
+            return Err(CryptoError::MalformedStream(
+                "unexpected trailing bytes after encrypted workspace manifest frame".to_owned(),
+            ));
+        }
+
+        Ok(Self {
+            schema_version,
+            ciphertext: bytes[10..total].to_vec(),
+        })
+    }
+}
+
+/// Complete zero-knowledge storage object pairing an opaque [`WorkspaceId`] and
+/// [`OpaqueBlobName`] with an atomic binary payload (`application/octet-stream`) containing
+/// both the AEAD-encrypted metadata header and the chunked AEAD-encrypted document stream.
+///
+/// Both the metadata header and the payload stream bind `workspace_id` and `blob_name` in
+/// their AAD so an untrusted storage provider cannot swap blob names, transplant blobs
+/// across workspaces, or splice headers across documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedBlob {
+    /// Opaque workspace storage partition identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    pub workspace_id: WorkspaceId,
     /// Opaque storage identifier (`blob_<uuid-v4>` or `blob_<64-hex>`).
     pub blob_name: OpaqueBlobName,
     /// Self-contained encrypted wire bytes (`VBLB` header + [`EncryptedMetadata`] + AEAD stream).
@@ -768,9 +1356,16 @@ pub struct SealedBlob {
 }
 
 impl SealedBlob {
-    /// Seals `metadata` and `plaintext` into a [`SealedBlob`] with a freshly generated
-    /// random `UUIDv4` [`OpaqueBlobName`].
+    /// Returns the canonical workspace-partitioned opaque storage path (`<workspace-id>/<blob-id>`).
+    #[must_use]
+    pub fn storage_path(&self) -> String {
+        format!("{}/{}", self.workspace_id, self.blob_name)
+    }
+
+    /// Seals `metadata` and `plaintext` into a [`SealedBlob`] scoped to `workspace_id` with
+    /// a freshly generated random `UUIDv4` [`OpaqueBlobName`].
     pub fn seal_random(
+        workspace_id: WorkspaceId,
         metadata: &DocumentMetadata,
         plaintext: &[u8],
         cipher_suite: CipherSuite,
@@ -778,6 +1373,7 @@ impl SealedBlob {
         external_aad: &[u8],
     ) -> Result<Self, CryptoError> {
         Self::seal_with_name(
+            workspace_id,
             OpaqueBlobName::random(),
             metadata,
             plaintext,
@@ -788,9 +1384,11 @@ impl SealedBlob {
         )
     }
 
-    /// Seals `metadata` and `plaintext` into a [`SealedBlob`] using a keyed-hash
-    /// [`OpaqueBlobName`] derived from `(naming_key, metadata.virtual_path, metadata.version)`.
+    /// Seals `metadata` and `plaintext` into a [`SealedBlob`] using a workspace-scoped
+    /// keyed-hash [`OpaqueBlobName`] derived from
+    /// `(naming_key, workspace_id, metadata.virtual_path, metadata.version)`.
     pub fn seal_keyed(
+        workspace_id: WorkspaceId,
         naming_key: &BlobNamingKey,
         metadata: &DocumentMetadata,
         plaintext: &[u8],
@@ -799,12 +1397,14 @@ impl SealedBlob {
         external_aad: &[u8],
     ) -> Result<Self, CryptoError> {
         metadata.validate()?;
-        let blob_name = OpaqueBlobName::derive_for_document(
+        let blob_name = OpaqueBlobName::derive_for_workspace_document(
             naming_key,
+            &workspace_id,
             &metadata.virtual_path,
             metadata.version,
         )?;
         Self::seal_with_name(
+            workspace_id,
             blob_name,
             metadata,
             plaintext,
@@ -816,8 +1416,10 @@ impl SealedBlob {
     }
 
     /// Seals `metadata` and `plaintext` into a [`SealedBlob`] bound to an explicit
-    /// [`OpaqueBlobName`] and `chunk_size`.
+    /// [`WorkspaceId`], [`OpaqueBlobName`], and `chunk_size`.
+    #[allow(clippy::too_many_arguments)]
     pub fn seal_with_name(
+        workspace_id: WorkspaceId,
         blob_name: OpaqueBlobName,
         metadata: &DocumentMetadata,
         plaintext: &[u8],
@@ -828,6 +1430,7 @@ impl SealedBlob {
     ) -> Result<Self, CryptoError> {
         let mut bytes = Vec::new();
         seal_blob_stream(
+            &workspace_id,
             &blob_name,
             metadata,
             cipher_suite,
@@ -837,7 +1440,11 @@ impl SealedBlob {
             Cursor::new(plaintext),
             &mut bytes,
         )?;
-        Ok(Self { blob_name, bytes })
+        Ok(Self {
+            workspace_id,
+            blob_name,
+            bytes,
+        })
     }
 
     /// Authenticates and decrypts ONLY the [`DocumentMetadata`] header from this blob
@@ -847,13 +1454,19 @@ impl SealedBlob {
         key: &PayloadKey,
         external_aad: &[u8],
     ) -> Result<DocumentMetadata, CryptoError> {
-        decrypt_sealed_blob_metadata(&self.blob_name, key, external_aad, Cursor::new(&self.bytes))
+        decrypt_sealed_blob_metadata(
+            &self.workspace_id,
+            &self.blob_name,
+            key,
+            external_aad,
+            Cursor::new(&self.bytes),
+        )
     }
 
     /// Authenticates and decrypts both the [`DocumentMetadata`] manifest and the
     /// page-isolated, core-dump-excluded [`ZeroizingPlaintext`] ([`SecretBuffer`]) payload
-    /// bound to `self.blob_name` in a single `1.0x` allocation without staging plaintext
-    /// in an unpinned `Vec<u8>`.
+    /// bound to `self.workspace_id` and `self.blob_name` in a single `1.0x` allocation without
+    /// staging plaintext in an unpinned `Vec<u8>`.
     pub fn open(
         &self,
         key: &PayloadKey,
@@ -861,11 +1474,17 @@ impl SealedBlob {
     ) -> Result<(DocumentMetadata, ZeroizingPlaintext), CryptoError> {
         let mut cursor = Cursor::new(&self.bytes);
         let (version, enc_meta, meta_digest) = read_sealed_blob_metadata_frame(&mut cursor)?;
-        let meta_aad = build_sealed_blob_meta_aad(version, &self.blob_name, external_aad);
-        let body_aad =
-            build_sealed_blob_body_aad(version, &self.blob_name, &meta_digest, external_aad);
+        let meta_aad =
+            build_sealed_blob_meta_aad(version, &self.workspace_id, &self.blob_name, external_aad);
+        let body_aad = build_sealed_blob_body_aad(
+            version,
+            &self.workspace_id,
+            &self.blob_name,
+            &meta_digest,
+            external_aad,
+        );
 
-        let metadata = enc_meta.open(key, &meta_aad)?;
+        let metadata = enc_meta.open(&self.workspace_id, key, &meta_aad)?;
         let body_offset = usize::try_from(cursor.position()).map_err(|_| {
             CryptoError::MalformedStream("sealed blob body offset overflows usize".to_owned())
         })?;
@@ -879,10 +1498,11 @@ impl SealedBlob {
 }
 
 /// Streams `metadata` and `reader` into an atomic `VBLB`-framed encrypted blob on `writer`,
-/// binding `blob_name`, `external_aad`, and `SHA-256(meta_wire)` so neither blob names nor
-/// cross-revision metadata/body frames can be swapped or spliced.
+/// binding `workspace_id`, `blob_name`, `external_aad`, and `SHA-256(meta_wire)` so neither
+/// workspaces, blob names, nor cross-revision metadata/body frames can be swapped or spliced.
 #[allow(clippy::too_many_arguments)]
 pub fn seal_blob_stream<R: Read, W: Write>(
+    workspace_id: &WorkspaceId,
     blob_name: &OpaqueBlobName,
     metadata: &DocumentMetadata,
     cipher_suite: CipherSuite,
@@ -892,16 +1512,22 @@ pub fn seal_blob_stream<R: Read, W: Write>(
     reader: R,
     mut writer: W,
 ) -> Result<(), CryptoError> {
-    let meta_aad = build_sealed_blob_meta_aad(SEALED_BLOB_VERSION, blob_name, external_aad);
-    let enc_meta = EncryptedMetadata::seal(metadata, cipher_suite, key, &meta_aad)?;
+    let meta_aad =
+        build_sealed_blob_meta_aad(SEALED_BLOB_VERSION, workspace_id, blob_name, external_aad);
+    let enc_meta = EncryptedMetadata::seal(workspace_id, metadata, cipher_suite, key, &meta_aad)?;
     let meta_wire = enc_meta.to_bytes()?;
     let meta_wire_len = u32::try_from(meta_wire.len()).map_err(|_| {
         CryptoError::InvalidMetadata("encrypted metadata wire frame overflows u32".to_owned())
     })?;
 
     let meta_digest: [u8; 32] = Sha256::digest(&meta_wire).into();
-    let body_aad =
-        build_sealed_blob_body_aad(SEALED_BLOB_VERSION, blob_name, &meta_digest, external_aad);
+    let body_aad = build_sealed_blob_body_aad(
+        SEALED_BLOB_VERSION,
+        workspace_id,
+        blob_name,
+        &meta_digest,
+        external_aad,
+    );
 
     writer.write_all(&SEALED_BLOB_MAGIC)?;
     writer.write_all(&SEALED_BLOB_VERSION.to_be_bytes())?;
@@ -923,19 +1549,21 @@ pub fn seal_blob_stream<R: Read, W: Write>(
 /// Reads and decrypts ONLY the [`EncryptedMetadata`] header from the start of a `VBLB`
 /// blob stream without reading or decrypting the trailing document payload chunks.
 pub fn decrypt_sealed_blob_metadata<R: Read>(
+    workspace_id: &WorkspaceId,
     blob_name: &OpaqueBlobName,
     key: &PayloadKey,
     external_aad: &[u8],
     mut reader: R,
 ) -> Result<DocumentMetadata, CryptoError> {
     let (version, enc_meta, _meta_digest) = read_sealed_blob_metadata_frame(&mut reader)?;
-    let meta_aad = build_sealed_blob_meta_aad(version, blob_name, external_aad);
-    enc_meta.open(key, &meta_aad)
+    let meta_aad = build_sealed_blob_meta_aad(version, workspace_id, blob_name, external_aad);
+    enc_meta.open(workspace_id, key, &meta_aad)
 }
 
 /// Authenticates and decrypts an entire `VBLB` blob stream, returning the verified
 /// [`DocumentMetadata`] manifest and streaming verified payload bytes into `writer`.
 pub fn open_blob_stream<R: Read, W: Write>(
+    workspace_id: &WorkspaceId,
     blob_name: &OpaqueBlobName,
     key: &PayloadKey,
     external_aad: &[u8],
@@ -943,10 +1571,11 @@ pub fn open_blob_stream<R: Read, W: Write>(
     writer: W,
 ) -> Result<DocumentMetadata, CryptoError> {
     let (version, enc_meta, meta_digest) = read_sealed_blob_metadata_frame(&mut reader)?;
-    let meta_aad = build_sealed_blob_meta_aad(version, blob_name, external_aad);
-    let body_aad = build_sealed_blob_body_aad(version, blob_name, &meta_digest, external_aad);
+    let meta_aad = build_sealed_blob_meta_aad(version, workspace_id, blob_name, external_aad);
+    let body_aad =
+        build_sealed_blob_body_aad(version, workspace_id, blob_name, &meta_digest, external_aad);
 
-    let metadata = enc_meta.open(key, &meta_aad)?;
+    let metadata = enc_meta.open(workspace_id, key, &meta_aad)?;
     decrypt_stream(key, &body_aad, reader, writer)?;
     Ok(metadata)
 }
@@ -1222,7 +1851,7 @@ fn serialize_and_pad_metadata(
         ));
     }
 
-    // Encode directly into one page-pinned, zero-initialized SecretBuffer (zero Vec reallocations).
+    // Encode directly into one page-isolated, zero-initialized SecretBuffer (zero Vec reallocations).
     let mut padded = SecretBuffer::zeroed(padded_len, policy)?;
     let dst = padded.as_mut_slice();
     let mut offset = 0usize;
@@ -1275,7 +1904,9 @@ fn serialize_and_pad_metadata(
     Ok(padded)
 }
 
-fn unpad_and_deserialize_metadata(padded: &[u8]) -> Result<DocumentMetadata, CryptoError> {
+const INNER_WORKSPACE_MANIFEST_VERSION: u8 = 1;
+
+fn unpad_from_block(padded: &[u8]) -> Result<&[u8], CryptoError> {
     if padded.len() < METADATA_PADDING_BLOCK || padded.len() % METADATA_PADDING_BLOCK != 0 {
         return Err(CryptoError::MalformedStream(
             "decrypted metadata payload failed block-alignment invariant".to_owned(),
@@ -1306,14 +1937,254 @@ fn unpad_and_deserialize_metadata(padded: &[u8]) -> Result<DocumentMetadata, Cry
         ));
     }
 
-    decode_metadata_binary(&padded[4..end])
+    Ok(&padded[4..end])
 }
 
-fn build_metadata_aad(schema_version: u16, context_aad: &[u8]) -> Vec<u8> {
+fn unpad_and_deserialize_metadata(padded: &[u8]) -> Result<DocumentMetadata, CryptoError> {
+    let inner = unpad_from_block(padded)?;
+    decode_metadata_binary(inner)
+}
+
+fn encoded_workspace_manifest_binary_len(
+    manifest: &WorkspaceManifest,
+) -> Result<usize, CryptoError> {
+    let mut total = 1usize; // INNER_WORKSPACE_MANIFEST_VERSION
+    for field in [
+        manifest.workspace_id.as_str(),
+        manifest.display_name.as_str(),
+    ] {
+        total = total
+            .checked_add(encoded_len_prefixed_str(field)?)
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "serialized workspace manifest length overflow".to_owned(),
+                )
+            })?;
+    }
+    // revision (8) + created_at (8 + 4) + modified_at (8 + 4) + entry_count (4) + attr_count (4)
+    total = total.checked_add(8 + 12 + 12 + 4 + 4).ok_or_else(|| {
+        CryptoError::InvalidMetadata("serialized workspace manifest length overflow".to_owned())
+    })?;
+
+    let _ = u32::try_from(manifest.entries.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("workspace manifest entry count overflows u32".to_owned())
+    })?;
+    for (virtual_path, blob_name) in &manifest.entries {
+        let path_len = encoded_len_prefixed_str(virtual_path)?;
+        let blob_len = encoded_len_prefixed_str(blob_name.as_str())?;
+        total = total
+            .checked_add(path_len)
+            .and_then(|n| n.checked_add(blob_len))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "serialized workspace manifest length overflow".to_owned(),
+                )
+            })?;
+    }
+
+    let _ = u32::try_from(manifest.custom_attributes.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("workspace custom_attributes count overflows u32".to_owned())
+    })?;
+    for (key, val) in &manifest.custom_attributes {
+        let key_len = encoded_len_prefixed_str(key)?;
+        let val_len = encoded_len_prefixed_str(val)?;
+        total = total
+            .checked_add(key_len)
+            .and_then(|n| n.checked_add(val_len))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "serialized workspace manifest length overflow".to_owned(),
+                )
+            })?;
+    }
+
+    Ok(total)
+}
+
+fn serialize_and_pad_workspace_manifest(
+    manifest: &WorkspaceManifest,
+    policy: MemoryLockPolicy,
+) -> Result<ZeroizingPlaintext, CryptoError> {
+    let raw_len = encoded_workspace_manifest_binary_len(manifest)?;
+    let payload_len_u32 = u32::try_from(raw_len).map_err(|_| {
+        CryptoError::InvalidMetadata("serialized workspace manifest exceeds u32".to_owned())
+    })?;
+
+    let unpadded_len = 4usize.checked_add(raw_len).ok_or_else(|| {
+        CryptoError::InvalidMetadata("serialized workspace manifest length overflow".to_owned())
+    })?;
+    let padded_len = unpadded_len
+        .div_ceil(METADATA_PADDING_BLOCK)
+        .checked_mul(METADATA_PADDING_BLOCK)
+        .ok_or_else(|| {
+            CryptoError::InvalidMetadata("padded workspace manifest length overflow".to_owned())
+        })?;
+    if padded_len > MAX_ENCRYPTED_WORKSPACE_MANIFEST_LEN {
+        return Err(CryptoError::InvalidMetadata(
+            "padded workspace manifest exceeds maximum frame size".to_owned(),
+        ));
+    }
+
+    // Encode directly into one page-isolated, zero-initialized SecretBuffer (zero Vec reallocations).
+    let mut padded = SecretBuffer::zeroed(padded_len, policy)?;
+    let dst = padded.as_mut_slice();
+    let mut offset = 0usize;
+
+    write_slice_bytes(dst, &mut offset, &payload_len_u32.to_be_bytes())?;
+    write_slice_bytes(dst, &mut offset, &[INNER_WORKSPACE_MANIFEST_VERSION])?;
+    write_len_prefixed_str_to_slice(dst, &mut offset, manifest.workspace_id.as_str())?;
+    write_len_prefixed_str_to_slice(dst, &mut offset, &manifest.display_name)?;
+    write_slice_bytes(dst, &mut offset, &manifest.revision.to_be_bytes())?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &manifest.created_at.timestamp().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &manifest.created_at.timestamp_subsec_nanos().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &manifest.modified_at.timestamp().to_be_bytes(),
+    )?;
+    write_slice_bytes(
+        dst,
+        &mut offset,
+        &manifest.modified_at.timestamp_subsec_nanos().to_be_bytes(),
+    )?;
+
+    let entry_count = u32::try_from(manifest.entries.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("workspace manifest entry count overflows u32".to_owned())
+    })?;
+    write_slice_bytes(dst, &mut offset, &entry_count.to_be_bytes())?;
+    for (virtual_path, blob_name) in &manifest.entries {
+        write_len_prefixed_str_to_slice(dst, &mut offset, virtual_path)?;
+        write_len_prefixed_str_to_slice(dst, &mut offset, blob_name.as_str())?;
+    }
+
+    let attr_count = u32::try_from(manifest.custom_attributes.len()).map_err(|_| {
+        CryptoError::InvalidMetadata("workspace custom_attributes count overflows u32".to_owned())
+    })?;
+    write_slice_bytes(dst, &mut offset, &attr_count.to_be_bytes())?;
+    for (key, val) in &manifest.custom_attributes {
+        write_len_prefixed_str_to_slice(dst, &mut offset, key)?;
+        write_len_prefixed_str_to_slice(dst, &mut offset, val)?;
+    }
+
+    debug_assert_eq!(offset, unpadded_len);
+    Ok(padded)
+}
+
+fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManifest, CryptoError> {
+    let ver = read_exact_slice(&mut cursor, 1)?[0];
+    if ver != INNER_WORKSPACE_MANIFEST_VERSION {
+        return Err(CryptoError::UnsupportedFormat(format!(
+            "unsupported inner workspace manifest encoding v{ver}"
+        )));
+    }
+
+    let raw_workspace_id = read_len_prefixed_string(&mut cursor)?;
+    let workspace_id = WorkspaceId::parse(raw_workspace_id)?;
+
+    // Populate directly inside a `WorkspaceManifest` so its `Drop` implementation scrubs
+    // any already-decoded strings if a subsequent field or validation step returns `Err`.
+    let mut manifest = WorkspaceManifest {
+        workspace_id,
+        display_name: String::new(),
+        revision: 0,
+        created_at: DateTime::UNIX_EPOCH,
+        modified_at: DateTime::UNIX_EPOCH,
+        entries: BTreeMap::new(),
+        custom_attributes: BTreeMap::new(),
+    };
+
+    manifest.display_name = read_len_prefixed_string(&mut cursor)?;
+    manifest.revision = read_u64_be(&mut cursor)?;
+    manifest.created_at = read_timestamp_utc(&mut cursor)?;
+    manifest.modified_at = read_timestamp_utc(&mut cursor)?;
+
+    let entry_count = read_u32_be(&mut cursor)?;
+    for _ in 0..entry_count {
+        let mut virtual_path = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
+        let raw_blob = read_len_prefixed_string(&mut cursor)?;
+        let blob_name = OpaqueBlobName::parse(raw_blob)?;
+        let owned_path = core::mem::take(&mut *virtual_path);
+        if let Some(mut previous) = manifest.entries.insert(owned_path, blob_name) {
+            previous.0.zeroize();
+            return Err(CryptoError::MalformedStream(
+                "duplicate virtual_path in workspace manifest".to_owned(),
+            ));
+        }
+    }
+
+    let attr_count = read_u32_be(&mut cursor)?;
+    for _ in 0..attr_count {
+        let mut key = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
+        let val = read_len_prefixed_string(&mut cursor)?;
+        let owned_key = core::mem::take(&mut *key);
+        if let Some(mut previous) = manifest.custom_attributes.insert(owned_key, val) {
+            previous.zeroize();
+            return Err(CryptoError::MalformedStream(
+                "duplicate custom attribute key in workspace manifest".to_owned(),
+            ));
+        }
+    }
+
+    if !cursor.is_empty() {
+        return Err(CryptoError::MalformedStream(
+            "unexpected trailing bytes inside binary workspace manifest".to_owned(),
+        ));
+    }
+
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+fn unpad_and_deserialize_workspace_manifest(
+    padded: &[u8],
+) -> Result<WorkspaceManifest, CryptoError> {
+    let inner = unpad_from_block(padded)?;
+    decode_workspace_manifest_binary(inner)
+}
+
+fn build_metadata_aad(
+    schema_version: u16,
+    workspace_id: &WorkspaceId,
+    context_aad: &[u8],
+) -> Vec<u8> {
+    let ws_bytes = workspace_id.as_str().as_bytes();
+    let ws_len = u64::try_from(ws_bytes.len()).unwrap_or(u64::MAX);
     let ctx_len = u64::try_from(context_aad.len()).unwrap_or(u64::MAX);
-    let mut aad = Vec::with_capacity(METADATA_AAD_DOMAIN.len() + 2 + 8 + context_aad.len());
+    let mut aad = Vec::with_capacity(
+        METADATA_AAD_DOMAIN.len() + 2 + 8 + ws_bytes.len() + 8 + context_aad.len(),
+    );
     aad.extend_from_slice(METADATA_AAD_DOMAIN);
     aad.extend_from_slice(&schema_version.to_be_bytes());
+    aad.extend_from_slice(&ws_len.to_be_bytes());
+    aad.extend_from_slice(ws_bytes);
+    aad.extend_from_slice(&ctx_len.to_be_bytes());
+    aad.extend_from_slice(context_aad);
+    aad
+}
+
+fn build_workspace_manifest_aad(
+    schema_version: u16,
+    workspace_id: &WorkspaceId,
+    context_aad: &[u8],
+) -> Vec<u8> {
+    let ws_bytes = workspace_id.as_str().as_bytes();
+    let ws_len = u64::try_from(ws_bytes.len()).unwrap_or(u64::MAX);
+    let ctx_len = u64::try_from(context_aad.len()).unwrap_or(u64::MAX);
+    let mut aad = Vec::with_capacity(
+        WORKSPACE_MANIFEST_AAD_DOMAIN.len() + 2 + 8 + ws_bytes.len() + 8 + context_aad.len(),
+    );
+    aad.extend_from_slice(WORKSPACE_MANIFEST_AAD_DOMAIN);
+    aad.extend_from_slice(&schema_version.to_be_bytes());
+    aad.extend_from_slice(&ws_len.to_be_bytes());
+    aad.extend_from_slice(ws_bytes);
     aad.extend_from_slice(&ctx_len.to_be_bytes());
     aad.extend_from_slice(context_aad);
     aad
@@ -1321,18 +2192,30 @@ fn build_metadata_aad(schema_version: u16, context_aad: &[u8]) -> Vec<u8> {
 
 fn build_sealed_blob_meta_aad(
     blob_version: u16,
+    workspace_id: &WorkspaceId,
     blob_name: &OpaqueBlobName,
     external_aad: &[u8],
 ) -> Vec<u8> {
+    let ws_bytes = workspace_id.as_str().as_bytes();
+    let ws_len = u64::try_from(ws_bytes.len()).unwrap_or(u64::MAX);
     let name_bytes = blob_name.as_str().as_bytes();
     let name_len = u64::try_from(name_bytes.len()).unwrap_or(u64::MAX);
     let ext_len = u64::try_from(external_aad.len()).unwrap_or(u64::MAX);
 
     let mut aad = Vec::with_capacity(
-        SEALED_BLOB_META_DOMAIN.len() + 2 + 8 + name_bytes.len() + 8 + external_aad.len(),
+        SEALED_BLOB_META_DOMAIN.len()
+            + 2
+            + 8
+            + ws_bytes.len()
+            + 8
+            + name_bytes.len()
+            + 8
+            + external_aad.len(),
     );
     aad.extend_from_slice(SEALED_BLOB_META_DOMAIN);
     aad.extend_from_slice(&blob_version.to_be_bytes());
+    aad.extend_from_slice(&ws_len.to_be_bytes());
+    aad.extend_from_slice(ws_bytes);
     aad.extend_from_slice(&name_len.to_be_bytes());
     aad.extend_from_slice(name_bytes);
     aad.extend_from_slice(&ext_len.to_be_bytes());
@@ -1342,19 +2225,32 @@ fn build_sealed_blob_meta_aad(
 
 fn build_sealed_blob_body_aad(
     blob_version: u16,
+    workspace_id: &WorkspaceId,
     blob_name: &OpaqueBlobName,
     meta_wire_sha256: &[u8; 32],
     external_aad: &[u8],
 ) -> Vec<u8> {
+    let ws_bytes = workspace_id.as_str().as_bytes();
+    let ws_len = u64::try_from(ws_bytes.len()).unwrap_or(u64::MAX);
     let name_bytes = blob_name.as_str().as_bytes();
     let name_len = u64::try_from(name_bytes.len()).unwrap_or(u64::MAX);
     let ext_len = u64::try_from(external_aad.len()).unwrap_or(u64::MAX);
 
     let mut aad = Vec::with_capacity(
-        SEALED_BLOB_BODY_DOMAIN.len() + 2 + 8 + name_bytes.len() + 32 + 8 + external_aad.len(),
+        SEALED_BLOB_BODY_DOMAIN.len()
+            + 2
+            + 8
+            + ws_bytes.len()
+            + 8
+            + name_bytes.len()
+            + 32
+            + 8
+            + external_aad.len(),
     );
     aad.extend_from_slice(SEALED_BLOB_BODY_DOMAIN);
     aad.extend_from_slice(&blob_version.to_be_bytes());
+    aad.extend_from_slice(&ws_len.to_be_bytes());
+    aad.extend_from_slice(ws_bytes);
     aad.extend_from_slice(&name_len.to_be_bytes());
     aad.extend_from_slice(name_bytes);
     aad.extend_from_slice(meta_wire_sha256);
@@ -1450,6 +2346,79 @@ mod tests {
     }
 
     #[test]
+    fn opaque_workspace_ids_leak_zero_plaintext_and_reject_invalid_inputs() {
+        let rand_a = WorkspaceId::random();
+        let rand_b = WorkspaceId::random();
+        assert_ne!(rand_a, rand_b);
+        assert!(rand_a.as_str().starts_with(OPAQUE_WORKSPACE_PREFIX));
+        assert_eq!(WorkspaceId::parse(rand_a.as_str()).unwrap(), rand_a);
+        assert_eq!(rand_a.as_str().parse::<WorkspaceId>().unwrap(), rand_a);
+        assert!(!rand_a.as_str().contains('/'));
+        assert!(!rand_a.as_str().contains('.'));
+
+        let naming_key = BlobNamingKey::generate().unwrap();
+        let ws_fin =
+            WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "Executive_M&A_2026")
+                .unwrap();
+        let ws_fin_again =
+            WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "Executive_M&A_2026")
+                .unwrap();
+        let ws_hr =
+            WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "HR_Payroll").unwrap();
+        let ws_other_org =
+            WorkspaceId::derive_for_workspace(&naming_key, "org_globex", "Executive_M&A_2026")
+                .unwrap();
+
+        assert_eq!(ws_fin, ws_fin_again);
+        assert_ne!(ws_fin, ws_hr);
+        assert_ne!(ws_fin, ws_other_org);
+        assert_eq!(WorkspaceId::parse(ws_fin.as_str()).unwrap(), ws_fin);
+
+        for secret in ["acme", "executive", "m&a", "2026", "payroll", "hr"] {
+            assert!(
+                !ws_fin.as_str().to_ascii_lowercase().contains(secret),
+                "derived workspace id `{ws_fin}` leaked `{secret}`"
+            );
+            assert!(
+                !ws_hr.as_str().to_ascii_lowercase().contains(secret),
+                "derived workspace id `{ws_hr}` leaked `{secret}`"
+            );
+        }
+
+        // Identical document paths across different workspaces derive independent blob names.
+        let blob_fin = OpaqueBlobName::derive_for_workspace_document(
+            &naming_key,
+            &ws_fin,
+            "/Board/Strategy.pdf",
+            1,
+        )
+        .unwrap();
+        let blob_hr = OpaqueBlobName::derive_for_workspace_document(
+            &naming_key,
+            &ws_hr,
+            "/Board/Strategy.pdf",
+            1,
+        )
+        .unwrap();
+        assert_ne!(blob_fin, blob_hr);
+
+        for forbidden in [
+            "",
+            "Finance",
+            "ws_Finance",
+            "ws_finance_2026",
+            "ws_../escape",
+            "blob_550e8400-e29b-41d4-a716-446655440000",
+            "ws_UPPERCASE0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF01234567",
+        ] {
+            assert!(
+                WorkspaceId::parse(forbidden).is_err(),
+                "expected `{forbidden}` to be rejected by WorkspaceId::parse"
+            );
+        }
+    }
+
+    #[test]
     fn opaque_blob_names_are_valid_and_reject_extensions_paths_and_words() {
         let rand_a = OpaqueBlobName::random();
         let rand_b = OpaqueBlobName::random();
@@ -1503,7 +2472,9 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_metadata_round_trips_pads_length_and_redacts_debug() {
+    fn encrypted_metadata_round_trips_pads_length_redacts_debug_and_binds_workspace_id() {
+        let ws_a = WorkspaceId::random();
+        let ws_b = WorkspaceId::random();
         let key = PayloadKey::generate().unwrap();
         let aad = b"resource:res_01JVEIL";
         let meta = sample_metadata();
@@ -1516,18 +2487,24 @@ mod tests {
         assert!(debug_repr.contains("REDACTED"));
 
         for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
-            let sealed = EncryptedMetadata::seal(&meta, suite, &key, aad).unwrap();
+            let sealed = EncryptedMetadata::seal(&ws_a, &meta, suite, &key, aad).unwrap();
             assert_eq!(sealed.schema_version, METADATA_SCHEMA_VERSION);
 
             let wire = sealed.to_bytes().unwrap();
             let parsed = EncryptedMetadata::from_bytes(&wire).unwrap();
             assert_eq!(parsed, sealed);
 
-            let opened = parsed.open(&key, aad).unwrap();
+            let opened = parsed.open(&ws_a, &key, aad).unwrap();
             assert_eq!(opened, meta);
             assert_eq!(
                 opened.content_type(),
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            );
+
+            // Transplanting encrypted metadata to another workspace must fail AEAD verification.
+            assert_eq!(
+                parsed.open(&ws_b, &key, aad),
+                Err(CryptoError::AuthenticationFailed)
             );
         }
 
@@ -1541,25 +2518,125 @@ mod tests {
         )
         .unwrap();
         let short_ct =
-            EncryptedMetadata::seal(&short_meta, CipherSuite::Aes256Gcm, &key, aad).unwrap();
-        let med_ct = EncryptedMetadata::seal(&med_meta, CipherSuite::Aes256Gcm, &key, aad).unwrap();
+            EncryptedMetadata::seal(&ws_a, &short_meta, CipherSuite::Aes256Gcm, &key, aad).unwrap();
+        let med_ct =
+            EncryptedMetadata::seal(&ws_a, &med_meta, CipherSuite::Aes256Gcm, &key, aad).unwrap();
         assert_eq!(short_ct.ciphertext.len(), med_ct.ciphertext.len());
+    }
+
+    #[test]
+    fn workspace_manifest_round_trips_hides_plaintext_and_rejects_cross_workspace_transplant() {
+        let ws_a = WorkspaceId::random();
+        let ws_b = WorkspaceId::random();
+        let key = PayloadKey::generate().unwrap();
+        let aad = b"manifest-aad";
+        let created = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+        let modified = Utc.with_ymd_and_hms(2026, 12, 3, 11, 30, 0).unwrap();
+
+        let mut manifest = WorkspaceManifest::new(
+            ws_a.clone(),
+            "Project Titan M&A War Room",
+            1,
+            created,
+            modified,
+        )
+        .unwrap();
+        let blob_a = OpaqueBlobName::random();
+        let blob_b = OpaqueBlobName::random();
+        manifest
+            .record_entry("/Legal/Acquisition_Agreement.pdf", blob_a.clone())
+            .unwrap();
+        manifest
+            .record_entry("/Finance/Valuation_Model.xlsx", blob_b.clone())
+            .unwrap();
+        manifest
+            .custom_attributes
+            .insert("department".to_owned(), "Corporate_Development".to_owned());
+
+        // Debug output must redact plaintext display_name and never dump virtual paths.
+        let debug_repr = format!("{manifest:?}");
+        assert!(debug_repr.contains(ws_a.as_str()));
+        assert!(!debug_repr.contains("Project Titan"));
+        assert!(!debug_repr.contains("Acquisition_Agreement"));
+        assert!(debug_repr.contains("REDACTED"));
+
+        // Sealing with mismatched WorkspaceId must be rejected before encryption.
+        assert!(matches!(
+            EncryptedWorkspaceManifest::seal(&ws_b, &manifest, CipherSuite::Aes256Gcm, &key, aad),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
+            let sealed =
+                EncryptedWorkspaceManifest::seal(&ws_a, &manifest, suite, &key, aad).unwrap();
+            let wire = sealed.to_bytes().unwrap();
+
+            for secret in [
+                "Project Titan",
+                "War Room",
+                "Acquisition_Agreement",
+                "Valuation_Model",
+                "Corporate_Development",
+            ] {
+                assert!(
+                    !contains_subsequence(&wire, secret.as_bytes()),
+                    "encrypted workspace manifest wire bytes leaked `{secret}`"
+                );
+            }
+
+            let parsed = EncryptedWorkspaceManifest::from_bytes(&wire).unwrap();
+            assert_eq!(parsed, sealed);
+
+            let opened = parsed.open(&ws_a, &key, aad).unwrap();
+            assert_eq!(opened, manifest);
+
+            // Cross-workspace transplant must fail AEAD authentication even with the SAME key!
+            assert_eq!(
+                parsed.open(&ws_b, &key, aad),
+                Err(CryptoError::AuthenticationFailed)
+            );
+        }
+
+        // Zeroization must scrub plaintext display name, virtual paths, and attributes.
+        let mut scrubbed = manifest;
+        scrubbed.zeroize();
+        assert_eq!(scrubbed.display_name, "");
+        assert_eq!(scrubbed.revision, 0);
+        assert!(scrubbed.entries.is_empty());
+        assert!(scrubbed.custom_attributes.is_empty());
     }
 
     #[test]
     fn persisted_sealed_blob_reveals_zero_metadata_or_plaintext_and_prevents_swaps() {
         let naming_key = BlobNamingKey::generate().unwrap();
+        let ws_a =
+            WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Executive_Board_2026")
+                .unwrap();
+        let ws_b = WorkspaceId::derive_for_workspace(&naming_key, "org_acme", "Engineering_Shared")
+            .unwrap();
         let key = PayloadKey::generate().unwrap();
-        let aad = b"workspace:ws_enterprise_01";
+        let aad = b"context:v1";
         let meta = sample_metadata();
         let body = b"TOP SECRET MERGER VALUATION: $4.2B ACQUISITION TARGET ACME CORP";
 
-        let blob =
-            SealedBlob::seal_keyed(&naming_key, &meta, body, CipherSuite::Aes256Gcm, &key, aad)
-                .unwrap();
+        let blob = SealedBlob::seal_keyed(
+            ws_a.clone(),
+            &naming_key,
+            &meta,
+            body,
+            CipherSuite::Aes256Gcm,
+            &key,
+            aad,
+        )
+        .unwrap();
 
-        // Zero-leakage assertions across BOTH persisted blob identifier and persisted wire bytes!
-        let name_str = blob.blob_name.as_str();
+        assert_eq!(
+            blob.storage_path(),
+            format!("{}/{}", ws_a.as_str(), blob.blob_name.as_str())
+        );
+
+        // Zero-leakage assertions across storage path AND persisted wire bytes!
+        let storage_path = blob.storage_path();
         for secret_token in [
             "Project_Titan",
             "TermSheet",
@@ -1576,10 +2653,10 @@ mod tests {
             "ACME CORP",
         ] {
             assert!(
-                !name_str
+                !storage_path
                     .to_ascii_lowercase()
                     .contains(&secret_token.to_ascii_lowercase()),
-                "blob identifier `{name_str}` leaked `{secret_token}`"
+                "blob storage path `{storage_path}` leaked `{secret_token}`"
             );
             assert!(
                 !contains_subsequence(&blob.bytes, secret_token.as_bytes()),
@@ -1597,51 +2674,74 @@ mod tests {
         assert_eq!(opened_body.as_slice(), body);
 
         // Swapping the blob onto a different OpaqueBlobName on storage must fail AEAD verification.
-        let swapped = SealedBlob {
+        let swapped_name = SealedBlob {
+            workspace_id: ws_a,
             blob_name: OpaqueBlobName::random(),
             bytes: blob.bytes.clone(),
         };
         assert_eq!(
-            swapped.open_metadata(&key, aad),
+            swapped_name.open_metadata(&key, aad),
             Err(CryptoError::AuthenticationFailed)
         );
         assert_eq!(
-            swapped.open(&key, aad),
+            swapped_name.open(&key, aad),
             Err(CryptoError::AuthenticationFailed)
         );
 
-        // Wrong key or wrong workspace AAD must fail AEAD verification.
+        // Transplanting the blob into a different WorkspaceId (even keeping identical blob_name & key!)
+        // must fail AEAD verification for both header and payload.
+        let transplanted = SealedBlob {
+            workspace_id: ws_b,
+            blob_name: blob.blob_name.clone(),
+            bytes: blob.bytes.clone(),
+        };
+        assert_eq!(
+            transplanted.open_metadata(&key, aad),
+            Err(CryptoError::AuthenticationFailed)
+        );
+        assert_eq!(
+            transplanted.open(&key, aad),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        // Wrong key or wrong external AAD must fail AEAD verification.
         let wrong_key = PayloadKey::generate().unwrap();
         assert_eq!(
             blob.open(&wrong_key, aad),
             Err(CryptoError::AuthenticationFailed)
         );
         assert_eq!(
-            blob.open(&key, b"workspace:ws_other"),
+            blob.open(&key, b"context:other"),
             Err(CryptoError::AuthenticationFailed)
         );
     }
 
     #[test]
     fn metadata_rotation_and_validation_reject_invalid_inputs() {
+        let ws_old = WorkspaceId::random();
+        let ws_new = WorkspaceId::random();
         let old_key = PayloadKey::generate().unwrap();
         let new_key = PayloadKey::generate().unwrap();
         let mut meta = sample_metadata();
 
         let sealed_v1 =
-            EncryptedMetadata::seal(&meta, CipherSuite::Aes256Gcm, &old_key, b"v1").unwrap();
+            EncryptedMetadata::seal(&ws_old, &meta, CipherSuite::Aes256Gcm, &old_key, b"v1")
+                .unwrap();
         let sealed_v2 = sealed_v1
             .rotate(
+                &ws_old,
                 &old_key,
                 b"v1",
+                &ws_new,
                 CipherSuite::ChaCha20Poly1305,
                 &new_key,
                 b"v2",
             )
             .unwrap();
 
-        assert!(sealed_v2.open(&old_key, b"v2").is_err());
-        assert_eq!(sealed_v2.open(&new_key, b"v2").unwrap(), meta);
+        assert!(sealed_v2.open(&ws_new, &old_key, b"v2").is_err());
+        assert!(sealed_v2.open(&ws_old, &new_key, b"v2").is_err());
+        assert_eq!(sealed_v2.open(&ws_new, &new_key, b"v2").unwrap(), meta);
 
         let later = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
         meta.record_revision(later, Some(300_000)).unwrap();
@@ -1667,9 +2767,10 @@ mod tests {
             bytes.split_at(10 + meta_len)
         }
 
+        let workspace_id = WorkspaceId::random();
         let blob_name = OpaqueBlobName::random();
         let key = PayloadKey::generate().unwrap();
-        let aad = b"workspace:ws_splice_guard";
+        let aad = b"splice-guard";
 
         let meta_v1 = sample_metadata();
         let mut meta_v2 = meta_v1.clone();
@@ -1677,6 +2778,7 @@ mod tests {
         meta_v2.record_revision(later, Some(512)).unwrap();
 
         let blob_v1 = SealedBlob::seal_with_name(
+            workspace_id.clone(),
             blob_name.clone(),
             &meta_v1,
             b"revision-1-body-bytes",
@@ -1687,6 +2789,7 @@ mod tests {
         )
         .unwrap();
         let blob_v2 = SealedBlob::seal_with_name(
+            workspace_id.clone(),
             blob_name.clone(),
             &meta_v2,
             b"revision-2-updated-body-bytes",
@@ -1705,6 +2808,7 @@ mod tests {
         spliced_1_2.extend_from_slice(hdr_meta_v1);
         spliced_1_2.extend_from_slice(body_v2);
         let forged_1_2 = SealedBlob {
+            workspace_id: workspace_id.clone(),
             blob_name: blob_name.clone(),
             bytes: spliced_1_2,
         };
@@ -1719,6 +2823,7 @@ mod tests {
         spliced_2_1.extend_from_slice(hdr_meta_v2);
         spliced_2_1.extend_from_slice(body_v1);
         let forged_2_1 = SealedBlob {
+            workspace_id: workspace_id.clone(),
             blob_name: blob_name.clone(),
             bytes: spliced_2_1,
         };
@@ -1730,6 +2835,7 @@ mod tests {
 
         // Even re-saving identical metadata with a rotated nonce binds its distinct meta_wire digest.
         let blob_v1_resaved = SealedBlob::seal_with_name(
+            workspace_id.clone(),
             blob_name.clone(),
             &meta_v1,
             b"revision-1-resaved-body",
@@ -1744,6 +2850,7 @@ mod tests {
         spliced_same_meta.extend_from_slice(hdr_meta_v1);
         spliced_same_meta.extend_from_slice(body_v1_resaved);
         let forged_same_meta = SealedBlob {
+            workspace_id,
             blob_name,
             bytes: spliced_same_meta,
         };
@@ -1770,6 +2877,7 @@ mod tests {
 
     #[test]
     fn oversized_metadata_rejected_consistently_across_seal_open_and_to_bytes() {
+        let ws = WorkspaceId::random();
         let key = PayloadKey::generate().unwrap();
         let mut oversized_meta = sample_metadata();
         oversized_meta.custom_attributes.insert(
@@ -1778,7 +2886,7 @@ mod tests {
         );
 
         assert!(matches!(
-            EncryptedMetadata::seal(&oversized_meta, CipherSuite::Aes256Gcm, &key, b"aad"),
+            EncryptedMetadata::seal(&ws, &oversized_meta, CipherSuite::Aes256Gcm, &key, b"aad"),
             Err(CryptoError::InvalidMetadata(_))
         ));
 
@@ -1791,7 +2899,7 @@ mod tests {
             Err(CryptoError::InvalidMetadata(_))
         ));
         assert!(matches!(
-            unserializable.open(&key, b"aad"),
+            unserializable.open(&ws, &key, b"aad"),
             Err(CryptoError::InvalidMetadata(_))
         ));
 
@@ -1800,7 +2908,7 @@ mod tests {
             ciphertext: Vec::new(),
         };
         assert!(matches!(
-            empty_ct.open(&key, b"aad"),
+            empty_ct.open(&ws, &key, b"aad"),
             Err(CryptoError::InvalidMetadata(_))
         ));
     }
@@ -1812,10 +2920,13 @@ mod tests {
         let registry = PurgeRegistry::new();
         let naming_key = BlobNamingKey::generate_with_policy(MemoryLockPolicy::BestEffort).unwrap();
         let payload_key = PayloadKey::generate_with_policy(MemoryLockPolicy::BestEffort).unwrap();
+        let ws = WorkspaceId::derive_for_workspace(&naming_key, "org_purge", "Pinned_Workspace")
+            .unwrap();
         let meta = sample_metadata();
         let body = b"pinned-sealed-blob-document-body-contents";
 
         let sealed = SealedBlob::seal_keyed(
+            ws.clone(),
             &naming_key,
             &meta,
             body,
@@ -1830,21 +2941,53 @@ mod tests {
         assert_eq!(opened_body.policy(), MemoryLockPolicy::NoLock);
         assert!(!opened_body.is_locked());
 
+        let now = Utc::now();
+        let mut ws_manifest =
+            WorkspaceManifest::new(ws.clone(), "Confidential War Room", 1, now, now).unwrap();
+        ws_manifest
+            .record_entry(&meta.virtual_path, sealed.blob_name.clone())
+            .unwrap();
+        let sealed_ws = EncryptedWorkspaceManifest::seal(
+            &ws,
+            &ws_manifest,
+            CipherSuite::Aes256Gcm,
+            &payload_key,
+            b"ws:manifest",
+        )
+        .unwrap();
+        let opened_ws_manifest = sealed_ws.open(&ws, &payload_key, b"ws:manifest").unwrap();
+        assert_eq!(opened_ws_manifest, ws_manifest);
+
         let naming_handle = registry.register_secret(naming_key);
         let meta_handle = registry.register_secret(opened_meta);
         let body_handle = registry.register_secret(opened_body);
+        let ws_manifest_handle = registry.register_secret(opened_ws_manifest);
 
         let report = registry.on_document_transition();
         assert_eq!(report.reason, PurgeReason::DocumentTransition);
-        assert_eq!(report.purged_targets, 3);
+        assert_eq!(report.purged_targets, 4);
         assert!(naming_handle.is_purged());
         assert!(meta_handle.is_purged());
         assert!(body_handle.is_purged());
+        assert!(ws_manifest_handle.is_purged());
 
         naming_handle.with_lock(|nk| {
             assert_eq!(nk.try_as_bytes(), Err(CryptoError::SecretPurged));
             assert_eq!(
+                WorkspaceId::derive_for_workspace(nk, "org_purge", "Pinned_Workspace"),
+                Err(CryptoError::SecretPurged)
+            );
+            assert_eq!(
                 OpaqueBlobName::derive_for_document(nk, "/Finance/2026/Budget.xlsx", 1),
+                Err(CryptoError::SecretPurged)
+            );
+            assert_eq!(
+                OpaqueBlobName::derive_for_workspace_document(
+                    nk,
+                    &ws,
+                    "/Finance/2026/Budget.xlsx",
+                    1
+                ),
                 Err(CryptoError::SecretPurged)
             );
         });
@@ -1856,11 +2999,17 @@ mod tests {
         body_handle.with_lock(|b| {
             assert_eq!(b.try_as_slice(), Err(CryptoError::SecretPurged));
         });
+        ws_manifest_handle.with_lock(|wm| {
+            assert!(wm.is_purged());
+            assert_eq!(wm.display_name, "");
+            assert!(wm.entries.is_empty());
+        });
     }
 
     proptest! {
         #[test]
         fn prop_metadata_and_blob_zero_leakage_and_roundtrip(
+            ws_label in "[a-zA-Z0-9_-]{5,18}",
             dir_seg in "[a-zA-Z0-9_-]{4,16}",
             stem in "[a-zA-Z0-9_-]{5,20}",
             ext in prop_oneof![Just("pdf"), Just("docx"), Just("xlsx"), Just("png"), Just("pptx")],
@@ -1887,9 +3036,12 @@ mod tests {
 
             let naming_key = BlobNamingKey::generate().unwrap();
             let payload_key = PayloadKey::generate().unwrap();
+            let ws_a = WorkspaceId::derive_for_workspace(&naming_key, "org_prop", &ws_label).unwrap();
+            let ws_b = WorkspaceId::random();
             let aad = b"prop-aad";
 
             let sealed = SealedBlob::seal_keyed(
+                ws_a.clone(),
                 &naming_key,
                 &meta,
                 &payload,
@@ -1898,7 +3050,10 @@ mod tests {
                 aad,
             ).unwrap();
 
-            // Opaque blob name must never contain `.`, `/`, or the stem/dir_seg.
+            // Opaque workspace & blob names must never leak plaintext workspace label, filename, or `.`/`/`.
+            prop_assert!(!ws_a.as_str().contains('.'));
+            prop_assert!(!ws_a.as_str().contains('/'));
+            prop_assert!(!ws_a.as_str().to_ascii_lowercase().contains(&ws_label.to_ascii_lowercase()));
             prop_assert!(!sealed.blob_name.as_str().contains('.'));
             prop_assert!(!sealed.blob_name.as_str().contains('/'));
             prop_assert!(!contains_subsequence(&sealed.bytes, virtual_path.as_bytes()));
@@ -1907,6 +3062,17 @@ mod tests {
             let (recovered_meta, recovered_payload) = sealed.open(&payload_key, aad).unwrap();
             prop_assert_eq!(recovered_meta, meta);
             prop_assert_eq!(recovered_payload.as_slice(), payload.as_slice());
+
+            // Cross-workspace transplant must always fail authentication.
+            let transplanted = SealedBlob {
+                workspace_id: ws_b,
+                blob_name: sealed.blob_name,
+                bytes: sealed.bytes,
+            };
+            prop_assert_eq!(
+                transplanted.open(&payload_key, aad),
+                Err(CryptoError::AuthenticationFailed)
+            );
         }
     }
 }

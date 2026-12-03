@@ -12,7 +12,7 @@ use veil_crypto::{
     BlobNamingKey, ChunkDecryptor, ChunkEncryptor, CipherSuite, ClientKeyPair, CryptoError,
     DocumentMetadata, FileKeyEnvelope, KdfParams, KeyWrapAlgorithm, MemoryLockPolicy,
     OpaqueBlobName, PayloadKey, PurgeReason, PurgeRegistry, SealedBlob, SecretBuffer,
-    WorkspaceFileKeyEnvelope, WorkspaceKeyEnvelope, ZeroizingPlaintext, decrypt_bytes,
+    WorkspaceFileKeyEnvelope, WorkspaceId, WorkspaceKeyEnvelope, ZeroizingPlaintext, decrypt_bytes,
     derive_master_key, encrypt_bytes_chunked, encrypt_stream, rotate_payload_key,
 };
 
@@ -78,8 +78,11 @@ fn end_to_end_key_unwrap_to_sealed_blob_decrypt_shares_pinned_purge_lifecycle() 
     .unwrap();
     let plaintext = b"Zero-knowledge end-to-end pinned payload verification bytes!";
 
+    let workspace_id =
+        WorkspaceId::derive_for_workspace(&naming_key, "org_integ", "Executive_Board").unwrap();
     let seal_key = PayloadKey::from_secret_buffer(dek).unwrap();
     let blob = SealedBlob::seal_keyed(
+        workspace_id,
         &naming_key,
         &meta,
         plaintext,
@@ -394,6 +397,7 @@ fn linux_proc_mem_scan_proves_zero_residual_sentinel_bytes_after_close_and_drop(
         .unwrap();
         let pt = pt_sentinel.to_secret(16 * 1024, MemoryLockPolicy::NoLock);
         let blob = SealedBlob::seal_random(
+            WorkspaceId::random(),
             &meta,
             pt.as_slice(),
             CipherSuite::Aes256Gcm,
