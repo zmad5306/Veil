@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,12 +24,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tempfile::tempdir;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use veil_storage::{
-    BLOB_CONTENT_TYPE, BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BlobObject,
-    BlobStream, BoxFuture, NEXTCLOUD_VEIL_ROOT_DIR, NEXTCLOUD_VFS_SUFFIX, NextcloudSyncBackend,
-    NextcloudSyncConfig, NextcloudWebDavConfig, NextcloudWebDavHook, StorageBackend, StorageError,
-    SyncEvent, SyncEventStream, VersionToken, WorkspaceId, WriteCondition,
+    AsyncByteStream, BLOB_CONTENT_TYPE, BlobAddress, BlobHydrationState, BlobId, BlobMetadata,
+    BlobObject, BlobStream, BoxFuture, NEXTCLOUD_VEIL_ROOT_DIR, NEXTCLOUD_VFS_SUFFIX,
+    NextcloudSyncBackend, NextcloudSyncConfig, NextcloudWebDavConfig, NextcloudWebDavHook,
+    StorageBackend, StorageError, SyncEvent, SyncEventStream, VersionToken, WorkspaceId,
+    WriteCondition,
 };
 
 async fn recv_matching_event(
@@ -591,4 +595,238 @@ async fn watcher_handles_part_syncing_dehydrated_conflicts_and_offline_recovery(
             .unwrap();
     assert_eq!(recovered_evt.workspace_id, ws);
     assert_eq!(driver.list_blobs(&ws).await.unwrap(), Vec::new());
+}
+
+struct GatedSecondChunkStream {
+    first_chunk: Option<Vec<u8>>,
+    second_chunk: Option<Vec<u8>>,
+    first_sent: Option<oneshot::Sender<()>>,
+    release_second: oneshot::Receiver<()>,
+}
+
+impl AsyncByteStream for GatedSecondChunkStream {
+    fn poll_next_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Vec<u8>, StorageError>>> {
+        if let Some(chunk) = self.first_chunk.take() {
+            if let Some(tx) = self.first_sent.take() {
+                let _ = tx.send(());
+            }
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+        if self.second_chunk.is_none() {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut self.release_second).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(_) => Poll::Ready(self.second_chunk.take().map(Ok)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn unmount_mid_stream_aborts_put_blob_atomic_and_cleans_staging_file() {
+    let tmp = tempdir().unwrap();
+    let driver =
+        NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(tmp.path())).unwrap();
+    let ws = WorkspaceId::random();
+    driver.mount_workspace(&ws).await.unwrap();
+    let ws_dir = driver.workspace_dir(&ws).unwrap();
+
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_unmount_race").unwrap());
+    let (first_tx, first_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+
+    let gated_stream = BlobStream::from_stream(GatedSecondChunkStream {
+        first_chunk: Some(b"chunk-1-".to_vec()),
+        second_chunk: Some(b"chunk-2".to_vec()),
+        first_sent: Some(first_tx),
+        release_second: release_rx,
+    });
+
+    let writer_driver = driver.clone();
+    let writer_addr = addr.clone();
+    let writer_task = tokio::spawn(async move {
+        writer_driver
+            .put_blob_atomic(&writer_addr, gated_stream, WriteCondition::if_not_exists())
+            .await
+    });
+
+    // Wait until the first chunk is written into the staging file, then unmount the workspace.
+    first_rx.await.unwrap();
+    driver.unmount_workspace(&ws).await.unwrap();
+    let _ = release_tx.send(());
+
+    let put_err = writer_task.await.unwrap().unwrap_err();
+    assert!(put_err.is_workspace_not_mounted());
+
+    // Neither the target blob nor any `.veil-tmp-*` staging file may remain on disk.
+    let remaining: Vec<String> = fs::read_dir(&ws_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(remaining, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn concurrent_idempotent_mounts_preserve_active_watcher_and_delete_cleans_vfs_stub() {
+    let tmp = tempdir().unwrap();
+    let driver =
+        NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(tmp.path())).unwrap();
+    let ws = WorkspaceId::random();
+    driver.mount_workspace(&ws).await.unwrap();
+    let mut watcher = driver.watch_sync_state(&ws).await.unwrap();
+
+    // Fire concurrent idempotent `mount_workspace` calls for the same workspace.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let d = driver.clone();
+        let w = ws.clone();
+        handles.push(tokio::spawn(async move { d.mount_workspace(&w).await }));
+    }
+    for handle in handles {
+        handle.await.unwrap().unwrap();
+    }
+
+    // Active watcher must still be alive and receive subsequent blob events.
+    let blob_id = BlobId::new("blob_coexisting_stub").unwrap();
+    let addr = BlobAddress::new(ws.clone(), blob_id.clone());
+    let ws_dir = driver.workspace_dir(&ws).unwrap();
+    driver
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(b"hydrated-payload".to_vec()),
+            WriteCondition::if_not_exists(),
+        )
+        .await
+        .unwrap();
+    let evt = recv_matching_event(&mut watcher, |e| {
+        e.blob_id.as_ref() == Some(&blob_id) && e.state.is_synced()
+    })
+    .await
+    .unwrap();
+    assert_eq!(evt.workspace_id, ws);
+
+    // Simulate a transiently coexisting `.nextcloud` stub alongside the hydrated blob.
+    let vfs_stub = ws_dir.join(format!("{blob_id}{NEXTCLOUD_VFS_SUFFIX}"));
+    fs::write(&vfs_stub, b"stale-vfs-stub").unwrap();
+
+    driver.delete_blob(&addr, None).await.unwrap();
+    assert!(!vfs_stub.exists());
+    assert_eq!(driver.list_blobs(&ws).await.unwrap(), Vec::new());
+    let _ = driver.reconcile_workspace(&ws).unwrap();
+    assert_eq!(driver.list_blobs(&ws).await.unwrap(), Vec::new());
+}
+
+#[tokio::test]
+async fn aborted_part_transfer_clears_syncing_and_non_opaque_conflicts_surface_without_loss() {
+    let tmp = tempdir().unwrap();
+    let config = NextcloudSyncConfig::from_nextcloud_root(tmp.path())
+        .with_watch_interval(Duration::from_millis(20));
+    let driver = NextcloudSyncBackend::new(config).unwrap();
+    let ws = WorkspaceId::random();
+    driver.mount_workspace(&ws).await.unwrap();
+    let ws_dir = driver.workspace_dir(&ws).unwrap();
+    let mut watcher = driver.watch_sync_state(&ws).await.unwrap();
+
+    // 1. Aborted `.part` transfer: appears (Syncing) then disappears without creating target blob (Synced).
+    let aborted_id = BlobId::new("blob_aborted_download").unwrap();
+    let part_path = ws_dir.join("blob_aborted_download.part");
+    fs::write(&part_path, b"partial-bytes").unwrap();
+    let _ = recv_matching_event(&mut watcher, |e| {
+        e.blob_id.as_ref() == Some(&aborted_id) && e.state.is_syncing()
+    })
+    .await
+    .unwrap();
+
+    fs::remove_file(&part_path).unwrap();
+    let cleared_evt = recv_matching_event(&mut watcher, |e| {
+        e.blob_id.as_ref() == Some(&aborted_id) && e.state.is_synced() && e.version.is_none()
+    })
+    .await
+    .unwrap();
+    assert_eq!(cleared_evt.workspace_id, ws);
+
+    // 2. Real-world non-alphanumeric Nextcloud conflict filenames (spaces, parens, dots) still
+    // surface `SyncState::Conflict` on the target opaque BlobId and recover when removed.
+    let orig_id = BlobId::new("blob_target_88").unwrap();
+    let orig_addr = BlobAddress::new(ws.clone(), orig_id.clone());
+    driver
+        .put_blob_atomic(
+            &orig_addr,
+            BlobStream::from_bytes(b"canonical-blob".to_vec()),
+            WriteCondition::if_not_exists(),
+        )
+        .await
+        .unwrap();
+    let _ = recv_matching_event(&mut watcher, |e| {
+        e.blob_id.as_ref() == Some(&orig_id) && e.state.is_synced()
+    })
+    .await
+    .unwrap();
+
+    let non_opaque_conflict = ws_dir.join("blob_target_88_conflict-20261203-alice.smith (2)");
+    fs::write(&non_opaque_conflict, b"divergent-copy").unwrap();
+    let conflict_evt = recv_matching_event(&mut watcher, |e| {
+        e.blob_id.as_ref() == Some(&orig_id) && e.state.is_conflict()
+    })
+    .await
+    .unwrap();
+    assert_eq!(conflict_evt.workspace_id, ws);
+
+    fs::remove_file(&non_opaque_conflict).unwrap();
+    let resolved_evt = recv_matching_event(&mut watcher, |e| {
+        e.blob_id.as_ref() == Some(&orig_id) && e.state.is_synced()
+    })
+    .await
+    .unwrap();
+    assert_eq!(resolved_evt.workspace_id, ws);
+}
+
+#[tokio::test]
+async fn concurrent_puts_and_reconcile_emit_no_phantom_deletions_or_regressions() {
+    let tmp = tempdir().unwrap();
+    let config = NextcloudSyncConfig::from_nextcloud_root(tmp.path())
+        .with_watch_interval(Duration::from_millis(5));
+    let driver = NextcloudSyncBackend::new(config).unwrap();
+    let ws = WorkspaceId::random();
+    driver.mount_workspace(&ws).await.unwrap();
+    let mut watcher = driver.watch_sync_state(&ws).await.unwrap();
+
+    let blob_id = BlobId::new("blob_serialized_snapshot").unwrap();
+    let addr = BlobAddress::new(ws.clone(), blob_id.clone());
+
+    let reconciler_driver = driver.clone();
+    let reconciler_ws = ws.clone();
+    let reconciler = tokio::spawn(async move {
+        for _ in 0..40 {
+            let _ = reconciler_driver.reconcile_workspace(&reconciler_ws);
+            tokio::task::yield_now().await;
+        }
+    });
+
+    for rev in 0_u32..15 {
+        let payload = format!("revision-{rev:04}-payload").into_bytes();
+        driver
+            .put_blob_atomic(
+                &addr,
+                BlobStream::from_bytes(payload),
+                WriteCondition::any(),
+            )
+            .await
+            .unwrap();
+    }
+    reconciler.await.unwrap();
+
+    // Drain all queued events and confirm zero phantom deletions (`Synced, version: None`) occurred.
+    while let Some(evt_res) = watcher.try_next_event() {
+        let evt = evt_res.unwrap();
+        if evt.blob_id.as_ref() == Some(&blob_id) && evt.state.is_synced() {
+            assert!(
+                evt.version.is_some(),
+                "unexpected phantom deletion event during concurrent put + reconcile: {evt:?}"
+            );
+        }
+    }
 }

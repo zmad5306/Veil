@@ -17,15 +17,24 @@
 //! Only explicit [`StorageBackend::get_blob`] calls open and stream a blob (or
 //! invoke the optional [`NextcloudWebDavHook`] for on-demand remote fetch).
 //!
+//! # Async Executor Hygiene
+//! When called inside a Tokio runtime, blocking filesystem operations (including
+//! potentially slow OS-native VFS hydration on `File::open` / `File::read`) are
+//! offloaded via `tokio::task::spawn_blocking` so async worker threads and UI
+//! executors are never starved. When called on a minimal non-Tokio executor,
+//! operations gracefully fall back to inline `std::fs` execution.
+//!
 //! # Atomic Encrypted Writes
 //! [`StorageBackend::put_blob_atomic`] streams opaque ciphertext bytes directly
 //! into a hidden owner-only temporary staging file (`.veil-tmp-<blob-id>-<uuid>`)
 //! inside the target workspace directory, flushes to storage (`sync_all`), closes
-//! the descriptor, and atomically renames it over `<blob-id>`. Any mid-stream
-//! failure or optimistic concurrency mismatch deletes the staging file via an
-//! RAII guard so Nextcloud sync daemons never observe partial ciphertext or
-//! plaintext files on disk.
+//! the descriptor, re-verifies mount ownership and optimistic concurrency under
+//! the per-workspace lock, and atomically renames it over `<blob-id>`. Any
+//! mid-stream failure, unmount race, or concurrency mismatch deletes the staging
+//! file via an RAII guard so Nextcloud sync daemons never observe partial
+//! ciphertext or plaintext files on disk.
 
+use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +63,9 @@ pub const NEXTCLOUD_VFS_SUFFIX: &str = ".nextcloud";
 
 /// Filename marker inserted by Nextcloud desktop clients when materializing conflict copies.
 pub const NEXTCLOUD_CONFLICT_MARKER: &str = "_conflict-";
+
+/// Legacy Nextcloud conflict filename marker (matched case-insensitively).
+const LEGACY_CONFLICT_MARKER: &str = "conflicted copy";
 
 /// Hidden filename prefix used for Veil's atomic encrypted staging files inside a workspace dir.
 const STAGING_FILE_PREFIX: &str = ".veil-tmp-";
@@ -103,8 +115,9 @@ impl NextcloudWebDavConfig {
 /// and metadata lookup (HLR §2, §4; Story #26).
 ///
 /// Attaching a [`NextcloudWebDavHook`] to [`NextcloudSyncBackend`] enables transparent
-/// on-demand hydration of dehydrated VFS placeholders (`*.nextcloud`) or uncached remote
-/// blobs during [`StorageBackend::get_blob`] without refactoring any callers.
+/// on-demand hydration of dehydrated VFS placeholders (`*.nextcloud` or Windows CFAPI
+/// offline/recall placeholders) or uncached remote blobs during [`StorageBackend::get_blob`]
+/// without refactoring any callers.
 pub trait NextcloudWebDavHook: Send + Sync {
     /// Fetches an opaque encrypted blob directly from Nextcloud `WebDAV`.
     fn fetch_blob<'a>(
@@ -250,12 +263,14 @@ struct TrackedBlob {
 struct ScannedWorkspace {
     blobs: BTreeMap<BlobId, TrackedBlob>,
     active_partials: BTreeSet<BlobId>,
+    non_opaque_conflicts: BTreeMap<BlobId, BTreeSet<String>>,
 }
 
 #[derive(Debug)]
 struct WorkspaceSnapshot {
     blobs: BTreeMap<BlobId, TrackedBlob>,
     active_conflicts: BTreeMap<BlobId, BTreeSet<BlobId>>,
+    non_opaque_conflicts: BTreeMap<BlobId, BTreeSet<String>>,
     active_partials: BTreeSet<BlobId>,
     sync_state: SyncState,
 }
@@ -265,9 +280,20 @@ impl WorkspaceSnapshot {
         Self {
             blobs: BTreeMap::new(),
             active_conflicts: BTreeMap::new(),
+            non_opaque_conflicts: BTreeMap::new(),
             active_partials: BTreeSet::new(),
             sync_state: SyncState::Synced,
         }
+    }
+
+    fn has_any_conflict_for(&self, orig_id: &BlobId) -> bool {
+        self.active_conflicts
+            .get(orig_id)
+            .is_some_and(|set| !set.is_empty())
+            || self
+                .non_opaque_conflicts
+                .get(orig_id)
+                .is_some_and(|set| !set.is_empty())
     }
 }
 
@@ -478,9 +504,9 @@ impl NextcloudSyncBackend {
         Ok(mounted.blob_path(&address.blob_id))
     }
 
-    /// Returns metadata for all active Nextcloud conflict copies (`*_conflict-*`) currently
-    /// present in `workspace_id` paired with their target original [`BlobId`], strictly using
-    /// directory metadata without opening any files.
+    /// Returns metadata for all active opaque Nextcloud conflict copies (`*_conflict-*`)
+    /// currently present in `workspace_id` paired with their target original [`BlobId`],
+    /// strictly using directory metadata without opening any files.
     pub fn list_conflicts(
         &self,
         workspace_id: &WorkspaceId,
@@ -518,8 +544,9 @@ impl NextcloudSyncBackend {
                 .workspaces
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = guard.get(&workspace_id)
-                && existing.dir == dir
+            if guard
+                .get(&workspace_id)
+                .is_some_and(|existing| existing.dir == dir)
             {
                 return Ok(());
             }
@@ -561,6 +588,7 @@ impl NextcloudSyncBackend {
             initial_snapshot.blobs.insert(blob_id, entry);
         }
         initial_snapshot.active_partials = initial_scan.active_partials;
+        initial_snapshot.non_opaque_conflicts = initial_scan.non_opaque_conflicts;
 
         let mounted = Arc::new(MountedWorkspace {
             workspace_id: workspace_id.clone(),
@@ -573,14 +601,30 @@ impl NextcloudSyncBackend {
             ),
         });
 
-        let replaced = self
-            .inner
-            .workspaces
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(workspace_id, mounted);
+        // Re-check idempotency under the write lock so concurrent `mount_workspace` calls
+        // for the same folder never overwrite and close an already-active watcher.
+        let replaced = {
+            let mut guard = self
+                .inner
+                .workspaces
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard
+                .get(&workspace_id)
+                .is_some_and(|existing| existing.dir == mounted.dir)
+            {
+                return Ok(());
+            }
+            guard.insert(workspace_id, mounted)
+        };
 
         if let Some(old) = replaced {
+            // Drain any in-flight write on the replaced mount before closing its watchers.
+            let write_drain = old
+                .write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(write_drain);
             wake_all(old.broker.close_locked());
         }
 
@@ -597,6 +641,12 @@ impl NextcloudSyncBackend {
             .remove(workspace_id);
 
         if let Some(mounted) = removed {
+            // Linearize unmount with any in-flight commit/delete holding `write_lock`.
+            let write_drain = mounted
+                .write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(write_drain);
             wake_all(mounted.broker.close_locked());
             self.inner.watcher_control.nudge();
         }
@@ -624,14 +674,23 @@ impl NextcloudSyncBackend {
     }
 }
 
+enum LocalGetOutcome {
+    Opened(BlobObject),
+    DelegateToWebDav,
+    DehydratedWithoutHook,
+    NotFound,
+}
+
 impl StorageBackend for NextcloudSyncBackend {
     fn mount_workspace<'a>(
         &'a self,
         workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
+            let this = self.clone();
+            let ws_id = workspace_id.clone();
             let dir = self.inner.config.resolve_workspace_dir(workspace_id);
-            self.mount_workspace_dir(workspace_id.clone(), dir)
+            run_blocking(move || this.mount_workspace_dir(ws_id, dir)).await?
         })
     }
 
@@ -640,7 +699,12 @@ impl StorageBackend for NextcloudSyncBackend {
         workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
-            self.unmount_workspace_inner(workspace_id);
+            let this = self.clone();
+            let ws_id = workspace_id.clone();
+            run_blocking(move || {
+                this.unmount_workspace_inner(&ws_id);
+            })
+            .await?;
             Ok(())
         })
     }
@@ -676,59 +740,34 @@ impl StorageBackend for NextcloudSyncBackend {
     ) -> BoxFuture<'a, Result<BlobObject, StorageError>> {
         Box::pin(async move {
             let mounted = self.get_mounted(&address.workspace_id)?;
-            ensure_workspace_dir_online(&mounted)?;
+            let hook = self.current_webdav_hook();
+            let has_hook = hook.is_some();
+            let chunk_size = self.inner.config.read_chunk_size.max(1);
+            let addr_owned = address.clone();
 
-            let target_path = mounted.blob_path(&address.blob_id);
-            let vfs_path = mounted.vfs_placeholder_path(&address.blob_id);
+            let outcome = run_blocking(move || {
+                open_local_blob_or_classify(&mounted, &addr_owned, chunk_size, has_hook)
+            })
+            .await??;
 
-            match fs::symlink_metadata(&target_path) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(StorageError::Io(format!(
-                            "refusing to read non-regular blob path `{}`",
-                            target_path.display()
-                        )));
-                    }
-                    // Explicit `get_blob` is the ONLY path permitted to open/hydrate a file.
-                    let file = File::open(&target_path).map_err(|err| {
-                        StorageError::Io(format!("failed to open opaque blob `{address}`: {err}"))
-                    })?;
-                    let opened_meta = file.metadata().unwrap_or(meta);
-                    let blob_meta = build_blob_metadata(
-                        &address.workspace_id,
-                        &address.blob_id,
-                        &opened_meta,
-                        BlobHydrationState::Hydrated,
-                    );
-                    let stream = BlobStream::from_stream(FileChunkStream {
-                        file,
-                        chunk_size: self.inner.config.read_chunk_size.max(1),
-                        eof: false,
-                    });
-                    Ok(BlobObject::new(blob_meta, stream))
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    let has_vfs_placeholder = fs::symlink_metadata(&vfs_path)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-
-                    if let Some(hook) = self.current_webdav_hook() {
-                        return hook.fetch_blob(address).await;
-                    }
-
-                    if has_vfs_placeholder {
-                        return Err(StorageError::BackendUnavailable(format!(
-                            "opaque blob `{address}` is a dehydrated Nextcloud VFS placeholder (`{NEXTCLOUD_VFS_SUFFIX}`) and no WebDAV on-demand fetch hook is configured"
-                        )));
-                    }
-
-                    Err(StorageError::NotFound {
+            match outcome {
+                LocalGetOutcome::Opened(obj) => Ok(obj),
+                LocalGetOutcome::DelegateToWebDav => match hook {
+                    Some(webdav) => webdav.fetch_blob(address).await,
+                    None => Err(StorageError::NotFound {
                         workspace_id: address.workspace_id.as_str().to_owned(),
                         blob_id: address.blob_id.as_str().to_owned(),
-                    })
+                    }),
+                },
+                LocalGetOutcome::DehydratedWithoutHook => {
+                    Err(StorageError::BackendUnavailable(format!(
+                        "opaque blob `{address}` is a dehydrated Nextcloud VFS placeholder (`{NEXTCLOUD_VFS_SUFFIX}`) and no WebDAV on-demand fetch hook is configured"
+                    )))
                 }
-                Err(err) => Err(StorageError::Io(format!(
-                    "failed to stat opaque blob `{address}`: {err}"
-                ))),
+                LocalGetOutcome::NotFound => Err(StorageError::NotFound {
+                    workspace_id: address.workspace_id.as_str().to_owned(),
+                    blob_id: address.blob_id.as_str().to_owned(),
+                }),
             }
         })
     }
@@ -741,27 +780,21 @@ impl StorageBackend for NextcloudSyncBackend {
     ) -> BoxFuture<'a, Result<BlobMetadata, StorageError>> {
         Box::pin(async move {
             let mounted = self.get_mounted(&address.workspace_id)?;
-            ensure_workspace_dir_online(&mounted)?;
 
-            // Fast-fail optimistic concurrency check before streaming ciphertext to staging.
+            // Fast-fail online & optimistic concurrency check before streaming ciphertext.
             {
-                let _guard = mounted
-                    .write_lock
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let existing = read_current_blob_version(&mounted, &address.blob_id)?;
-                if let Err(conflict_err) =
-                    verify_write_condition(address, existing.as_ref(), &condition)
-                {
-                    let wakers =
-                        publish_write_conflict(&mounted, &address.blob_id, &condition, existing);
-                    wake_all(wakers);
-                    return Err(conflict_err);
-                }
+                let mounted_check = Arc::clone(&mounted);
+                let addr_check = address.clone();
+                let cond_check = condition.clone();
+                let check_res = run_blocking(move || {
+                    fast_check_put_precondition(&mounted_check, &addr_check, &cond_check)
+                })
+                .await?;
+                let (pre_result, wakers) = check_res;
+                wake_all(wakers);
+                pre_result?;
             }
 
-            // Stream ciphertext directly into a hidden owner-only staging file INSIDE the
-            // target workspace directory so the final rename is atomic on the same mount.
             let staging_name = format!(
                 "{STAGING_FILE_PREFIX}{}-{}",
                 address.blob_id.as_str(),
@@ -770,29 +803,39 @@ impl StorageBackend for NextcloudSyncBackend {
             let staging_path = mounted.dir.join(staging_name);
             let staging_guard = StagingFileGuard::new(staging_path.clone());
 
-            let mut file = create_staging_file(&staging_path)?;
+            let open_path = staging_path.clone();
+            let mut file = run_blocking(move || create_staging_file(&open_path)).await??;
+
             while let Some(chunk_res) = stream.next_chunk().await {
                 let chunk = chunk_res?;
-                file.write_all(&chunk).map_err(|err| {
-                    StorageError::Io(format!(
-                        "failed writing encrypted staging chunk for `{address}`: {err}"
-                    ))
-                })?;
+                let addr_label = address.relative_path();
+                file = run_blocking(move || {
+                    file.write_all(&chunk).map_err(|err| {
+                        StorageError::Io(format!(
+                            "failed writing encrypted staging chunk for `{addr_label}`: {err}"
+                        ))
+                    })?;
+                    Ok::<File, StorageError>(file)
+                })
+                .await??;
             }
-            file.sync_all().map_err(|err| {
-                StorageError::Io(format!(
-                    "failed flushing encrypted staging file for `{address}`: {err}"
-                ))
-            })?;
 
-            let (result, wakers) = commit_staged_blob(
-                &mounted,
-                address,
-                &staging_path,
-                staging_guard,
-                file,
-                &condition,
-            );
+            let inner_commit = Arc::clone(&self.inner);
+            let mounted_commit = Arc::clone(&mounted);
+            let addr_commit = address.clone();
+            let (result, wakers) = run_blocking(move || {
+                commit_staged_blob(
+                    &inner_commit,
+                    &mounted_commit,
+                    &addr_commit,
+                    &staging_path,
+                    staging_guard,
+                    file,
+                    &condition,
+                )
+            })
+            .await?;
+
             wake_all(wakers);
             result
         })
@@ -805,9 +848,18 @@ impl StorageBackend for NextcloudSyncBackend {
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             let mounted = self.get_mounted(&address.workspace_id)?;
-            ensure_workspace_dir_online(&mounted)?;
+            let inner = Arc::clone(&self.inner);
+            let addr_owned = address.clone();
+            let expected_owned = expected_version.cloned();
 
-            let (result, wakers) = delete_blob_locked(&mounted, address, expected_version);
+            let (result, wakers) = run_blocking(move || {
+                ensure_workspace_dir_online(&mounted).map_or_else(
+                    |err| (Err(err), Vec::new()),
+                    |()| delete_blob_locked(&inner, &mounted, &addr_owned, expected_owned.as_ref()),
+                )
+            })
+            .await?;
+
             wake_all(wakers);
             result
         })
@@ -819,16 +871,18 @@ impl StorageBackend for NextcloudSyncBackend {
     ) -> BoxFuture<'a, Result<Vec<BlobMetadata>, StorageError>> {
         Box::pin(async move {
             let mounted = self.get_mounted(workspace_id)?;
-            ensure_workspace_dir_online(&mounted)?;
-
-            // Strictly inspects directory entries and `symlink_metadata` — never opens files,
-            // guaranteeing Nextcloud VFS placeholders remain dehydrated.
-            let scanned = scan_workspace_dir_metadata(&mounted.workspace_id, &mounted.dir)?;
-            Ok(scanned
-                .blobs
-                .into_values()
-                .map(|entry| entry.metadata)
-                .collect())
+            run_blocking(move || {
+                ensure_workspace_dir_online(&mounted)?;
+                // Strictly inspects directory entries and `symlink_metadata` — never opens files,
+                // guaranteeing Nextcloud VFS placeholders remain dehydrated.
+                let scanned = scan_workspace_dir_metadata(&mounted.workspace_id, &mounted.dir)?;
+                Ok(scanned
+                    .blobs
+                    .into_values()
+                    .map(|entry| entry.metadata)
+                    .collect())
+            })
+            .await?
         })
     }
 
@@ -840,6 +894,22 @@ impl StorageBackend for NextcloudSyncBackend {
             let mounted = self.get_mounted(workspace_id)?;
             Ok(mounted.broker.subscribe())
         })
+    }
+}
+
+/// Offloads blocking filesystem operations onto Tokio's blocking thread pool when a Tokio
+/// runtime is active, falling back gracefully to inline execution on non-Tokio executors.
+async fn run_blocking<F, T>(f: F) -> Result<T, StorageError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(f).await.map_err(|err| {
+            StorageError::BackendUnavailable(format!("blocking storage I/O task failed: {err}"))
+        })
+    } else {
+        Ok(f())
     }
 }
 
@@ -867,43 +937,204 @@ impl Drop for StagingFileGuard {
     }
 }
 
+enum FileReadState {
+    Idle(Option<File>),
+    Reading(tokio::task::JoinHandle<(File, io::Result<Vec<u8>>)>),
+    Done,
+}
+
 /// Chunked streaming reader over an explicitly opened opaque blob file.
+///
+/// Offloads each `File::read` call to `tokio::task::spawn_blocking` when polled on a
+/// Tokio runtime so OS-native VFS hydration never blocks async executor threads.
 struct FileChunkStream {
-    file: File,
+    state: FileReadState,
     chunk_size: usize,
-    eof: bool,
+}
+
+impl FileChunkStream {
+    const fn new(file: File, chunk_size: usize) -> Self {
+        Self {
+            state: FileReadState::Idle(Some(file)),
+            chunk_size,
+        }
+    }
+}
+
+fn read_single_chunk(file: &mut File, chunk_size: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; chunk_size];
+    loop {
+        match file.read(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 impl AsyncByteStream for FileChunkStream {
     fn poll_next_chunk(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Vec<u8>, StorageError>>> {
-        if self.eof {
-            return Poll::Ready(None);
-        }
-
-        let mut buf = vec![0u8; self.chunk_size];
+        let chunk_size = self.chunk_size;
         loop {
-            match self.file.read(&mut buf) {
-                Ok(0) => {
-                    self.eof = true;
-                    return Poll::Ready(None);
+            match &mut self.state {
+                FileReadState::Done => return Poll::Ready(None),
+                FileReadState::Idle(slot) => {
+                    let Some(mut file) = slot.take() else {
+                        self.state = FileReadState::Done;
+                        return Poll::Ready(None);
+                    };
+
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let join = handle.spawn_blocking(move || {
+                            let res = read_single_chunk(&mut file, chunk_size);
+                            (file, res)
+                        });
+                        self.state = FileReadState::Reading(join);
+                    } else {
+                        match read_single_chunk(&mut file, chunk_size) {
+                            Ok(buf) if buf.is_empty() => {
+                                self.state = FileReadState::Done;
+                                return Poll::Ready(None);
+                            }
+                            Ok(buf) => {
+                                self.state = FileReadState::Idle(Some(file));
+                                return Poll::Ready(Some(Ok(buf)));
+                            }
+                            Err(err) => {
+                                self.state = FileReadState::Done;
+                                return Poll::Ready(Some(Err(StorageError::StreamError(format!(
+                                    "failed reading opaque blob chunk: {err}"
+                                )))));
+                            }
+                        }
+                    }
                 }
-                Ok(n) => {
-                    buf.truncate(n);
-                    return Poll::Ready(Some(Ok(buf)));
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => {
-                    self.eof = true;
-                    return Poll::Ready(Some(Err(StorageError::StreamError(format!(
-                        "failed reading opaque blob chunk: {err}"
-                    )))));
-                }
+                FileReadState::Reading(join) => match Pin::new(join).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok((file, Ok(buf)))) => {
+                        if buf.is_empty() {
+                            self.state = FileReadState::Done;
+                            return Poll::Ready(None);
+                        }
+                        self.state = FileReadState::Idle(Some(file));
+                        return Poll::Ready(Some(Ok(buf)));
+                    }
+                    Poll::Ready(Ok((_, Err(err)))) => {
+                        self.state = FileReadState::Done;
+                        return Poll::Ready(Some(Err(StorageError::StreamError(format!(
+                            "failed reading opaque blob chunk: {err}"
+                        )))));
+                    }
+                    Poll::Ready(Err(join_err)) => {
+                        self.state = FileReadState::Done;
+                        return Poll::Ready(Some(Err(StorageError::StreamError(format!(
+                            "blocking blob read task failed: {join_err}"
+                        )))));
+                    }
+                },
             }
         }
     }
+}
+
+fn open_local_blob_or_classify(
+    mounted: &MountedWorkspace,
+    address: &BlobAddress,
+    chunk_size: usize,
+    has_webdav_hook: bool,
+) -> Result<LocalGetOutcome, StorageError> {
+    ensure_workspace_dir_online(mounted)?;
+
+    let target_path = mounted.blob_path(&address.blob_id);
+    let vfs_path = mounted.vfs_placeholder_path(&address.blob_id);
+
+    match fs::symlink_metadata(&target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(StorageError::Io(format!(
+                    "refusing to read non-regular blob path `{}`",
+                    target_path.display()
+                )));
+            }
+            // On Windows CFAPI VFS, dehydrated placeholders live at `<blob_id>` with
+            // OFFLINE/RECALL attributes. Prefer an attached WebDAV hook over forcing
+            // OS-level disk hydration when one is configured.
+            if detect_os_vfs_hydration(&meta).is_dehydrated() && has_webdav_hook {
+                return Ok(LocalGetOutcome::DelegateToWebDav);
+            }
+
+            // Explicit `get_blob` is the ONLY path permitted to open/hydrate a file.
+            let file = File::open(&target_path).map_err(|err| {
+                StorageError::Io(format!("failed to open opaque blob `{address}`: {err}"))
+            })?;
+            let opened_meta = file.metadata().unwrap_or(meta);
+            let blob_meta = build_blob_metadata(
+                &address.workspace_id,
+                &address.blob_id,
+                &opened_meta,
+                BlobHydrationState::Hydrated,
+            );
+            let stream = BlobStream::from_stream(FileChunkStream::new(file, chunk_size));
+            Ok(LocalGetOutcome::Opened(BlobObject::new(blob_meta, stream)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let has_vfs_placeholder = fs::symlink_metadata(&vfs_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+
+            if has_webdav_hook {
+                return Ok(LocalGetOutcome::DelegateToWebDav);
+            }
+            if has_vfs_placeholder {
+                return Ok(LocalGetOutcome::DehydratedWithoutHook);
+            }
+            Ok(LocalGetOutcome::NotFound)
+        }
+        Err(err) => Err(StorageError::Io(format!(
+            "failed to stat opaque blob `{address}`: {err}"
+        ))),
+    }
+}
+
+fn fast_check_put_precondition(
+    mounted: &MountedWorkspace,
+    address: &BlobAddress,
+    condition: &WriteCondition,
+) -> (Result<(), StorageError>, Vec<Waker>) {
+    if let Err(err) = ensure_workspace_dir_online(mounted) {
+        return (Err(err), Vec::new());
+    }
+    let _guard = mounted
+        .write_lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let existing = match read_current_blob_version(mounted, &address.blob_id) {
+        Ok(ver) => ver,
+        Err(err) => return (Err(err), Vec::new()),
+    };
+    if let Err(conflict_err) = verify_write_condition(address, existing.as_ref(), condition) {
+        let wakers = publish_write_conflict(mounted, &address.blob_id, condition, existing);
+        return (Err(conflict_err), wakers);
+    }
+    (Ok(()), Vec::new())
+}
+
+fn is_current_mount(
+    inner: &NextcloudInner,
+    workspace_id: &WorkspaceId,
+    mounted: &Arc<MountedWorkspace>,
+) -> bool {
+    inner
+        .workspaces
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(workspace_id)
+        .is_some_and(|current| Arc::ptr_eq(current, mounted))
 }
 
 fn run_metadata_watch_loop(
@@ -1071,31 +1302,25 @@ fn scan_workspace_dir_metadata(
 
     let mut blobs: BTreeMap<BlobId, TrackedBlob> = BTreeMap::new();
     let mut active_partials: BTreeSet<BlobId> = BTreeSet::new();
+    let mut non_opaque_conflicts: BTreeMap<BlobId, BTreeSet<String>> = BTreeMap::new();
 
     for entry_res in read_dir {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                return Err(StorageError::Io(format!(
-                    "failed iterating workspace directory `{}`: {err}",
-                    dir.display()
-                )));
-            }
-        };
+        let entry = entry_res.map_err(|err| {
+            StorageError::Io(format!(
+                "failed iterating workspace directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
 
         let file_name_os = entry.file_name();
         let Some(file_name) = file_name_os.to_str() else {
             continue;
         };
 
-        // Detect Nextcloud `.part` partial transfer files for transient `Syncing` events,
-        // without exposing them in `list_blobs`.
         if let Some(partial_target) = extract_partial_transfer_blob_id(file_name) {
             active_partials.insert(partial_target);
             continue;
         }
-
-        // Ignore Veil staging files, Nextcloud hidden metadata/journal DBs, and temp suffixes.
         if should_ignore_entry_name(file_name) {
             continue;
         }
@@ -1114,6 +1339,12 @@ fn scan_workspace_dir_metadata(
         };
 
         let Ok(blob_id) = BlobId::new(stem) else {
+            record_non_opaque_conflict_if_applicable(
+                workspace_id,
+                file_name,
+                stem,
+                &mut non_opaque_conflicts,
+            );
             continue;
         };
 
@@ -1127,8 +1358,6 @@ fn scan_workspace_dir_metadata(
         let is_conflict_copy =
             parse_nextcloud_conflict_filename(file_name).map(|(orig_id, _)| orig_id);
 
-        // If both hydrated `<blob_id>` and dehydrated `<blob_id>.nextcloud` transiently coexist,
-        // prefer the hydrated file.
         if let Some(existing) = blobs.get(&blob_id)
             && !existing.metadata.is_dehydrated()
             && hydration.is_dehydrated()
@@ -1148,26 +1377,94 @@ fn scan_workspace_dir_metadata(
     Ok(ScannedWorkspace {
         blobs,
         active_partials,
+        non_opaque_conflicts,
     })
 }
 
+fn record_non_opaque_conflict_if_applicable(
+    workspace_id: &WorkspaceId,
+    file_name: &str,
+    stem: &str,
+    non_opaque_conflicts: &mut BTreeMap<BlobId, BTreeSet<String>>,
+) {
+    let lower = stem.to_ascii_lowercase();
+    let is_conflict_like =
+        stem.contains(NEXTCLOUD_CONFLICT_MARKER) || lower.contains(LEGACY_CONFLICT_MARKER);
+    if !is_conflict_like {
+        return;
+    }
+
+    tracing::warn!(
+        workspace_id = %workspace_id,
+        file_name = %file_name,
+        "Nextcloud conflict filename is not a valid opaque BlobId; surfacing conflict on target blob"
+    );
+
+    let orig_prefix = stem
+        .find(NEXTCLOUD_CONFLICT_MARKER)
+        .map(|idx| &stem[..idx])
+        .or_else(|| {
+            lower
+                .find(LEGACY_CONFLICT_MARKER)
+                .map(|idx| stem[..idx].trim_end_matches([' ', '(', '_']))
+        });
+
+    if let Some(orig_raw) = orig_prefix
+        && let Ok(orig_id) = BlobId::new(orig_raw)
+    {
+        non_opaque_conflicts
+            .entry(orig_id)
+            .or_default()
+            .insert(file_name.to_owned());
+    }
+}
+
 fn commit_staged_blob(
-    mounted: &MountedWorkspace,
+    inner: &NextcloudInner,
+    mounted: &Arc<MountedWorkspace>,
     address: &BlobAddress,
     staging_path: &Path,
     mut staging_guard: StagingFileGuard,
     file: File,
     condition: &WriteCondition,
 ) -> (Result<BlobMetadata, StorageError>, Vec<Waker>) {
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        drop(staging_guard);
+        return (
+            Err(StorageError::Io(format!(
+                "failed flushing encrypted staging file for `{address}`: {err}"
+            ))),
+            Vec::new(),
+        );
+    }
+
     let mut wakers_to_notify = Vec::new();
     let _write_guard = mounted
         .write_lock
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
 
+    // Re-verify the workspace is still mounted at the exact same mount instance after
+    // streaming completed; abort cleanly without renaming into an unmounted folder.
+    if !is_current_mount(inner, &address.workspace_id, mounted) {
+        drop(file);
+        drop(staging_guard);
+        return (
+            Err(StorageError::WorkspaceNotMounted(
+                address.workspace_id.as_str().to_owned(),
+            )),
+            wakers_to_notify,
+        );
+    }
+
     let existing = match read_current_blob_version(mounted, &address.blob_id) {
         Ok(ver) => ver,
-        Err(err) => return (Err(err), wakers_to_notify),
+        Err(err) => {
+            drop(file);
+            drop(staging_guard);
+            return (Err(err), wakers_to_notify);
+        }
     };
     if let Err(conflict_err) = verify_write_condition(address, existing.as_ref(), condition) {
         drop(file);
@@ -1177,32 +1474,13 @@ fn commit_staged_blob(
         return (Err(conflict_err), wakers_to_notify);
     }
 
-    // Ensure metadata-derived VersionToken strictly advances even on coarse-mtime
-    // filesystems (e.g. Windows NTFS / HFS+) when replacing with identical size.
-    if let Some(ref prev_ver) = existing
-        && let Ok(stage_meta) = file.metadata()
-        && &version_token_from_metadata(&stage_meta, BlobHydrationState::Hydrated) == prev_ver
-    {
-        let bumped =
-            stage_meta.modified().unwrap_or_else(|_| SystemTime::now()) + Duration::from_millis(2);
-        let _ = file.set_modified(bumped);
-        let _ = file.sync_all();
-    }
-
+    bump_mtime_if_version_collides(&file, existing.as_ref());
     // Close the file descriptor before atomic rename (required on Windows).
     drop(file);
 
-    let (_, w1) = mounted.broker.publish_locked(
-        Some(address.blob_id.clone()),
-        SyncState::Syncing,
-        existing,
-        None,
-        now_epoch_ms(),
-    );
-    wakers_to_notify.extend(w1);
-
     let target_path = mounted.blob_path(&address.blob_id);
     if let Err(err) = fs::rename(staging_path, &target_path) {
+        drop(staging_guard);
         return (
             Err(StorageError::Io(format!(
                 "atomic rename failed for `{address}`: {err}"
@@ -1238,6 +1516,16 @@ fn commit_staged_blob(
 
     record_published_blob_in_snapshot(mounted, &address.blob_id, &blob_meta);
 
+    // Emit Syncing -> Synced only after atomic rename succeeds so failed renames never
+    // leave subscribers stuck in Syncing.
+    let ts = now_epoch_ms();
+    let (_, w1) = mounted.broker.publish_locked(
+        Some(address.blob_id.clone()),
+        SyncState::Syncing,
+        existing,
+        None,
+        ts,
+    );
     let (_, w2) = mounted.broker.publish_locked(
         Some(address.blob_id.clone()),
         SyncState::Synced,
@@ -1245,8 +1533,21 @@ fn commit_staged_blob(
         None,
         now_epoch_ms(),
     );
+    wakers_to_notify.extend(w1);
     wakers_to_notify.extend(w2);
     (Ok(blob_meta), wakers_to_notify)
+}
+
+fn bump_mtime_if_version_collides(file: &File, existing: Option<&VersionToken>) {
+    if let Some(prev_ver) = existing
+        && let Ok(stage_meta) = file.metadata()
+        && &version_token_from_metadata(&stage_meta, BlobHydrationState::Hydrated) == prev_ver
+    {
+        let bumped =
+            stage_meta.modified().unwrap_or_else(|_| SystemTime::now()) + Duration::from_millis(2);
+        let _ = file.set_modified(bumped);
+        let _ = file.sync_all();
+    }
 }
 
 fn record_published_blob_in_snapshot(
@@ -1312,7 +1613,8 @@ fn resolve_deletable_blob_path(
 }
 
 fn delete_blob_locked(
-    mounted: &MountedWorkspace,
+    inner: &NextcloudInner,
+    mounted: &Arc<MountedWorkspace>,
     address: &BlobAddress,
     expected_version: Option<&VersionToken>,
 ) -> (Result<(), StorageError>, Vec<Waker>) {
@@ -1321,6 +1623,15 @@ fn delete_blob_locked(
         .write_lock
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+
+    if !is_current_mount(inner, &address.workspace_id, mounted) {
+        return (
+            Err(StorageError::WorkspaceNotMounted(
+                address.workspace_id.as_str().to_owned(),
+            )),
+            wakers_to_notify,
+        );
+    }
 
     let (remove_path, current_version) = match resolve_deletable_blob_path(mounted, address) {
         Ok(found) => found,
@@ -1350,15 +1661,6 @@ fn delete_blob_locked(
         );
     }
 
-    let (_, w1) = mounted.broker.publish_locked(
-        Some(address.blob_id.clone()),
-        SyncState::Syncing,
-        Some(current_version),
-        None,
-        now_epoch_ms(),
-    );
-    wakers_to_notify.extend(w1);
-
     if let Err(err) = fs::remove_file(&remove_path) {
         return (
             Err(StorageError::Io(format!(
@@ -1367,10 +1669,26 @@ fn delete_blob_locked(
             wakers_to_notify,
         );
     }
+
+    // Also remove any transiently coexisting `.nextcloud` placeholder so the deleted blob
+    // cannot be resurrected by the next watcher scan.
+    let vfs_placeholder = mounted.vfs_placeholder_path(&address.blob_id);
+    if remove_path != vfs_placeholder && fs::symlink_metadata(&vfs_placeholder).is_ok() {
+        let _ = fs::remove_file(&vfs_placeholder);
+    }
     sync_parent_dir_best_effort(&mounted.dir);
 
     let resolved_orig = remove_blob_from_snapshot(mounted, &address.blob_id);
 
+    // Emit Syncing -> Synced only after removal succeeds so failed deletes never leave
+    // subscribers stuck in Syncing.
+    let (_, w1) = mounted.broker.publish_locked(
+        Some(address.blob_id.clone()),
+        SyncState::Syncing,
+        Some(current_version),
+        None,
+        now_epoch_ms(),
+    );
     let (_, w2) = mounted.broker.publish_locked(
         Some(address.blob_id.clone()),
         SyncState::Synced,
@@ -1378,6 +1696,7 @@ fn delete_blob_locked(
         None,
         now_epoch_ms(),
     );
+    wakers_to_notify.extend(w1);
     wakers_to_notify.extend(w2);
 
     if let Some((orig_id, orig_ver)) = resolved_orig {
@@ -1407,17 +1726,18 @@ fn remove_blob_from_snapshot(
         .remove(blob_id)
         .and_then(|entry| entry.is_conflict_copy)?;
 
-    let cleared = snap.active_conflicts.get_mut(&orig_id).is_some_and(|set| {
+    if let Some(set) = snap.active_conflicts.get_mut(&orig_id) {
         set.remove(blob_id);
-        set.is_empty()
-    });
-    if cleared {
-        snap.active_conflicts.remove(&orig_id);
+        if set.is_empty() {
+            snap.active_conflicts.remove(&orig_id);
+        }
+    }
+    if snap.has_any_conflict_for(&orig_id) {
+        None
+    } else {
         snap.blobs
             .get(&orig_id)
             .map(|orig| (orig_id, Some(orig.metadata.version.clone())))
-    } else {
-        None
     }
 }
 
@@ -1521,108 +1841,140 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn transition_workspace_posture(
+fn transition_workspace_posture_locked(
     mounted: &MountedWorkspace,
     new_state: SyncState,
-) -> Vec<SyncEvent> {
+) -> (Vec<SyncEvent>, Vec<Waker>) {
     let mut emitted = Vec::new();
     let mut wakers = Vec::new();
-    {
-        let mut snap = mounted
-            .snapshot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if snap.sync_state != new_state {
-            snap.sync_state = new_state.clone();
-            let (evt, w) =
-                mounted
-                    .broker
-                    .publish_locked(None, new_state, None, None, now_epoch_ms());
-            emitted.push(evt);
-            wakers.extend(w);
-        }
+    let mut snap = mounted
+        .snapshot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if snap.sync_state != new_state {
+        snap.sync_state = new_state.clone();
+        let (evt, w) = mounted
+            .broker
+            .publish_locked(None, new_state, None, None, now_epoch_ms());
+        emitted.push(evt);
+        wakers.extend(w);
     }
-    wake_all(wakers);
-    emitted
+    (emitted, wakers)
 }
 
 /// Reconciles a mounted workspace directory purely via metadata (`read_dir` + `symlink_metadata`),
-/// emitting normalized [`SyncEvent`]s for remote updates, `.part` transfers, deletions,
-/// conflicts, and offline/recovery transitions.
+/// serialized with `mounted.write_lock` (strict lock order `write_lock -> snapshot -> broker`)
+/// so local commits/deletes can never race with stale directory scans.
 fn reconcile_mounted_workspace(mounted: &MountedWorkspace) -> Vec<SyncEvent> {
-    let scanned = match scan_workspace_dir_metadata(&mounted.workspace_id, &mounted.dir) {
-        Ok(s) => s,
-        Err(StorageError::Offline(_)) => {
-            return transition_workspace_posture(mounted, SyncState::Offline);
-        }
-        Err(err) => {
-            tracing::warn!(
-                workspace_id = %mounted.workspace_id,
-                error = %err,
-                "Nextcloud workspace metadata scan failed"
-            );
-            return transition_workspace_posture(mounted, SyncState::Error(err.to_string()));
-        }
-    };
-
-    let mut emitted = Vec::new();
-    let mut wakers = Vec::new();
-    let ts = now_epoch_ms();
-
-    {
-        let mut snap = mounted
-            .snapshot
+    let (emitted, wakers) = {
+        let _write_guard = mounted
+            .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        if snap.sync_state != SyncState::Synced {
-            snap.sync_state = SyncState::Synced;
-            let (evt, w) = mounted
-                .broker
-                .publish_locked(None, SyncState::Synced, None, None, ts);
-            emitted.push(evt);
-            wakers.extend(w);
+        let scanned = match scan_workspace_dir_metadata(&mounted.workspace_id, &mounted.dir) {
+            Ok(s) => s,
+            Err(StorageError::Offline(_)) => {
+                return wake_and_return(transition_workspace_posture_locked(
+                    mounted,
+                    SyncState::Offline,
+                ));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %mounted.workspace_id,
+                    error = %err,
+                    "Nextcloud workspace metadata scan failed"
+                );
+                return wake_and_return(transition_workspace_posture_locked(
+                    mounted,
+                    SyncState::Error(err.to_string()),
+                ));
+            }
+        };
+
+        let mut emitted = Vec::new();
+        let mut wakers = Vec::new();
+        let ts = now_epoch_ms();
+
+        {
+            let mut snap = mounted
+                .snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+
+            if snap.sync_state != SyncState::Synced {
+                snap.sync_state = SyncState::Synced;
+                let (evt, w) =
+                    mounted
+                        .broker
+                        .publish_locked(None, SyncState::Synced, None, None, ts);
+                emitted.push(evt);
+                wakers.extend(w);
+            }
+
+            let changed_ids = reconcile_changed_blobs(
+                mounted,
+                &mut snap,
+                &scanned.blobs,
+                ts,
+                &mut emitted,
+                &mut wakers,
+            );
+            reconcile_partial_transfers(
+                mounted,
+                &mut snap,
+                scanned.active_partials,
+                &scanned.blobs,
+                &changed_ids,
+                ts,
+                &mut emitted,
+                &mut wakers,
+            );
+            reconcile_non_opaque_conflicts(
+                mounted,
+                &mut snap,
+                scanned.non_opaque_conflicts,
+                &scanned.blobs,
+                ts,
+                &mut emitted,
+                &mut wakers,
+            );
+            reconcile_removed_blobs(
+                mounted,
+                &mut snap,
+                &scanned.blobs,
+                ts,
+                &mut emitted,
+                &mut wakers,
+            );
+            snap.blobs = scanned.blobs;
         }
 
-        reconcile_partial_transfers(
-            mounted,
-            &mut snap,
-            scanned.active_partials,
-            ts,
-            &mut emitted,
-            &mut wakers,
-        );
-        reconcile_changed_blobs(
-            mounted,
-            &mut snap,
-            &scanned.blobs,
-            ts,
-            &mut emitted,
-            &mut wakers,
-        );
-        reconcile_removed_blobs(
-            mounted,
-            &mut snap,
-            &scanned.blobs,
-            ts,
-            &mut emitted,
-            &mut wakers,
-        );
-        snap.blobs = scanned.blobs;
-    }
+        (emitted, wakers)
+    };
 
     wake_all(wakers);
     emitted
 }
 
+fn wake_and_return((emitted, wakers): (Vec<SyncEvent>, Vec<Waker>)) -> Vec<SyncEvent> {
+    wake_all(wakers);
+    emitted
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reconcile_partial_transfers(
     mounted: &MountedWorkspace,
     snap: &mut WorkspaceSnapshot,
     active_partials: BTreeSet<BlobId>,
+    scanned_blobs: &BTreeMap<BlobId, TrackedBlob>,
+    changed_ids: &BTreeSet<BlobId>,
     ts: u64,
     emitted: &mut Vec<SyncEvent>,
     wakers: &mut Vec<Waker>,
 ) {
+    // Emit `Syncing` for newly observed `.part` transfers.
     for partial_id in &active_partials {
         if !snap.active_partials.contains(partial_id) {
             let (evt, w) = mounted.broker.publish_locked(
@@ -1636,6 +1988,26 @@ fn reconcile_partial_transfers(
             wakers.extend(w);
         }
     }
+
+    // Clear `Syncing` when a `.part` transfer disappears WITHOUT creating/modifying the blob
+    // (for example, an aborted or cancelled Nextcloud download).
+    for prev_partial in &snap.active_partials {
+        if !active_partials.contains(prev_partial) && !changed_ids.contains(prev_partial) {
+            let existing_ver = scanned_blobs
+                .get(prev_partial)
+                .map(|b| b.metadata.version.clone());
+            let (evt, w) = mounted.broker.publish_locked(
+                Some(prev_partial.clone()),
+                SyncState::Synced,
+                existing_ver,
+                None,
+                ts,
+            );
+            emitted.push(evt);
+            wakers.extend(w);
+        }
+    }
+
     snap.active_partials = active_partials;
 }
 
@@ -1646,7 +2018,8 @@ fn reconcile_changed_blobs(
     ts: u64,
     emitted: &mut Vec<SyncEvent>,
     wakers: &mut Vec<Waker>,
-) {
+) -> BTreeSet<BlobId> {
+    let mut changed_ids = BTreeSet::new();
     for (blob_id, current) in scanned_blobs {
         let changed = snap.blobs.get(blob_id).is_none_or(|prev| {
             prev.metadata.version != current.metadata.version
@@ -1655,6 +2028,7 @@ fn reconcile_changed_blobs(
         if !changed {
             continue;
         }
+        changed_ids.insert(blob_id.clone());
 
         if let Some(ref orig_id) = current.is_conflict_copy {
             snap.active_conflicts
@@ -1690,6 +2064,63 @@ fn reconcile_changed_blobs(
             wakers.extend(w);
         }
     }
+    changed_ids
+}
+
+fn reconcile_non_opaque_conflicts(
+    mounted: &MountedWorkspace,
+    snap: &mut WorkspaceSnapshot,
+    scanned_conflicts: BTreeMap<BlobId, BTreeSet<String>>,
+    scanned_blobs: &BTreeMap<BlobId, TrackedBlob>,
+    ts: u64,
+    emitted: &mut Vec<SyncEvent>,
+    wakers: &mut Vec<Waker>,
+) {
+    for (orig_id, names) in &scanned_conflicts {
+        let prev_names = snap.non_opaque_conflicts.get(orig_id);
+        let has_new = names
+            .iter()
+            .any(|name| prev_names.is_none_or(|prev| !prev.contains(name)));
+        if has_new {
+            let orig_version = scanned_blobs
+                .get(orig_id)
+                .map(|o| o.metadata.version.clone());
+            let detail = ConflictDetail::new(None, orig_version.clone());
+            let (evt, w) = mounted.broker.publish_locked(
+                Some(orig_id.clone()),
+                SyncState::Conflict,
+                orig_version,
+                Some(detail),
+                ts,
+            );
+            emitted.push(evt);
+            wakers.extend(w);
+        }
+    }
+
+    let cleared_targets: Vec<BlobId> = snap
+        .non_opaque_conflicts
+        .keys()
+        .filter(|orig_id| !scanned_conflicts.contains_key(*orig_id))
+        .cloned()
+        .collect();
+    snap.non_opaque_conflicts = scanned_conflicts;
+
+    for orig_id in cleared_targets {
+        if !snap.has_any_conflict_for(&orig_id)
+            && let Some(orig) = scanned_blobs.get(&orig_id)
+        {
+            let (evt, w) = mounted.broker.publish_locked(
+                Some(orig_id),
+                SyncState::Synced,
+                Some(orig.metadata.version.clone()),
+                None,
+                ts,
+            );
+            emitted.push(evt);
+            wakers.extend(w);
+        }
+    }
 }
 
 fn reconcile_removed_blobs(
@@ -1709,23 +2140,24 @@ fn reconcile_removed_blobs(
 
     for (removed_id, conflict_target) in removed_ids {
         if let Some(orig_id) = conflict_target {
-            let resolved_all = snap.active_conflicts.get_mut(&orig_id).is_some_and(|set| {
+            if let Some(set) = snap.active_conflicts.get_mut(&orig_id) {
                 set.remove(&removed_id);
-                set.is_empty()
-            });
-            if resolved_all {
-                snap.active_conflicts.remove(&orig_id);
-                if let Some(orig) = scanned_blobs.get(&orig_id) {
-                    let (evt, w) = mounted.broker.publish_locked(
-                        Some(orig_id),
-                        SyncState::Synced,
-                        Some(orig.metadata.version.clone()),
-                        None,
-                        ts,
-                    );
-                    emitted.push(evt);
-                    wakers.extend(w);
+                if set.is_empty() {
+                    snap.active_conflicts.remove(&orig_id);
                 }
+            }
+            if !snap.has_any_conflict_for(&orig_id)
+                && let Some(orig) = scanned_blobs.get(&orig_id)
+            {
+                let (evt, w) = mounted.broker.publish_locked(
+                    Some(orig_id),
+                    SyncState::Synced,
+                    Some(orig.metadata.version.clone()),
+                    None,
+                    ts,
+                );
+                emitted.push(evt);
+                wakers.extend(w);
             }
         } else {
             let (evt, w) =

@@ -11,12 +11,12 @@ authors.workspace = true
 [dependencies]
 # Storage drivers intentionally do NOT depend on `veil-crypto`, enforcing the
 # zero-knowledge blind-storage boundary at the crate graph level.
+tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

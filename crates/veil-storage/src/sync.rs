@@ -331,12 +331,6 @@ impl WorkspaceEventBroker {
         })
     }
 
-    /// Re-opens a closed broker (used when a previously unmounted workspace is re-mounted).
-    pub(crate) fn reopen(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.closed = false;
-    }
-
     /// Marks the broker closed and returns all registered wakers to notify immediately.
     pub(crate) fn close_locked(&self) -> Vec<Waker> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);

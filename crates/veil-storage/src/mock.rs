@@ -246,7 +246,6 @@ impl InMemoryBlobStore {
         let mut state = self.write_state_infallible();
         let offline = state.offline;
         let partition = state.ensure_partition_mut(&workspace_id);
-        partition.broker.reopen();
         if offline {
             partition.workspace_sync_state = SyncState::Offline;
         }
@@ -258,11 +257,18 @@ impl InMemoryBlobStore {
     pub fn unmount_workspace_sync(&self, workspace_id: &WorkspaceId) {
         let wakers = {
             let mut state = self.write_state_infallible();
+            let event_capacity = state.event_capacity;
             state.mounted.remove(workspace_id);
             state
                 .workspaces
-                .get(workspace_id)
-                .map(|part| part.broker.close_locked())
+                .get_mut(workspace_id)
+                .map(|part| {
+                    let old_broker = core::mem::replace(
+                        &mut part.broker,
+                        WorkspaceEventBroker::new(workspace_id.clone(), event_capacity),
+                    );
+                    old_broker.close_locked()
+                })
                 .unwrap_or_default()
         };
         wake_all(wakers);
@@ -674,7 +680,6 @@ impl StorageBackend for InMemoryBlobStore {
             }
             let offline = state.offline;
             let part = state.ensure_partition_mut(workspace_id);
-            part.broker.reopen();
             if offline {
                 part.workspace_sync_state = SyncState::Offline;
             }
@@ -693,11 +698,18 @@ impl StorageBackend for InMemoryBlobStore {
                 if let Some(fault) = state.take_fault() {
                     return Err(fault);
                 }
+                let event_capacity = state.event_capacity;
                 state.mounted.remove(workspace_id);
                 state
                     .workspaces
-                    .get(workspace_id)
-                    .map(|part| part.broker.close_locked())
+                    .get_mut(workspace_id)
+                    .map(|part| {
+                        let old_broker = core::mem::replace(
+                            &mut part.broker,
+                            WorkspaceEventBroker::new(workspace_id.clone(), event_capacity),
+                        );
+                        old_broker.close_locked()
+                    })
                     .unwrap_or_default()
             };
             wake_all(wakers);
@@ -1478,6 +1490,41 @@ mod tests {
             assert_eq!(evt.state, SyncState::Conflict);
             assert_eq!(store.blob_sync_state(&missing_addr), None);
             assert!(store.is_empty(&ws));
+        });
+    }
+
+    #[test]
+    fn unpolled_pre_unmount_watcher_never_resurrects_after_remount() {
+        block_on(async {
+            let ws = WorkspaceId::random();
+            let store = InMemoryBlobStore::with_mounted_workspaces([ws.clone()]);
+            let mut old_watcher = store.watch_sync_state(&ws).await.unwrap();
+
+            // Unmount and immediately remount WITHOUT polling `old_watcher` in between.
+            store.unmount_workspace(&ws).await.unwrap();
+            store.mount_workspace(&ws).await.unwrap();
+
+            let mut new_watcher = store.watch_sync_state(&ws).await.unwrap();
+            let addr = BlobAddress::new(ws.clone(), BlobId::new("post_remount_blob").unwrap());
+            store
+                .put_blob_atomic(
+                    &addr,
+                    BlobStream::from_bytes(b"post-remount".to_vec()),
+                    WriteCondition::IfNotExists,
+                )
+                .await
+                .unwrap();
+
+            // Pre-unmount watcher must still observe clean EOF (`None`), while post-remount receives events.
+            assert!(old_watcher.next_event().await.is_none());
+            assert_eq!(
+                new_watcher.next_event().await.unwrap().unwrap().state,
+                SyncState::Syncing
+            );
+            assert_eq!(
+                new_watcher.next_event().await.unwrap().unwrap().state,
+                SyncState::Synced
+            );
         });
     }
 }
