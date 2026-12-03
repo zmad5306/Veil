@@ -1,24 +1,35 @@
 //! Server liveness and readiness status primitives.
 
+use serde::{Deserialize, Serialize};
+
 /// Health summary reported by the Orchestration Server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthStatus {
     /// Service name identifier.
-    pub service: &'static str,
+    pub service: String,
     /// Crate version string.
-    pub version: &'static str,
+    pub version: String,
     /// Whether the server is ready to serve requests.
     pub ready: bool,
+    /// Whether TLS certificate and key paths are configured.
+    pub tls_configured: bool,
 }
 
 impl HealthStatus {
     /// Constructs a baseline health status snapshot.
     #[must_use]
-    pub const fn new(ready: bool) -> Self {
+    pub fn new(ready: bool) -> Self {
+        Self::with_tls(ready, false)
+    }
+
+    /// Constructs a health status snapshot with explicit TLS readiness state.
+    #[must_use]
+    pub fn with_tls(ready: bool, tls_configured: bool) -> Self {
         Self {
-            service: "veil-server",
-            version: env!("CARGO_PKG_VERSION"),
+            service: "veil-server".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
             ready,
+            tls_configured,
         }
     }
 }
@@ -33,5 +44,6 @@ mod tests {
         assert_eq!(status.service, "veil-server");
         assert!(status.ready);
         assert_ne!(status.version, "");
+        assert!(!status.tls_configured);
     }
 }
