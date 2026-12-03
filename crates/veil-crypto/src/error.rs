@@ -1,6 +1,7 @@
 //! Structured error types for cryptographic operations.
 
 use core::fmt;
+use std::io;
 
 /// Errors returned by `veil-crypto` primitives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,34 @@ pub enum CryptoError {
     InvalidPublicKey(String),
     /// Key envelope metadata or scope invariants failed validation.
     EnvelopeValidationFailed(String),
+    /// Configured plaintext chunk size fell outside allowed streaming bounds.
+    InvalidChunkSize {
+        requested: usize,
+        min: usize,
+        max: usize,
+    },
+    /// Stream header magic, flags, or framing invariants were violated.
+    MalformedStream(String),
+    /// Ciphertext stream ended before an authenticated final chunk was observed.
+    TruncatedStream,
+    /// Stream chunk counter overflowed or attempted to seal after finalization.
+    SequenceOverflow,
+    /// Client-side metadata manifest or opaque blob identifier failed validation.
+    InvalidMetadata(String),
+    /// Underlying streaming `Read` or `Write` transport failed.
+    Io {
+        kind: io::ErrorKind,
+        message: String,
+    },
+}
+
+impl From<io::Error> for CryptoError {
+    fn from(err: io::Error) -> Self {
+        Self::Io {
+            kind: err.kind(),
+            message: err.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for CryptoError {
@@ -54,6 +83,25 @@ impl fmt::Display for CryptoError {
             Self::EnvelopeValidationFailed(detail) => {
                 write!(f, "key envelope validation failed: {detail}")
             }
+            Self::InvalidChunkSize {
+                requested,
+                min,
+                max,
+            } => {
+                write!(
+                    f,
+                    "invalid chunk size {requested} bytes (allowed range: {min}..={max})"
+                )
+            }
+            Self::MalformedStream(detail) => write!(f, "malformed encrypted stream: {detail}"),
+            Self::TruncatedStream => f.write_str(
+                "truncated encrypted stream: missing complete authenticated final frame",
+            ),
+            Self::SequenceOverflow => {
+                f.write_str("AEAD chunk sequence overflow or write attempted after final chunk")
+            }
+            Self::InvalidMetadata(detail) => write!(f, "invalid encrypted metadata: {detail}"),
+            Self::Io { kind, message } => write!(f, "stream I/O error ({kind:?}): {message}"),
         }
     }
 }
