@@ -1,0 +1,18 @@
+# Isolated Rust + Valgrind development container for Veil
+FROM rust:1-bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    libsqlite3-dev \
+    libseccomp-dev \
+    valgrind \
+    postgresql-client \
+    curl \
+    ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN rustup component add rustfmt clippy
+
+WORKDIR /workspace

@@ -1,0 +1,5 @@
+# Allow ergonomic assertions inside unit and integration tests while keeping
+# production code strictly free of unwrap/expect/panic.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

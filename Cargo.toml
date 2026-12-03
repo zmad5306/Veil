@@ -1,0 +1,115 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/veil-crypto",
+    "crates/veil-storage",
+    "crates/veil-core",
+    "crates/veil-server",
+    "crates/veil-cli",
+    # Future Phase 2 / Phase 3 crates:
+    # "crates/veil-desktop",  # Tauri cross-platform desktop client shell (Phase 2)
+    # "crates/veil-sandbox",  # OS-specific sandbox primitives: Windows AppContainer, macOS Sandbox/SE, Linux namespaces/seccomp (Phase 3)
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/zmad5306/Veil"
+authors = ["Veil Contributors"]
+
+[workspace.dependencies]
+# Internal workspace crates
+veil-crypto = { path = "crates/veil-crypto" }
+veil-storage = { path = "crates/veil-storage" }
+veil-core = { path = "crates/veil-core" }
+
+# Cryptography, KDF, MFA & memory hygiene (Phase 1: #4, #5, #7, #8, #15, #16)
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+hkdf = "0.12"
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
+
+# Serialization, identifiers & error handling
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+hex = "0.4"
+bytes = "1"
+
+# Async runtime, HTTP server/client & PostgreSQL persistence (Phase 1: #15-#22, #25-#26)
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "migrate"] }
+futures-util = "0.3"
+async-trait = "0.1"
+
+# CLI, logging & filesystem sync observation
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+notify = "8"
+
+# Audited FFI / OS memory-pinning dependencies (Phase 1: #8)
+libc = "0.2"
+windows-sys = { version = "0.59", features = ["Win32_System_Memory"] }
+
+# Testing & property-based verification
+proptest = "1"
+tempfile = "3"
+
+# Workspace-wide lint & safety policy:
+# - Unsafe code is denied by default across all crates.
+# - Pure-safe crates additionally enforce `#![forbid(unsafe_code)]`.
+# - Only explicitly audited FFI / memory-pinning modules (e.g. `veil-crypto::memory`
+#   and future `veil-sandbox` OS modules) may scope `#[allow(unsafe_code)]` with
+#   mandatory `// SAFETY:` proofs enforced by `clippy::undocumented_unsafe_blocks`.
+[workspace.lints.cargo]
+# Phase 1 shared crate versions are pre-pinned in [workspace.dependencies] for
+# Stories #4-#26 so all member crates inherit consistent audited versions.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "warn"
+dbg_macro = "deny"
+# Pragmatic overrides for noisy pedantic lints
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.dev]
+# Keep debug builds fast while preserving full debug info for Valgrind inspection
+debug = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = false

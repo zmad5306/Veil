@@ -1,0 +1,17 @@
+[package]
+name = "veil-crypto"
+description = "Zero-knowledge cryptographic primitives, AEAD streaming, key envelopes, and audited memory hygiene for Veil."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Cryptographic dependencies (aes-gcm, chacha20poly1305, argon2, hkdf, x25519-dalek,
+# zeroize, rand, libc, windows-sys) are pinned in root [workspace.dependencies] and
+# enabled incrementally in Phase 1 stories #4, #5, #7, and #8.
+
+[lints]
+workspace = true

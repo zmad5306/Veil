@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main, env-setup]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-lint-audit:
+    name: Format, Clippy & Unsafe Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy (workspace, all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Audit unsafe-code boundaries
+        run: bash scripts/audit-unsafe.sh
+
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify cross-platform veil-core check (no OS UI deps)
+        run: cargo check -p veil-core
+      - name: Build workspace
+        run: cargo build --workspace
+      - name: Test workspace
+        run: cargo test --workspace
+
+  docker-dev-validate:
+    name: Validate Isolated Docker Dev Stack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml schema
+        run: docker compose --env-file .env.dev.example -f docker-compose.yml config -q
+      - name: Lint shell scripts
+        run: |
+          bash -n docker/postgres/init-databases.sh
+          bash -n docker/nextcloud/post-installation.sh
+          bash -n scripts/audit-unsafe.sh
