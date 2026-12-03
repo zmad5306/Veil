@@ -32,7 +32,7 @@ pub const TOTP_DIGITS: usize = 6;
 pub const TOTP_PERIOD_SECS: u64 = 30;
 
 /// Allowed clock skew in time-steps (±1 step = ±30 seconds).
-pub const TOTP_SKEW_STEPS: u64 = 1;
+pub const TOTP_SKEW_STEPS: u8 = 1;
 
 /// Raw TOTP secret length in bytes (160 bits, RFC 4226 / RFC 6238 recommended minimum).
 const TOTP_SEED_BYTES: usize = 20;
@@ -597,8 +597,9 @@ pub fn find_matching_time_step(
     let current_step = unix_secs / TOTP_PERIOD_SECS;
 
     let totp = build_totp(raw_seed, issuer, username)?;
-    let start_step = current_step.saturating_sub(TOTP_SKEW_STEPS);
-    let end_step = current_step.saturating_add(TOTP_SKEW_STEPS);
+    let skew = u64::from(TOTP_SKEW_STEPS);
+    let start_step = current_step.saturating_sub(skew);
+    let end_step = current_step.saturating_add(skew);
 
     let mut matched: Option<i64> = None;
     for step in start_step..=end_step {
@@ -639,7 +640,7 @@ fn build_totp(raw_seed: &[u8], issuer: &str, username: &str) -> Result<TOTP, Ser
     TOTP::new(
         Algorithm::SHA1,
         TOTP_DIGITS,
-        u8::try_from(TOTP_SKEW_STEPS).unwrap_or(1),
+        TOTP_SKEW_STEPS,
         TOTP_PERIOD_SECS,
         raw_seed.to_vec(),
         Some(issuer.to_owned()),

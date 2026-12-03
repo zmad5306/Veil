@@ -15,7 +15,7 @@
 )]
 
 use std::fmt::Write as _;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use chrono::{TimeZone as _, Utc};
@@ -68,7 +68,7 @@ impl TestServer {
         .unwrap();
         let router = build_router(state);
 
-        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();

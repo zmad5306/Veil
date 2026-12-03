@@ -57,7 +57,9 @@ impl fmt::Debug for AppState {
             .field("config", &self.config)
             .field("store", &self.store)
             .field("clock", &self.clock)
-            .finish_non_exhaustive()
+            .field("auth", &self.auth)
+            .field("totp", &self.totp)
+            .finish()
     }
 }
 

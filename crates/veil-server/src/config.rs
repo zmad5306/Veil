@@ -200,12 +200,12 @@ impl ServerConfig {
 
         let access_token_ttl_secs = parse_positive_i64(
             "VEIL_ACCESS_TOKEN_TTL_SECS",
-            lookup("VEIL_ACCESS_TOKEN_TTL_SECS"),
+            lookup("VEIL_ACCESS_TOKEN_TTL_SECS").as_deref(),
             DEFAULT_ACCESS_TOKEN_TTL_SECS,
         )?;
         let refresh_token_ttl_secs = parse_positive_i64(
             "VEIL_REFRESH_TOKEN_TTL_SECS",
-            lookup("VEIL_REFRESH_TOKEN_TTL_SECS"),
+            lookup("VEIL_REFRESH_TOKEN_TTL_SECS").as_deref(),
             DEFAULT_REFRESH_TOKEN_TTL_SECS,
         )?;
         if refresh_token_ttl_secs < access_token_ttl_secs {
@@ -216,17 +216,17 @@ impl ServerConfig {
 
         let step_up_ttl_secs = parse_positive_i64(
             "VEIL_STEP_UP_TTL_SECS",
-            lookup("VEIL_STEP_UP_TTL_SECS"),
+            lookup("VEIL_STEP_UP_TTL_SECS").as_deref(),
             DEFAULT_STEP_UP_TTL_SECS,
         )?;
         let totp_max_attempts = parse_positive_u32(
             "VEIL_TOTP_MAX_ATTEMPTS",
-            lookup("VEIL_TOTP_MAX_ATTEMPTS"),
+            lookup("VEIL_TOTP_MAX_ATTEMPTS").as_deref(),
             DEFAULT_TOTP_MAX_ATTEMPTS,
         )?;
         let totp_rate_limit_window_secs = parse_positive_i64(
             "VEIL_TOTP_RATE_LIMIT_WINDOW_SECS",
-            lookup("VEIL_TOTP_RATE_LIMIT_WINDOW_SECS"),
+            lookup("VEIL_TOTP_RATE_LIMIT_WINDOW_SECS").as_deref(),
             DEFAULT_TOTP_RATE_LIMIT_WINDOW_SECS,
         )?;
 
@@ -290,12 +290,11 @@ fn parse_hex_key32(name: &str, raw: &str) -> Result<SecretBytes32, CoreError> {
     Ok(SecretBytes32::new(bytes))
 }
 
-fn parse_positive_i64(name: &str, raw: Option<String>, default: i64) -> Result<i64, CoreError> {
-    let Some(value) = raw.filter(|v| !v.trim().is_empty()) else {
+fn parse_positive_i64(name: &str, raw: Option<&str>, default: i64) -> Result<i64, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(default);
     };
     let parsed = value
-        .trim()
         .parse::<i64>()
         .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))?;
     if parsed <= 0 {
@@ -306,12 +305,11 @@ fn parse_positive_i64(name: &str, raw: Option<String>, default: i64) -> Result<i
     Ok(parsed)
 }
 
-fn parse_positive_u32(name: &str, raw: Option<String>, default: u32) -> Result<u32, CoreError> {
-    let Some(value) = raw.filter(|v| !v.trim().is_empty()) else {
+fn parse_positive_u32(name: &str, raw: Option<&str>, default: u32) -> Result<u32, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(default);
     };
     let parsed = value
-        .trim()
         .parse::<u32>()
         .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))?;
     if parsed == 0 {

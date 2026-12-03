@@ -147,7 +147,7 @@ impl IntoResponse for ServerError {
             None
         };
 
-        if let Self::Internal(ref detail) = self {
+        if let Self::Internal(detail) = &self {
             tracing::error!(error_code = code, detail = %detail, "internal server error");
         }
 

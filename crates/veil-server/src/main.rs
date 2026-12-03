@@ -35,7 +35,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Some(ref tls) = config.tls
+    if let Some(tls) = &config.tls
         && let Err(err) = tls.validate_files()
     {
         eprintln!("veil-server TLS configuration error: {err}");
@@ -65,7 +65,7 @@ async fn main() -> ExitCode {
         );
     }
 
-    if let Err(err) = run_server(config).await {
+    if let Err(err) = run_server(Arc::new(config)).await {
         tracing::error!(error = %err, "veil-server exited with error");
         return ExitCode::FAILURE;
     }
@@ -104,7 +104,7 @@ fn init_tracing() {
         .try_init();
 }
 
-async fn run_server(config: ServerConfig) -> Result<(), veil_server::ServerError> {
+async fn run_server(config: Arc<ServerConfig>) -> Result<(), veil_server::ServerError> {
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(10))
@@ -119,7 +119,7 @@ async fn run_server(config: ServerConfig) -> Result<(), veil_server::ServerError
 
     let bind_addr = config.bind_addr;
     let tls_configured = config.tls_configured();
-    let state = AppState::new(Arc::new(config), store, Arc::new(SystemClock))?;
+    let state = AppState::new(config, store, Arc::new(SystemClock))?;
     let router = build_router(state);
 
     let listener = TcpListener::bind(bind_addr).await.map_err(|err| {

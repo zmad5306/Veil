@@ -830,7 +830,7 @@ fn split_sql_statements(script: &str) -> Vec<String> {
 }
 
 fn map_sqlx_err(context: &'static str, err: sqlx::Error) -> ServerError {
-    if let sqlx::Error::Database(ref db_err) = err
+    if let sqlx::Error::Database(db_err) = &err
         && db_err.code().as_deref() == Some("23505")
         && db_err.constraint() == Some("accounts_username_key")
     {
