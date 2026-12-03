@@ -958,10 +958,13 @@ pub fn encrypt_bytes_chunked(
     chunk_size: usize,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let estimated_chunks = (plaintext.len() / chunk_size.max(1)) + 1;
-    let mut out = Vec::with_capacity(
-        HEADER_LEN + plaintext.len() + estimated_chunks * (CHUNK_PREFIX_LEN + TAG_LEN),
-    );
+    validate_chunk_size(chunk_size)?;
+    let estimated_chunks = (plaintext.len() / chunk_size).saturating_add(1);
+    let framing_overhead = estimated_chunks.saturating_mul(CHUNK_PREFIX_LEN + TAG_LEN);
+    let capacity = HEADER_LEN
+        .saturating_add(plaintext.len())
+        .saturating_add(framing_overhead);
+    let mut out = Vec::with_capacity(capacity);
     encrypt_stream(
         cipher_suite,
         key,
@@ -1441,6 +1444,29 @@ mod tests {
                 decrypt_bytes(&key, aad, &trailing),
                 Err(CryptoError::MalformedStream(_))
             ));
+        }
+    }
+
+    #[test]
+    fn invalid_chunk_sizes_fail_before_allocation() {
+        let key = PayloadKey::generate();
+        let payload = vec![0xAB; 256 * 1024];
+
+        for bad_chunk_size in [0, 1, MIN_CHUNK_SIZE - 1, MAX_CHUNK_SIZE + 1, usize::MAX] {
+            assert_eq!(
+                encrypt_bytes_chunked(
+                    CipherSuite::Aes256Gcm,
+                    &key,
+                    b"aad",
+                    bad_chunk_size,
+                    &payload,
+                ),
+                Err(CryptoError::InvalidChunkSize {
+                    requested: bad_chunk_size,
+                    min: MIN_CHUNK_SIZE,
+                    max: MAX_CHUNK_SIZE,
+                })
+            );
         }
     }
 

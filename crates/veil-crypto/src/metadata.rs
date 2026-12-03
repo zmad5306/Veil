@@ -21,7 +21,7 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::{Uuid, Version as UuidVersion};
 use zeroize::{Zeroize, Zeroizing};
@@ -382,12 +382,9 @@ impl Zeroize for DocumentMetadata {
             size.zeroize();
         }
         self.plaintext_size = None;
-        let keys: Vec<String> = self.custom_attributes.keys().cloned().collect();
-        for mut key in keys {
-            if let Some(mut val) = self.custom_attributes.remove(&key) {
-                val.zeroize();
-            }
+        while let Some((mut key, mut val)) = self.custom_attributes.pop_first() {
             key.zeroize();
+            val.zeroize();
         }
     }
 }
@@ -436,8 +433,18 @@ impl EncryptedMetadata {
     ) -> Result<Self, CryptoError> {
         metadata.validate()?;
         let padded = serialize_and_pad_metadata(metadata)?;
+        if padded.len() > MAX_ENCRYPTED_METADATA_LEN {
+            return Err(CryptoError::InvalidMetadata(
+                "padded metadata manifest exceeds maximum frame size".to_owned(),
+            ));
+        }
         let aad = build_metadata_aad(METADATA_SCHEMA_VERSION, context_aad);
         let ciphertext = encrypt_bytes(cipher_suite, key, &aad, &padded)?;
+        if ciphertext.len() > MAX_ENCRYPTED_METADATA_LEN {
+            return Err(CryptoError::InvalidMetadata(
+                "encrypted metadata ciphertext exceeds maximum frame size".to_owned(),
+            ));
+        }
         Ok(Self {
             schema_version: METADATA_SCHEMA_VERSION,
             ciphertext,
@@ -455,6 +462,11 @@ impl EncryptedMetadata {
                 "unsupported encrypted metadata schema version {}",
                 self.schema_version
             )));
+        }
+        if self.ciphertext.is_empty() || self.ciphertext.len() > MAX_ENCRYPTED_METADATA_LEN {
+            return Err(CryptoError::InvalidMetadata(
+                "encrypted metadata ciphertext length outside permitted bounds".to_owned(),
+            ));
         }
         let aad = build_metadata_aad(self.schema_version, context_aad);
         let decrypted = decrypt_bytes(key, &aad, &self.ciphertext)?;
@@ -667,7 +679,8 @@ impl SealedBlob {
 }
 
 /// Streams `metadata` and `reader` into an atomic `VBLB`-framed encrypted blob on `writer`,
-/// binding `blob_name` and `external_aad` to both the metadata header and payload chunks.
+/// binding `blob_name`, `external_aad`, and `SHA-256(meta_wire)` so neither blob names nor
+/// cross-revision metadata/body frames can be swapped or spliced.
 #[allow(clippy::too_many_arguments)]
 pub fn seal_blob_stream<R: Read, W: Write>(
     blob_name: &OpaqueBlobName,
@@ -679,24 +692,16 @@ pub fn seal_blob_stream<R: Read, W: Write>(
     reader: R,
     mut writer: W,
 ) -> Result<(), CryptoError> {
-    let meta_aad = build_sealed_blob_domain_aad(
-        SEALED_BLOB_META_DOMAIN,
-        SEALED_BLOB_VERSION,
-        blob_name,
-        external_aad,
-    );
-    let body_aad = build_sealed_blob_domain_aad(
-        SEALED_BLOB_BODY_DOMAIN,
-        SEALED_BLOB_VERSION,
-        blob_name,
-        external_aad,
-    );
-
+    let meta_aad = build_sealed_blob_meta_aad(SEALED_BLOB_VERSION, blob_name, external_aad);
     let enc_meta = EncryptedMetadata::seal(metadata, cipher_suite, key, &meta_aad)?;
     let meta_wire = enc_meta.to_bytes()?;
     let meta_wire_len = u32::try_from(meta_wire.len()).map_err(|_| {
         CryptoError::InvalidMetadata("encrypted metadata wire frame overflows u32".to_owned())
     })?;
+
+    let meta_digest: [u8; 32] = Sha256::digest(&meta_wire).into();
+    let body_aad =
+        build_sealed_blob_body_aad(SEALED_BLOB_VERSION, blob_name, &meta_digest, external_aad);
 
     writer.write_all(&SEALED_BLOB_MAGIC)?;
     writer.write_all(&SEALED_BLOB_VERSION.to_be_bytes())?;
@@ -723,9 +728,8 @@ pub fn decrypt_sealed_blob_metadata<R: Read>(
     external_aad: &[u8],
     mut reader: R,
 ) -> Result<DocumentMetadata, CryptoError> {
-    let (version, enc_meta) = read_sealed_blob_metadata_frame(&mut reader)?;
-    let meta_aad =
-        build_sealed_blob_domain_aad(SEALED_BLOB_META_DOMAIN, version, blob_name, external_aad);
+    let (version, enc_meta, _meta_digest) = read_sealed_blob_metadata_frame(&mut reader)?;
+    let meta_aad = build_sealed_blob_meta_aad(version, blob_name, external_aad);
     enc_meta.open(key, &meta_aad)
 }
 
@@ -738,11 +742,9 @@ pub fn open_blob_stream<R: Read, W: Write>(
     mut reader: R,
     writer: W,
 ) -> Result<DocumentMetadata, CryptoError> {
-    let (version, enc_meta) = read_sealed_blob_metadata_frame(&mut reader)?;
-    let meta_aad =
-        build_sealed_blob_domain_aad(SEALED_BLOB_META_DOMAIN, version, blob_name, external_aad);
-    let body_aad =
-        build_sealed_blob_domain_aad(SEALED_BLOB_BODY_DOMAIN, version, blob_name, external_aad);
+    let (version, enc_meta, meta_digest) = read_sealed_blob_metadata_frame(&mut reader)?;
+    let meta_aad = build_sealed_blob_meta_aad(version, blob_name, external_aad);
+    let body_aad = build_sealed_blob_body_aad(version, blob_name, &meta_digest, external_aad);
 
     let metadata = enc_meta.open(key, &meta_aad)?;
     decrypt_stream(key, &body_aad, reader, writer)?;
@@ -751,7 +753,7 @@ pub fn open_blob_stream<R: Read, W: Write>(
 
 fn read_sealed_blob_metadata_frame<R: Read>(
     reader: &mut R,
-) -> Result<(u16, EncryptedMetadata), CryptoError> {
+) -> Result<(u16, EncryptedMetadata, [u8; 32]), CryptoError> {
     let mut prefix = [0u8; 10];
     let magic_n = read_full_or_eof(reader, &mut prefix[0..4])?;
     if magic_n < 4 {
@@ -789,8 +791,9 @@ fn read_sealed_blob_metadata_frame<R: Read>(
         return Err(CryptoError::TruncatedStream);
     }
 
+    let meta_digest: [u8; 32] = Sha256::digest(&meta_wire).into();
     let enc_meta = EncryptedMetadata::from_bytes(&meta_wire)?;
-    Ok((version, enc_meta))
+    Ok((version, enc_meta, meta_digest))
 }
 
 fn read_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, CryptoError> {
@@ -1015,8 +1018,7 @@ fn build_metadata_aad(schema_version: u16, context_aad: &[u8]) -> Vec<u8> {
     aad
 }
 
-fn build_sealed_blob_domain_aad(
-    domain: &[u8],
+fn build_sealed_blob_meta_aad(
     blob_version: u16,
     blob_name: &OpaqueBlobName,
     external_aad: &[u8],
@@ -1025,12 +1027,36 @@ fn build_sealed_blob_domain_aad(
     let name_len = u64::try_from(name_bytes.len()).unwrap_or(u64::MAX);
     let ext_len = u64::try_from(external_aad.len()).unwrap_or(u64::MAX);
 
-    let mut aad =
-        Vec::with_capacity(domain.len() + 2 + 8 + name_bytes.len() + 8 + external_aad.len());
-    aad.extend_from_slice(domain);
+    let mut aad = Vec::with_capacity(
+        SEALED_BLOB_META_DOMAIN.len() + 2 + 8 + name_bytes.len() + 8 + external_aad.len(),
+    );
+    aad.extend_from_slice(SEALED_BLOB_META_DOMAIN);
     aad.extend_from_slice(&blob_version.to_be_bytes());
     aad.extend_from_slice(&name_len.to_be_bytes());
     aad.extend_from_slice(name_bytes);
+    aad.extend_from_slice(&ext_len.to_be_bytes());
+    aad.extend_from_slice(external_aad);
+    aad
+}
+
+fn build_sealed_blob_body_aad(
+    blob_version: u16,
+    blob_name: &OpaqueBlobName,
+    meta_wire_sha256: &[u8; 32],
+    external_aad: &[u8],
+) -> Vec<u8> {
+    let name_bytes = blob_name.as_str().as_bytes();
+    let name_len = u64::try_from(name_bytes.len()).unwrap_or(u64::MAX);
+    let ext_len = u64::try_from(external_aad.len()).unwrap_or(u64::MAX);
+
+    let mut aad = Vec::with_capacity(
+        SEALED_BLOB_BODY_DOMAIN.len() + 2 + 8 + name_bytes.len() + 32 + 8 + external_aad.len(),
+    );
+    aad.extend_from_slice(SEALED_BLOB_BODY_DOMAIN);
+    aad.extend_from_slice(&blob_version.to_be_bytes());
+    aad.extend_from_slice(&name_len.to_be_bytes());
+    aad.extend_from_slice(name_bytes);
+    aad.extend_from_slice(meta_wire_sha256);
     aad.extend_from_slice(&ext_len.to_be_bytes());
     aad.extend_from_slice(external_aad);
     aad
@@ -1325,6 +1351,153 @@ mod tests {
             DocumentMetadata::new("b.txt", "relative/b.txt", "text/plain", 1, now, now).is_err()
         );
         assert!(DocumentMetadata::new("b.txt", "/a/b.txt", "text/plain", 0, now, now).is_err());
+    }
+
+    #[test]
+    fn sealed_blob_rejects_same_name_cross_revision_metadata_body_splice() {
+        fn split_blob(bytes: &[u8]) -> (&[u8], &[u8]) {
+            let meta_len =
+                usize::try_from(u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]))
+                    .unwrap();
+            bytes.split_at(10 + meta_len)
+        }
+
+        let blob_name = OpaqueBlobName::random();
+        let key = PayloadKey::generate();
+        let aad = b"workspace:ws_splice_guard";
+
+        let meta_v1 = sample_metadata();
+        let mut meta_v2 = meta_v1.clone();
+        let later = Utc.with_ymd_and_hms(2026, 12, 4, 8, 0, 0).unwrap();
+        meta_v2.record_revision(later, Some(512)).unwrap();
+
+        let blob_v1 = SealedBlob::seal_with_name(
+            blob_name.clone(),
+            &meta_v1,
+            b"revision-1-body-bytes",
+            CipherSuite::Aes256Gcm,
+            &key,
+            aad,
+            64,
+        )
+        .unwrap();
+        let blob_v2 = SealedBlob::seal_with_name(
+            blob_name.clone(),
+            &meta_v2,
+            b"revision-2-updated-body-bytes",
+            CipherSuite::Aes256Gcm,
+            &key,
+            aad,
+            64,
+        )
+        .unwrap();
+
+        let (hdr_meta_v1, body_v1) = split_blob(&blob_v1.bytes);
+        let (hdr_meta_v2, body_v2) = split_blob(&blob_v2.bytes);
+
+        // Splicing revision-1 metadata onto revision-2 body under the same blob_name must fail.
+        let mut spliced_1_2 = Vec::new();
+        spliced_1_2.extend_from_slice(hdr_meta_v1);
+        spliced_1_2.extend_from_slice(body_v2);
+        let forged_1_2 = SealedBlob {
+            blob_name: blob_name.clone(),
+            bytes: spliced_1_2,
+        };
+        assert_eq!(forged_1_2.open_metadata(&key, aad).unwrap(), meta_v1);
+        assert_eq!(
+            forged_1_2.open(&key, aad),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        // Splicing revision-2 metadata onto revision-1 body must also fail.
+        let mut spliced_2_1 = Vec::new();
+        spliced_2_1.extend_from_slice(hdr_meta_v2);
+        spliced_2_1.extend_from_slice(body_v1);
+        let forged_2_1 = SealedBlob {
+            blob_name: blob_name.clone(),
+            bytes: spliced_2_1,
+        };
+        assert_eq!(forged_2_1.open_metadata(&key, aad).unwrap(), meta_v2);
+        assert_eq!(
+            forged_2_1.open(&key, aad),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        // Even re-saving identical metadata with a rotated nonce binds its distinct meta_wire digest.
+        let blob_v1_resaved = SealedBlob::seal_with_name(
+            blob_name.clone(),
+            &meta_v1,
+            b"revision-1-resaved-body",
+            CipherSuite::Aes256Gcm,
+            &key,
+            aad,
+            64,
+        )
+        .unwrap();
+        let (_, body_v1_resaved) = split_blob(&blob_v1_resaved.bytes);
+        let mut spliced_same_meta = Vec::new();
+        spliced_same_meta.extend_from_slice(hdr_meta_v1);
+        spliced_same_meta.extend_from_slice(body_v1_resaved);
+        let forged_same_meta = SealedBlob {
+            blob_name,
+            bytes: spliced_same_meta,
+        };
+        assert_eq!(
+            forged_same_meta.open(&key, aad),
+            Err(CryptoError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn document_metadata_zeroize_scrubs_owned_fields_and_btree_keys() {
+        let mut meta = sample_metadata();
+        meta.custom_attributes
+            .insert("owner".to_owned(), "alice@veil.internal".to_owned());
+        meta.zeroize();
+
+        assert_eq!(meta.original_filename, "");
+        assert_eq!(meta.virtual_path, "");
+        assert_eq!(meta.mime_hint, "");
+        assert_eq!(meta.version, 0);
+        assert_eq!(meta.plaintext_size, None);
+        assert!(meta.custom_attributes.is_empty());
+    }
+
+    #[test]
+    fn oversized_metadata_rejected_consistently_across_seal_open_and_to_bytes() {
+        let key = PayloadKey::generate();
+        let mut oversized_meta = sample_metadata();
+        oversized_meta.custom_attributes.insert(
+            "huge_blob".to_owned(),
+            "x".repeat(MAX_ENCRYPTED_METADATA_LEN + 1024),
+        );
+
+        assert!(matches!(
+            EncryptedMetadata::seal(&oversized_meta, CipherSuite::Aes256Gcm, &key, b"aad"),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        let unserializable = EncryptedMetadata {
+            schema_version: METADATA_SCHEMA_VERSION,
+            ciphertext: vec![0u8; MAX_ENCRYPTED_METADATA_LEN + 1],
+        };
+        assert!(matches!(
+            unserializable.to_bytes(),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+        assert!(matches!(
+            unserializable.open(&key, b"aad"),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        let empty_ct = EncryptedMetadata {
+            schema_version: METADATA_SCHEMA_VERSION,
+            ciphertext: Vec::new(),
+        };
+        assert!(matches!(
+            empty_ct.open(&key, b"aad"),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
     }
 
     proptest! {
