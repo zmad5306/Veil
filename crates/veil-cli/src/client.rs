@@ -112,6 +112,12 @@ pub struct SessionProfileDto {
     pub totp_verified: bool,
     /// Access token expiration timestamp.
     pub expires_at: DateTime<Utc>,
+    /// Authoritative client IP observed by `veil-server` (peer socket or trusted reverse proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_client_ip: Option<String>,
+    /// Authoritative UTC timestamp from `veil-server`'s clock at profile issuance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_time_utc: Option<DateTime<Utc>>,
 }
 
 /// One-time TOTP provisioning payload returned by `POST /v1/auth/totp/enroll`.

@@ -24,6 +24,7 @@ pub mod ipc;
 pub mod security;
 pub mod state;
 pub mod viewer;
+pub mod watermark;
 
 use std::sync::Arc;
 
@@ -52,6 +53,10 @@ pub use crate::viewer::{
     attach_viewer_purge_hook, close_view_only_document_inner, fetch_view_only_payload_inner,
     open_view_only_descriptor_inner,
 };
+pub use crate::watermark::{
+    DEFAULT_WATERMARK_CACHE_TTL, GetDocumentWatermarkSpecRequest, UNAVAILABLE_CLIENT_IP_LABEL,
+    WatermarkSpecDto, WatermarkState,
+};
 
 /// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, typed IPC handlers,
 /// top-level navigation + popup lockdown, and window-close zeroization hooks.
@@ -61,6 +66,9 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
     let window_state = Arc::clone(&state);
     let viewer_state = Arc::new(ViewerState::new());
     let _viewer_purge_hook = attach_viewer_purge_hook(&state, &viewer_state);
+    let watermark_state = Arc::new(WatermarkState::new());
+    let _watermark_purge_hook_id =
+        watermark_state.register_purge_hook(&state.session_purge_registry());
 
     let nav_guard_plugin = tauri::plugin::Builder::<tauri::Wry, ()>::new("veil-nav-guard")
         .on_navigation(|_webview, url| is_allowed_navigation_url(url))
@@ -70,6 +78,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
         .plugin(nav_guard_plugin)
         .manage(state)
         .manage(viewer_state)
+        .manage(watermark_state)
         .setup(|app| {
             let main_cfg = app
                 .config()
@@ -108,6 +117,8 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
             viewer::open_view_only_descriptor,
             viewer::fetch_view_only_payload,
             viewer::close_view_only_document,
+            // Watermark (#44)
+            watermark::get_document_watermark_spec,
         ])
         .on_window_event(move |window, event| {
             if matches!(

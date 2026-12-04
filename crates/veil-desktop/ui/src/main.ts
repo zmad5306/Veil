@@ -12,12 +12,15 @@ import {
   sessionState,
   verifyTotp,
   type AppStatusDto,
+  type OpenDocumentSessionDto,
   type SessionStateDto,
   type WorkspaceEntriesDto,
 } from "./ipc";
 import "./viewerPanel.css";
 import { isSupportedViewOnlyDocument } from "./viewerIpc";
 import { SecureViewerController } from "./viewerPanel";
+import { getDocumentWatermarkSpec, type WatermarkSpecDto } from "./watermarkIpc";
+import { attachWatermarkOverlay, type WatermarkController } from "./watermarkOverlay";
 
 interface UiState {
   status: AppStatusDto | null;
@@ -75,12 +78,105 @@ function setBanner(notice: string | null, error: string | null): void {
   state.error = error;
 }
 
+const watermarkControllers = new Map<string, WatermarkController>();
+const watermarkSpecs = new Map<string, WatermarkSpecDto>();
+const watermarkErrors = new Map<string, string>();
+const watermarkPending = new Set<string>();
+
+function destroyAllWatermarks(clearMetadata: boolean): void {
+  for (const controller of watermarkControllers.values()) {
+    controller.destroy();
+  }
+  watermarkControllers.clear();
+  if (clearMetadata) {
+    watermarkSpecs.clear();
+    watermarkErrors.clear();
+    watermarkPending.clear();
+  }
+}
+
+function destroyWatermarkForDocument(documentSessionId: string): void {
+  const controller = watermarkControllers.get(documentSessionId);
+  if (controller) {
+    controller.destroy();
+    watermarkControllers.delete(documentSessionId);
+  }
+  watermarkSpecs.delete(documentSessionId);
+  watermarkErrors.delete(documentSessionId);
+  watermarkPending.delete(documentSessionId);
+}
+
+async function syncWatermarkForDocument(
+  doc: OpenDocumentSessionDto,
+  forceRefresh = false,
+): Promise<void> {
+  const docId = doc.document_session_id;
+  const expectedSessionId = state.session?.session_id;
+  if (!expectedSessionId || state.session?.status !== "authenticated") {
+    return;
+  }
+  if (watermarkPending.has(docId) && !forceRefresh) {
+    return;
+  }
+
+  watermarkPending.add(docId);
+  try {
+    const spec = await getDocumentWatermarkSpec({
+      document_session_id: docId,
+      force_refresh: forceRefresh,
+    });
+    const stillActive =
+      state.session?.status === "authenticated" &&
+      state.session.session_id === expectedSessionId &&
+      state.session.open_document_sessions.some((d) => d.document_session_id === docId);
+    if (!stillActive) {
+      return;
+    }
+    watermarkSpecs.set(docId, spec);
+    watermarkErrors.delete(docId);
+  } catch (err) {
+    const stillActive =
+      state.session?.status === "authenticated" &&
+      state.session.session_id === expectedSessionId &&
+      state.session.open_document_sessions.some((d) => d.document_session_id === docId);
+    if (!stillActive) {
+      return;
+    }
+    watermarkSpecs.delete(docId);
+    watermarkErrors.set(docId, formatIpcError(err));
+  } finally {
+    watermarkPending.delete(docId);
+    render();
+  }
+}
+
 async function refreshSnapshot(): Promise<void> {
   const [status, session] = await Promise.all([appStatus(), sessionState()]);
   state.status = status;
   state.session = session;
   if (session.status !== "authenticated") {
     state.workspaceListing = null;
+    destroyAllWatermarks(true);
+  } else {
+    const activeIds = new Set(session.open_document_sessions.map((d) => d.document_session_id));
+    for (const id of [...watermarkSpecs.keys()]) {
+      if (!activeIds.has(id)) {
+        destroyWatermarkForDocument(id);
+      }
+    }
+    for (const id of [...watermarkErrors.keys()]) {
+      if (!activeIds.has(id)) {
+        destroyWatermarkForDocument(id);
+      }
+    }
+    for (const doc of session.open_document_sessions) {
+      if (
+        !watermarkSpecs.has(doc.document_session_id) &&
+        !watermarkErrors.has(doc.document_session_id)
+      ) {
+        void syncWatermarkForDocument(doc);
+      }
+    }
   }
   render();
 }
@@ -435,10 +531,16 @@ function renderActiveDocumentsCard(): HTMLElement {
 
   const list = el("div", "doc-list");
   for (const doc of docs) {
-    const row = el("div", "doc-row");
-    const meta = el("div", "doc-meta");
-    meta.appendChild(el("strong", "mono", doc.virtual_path));
-    meta.appendChild(
+    const docId = doc.document_session_id;
+    const spec = watermarkSpecs.get(docId);
+    const wmError = watermarkErrors.get(docId);
+
+    const cardWrap = el("div", "veil-doc-viewport-card");
+    const toolbar = el("div", "veil-doc-viewport-toolbar");
+
+    const titleGroup = el("div", "veil-doc-viewport-title-group");
+    titleGroup.appendChild(el("strong", "mono", doc.virtual_path));
+    titleGroup.appendChild(
       el(
         "p",
         "doc-sub",
@@ -448,16 +550,47 @@ function renderActiveDocumentsCard(): HTMLElement {
             : ""),
       ),
     );
-    meta.appendChild(
-      el(
-        "p",
-        "doc-sub mono",
-        `sha256: ${doc.plaintext_sha256.slice(0, 24)}… · key_v${doc.key_version} · cap: ${doc.server_key_id}`,
-      ),
-    );
-    row.appendChild(meta);
+    toolbar.appendChild(titleGroup);
 
-    const actions = el("div", "doc-actions");
+    const actions = el("div", "veil-doc-viewport-actions");
+    if (spec && spec.server_verified) {
+      actions.appendChild(
+        el(
+          "span",
+          "veil-doc-watermark-badge veil-doc-watermark-badge-verified",
+          `Watermark Verified · ${spec.client_ip}`,
+        ),
+      );
+    } else if (doc.watermark_required && wmError) {
+      actions.appendChild(
+        el(
+          "span",
+          "veil-doc-watermark-badge veil-doc-watermark-badge-error",
+          "Watermark Fail-Closed",
+        ),
+      );
+    } else if (doc.watermark_required) {
+      actions.appendChild(
+        el("span", "veil-doc-watermark-badge", "Verifying Watermark…"),
+      );
+    } else {
+      actions.appendChild(
+        el(
+          "span",
+          "veil-doc-watermark-badge veil-doc-watermark-badge-optional",
+          "Watermark Optional",
+        ),
+      );
+    }
+
+    const refreshWmBtn = el("button", "btn btn-secondary btn-sm", "Verify Watermark");
+    refreshWmBtn.type = "button";
+    refreshWmBtn.disabled = state.busy || watermarkPending.has(docId);
+    refreshWmBtn.addEventListener("click", () => {
+      void syncWatermarkForDocument(doc, true);
+    });
+    actions.appendChild(refreshWmBtn);
+
     if (isSupportedViewOnlyDocument(doc.original_filename, doc.mime_hint)) {
       const viewBtn = el(
         "button",
@@ -478,11 +611,60 @@ function renderActiveDocumentsCard(): HTMLElement {
     closeBtn.type = "button";
     closeBtn.disabled = state.busy;
     closeBtn.addEventListener("click", () => {
-      void handleCloseDocument(doc.document_session_id);
+      void handleCloseDocument(docId);
     });
     actions.appendChild(closeBtn);
-    row.appendChild(actions);
-    list.appendChild(row);
+    toolbar.appendChild(actions);
+    cardWrap.appendChild(toolbar);
+
+    const viewport = el("div", "veil-doc-viewport");
+    const body = el("div", "veil-doc-viewport-body");
+    body.appendChild(
+      el(
+        "p",
+        "veil-doc-viewport-meta mono",
+        `resource: ${doc.resource_id} · sha256: ${doc.plaintext_sha256.slice(0, 24)}…`,
+      ),
+    );
+    body.appendChild(
+      el(
+        "p",
+        "veil-doc-viewport-meta",
+        `key_v${doc.key_version} · ${doc.cipher_suite} · capability: ${doc.server_key_id}`,
+      ),
+    );
+    viewport.appendChild(body);
+
+    if (spec) {
+      const controller = attachWatermarkOverlay(viewport, spec);
+      watermarkControllers.set(docId, controller);
+    } else if (doc.watermark_required) {
+      // Fail-closed: block document viewport content until Rust/server watermark verification succeeds.
+      viewport.classList.add("veil-watermark-host", "veil-watermark-tamper-locked");
+      const banner = el("div", "veil-watermark-fail-closed-banner");
+      banner.setAttribute("role", "alert");
+      banner.appendChild(
+        el(
+          "p",
+          "veil-watermark-fail-closed-title",
+          wmError
+            ? "Document Viewport Blocked — Required Watermark Verification Failed"
+            : "Verifying Server Watermark Specification…",
+        ),
+      );
+      banner.appendChild(
+        el(
+          "p",
+          "veil-watermark-fail-closed-detail",
+          wmError ??
+            "Policy mandates a server-verified watermark before this document viewport can be displayed.",
+        ),
+      );
+      viewport.appendChild(banner);
+    }
+
+    cardWrap.appendChild(viewport);
+    list.appendChild(cardWrap);
   }
 
   card.appendChild(list);
@@ -494,6 +676,7 @@ function render(): void {
   if (!root) {
     return;
   }
+  destroyAllWatermarks(false);
   root.replaceChildren();
   root.appendChild(renderTopBar());
 
@@ -555,6 +738,7 @@ async function handleVerifyTotp(code: string): Promise<void> {
 
 async function handleLock(): Promise<void> {
   await runAction(async () => {
+    destroyAllWatermarks(true);
     await viewerController.purgeLocalOnly("lock_session");
     const res = await lockSession();
     state.workspaceListing = null;
@@ -568,6 +752,7 @@ async function handleLock(): Promise<void> {
 
 async function handleLogout(): Promise<void> {
   await runAction(async () => {
+    destroyAllWatermarks(true);
     await viewerController.purgeLocalOnly("logout");
     const res = await logout();
     state.workspaceListing = null;
@@ -628,6 +813,7 @@ async function handleOpenDocument(
       passphrase,
     });
     await refreshSnapshot();
+    await syncWatermarkForDocument(doc);
     setBanner(
       `Opened "${doc.virtual_path}" strictly in Rust memory (${doc.access_mode}).`,
       null,
@@ -646,6 +832,7 @@ async function handleOpenInSecureViewer(documentSessionId: string): Promise<void
 
 async function handleCloseDocument(documentSessionId: string): Promise<void> {
   await runAction(async () => {
+    destroyWatermarkForDocument(documentSessionId);
     if (viewerController.getActiveDocumentSessionId() === documentSessionId) {
       await viewerController.closeActiveDocument({
         notifyRust: true,
@@ -668,6 +855,7 @@ async function bootstrap(): Promise<void> {
   render();
   try {
     await onSessionLocked((evt) => {
+      destroyAllWatermarks(true);
       void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
       state.workspaceListing = null;
       setBanner(
@@ -677,6 +865,7 @@ async function bootstrap(): Promise<void> {
       void refreshSnapshot();
     });
     await onSessionPurged((evt) => {
+      destroyAllWatermarks(true);
       void viewerController.purgeLocalOnly(`session_purged:${evt.reason}`);
       state.workspaceListing = null;
       state.lastWorkspaceId = "";
