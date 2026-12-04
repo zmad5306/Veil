@@ -2356,7 +2356,9 @@ mod tests {
         assert!(!rand_a.as_str().contains('/'));
         assert!(!rand_a.as_str().contains('.'));
 
-        let naming_key = BlobNamingKey::generate().unwrap();
+        // Use a deterministic naming key so the 4-hex-digit substring check ("2026")
+        // below cannot randomly collide with a uniform 256-bit HKDF-SHA256 hex digest.
+        let naming_key = BlobNamingKey::from_bytes([0x42; 32]).unwrap();
         let ws_fin =
             WorkspaceId::derive_for_workspace(&naming_key, "org_acme_corp", "Executive_M&A_2026")
                 .unwrap();
