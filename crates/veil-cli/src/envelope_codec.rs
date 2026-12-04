@@ -302,6 +302,34 @@ fn decode_wrapped_key_from_server(
     })
 }
 
+/// Returns the canonical `WorkspaceManifest::custom_attributes` key mapping a
+/// virtual document path to its opaque `resource_id`.
+#[must_use]
+pub fn manifest_resource_attr_key(virtual_path: &str) -> String {
+    format!("res:{virtual_path}")
+}
+
+/// Selects the active wrapped key envelope targeting `device_id` whose `key_version`
+/// matches `expected_key_version`, failing closed on any mismatch.
+pub fn find_active_device_envelope<'a>(
+    envelopes: &'a [WrappedKeyEnvelopeDto],
+    device_id: &str,
+    expected_key_version: u32,
+) -> Result<&'a WrappedKeyEnvelopeDto, CliError> {
+    envelopes
+        .iter()
+        .find(|env| {
+            env.recipient_device_id == device_id
+                && env.status == "active"
+                && env.key_version == expected_key_version
+        })
+        .ok_or_else(|| {
+            CliError::CapabilityDenied(format!(
+                "no active wrapped key envelope matching key_version {expected_key_version} found for device `{device_id}`"
+            ))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;

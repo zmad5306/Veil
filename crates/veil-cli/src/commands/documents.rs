@@ -33,15 +33,16 @@ use veil_storage::{
 };
 
 use crate::capability::CapabilityAccessMode;
-use crate::client::{WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto};
+use crate::client::WrappedEnvelopeInputDto;
 use crate::commands::{
     CommandContext, ensure_step_up, ephemeral_retrieve_verified, open_mounted_nextcloud,
     resolve_device_id, sync_pending_workspace_manifest_envelope, unlock_device_keypair,
 };
 use crate::envelope_codec::{
     WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, decode_x25519_public_key_b64,
-    unwrap_file_dek_from_server, unwrap_workspace_key_from_server, wrap_algorithm_for_cipher,
-    wrap_file_dek_for_server, wrap_workspace_key_for_server,
+    find_active_device_envelope, manifest_resource_attr_key, unwrap_file_dek_from_server,
+    unwrap_workspace_key_from_server, wrap_algorithm_for_cipher, wrap_file_dek_for_server,
+    wrap_workspace_key_for_server,
 };
 use crate::error::CliError;
 use crate::session::write_secure_file_atomic;
@@ -1595,10 +1596,6 @@ async fn share_and_record_in_manifest_best_effort(
 // Internal Helpers
 // ---------------------------------------------------------------------------
 
-fn manifest_resource_attr_key(virtual_path: &str) -> String {
-    format!("res:{virtual_path}")
-}
-
 fn manifest_shares_attr_key(resource_id: &str) -> String {
     format!("shares:{resource_id}")
 }
@@ -1784,29 +1781,6 @@ where
     Err(CliError::Config(
         "exceeded optimistic-concurrency retries while updating workspace manifest".to_owned(),
     ))
-}
-
-/// Selects the active wrapped envelope for `device_id` strictly matching `expected_key_version`.
-///
-/// Fails closed if no active envelope matches `expected_key_version` (never falls back to
-/// a stale or mismatched key version).
-fn find_active_device_envelope<'a>(
-    envelopes: &'a [WrappedKeyEnvelopeDto],
-    device_id: &str,
-    expected_key_version: u32,
-) -> Result<&'a WrappedKeyEnvelopeDto, CliError> {
-    envelopes
-        .iter()
-        .find(|env| {
-            env.recipient_device_id == device_id
-                && env.status == "active"
-                && env.key_version == expected_key_version
-        })
-        .ok_or_else(|| {
-            CliError::CapabilityDenied(format!(
-                "no active wrapped key envelope matching key_version {expected_key_version} found for device `{device_id}`"
-            ))
-        })
 }
 
 /// Collects active X25519 device public keys for:
@@ -2023,6 +1997,7 @@ mod tests {
     use veil_storage::NextcloudSyncConfig;
 
     use super::*;
+    use crate::client::WrappedKeyEnvelopeDto;
 
     #[test]
     fn find_active_device_envelope_fails_closed_on_key_version_mismatch() {

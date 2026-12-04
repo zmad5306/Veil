@@ -21,3 +21,9 @@
 # OS artifacts
 .DS_Store
 Thumbs.db
+
+# Desktop frontend & Tauri build-time generated artifacts
+crates/veil-desktop/ui/node_modules/
+crates/veil-desktop/ui/dist/
+crates/veil-desktop/gen/schemas/
+

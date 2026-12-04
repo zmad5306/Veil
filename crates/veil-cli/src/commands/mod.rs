@@ -17,7 +17,7 @@ use veil_core::{DeviceId, ResourceId, WorkspaceId};
 use veil_crypto::{ClientKeyPair, KdfParams, PurgeRegistry, SharedSecretHandle};
 use veil_storage::{NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend as _};
 
-use crate::capability::{CapabilityAccessMode, CapabilityPinStore, ExpectedCapabilityContext};
+use crate::capability::CapabilityAccessMode;
 use crate::client::{KeyEnvelopeAccessResponseDto, VeilApiClient};
 use crate::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID;
 use crate::error::CliError;
@@ -243,64 +243,18 @@ pub(crate) async fn ephemeral_retrieve_verified(
     device_id: &DeviceId,
     access_mode: Option<CapabilityAccessMode>,
 ) -> Result<KeyEnvelopeAccessResponseDto, CliError> {
-    let server_key = ctx.api.capability_public_key().await?;
-    let pin_store = CapabilityPinStore::from_session_store(&ctx.store);
-    pin_store.verify_and_pin(
-        ctx.api.base_url(),
-        &server_key,
+    crate::capability::ephemeral_retrieve_verified(
+        &ctx.api,
+        &ctx.store,
+        session,
         ctx.pinned_capability_key_fingerprint.as_deref(),
+        workspace_id,
+        resource_id,
+        device_id,
+        access_mode,
         ctx.now(),
-    )?;
-
-    let mut exchange = ctx
-        .api
-        .create_exchange_session(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            workspace_id,
-            resource_id,
-            device_id,
-            access_mode,
-        )
-        .await?;
-
-    let retrieve_res = ctx
-        .api
-        .retrieve_key_envelopes(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            workspace_id,
-            resource_id,
-            device_id,
-            exchange.exchange_session_id,
-            &exchange.retrieval_nonce,
-            access_mode,
-        )
-        .await;
-
-    let response = match retrieve_res {
-        Ok(resp) => resp,
-        Err(err) => {
-            exchange.retrieval_nonce.purge();
-            return Err(err);
-        }
-    };
-
-    let expected = ExpectedCapabilityContext {
-        user_id: &session.user_id,
-        device_id: device_id.as_str(),
-        workspace_id: workspace_id.as_str(),
-        resource_id: resource_id.as_str(),
-        key_version: response.current_key_version,
-        retrieval_nonce: exchange.retrieval_nonce.expose_secret(),
-    };
-    let verify_res = response
-        .capability_claim
-        .verify_strict(&server_key, &expected, ctx.now());
-    exchange.retrieval_nonce.purge();
-    verify_res?;
-
-    Ok(response)
+    )
+    .await
 }
 
 /// Publishes any pending locally-wrapped WKEK envelopes for `workspace_id` to `veil-server`

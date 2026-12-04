@@ -1,0 +1,226 @@
+/**
+ * Typed zero-knowledge IPC client for the Veil Tauri v2 Rust backend.
+ *
+ * Security Invariants:
+ * - Zero ambient network calls (`fetch`, `XMLHttpRequest`, `WebSocket`) exist in WebView JS.
+ * - All authentication, pinned Ed25519 capability verification, key unwrapping, and
+ *   AEAD decryption happen strictly inside Rust `PurgeRegistry` / `SecretBuffer` state.
+ * - No private keys, WKEKs, DEKs, bearer/refresh/step-up tokens, or raw document
+ *   plaintext bytes are ever returned by any IPC command.
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type SessionLifecycleStatus =
+  | "unauthenticated"
+  | "pending_totp"
+  | "authenticated"
+  | "locked";
+
+export type CapabilityAccessMode = "view_only" | "editable";
+
+export interface IpcErrorDto {
+  code: string;
+  message: string;
+  status?: number;
+  retry_after_seconds?: number;
+}
+
+export interface AppStatusDto {
+  desktop_version: string;
+  core_version: string;
+  envelope_format_version: number;
+  cipher_suites: string[];
+  server_url: string;
+  nextcloud_url: string;
+  sync_root_configured: boolean;
+  platform: string;
+  csp_enforced: boolean;
+  open_document_sessions: number;
+}
+
+export interface OpenDocumentSessionDto {
+  document_session_id: string;
+  workspace_id: string;
+  resource_id: string;
+  opaque_blob_id: string;
+  key_version: number;
+  cipher_suite: string;
+  claim_id: string;
+  server_key_id: string;
+  access_mode: CapabilityAccessMode;
+  watermark_required: boolean;
+  watermark_label?: string;
+  original_filename: string;
+  virtual_path: string;
+  mime_hint: string;
+  document_version: number;
+  plaintext_bytes: number;
+  plaintext_sha256: string;
+  created_at: string;
+  modified_at: string;
+  opened_at: string;
+  claim_expires_at: string;
+}
+
+export interface SessionStateDto {
+  status: SessionLifecycleStatus;
+  server_url: string;
+  user_id?: string;
+  username?: string;
+  session_id?: string;
+  role?: string;
+  totp_enrolled: boolean;
+  totp_verified: boolean;
+  step_up_valid: boolean;
+  access_expires_at?: string;
+  step_up_expires_at?: string;
+  active_device_id?: string;
+  open_document_sessions: OpenDocumentSessionDto[];
+}
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+  totp_code?: string;
+}
+
+export interface VerifyTotpRequest {
+  code: string;
+}
+
+export interface LogoutResponseDto {
+  session_revoked: boolean;
+  local_session_cleared: boolean;
+  purged_document_sessions: number;
+  purged_secret_targets: number;
+}
+
+export interface LockSessionResponseDto {
+  status: SessionLifecycleStatus;
+  purged_document_sessions: number;
+  purged_secret_targets: number;
+}
+
+export interface ListWorkspaceEntriesRequest {
+  workspace_id: string;
+  device_id?: string;
+  passphrase: string;
+}
+
+export interface WorkspaceEntryDto {
+  virtual_path: string;
+  resource_id?: string;
+  opaque_blob_id: string;
+  size_bytes: number;
+  hydration: string;
+  sync_status: string;
+  conflict_blobs: string[];
+}
+
+export interface WorkspaceEntriesDto {
+  workspace_id: string;
+  display_name: string;
+  manifest_revision: number;
+  manifest_blob_id: string;
+  access_mode: CapabilityAccessMode;
+  entries: WorkspaceEntryDto[];
+  unindexed_blobs: string[];
+}
+
+export interface OpenDocumentSessionRequest {
+  workspace_id: string;
+  resource_id: string;
+  device_id?: string;
+  passphrase: string;
+}
+
+export interface CloseDocumentSessionRequest {
+  document_session_id: string;
+}
+
+export interface CloseDocumentSessionResponseDto {
+  document_session_id: string;
+  closed: boolean;
+  purged_targets: number;
+  remaining_open_sessions: number;
+}
+
+export interface SessionPurgeEventDto {
+  reason: string;
+  purged_document_sessions: number;
+  purged_secret_targets: number;
+}
+
+export const EVENT_SESSION_LOCKED = "veil://session-locked";
+export const EVENT_SESSION_PURGED = "veil://session-purged";
+
+export function appStatus(): Promise<AppStatusDto> {
+  return invoke<AppStatusDto>("app_status");
+}
+
+export function sessionState(): Promise<SessionStateDto> {
+  return invoke<SessionStateDto>("session_state");
+}
+
+export function login(request: LoginRequest): Promise<SessionStateDto> {
+  return invoke<SessionStateDto>("login", { request });
+}
+
+export function verifyTotp(request: VerifyTotpRequest): Promise<SessionStateDto> {
+  return invoke<SessionStateDto>("verify_totp", { request });
+}
+
+export function logout(): Promise<LogoutResponseDto> {
+  return invoke<LogoutResponseDto>("logout");
+}
+
+export function lockSession(): Promise<LockSessionResponseDto> {
+  return invoke<LockSessionResponseDto>("lock_session");
+}
+
+export function listWorkspaceEntries(
+  request: ListWorkspaceEntriesRequest,
+): Promise<WorkspaceEntriesDto> {
+  return invoke<WorkspaceEntriesDto>("list_workspace_entries", { request });
+}
+
+export function openDocumentSession(
+  request: OpenDocumentSessionRequest,
+): Promise<OpenDocumentSessionDto> {
+  return invoke<OpenDocumentSessionDto>("open_document_session", { request });
+}
+
+export function closeDocumentSession(
+  request: CloseDocumentSessionRequest,
+): Promise<CloseDocumentSessionResponseDto> {
+  return invoke<CloseDocumentSessionResponseDto>("close_document_session", {
+    request,
+  });
+}
+
+export function onSessionLocked(
+  handler: (payload: SessionPurgeEventDto) => void,
+): Promise<UnlistenFn> {
+  return listen<SessionPurgeEventDto>(EVENT_SESSION_LOCKED, (event) => {
+    handler(event.payload);
+  });
+}
+
+export function onSessionPurged(
+  handler: (payload: SessionPurgeEventDto) => void,
+): Promise<UnlistenFn> {
+  return listen<SessionPurgeEventDto>(EVENT_SESSION_PURGED, (event) => {
+    handler(event.payload);
+  });
+}
+
+export function formatIpcError(err: unknown): string {
+  if (typeof err === "object" && err !== null && "message" in err) {
+    const dto = err as Partial<IpcErrorDto>;
+    const code = typeof dto.code === "string" ? `[${dto.code}] ` : "";
+    return `${code}${String(dto.message)}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}

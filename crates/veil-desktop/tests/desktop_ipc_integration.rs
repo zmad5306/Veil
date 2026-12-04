@@ -1,0 +1,859 @@
+//! End-to-end integration tests for `veil-desktop` (Issue #33; HLR §4, §5, §7):
+//! - Live `veil-server` + `NextcloudSyncBackend` + `DesktopAppState` IPC workflows
+//! - State machine transitions (`unauthenticated` -> `pending_totp` -> `authenticated`
+//!   -> `locked` -> `authenticated` -> `unauthenticated`)
+//! - Strict zero-knowledge IPC serialization boundary (zero raw keys, tokens,
+//!   passphrases, passwords, or decrypted plaintext bytes ever serialized across IPC)
+//! - Pinned Ed25519 capability verification (`Editable` vs `ViewOnly`, fail-closed on
+//!   fingerprint mismatch and expired claims)
+//! - Deterministic `PurgeRegistry` teardown zeroization on `close_document_session`,
+//!   `lock_session`, `logout`, window close, and application exit.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::large_futures
+)]
+
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+
+use chrono::Utc;
+use clap::Parser as _;
+use reqwest::{Client, StatusCode};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use totp_rs::{Algorithm, Secret, TOTP};
+use veil_cli::{
+    CapabilityAccessMode, Cli, CliClock, ScriptedSecretInput, SecretText, SessionStore,
+    run_cli_with_io_and_clock,
+};
+use veil_crypto::KdfParams;
+use veil_desktop::{
+    DesktopAppState, DesktopError, DesktopRuntimeConfig, ListWorkspaceEntriesRequest, LoginRequest,
+    OpenDocumentSessionRequest, SessionLifecycleStatus, VerifyTotpRequest,
+    validate_embedded_security_configs,
+};
+use veil_server::{
+    AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
+    InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore, STEP_UP_HEADER,
+    SecretBytes32, SecretString, ServerConfig, TestClock, build_router,
+};
+
+const BOOTSTRAP_SECRET: &str = "veil-desktop-it-bootstrap-secret-2026";
+const PLAINTEXT_SENTINEL: &[u8] =
+    b"TOP_SECRET_BOARD_MERGER_DOCUMENT_PLAINTEXT_SENTINEL_2026_DO_NOT_LEAK";
+
+struct AdminActor {
+    access_token: String,
+    step_up_token: String,
+    totp_secret: String,
+}
+
+struct DesktopTestHarness {
+    server_url: String,
+    clock: Arc<TestClock>,
+    http: Client,
+    sync_root: TempDir,
+    work_dir: TempDir,
+    _server_handle: tokio::task::JoinHandle<()>,
+}
+
+impl DesktopTestHarness {
+    async fn spawn() -> Self {
+        let clock = Arc::new(TestClock::new(Utc::now()));
+        let identity_store = Arc::new(InMemoryIdentityStore::new());
+        let policy_store = Arc::new(InMemoryPolicyStore::new());
+        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+        let audit_store = Arc::new(InMemoryAuditStore::new());
+
+        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        config.argon2 = Argon2Config::fast_for_tests();
+        config.totp_encryption_key = SecretBytes32::new([0x5a; 32]);
+        config.using_dev_totp_key = false;
+        config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+        config.access_token_ttl_secs = 3600;
+        config.refresh_token_ttl_secs = 7200;
+        config.step_up_ttl_secs = 300;
+        config.capability_claim_ttl_secs = 120;
+        config.totp_max_attempts = 10;
+        config.totp_rate_limit_window_secs = 180;
+
+        let state = AppState::with_stores(
+            Arc::new(config),
+            identity_store,
+            policy_store,
+            key_vault,
+            audit_store,
+            Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+        )
+        .unwrap();
+
+        let router = build_router(state);
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            server_url: format!("http://{addr}"),
+            clock,
+            http: Client::new(),
+            sync_root: tempfile::tempdir().unwrap(),
+            work_dir: tempfile::tempdir().unwrap(),
+            _server_handle: server_handle,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.server_url)
+    }
+
+    fn cli_clock(&self) -> CliClock {
+        let clock = Arc::clone(&self.clock);
+        Arc::new(move || clock.now())
+    }
+
+    fn generate_totp_code(&self, secret_base32: &str) -> String {
+        let secret = Secret::Encoded(secret_base32.to_owned())
+            .to_bytes()
+            .unwrap();
+        let totp = TOTP::new(
+            Algorithm::SHA1,
+            6,
+            1,
+            30,
+            secret,
+            Some("Veil".to_owned()),
+            "desktop-it".to_owned(),
+        )
+        .unwrap();
+        let unix_secs = u64::try_from(self.clock.now().timestamp()).unwrap();
+        totp.generate(unix_secs)
+    }
+
+    fn advance_totp_window(&self) {
+        self.clock.advance_secs(31);
+    }
+
+    async fn run_cli(
+        &self,
+        config_dir: &Path,
+        subargs: &[&str],
+        input: &mut ScriptedSecretInput,
+    ) -> Value {
+        let mut argv = vec![
+            "veil".to_owned(),
+            "--json".to_owned(),
+            "--server-url".to_owned(),
+            self.server_url.clone(),
+            "--config-dir".to_owned(),
+            config_dir.display().to_string(),
+            "--sync-root".to_owned(),
+            self.sync_root.path().display().to_string(),
+        ];
+        argv.extend(subargs.iter().map(|s| (*s).to_owned()));
+
+        let cli = Cli::parse_from(argv);
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        run_cli_with_io_and_clock(
+            cli,
+            KdfParams::new(1024, 1, 1).unwrap(),
+            self.cli_clock(),
+            input,
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .await
+        .unwrap();
+        serde_json::from_slice(&stdout_buf).unwrap()
+    }
+
+    async fn bootstrap_admin(&self) -> AdminActor {
+        let email = "admin@veil.test";
+        let password = "AdminBootstrapPassword!99";
+        let resp = self
+            .http
+            .post(self.url("/v1/admin/bootstrap"))
+            .header(BOOTSTRAP_TOKEN_HEADER, BOOTSTRAP_SECRET)
+            .json(&json!({ "username": email, "password": password }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let login: Value = self
+            .http
+            .post(self.url("/v1/auth/login"))
+            .json(&json!({ "username": email, "password": password }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let access_token = login["access_token"].as_str().unwrap().to_owned();
+
+        let enroll: Value = self
+            .http
+            .post(self.url("/v1/auth/totp/enroll"))
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let totp_secret = enroll["secret_base32"].as_str().unwrap().to_owned();
+        let code = self.generate_totp_code(&totp_secret);
+
+        let confirm: Value = self
+            .http
+            .post(self.url("/v1/auth/totp/confirm"))
+            .bearer_auth(&access_token)
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let step_up_token = confirm["step_up_token"].as_str().unwrap().to_owned();
+
+        AdminActor {
+            access_token,
+            step_up_token,
+            totp_secret,
+        }
+    }
+
+    async fn assign_role(
+        &self,
+        admin: &mut AdminActor,
+        workspace_id: &str,
+        user_id: &str,
+        role: &str,
+    ) {
+        self.advance_totp_window();
+        let code = self.generate_totp_code(&admin.totp_secret);
+        let step: Value = self
+            .http
+            .post(self.url("/v1/auth/totp/verify"))
+            .bearer_auth(&admin.access_token)
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        step["step_up_token"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut admin.step_up_token);
+
+        let resp = self
+            .http
+            .post(self.url(&format!("/v1/policies/{workspace_id}/roles")))
+            .bearer_auth(&admin.access_token)
+            .header(STEP_UP_HEADER, &admin.step_up_token)
+            .json(&json!({ "user_id": user_id, "role": role }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    async fn provision_user(
+        &self,
+        config_dir: &Path,
+        email: &str,
+        password: &str,
+        device_id: &str,
+        passphrase: &str,
+    ) -> (String, String) {
+        let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+        let reg = self
+            .run_cli(
+                config_dir,
+                &["register", "--email", email, "--password-stdin"],
+                &mut reg_in,
+            )
+            .await;
+        let user_id = reg["user_id"].as_str().unwrap().to_owned();
+
+        let mut login_in = ScriptedSecretInput::from_stdin_lines([password]);
+        let _ = self
+            .run_cli(
+                config_dir,
+                &["login", "--email", email, "--password-stdin"],
+                &mut login_in,
+            )
+            .await;
+
+        // Enroll and confirm TOTP via API directly so we retain secret_base32 for live codes.
+        let store = SessionStore::new(config_dir.to_path_buf());
+        let sess = store.load_required().unwrap();
+        let enroll: Value = self
+            .http
+            .post(self.url("/v1/auth/totp/enroll"))
+            .bearer_auth(sess.access_token.expose_secret())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let totp_secret = enroll["secret_base32"].as_str().unwrap().to_owned();
+        drop(sess);
+
+        let confirm_code = self.generate_totp_code(&totp_secret);
+        let mut confirm_in = ScriptedSecretInput::from_stdin_lines([confirm_code]);
+        let _ = self
+            .run_cli(
+                config_dir,
+                &["totp", "confirm", "--code-stdin"],
+                &mut confirm_in,
+            )
+            .await;
+
+        self.advance_totp_window();
+        let dev_code = self.generate_totp_code(&totp_secret);
+        let mut dev_in = ScriptedSecretInput::from_stdin_lines([passphrase.to_owned(), dev_code]);
+        let _ = self
+            .run_cli(
+                config_dir,
+                &[
+                    "device",
+                    "enroll",
+                    "--device-id",
+                    device_id,
+                    "--totp-stdin",
+                    "--passphrase-stdin",
+                ],
+                &mut dev_in,
+            )
+            .await;
+
+        (user_id, totp_secret)
+    }
+
+    fn desktop_state(
+        &self,
+        config_dir: &Path,
+        pinned_fp: Option<String>,
+        clock: Option<CliClock>,
+    ) -> DesktopAppState {
+        DesktopAppState::with_clock(
+            DesktopRuntimeConfig {
+                server_url: self.server_url.clone(),
+                nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+                config_dir: config_dir.to_path_buf(),
+                sync_root: Some(self.sync_root.path().to_path_buf()),
+                pinned_capability_key_fingerprint: pinned_fp,
+                kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            },
+            clock.unwrap_or_else(|| self.cli_clock()),
+        )
+        .unwrap()
+    }
+}
+
+fn assert_ipc_payload_contains_no_secrets<T: Serialize>(
+    label: &str,
+    payload: &T,
+    forbidden_values: &[&str],
+) {
+    let encoded = serde_json::to_string(payload).unwrap();
+    for secret in forbidden_values {
+        assert!(
+            !secret.is_empty() && !encoded.contains(secret),
+            "IPC payload `{label}` leaked secret value!"
+        );
+    }
+    for forbidden_key in [
+        "\"access_token\"",
+        "\"refresh_token\"",
+        "\"step_up_token\"",
+        "\"private_key\"",
+        "\"secret_key\"",
+        "\"passphrase\"",
+        "\"password\"",
+        "\"raw_dek\"",
+        "\"raw_wkek\"",
+    ] {
+        assert!(
+            !encoded.contains(forbidden_key),
+            "IPC payload `{label}` serialized forbidden secret field `{forbidden_key}`: {encoded}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
+    // 1. Validate hardened Tauri v2 CSP & minimized capabilities.
+    validate_embedded_security_configs().unwrap();
+
+    let h = DesktopTestHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cfg = h.work_dir.path().join("alice-cfg");
+    let alice_email = "alice@veil.test";
+    let alice_password = "AliceDesktopPassword!2026";
+    let alice_passphrase = "AliceKeystorePassphrase!9876";
+    let alice_device = "dev_alice_desktop_01";
+
+    let (alice_user_id, alice_totp_secret) = h
+        .provision_user(
+            &alice_cfg,
+            alice_email,
+            alice_password,
+            alice_device,
+            alice_passphrase,
+        )
+        .await;
+
+    // Create workspace & encrypt a document via veil-cli so desktop opens real encrypted blobs.
+    h.advance_totp_window();
+    let ws_code = h.generate_totp_code(&alice_totp_secret);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let ws_out = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Board Room",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+        .await;
+
+    let input_file = h.work_dir.path().join("merger_plan.pdf");
+    fs::write(&input_file, PLAINTEXT_SENTINEL).unwrap();
+
+    h.advance_totp_window();
+    let enc_code = h.generate_totp_code(&alice_totp_secret);
+    let mut enc_in = ScriptedSecretInput::from_stdin_lines([alice_passphrase.to_owned(), enc_code]);
+    let enc_out = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &workspace_id,
+                "--input",
+                &input_file.display().to_string(),
+                "--virtual-path",
+                "/Board/Merger_Plan.pdf",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc_in,
+        )
+        .await;
+    let resource_id = enc_out["resource_id"].as_str().unwrap().to_owned();
+
+    // 2. Boot DesktopAppState for Alice and test full IPC state transitions.
+    let desktop = h.desktop_state(&alice_cfg, None, None);
+
+    let status = desktop.app_status();
+    assert!(status.csp_enforced);
+    assert!(status.sync_root_configured);
+    assert_eq!(status.open_document_sessions, 0);
+
+    let initial_session = desktop.session_state();
+    assert_eq!(
+        initial_session.status,
+        SessionLifecycleStatus::Unauthenticated
+    );
+
+    // Two-step login: password first -> PendingTotp.
+    let pending = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password),
+            totp_code: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending.status, SessionLifecycleStatus::PendingTotp);
+    assert!(pending.totp_enrolled);
+    assert!(!pending.totp_verified);
+    assert_eq!(pending.active_device_id.as_deref(), Some(alice_device));
+
+    // Protected workspace/document commands MUST fail closed while PendingTotp.
+    let pending_list_err = desktop
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: workspace_id.clone(),
+            device_id: None,
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(pending_list_err, DesktopError::TotpRequired(_)));
+
+    // Complete MFA via verify_totp -> Authenticated.
+    h.advance_totp_window();
+    let live_code = h.generate_totp_code(&alice_totp_secret);
+    let authed = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(live_code),
+        })
+        .await
+        .unwrap();
+    assert_eq!(authed.status, SessionLifecycleStatus::Authenticated);
+    assert!(authed.totp_verified);
+    assert!(authed.step_up_valid);
+
+    // Grab persisted raw tokens strictly to prove they NEVER appear in any IPC response.
+    let persisted = SessionStore::new(alice_cfg.clone())
+        .load_required()
+        .unwrap();
+    let raw_access = persisted.access_token.expose_secret().to_owned();
+    let raw_refresh = persisted.refresh_token.expose_secret().to_owned();
+    let raw_step_up = persisted
+        .step_up_token
+        .as_ref()
+        .unwrap()
+        .expose_secret()
+        .to_owned();
+    let plaintext_str = std::str::from_utf8(PLAINTEXT_SENTINEL).unwrap();
+    let forbidden_secrets = [
+        alice_password,
+        alice_passphrase,
+        raw_access.as_str(),
+        raw_refresh.as_str(),
+        raw_step_up.as_str(),
+        plaintext_str,
+    ];
+
+    // VFS-safe workspace manifest listing.
+    let entries = desktop
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: workspace_id.clone(),
+            device_id: None,
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    assert_eq!(entries.display_name, "Board Room");
+    assert_eq!(entries.access_mode, CapabilityAccessMode::Editable);
+    assert_eq!(entries.entries.len(), 1);
+    assert_eq!(entries.entries[0].virtual_path, "/Board/Merger_Plan.pdf");
+    assert_eq!(
+        entries.entries[0].resource_id.as_deref(),
+        Some(resource_id.as_str())
+    );
+    assert_eq!(entries.entries[0].hydration, "hydrated");
+    assert_eq!(entries.entries[0].sync_status, "synced");
+
+    // Open document session strictly in Rust memory.
+    let doc_session = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            device_id: None,
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    assert_eq!(doc_session.virtual_path, "/Board/Merger_Plan.pdf");
+    assert_eq!(doc_session.access_mode, CapabilityAccessMode::Editable);
+    assert_eq!(
+        doc_session.plaintext_bytes,
+        u64::try_from(PLAINTEXT_SENTINEL.len()).unwrap()
+    );
+    assert_eq!(
+        doc_session.plaintext_sha256,
+        hex::encode(Sha256::digest(PLAINTEXT_SENTINEL))
+    );
+    assert_eq!(desktop.open_document_session_count(), 1);
+
+    // Zero-knowledge IPC serialization audit across ALL IPC response payloads.
+    let authed_with_doc = desktop.session_state();
+    assert_ipc_payload_contains_no_secrets("app_status", &desktop.app_status(), &forbidden_secrets);
+    assert_ipc_payload_contains_no_secrets("session_state", &authed_with_doc, &forbidden_secrets);
+    assert_ipc_payload_contains_no_secrets("list_workspace_entries", &entries, &forbidden_secrets);
+    assert_ipc_payload_contains_no_secrets(
+        "open_document_session",
+        &doc_session,
+        &forbidden_secrets,
+    );
+
+    // Close individual document session -> immediate PurgeRegistry::on_file_close().
+    let closed = desktop
+        .close_document_session(doc_session.document_session_id)
+        .unwrap();
+    assert!(closed.closed);
+    assert!(closed.purged_targets >= 2);
+    assert_eq!(closed.remaining_open_sessions, 0);
+    assert_eq!(desktop.open_document_session_count(), 0);
+
+    // Open again, then test lock_session -> purges document session & locks state.
+    let _doc2 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            device_id: None,
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    assert_eq!(desktop.open_document_session_count(), 1);
+
+    let locked = desktop.lock_session();
+    assert_eq!(locked.status, SessionLifecycleStatus::Locked);
+    assert_eq!(locked.purged_document_sessions, 1);
+    assert!(locked.purged_secret_targets >= 2);
+    assert_eq!(desktop.open_document_session_count(), 0);
+
+    // Locked session MUST fail closed on workspace/document commands.
+    let locked_err = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            device_id: None,
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(locked_err, DesktopError::SessionLocked(_)));
+
+    // Single-step login with inline TOTP code -> Authenticated -> open doc -> logout purges all.
+    h.advance_totp_window();
+    let inline_code = h.generate_totp_code(&alice_totp_secret);
+    let relogin = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password),
+            totp_code: Some(SecretText::new(inline_code)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(relogin.status, SessionLifecycleStatus::Authenticated);
+    assert!(relogin.totp_verified);
+
+    let _doc3 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id,
+            resource_id,
+            device_id: None,
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    assert_eq!(desktop.open_document_session_count(), 1);
+
+    let logged_out = desktop.logout().await.unwrap();
+    assert!(logged_out.session_revoked);
+    assert!(logged_out.local_session_cleared);
+    assert_eq!(logged_out.purged_document_sessions, 1);
+    assert_eq!(desktop.open_document_session_count(), 0);
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Unauthenticated
+    );
+}
+
+#[tokio::test]
+async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
+    let h = DesktopTestHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cfg = h.work_dir.path().join("alice-cfg-2");
+    let bob_cfg = h.work_dir.path().join("bob-cfg-2");
+
+    let (alice_user_id, alice_totp) = h
+        .provision_user(
+            &alice_cfg,
+            "alice2@veil.test",
+            "Alice2Password!2026",
+            "dev_alice_2",
+            "Alice2Passphrase!2026",
+        )
+        .await;
+    let (bob_user_id, bob_totp) = h
+        .provision_user(
+            &bob_cfg,
+            "bob2@veil.test",
+            "Bob2Password!2026",
+            "dev_bob_2",
+            "Bob2Passphrase!2026",
+        )
+        .await;
+
+    h.advance_totp_window();
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice_totp)]);
+    let ws_out = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Audit Room",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
+        .await;
+    h.assign_role(&mut admin, &workspace_id, &bob_user_id, "viewer")
+        .await;
+
+    let input_file = h.work_dir.path().join("audit_report.pdf");
+    fs::write(&input_file, PLAINTEXT_SENTINEL).unwrap();
+
+    h.advance_totp_window();
+    let mut enc_in = ScriptedSecretInput::from_stdin_lines([
+        "Alice2Passphrase!2026".to_owned(),
+        h.generate_totp_code(&alice_totp),
+    ]);
+    let enc_out = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &workspace_id,
+                "--input",
+                &input_file.display().to_string(),
+                "--virtual-path",
+                "/Audit/Report.pdf",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc_in,
+        )
+        .await;
+    let resource_id = enc_out["resource_id"].as_str().unwrap().to_owned();
+
+    // Share with Bob (viewer -> ViewOnly capability).
+    h.advance_totp_window();
+    let mut share_in = ScriptedSecretInput::from_stdin_lines([
+        "Alice2Passphrase!2026".to_owned(),
+        h.generate_totp_code(&alice_totp),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "share",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &resource_id,
+                "--recipient-user",
+                &bob_user_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut share_in,
+        )
+        .await;
+
+    // 1. Wrong pinned Ed25519 fingerprint MUST fail closed before decrypting anything.
+    let bad_pin_desktop = h.desktop_state(&bob_cfg, Some("0".repeat(64)), None);
+    h.advance_totp_window();
+    let _ = bad_pin_desktop
+        .login(LoginRequest {
+            email: "bob2@veil.test".to_owned(),
+            password: SecretText::new("Bob2Password!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&bob_totp))),
+        })
+        .await
+        .unwrap();
+
+    let bad_pin_err = bad_pin_desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            device_id: None,
+            passphrase: SecretText::new("Bob2Passphrase!2026"),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_pin_err, DesktopError::CapabilityDenied(_)));
+    assert_eq!(bad_pin_desktop.open_document_session_count(), 0);
+
+    // 2. Expired capability claim (client clock far past claim TTL) MUST fail closed.
+    let future_clock_src = Arc::clone(&h.clock);
+    let expired_clock: CliClock =
+        Arc::new(move || future_clock_src.now() + chrono::TimeDelta::seconds(600));
+    let expired_desktop = h.desktop_state(&bob_cfg, None, Some(expired_clock));
+    h.advance_totp_window();
+    let _ = expired_desktop
+        .login(LoginRequest {
+            email: "bob2@veil.test".to_owned(),
+            password: SecretText::new("Bob2Password!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&bob_totp))),
+        })
+        .await
+        .unwrap();
+    let expired_err = expired_desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            device_id: None,
+            passphrase: SecretText::new("Bob2Passphrase!2026"),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(expired_err, DesktopError::CapabilityDenied(_)));
+    assert_eq!(expired_desktop.open_document_session_count(), 0);
+
+    // 3. Valid TOFU pin succeeds for Bob with strictly enforced ViewOnly access mode,
+    //    and app exit hook purges all open document sessions immediately.
+    let bob_desktop = h.desktop_state(&bob_cfg, None, None);
+    h.advance_totp_window();
+    let _ = bob_desktop
+        .login(LoginRequest {
+            email: "bob2@veil.test".to_owned(),
+            password: SecretText::new("Bob2Password!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&bob_totp))),
+        })
+        .await
+        .unwrap();
+
+    let bob_doc = bob_desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id,
+            resource_id,
+            device_id: None,
+            passphrase: SecretText::new("Bob2Passphrase!2026"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(bob_doc.access_mode, CapabilityAccessMode::ViewOnly);
+    assert_eq!(bob_desktop.open_document_session_count(), 1);
+
+    let exit_summary = bob_desktop.purge_all_for_app_exit();
+    assert_eq!(exit_summary.purged_document_sessions, 1);
+    assert!(exit_summary.purged_secret_targets >= 2);
+    assert_eq!(bob_desktop.open_document_session_count(), 0);
+    assert_eq!(
+        bob_desktop.session_state().status,
+        SessionLifecycleStatus::Unauthenticated
+    );
+}

@@ -1,0 +1,485 @@
+//! Typed, zero-knowledge Rust-to-`WebView` IPC request/response contracts and
+//! Tauri v2 command handlers.
+//!
+//! # Security Boundary
+//! - Request structs accepting credentials (`LoginRequest`, `VerifyTotpRequest`,
+//!   `ListWorkspaceEntriesRequest`, `OpenDocumentSessionRequest`) wrap sensitive
+//!   strings in zeroizing [`SecretText`], redact all secret fields in [`fmt::Debug`],
+//!   and intentionally omit [`Serialize`] so secrets can never be echoed back.
+//! - Response DTOs serialize ONLY non-secret status, session lifecycle metadata,
+//!   decrypted workspace entry listings, and verified document session summaries.
+//!   Raw private keys, WKEKs, DEKs, keystore passphrases, bearer/refresh/step-up
+//!   tokens, and decrypted document plaintext bytes NEVER cross IPC into JS memory.
+
+use core::fmt;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter as _, State};
+use uuid::Uuid;
+use veil_cli::{CapabilityAccessMode, SecretText};
+
+use crate::error::DesktopError;
+use crate::state::{DesktopAppState, SessionLifecycleStatus};
+
+/// Non-secret Tauri event emitted when the session transitions to locked and
+/// all Rust-side document sessions & tokens are purged.
+pub const EVENT_SESSION_LOCKED: &str = "veil://session-locked";
+
+/// Non-secret Tauri event emitted when all Rust-side secrets are purged on
+/// logout, window close, or application exit.
+pub const EVENT_SESSION_PURGED: &str = "veil://session-purged";
+
+// ---------------------------------------------------------------------------
+// IPC Request Payloads (Deserialize ONLY — NEVER Serialize)
+// ---------------------------------------------------------------------------
+
+/// Credentials submitted by the `WebView` to authenticate with `veil-server`.
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    /// Account email address or username.
+    pub email: String,
+    /// Account password wrapped in zeroizing [`SecretText`].
+    pub password: SecretText,
+    /// Optional 6-digit RFC 6238 TOTP code for single-step MFA login.
+    #[serde(default)]
+    pub totp_code: Option<SecretText>,
+}
+
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Live RFC 6238 TOTP code submitted to complete MFA login or refresh step-up.
+#[derive(Deserialize)]
+pub struct VerifyTotpRequest {
+    /// 6-digit TOTP authenticator code wrapped in zeroizing [`SecretText`].
+    pub code: SecretText,
+}
+
+impl fmt::Debug for VerifyTotpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyTotpRequest")
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Parameters for VFS-safe encrypted workspace manifest listing.
+#[derive(Deserialize)]
+pub struct ListWorkspaceEntriesRequest {
+    /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    pub workspace_id: String,
+    /// Optional explicit device identifier override (defaults to active enrolled device).
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    pub passphrase: SecretText,
+}
+
+impl fmt::Debug for ListWorkspaceEntriesRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListWorkspaceEntriesRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("device_id", &self.device_id)
+            .field("passphrase", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Parameters for opening a policy-verified, Rust-resident in-memory document session.
+#[derive(Deserialize)]
+pub struct OpenDocumentSessionRequest {
+    /// Opaque workspace identifier owning the document.
+    pub workspace_id: String,
+    /// Opaque resource identifier to retrieve and decrypt strictly in Rust memory.
+    pub resource_id: String,
+    /// Optional explicit device identifier override (defaults to active enrolled device).
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    pub passphrase: SecretText,
+}
+
+impl fmt::Debug for OpenDocumentSessionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenDocumentSessionRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("device_id", &self.device_id)
+            .field("passphrase", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Parameters for closing and zeroizing a single Rust-side document session.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CloseDocumentSessionRequest {
+    /// Unique Rust-side document session identifier returned by `open_document_session`.
+    pub document_session_id: Uuid,
+}
+
+// ---------------------------------------------------------------------------
+// Non-Secret IPC Response DTOs
+// ---------------------------------------------------------------------------
+
+/// Non-secret runtime metadata returned by `app_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStatusDto {
+    /// `veil-desktop` crate version.
+    pub desktop_version: String,
+    /// `veil-core` crate version.
+    pub core_version: String,
+    /// AEAD envelope format version.
+    pub envelope_format_version: u16,
+    /// Supported AEAD payload cipher suites.
+    pub cipher_suites: Vec<String>,
+    /// Configured Orchestration Server base URL.
+    pub server_url: String,
+    /// Configured Nextcloud storage endpoint URL.
+    pub nextcloud_url: String,
+    /// Whether a local Nextcloud sync root directory is configured.
+    pub sync_root_configured: bool,
+    /// Host operating system identifier (`linux`, `macos`, `windows`).
+    pub platform: String,
+    /// Whether hardened CSP and minimized Tauri capabilities passed verification.
+    pub csp_enforced: bool,
+    /// Number of currently open Rust-side in-memory document sessions.
+    pub open_document_sessions: usize,
+}
+
+/// Non-secret summary of a currently open Rust-side document session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDocumentSessionDto {
+    /// Unique Rust-side session handle identifier.
+    pub document_session_id: Uuid,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque resource identifier.
+    pub resource_id: String,
+    /// Opaque encrypted blob identifier in blind storage.
+    pub opaque_blob_id: String,
+    /// Monotonic key version authenticated by the server capability claim.
+    pub key_version: u32,
+    /// Payload AEAD cipher suite used for the blob.
+    pub cipher_suite: String,
+    /// Verified Ed25519 capability claim identifier.
+    pub claim_id: Uuid,
+    /// Verified server Ed25519 key identifier.
+    pub server_key_id: String,
+    /// Enforced client access mode from the verified capability claim.
+    pub access_mode: CapabilityAccessMode,
+    /// Whether watermarking is mandated by policy.
+    pub watermark_required: bool,
+    /// Optional non-secret watermark label mandated by policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_label: Option<String>,
+    /// Decrypted original filename from `DocumentMetadata`.
+    pub original_filename: String,
+    /// Decrypted virtual path from `DocumentMetadata`.
+    pub virtual_path: String,
+    /// Decrypted MIME rendering hint from `DocumentMetadata`.
+    pub mime_hint: String,
+    /// Decrypted document revision counter.
+    pub document_version: u64,
+    /// Exact decrypted plaintext length in bytes (kept strictly in Rust `SecretBuffer`).
+    pub plaintext_bytes: u64,
+    /// Lowercase hex SHA-256 digest of the decrypted plaintext (computed strictly in Rust).
+    pub plaintext_sha256: String,
+    /// Document creation timestamp from `DocumentMetadata`.
+    pub created_at: DateTime<Utc>,
+    /// Document last-modification timestamp from `DocumentMetadata`.
+    pub modified_at: DateTime<Utc>,
+    /// Timestamp when this Rust-side document session was opened.
+    pub opened_at: DateTime<Utc>,
+    /// Expiration timestamp of the verified Ed25519 capability claim.
+    pub claim_expires_at: DateTime<Utc>,
+}
+
+/// Non-secret session lifecycle snapshot returned by `session_state`, `login`, and `verify_totp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStateDto {
+    /// Current session lifecycle state (`unauthenticated`, `pending_totp`, `authenticated`, `locked`).
+    pub status: SessionLifecycleStatus,
+    /// Active Orchestration Server base URL.
+    pub server_url: String,
+    /// Authenticated or locked opaque user identifier, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// Normalized account username/email, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Active server-side session identifier, if authenticated or pending TOTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
+    /// Assigned account role (`user` or `admin`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Whether RFC 6238 TOTP MFA is confirmed on this account.
+    pub totp_enrolled: bool,
+    /// Whether the active session completed TOTP verification.
+    pub totp_verified: bool,
+    /// Whether a non-expired TOTP step-up assertion is currently held in Rust memory.
+    pub step_up_valid: bool,
+    /// Access token expiration timestamp, if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_expires_at: Option<DateTime<Utc>>,
+    /// Cached step-up assertion expiration timestamp, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_expires_at: Option<DateTime<Utc>>,
+    /// Active enrolled local device identifier, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_device_id: Option<String>,
+    /// Non-secret summaries of currently open Rust-side document sessions.
+    pub open_document_sessions: Vec<OpenDocumentSessionDto>,
+}
+
+/// Non-secret summary returned by `logout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutResponseDto {
+    /// Whether the remote session on `veil-server` was revoked.
+    pub session_revoked: bool,
+    /// Whether the local `session.json` file was overwritten and removed.
+    pub local_session_cleared: bool,
+    /// Number of open Rust-side document sessions closed and zeroized.
+    pub purged_document_sessions: usize,
+    /// Number of registered [`veil_crypto::Purgeable`] targets scrubbed.
+    pub purged_secret_targets: usize,
+}
+
+/// Non-secret summary returned by `lock_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockSessionResponseDto {
+    /// Resulting session lifecycle state (`locked` or `unauthenticated`).
+    pub status: SessionLifecycleStatus,
+    /// Number of open Rust-side document sessions closed and zeroized.
+    pub purged_document_sessions: usize,
+    /// Number of registered [`veil_crypto::Purgeable`] targets scrubbed.
+    pub purged_secret_targets: usize,
+}
+
+/// Non-secret workspace document entry returned by `list_workspace_entries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEntryDto {
+    /// Decrypted client-side virtual document path.
+    pub virtual_path: String,
+    /// Associated opaque resource identifier, if indexed in the workspace manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    /// Opaque encrypted blob identifier in blind storage.
+    pub opaque_blob_id: String,
+    /// Ciphertext size in bytes reported by blind storage metadata.
+    pub size_bytes: u64,
+    /// VFS local materialization posture (`hydrated`, `dehydrated_placeholder`, or `missing`).
+    pub hydration: String,
+    /// Normalized sync/conflict posture (`synced`, `conflict`, or `missing_on_storage`).
+    pub sync_status: String,
+    /// Opaque conflict sibling blob IDs observed on disk, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_blobs: Vec<String>,
+}
+
+/// Non-secret workspace listing returned by `list_workspace_entries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEntriesDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Decrypted client-side workspace display name.
+    pub display_name: String,
+    /// Monotonic workspace manifest revision.
+    pub manifest_revision: u64,
+    /// Opaque blob identifier storing the encrypted workspace manifest.
+    pub manifest_blob_id: String,
+    /// Verified capability access mode granted by `veil-server` for the manifest.
+    pub access_mode: CapabilityAccessMode,
+    /// Decrypted virtual document entries correlated with VFS-safe blind storage metadata.
+    pub entries: Vec<WorkspaceEntryDto>,
+    /// Opaque blobs on storage not indexed in the workspace manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unindexed_blobs: Vec<String>,
+}
+
+/// Non-secret summary returned by `close_document_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseDocumentSessionResponseDto {
+    /// Closed Rust-side document session identifier.
+    pub document_session_id: Uuid,
+    /// Always `true` when the session was found and closed.
+    pub closed: bool,
+    /// Number of registered [`veil_crypto::Purgeable`] targets scrubbed for this document.
+    pub purged_targets: usize,
+    /// Remaining open Rust-side document sessions.
+    pub remaining_open_sessions: usize,
+}
+
+/// Non-secret payload emitted on `veil://session-locked` and `veil://session-purged`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPurgeEventDto {
+    /// Lifecycle trigger description (`lock_session`, `logout`, `window_close`, `app_exit`).
+    pub reason: String,
+    /// Number of open document sessions closed and zeroized.
+    pub purged_document_sessions: usize,
+    /// Number of registered secret containers scrubbed.
+    pub purged_secret_targets: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Tauri v2 IPC Command Handlers
+// ---------------------------------------------------------------------------
+
+/// Returns non-secret desktop runtime, cryptographic suite, and security posture metadata.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn app_status(state: State<'_, Arc<DesktopAppState>>) -> Result<AppStatusDto, DesktopError> {
+    Ok(state.app_status())
+}
+
+/// Returns the current non-secret session lifecycle snapshot and open document session summaries.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn session_state(
+    state: State<'_, Arc<DesktopAppState>>,
+) -> Result<SessionStateDto, DesktopError> {
+    Ok(state.session_state())
+}
+
+/// Authenticates with `veil-server`, keeping all bearer/refresh/step-up tokens strictly in Rust memory.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn login(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: LoginRequest,
+) -> Result<SessionStateDto, DesktopError> {
+    state.login(request).await
+}
+
+/// Verifies a live RFC 6238 TOTP code to complete MFA login or refresh a step-up assertion.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn verify_totp(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: VerifyTotpRequest,
+) -> Result<SessionStateDto, DesktopError> {
+    state.verify_totp(request).await
+}
+
+/// Purges all open document sessions, revokes the remote session, and wipes local tokens.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn logout(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopAppState>>,
+) -> Result<LogoutResponseDto, DesktopError> {
+    let resp = state.logout().await?;
+    let _ = app.emit(
+        EVENT_SESSION_PURGED,
+        SessionPurgeEventDto {
+            reason: "logout".to_owned(),
+            purged_document_sessions: resp.purged_document_sessions,
+            purged_secret_targets: resp.purged_secret_targets,
+        },
+    );
+    Ok(resp)
+}
+
+/// Immediately purges all open document sessions and in-memory tokens and locks the desktop session.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn lock_session(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopAppState>>,
+) -> Result<LockSessionResponseDto, DesktopError> {
+    let resp = state.lock_session();
+    let _ = app.emit(
+        EVENT_SESSION_LOCKED,
+        SessionPurgeEventDto {
+            reason: "lock_session".to_owned(),
+            purged_document_sessions: resp.purged_document_sessions,
+            purged_secret_targets: resp.purged_secret_targets,
+        },
+    );
+    Ok(resp)
+}
+
+/// Performs VFS-safe workspace listing by verifying the pinned Ed25519 manifest capability
+/// and decrypting ONLY the workspace manifest strictly inside Rust memory.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn list_workspace_entries(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: ListWorkspaceEntriesRequest,
+) -> Result<WorkspaceEntriesDto, DesktopError> {
+    state.list_workspace_entries(request).await
+}
+
+/// Verifies the pinned Ed25519 document capability, unwraps the DEK, decrypts the document
+/// strictly inside Rust swap-pinned `ZeroizingPlaintext` memory, and returns non-secret metadata.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn open_document_session(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: OpenDocumentSessionRequest,
+) -> Result<OpenDocumentSessionDto, DesktopError> {
+    state.open_document_session(request).await
+}
+
+/// Closes a single Rust-side document session and immediately invokes `PurgeRegistry::on_file_close()`.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn close_document_session(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: CloseDocumentSessionRequest,
+) -> Result<CloseDocumentSessionResponseDto, DesktopError> {
+    state.close_document_session(request.document_session_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_debug_implementations_redact_all_secrets() {
+        let login = LoginRequest {
+            email: "alice@veil.test".to_owned(),
+            password: SecretText::new("SuperSecretPassword!999"),
+            totp_code: Some(SecretText::new("654321")),
+        };
+        let login_dbg = format!("{login:?}");
+        assert!(!login_dbg.contains("SuperSecretPassword"));
+        assert!(!login_dbg.contains("654321"));
+        assert!(login_dbg.contains("[REDACTED]"));
+
+        let totp = VerifyTotpRequest {
+            code: SecretText::new("987654"),
+        };
+        let totp_dbg = format!("{totp:?}");
+        assert!(!totp_dbg.contains("987654"));
+        assert!(totp_dbg.contains("[REDACTED]"));
+
+        let list_req = ListWorkspaceEntriesRequest {
+            workspace_id: "ws_test".to_owned(),
+            device_id: Some("dev_01".to_owned()),
+            passphrase: SecretText::new("KeystorePassphrase!Secret"),
+        };
+        let list_dbg = format!("{list_req:?}");
+        assert!(!list_dbg.contains("KeystorePassphrase"));
+        assert!(list_dbg.contains("[REDACTED]"));
+
+        let open_req = OpenDocumentSessionRequest {
+            workspace_id: "ws_test".to_owned(),
+            resource_id: "res_01".to_owned(),
+            device_id: None,
+            passphrase: SecretText::new("AnotherSecretPassphrase!42"),
+        };
+        let open_dbg = format!("{open_req:?}");
+        assert!(!open_dbg.contains("AnotherSecretPassphrase"));
+        assert!(open_dbg.contains("[REDACTED]"));
+    }
+}

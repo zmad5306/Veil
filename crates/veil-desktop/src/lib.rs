@@ -1,0 +1,117 @@
+//! Cross-platform Tauri v2 desktop application shell for Veil.
+//!
+//! # Architecture & Zero-Knowledge Boundary (HLR §4, §5, §7; Issue #33)
+//! - Links directly to `veil-core`, `veil-crypto`, `veil-storage`, and `veil-cli`'s
+//!   verified API client, pinned Ed25519 capability verification, and encrypted
+//!   device keystore primitives without duplicating cryptography.
+//! - Keeps `veil-core` strictly free of OS/UI/windowing dependencies.
+//! - Exposes only high-level typed Tauri IPC commands (`app_status`, `session_state`,
+//!   `login`, `verify_totp`, `logout`, `lock_session`, `list_workspace_entries`,
+//!   `open_document_session`, `close_document_session`).
+//! - Raw private keys, WKEKs, DEKs, keystore passphrases, bearer/refresh/step-up
+//!   tokens, and decrypted document plaintexts NEVER cross IPC into `WebView` JS memory.
+//! - Window close (`WindowEvent::CloseRequested` / `Destroyed`), application exit
+//!   (`RunEvent::ExitRequested` / `Exit`), logout, and session-lock hooks immediately
+//!   invoke `PurgeRegistry::on_file_close()` and full session zeroization across all
+//!   open Rust-side document sessions.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod ipc;
+pub mod security;
+pub mod state;
+
+use std::sync::Arc;
+
+use tauri::{Emitter as _, RunEvent, WindowEvent};
+
+pub use crate::error::{DesktopError, IpcErrorDto};
+pub use crate::ipc::{
+    AppStatusDto, CloseDocumentSessionRequest, CloseDocumentSessionResponseDto,
+    EVENT_SESSION_LOCKED, EVENT_SESSION_PURGED, ListWorkspaceEntriesRequest,
+    LockSessionResponseDto, LoginRequest, LogoutResponseDto, OpenDocumentSessionDto,
+    OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, VerifyTotpRequest,
+    WorkspaceEntriesDto, WorkspaceEntryDto,
+};
+pub use crate::security::{
+    ALLOWED_CAPABILITY_PERMISSIONS, DESKTOP_CAPABILITY_JSON, TAURI_CONFIG_JSON,
+    validate_capability_config, validate_csp_policy, validate_embedded_security_configs,
+    validate_tauri_security_config,
+};
+pub use crate::state::{
+    DesktopAppState, DesktopRuntimeConfig, PurgeSummary, SessionLifecycleStatus,
+};
+
+/// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, typed IPC handlers,
+/// and window-close zeroization hooks.
+pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError> {
+    validate_embedded_security_configs()?;
+
+    let window_state = Arc::clone(&state);
+
+    tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            ipc::app_status,
+            ipc::session_state,
+            ipc::login,
+            ipc::verify_totp,
+            ipc::logout,
+            ipc::lock_session,
+            ipc::list_workspace_entries,
+            ipc::open_document_session,
+            ipc::close_document_session,
+        ])
+        .on_window_event(move |window, event| {
+            if matches!(
+                event,
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+            ) {
+                let summary = window_state.purge_all_for_window_close();
+                let _ = window.emit(
+                    EVENT_SESSION_PURGED,
+                    SessionPurgeEventDto {
+                        reason: "window_close".to_owned(),
+                        purged_document_sessions: summary.purged_document_sessions,
+                        purged_secret_targets: summary.purged_secret_targets,
+                    },
+                );
+            }
+        })
+        .build(tauri::generate_context!())
+        .map_err(|err| DesktopError::Runtime(format!("failed to initialize Tauri runtime: {err}")))
+}
+
+/// Launches the Tauri v2 desktop event loop with deterministic `ExitRequested` / `Exit`
+/// memory zeroization across all open document sessions and active secrets.
+pub fn run_with_state(state: &Arc<DesktopAppState>) -> Result<(), DesktopError> {
+    let app = build_app(Arc::clone(state))?;
+    let exit_state = Arc::clone(state);
+
+    app.run(move |app_handle, event| {
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            let summary = exit_state.purge_all_for_app_exit();
+            let _ = app_handle.emit(
+                EVENT_SESSION_PURGED,
+                SessionPurgeEventDto {
+                    reason: "app_exit".to_owned(),
+                    purged_document_sessions: summary.purged_document_sessions,
+                    purged_secret_targets: summary.purged_secret_targets,
+                },
+            );
+        }
+    });
+
+    // Defense-in-depth purge after event loop returns.
+    let _ = state.purge_all_for_app_exit();
+    Ok(())
+}
+
+/// Resolves runtime configuration from `VEIL_*` environment variables and starts
+/// the cross-platform Veil desktop shell.
+pub fn run() -> Result<(), DesktopError> {
+    let config = DesktopRuntimeConfig::from_env()?;
+    let state = Arc::new(DesktopAppState::new(config)?);
+    run_with_state(&state)
+}
