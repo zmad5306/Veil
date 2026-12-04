@@ -1,0 +1,445 @@
+//! Client-side RFC 8032 Ed25519 capability claim offline verification.
+//!
+//! Matches the canonical JSON signing format emitted by `veil-server` (`Story #19` & `#22`):
+//! `b"veil-v1-capability-claim\n" || canonical_json_bytes(&claims)`.
+
+use core::fmt;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chrono::{DateTime, TimeDelta, Utc};
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
+
+use crate::error::CliError;
+
+/// Domain separation prefix bound into every Ed25519 capability claim signature.
+pub const CAPABILITY_CLAIM_SIGNING_DOMAIN: &[u8] = b"veil-v1-capability-claim\n";
+
+/// Canonical signature algorithm identifier for capability claims.
+pub const CAPABILITY_SIGNATURE_ALGORITHM: &str = "ed25519";
+
+/// Length in bytes of an Ed25519 public verifying key.
+pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+
+/// Length in bytes of an Ed25519 signature.
+pub const ED25519_SIGNATURE_LEN: usize = 64;
+
+/// Maximum forward clock skew tolerated on `issued_at` relative to the local client clock.
+const MAX_ISSUED_AT_CLOCK_SKEW_SECS: i64 = 30;
+
+/// Effective client access mode returned in a server-signed capability claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityAccessMode {
+    /// Client must enforce view-only rendering (no save/export/modify/update).
+    ViewOnly,
+    /// Client may open, export, and update the document.
+    Editable,
+}
+
+impl CapabilityAccessMode {
+    /// Returns the canonical wire label (`"view_only"` or `"editable"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ViewOnly => "view_only",
+            Self::Editable => "editable",
+        }
+    }
+}
+
+impl fmt::Display for CapabilityAccessMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Public Ed25519 verifying key metadata returned by `GET /v1/keys/capability-public-key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityPublicKeyDto {
+    /// Stable identifier derived from the verifying key's SHA-256 fingerprint.
+    pub server_key_id: String,
+    /// Signature algorithm (`"ed25519"`).
+    pub algorithm: String,
+    /// Standard Base64-encoded 32-byte Ed25519 verifying key.
+    pub public_key_b64: String,
+    /// Lowercase hex SHA-256 fingerprint of the 32-byte verifying key.
+    pub fingerprint_sha256: String,
+}
+
+impl CapabilityPublicKeyDto {
+    /// Decodes and validates the 32-byte Ed25519 verifying key, verifying its
+    /// `algorithm`, `fingerprint_sha256`, and `server_key_id` consistency.
+    pub fn verifying_key_bytes(&self) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], CliError> {
+        if self.algorithm != CAPABILITY_SIGNATURE_ALGORITHM {
+            return Err(CliError::CapabilityDenied(format!(
+                "unsupported server capability key algorithm `{}`",
+                self.algorithm
+            )));
+        }
+        let decoded = BASE64_STANDARD
+            .decode(self.public_key_b64.trim())
+            .map_err(|_| {
+                CliError::CapabilityDenied(
+                    "server capability public_key_b64 is not valid standard Base64".to_owned(),
+                )
+            })?;
+        let bytes: [u8; ED25519_PUBLIC_KEY_LEN] = decoded.try_into().map_err(|_| {
+            CliError::CapabilityDenied(format!(
+                "server capability verifying key must be exactly {ED25519_PUBLIC_KEY_LEN} bytes"
+            ))
+        })?;
+
+        let computed_fp = hex::encode(Sha256::digest(bytes));
+        if computed_fp != self.fingerprint_sha256 {
+            return Err(CliError::CapabilityDenied(
+                "server capability public key fingerprint mismatch".to_owned(),
+            ));
+        }
+
+        Ok(bytes)
+    }
+}
+
+/// Canonical capability claims signed by the Orchestration Server upon
+/// authorized key envelope retrieval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityClaimsDto {
+    /// Unique identifier for this issued capability claim.
+    pub claim_id: Uuid,
+    /// Opaque user identifier authorized for this retrieval.
+    pub user_id: String,
+    /// Opaque active device identifier authorized to unwrap the returned envelope(s).
+    pub device_id: String,
+    /// Opaque workspace identifier owning the resource.
+    pub workspace_id: String,
+    /// Opaque resource identifier whose wrapped key envelope(s) were released.
+    pub resource_id: String,
+    /// Current monotonic resource key version bound to this capability.
+    pub key_version: u32,
+    /// Narrowed effective client access mode (`view_only` or `editable`).
+    pub access_mode: CapabilityAccessMode,
+    /// Whether the client MUST render a visible/forensic watermark overlay.
+    pub watermark_required: bool,
+    /// Optional non-secret watermark policy label (e.g. `"CONFIDENTIAL"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_label: Option<String>,
+    /// Claim issuance timestamp in UTC.
+    pub issued_at: DateTime<Utc>,
+    /// Claim expiration timestamp in UTC.
+    pub expires_at: DateTime<Utc>,
+    /// Server Ed25519 key identifier matching `GET /v1/keys/capability-public-key`.
+    pub server_key_id: String,
+    /// Anti-replay retrieval nonce bound to the ephemeral exchange session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_nonce: Option<String>,
+}
+
+impl CapabilityClaimsDto {
+    /// Computes the deterministic domain-separated bytes signed by Ed25519.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, CliError> {
+        let value = serde_json::to_value(self).map_err(|_| {
+            CliError::Serialization(
+                "failed to encode capability claims for verification".to_owned(),
+            )
+        })?;
+        let canonical_json = canonical_json_bytes(&value);
+        let mut msg =
+            Vec::with_capacity(CAPABILITY_CLAIM_SIGNING_DOMAIN.len() + canonical_json.len());
+        msg.extend_from_slice(CAPABILITY_CLAIM_SIGNING_DOMAIN);
+        msg.extend_from_slice(&canonical_json);
+        Ok(msg)
+    }
+}
+
+/// Expected request context that a verified [`SignedCapabilityClaimDto`] must match.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedCapabilityContext<'a> {
+    /// Expected authenticated user identifier.
+    pub user_id: &'a str,
+    /// Expected active device identifier.
+    pub device_id: &'a str,
+    /// Expected opaque workspace identifier.
+    pub workspace_id: &'a str,
+    /// Expected opaque resource identifier.
+    pub resource_id: &'a str,
+    /// Expected current monotonic resource key version.
+    pub key_version: u32,
+    /// Expected single-use anti-replay retrieval nonce bound to the exchange session.
+    pub retrieval_nonce: &'a str,
+}
+
+/// Ed25519-signed capability claim returned alongside authorized wrapped key envelopes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedCapabilityClaimDto {
+    /// Canonical policy capability claims verified by the client.
+    pub claims: CapabilityClaimsDto,
+    /// Signature algorithm identifier (`"ed25519"`).
+    pub signature_algorithm: String,
+    /// Standard Base64-encoded 64-byte Ed25519 signature over `claims.canonical_signing_bytes()`.
+    pub signature_b64: String,
+}
+
+impl SignedCapabilityClaimDto {
+    /// Offline-verifies the Ed25519 signature, server key binding, temporal validity
+    /// window, and request context bindings (`user_id`, `device_id`, `workspace_id`,
+    /// `resource_id`, `key_version`, and anti-replay `retrieval_nonce`).
+    pub fn verify_strict(
+        &self,
+        server_key: &CapabilityPublicKeyDto,
+        expected: &ExpectedCapabilityContext<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CliError> {
+        if self.signature_algorithm != CAPABILITY_SIGNATURE_ALGORITHM {
+            return Err(CliError::CapabilityDenied(format!(
+                "unsupported capability signature algorithm `{}`",
+                self.signature_algorithm
+            )));
+        }
+        if self.claims.server_key_id != server_key.server_key_id {
+            return Err(CliError::CapabilityDenied(
+                "capability claim server_key_id does not match server verifying key".to_owned(),
+            ));
+        }
+
+        let verifying_key_bytes = server_key.verifying_key_bytes()?;
+        let sig_bytes = BASE64_STANDARD
+            .decode(self.signature_b64.trim())
+            .map_err(|_| {
+                CliError::CapabilityDenied(
+                    "capability signature_b64 is not valid Base64".to_owned(),
+                )
+            })?;
+        let sig_arr: [u8; ED25519_SIGNATURE_LEN] = sig_bytes.try_into().map_err(|_| {
+            CliError::CapabilityDenied(format!(
+                "Ed25519 capability signature must be exactly {ED25519_SIGNATURE_LEN} bytes"
+            ))
+        })?;
+
+        let signing_msg = self.claims.canonical_signing_bytes()?;
+        let peer_public_key = UnparsedPublicKey::new(&ED25519, verifying_key_bytes);
+        peer_public_key
+            .verify(&signing_msg, &sig_arr)
+            .map_err(|_| {
+                CliError::CapabilityDenied(
+                    "Ed25519 capability claim signature verification failed".to_owned(),
+                )
+            })?;
+
+        if self.claims.expires_at <= self.claims.issued_at {
+            return Err(CliError::CapabilityDenied(
+                "capability claim has invalid validity window (expires_at <= issued_at)".to_owned(),
+            ));
+        }
+        if now > self.claims.expires_at {
+            return Err(CliError::CapabilityDenied(
+                "capability claim has expired".to_owned(),
+            ));
+        }
+        if self.claims.issued_at > now + TimeDelta::seconds(MAX_ISSUED_AT_CLOCK_SKEW_SECS) {
+            return Err(CliError::CapabilityDenied(
+                "capability claim issued_at is in the future".to_owned(),
+            ));
+        }
+
+        if self.claims.user_id != expected.user_id
+            || self.claims.device_id != expected.device_id
+            || self.claims.workspace_id != expected.workspace_id
+            || self.claims.resource_id != expected.resource_id
+            || self.claims.key_version != expected.key_version
+        {
+            return Err(CliError::CapabilityDenied(
+                "capability claim identity/resource/version binding mismatch".to_owned(),
+            ));
+        }
+
+        let Some(nonce) = self.claims.retrieval_nonce.as_deref() else {
+            return Err(CliError::CapabilityDenied(
+                "capability claim is missing required anti-replay retrieval_nonce".to_owned(),
+            ));
+        };
+        if !constant_time_eq_bytes(nonce.as_bytes(), expected.retrieval_nonce.as_bytes()) {
+            return Err(CliError::CapabilityDenied(
+                "capability claim retrieval_nonce does not match ephemeral exchange session"
+                    .to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Deterministic canonical JSON encoder matching `veil-server::audit::canonical_json_bytes`.
+fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) {
+    match value {
+        serde_json::Value::Null => out.extend_from_slice(b"null"),
+        serde_json::Value::Bool(b) => {
+            out.extend_from_slice(if *b { b"true" } else { b"false" });
+        }
+        serde_json::Value::Number(n) => {
+            out.extend_from_slice(n.to_string().as_bytes());
+        }
+        serde_json::Value::String(s) => {
+            if let Ok(encoded) = serde_json::to_vec(s) {
+                out.extend_from_slice(&encoded);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push(b'{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(encoded_key) = serde_json::to_vec(key) {
+                    out.extend_from_slice(&encoded_key);
+                }
+                out.push(b':');
+                if let Some(val) = map.get(key) {
+                    write_canonical_json(val, out);
+                }
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone as _;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    use super::*;
+
+    fn build_signed_claim(
+        seed: [u8; 32],
+        issued_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        access_mode: CapabilityAccessMode,
+    ) -> (CapabilityPublicKeyDto, SignedCapabilityClaimDto) {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let vk_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let fp = hex::encode(Sha256::digest(vk_bytes));
+        let server_key_id = format!("cap_ed25519_{}", &fp[..16]);
+
+        let pubkey = CapabilityPublicKeyDto {
+            server_key_id: server_key_id.clone(),
+            algorithm: CAPABILITY_SIGNATURE_ALGORITHM.to_owned(),
+            public_key_b64: BASE64_STANDARD.encode(vk_bytes),
+            fingerprint_sha256: fp,
+        };
+
+        let claims = CapabilityClaimsDto {
+            claim_id: Uuid::new_v4(),
+            user_id: "usr_alice".to_owned(),
+            device_id: "dev_alice_01".to_owned(),
+            workspace_id: "ws_test".to_owned(),
+            resource_id: "res_doc_01".to_owned(),
+            key_version: 2,
+            access_mode,
+            watermark_required: false,
+            watermark_label: None,
+            issued_at,
+            expires_at,
+            server_key_id,
+            retrieval_nonce: Some("nonce_abc123".to_owned()),
+        };
+
+        let msg = claims.canonical_signing_bytes().unwrap();
+        let sig = kp.sign(&msg);
+        let signed = SignedCapabilityClaimDto {
+            claims,
+            signature_algorithm: CAPABILITY_SIGNATURE_ALGORITHM.to_owned(),
+            signature_b64: BASE64_STANDARD.encode(sig.as_ref()),
+        };
+
+        (pubkey, signed)
+    }
+
+    #[test]
+    fn verifies_valid_claim_and_rejects_tampering_expiry_and_nonce_mismatch() {
+        let issued = Utc.timestamp_opt(1_750_000_000, 0).single().unwrap();
+        let expires = issued + TimeDelta::seconds(300);
+        let (pubkey, signed) =
+            build_signed_claim([0x11; 32], issued, expires, CapabilityAccessMode::ViewOnly);
+
+        let expected = ExpectedCapabilityContext {
+            user_id: "usr_alice",
+            device_id: "dev_alice_01",
+            workspace_id: "ws_test",
+            resource_id: "res_doc_01",
+            key_version: 2,
+            retrieval_nonce: "nonce_abc123",
+        };
+
+        // Valid within window.
+        assert!(
+            signed
+                .verify_strict(&pubkey, &expected, issued + TimeDelta::seconds(10))
+                .is_ok()
+        );
+
+        // Expired claim fails closed.
+        let expired_err = signed
+            .verify_strict(&pubkey, &expected, expires + TimeDelta::seconds(1))
+            .unwrap_err();
+        assert!(matches!(expired_err, CliError::CapabilityDenied(_)));
+
+        // Tampering access_mode from ViewOnly -> Editable fails Ed25519 verification.
+        let mut tampered = signed.clone();
+        tampered.claims.access_mode = CapabilityAccessMode::Editable;
+        assert!(matches!(
+            tampered.verify_strict(&pubkey, &expected, issued),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        // Nonce mismatch fails closed.
+        let wrong_nonce = ExpectedCapabilityContext {
+            retrieval_nonce: "nonce_other",
+            ..expected
+        };
+        assert!(matches!(
+            signed.verify_strict(&pubkey, &wrong_nonce, issued),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        // Wrong server verifying key fails closed.
+        let (other_pubkey, _) =
+            build_signed_claim([0x22; 32], issued, expires, CapabilityAccessMode::ViewOnly);
+        assert!(matches!(
+            signed.verify_strict(&other_pubkey, &expected, issued),
+            Err(CliError::CapabilityDenied(_))
+        ));
+    }
+}

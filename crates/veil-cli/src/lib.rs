@@ -3,32 +3,48 @@
 //! Implements account registration, login with mandatory TOTP MFA verification,
 //! RFC 6238 TOTP enrollment/confirmation/step-up, X25519 device keypair generation
 //! and public-key-only server enrollment, encrypted local keystore persistence,
-//! session inspection (`whoami`), and logout.
+//! session inspection (`whoami`), logout, and the full end-to-end zero-knowledge
+//! workspace and document lifecycle (`workspace create/mount`, `encrypt`, `list`,
+//! `open`, `update`, and `share`).
 
 #![forbid(unsafe_code)]
 
+pub mod capability;
 pub mod client;
 pub mod commands;
+pub mod envelope_codec;
 pub mod error;
 pub mod keystore;
 pub mod secret;
 pub mod session;
+pub mod workspace_state;
 
 use core::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand};
+use chrono::Utc;
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use veil_core::ClientEnvironmentConfig;
 use veil_crypto::{CipherSuite, ENVELOPE_FORMAT_VERSION, KdfParams, PurgeRegistry};
 use zeroize::Zeroize as _;
 
-pub use crate::client::{
-    AccountSummaryDto, DeviceKeyDto, DeviceListDto, DeviceRevokeDto, IssuedSessionDto,
-    STEP_UP_HEADER, SessionProfileDto, StepUpAssertionDto, TotpEnrollmentDto, VeilApiClient,
+pub use crate::capability::{
+    CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_SIGNATURE_ALGORITHM, CapabilityAccessMode,
+    CapabilityClaimsDto, CapabilityPublicKeyDto, ExpectedCapabilityContext,
+    SignedCapabilityClaimDto,
 };
-pub use crate::commands::CommandContext;
+pub use crate::client::{
+    AccountSummaryDto, CreateExchangeSessionResponseDto, CreateResourceEnvelopesResponseDto,
+    DeviceKeyDto, DeviceListDto, DeviceRevokeDto, IssuedSessionDto, KeyEnvelopeAccessResponseDto,
+    KeyRotateResponseDto, STEP_UP_HEADER, SessionProfileDto, ShareResourceEnvelopesResponseDto,
+    StepUpAssertionDto, TotpEnrollmentDto, UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto,
+    VeilApiClient, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
+};
+pub use crate::commands::{CliClock, CommandContext};
+pub use crate::envelope_codec::{WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID};
 pub use crate::error::CliError;
 pub use crate::keystore::{
     EncryptedDeviceKeystore, KEYSTORE_FORMAT_VERSION, KEYSTORE_SALT_LEN, KeystoreKdfMetadata,
@@ -36,6 +52,9 @@ pub use crate::keystore::{
 pub use crate::secret::{ScriptedSecretInput, SecretInput, SecretText, StdioSecretInput};
 pub use crate::session::{
     DEVICES_SUBDIR, LocalSession, SESSION_FILENAME, SESSION_SCHEMA_VERSION, SessionStore,
+};
+pub use crate::workspace_state::{
+    LocalWorkspaceState, WORKSPACE_STATE_VERSION, WORKSPACES_SUBDIR, WorkspaceStateStore,
 };
 
 /// Top-level Veil CLI argument parser.
@@ -54,6 +73,10 @@ pub struct Cli {
     /// Directory for storing owner-only CLI session state and encrypted device keystores.
     #[arg(long, env = "VEIL_CONFIG_DIR", global = true)]
     pub config_dir: Option<PathBuf>,
+
+    /// Local Nextcloud sync root housing `/Veil/<opaque-workspace-id>/<opaque-blob-id>`.
+    #[arg(long, env = "VEIL_SYNC_ROOT", global = true)]
+    pub sync_root: Option<PathBuf>,
 
     /// Emit machine-readable JSON output to stdout.
     #[arg(long, global = true, default_value_t = false)]
@@ -85,8 +108,47 @@ pub enum Commands {
     /// Manage client X25519 device keypairs and public-key registrations.
     Device(DeviceArgs),
 
+    /// Create or mount workspace-partitioned opaque storage folders.
+    Workspace(WorkspaceArgs),
+
+    /// Encrypt a local file client-side, push opaque ciphertext to blind storage, and publish wrapped DEK envelopes.
+    Encrypt(EncryptArgs),
+
+    /// Perform VFS-safe listing of a workspace by decrypting only the workspace manifest after policy verification.
+    List(ListArgs),
+
+    /// Policy-check, verify Ed25519 capability claim, and decrypt a document strictly in memory.
+    Open(OpenArgs),
+
+    /// Re-encrypt an updated document with rotated DEK and fresh CSPRNG nonces after verifying Editable capability.
+    Update(UpdateArgs),
+
+    /// Client-side re-wrap a document or workspace key for another authorized user's active device key(s).
+    Share(ShareArgs),
+
     /// Display configured endpoints and supported cryptographic suites.
     Status,
+}
+
+/// CLI selector for supported payload AEAD cipher suites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum CliCipherSuite {
+    /// AES-256-GCM (NIST SP 800-38D).
+    #[default]
+    #[value(name = "aes256gcm", alias = "aes-256-gcm")]
+    Aes256Gcm,
+    /// ChaCha20-Poly1305 (RFC 8439).
+    #[value(name = "chacha20poly1305", alias = "chacha20-poly1305")]
+    ChaCha20Poly1305,
+}
+
+impl From<CliCipherSuite> for CipherSuite {
+    fn from(value: CliCipherSuite) -> Self {
+        match value {
+            CliCipherSuite::Aes256Gcm => Self::Aes256Gcm,
+            CliCipherSuite::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
+        }
+    }
 }
 
 /// Arguments for `veil register`.
@@ -227,6 +289,228 @@ pub struct DeviceRevokeArgs {
     pub totp_stdin: bool,
 }
 
+/// Arguments for `veil workspace`.
+#[derive(Debug, Args)]
+pub struct WorkspaceArgs {
+    /// Workspace subcommand to execute.
+    #[command(subcommand)]
+    pub command: WorkspaceCommand,
+}
+
+/// Subcommands under `veil workspace`.
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCommand {
+    /// Create a new opaque workspace, wrap WKEK, initialize encrypted manifest, and mount locally.
+    Create(WorkspaceCreateArgs),
+
+    /// Mount an existing authorized opaque workspace folder in `NextcloudSyncBackend`.
+    Mount(WorkspaceMountArgs),
+}
+
+/// Arguments for `veil workspace create`.
+#[derive(Debug, Args)]
+pub struct WorkspaceCreateArgs {
+    /// Client-side plaintext display name stored strictly inside the encrypted `WorkspaceManifest`.
+    #[arg(long)]
+    pub name: String,
+
+    /// Optional pre-allocated opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    #[arg(long)]
+    pub workspace_id: Option<String>,
+
+    /// AEAD cipher suite used to seal the workspace manifest (`aes256gcm` or `chacha20poly1305`).
+    #[arg(long, value_enum, default_value_t = CliCipherSuite::Aes256Gcm)]
+    pub cipher: CliCipherSuite,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil workspace mount`.
+#[derive(Debug, Args)]
+pub struct WorkspaceMountArgs {
+    /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`) to mount.
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion if syncing pending envelopes.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil encrypt`.
+#[derive(Debug, Args)]
+pub struct EncryptArgs {
+    /// Opaque workspace identifier owning this document.
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Path to the local plaintext input file to encrypt.
+    #[arg(long)]
+    pub input: PathBuf,
+
+    /// Client-side normalized virtual path stored strictly inside AEAD-encrypted metadata (e.g. `/Finance/Q4.xlsx`).
+    #[arg(long)]
+    pub virtual_path: String,
+
+    /// Optional explicit opaque resource identifier (defaults to fresh `res_<uuid-v4>`).
+    #[arg(long)]
+    pub resource_id: Option<String>,
+
+    /// AEAD cipher suite used for document metadata and streaming payload encryption.
+    #[arg(long, value_enum, default_value_t = CliCipherSuite::Aes256Gcm)]
+    pub cipher: CliCipherSuite,
+
+    /// Optional client-side MIME rendering hint (inferred from extension if omitted; never sent in plaintext).
+    #[arg(long)]
+    pub mime_type: Option<String>,
+
+    /// Optional opaque ABAC classification tag(s) attached to the resource on `veil-server`.
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+
+    /// Optional additional authorized recipient user ID(s) whose active device keys should also receive wrapped DEKs.
+    #[arg(long = "recipient-user")]
+    pub recipient_user: Vec<String>,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil list`.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Opaque workspace identifier to inspect.
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil open`.
+#[derive(Debug, Args)]
+pub struct OpenArgs {
+    /// Opaque workspace identifier owning the document.
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Opaque resource identifier to retrieve and decrypt.
+    #[arg(long)]
+    pub resource_id: String,
+
+    /// Decrypt strictly in memory and display verified metadata/summary without writing to disk.
+    #[arg(long, conflicts_with = "output", default_value_t = false)]
+    pub inspect_only: bool,
+
+    /// Optional local destination path outside the Nextcloud sync root (permitted ONLY under `editable` capability).
+    #[arg(long, conflicts_with = "inspect_only")]
+    pub output: Option<PathBuf>,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil update`.
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Opaque workspace identifier owning the document.
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Opaque resource identifier to re-encrypt with rotated DEK and fresh nonces.
+    #[arg(long)]
+    pub resource_id: String,
+
+    /// Path to the updated local plaintext input file.
+    #[arg(long)]
+    pub input: PathBuf,
+
+    /// Optional AEAD cipher suite override for the rotated revision (defaults to existing suite).
+    #[arg(long, value_enum)]
+    pub cipher: Option<CliCipherSuite>,
+
+    /// Optional additional authorized recipient user ID(s) whose active devices should receive rotated envelopes.
+    #[arg(long = "recipient-user")]
+    pub recipient_user: Vec<String>,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil share`.
+#[derive(Debug, Args)]
+pub struct ShareArgs {
+    /// Opaque workspace identifier owning the resource.
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Opaque resource identifier to share with `recipient_user`.
+    #[arg(long)]
+    pub resource_id: String,
+
+    /// Target authorized recipient Veil user identifier.
+    #[arg(long)]
+    pub recipient_user: String,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
 #[derive(Serialize)]
 struct StatusJsonOutput {
     cli_version: &'static str,
@@ -290,37 +574,61 @@ pub async fn run_cli_with_io(
     stdout: &mut dyn io::Write,
     stderr: &mut dyn io::Write,
 ) -> Result<(), CliError> {
+    run_cli_with_io_and_clock(cli, kdf_params, Arc::new(Utc::now), input, stdout, stderr).await
+}
+
+fn render_status_output(
+    mut effective_cfg: ClientEnvironmentConfig,
+    server_url: String,
+    sync_root: Option<PathBuf>,
+    json: bool,
+    stdout: &mut dyn io::Write,
+) -> Result<(), CliError> {
+    effective_cfg.server_url = server_url;
+    effective_cfg.nextcloud_sync_dir = sync_root;
+    if json {
+        let status_json = StatusJsonOutput {
+            cli_version: env!("CARGO_PKG_VERSION"),
+            core_version: veil_core::core_version(),
+            envelope_format_version: ENVELOPE_FORMAT_VERSION,
+            cipher_suites: [
+                CipherSuite::Aes256Gcm.as_str(),
+                CipherSuite::ChaCha20Poly1305.as_str(),
+            ],
+            server_url: effective_cfg.server_url,
+            nextcloud_url: effective_cfg.nextcloud_url,
+            nextcloud_sync_dir: effective_cfg
+                .nextcloud_sync_dir
+                .map(|p| p.display().to_string()),
+        };
+        let encoded = serde_json::to_string_pretty(&status_json).map_err(|_| {
+            CliError::Serialization("failed to format status JSON output".to_owned())
+        })?;
+        writeln!(stdout, "{encoded}")?;
+        stdout.flush()?;
+    } else {
+        writeln!(stdout, "{}", render_status(&effective_cfg))?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+/// Executes a parsed [`Cli`] command with injectable KDF parameters, clock, secret input,
+/// stdout, and stderr for deterministic time-sensitive integration testing.
+pub async fn run_cli_with_io_and_clock(
+    cli: Cli,
+    kdf_params: KdfParams,
+    clock: CliClock,
+    input: &mut dyn SecretInput,
+    stdout: &mut dyn io::Write,
+    stderr: &mut dyn io::Write,
+) -> Result<(), CliError> {
     let env_cfg = ClientEnvironmentConfig::from_env();
     let server_url = cli.server_url.unwrap_or_else(|| env_cfg.server_url.clone());
+    let sync_root = cli.sync_root.or_else(|| env_cfg.nextcloud_sync_dir.clone());
 
     if matches!(cli.command, Commands::Status) {
-        let mut effective_cfg = env_cfg;
-        effective_cfg.server_url = server_url;
-        if cli.json {
-            let status_json = StatusJsonOutput {
-                cli_version: env!("CARGO_PKG_VERSION"),
-                core_version: veil_core::core_version(),
-                envelope_format_version: ENVELOPE_FORMAT_VERSION,
-                cipher_suites: [
-                    CipherSuite::Aes256Gcm.as_str(),
-                    CipherSuite::ChaCha20Poly1305.as_str(),
-                ],
-                server_url: effective_cfg.server_url,
-                nextcloud_url: effective_cfg.nextcloud_url,
-                nextcloud_sync_dir: effective_cfg
-                    .nextcloud_sync_dir
-                    .map(|p| p.display().to_string()),
-            };
-            let encoded = serde_json::to_string_pretty(&status_json).map_err(|_| {
-                CliError::Serialization("failed to format status JSON output".to_owned())
-            })?;
-            writeln!(stdout, "{encoded}")?;
-            stdout.flush()?;
-        } else {
-            writeln!(stdout, "{}", render_status(&effective_cfg))?;
-            stdout.flush()?;
-        }
-        return Ok(());
+        return render_status_output(env_cfg, server_url, sync_root, cli.json, stdout);
     }
 
     let config_dir = match cli.config_dir {
@@ -335,9 +643,11 @@ pub async fn run_cli_with_io(
     let mut ctx = CommandContext {
         api,
         store,
+        sync_root,
         json: cli.json,
         kdf_params,
         registry,
+        clock,
         input,
         stdout,
         stderr,
@@ -378,6 +688,29 @@ pub async fn run_cli_with_io(
                 let _ = commands::device::revoke(&mut ctx, revoke_args).await?;
             }
         },
+        Commands::Workspace(ws_args) => match &ws_args.command {
+            WorkspaceCommand::Create(create_args) => {
+                let _ = commands::workspace::create(&mut ctx, create_args).await?;
+            }
+            WorkspaceCommand::Mount(mount_args) => {
+                let _ = commands::workspace::mount(&mut ctx, mount_args).await?;
+            }
+        },
+        Commands::Encrypt(args) => {
+            let _ = commands::documents::encrypt(&mut ctx, args).await?;
+        }
+        Commands::List(args) => {
+            let _ = commands::documents::list(&mut ctx, args).await?;
+        }
+        Commands::Open(args) => {
+            let _ = commands::documents::open(&mut ctx, args).await?;
+        }
+        Commands::Update(args) => {
+            let _ = commands::documents::update(&mut ctx, args).await?;
+        }
+        Commands::Share(args) => {
+            let _ = commands::documents::share(&mut ctx, args).await?;
+        }
         Commands::Status => {}
     }
 
@@ -422,6 +755,33 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "open",
+                "--workspace-id",
+                "ws_01",
+                "--resource-id",
+                "res_01",
+                "--passphrase",
+                "leak"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "open",
+                "--workspace-id",
+                "ws_01",
+                "--resource-id",
+                "res_01",
+                "--inspect-only",
+                "--output",
+                "/tmp/out.bin"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -432,6 +792,8 @@ mod tests {
             "http://127.0.0.1:9999",
             "--config-dir",
             "/tmp/veil-test",
+            "--sync-root",
+            "/tmp/veil-sync",
             "--json",
             "register",
             "--email",
@@ -441,6 +803,7 @@ mod tests {
         .unwrap();
         assert_eq!(reg.server_url.as_deref(), Some("http://127.0.0.1:9999"));
         assert_eq!(reg.config_dir, Some(PathBuf::from("/tmp/veil-test")));
+        assert_eq!(reg.sync_root, Some(PathBuf::from("/tmp/veil-sync")));
         assert!(reg.json);
         assert!(matches!(reg.command, Commands::Register(_)));
 
@@ -472,6 +835,110 @@ mod tests {
                 command: DeviceCommand::Enroll(_)
             })
         ));
+    }
+
+    #[test]
+    fn clap_parses_workspace_and_document_workflow_subcommands() {
+        let ws_create = Cli::try_parse_from([
+            "veil",
+            "--sync-root",
+            "/tmp/nc",
+            "workspace",
+            "create",
+            "--name",
+            "Board M&A",
+            "--cipher",
+            "chacha20poly1305",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ws_create.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::Create(WorkspaceCreateArgs {
+                    cipher: CliCipherSuite::ChaCha20Poly1305,
+                    ..
+                })
+            })
+        ));
+
+        let ws_mount = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "mount",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ws_mount.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::Mount(_)
+            })
+        ));
+
+        let enc = Cli::try_parse_from([
+            "veil",
+            "encrypt",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--input",
+            "/tmp/secret.pdf",
+            "--virtual-path",
+            "/Board/Q4_Report.pdf",
+            "--cipher",
+            "aes256gcm",
+            "--passphrase-stdin",
+            "--totp-stdin",
+        ])
+        .unwrap();
+        assert!(matches!(enc.command, Commands::Encrypt(_)));
+
+        let list = Cli::try_parse_from([
+            "veil",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(matches!(list.command, Commands::List(_)));
+
+        let open = Cli::try_parse_from([
+            "veil",
+            "open",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--resource-id",
+            "res_doc_1",
+            "--inspect-only",
+        ])
+        .unwrap();
+        assert!(matches!(open.command, Commands::Open(_)));
+
+        let update = Cli::try_parse_from([
+            "veil",
+            "update",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--resource-id",
+            "res_doc_1",
+            "--input",
+            "/tmp/secret_v2.pdf",
+        ])
+        .unwrap();
+        assert!(matches!(update.command, Commands::Update(_)));
+
+        let share = Cli::try_parse_from([
+            "veil",
+            "share",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--resource-id",
+            "res_doc_1",
+            "--recipient-user",
+            "usr_bob",
+        ])
+        .unwrap();
+        assert!(matches!(share.command, Commands::Share(_)));
     }
 
     #[test]

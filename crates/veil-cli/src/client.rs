@@ -21,9 +21,10 @@ use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Client, Method, Response, Url};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use veil_core::DeviceId;
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use zeroize::Zeroizing;
 
+use crate::capability::{CapabilityAccessMode, CapabilityPublicKeyDto, SignedCapabilityClaimDto};
 use crate::error::CliError;
 use crate::secret::SecretText;
 
@@ -224,6 +225,256 @@ pub struct DeviceRevokeDto {
     pub revoked_envelopes: u64,
 }
 
+/// Client-wrapped key envelope submitted to `veil-server` create/share/rotate endpoints.
+///
+/// Redacts ciphertext, nonce, tag, ephemeral key, and AAD fields in `Debug`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WrappedEnvelopeInputDto {
+    /// Target recipient user identifier.
+    pub recipient_user_id: String,
+    /// Target recipient device identifier.
+    pub recipient_device_id: String,
+    /// Monotonic key version (`>= 1`).
+    pub key_version: u32,
+    /// Canonical key-wrapping algorithm string.
+    pub wrap_algorithm: String,
+    /// Canonical payload AEAD cipher suite string.
+    pub payload_cipher_suite: String,
+    /// Standard Base64-encoded 32-byte ephemeral X25519 public key.
+    pub ephemeral_public_key_b64: String,
+    /// Standard Base64-encoded 12-byte AEAD nonce.
+    pub nonce_b64: String,
+    /// Standard Base64-encoded wrapped symmetric key ciphertext body.
+    pub wrapped_key_ciphertext_b64: String,
+    /// Standard Base64-encoded 16-byte AEAD integrity tag.
+    pub integrity_tag_b64: String,
+    /// Standard Base64-encoded canonical AAD context bytes.
+    pub aad_context_b64: String,
+}
+
+impl fmt::Debug for WrappedEnvelopeInputDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WrappedEnvelopeInputDto")
+            .field("recipient_user_id", &self.recipient_user_id)
+            .field("recipient_device_id", &self.recipient_device_id)
+            .field("key_version", &self.key_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("ephemeral_public_key_b64", &"[REDACTED]")
+            .field("nonce_b64", &"[REDACTED]")
+            .field("wrapped_key_ciphertext_b64", &"[REDACTED]")
+            .field("integrity_tag_b64", &"[REDACTED]")
+            .field("aad_context_b64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Wrapped key envelope returned by `veil-server` retrieval endpoints.
+///
+/// Redacts cryptographic envelope material in `Debug`.
+#[derive(Clone, Deserialize)]
+pub struct WrappedKeyEnvelopeDto {
+    /// Unique envelope identifier.
+    pub envelope_id: Uuid,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque resource identifier.
+    pub resource_id: String,
+    /// Target recipient user identifier.
+    pub recipient_user_id: String,
+    /// Target recipient device identifier.
+    pub recipient_device_id: String,
+    /// Monotonic key version (`>= 1`).
+    pub key_version: u32,
+    /// Canonical key-wrapping algorithm string.
+    pub wrap_algorithm: String,
+    /// Canonical payload AEAD cipher suite string.
+    pub payload_cipher_suite: String,
+    /// Standard Base64-encoded 32-byte ephemeral X25519 public key.
+    pub ephemeral_public_key_b64: String,
+    /// Standard Base64-encoded 12-byte AEAD nonce.
+    pub nonce_b64: String,
+    /// Standard Base64-encoded wrapped symmetric key ciphertext body.
+    pub wrapped_key_ciphertext_b64: String,
+    /// Standard Base64-encoded 16-byte AEAD integrity tag.
+    pub integrity_tag_b64: String,
+    /// Standard Base64-encoded canonical AAD context bytes.
+    pub aad_context_b64: String,
+    /// Lifecycle status (`active` or `revoked`).
+    pub status: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Optional revocation timestamp.
+    #[serde(default)]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for WrappedKeyEnvelopeDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WrappedKeyEnvelopeDto")
+            .field("envelope_id", &self.envelope_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("recipient_user_id", &self.recipient_user_id)
+            .field("recipient_device_id", &self.recipient_device_id)
+            .field("key_version", &self.key_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("ephemeral_public_key_b64", &"[REDACTED]")
+            .field("nonce_b64", &"[REDACTED]")
+            .field("wrapped_key_ciphertext_b64", &"[REDACTED]")
+            .field("integrity_tag_b64", &"[REDACTED]")
+            .field("aad_context_b64", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+/// Response returned by `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CreateResourceEnvelopesResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque resource identifier.
+    pub resource_id: String,
+    /// Current opaque encrypted blob identifier.
+    pub current_blob_id: String,
+    /// Current monotonic key version.
+    pub current_key_version: u32,
+    /// Opaque classification tags attached to the resource.
+    pub classification_tags: Vec<String>,
+    /// Count of persisted wrapped envelopes.
+    pub stored_envelopes: u64,
+    /// Identifiers of persisted wrapped envelopes.
+    pub envelope_ids: Vec<Uuid>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Response returned by `POST /v1/keys/exchange/session`.
+///
+/// Stores `retrieval_nonce` inside [`SecretText`] so it is zeroized on drop and redacted.
+#[derive(Clone, Deserialize)]
+pub struct CreateExchangeSessionResponseDto {
+    /// Single-use ephemeral exchange session identifier.
+    pub exchange_session_id: Uuid,
+    /// Server-generated 256-bit anti-replay nonce bound into the signed capability claim.
+    pub retrieval_nonce: SecretText,
+    /// Target opaque workspace identifier.
+    pub workspace_id: String,
+    /// Target opaque resource identifier.
+    pub resource_id: String,
+    /// Target active device identifier.
+    pub device_id: String,
+    /// Issuance timestamp.
+    pub issued_at: DateTime<Utc>,
+    /// Expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for CreateExchangeSessionResponseDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateExchangeSessionResponseDto")
+            .field("exchange_session_id", &self.exchange_session_id)
+            .field("retrieval_nonce", &"[REDACTED]")
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("device_id", &self.device_id)
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Policy-authorized response returned by `POST /v1/keys/envelopes/retrieve`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct KeyEnvelopeAccessResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque resource identifier.
+    pub resource_id: String,
+    /// Current opaque encrypted blob identifier in blind storage.
+    pub current_blob_id: String,
+    /// Current monotonic resource key version.
+    pub current_key_version: u32,
+    /// Authorized user identifier.
+    pub user_id: String,
+    /// Authorized active device identifier.
+    pub device_id: String,
+    /// Whether TOTP MFA was verified.
+    pub totp_verified: bool,
+    /// TOTP step-up verification timestamp.
+    pub totp_verified_at: DateTime<Utc>,
+    /// Active wrapped key envelopes targeting `device_id`.
+    pub envelopes: Vec<WrappedKeyEnvelopeDto>,
+    /// Server Ed25519-signed capability claim.
+    pub capability_claim: SignedCapabilityClaimDto,
+}
+
+/// Response returned by `POST /v1/keys/rotate`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct KeyRotateResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque resource identifier.
+    pub resource_id: String,
+    /// Updated opaque blob identifier.
+    pub current_blob_id: String,
+    /// Advanced monotonic key version.
+    pub current_key_version: u32,
+    /// Number of superseded wrapped envelopes revoked.
+    pub revoked_previous_envelopes: u64,
+    /// Number of newly persisted wrapped envelopes.
+    pub stored_new_envelopes: u64,
+    /// Rotation timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Response returned by `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/share`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ShareResourceEnvelopesResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque resource identifier.
+    pub resource_id: String,
+    /// Resource key version shared.
+    pub key_version: u32,
+    /// Number of newly stored recipient envelopes.
+    pub shared_envelopes: u64,
+    /// Identifiers of newly stored recipient envelopes.
+    pub envelope_ids: Vec<Uuid>,
+}
+
+/// Active device X25519 public key item returned by `GET /v1/users/{user_id}/devices/public-keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDevicePublicKeyDto {
+    /// Opaque device identifier.
+    pub device_id: String,
+    /// Owning user identifier.
+    pub user_id: String,
+    /// Standard Base64-encoded 32-byte X25519 public key.
+    pub public_key_b64: String,
+    /// Asymmetric algorithm (`x25519`).
+    pub algorithm: String,
+    /// Device trust posture.
+    pub trust_posture: String,
+    /// Device status (`active`).
+    pub status: String,
+    /// Enrollment timestamp.
+    pub enrolled_at: DateTime<Utc>,
+}
+
+/// Response returned by `GET /v1/users/{user_id}/devices/public-keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDevicePublicKeysResponseDto {
+    /// Target user identifier.
+    pub user_id: String,
+    /// Active registered X25519 device public keys for `user_id`.
+    pub devices: Vec<UserDevicePublicKeyDto>,
+}
+
 // ---------------------------------------------------------------------------
 // Private Request DTOs & Error Envelope
 // ---------------------------------------------------------------------------
@@ -250,6 +501,57 @@ struct DeviceEnrollPayload<'a> {
     public_key_b64: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CreateResourceEnvelopesPayload<'a> {
+    current_blob_id: &'a str,
+    key_version: u32,
+    classification_tags: &'a [String],
+    device_id: &'a str,
+    envelopes: &'a [WrappedEnvelopeInputDto],
+}
+
+#[derive(Serialize)]
+struct CreateExchangeSessionPayload<'a> {
+    workspace_id: &'a str,
+    resource_id: &'a str,
+    device_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_mode: Option<CapabilityAccessMode>,
+}
+
+#[derive(Serialize)]
+struct RetrieveEnvelopesPayload<'a> {
+    workspace_id: &'a str,
+    resource_id: &'a str,
+    device_id: &'a str,
+    exchange_session_id: Uuid,
+    retrieval_nonce: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_mode: Option<CapabilityAccessMode>,
+}
+
+#[derive(Serialize)]
+struct KeyRotatePayload<'a> {
+    workspace_id: &'a str,
+    resource_id: &'a str,
+    new_blob_id: &'a str,
+    new_key_version: u32,
+    device_id: &'a str,
+    envelopes: &'a [WrappedEnvelopeInputDto],
+}
+
+#[derive(Serialize)]
+struct ShareResourceEnvelopesPayload<'a> {
+    device_id: &'a str,
+    envelopes: &'a [WrappedEnvelopeInputDto],
+}
+
+#[derive(Serialize)]
+struct AssignWorkspaceRolePayload<'a> {
+    user_id: &'a str,
+    role: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -472,6 +774,251 @@ impl VeilApiClient {
         let path = format!("/v1/devices/{}/revoke", device_id.as_str());
         let resp = self
             .send_empty(Method::POST, &path, Some(access_token), step_up_token)
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the server's public Ed25519 verifying key via `GET /v1/keys/capability-public-key`.
+    pub async fn capability_public_key(&self) -> Result<CapabilityPublicKeyDto, CliError> {
+        let resp = self
+            .send_empty(Method::GET, "/v1/keys/capability-public-key", None, None)
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Assigns a workspace RBAC role via `POST /v1/policies/{workspace_id}/roles` (admin only).
+    pub async fn assign_workspace_role(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+        role: &str,
+    ) -> Result<(), CliError> {
+        let path = format!("/v1/policies/{}/roles", workspace_id.as_str());
+        let payload = AssignWorkspaceRolePayload {
+            user_id: user_id.as_str(),
+            role,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        ensure_success(resp).await?;
+        Ok(())
+    }
+
+    /// Publishes an opaque resource and initial wrapped key envelopes via
+    /// `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_resource_envelopes(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        current_blob_id: &str,
+        key_version: u32,
+        classification_tags: &[String],
+        device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+    ) -> Result<CreateResourceEnvelopesResponseDto, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/envelopes",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let payload = CreateResourceEnvelopesPayload {
+            current_blob_id,
+            key_version,
+            classification_tags,
+            device_id: device_id.as_str(),
+            envelopes,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Negotiates a single-use ephemeral key-exchange session via `POST /v1/keys/exchange/session`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_exchange_session(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        device_id: &DeviceId,
+        access_mode: Option<CapabilityAccessMode>,
+    ) -> Result<CreateExchangeSessionResponseDto, CliError> {
+        let payload = CreateExchangeSessionPayload {
+            workspace_id: workspace_id.as_str(),
+            resource_id: resource_id.as_str(),
+            device_id: device_id.as_str(),
+            access_mode,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v1/keys/exchange/session",
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Consumes a single-use ephemeral exchange session to retrieve policy-checked
+    /// wrapped key envelopes and an Ed25519 `SignedCapabilityClaim` via
+    /// `POST /v1/keys/envelopes/retrieve`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retrieve_key_envelopes(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        device_id: &DeviceId,
+        exchange_session_id: Uuid,
+        retrieval_nonce: &SecretText,
+        access_mode: Option<CapabilityAccessMode>,
+    ) -> Result<KeyEnvelopeAccessResponseDto, CliError> {
+        let payload = RetrieveEnvelopesPayload {
+            workspace_id: workspace_id.as_str(),
+            resource_id: resource_id.as_str(),
+            device_id: device_id.as_str(),
+            exchange_session_id,
+            retrieval_nonce: retrieval_nonce.expose_secret(),
+            access_mode,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v1/keys/envelopes/retrieve",
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Publishes rotated wrapped key envelopes and advances `current_key_version` via
+    /// `POST /v1/keys/rotate`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_keys(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: &str,
+        new_key_version: u32,
+        device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+    ) -> Result<KeyRotateResponseDto, CliError> {
+        let payload = KeyRotatePayload {
+            workspace_id: workspace_id.as_str(),
+            resource_id: resource_id.as_str(),
+            new_blob_id,
+            new_key_version,
+            device_id: device_id.as_str(),
+            envelopes,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v1/keys/rotate",
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches active registered X25519 device public keys for `target_user_id` via
+    /// `GET /v1/users/{user_id}/devices/public-keys`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_user_device_public_keys(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        target_user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        caller_device_id: &DeviceId,
+    ) -> Result<UserDevicePublicKeysResponseDto, CliError> {
+        let path = format!("/v1/users/{}/devices/public-keys", target_user_id.as_str());
+        let headers = build_auth_headers(Some(access_token), step_up_token)?;
+        let url = format!("{}{path}", self.base_url);
+        let mut query_pairs: Vec<(&str, &str)> = vec![
+            ("workspace_id", workspace_id.as_str()),
+            ("device_id", caller_device_id.as_str()),
+        ];
+        if let Some(res_id) = resource_id {
+            query_pairs.push(("resource_id", res_id.as_str()));
+        }
+
+        let resp = self
+            .http
+            .request(Method::GET, &url)
+            .headers(headers)
+            .query(&query_pairs)
+            .send()
+            .await
+            .map_err(|err| sanitize_reqwest_error(&path, &err))?;
+
+        tracing::debug!(
+            method = "GET",
+            path = path.as_str(),
+            status = resp.status().as_u16(),
+            "received server response"
+        );
+        parse_json_response(resp).await
+    }
+
+    /// Publishes client-rewrapped envelopes for additional recipients via
+    /// `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/share`.
+    pub async fn share_resource_envelopes(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        caller_device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+    ) -> Result<ShareResourceEnvelopesResponseDto, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/share",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let payload = ShareResourceEnvelopesPayload {
+            device_id: caller_device_id.as_str(),
+            envelopes,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
             .await?;
         parse_json_response(resp).await
     }
