@@ -1406,7 +1406,7 @@ impl DesktopAppState {
         f: F,
     ) -> Result<(Uuid, R), DesktopError>
     where
-        F: FnOnce(&OpenDocumentSessionDto, &[u8]) -> Result<R, DesktopError>,
+        F: FnOnce(Uuid, &OpenDocumentSessionDto, &[u8]) -> Result<R, DesktopError>,
     {
         let now = self.now();
         let slot = lock_unpoisoned(&self.session);
@@ -1460,7 +1460,7 @@ impl DesktopAppState {
 
         let result = doc._plaintext_handle.with_lock(|pt| {
             let slice = pt.try_as_slice()?;
-            f(&doc.summary, slice)
+            f(active_session_id, &doc.summary, slice)
         })?;
 
         Ok((active_session_id, result))
@@ -1477,7 +1477,9 @@ impl DesktopAppState {
         let (auth_session_id, (summary, bytes)) = self.with_active_document_plaintext(
             document_session_id,
             expected_session_id,
-            |summary, slice| Ok((summary.clone(), Zeroizing::new(slice.to_vec()))),
+            |_auth_session_id, summary, slice| {
+                Ok((summary.clone(), Zeroizing::new(slice.to_vec())))
+            },
         )?;
         Ok((auth_session_id, summary, bytes))
     }

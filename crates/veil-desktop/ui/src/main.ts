@@ -15,6 +15,7 @@ import {
   type SessionStateDto,
   type WorkspaceEntriesDto,
 } from "./ipc";
+import "./viewerPanel.css";
 import { isSupportedViewOnlyDocument } from "./viewerIpc";
 import { SecureViewerController } from "./viewerPanel";
 
@@ -531,6 +532,7 @@ async function handleLogin(
   totpCode?: string,
 ): Promise<void> {
   await runAction(async () => {
+    await viewerController.purgeLocalOnly("login");
     const sess = await login({ email, password, totp_code: totpCode });
     state.session = sess;
     state.status = await appStatus();

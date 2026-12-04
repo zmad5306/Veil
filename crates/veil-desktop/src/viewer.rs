@@ -106,15 +106,19 @@ impl ViewOnlyFormat {
     }
 }
 
-/// Extracts the final lowercase extension from a virtual path or filename, if present.
+/// Extracts the final extension from a virtual path or filename, rejecting empty-stem dotfiles (e.g. `.pdf`).
 fn extract_extension(name_or_path: &str) -> Option<&str> {
     let basename = name_or_path
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(name_or_path)
         .trim();
-    let (_stem, ext) = basename.rsplit_once('.')?;
-    if ext.is_empty() { None } else { Some(ext) }
+    let (stem, ext) = basename.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        None
+    } else {
+        Some(ext)
+    }
 }
 
 /// Validates decrypted filename, virtual path, and MIME hint against the strict
@@ -215,17 +219,18 @@ pub fn detect_magic_format(bytes: &[u8]) -> Result<ViewOnlyFormat, DesktopError>
     ))
 }
 
-/// Enforces size bounds, extension/MIME agreement, and binary magic-byte verification
-/// before any decrypted payload may cross the raw binary view-only IPC channel.
-pub fn validate_view_only_payload(
+/// Enforces size bounds (`max_bytes`), extension/MIME agreement, and binary magic-byte
+/// verification before any decrypted payload may cross the raw binary view-only IPC channel.
+pub fn validate_view_only_payload_with_limit(
     virtual_path: &str,
     original_filename: &str,
     mime_hint: &str,
     bytes: &[u8],
+    max_bytes: usize,
 ) -> Result<ViewOnlyFormat, DesktopError> {
-    if bytes.len() > MAX_VIEW_ONLY_PAYLOAD_BYTES {
+    if bytes.len() > max_bytes {
         return Err(DesktopError::InvalidInput(format!(
-            "view-only payload exceeds maximum allowed size of {MAX_VIEW_ONLY_PAYLOAD_BYTES} bytes"
+            "view-only payload exceeds maximum allowed size of {max_bytes} bytes"
         )));
     }
 
@@ -240,6 +245,24 @@ pub fn validate_view_only_payload(
     }
 
     Ok(magic_format)
+}
+
+/// Enforces [`MAX_VIEW_ONLY_PAYLOAD_BYTES`], extension/MIME agreement, and binary
+/// magic-byte verification before any decrypted payload may cross the raw binary
+/// view-only IPC channel.
+pub fn validate_view_only_payload(
+    virtual_path: &str,
+    original_filename: &str,
+    mime_hint: &str,
+    bytes: &[u8],
+) -> Result<ViewOnlyFormat, DesktopError> {
+    validate_view_only_payload_with_limit(
+        virtual_path,
+        original_filename,
+        mime_hint,
+        bytes,
+        MAX_VIEW_ONLY_PAYLOAD_BYTES,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -525,37 +548,55 @@ pub fn attach_viewer_purge_hook(state: &DesktopAppState, viewer: &Arc<ViewerStat
 
 /// Validates an open Rust document session for view-only rendering (checking active
 /// session continuity, capability claim expiry, extension/MIME metadata, and actual
-/// payload magic bytes without copying the full plaintext) and registers it in
-/// [`ViewerState`].
+/// payload magic bytes without copying the full plaintext) and registers it atomically
+/// in [`ViewerState`] under canonical lock order (`session` -> `active_documents` ->
+/// `viewer`).
 pub fn open_view_only_descriptor_inner(
     state: &DesktopAppState,
     viewer: &ViewerState,
     request: &ViewOnlyDocumentRequest,
 ) -> Result<ViewOnlyDocumentDescriptorDto, DesktopError> {
-    let (auth_session_id, (summary, format)) = state.with_active_document_plaintext(
+    open_view_only_descriptor_with_limit_inner(state, viewer, request, MAX_VIEW_ONLY_PAYLOAD_BYTES)
+}
+
+/// Limit-parameterized companion to [`open_view_only_descriptor_inner`] for deterministic
+/// oversized-payload boundary testing.
+pub fn open_view_only_descriptor_with_limit_inner(
+    state: &DesktopAppState,
+    viewer: &ViewerState,
+    request: &ViewOnlyDocumentRequest,
+    max_bytes: usize,
+) -> Result<ViewOnlyDocumentDescriptorDto, DesktopError> {
+    let now = state.now();
+    let (_auth_session_id, (summary, format)) = state.with_active_document_plaintext(
         request.document_session_id,
         request.expected_session_id,
-        |summary, bytes| {
-            let format = validate_view_only_payload(
+        |auth_session_id, summary, bytes| {
+            let format = validate_view_only_payload_with_limit(
                 &summary.virtual_path,
                 &summary.original_filename,
                 &summary.mime_hint,
                 bytes,
+                max_bytes,
             )?;
+
+            // Register inside the `session` -> `active_documents` lock scope so a concurrent
+            // `lock_session`, `logout`, or window/app purge (which drops `session` and
+            // `active_documents` before running `PurgeRegistry` hooks) cannot race with
+            // `ViewerState::clear_all()`.
+            viewer.register_or_refresh(ActiveViewerSession {
+                document_session_id: summary.document_session_id,
+                auth_session_id,
+                format,
+                mime_type: format.canonical_mime().to_owned(),
+                byte_length: summary.plaintext_bytes,
+                payload_fetches: 0,
+                opened_at: now,
+            });
+
             Ok((summary.clone(), format))
         },
     )?;
-
-    let now = state.now();
-    viewer.register_or_refresh(ActiveViewerSession {
-        document_session_id: summary.document_session_id,
-        auth_session_id,
-        format,
-        mime_type: format.canonical_mime().to_owned(),
-        byte_length: summary.plaintext_bytes,
-        payload_fetches: 0,
-        opened_at: now,
-    });
 
     tracing::info!(
         document_session_id = %summary.document_session_id,
@@ -582,16 +623,18 @@ pub fn open_view_only_descriptor_inner(
     })
 }
 
-/// Validates active session continuity and binary magic headers, then streams the
-/// decrypted view-only document strictly as raw binary bytes inside
-/// [`tauri::ipc::Response`] (`InvokeResponseBody::Raw(Vec<u8>)`).
+/// Validates active session continuity, size bounds, and binary magic headers *before*
+/// allocating any staging buffer, then streams the decrypted view-only document strictly
+/// as raw binary bytes inside [`tauri::ipc::Response`] (`InvokeResponseBody::Raw(Vec<u8>)`).
 ///
 /// # Memory Hygiene
 /// - Source plaintext remains swap-pinned in `ActiveDocumentSession`'s
 ///   `SharedSecretHandle<ZeroizingPlaintext>`, tracked by its dedicated `PurgeRegistry`.
-/// - The Rust staging copy is held in [`Zeroizing<Vec<u8>>`] and scrubbed immediately
-///   upon validation failure or right after copying into the owned `Vec<u8>` frame
-///   required by [`tauri::ipc::Response::new`].
+/// - Validation executes directly against the locked plaintext slice so rejected or
+///   oversized (`> MAX_VIEW_ONLY_PAYLOAD_BYTES`) payloads allocate **0 bytes**.
+/// - Valid payloads are copied once into [`Zeroizing<Vec<u8>>`] and moved without a
+///   second copy (`std::mem::take`) into [`tauri::ipc::Response::new`] only after all
+///   fallible steps succeed; any error path still zeroizes the staging buffer on drop.
 /// - No Base64, JSON serialization, temporary files, or [`ViewerState`] plaintext
 ///   caches are ever created.
 pub fn fetch_view_only_payload_inner(
@@ -599,31 +642,50 @@ pub fn fetch_view_only_payload_inner(
     viewer: &ViewerState,
     request: &ViewOnlyDocumentRequest,
 ) -> Result<tauri::ipc::Response, DesktopError> {
-    let (auth_session_id, summary, staging): (Uuid, _, Zeroizing<Vec<u8>>) = state
-        .read_view_only_document_bytes(request.document_session_id, request.expected_session_id)?;
+    fetch_view_only_payload_with_limit_inner(state, viewer, request, MAX_VIEW_ONLY_PAYLOAD_BYTES)
+}
 
-    let format = validate_view_only_payload(
-        &summary.virtual_path,
-        &summary.original_filename,
-        &summary.mime_hint,
-        &staging,
+/// Limit-parameterized companion to [`fetch_view_only_payload_inner`] for deterministic
+/// oversized-payload boundary testing.
+pub fn fetch_view_only_payload_with_limit_inner(
+    state: &DesktopAppState,
+    viewer: &ViewerState,
+    request: &ViewOnlyDocumentRequest,
+    max_bytes: usize,
+) -> Result<tauri::ipc::Response, DesktopError> {
+    let now = state.now();
+    let (_auth_session_id, (summary, format, mut staging)) = state.with_active_document_plaintext(
+        request.document_session_id,
+        request.expected_session_id,
+        |auth_session_id, summary, bytes| {
+            // Validate size, metadata, and magic bytes BEFORE allocating any heap copy.
+            let format = validate_view_only_payload_with_limit(
+                &summary.virtual_path,
+                &summary.original_filename,
+                &summary.mime_hint,
+                bytes,
+                max_bytes,
+            )?;
+
+            // Single validated staging copy wrapped in Zeroizing<Vec<u8>>.
+            let staging = Zeroizing::new(bytes.to_vec());
+            let byte_length = u64::try_from(staging.len()).unwrap_or(u64::MAX);
+
+            // Record inside the `session` -> `active_documents` lock scope to eliminate
+            // concurrent lock/logout/purge races against `ViewerState::clear_all()`.
+            viewer.record_payload_fetch(
+                summary.document_session_id,
+                auth_session_id,
+                format,
+                byte_length,
+                now,
+            );
+
+            Ok((summary.clone(), format, staging))
+        },
     )?;
 
     let byte_length = u64::try_from(staging.len()).unwrap_or(u64::MAX);
-    viewer.record_payload_fetch(
-        summary.document_session_id,
-        auth_session_id,
-        format,
-        byte_length,
-        state.now(),
-    );
-
-    // Tauri v2 `InvokeResponseBody::Raw(Vec<u8>)` requires an owned `Vec<u8>` frame
-    // which Tauri transmits directly as raw binary IPC bytes and drops immediately.
-    // Explicitly drop `staging` (`Zeroizing<Vec<u8>>`) right after creating the frame
-    // so zero Rust-side staging copies linger.
-    let raw_frame = staging.to_vec();
-    drop(staging);
 
     tracing::info!(
         document_session_id = %summary.document_session_id,
@@ -631,6 +693,11 @@ pub fn fetch_view_only_payload_inner(
         byte_length = byte_length,
         "dispatched raw binary view-only payload via tauri::ipc::Response"
     );
+
+    // All fallible steps have succeeded: move the single validated buffer into Tauri's
+    // owned raw IPC response frame with zero double-copy overhead.
+    let raw_frame = std::mem::take(&mut *staging);
+    drop(staging);
 
     Ok(tauri::ipc::Response::new(raw_frame))
 }
@@ -644,10 +711,13 @@ pub fn close_view_only_document_inner(
     viewer: &ViewerState,
     request: &ViewOnlyDocumentRequest,
 ) -> Result<CloseViewOnlyDocumentResponseDto, DesktopError> {
+    // Close the Rust document session first so no concurrent `open_view_only_descriptor`
+    // or `fetch_view_only_payload` can re-insert into `ViewerState`, then always clear
+    // the corresponding `ViewerState` entry before propagating any error.
+    let close_result = state.close_document_session(request.document_session_id);
     let (viewer_session_cleared, remaining_viewer_sessions) =
         viewer.remove_session(request.document_session_id);
-
-    let close_res = state.close_document_session(request.document_session_id)?;
+    let close_res = close_result?;
 
     tracing::info!(
         document_session_id = %request.document_session_id,
@@ -795,6 +865,9 @@ mod tests {
                 b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
             ),
             ("/Docs/noext", "noext", "application/pdf", SAMPLE_PDF),
+            ("/Docs/.pdf", ".pdf", "application/pdf", SAMPLE_PDF),
+            (".pdf", ".pdf", "application/pdf", SAMPLE_PDF),
+            ("/Img/.png", ".png", "image/png", SAMPLE_PNG),
         ] {
             let err = validate_view_only_payload(path, name, mime, bytes).unwrap_err();
             assert!(
@@ -802,6 +875,34 @@ mod tests {
                 "expected InvalidInput for {name}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_empty_stem_dotfiles_and_oversized_payloads() {
+        assert_eq!(extract_extension(".pdf"), None);
+        assert_eq!(extract_extension("/Docs/.pdf"), None);
+        assert_eq!(extract_extension("report."), None);
+        assert_eq!(extract_extension("/Docs/report.pdf"), Some("pdf"));
+        assert_eq!(extract_extension("/Docs/.hidden.pdf"), Some("pdf"));
+
+        // Exceeding MAX_VIEW_ONLY_PAYLOAD_BYTES must be rejected immediately.
+        let mut oversized = vec![0u8; MAX_VIEW_ONLY_PAYLOAD_BYTES + 1];
+        oversized[..SAMPLE_PDF.len()].copy_from_slice(SAMPLE_PDF);
+        let err =
+            validate_view_only_payload("/Docs/huge.pdf", "huge.pdf", "application/pdf", &oversized)
+                .unwrap_err();
+        assert!(matches!(err, DesktopError::InvalidInput(_)));
+
+        // Boundary check with small custom limit.
+        let limit_err = validate_view_only_payload_with_limit(
+            "/Docs/memo.pdf",
+            "memo.pdf",
+            "application/pdf",
+            SAMPLE_PDF,
+            SAMPLE_PDF.len() - 1,
+        )
+        .unwrap_err();
+        assert!(matches!(limit_err, DesktopError::InvalidInput(_)));
     }
 
     #[test]

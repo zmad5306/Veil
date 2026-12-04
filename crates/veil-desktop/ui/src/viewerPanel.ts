@@ -17,26 +17,31 @@
  *   Rust `PurgeRegistry::on_file_close()` cleanup with zero disk/storage writes.
  */
 
-import "./viewerPanel.css";
-
 import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
-import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist/legacy/build/pdf.mjs";
+import type {
+  PDFDocumentLoadingTask,
+  PDFDocumentProxy,
+  RenderTask,
+} from "pdfjs-dist/legacy/build/pdf.mjs";
 import * as pdfjsWorker from "pdfjs-dist/legacy/build/pdf.worker.mjs";
 
+import { loadOfflineStandardFontBytes } from "./pdfStandardFontsData.ts";
 import {
   attachViewerDlpGuards,
   ViewerMemoryScrubber,
+  zeroizeBuffer,
   type BlockedDlpAction,
   type ViewerDlpGuardHandle,
   type ViewerPurgeReport,
-} from "./viewerDlp";
+} from "./viewerDlp.ts";
 import {
   closeViewOnlyDocument,
   fetchViewOnlyPayload,
   openViewOnlyDescriptor,
   type CloseViewOnlyDocumentResponseDto,
   type ViewOnlyDocumentDescriptorDto,
-} from "./viewerIpc";
+  type ViewOnlyDocumentRequest,
+} from "./viewerIpc.ts";
 
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 4.0;
@@ -88,22 +93,139 @@ void main() {
 }
 `;
 
-let pdfWorkerConfigured = false;
+interface FakeWorkerPortLike {
+  addEventListener?(
+    type: string,
+    listener: (event: { data?: unknown }) => void,
+  ): void;
+}
+
+type PdfWorkerBufferObserver = (buffer: ArrayBuffer) => void;
+const pdfWorkerBufferObservers = new Set<PdfWorkerBufferObserver>();
+
+function collectBinaryBuffers(
+  value: unknown,
+  seenBuffers: Set<ArrayBuffer>,
+  visited: WeakSet<object>,
+  onFound: (buffer: ArrayBuffer) => void,
+): void {
+  if (!value || typeof value !== "object") {
+    return;
+  }
+  if (value instanceof ArrayBuffer) {
+    if (value.byteLength > 0 && !seenBuffers.has(value)) {
+      seenBuffers.add(value);
+      onFound(value);
+    }
+    return;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const buf = value.buffer;
+    if (
+      buf instanceof ArrayBuffer &&
+      buf.byteLength > 0 &&
+      !seenBuffers.has(buf)
+    ) {
+      seenBuffers.add(buf);
+      onFound(buf);
+    }
+    return;
+  }
+  if (visited.has(value)) {
+    return;
+  }
+  visited.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectBinaryBuffers(item, seenBuffers, visited, onFound);
+    }
+    return;
+  }
+  if (value instanceof Map) {
+    for (const [k, v] of value.entries()) {
+      collectBinaryBuffers(k, seenBuffers, visited, onFound);
+      collectBinaryBuffers(v, seenBuffers, visited, onFound);
+    }
+    return;
+  }
+  if (value instanceof Set) {
+    for (const item of value.values()) {
+      collectBinaryBuffers(item, seenBuffers, visited, onFound);
+    }
+    return;
+  }
+  for (const key of Object.keys(value)) {
+    collectBinaryBuffers(
+      (value as Record<string, unknown>)[key],
+      seenBuffers,
+      visited,
+      onFound,
+    );
+  }
+}
+
+const WRAPPED_PDFJS_WORKER = {
+  ...pdfjsWorker,
+  WorkerMessageHandler: {
+    setup(handler: unknown, port: FakeWorkerPortLike): void {
+      if (port && typeof port.addEventListener === "function") {
+        const seenBuffers = new Set<ArrayBuffer>();
+        port.addEventListener("message", (event) => {
+          const visited = new WeakSet<object>();
+          collectBinaryBuffers(event?.data, seenBuffers, visited, (buf) => {
+            for (const observer of pdfWorkerBufferObservers) {
+              observer(buf);
+            }
+          });
+        });
+      }
+      (
+        pdfjsWorker.WorkerMessageHandler as {
+          setup: (h: unknown, p: FakeWorkerPortLike) => void;
+        }
+      ).setup(handler, port);
+    },
+  },
+};
 
 /**
- * Registers the bundled PDF.js worker module on `globalThis.pdfjsWorker` so PDF.js
+ * Registers an observer notified whenever PDF.js's in-process fake worker receives
+ * a transferred or cloned binary buffer over its `LoopbackPort`, enabling deterministic
+ * zeroization (`fill(0)`) of worker-side plaintext buffers on close/purge.
+ */
+export function registerPdfWorkerBufferObserver(
+  observer: (buffer: ArrayBuffer) => void,
+): () => void {
+  pdfWorkerBufferObservers.add(observer);
+  return () => {
+    pdfWorkerBufferObservers.delete(observer);
+  };
+}
+
+/**
+ * Registers the bundled PDF.js worker module (wrapped to track transferred worker-side
+ * binary buffers for deterministic zeroization) on `globalThis.pdfjsWorker` so PDF.js
  * uses its synchronous-import main-thread fake worker without spawning `new Worker(...)`
  * or creating `blob:` URLs under `worker-src 'none'`.
  */
 export function ensureOfflinePdfWorkerConfigured(): void {
-  if (pdfWorkerConfigured) {
-    return;
-  }
   const globalTarget = globalThis as Record<string, unknown>;
-  if (!globalTarget["pdfjsWorker"]) {
-    globalTarget["pdfjsWorker"] = pdfjsWorker;
+  if (globalTarget["pdfjsWorker"] !== WRAPPED_PDFJS_WORKER) {
+    globalTarget["pdfjsWorker"] = WRAPPED_PDFJS_WORKER;
   }
-  pdfWorkerConfigured = true;
+}
+
+/**
+ * Offline PDF.js `StandardFontDataFactory` serving all 14 PDF Standard-14 font assets
+ * strictly from bundled local bytes with zero `fetch()`, zero `XMLHttpRequest`, zero
+ * `blob:` URLs, zero `<style>` injection, and zero external network requests.
+ */
+export class OfflineStandardFontDataFactory {
+  constructor(_options?: { baseUrl?: string | null }) {}
+
+  async fetch({ filename }: { filename: string }): Promise<Uint8Array> {
+    return loadOfflineStandardFontBytes(filename);
+  }
 }
 
 interface WebGlImagePipeline {
@@ -128,6 +250,22 @@ interface Canvas2dImagePipeline {
 }
 
 type ActiveImagePipeline = WebGlImagePipeline | Canvas2dImagePipeline;
+
+export interface ViewerIpcClient {
+  openViewOnlyDescriptor(
+    request: ViewOnlyDocumentRequest,
+  ): Promise<ViewOnlyDocumentDescriptorDto>;
+  fetchViewOnlyPayload(request: ViewOnlyDocumentRequest): Promise<Uint8Array>;
+  closeViewOnlyDocument(
+    request: ViewOnlyDocumentRequest,
+  ): Promise<CloseViewOnlyDocumentResponseDto>;
+}
+
+const DEFAULT_VIEWER_IPC: ViewerIpcClient = {
+  openViewOnlyDescriptor,
+  fetchViewOnlyPayload,
+  closeViewOnlyDocument,
+};
 
 export interface SecureViewerCallbacks {
   onStatusNotice?: (message: string) => void;
@@ -202,6 +340,7 @@ function createEl<K extends keyof HTMLElementTagNameMap>(
  */
 export class SecureViewerController {
   private readonly callbacks: SecureViewerCallbacks;
+  private readonly ipc: ViewerIpcClient;
   private readonly scrubber = new ViewerMemoryScrubber();
 
   private readonly cardEl: HTMLElement;
@@ -218,13 +357,15 @@ export class SecureViewerController {
   private readonly stageEl: HTMLElement;
   private readonly loadingEl: HTMLElement;
   private readonly pdfCanvasEl: HTMLCanvasElement;
-  private readonly imageCanvasEl: HTMLCanvasElement;
+  private imageCanvasEl: HTMLCanvasElement;
 
   private activeDescriptor: ViewOnlyDocumentDescriptorDto | null = null;
   private dlpGuard: ViewerDlpGuardHandle | null = null;
   private pdfDoc: PDFDocumentProxy | null = null;
+  private activeLoadingTask: PDFDocumentLoadingTask | null = null;
   private activeRenderTask: RenderTask | null = null;
   private imagePipeline: ActiveImagePipeline | null = null;
+  private unregisterPdfWorkerObserver: (() => void) | null = null;
 
   private currentPage = 1;
   private totalPages = 1;
@@ -237,11 +378,19 @@ export class SecureViewerController {
   private panOriginX = 0;
   private panOriginY = 0;
   private loadSequence = 0;
+  private pdfRenderSequence = 0;
 
   private readonly onUnloadBound: () => void;
 
-  constructor(callbacks: SecureViewerCallbacks = {}) {
+  constructor(
+    callbacks: SecureViewerCallbacks = {},
+    ipc: Partial<ViewerIpcClient> = {},
+  ) {
     this.callbacks = callbacks;
+    this.ipc = {
+      ...DEFAULT_VIEWER_IPC,
+      ...ipc,
+    };
 
     this.cardEl = createEl("section", "card viewer-card viewer-card-hidden");
     this.cardEl.setAttribute("data-veil-component", "secure-view-only-viewer");
@@ -351,7 +500,16 @@ export class SecureViewerController {
     this.wireStageNavigation();
 
     this.onUnloadBound = (): void => {
+      this.loadSequence += 1;
+      this.pdfRenderSequence += 1;
+      this.activeDescriptor = null;
+      this.pdfDoc = null;
+      this.activeLoadingTask = null;
+      this.activeRenderTask = null;
+      this.imagePipeline = null;
       this.scrubber.purgeSync();
+      this.unregisterPdfWorkerObserver?.();
+      this.unregisterPdfWorkerObserver = null;
       this.dlpGuard?.detach();
       this.dlpGuard = null;
     };
@@ -384,12 +542,18 @@ export class SecureViewerController {
     documentSessionId: string,
     expectedSessionId?: string,
   ): Promise<ViewOnlyDocumentDescriptorDto> {
-    const seq = ++this.loadSequence;
-
-    // Zeroize any previously active view-only document in the WebView before opening another.
-    if (this.activeDescriptor !== null) {
+    // Zeroize any previously active view-only document in the WebView BEFORE capturing
+    // the monotonic load sequence so `purgeLocalOnly()` never invalidates this load.
+    if (
+      this.activeDescriptor !== null ||
+      this.pdfDoc !== null ||
+      this.activeLoadingTask !== null ||
+      this.imagePipeline !== null
+    ) {
       await this.purgeLocalOnly("switch_document");
     }
+
+    const seq = ++this.loadSequence;
 
     this.cardEl.classList.remove("viewer-card-hidden");
     this.loadingEl.textContent = "Verifying format & loading raw binary buffer from Rust...";
@@ -400,7 +564,7 @@ export class SecureViewerController {
 
     let rawBytes: Uint8Array | null = null;
     try {
-      const descriptor = await openViewOnlyDescriptor({
+      const descriptor = await this.ipc.openViewOnlyDescriptor({
         document_session_id: documentSessionId,
         expected_session_id: expectedSessionId,
       });
@@ -418,7 +582,7 @@ export class SecureViewerController {
       this.attachDlpForDescriptor(descriptor);
       this.updateHeaderAndBadges(descriptor);
 
-      rawBytes = await fetchViewOnlyPayload({
+      rawBytes = await this.ipc.fetchViewOnlyPayload({
         document_session_id: documentSessionId,
         expected_session_id: expectedSessionId,
       });
@@ -426,6 +590,7 @@ export class SecureViewerController {
 
       if (seq !== this.loadSequence) {
         this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+        rawBytes = null;
         return descriptor;
       }
 
@@ -433,6 +598,11 @@ export class SecureViewerController {
         await this.renderPdfDocument(rawBytes, seq);
       } else {
         await this.renderImageDocument(rawBytes, descriptor.mime_type, seq);
+      }
+      rawBytes = null;
+
+      if (seq !== this.loadSequence || this.activeDescriptor === null) {
+        return descriptor;
       }
 
       this.loadingEl.classList.add("viewer-loading-hidden");
@@ -443,8 +613,11 @@ export class SecureViewerController {
     } catch (err) {
       if (rawBytes) {
         this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+        rawBytes = null;
       }
-      await this.purgeLocalOnly("open_failed");
+      if (seq === this.loadSequence) {
+        await this.purgeLocalOnly("open_failed");
+      }
       throw err;
     }
   }
@@ -462,17 +635,22 @@ export class SecureViewerController {
     const notifyRust = options?.notifyRust ?? true;
     const reason = options?.reason ?? "close";
 
-    this.loadSequence += 1;
     const report = await this.purgeLocalOnly(reason);
 
     let rustResponse: CloseViewOnlyDocumentResponseDto | null = null;
     if (notifyRust && activeId) {
-      rustResponse = await closeViewOnlyDocument({
-        document_session_id: activeId,
-      });
-      this.callbacks.onStatusNotice?.(
-        `Closed view-only document: zeroed ${report.zeroizedBytes} WebView byte(s), cleared ${report.clearedCanvases} canvas(es), scrubbed ${rustResponse.purged_targets} Rust buffer(s) (0 disk/storage writes).`,
-      );
+      try {
+        rustResponse = await this.ipc.closeViewOnlyDocument({
+          document_session_id: activeId,
+        });
+        this.callbacks.onStatusNotice?.(
+          `Closed view-only document: zeroed ${report.zeroizedBytes} WebView byte(s), cleared ${report.clearedCanvases} canvas(es), scrubbed ${rustResponse.purged_targets} Rust buffer(s) (0 disk/storage writes).`,
+        );
+      } catch (err) {
+        this.callbacks.onError?.(
+          err instanceof Error ? err.message : String(err),
+        );
+      }
     }
 
     this.callbacks.onDocumentClosed?.(rustResponse);
@@ -480,20 +658,32 @@ export class SecureViewerController {
   }
 
   /**
-   * Deterministically zeroes all WebView-side `Uint8Array` buffers, cancels PDF.js
-   * render tasks, destroys `PDFDocumentProxy`, clears Canvas2D / WebGL2 contexts,
+   * Deterministically zeroes all WebView-side `Uint8Array` and PDF.js fake-worker
+   * buffers, cancels active PDF loading/render tasks, destroys `PDFDocumentProxy`,
+   * clears Canvas2D / WebGL2 contexts, replaces the permanently-lost WebGL2 `<canvas>`,
    * and detaches DLP guards (used on session lock, logout, or window purge events).
    */
   async purgeLocalOnly(_reason = "purge"): Promise<ViewerPurgeReport> {
+    this.loadSequence += 1;
+    this.pdfRenderSequence += 1;
     this.activeDescriptor = null;
     this.pdfDoc = null;
+    this.activeLoadingTask = null;
     this.activeRenderTask = null;
     this.imagePipeline = null;
 
     const report = await this.scrubber.purgeAll();
 
+    this.unregisterPdfWorkerObserver?.();
+    this.unregisterPdfWorkerObserver = null;
+
     this.dlpGuard?.detach();
     this.dlpGuard = null;
+
+    // `clearWebGl2Canvas()` invokes `WEBGL_lose_context.loseContext()`, permanently
+    // placing the old `<canvas>` into a lost WebGL2 state; swap in a fresh element
+    // at the exact same DOM slot so subsequent image opens and Canvas2D fallbacks work.
+    this.replaceImageCanvasElement();
 
     this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
     this.imageCanvasEl.classList.add("viewer-canvas-hidden");
@@ -505,10 +695,30 @@ export class SecureViewerController {
     return report;
   }
 
+  private replaceImageCanvasElement(): HTMLCanvasElement {
+    const freshCanvas = createEl(
+      "canvas",
+      "viewer-canvas viewer-canvas-image viewer-canvas-hidden",
+    );
+    const oldCanvas = this.imageCanvasEl;
+    if (oldCanvas.parentNode === this.stageEl) {
+      this.stageEl.replaceChild(freshCanvas, oldCanvas);
+    } else if (typeof oldCanvas.replaceWith === "function") {
+      oldCanvas.replaceWith(freshCanvas);
+    } else {
+      this.stageEl.appendChild(freshCanvas);
+    }
+    this.imageCanvasEl = freshCanvas;
+    return freshCanvas;
+  }
+
   private attachDlpForDescriptor(descriptor: ViewOnlyDocumentDescriptorDto): void {
     this.dlpGuard?.detach();
+    const isDevMode = Boolean(
+      (import.meta as { env?: { DEV?: boolean } }).env?.DEV,
+    );
     const devtoolsDisabled =
-      descriptor.dlp_policy.devtools_disabled || !import.meta.env.DEV;
+      descriptor.dlp_policy.devtools_disabled || !isDevMode;
     this.dlpGuard = attachViewerDlpGuards(document, window, this.stageEl, {
       devtoolsDisabled,
       onBlockedAction: (action) => {
@@ -516,10 +726,29 @@ export class SecureViewerController {
         this.dlpAlertEl.classList.remove("viewer-dlp-alert-hidden");
       },
       onBeforePrint: () => {
-        // Defense-in-depth: wipe canvases immediately if OS print triggers externally.
+        // Defense-in-depth: invalidate in-flight loads, scrub buffers & canvases,
+        // reset all controller handles, and replace the lost WebGL2 `<canvas>`.
+        this.loadSequence += 1;
+        this.pdfRenderSequence += 1;
+        this.activeDescriptor = null;
+        this.pdfDoc = null;
+        this.activeLoadingTask = null;
+        this.activeRenderTask = null;
+        this.imagePipeline = null;
         this.scrubber.purgeSync();
+        this.unregisterPdfWorkerObserver?.();
+        this.unregisterPdfWorkerObserver = null;
+        this.replaceImageCanvasElement();
         this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
         this.imageCanvasEl.classList.add("viewer-canvas-hidden");
+        this.loadingEl.classList.add("viewer-loading-hidden");
+        this.stageEl.classList.remove(
+          "viewer-stage-image",
+          "viewer-stage-panning",
+        );
+        this.callbacks.onStatusNotice?.(
+          "Print blocked by view-only DLP: viewer memory and canvases were scrubbed.",
+        );
       },
     });
   }
@@ -571,27 +800,75 @@ export class SecureViewerController {
     rawBytes: Uint8Array,
     seq: number,
   ): Promise<void> {
+    if (seq !== this.loadSequence) {
+      this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+      return;
+    }
+
     ensureOfflinePdfWorkerConfigured();
 
     // Hand PDF.js a dedicated copy so the IPC buffer is zeroized immediately
-    // after loading completes and the worker copy is tracked for zeroization on close.
+    // and track every transferred worker-side ArrayBuffer for deterministic zeroization on close.
     const workerCopy = new Uint8Array(rawBytes.byteLength);
     workerCopy.set(rawBytes);
     this.scrubber.trackBuffer(workerCopy);
     this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+
+    const loadWorkerBuffers = new Set<ArrayBuffer>();
+    const unregisterObserver = registerPdfWorkerBufferObserver((buf) => {
+      loadWorkerBuffers.add(buf);
+      if (seq === this.loadSequence) {
+        this.scrubber.trackBuffer(buf);
+      } else {
+        zeroizeBuffer(buf);
+      }
+    });
+    this.unregisterPdfWorkerObserver?.();
+    this.unregisterPdfWorkerObserver = unregisterObserver;
 
     const loadingTask = pdfjsLib.getDocument({
       data: workerCopy,
       isEvalSupported: false,
       useSystemFonts: false,
       disableFontFace: true,
+      useWorkerFetch: false,
+      StandardFontDataFactory: OfflineStandardFontDataFactory,
       stopAtErrors: false,
     });
+    this.activeLoadingTask = loadingTask;
+    this.scrubber.trackLoadingTask(loadingTask);
 
-    const doc = await loadingTask.promise;
-    if (seq !== this.loadSequence) {
-      await doc.destroy();
+    let doc: PDFDocumentProxy;
+    try {
+      doc = await loadingTask.promise;
+    } catch (err) {
       this.scrubber.zeroizeAndUntrackBuffer(workerCopy);
+      if (seq !== this.loadSequence) {
+        unregisterObserver();
+        for (const buf of loadWorkerBuffers) {
+          this.scrubber.zeroizeAndUntrackBuffer(buf);
+        }
+        return;
+      }
+      throw err;
+    } finally {
+      this.scrubber.untrackLoadingTask(loadingTask);
+      if (this.activeLoadingTask === loadingTask) {
+        this.activeLoadingTask = null;
+      }
+    }
+
+    if (seq !== this.loadSequence) {
+      unregisterObserver();
+      try {
+        await doc.destroy();
+      } catch {
+        // Ignore already-destroyed PDFDocumentProxy.
+      }
+      this.scrubber.zeroizeAndUntrackBuffer(workerCopy);
+      for (const buf of loadWorkerBuffers) {
+        this.scrubber.zeroizeAndUntrackBuffer(buf);
+      }
       return;
     }
 
@@ -606,13 +883,17 @@ export class SecureViewerController {
     this.pdfCanvasEl.classList.remove("viewer-canvas-hidden");
 
     this.updateToolbarReadouts();
-    await this.renderCurrentPdfPage();
+    await this.renderCurrentPdfPage(seq);
   }
 
-  private async renderCurrentPdfPage(): Promise<void> {
-    if (!this.pdfDoc) {
+  private async renderCurrentPdfPage(expectedLoadSeq?: number): Promise<void> {
+    const loadSeq = expectedLoadSeq ?? this.loadSequence;
+    const doc = this.pdfDoc;
+    if (loadSeq !== this.loadSequence || !doc) {
       return;
     }
+
+    const renderSeq = ++this.pdfRenderSequence;
 
     if (this.activeRenderTask) {
       try {
@@ -624,7 +905,15 @@ export class SecureViewerController {
       this.activeRenderTask = null;
     }
 
-    const page = await this.pdfDoc.getPage(this.currentPage);
+    const page = await doc.getPage(this.currentPage);
+    if (
+      loadSeq !== this.loadSequence ||
+      renderSeq !== this.pdfRenderSequence ||
+      this.pdfDoc !== doc
+    ) {
+      return;
+    }
+
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const viewport = page.getViewport({ scale: this.zoom * dpr });
 
@@ -634,6 +923,14 @@ export class SecureViewerController {
     const ctx = this.pdfCanvasEl.getContext("2d");
     if (!ctx) {
       throw new Error("Failed to acquire 2D canvas context for PDF rendering");
+    }
+
+    if (
+      loadSeq !== this.loadSequence ||
+      renderSeq !== this.pdfRenderSequence ||
+      this.pdfDoc !== doc
+    ) {
+      return;
     }
 
     const renderTask = page.render({
@@ -647,7 +944,11 @@ export class SecureViewerController {
       await renderTask.promise;
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
-      if (name !== "RenderingCancelledException") {
+      if (
+        name !== "RenderingCancelledException" &&
+        loadSeq === this.loadSequence &&
+        renderSeq === this.pdfRenderSequence
+      ) {
         throw err;
       }
     } finally {
@@ -663,17 +964,19 @@ export class SecureViewerController {
     mimeType: string,
     seq: number,
   ): Promise<void> {
-    // Decode strictly in RAM without URL.createObjectURL or <img src="...">!
-    const blobBytes = new Uint8Array(rawBytes.byteLength);
-    blobBytes.set(rawBytes);
-    this.scrubber.trackBuffer(blobBytes);
+    if (seq !== this.loadSequence) {
+      this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+      return;
+    }
 
+    // Decode strictly in RAM without URL.createObjectURL, <img src="...">, or extra byte copies.
     let bitmap: ImageBitmap | null = null;
     try {
-      bitmap = await createImageBitmap(new Blob([blobBytes], { type: mimeType }));
+      bitmap = await createImageBitmap(
+        new Blob([rawBytes as BlobPart], { type: mimeType }),
+      );
       this.scrubber.trackBitmap(bitmap);
     } finally {
-      this.scrubber.zeroizeAndUntrackBuffer(blobBytes);
       this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
     }
 
@@ -703,11 +1006,22 @@ export class SecureViewerController {
       if (webgl) {
         this.imagePipeline = webgl;
       } else {
+        // If `getContext("webgl2")` succeeded before failing shader/program setup, the
+        // HTML Canvas spec forbids ever acquiring a `"2d"` context on that same element.
+        // Always swap in a fresh `<canvas>` before initializing the Canvas2D fallback.
+        const freshCanvas = this.replaceImageCanvasElement();
+        freshCanvas.classList.remove("viewer-canvas-hidden");
+        freshCanvas.width = canvasW;
+        freshCanvas.height = canvasH;
         this.imagePipeline = this.initCanvas2dImageFallback(bitmap);
       }
     } finally {
       // Immediately release decoded ImageBitmap pixels right after GPU/canvas upload.
       this.scrubber.closeAndUntrackBitmap(bitmap);
+    }
+
+    if (seq !== this.loadSequence) {
+      return;
     }
 
     this.drawActiveImageFrame();
@@ -726,11 +1040,20 @@ export class SecureViewerController {
       return null;
     }
 
+    const loseAbandonedContext = (): void => {
+      try {
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+      } catch {
+        // Ignore if software WebGL lacks WEBGL_lose_context.
+      }
+    };
+
     const vs = compileShader(gl, gl.VERTEX_SHADER, WEBGL2_VERTEX_SHADER_SRC);
     const fs = compileShader(gl, gl.FRAGMENT_SHADER, WEBGL2_FRAGMENT_SHADER_SRC);
     if (!vs || !fs) {
       if (vs) gl.deleteShader(vs);
       if (fs) gl.deleteShader(fs);
+      loseAbandonedContext();
       return null;
     }
 
@@ -738,6 +1061,7 @@ export class SecureViewerController {
     if (!program) {
       gl.deleteShader(vs);
       gl.deleteShader(fs);
+      loseAbandonedContext();
       return null;
     }
     gl.attachShader(program, vs);
@@ -747,6 +1071,7 @@ export class SecureViewerController {
       gl.deleteProgram(program);
       gl.deleteShader(vs);
       gl.deleteShader(fs);
+      loseAbandonedContext();
       return null;
     }
 
@@ -762,6 +1087,7 @@ export class SecureViewerController {
       if (positionBuffer) gl.deleteBuffer(positionBuffer);
       if (texCoordBuffer) gl.deleteBuffer(texCoordBuffer);
       if (texture) gl.deleteTexture(texture);
+      loseAbandonedContext();
       return null;
     }
 

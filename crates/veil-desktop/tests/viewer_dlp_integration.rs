@@ -940,7 +940,7 @@ async fn view_only_rejects_unsupported_formats_and_spoofed_magic_bytes() {
     h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
         .await;
 
-    let invalid_cases: [(&str, &str, &str, &[u8]); 6] = [
+    let invalid_cases: [(&str, &str, &str, &[u8]); 7] = [
         (
             "spec.docx",
             "/Docs/Spec.docx",
@@ -977,6 +977,7 @@ async fn view_only_rejects_unsupported_formats_and_spoofed_magic_bytes() {
             "image/png",
             b"NOT_A_REAL_PNG_HEADER_1234567890",
         ),
+        (".pdf", "/Docs/.pdf", "application/pdf", SAMPLE_PDF_BYTES),
     ];
 
     let mut uploaded = Vec::new();
@@ -1299,4 +1300,156 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
         fetch_view_only_payload_inner(&desktop, &viewer, &req5),
         Err(DesktopError::CapabilityDenied(_))
     ));
+    assert_eq!(viewer.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn view_only_rejects_oversized_payload_and_keeps_viewer_state_clean_under_concurrent_lock() {
+    let h = ViewerTestHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cfg = h.work_dir.path().join("alice-limit-cli");
+    let alice_email = "alice.limit@veil.test";
+    let alice_password = "AliceLimitPassword!2026";
+    let alice_passphrase = "AliceLimitPassphrase!999";
+    let alice_device = "dev_alice_limit_01";
+
+    let (alice_user_id, alice_totp) = h
+        .provision_user(
+            &alice_cfg,
+            alice_email,
+            alice_password,
+            alice_device,
+            alice_passphrase,
+        )
+        .await;
+
+    h.advance_totp_window();
+    let ws_code = h.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let ws_out = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Limit & Race Vault",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+        .await;
+
+    let pdf_res = h
+        .encrypt_fixture(
+            &alice_cfg,
+            &alice_totp,
+            alice_passphrase,
+            &workspace_id,
+            "oversize.pdf",
+            "/Docs/Oversize.pdf",
+            Some("application/pdf"),
+            SAMPLE_PDF_BYTES,
+        )
+        .await;
+
+    let desktop_cfg =
+        h.copy_keystore_to_clean_desktop_dir(&alice_cfg, alice_device, "desktop-limit-cfg");
+    let (desktop, viewer, _spy) = h.build_desktop_with_spy(&desktop_cfg);
+    let desktop = Arc::new(desktop);
+
+    h.advance_totp_window();
+    let sess = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&alice_totp))),
+        })
+        .await
+        .unwrap();
+    let auth_session_id = sess.session_id.unwrap();
+
+    let doc = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: pdf_res.clone(),
+            device_id: Some(alice_device.to_owned()),
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    let req = ViewOnlyDocumentRequest {
+        document_session_id: doc.document_session_id,
+        expected_session_id: Some(auth_session_id),
+    };
+
+    // 1. Oversized payload (exceeding max_bytes) must fail BEFORE allocation and leave ViewerState clean.
+    let small_limit = SAMPLE_PDF_BYTES.len() - 1;
+    let desc_err = veil_desktop::viewer::open_view_only_descriptor_with_limit_inner(
+        &desktop,
+        &viewer,
+        &req,
+        small_limit,
+    )
+    .unwrap_err();
+    assert!(matches!(desc_err, DesktopError::InvalidInput(_)));
+    assert_eq!(viewer.active_session_count(), 0);
+
+    assert!(matches!(
+        veil_desktop::viewer::fetch_view_only_payload_with_limit_inner(
+            &desktop,
+            &viewer,
+            &req,
+            small_limit,
+        ),
+        Err(DesktopError::InvalidInput(_))
+    ));
+    assert_eq!(viewer.active_session_count(), 0);
+
+    // 2. Concurrent viewer fetches racing against `lock_session()` must NEVER leave stale entries in ViewerState.
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for worker_idx in 0..3 {
+        let desktop_worker = Arc::clone(&desktop);
+        let viewer_worker = Arc::clone(&viewer);
+        let req_worker = req.clone();
+        let barrier_worker = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier_worker.wait();
+            for _ in 0..50 {
+                if worker_idx % 2 == 0 {
+                    let _ = open_view_only_descriptor_inner(
+                        &desktop_worker,
+                        &viewer_worker,
+                        &req_worker,
+                    );
+                } else {
+                    let _ =
+                        fetch_view_only_payload_inner(&desktop_worker, &viewer_worker, &req_worker);
+                }
+            }
+        }));
+    }
+    let lock_desktop = Arc::clone(&desktop);
+    let lock_barrier = Arc::clone(&barrier);
+    let lock_handle = std::thread::spawn(move || {
+        lock_barrier.wait();
+        lock_desktop.lock_session()
+    });
+
+    for h_thread in handles {
+        h_thread.join().unwrap();
+    }
+    let _ = lock_handle.join().unwrap();
+
+    // After lock_session and all concurrent threads finish, ViewerState MUST be empty!
+    assert_eq!(
+        viewer.active_session_count(),
+        0,
+        "ViewerState must never retain stale entries after concurrent lock_session"
+    );
 }

@@ -38,6 +38,7 @@ export interface DlpEventLike {
 
 export interface DlpKeyboardEventLike extends DlpEventLike {
   key: string;
+  code?: string;
   ctrlKey: boolean;
   metaKey: boolean;
   shiftKey: boolean;
@@ -141,6 +142,10 @@ export interface DestroyablePdfDocument {
   destroy(): Promise<void> | void;
 }
 
+export interface DestroyableLoadingTask {
+  destroy(): Promise<void> | void;
+}
+
 export interface ClosableBitmap {
   close(): void;
 }
@@ -150,6 +155,7 @@ export interface ViewerPurgeReport {
   zeroizedBuffers: number;
   clearedCanvases: number;
   destroyedDocuments: number;
+  destroyedLoadingTasks: number;
   closedBitmaps: number;
   canceledRenderTasks: number;
 }
@@ -185,6 +191,8 @@ function isEditableFormControlOutsideViewer(
 
 /**
  * Classifies a keyboard event against the view-only DLP restriction matrix.
+ * Matches BOTH logical `event.key` and physical `event.code` so macOS Option-composed
+ * dead keys (`Cmd+Option+I/J/C/U`) and non-Latin keyboard layouts cannot bypass DLP.
  * Returns the blocked action name or `null` if the shortcut is permitted.
  */
 export function classifyBlockedShortcut(
@@ -192,54 +200,102 @@ export function classifyBlockedShortcut(
   viewerRoot: DlpNodeLike,
   devtoolsDisabled: boolean,
 ): BlockedDlpAction | null {
-  const key = event.key.toLowerCase();
+  const key = (event.key ?? "").toLowerCase();
+  const code = event.code ?? "";
   const primaryMod = event.ctrlKey || event.metaKey;
+  const matchesKey = (logicalKey: string, physicalCode: string): boolean =>
+    key === logicalKey || code === physicalCode;
 
-  if (primaryMod && !event.altKey && key === "s") {
+  if (primaryMod && !event.altKey && matchesKey("s", "KeyS")) {
     return "save";
   }
-  if (primaryMod && !event.altKey && key === "p") {
+  if (primaryMod && !event.altKey && matchesKey("p", "KeyP")) {
     return "print";
   }
 
+  // Keyboard context-menu shortcuts (`ContextMenu` / Apps key and `Shift+F10`).
+  if (key === "contextmenu" || code === "ContextMenu") {
+    return "context_menu";
+  }
+  if (
+    event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    (key === "f10" || code === "F10")
+  ) {
+    return "context_menu";
+  }
+
   if (devtoolsDisabled) {
-    if (key === "f12") {
+    if (key === "f12" || code === "F12") {
       return "devtools";
     }
     if (
       event.ctrlKey &&
       event.shiftKey &&
-      (key === "i" || key === "j" || key === "c")
+      (matchesKey("i", "KeyI") ||
+        matchesKey("j", "KeyJ") ||
+        matchesKey("c", "KeyC"))
     ) {
       return "devtools";
     }
     if (
       event.metaKey &&
       event.altKey &&
-      (key === "i" || key === "j" || key === "c")
+      (matchesKey("i", "KeyI") ||
+        matchesKey("j", "KeyJ") ||
+        matchesKey("c", "KeyC"))
     ) {
       return "devtools";
     }
-    if (primaryMod && !event.shiftKey && !event.altKey && key === "u") {
+    if (
+      (primaryMod &&
+        !event.shiftKey &&
+        !event.altKey &&
+        matchesKey("u", "KeyU")) ||
+      (event.metaKey &&
+        event.altKey &&
+        !event.shiftKey &&
+        matchesKey("u", "KeyU"))
+    ) {
       return "view_source";
     }
   }
 
   // Block clipboard copy/cut and select-all whenever focus is inside the viewer
   // or not inside an external form input (e.g., passphrase / search input).
-  if (
-    primaryMod &&
-    !event.altKey &&
-    !isEditableFormControlOutsideViewer(event.target, viewerRoot)
-  ) {
-    if (key === "c") {
+  if (!isEditableFormControlOutsideViewer(event.target, viewerRoot)) {
+    if (primaryMod && !event.altKey) {
+      if (matchesKey("c", "KeyC")) {
+        return "clipboard_copy";
+      }
+      if (matchesKey("x", "KeyX")) {
+        return "clipboard_cut";
+      }
+      if (matchesKey("a", "KeyA")) {
+        return "selection";
+      }
+    }
+
+    // Legacy Windows/Linux clipboard shortcuts: `Ctrl+Insert` (copy) & `Shift+Delete` (cut).
+    if (
+      event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (key === "insert" || code === "Insert")
+    ) {
       return "clipboard_copy";
     }
-    if (key === "x") {
+    if (
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      (key === "delete" || code === "Delete")
+    ) {
       return "clipboard_cut";
-    }
-    if (key === "a") {
-      return "selection";
     }
   }
 
@@ -326,16 +382,37 @@ export function attachViewerDlpGuards(
     notify("print");
   };
 
+  const hadOwnPrint = Object.prototype.hasOwnProperty.call(targetWindow, "print");
+  const originalPrintDescriptor = hadOwnPrint
+    ? Object.getOwnPropertyDescriptor(targetWindow, "print")
+    : undefined;
   const originalPrint = targetWindow.print;
-  let printOverridden = false;
+  const blockedPrint = (): void => {
+    options.onBeforePrint?.();
+    notify("print");
+  };
+  let printOverrideMode: "none" | "assign" | "define" = "none";
   try {
-    targetWindow.print = (): void => {
-      options.onBeforePrint?.();
-      notify("print");
-    };
-    printOverridden = true;
+    targetWindow.print = blockedPrint;
+    if (targetWindow.print === blockedPrint) {
+      printOverrideMode = "assign";
+    }
   } catch {
-    // Non-writable window.print in frozen environments; shortcut + @media print still guard.
+    // Direct assignment can throw when `Window.prototype` is frozen or `print` is inherited non-writable.
+  }
+  if (printOverrideMode === "none") {
+    try {
+      Object.defineProperty(targetWindow, "print", {
+        value: blockedPrint,
+        configurable: true,
+        writable: true,
+      });
+      if (targetWindow.print === blockedPrint) {
+        printOverrideMode = "define";
+      }
+    } catch {
+      // Non-configurable window.print; shortcut + beforeprint + @media print still guard.
+    }
   }
 
   targetWindow.addEventListener("keydown", onKeyDown, true);
@@ -363,9 +440,19 @@ export function attachViewerDlpGuards(
       targetDocument.removeEventListener("dragover", onDragBlocked, true);
       targetDocument.removeEventListener("drop", onDragBlocked, true);
       viewerRoot.removeEventListener("selectstart", onSelectStart, true);
-      if (printOverridden) {
+      if (printOverrideMode === "assign") {
         try {
           targetWindow.print = originalPrint;
+        } catch {
+          // Ignore restore errors on non-configurable globals.
+        }
+      } else if (printOverrideMode === "define") {
+        try {
+          if (hadOwnPrint && originalPrintDescriptor) {
+            Object.defineProperty(targetWindow, "print", originalPrintDescriptor);
+          } else {
+            delete (targetWindow as { print?: unknown }).print;
+          }
         } catch {
           // Ignore restore errors on non-configurable globals.
         }
@@ -498,6 +585,7 @@ export class ViewerMemoryScrubber {
   >();
   private readonly bitmaps = new Set<ClosableBitmap>();
   private readonly renderTasks = new Set<CancelableRenderTask>();
+  private readonly loadingTasks = new Set<DestroyableLoadingTask>();
   private readonly pdfDocuments = new Set<DestroyablePdfDocument>();
 
   trackBuffer(buffer: Uint8Array | ArrayBuffer): void {
@@ -541,13 +629,21 @@ export class ViewerMemoryScrubber {
     this.renderTasks.delete(task);
   }
 
+  trackLoadingTask(task: DestroyableLoadingTask): void {
+    this.loadingTasks.add(task);
+  }
+
+  untrackLoadingTask(task: DestroyableLoadingTask): void {
+    this.loadingTasks.delete(task);
+  }
+
   trackPdfDocument(doc: DestroyablePdfDocument): void {
     this.pdfDocuments.add(doc);
   }
 
   /**
-   * Synchronously scrubs all tracked raw buffers, bitmaps, render tasks, and
-   * Canvas2D/WebGL2 backing stores (suitable for `beforeunload`/`pagehide`).
+   * Synchronously scrubs all tracked raw buffers, bitmaps, render/loading tasks,
+   * and Canvas2D/WebGL2 backing stores (suitable for `beforeunload`/`pagehide`/`beforeprint`).
    */
   purgeSync(): ViewerPurgeReport {
     let canceledRenderTasks = 0;
@@ -560,6 +656,28 @@ export class ViewerMemoryScrubber {
       canceledRenderTasks += 1;
     }
     this.renderTasks.clear();
+
+    let destroyedLoadingTasks = 0;
+    for (const task of this.loadingTasks) {
+      try {
+        void task.destroy();
+      } catch {
+        // Ignore already-destroyed loading tasks.
+      }
+      destroyedLoadingTasks += 1;
+    }
+    this.loadingTasks.clear();
+
+    let destroyedDocuments = 0;
+    for (const doc of this.pdfDocuments) {
+      try {
+        void doc.destroy();
+      } catch {
+        // Ignore teardown failures during synchronous unload.
+      }
+      destroyedDocuments += 1;
+    }
+    this.pdfDocuments.clear();
 
     let closedBitmaps = 0;
     for (const bitmap of this.bitmaps) {
@@ -593,31 +711,21 @@ export class ViewerMemoryScrubber {
     }
     this.webglCanvases.clear();
 
-    let destroyedDocuments = 0;
-    for (const doc of this.pdfDocuments) {
-      try {
-        void doc.destroy();
-      } catch {
-        // Ignore teardown failures during synchronous unload.
-      }
-      destroyedDocuments += 1;
-    }
-    this.pdfDocuments.clear();
-
     return {
       zeroizedBytes,
       zeroizedBuffers,
       clearedCanvases,
       destroyedDocuments,
+      destroyedLoadingTasks,
       closedBitmaps,
       canceledRenderTasks,
     };
   }
 
   /**
-   * Cancels active render tasks, awaits PDF.js document destruction, closes any
-   * bitmaps, zeroes all tracked buffers with `fill(0)`, and scrubs every Canvas2D
-   * and WebGL2 context.
+   * Cancels active render tasks, destroys active PDF loading tasks and documents,
+   * closes any bitmaps, zeroes all tracked buffers (including captured PDF.js
+   * fake-worker buffers) with `fill(0)`, and scrubs every Canvas2D and WebGL2 context.
    */
   async purgeAll(): Promise<ViewerPurgeReport> {
     let canceledRenderTasks = 0;
@@ -630,6 +738,18 @@ export class ViewerMemoryScrubber {
       canceledRenderTasks += 1;
     }
     this.renderTasks.clear();
+
+    let destroyedLoadingTasks = 0;
+    const loaders = Array.from(this.loadingTasks);
+    this.loadingTasks.clear();
+    for (const task of loaders) {
+      try {
+        await task.destroy();
+      } catch {
+        // Ignore already-destroyed loading task.
+      }
+      destroyedLoadingTasks += 1;
+    }
 
     let destroyedDocuments = 0;
     const docs = Array.from(this.pdfDocuments);
@@ -680,6 +800,7 @@ export class ViewerMemoryScrubber {
       zeroizedBuffers,
       clearedCanvases,
       destroyedDocuments,
+      destroyedLoadingTasks,
       closedBitmaps,
       canceledRenderTasks,
     };

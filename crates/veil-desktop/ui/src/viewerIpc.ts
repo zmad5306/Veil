@@ -59,21 +59,29 @@ export interface CloseViewOnlyDocumentResponseDto {
   zero_storage_sync_events: boolean;
 }
 
-const SUPPORTED_VIEW_ONLY_EXTENSIONS = new Set(["pdf", "png", "jpg", "jpeg", "webp"]);
-const SUPPORTED_VIEW_ONLY_MIMES = new Set([
-  "application/pdf",
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-  "image/webp",
-]);
+const EXTENSION_TO_FORMAT: Record<string, ViewOnlyFormat> = {
+  pdf: "pdf",
+  png: "png",
+  jpg: "jpeg",
+  jpeg: "jpeg",
+  webp: "webp",
+};
+
+const MIME_TO_FORMAT: Record<string, ViewOnlyFormat> = {
+  "application/pdf": "pdf",
+  "image/png": "png",
+  "image/jpeg": "jpeg",
+  "image/jpg": "jpeg",
+  "image/webp": "webp",
+};
 
 /**
- * Returns `true` if a document's filename/virtual path and MIME hint match one of
+ * Returns `true` if a document's filename/virtual path and MIME hint agree on one of
  * the strictly allowed view-only formats (`.pdf`, `.png`, `.jpg`/`.jpeg`, `.webp`).
  *
- * Rust always re-validates extension, MIME hint, and payload magic bytes authoritatively
- * before streaming any bytes over binary IPC.
+ * Rejects empty-stem dotfiles (e.g., `.pdf`) and mismatched pairs (e.g., `report.pdf`
+ * paired with `image/png`). Rust always re-validates extension, MIME hint, and payload
+ * magic bytes authoritatively before streaming any bytes over binary IPC.
  */
 export function isSupportedViewOnlyDocument(
   filenameOrPath: string,
@@ -86,10 +94,9 @@ export function isSupportedViewOnlyDocument(
   }
   const ext = baseName.slice(dotIdx + 1).toLowerCase();
   const normalizedMime = (mimeHint.split(";")[0] ?? "").trim().toLowerCase();
-  return (
-    SUPPORTED_VIEW_ONLY_EXTENSIONS.has(ext) &&
-    SUPPORTED_VIEW_ONLY_MIMES.has(normalizedMime)
-  );
+  const extFormat = EXTENSION_TO_FORMAT[ext];
+  const mimeFormat = MIME_TO_FORMAT[normalizedMime];
+  return extFormat !== undefined && extFormat === mimeFormat;
 }
 
 /**
