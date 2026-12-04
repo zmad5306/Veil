@@ -36,7 +36,7 @@ pub use keys::{
     DeviceTrustPosture, KeyRotationResult, OpaqueResourceRecord, RegisteredDeviceKey,
     UserKeyRevocationResult, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
     decode_and_validate_x25519_b64, public_key_fingerprint_hex, validate_classification_tags,
-    validate_wrapped_envelope, validate_x25519_public_key,
+    validate_device_record, validate_wrapped_envelope, validate_x25519_public_key,
 };
 pub use policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,

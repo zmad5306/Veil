@@ -30,7 +30,7 @@ use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
     DeviceTrustPosture, KeyRotationResult, OpaqueResourceRecord, UserKeyRevocationResult,
     WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, parse_cipher_suite, parse_wrap_algorithm,
-    validate_classification_tags, validate_wrapped_envelope, validate_x25519_public_key,
+    validate_classification_tags, validate_device_record, validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
@@ -1776,6 +1776,14 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         user_id: &UserId,
     ) -> Result<Vec<DevicePublicKeyRecord>, ServerError>;
 
+    /// Updates a registered device's server-controlled [`DeviceTrustPosture`]
+    /// (admin-only / attested endpoint).
+    async fn update_device_trust_posture(
+        &self,
+        device_id: &DeviceId,
+        trust_posture: DeviceTrustPosture,
+    ) -> Result<DevicePublicKeyRecord, ServerError>;
+
     /// Atomically revokes `device_id` AND cascade-revokes all active wrapped key
     /// envelopes targeting that `device_id`.
     async fn revoke_device_key(
@@ -1804,7 +1812,8 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
     ) -> Result<OpaqueResourceRecord, ServerError>;
 
     /// Persists a wrapped key envelope after verifying resource existence, active
-    /// recipient device ownership, version monotonicity, and anti-substitution uniqueness.
+    /// recipient device ownership, exact `key_version == current_key_version` match,
+    /// and anti-substitution uniqueness.
     async fn store_wrapped_envelope(
         &self,
         envelope: WrappedKeyEnvelopeRecord,
@@ -1829,14 +1838,6 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         workspace_id: &WorkspaceId,
         resource_id: &ResourceId,
         recipient_user_id: Option<&UserId>,
-        active_only: bool,
-    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError>;
-
-    /// Lists wrapped key envelopes targeting `recipient_user_id` for `resource_id`.
-    async fn list_user_envelopes_for_resource(
-        &self,
-        resource_id: &ResourceId,
-        recipient_user_id: &UserId,
         active_only: bool,
     ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError>;
 
@@ -2151,15 +2152,24 @@ impl InMemoryKeyVaultStore {
 fn validate_envelope_for_state(
     state: &MemoryKeyVaultState,
     envelope: &WrappedKeyEnvelopeRecord,
-    min_key_version: u32,
+    expected_key_version: u32,
 ) -> Result<(), ServerError> {
     validate_wrapped_envelope(envelope)?;
-    if envelope.key_version < min_key_version {
+    if envelope.key_version < expected_key_version {
         return Err(ServerError::Conflict {
             code: "KEY_VERSION_ROLLBACK",
             message: format!(
                 "envelope key_version {} is older than current resource key_version {}",
-                envelope.key_version, min_key_version
+                envelope.key_version, expected_key_version
+            ),
+        });
+    }
+    if envelope.key_version > expected_key_version {
+        return Err(ServerError::Conflict {
+            code: "KEY_VERSION_MISMATCH",
+            message: format!(
+                "envelope key_version {} does not match current resource key_version {}; use rotate_resource_keys to advance versions",
+                envelope.key_version, expected_key_version
             ),
         });
     }
@@ -2209,7 +2219,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         &self,
         record: DevicePublicKeyRecord,
     ) -> Result<DevicePublicKeyRecord, ServerError> {
-        validate_x25519_public_key(&record.public_key_x25519)?;
+        validate_device_record(&record)?;
         let mut guard = self.state.write().await;
         if let Some(existing) = guard.devices.get(record.device_id.as_str()) {
             if existing.user_id != record.user_id {
@@ -2254,6 +2264,26 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 .then_with(|| a.device_id.as_str().cmp(b.device_id.as_str()))
         });
         Ok(devices)
+    }
+
+    async fn update_device_trust_posture(
+        &self,
+        device_id: &DeviceId,
+        trust_posture: DeviceTrustPosture,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        let mut guard = self.state.write().await;
+        let device = guard
+            .devices
+            .get_mut(device_id.as_str())
+            .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
+        if device.status != DeviceKeyStatus::Active {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_KEY_REVOKED",
+                message: "cannot update trust posture of a revoked device".to_owned(),
+            });
+        }
+        device.trust_posture = trust_posture;
+        Ok(device.clone())
     }
 
     async fn revoke_device_key(
@@ -2501,27 +2531,6 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 e.workspace_id == *workspace_id
                     && e.resource_id == *resource_id
                     && recipient_user_id.is_none_or(|uid| e.recipient_user_id == *uid)
-                    && (!active_only || e.status == WrappedEnvelopeStatus::Active)
-            })
-            .cloned()
-            .collect();
-        sort_envelopes(&mut out);
-        Ok(out)
-    }
-
-    async fn list_user_envelopes_for_resource(
-        &self,
-        resource_id: &ResourceId,
-        recipient_user_id: &UserId,
-        active_only: bool,
-    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
-        let guard = self.state.read().await;
-        let mut out: Vec<WrappedKeyEnvelopeRecord> = guard
-            .envelopes
-            .values()
-            .filter(|e| {
-                e.resource_id == *resource_id
-                    && e.recipient_user_id == *recipient_user_id
                     && (!active_only || e.status == WrappedEnvelopeStatus::Active)
             })
             .cloned()
@@ -3390,39 +3399,12 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         &self,
         record: DevicePublicKeyRecord,
     ) -> Result<DevicePublicKeyRecord, ServerError> {
-        validate_x25519_public_key(&record.public_key_x25519)?;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_sqlx_err("begin register_device_key tx", &e))?;
-
-        if let Some(existing) =
-            sqlx::query("SELECT user_id FROM device_public_keys WHERE device_id = $1 FOR UPDATE")
-                .bind(record.device_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_sqlx_err("check existing device_id", &e))?
-        {
-            let owner: String = existing
-                .try_get("user_id")
-                .map_err(|e| map_sqlx_err("read existing device owner", &e))?;
-            if owner != record.user_id.as_str() {
-                return Err(ServerError::Conflict {
-                    code: "DEVICE_ID_CONFLICT",
-                    message: "device_id is already registered to another user".to_owned(),
-                });
-            }
-            return Err(ServerError::Conflict {
-                code: "DEVICE_ALREADY_REGISTERED",
-                message: "device_id is already registered".to_owned(),
-            });
-        }
-
-        let row = sqlx::query(
+        validate_device_record(&record)?;
+        let inserted = sqlx::query(
             "INSERT INTO device_public_keys \
              (device_id, user_id, public_key_x25519, algorithm, trust_posture, label, status, enrolled_at, revoked_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (device_id) DO NOTHING \
              RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(record.device_id.as_str())
@@ -3434,15 +3416,40 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .bind(record.status.as_db_str())
         .bind(record.enrolled_at)
         .bind(record.revoked_at)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("insert device_public_keys", &e))?;
 
-        tx.commit()
-            .await
-            .map_err(|e| map_sqlx_err("commit register_device_key tx", &e))?;
+        if let Some(row) = inserted {
+            return parse_device_key_row(&row);
+        }
 
-        parse_device_key_row(&row)
+        // Conflict detected atomically via ON CONFLICT DO NOTHING; inspect existing owner
+        // to return deterministic 409 Conflict instead of racing with unique_violation.
+        let existing_owner: Option<String> =
+            sqlx::query("SELECT user_id FROM device_public_keys WHERE device_id = $1")
+                .bind(record.device_id.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| map_sqlx_err("lookup conflicting device owner", &e))?
+                .map(|row| {
+                    row.try_get("user_id")
+                        .map_err(|e| map_sqlx_err("read conflicting device owner", &e))
+                })
+                .transpose()?;
+
+        if let Some(owner) = existing_owner
+            && owner != record.user_id.as_str()
+        {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_ID_CONFLICT",
+                message: "device_id is already registered to another user".to_owned(),
+            });
+        }
+        Err(ServerError::Conflict {
+            code: "DEVICE_ALREADY_REGISTERED",
+            message: "device_id is already registered".to_owned(),
+        })
     }
 
     async fn find_device_key(
@@ -3478,6 +3485,54 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .map_err(|e| map_sqlx_err("list_user_devices", &e))?;
 
         rows.iter().map(parse_device_key_row).collect()
+    }
+
+    async fn update_device_trust_posture(
+        &self,
+        device_id: &DeviceId,
+        trust_posture: DeviceTrustPosture,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin update_device_trust_posture tx", &e))?;
+
+        let existing =
+            sqlx::query("SELECT status FROM device_public_keys WHERE device_id = $1 FOR UPDATE")
+                .bind(device_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("lock device for posture update", &e))?
+                .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
+
+        let raw_status: String = existing
+            .try_get("status")
+            .map_err(|e| map_sqlx_err("read device status", &e))?;
+        if DeviceKeyStatus::from_db_str(&raw_status)? != DeviceKeyStatus::Active {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_KEY_REVOKED",
+                message: "cannot update trust posture of a revoked device".to_owned(),
+            });
+        }
+
+        let row = sqlx::query(
+            "UPDATE device_public_keys SET trust_posture = $2 \
+             WHERE device_id = $1 \
+             RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, \
+                       label, status, enrolled_at, revoked_at",
+        )
+        .bind(device_id.as_str())
+        .bind(trust_posture.as_db_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("update device trust_posture", &e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit update_device_trust_posture tx", &e))?;
+
+        parse_device_key_row(&row)
     }
 
     async fn revoke_device_key(
@@ -3721,6 +3776,15 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 ),
             });
         }
+        if envelope.key_version > current_ver {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_MISMATCH",
+                message: format!(
+                    "envelope key_version {} does not match current resource key_version {current_ver}; use rotate_resource_keys to advance versions",
+                    envelope.key_version
+                ),
+            });
+        }
 
         pg_verify_active_device_tx(
             &mut tx,
@@ -3865,31 +3929,6 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| map_sqlx_err("list_wrapped_envelopes", &e))?;
-
-        rows.iter().map(parse_wrapped_envelope_row).collect()
-    }
-
-    async fn list_user_envelopes_for_resource(
-        &self,
-        resource_id: &ResourceId,
-        recipient_user_id: &UserId,
-        active_only: bool,
-    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
-        let rows = sqlx::query(
-            "SELECT envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
-                    key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, nonce, \
-                    wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at \
-             FROM wrapped_key_envelopes \
-             WHERE resource_id = $1 AND recipient_user_id = $2 \
-               AND (NOT $3 OR status = 'active') \
-             ORDER BY key_version DESC, envelope_id ASC",
-        )
-        .bind(resource_id.as_str())
-        .bind(recipient_user_id.as_str())
-        .bind(active_only)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| map_sqlx_err("list_user_envelopes_for_resource", &e))?;
 
         rows.iter().map(parse_wrapped_envelope_row).collect()
     }

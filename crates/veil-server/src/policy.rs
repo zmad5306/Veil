@@ -616,6 +616,10 @@ pub enum AbacCondition {
         conditions: Vec<AbacCondition>,
     },
     /// Logical NOT: negates the inner condition.
+    ///
+    /// Because all leaf predicates return `false` when their required context
+    /// attribute is absent (`None`), use `Deny(Not(IpInCidrs { ... }))` to
+    /// enforce fail-closed IP allowlists when `client_ip` is unknown.
     Not {
         /// Inner condition to negate.
         condition: Box<AbacCondition>,
@@ -646,6 +650,10 @@ pub enum AbacCondition {
         cidrs: Vec<IpCidr>,
     },
     /// Matches when `context.client_ip` is present and NOT inside any CIDR in `cidrs`.
+    ///
+    /// Returns `false` when `client_ip` is `None` so `Allow(IpNotInCidrs { ... })`
+    /// blocklist rules fail closed. For `Deny` rules rejecting traffic outside
+    /// trusted CIDRs (including unknown IPs), use `Not(IpInCidrs { ... })` instead.
     IpNotInCidrs {
         /// Network CIDR denylist.
         cidrs: Vec<IpCidr>,
@@ -1841,5 +1849,77 @@ mod tests {
             &[disabled_deny],
         );
         assert!(matches!(decision, PolicyDecision::Allow { .. }));
+    }
+
+    #[test]
+    fn missing_client_ip_fails_closed_for_allow_blocklist_and_deny_not_allowlist() {
+        let now = ts(2026, 6, 3, 14, 0);
+        let scope = PolicyScope::Workspace {
+            workspace_id: WorkspaceId::new("ws_ip_none").unwrap(),
+        };
+        let bindings = vec![role_binding(
+            "ws_ip_none",
+            None,
+            "usr_ip",
+            WorkspaceRole::Editor,
+        )];
+        let p = principal("usr_ip", AccountStatus::Active);
+        let mut ctx = base_context(now);
+        ctx.client_ip = None;
+
+        // Allow(IpNotInCidrs) fails closed when client_ip is absent.
+        let allow_blocklist = make_rule(
+            "ws_ip_none",
+            None,
+            AbacEffect::Allow,
+            10,
+            AbacCondition::IpNotInCidrs {
+                cidrs: vec!["203.0.113.0/24".parse().unwrap()],
+            },
+            None,
+        );
+        assert_eq!(
+            evaluate_policy(
+                &p,
+                &ctx,
+                PolicyAction::WorkspaceRead,
+                &scope,
+                &bindings,
+                &[allow_blocklist],
+            ),
+            PolicyDecision::Deny {
+                reason: "ABAC_POLICY_NOT_SATISFIED",
+                matched_rule_ids: vec![],
+            }
+        );
+
+        // Deny(Not(IpInCidrs)) fails closed when client_ip is absent.
+        let deny_outside_corp = make_rule(
+            "ws_ip_none",
+            None,
+            AbacEffect::Deny,
+            10,
+            AbacCondition::Not {
+                condition: Box::new(AbacCondition::IpInCidrs {
+                    cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+                }),
+            },
+            None,
+        );
+        let deny_id = deny_outside_corp.rule_id;
+        assert_eq!(
+            evaluate_policy(
+                &p,
+                &ctx,
+                PolicyAction::WorkspaceRead,
+                &scope,
+                &bindings,
+                &[deny_outside_corp],
+            ),
+            PolicyDecision::Deny {
+                reason: "EXPLICIT_ABAC_DENY",
+                matched_rule_ids: vec![deny_id],
+            }
+        );
     }
 }

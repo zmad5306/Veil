@@ -489,8 +489,26 @@ pub fn validate_classification_tags(tags: &[String]) -> Result<(), ServerError> 
     Ok(())
 }
 
-/// Validates cryptographic structural invariants of a [`WrappedKeyEnvelopeRecord`]
-/// before persistence.
+/// Validates structural and lifecycle invariants of a [`DevicePublicKeyRecord`]
+/// before persistence (matching the PostgreSQL `CHECK` constraints).
+pub fn validate_device_record(record: &DevicePublicKeyRecord) -> Result<(), ServerError> {
+    validate_x25519_public_key(&record.public_key_x25519)?;
+    match (record.status, record.revoked_at) {
+        (DeviceKeyStatus::Active, None) | (DeviceKeyStatus::Revoked, Some(_)) => Ok(()),
+        (DeviceKeyStatus::Active, Some(_)) => Err(ServerError::BadRequest {
+            code: "INVALID_DEVICE_RECORD",
+            message: "active device key record must not have revoked_at set".to_owned(),
+        }),
+        (DeviceKeyStatus::Revoked, None) => Err(ServerError::BadRequest {
+            code: "INVALID_DEVICE_RECORD",
+            message: "revoked device key record must have revoked_at set".to_owned(),
+        }),
+    }
+}
+
+/// Validates cryptographic structural and lifecycle invariants of a
+/// [`WrappedKeyEnvelopeRecord`] before persistence (matching the PostgreSQL
+/// `CHECK` constraints).
 pub fn validate_wrapped_envelope(envelope: &WrappedKeyEnvelopeRecord) -> Result<(), ServerError> {
     if envelope.key_version == 0 {
         return Err(ServerError::BadRequest {
@@ -513,7 +531,17 @@ pub fn validate_wrapped_envelope(envelope: &WrappedKeyEnvelopeRecord) -> Result<
             message: "aad_context must not be empty".to_owned(),
         });
     }
-    Ok(())
+    match (envelope.status, envelope.revoked_at) {
+        (WrappedEnvelopeStatus::Active, None) | (WrappedEnvelopeStatus::Revoked, Some(_)) => Ok(()),
+        (WrappedEnvelopeStatus::Active, Some(_)) => Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: "active wrapped key envelope must not have revoked_at set".to_owned(),
+        }),
+        (WrappedEnvelopeStatus::Revoked, None) => Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: "revoked wrapped key envelope must have revoked_at set".to_owned(),
+        }),
+    }
 }
 
 /// Parses a database [`KeyWrapAlgorithm`] string.

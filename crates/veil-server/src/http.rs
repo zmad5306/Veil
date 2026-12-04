@@ -15,8 +15,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -34,8 +32,7 @@ use crate::error::ServerError;
 use crate::health::HealthStatus;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
-    WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, decode_and_validate_x25519_b64,
-    validate_device_label,
+    decode_and_validate_x25519_b64, validate_device_label,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
@@ -207,8 +204,11 @@ struct DeviceEnrollRequest {
     public_key_b64: String,
     #[serde(default)]
     label: Option<String>,
-    #[serde(default)]
-    trust_posture: Option<DeviceTrustPosture>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateDevicePostureRequest {
+    trust_posture: DeviceTrustPosture,
 }
 
 #[derive(Debug, Serialize)]
@@ -449,53 +449,12 @@ struct AccountStatusResponse {
 }
 
 #[derive(Debug, Serialize)]
-struct WrappedEnvelopeDto {
-    envelope_id: Uuid,
-    workspace_id: String,
-    resource_id: String,
-    recipient_user_id: String,
-    recipient_device_id: String,
-    key_version: u32,
-    wrap_algorithm: String,
-    payload_cipher_suite: String,
-    ephemeral_public_key_b64: String,
-    nonce_b64: String,
-    wrapped_key_ciphertext_b64: String,
-    integrity_tag_b64: String,
-    aad_context_b64: String,
-    status: WrappedEnvelopeStatus,
-    created_at: DateTime<Utc>,
-}
-
-impl From<&WrappedKeyEnvelopeRecord> for WrappedEnvelopeDto {
-    fn from(rec: &WrappedKeyEnvelopeRecord) -> Self {
-        Self {
-            envelope_id: rec.envelope_id,
-            workspace_id: rec.workspace_id.as_str().to_owned(),
-            resource_id: rec.resource_id.as_str().to_owned(),
-            recipient_user_id: rec.recipient_user_id.as_str().to_owned(),
-            recipient_device_id: rec.recipient_device_id.as_str().to_owned(),
-            key_version: rec.key_version,
-            wrap_algorithm: rec.wrap_algorithm.as_str().to_owned(),
-            payload_cipher_suite: rec.payload_cipher_suite.as_str().to_owned(),
-            ephemeral_public_key_b64: BASE64_STANDARD.encode(rec.ephemeral_public_key),
-            nonce_b64: BASE64_STANDARD.encode(rec.nonce),
-            wrapped_key_ciphertext_b64: BASE64_STANDARD.encode(&rec.wrapped_key_ciphertext),
-            integrity_tag_b64: BASE64_STANDARD.encode(rec.integrity_tag),
-            aad_context_b64: BASE64_STANDARD.encode(&rec.aad_context),
-            status: rec.status,
-            created_at: rec.created_at,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
 struct KeyEnvelopeAccessResponse {
     resource_id: String,
     user_id: String,
     totp_verified: bool,
     totp_verified_at: DateTime<Utc>,
-    envelopes: Vec<WrappedEnvelopeDto>,
+    envelopes: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -592,6 +551,10 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/v1/admin/accounts/{user_id}/activate",
             post(admin_activate_account_handler),
+        )
+        .route(
+            "/v1/admin/devices/{device_id}/posture",
+            put(admin_update_device_posture_handler),
         )
         .route("/v1/admin/audit-log", get(admin_list_audit_log_handler))
         .route_layer(middleware::from_fn_with_state(
@@ -1065,6 +1028,40 @@ async fn admin_list_audit_log_handler(
     }))
 }
 
+async fn admin_update_device_posture_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<SessionClaims>,
+    Path(raw_device_id): Path<String>,
+    Json(payload): Json<UpdateDevicePostureRequest>,
+) -> Result<Json<DeviceKeyResponse>, ServerError> {
+    let device_id = DeviceId::new(raw_device_id)?;
+    let now = state.clock.now();
+    let updated = state
+        .key_vault
+        .update_device_trust_posture(&device_id, payload.trust_posture)
+        .await?;
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                actor.user_id,
+                "device_posture_update",
+                "allow",
+                "UPDATED",
+                json!({
+                    "target_user_id": updated.user_id.as_str(),
+                    "trust_posture": updated.trust_posture.as_db_str(),
+                }),
+            )
+            .with_device(Some(device_id)),
+        )
+        .await?;
+
+    Ok(Json(DeviceKeyResponse::from(&updated)))
+}
+
 // ---------------------------------------------------------------------------
 // Client Device Public-Key Registry Handlers (Story #21)
 // ---------------------------------------------------------------------------
@@ -1079,12 +1076,15 @@ async fn enroll_device_handler(
     let label = validate_device_label(payload.label)?;
     let now = state.clock.now();
 
+    // Server-controlled posture: self-service enrollment always starts as `Trusted`
+    // and can never self-assert `Managed`; elevating to `Managed` requires the
+    // admin-only / attested `PUT /v1/admin/devices/{device_id}/posture` endpoint.
     let record = DevicePublicKeyRecord {
         device_id: device_id.clone(),
         user_id: claims.user_id.clone(),
         public_key_x25519,
         algorithm: DevicePublicKeyAlgorithm::X25519,
-        trust_posture: payload.trust_posture.unwrap_or_default(),
+        trust_posture: DeviceTrustPosture::Trusted,
         label,
         status: DeviceKeyStatus::Active,
         enrolled_at: now,
@@ -1549,23 +1549,23 @@ fn build_abac_rule(
 // Key Vault Operational Flows Protected by TOTP Step-Up Middleware
 // ---------------------------------------------------------------------------
 
+/// Placeholder step-up-gated endpoint retained for Story #16 TOTP enforcement tests.
+///
+/// Intentionally fails closed (returns zero persisted envelopes) until Stories #19 & #22
+/// wire workspace-scoped RBAC/ABAC policy evaluation (`evaluate_policy`) and access auditing.
+#[allow(clippy::unused_async)] // Axum route handlers must be async
 async fn get_key_envelopes_handler(
-    State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
     Path(raw_resource_id): Path<String>,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
     let resource_id = ResourceId::new(raw_resource_id)?;
-    let envelopes = state
-        .key_vault
-        .list_user_envelopes_for_resource(&resource_id, &claims.user_id, true)
-        .await?;
     Ok(Json(KeyEnvelopeAccessResponse {
         resource_id: resource_id.as_str().to_owned(),
         user_id: claims.user_id.as_str().to_owned(),
         totp_verified: claims.totp_verified,
         totp_verified_at: step_up.verified_at,
-        envelopes: envelopes.iter().map(WrappedEnvelopeDto::from).collect(),
+        envelopes: Vec::new(),
     }))
 }
 

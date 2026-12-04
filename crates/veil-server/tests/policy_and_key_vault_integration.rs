@@ -248,6 +248,9 @@ fn make_envelope(
 #[tokio::test]
 async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation() {
     let srv = PolicyVaultTestServer::spawn().await;
+    let (_admin_id_str, admin_access, admin_step_up) = srv
+        .provision_actor_with_step_up("admin_dev@veil.test", "AdminDevSecret!2026", true)
+        .await;
     let (alice_id_str, alice_access, alice_step_up) = srv
         .provision_actor_with_step_up("alice@veil.test", "AliceSecretPass!2026", false)
         .await;
@@ -281,7 +284,8 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         assert_eq!(body["error"]["code"], "INVALID_PUBLIC_KEY");
     }
 
-    // 2. Enroll valid 32-byte X25519 device key for Alice.
+    // 2. Enroll valid 32-byte X25519 device key for Alice; self-asserted `trust_posture: managed`
+    //    MUST be ignored in favor of server-controlled default (`trusted`).
     let alice_pk_b64 = valid_x25519_b64(0x21);
     let enroll_ok = srv
         .client
@@ -303,7 +307,34 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
     assert_eq!(enroll_body["user_id"], alice_id_str);
     assert_eq!(enroll_body["public_key_b64"], alice_pk_b64);
     assert_eq!(enroll_body["status"], "active");
-    assert_eq!(enroll_body["trust_posture"], "managed");
+    assert_eq!(enroll_body["trust_posture"], "trusted");
+
+    // Non-admin cannot elevate device trust posture; admin with TOTP step-up can.
+    let non_admin_posture = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_alice_laptop/posture"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({ "trust_posture": "managed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_admin_posture.status(), StatusCode::FORBIDDEN);
+    let non_admin_err: Value = non_admin_posture.json().await.unwrap();
+    assert_eq!(non_admin_err["error"]["code"], "ADMIN_REQUIRED");
+
+    let admin_posture = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_alice_laptop/posture"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({ "trust_posture": "managed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_posture.status(), StatusCode::OK);
+    let elevated_body: Value = admin_posture.json().await.unwrap();
+    assert_eq!(elevated_body["trust_posture"], "managed");
 
     // 3. Reject duplicate device_id from Bob (cross-user conflict) and Alice (same user).
     let cross_user = srv
@@ -349,8 +380,10 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         .unwrap();
     assert_eq!(list_resp["devices"].as_array().unwrap().len(), 1);
     assert_eq!(list_resp["devices"][0]["device_id"], "dev_alice_laptop");
+    assert_eq!(list_resp["devices"][0]["trust_posture"], "managed");
 
-    // 5. Store opaque resources & wrapped envelopes for Alice's device, verify retrieval.
+    // 5. Store opaque resources & wrapped envelopes for Alice's device; verify workspace-scoped
+    //    vault persistence and confirm un-gated placeholder endpoint fails closed.
     let ws = WorkspaceId::new("ws_vault_01").unwrap();
     let res = ResourceId::new("res_opaque_01").unwrap();
     let alice_uid = UserId::new(&alice_id_str).unwrap();
@@ -377,8 +410,17 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         .await
         .unwrap();
 
-    // Verify GET /v1/keys/envelopes/{resource_id} returns Alice's active wrapped envelope.
-    let pre_revoke: Value = srv
+    let stored_active = srv
+        .key_vault
+        .list_wrapped_envelopes(&ws, &res, Some(&alice_uid), true)
+        .await
+        .unwrap();
+    assert_eq!(stored_active.len(), 1);
+    assert_eq!(stored_active[0].key_version, 1);
+
+    // Placeholder GET /v1/keys/envelopes/{resource_id} must fail closed (never leak persisted
+    // envelopes without workspace-scoped RBAC/ABAC policy enforcement).
+    let placeholder_resp: Value = srv
         .client
         .get(srv.url("/v1/keys/envelopes/res_opaque_01"))
         .bearer_auth(&alice_access)
@@ -389,8 +431,7 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         .json()
         .await
         .unwrap();
-    assert_eq!(pre_revoke["envelopes"].as_array().unwrap().len(), 1);
-    assert_eq!(pre_revoke["envelopes"][0]["key_version"], 1);
+    assert_eq!(placeholder_resp["envelopes"].as_array().unwrap().len(), 0);
 
     // Bob cannot revoke Alice's device.
     let bob_revoke = srv
@@ -417,24 +458,19 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
     assert_eq!(revoke_body["status"], "revoked");
     assert_eq!(revoke_body["revoked_envelopes"], 1);
 
-    // Active envelopes for Alice are now empty; storing new envelopes for revoked device fails.
-    let post_revoke: Value = srv
-        .client
-        .get(srv.url("/v1/keys/envelopes/res_opaque_01"))
-        .bearer_auth(&alice_access)
-        .header(STEP_UP_HEADER, &alice_step_up)
-        .send()
-        .await
-        .unwrap()
-        .json()
+    // Active envelopes in KeyVaultStore are now empty; storing a new v1 envelope for the revoked
+    // device fails with DEVICE_KEY_REVOKED.
+    let post_revoke_active = srv
+        .key_vault
+        .list_wrapped_envelopes(&ws, &res, Some(&alice_uid), true)
         .await
         .unwrap();
-    assert_eq!(post_revoke["envelopes"].as_array().unwrap().len(), 0);
+    assert_eq!(post_revoke_active.len(), 0);
 
     let err = srv
         .key_vault
         .store_wrapped_envelope(make_envelope(
-            &ws, &res, &alice_uid, &alice_dev, 2, 0x52, now,
+            &ws, &res, &alice_uid, &alice_dev, 1, 0x52, now,
         ))
         .await
         .unwrap_err();
@@ -446,8 +482,8 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         }
     ));
 
-    // Audit chain recorded enrollment and revocation cleanly and verifies end-to-end.
-    assert_eq!(srv.audit_store.verify_chain().await.unwrap(), 2);
+    // Audit chain recorded enrollment, posture update, and revocation cleanly.
+    assert_eq!(srv.audit_store.verify_chain().await.unwrap(), 3);
 }
 
 #[tokio::test]
@@ -489,6 +525,42 @@ async fn envelope_version_monotonicity_rollback_protection_and_atomic_rotation()
         })
         .await
         .unwrap();
+
+    // Pre-planting a future key_version > current_key_version outside rotate_resource_keys
+    // MUST be rejected with KEY_VERSION_MISMATCH.
+    let future_err = srv
+        .key_vault
+        .store_wrapped_envelope(make_envelope(&ws, &res, &uid, &dev, 2, 0x60, now))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        future_err,
+        ServerError::Conflict {
+            code: "KEY_VERSION_MISMATCH",
+            ..
+        }
+    ));
+
+    // Inconsistent (status, revoked_at) envelope states MUST be rejected before persistence.
+    let mut bad_active = make_envelope(&ws, &res, &uid, &dev, 1, 0x60, now);
+    bad_active.revoked_at = Some(now);
+    assert!(matches!(
+        srv.key_vault.store_wrapped_envelope(bad_active).await,
+        Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            ..
+        })
+    ));
+    let mut bad_revoked = make_envelope(&ws, &res, &uid, &dev, 1, 0x60, now);
+    bad_revoked.status = WrappedEnvelopeStatus::Revoked;
+    bad_revoked.revoked_at = None;
+    assert!(matches!(
+        srv.key_vault.store_wrapped_envelope(bad_revoked).await,
+        Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            ..
+        })
+    ));
 
     // Store v1 envelope.
     srv.key_vault
