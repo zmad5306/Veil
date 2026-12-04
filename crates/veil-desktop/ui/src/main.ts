@@ -15,6 +15,8 @@ import {
   type SessionStateDto,
   type WorkspaceEntriesDto,
 } from "./ipc";
+import { isSupportedViewOnlyDocument } from "./viewerIpc";
+import { SecureViewerController } from "./viewerPanel";
 
 interface UiState {
   status: AppStatusDto | null;
@@ -37,6 +39,20 @@ const state: UiState = {
   error: null,
   busy: false,
 };
+
+const viewerController = new SecureViewerController({
+  onStatusNotice: (message) => {
+    setBanner(message, null);
+    render();
+  },
+  onError: (message) => {
+    setBanner(null, message);
+    render();
+  },
+  onDocumentClosed: () => {
+    void refreshSnapshot();
+  },
+});
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -440,13 +456,31 @@ function renderActiveDocumentsCard(): HTMLElement {
     );
     row.appendChild(meta);
 
+    const actions = el("div", "doc-actions");
+    if (isSupportedViewOnlyDocument(doc.original_filename, doc.mime_hint)) {
+      const viewBtn = el(
+        "button",
+        "btn btn-primary btn-sm",
+        viewerController.getActiveDocumentSessionId() === doc.document_session_id
+          ? "Viewing (DLP Active)"
+          : "Open in Secure Viewer",
+      );
+      viewBtn.type = "button";
+      viewBtn.disabled = state.busy;
+      viewBtn.addEventListener("click", () => {
+        void handleOpenInSecureViewer(doc.document_session_id);
+      });
+      actions.appendChild(viewBtn);
+    }
+
     const closeBtn = el("button", "btn btn-danger btn-sm", "Close & Purge Memory");
     closeBtn.type = "button";
     closeBtn.disabled = state.busy;
     closeBtn.addEventListener("click", () => {
       void handleCloseDocument(doc.document_session_id);
     });
-    row.appendChild(closeBtn);
+    actions.appendChild(closeBtn);
+    row.appendChild(actions);
     list.appendChild(row);
   }
 
@@ -474,6 +508,7 @@ function render(): void {
   main.appendChild(renderAuthCard());
   main.appendChild(renderWorkspaceCard());
   main.appendChild(renderActiveDocumentsCard());
+  main.appendChild(viewerController.getElement());
   root.appendChild(main);
 }
 
@@ -518,6 +553,7 @@ async function handleVerifyTotp(code: string): Promise<void> {
 
 async function handleLock(): Promise<void> {
   await runAction(async () => {
+    await viewerController.purgeLocalOnly("lock_session");
     const res = await lockSession();
     state.workspaceListing = null;
     await refreshSnapshot();
@@ -530,6 +566,7 @@ async function handleLock(): Promise<void> {
 
 async function handleLogout(): Promise<void> {
   await runAction(async () => {
+    await viewerController.purgeLocalOnly("logout");
     const res = await logout();
     state.workspaceListing = null;
     state.lastWorkspaceId = "";
@@ -548,6 +585,12 @@ async function handleListWorkspace(
   passphrase: string,
 ): Promise<void> {
   await runAction(async () => {
+    if (
+      state.workspaceListing &&
+      state.workspaceListing.workspace_id !== workspaceId
+    ) {
+      await viewerController.purgeLocalOnly("workspace_switch");
+    }
     const expectedSessionId = state.session?.session_id;
     const listing = await listWorkspaceEntries({
       workspace_id: workspaceId,
@@ -590,8 +633,24 @@ async function handleOpenDocument(
   });
 }
 
+async function handleOpenInSecureViewer(documentSessionId: string): Promise<void> {
+  await runAction(async () => {
+    await viewerController.openDocument(
+      documentSessionId,
+      state.session?.session_id,
+    );
+  });
+}
+
 async function handleCloseDocument(documentSessionId: string): Promise<void> {
   await runAction(async () => {
+    if (viewerController.getActiveDocumentSessionId() === documentSessionId) {
+      await viewerController.closeActiveDocument({
+        notifyRust: true,
+        reason: "close_document",
+      });
+      return;
+    }
     const res = await closeDocumentSession({
       document_session_id: documentSessionId,
     });
@@ -607,6 +666,7 @@ async function bootstrap(): Promise<void> {
   render();
   try {
     await onSessionLocked((evt) => {
+      void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
       state.workspaceListing = null;
       setBanner(
         `Session locked (${evt.reason}): purged ${evt.purged_document_sessions} document session(s).`,
@@ -615,6 +675,7 @@ async function bootstrap(): Promise<void> {
       void refreshSnapshot();
     });
     await onSessionPurged((evt) => {
+      void viewerController.purgeLocalOnly(`session_purged:${evt.reason}`);
       state.workspaceListing = null;
       state.lastWorkspaceId = "";
       state.lastDeviceId = "";

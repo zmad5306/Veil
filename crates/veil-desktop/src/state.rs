@@ -47,8 +47,9 @@ use veil_crypto::{
 };
 use veil_storage::{
     BlobAddress, BlobHydrationState, BlobId, BlobMetadata, NextcloudSyncBackend,
-    NextcloudSyncConfig, StorageBackend as _,
+    NextcloudSyncConfig, StorageBackend,
 };
+use zeroize::Zeroizing;
 
 use crate::error::DesktopError;
 use crate::ipc::{
@@ -292,6 +293,7 @@ pub struct DesktopAppState {
     _termination_guard: TerminationPurgeGuard,
     session: Mutex<SessionSlot>,
     active_documents: Mutex<BTreeMap<Uuid, ActiveDocumentSession>>,
+    storage_override: Option<Arc<dyn StorageBackend>>,
 }
 
 impl fmt::Debug for DesktopAppState {
@@ -333,6 +335,7 @@ impl DesktopAppState {
             _termination_guard: termination_guard,
             session: Mutex::new(SessionSlot::Unauthenticated),
             active_documents: Mutex::new(BTreeMap::new()),
+            storage_override: None,
         })
     }
 
@@ -1168,13 +1171,18 @@ impl DesktopAppState {
         let dek_key = PayloadKey::from_secret_buffer(dek_buf)?;
         let dek_handle = op_registry.register_secret(dek_key);
 
-        let backend = self.open_mounted_nextcloud(&core_ws_id).await?;
         let storage_ws_id = core_ws_id.to_storage_id()?;
         let blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
         let blob_id = BlobId::new(blob_name.as_str())?;
-        let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
+        let blob_addr = BlobAddress::new(storage_ws_id.clone(), blob_id);
 
-        let (ciphertext_bytes, _) = backend.get_blob(&blob_addr).await?.into_bytes().await?;
+        let (ciphertext_bytes, _) = if let Some(backend) = &self.storage_override {
+            backend.mount_workspace(&storage_ws_id).await?;
+            backend.get_blob(&blob_addr).await?.into_bytes().await?
+        } else {
+            let backend = self.open_mounted_nextcloud(&core_ws_id).await?;
+            backend.get_blob(&blob_addr).await?.into_bytes().await?
+        };
         let sealed = SealedBlob {
             workspace_id: crypto_ws_id,
             blob_name,
@@ -1341,6 +1349,137 @@ impl DesktopAppState {
                 + close_report.purged_targets
                 + term_report.purged_targets,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // View-Only Renderer Helpers (#40 / #41)
+    // -----------------------------------------------------------------------
+
+    /// Attaches a custom [`StorageBackend`] (e.g., an instrumenting spy or
+    /// non-Nextcloud backend) used when opening encrypted document blobs.
+    #[must_use]
+    pub fn with_storage_backend(mut self, backend: Arc<dyn StorageBackend>) -> Self {
+        self.storage_override = Some(backend);
+        self
+    }
+
+    /// Returns the active authenticated session identifier, failing closed if the
+    /// desktop session is unauthenticated, pending TOTP, locked, or expired.
+    pub fn active_authenticated_session_id(&self) -> Result<Uuid, DesktopError> {
+        let now = self.now();
+        let slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
+                "no active desktop session; log in first".to_owned(),
+            )),
+            SessionSlot::PendingTotp { .. } => Err(DesktopError::TotpRequired(
+                "complete TOTP verification before viewing documents".to_owned(),
+            )),
+            SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
+                "desktop session is locked; re-authenticate to view documents".to_owned(),
+            )),
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if now >= *access_expires_at {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+                Ok(*session_id)
+            }
+        }
+    }
+
+    /// Runs `f` with a read-only view of an active document session's metadata and
+    /// swap-pinned [`ZeroizingPlaintext`] slice while enforcing canonical lock order
+    /// (`session` -> `active_documents`), session continuity (`expected_session_id`),
+    /// and capability claim expiration.
+    #[allow(clippy::used_underscore_binding)]
+    pub fn with_active_document_plaintext<F, R>(
+        &self,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        f: F,
+    ) -> Result<(Uuid, R), DesktopError>
+    where
+        F: FnOnce(&OpenDocumentSessionDto, &[u8]) -> Result<R, DesktopError>,
+    {
+        let now = self.now();
+        let slot = lock_unpoisoned(&self.session);
+        let active_session_id = match &*slot {
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "no active desktop session; log in first".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "complete TOTP verification before viewing documents".to_owned(),
+                ));
+            }
+            SessionSlot::Locked { .. } => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session is locked; re-authenticate to view documents".to_owned(),
+                ));
+            }
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if let Some(expected) = expected_session_id
+                    && *session_id != expected
+                {
+                    return Err(DesktopError::SessionLocked(
+                        "active desktop session changed; document access denied".to_owned(),
+                    ));
+                }
+                if now >= *access_expires_at {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+                *session_id
+            }
+        };
+
+        let docs = lock_unpoisoned(&self.active_documents);
+        let Some(doc) = docs.get(&document_session_id) else {
+            return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        };
+        if now >= doc.summary.claim_expires_at {
+            return Err(DesktopError::CapabilityDenied(
+                "document capability claim has expired; re-open the document".to_owned(),
+            ));
+        }
+
+        let result = doc._plaintext_handle.with_lock(|pt| {
+            let slice = pt.try_as_slice()?;
+            f(&doc.summary, slice)
+        })?;
+
+        Ok((active_session_id, result))
+    }
+
+    /// Reads an active document session's decrypted bytes into a [`Zeroizing<Vec<u8>>`]
+    /// staging buffer for raw binary view-only IPC delivery, enforcing active session
+    /// continuity and capability expiration under canonical lock order.
+    pub fn read_view_only_document_bytes(
+        &self,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+    ) -> Result<(Uuid, OpenDocumentSessionDto, Zeroizing<Vec<u8>>), DesktopError> {
+        let (auth_session_id, (summary, bytes)) = self.with_active_document_plaintext(
+            document_session_id,
+            expected_session_id,
+            |summary, slice| Ok((summary.clone(), Zeroizing::new(slice.to_vec()))),
+        )?;
+        Ok((auth_session_id, summary, bytes))
     }
 
     // -----------------------------------------------------------------------
