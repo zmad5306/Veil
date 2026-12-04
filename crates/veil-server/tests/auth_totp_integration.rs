@@ -392,12 +392,17 @@ async fn totp_enrollment_step_up_middleware_replay_rejection_and_rate_limiting()
     assert_eq!(env_body["totp_verified"], true);
     assert_eq!(env_body["resource_id"], "res_confidential_01");
 
+    let valid_pk = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([0x11; 32]));
+    let valid_pk_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        valid_pk.as_bytes(),
+    );
     let device_enroll = srv
         .client
         .post(srv.url("/v1/devices/enroll"))
         .bearer_auth(&access_token)
         .header(STEP_UP_HEADER, &step_up_token)
-        .json(&json!({ "device_id": "dev_laptop_01", "public_key_b64": "AAAA" }))
+        .json(&json!({ "device_id": "dev_laptop_01", "public_key_b64": valid_pk_b64 }))
         .send()
         .await
         .unwrap();

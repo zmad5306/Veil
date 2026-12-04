@@ -120,7 +120,7 @@ async fn run_server(config: Arc<ServerConfig>) -> Result<(), veil_server::Server
 
     let bind_addr = config.bind_addr;
     let tls_terminated_by_proxy = config.behind_tls_proxy;
-    let state = AppState::new(config, store, Arc::new(SystemClock))?;
+    let state = AppState::with_postgres(config, store, Arc::new(SystemClock))?;
     let router = build_router(state);
 
     let listener = TcpListener::bind(bind_addr).await.map_err(|err| {

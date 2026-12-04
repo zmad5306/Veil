@@ -1,11 +1,13 @@
 //! Veil Orchestration and Key Management Server.
 //!
 //! Manages user accounts, mandatory RFC 6238 TOTP MFA, RBAC/ABAC authorization
-//! policies, and client-wrapped cryptographic key envelopes backed by PostgreSQL.
+//! policies, tamper-evident audit chains, and client-wrapped cryptographic key
+//! envelopes backed by PostgreSQL.
 //! By design, the server never handles plaintext documents or unwrapped symmetric keys.
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod error;
@@ -17,6 +19,10 @@ pub mod secret;
 pub mod store;
 pub mod totp;
 
+pub use audit::{
+    AuditChainViolation, AuditLogEntry, GENESIS_AUDIT_HASH, NewAuditEvent,
+    compute_audit_entry_hash, verify_audit_chain,
+};
 pub use auth::{
     AccountRole, AccountStatus, AccountSummary, AuthService, CredentialRotationResult,
     IssuedSession, SessionClaims,
@@ -25,11 +31,24 @@ pub use config::{Argon2Config, ServerConfig, TlsConfig};
 pub use error::{ErrorBody, ErrorEnvelope, ServerError};
 pub use health::HealthStatus;
 pub use http::{AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router};
-pub use keys::{DeviceKeyStatus, RegisteredDeviceKey};
-pub use policy::PolicyDecision;
+pub use keys::{
+    DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
+    DeviceTrustPosture, KeyRotationResult, OpaqueResourceRecord, RegisteredDeviceKey,
+    UserKeyRevocationResult, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
+    decode_and_validate_x25519_b64, public_key_fingerprint_hex, validate_classification_tags,
+    validate_wrapped_envelope, validate_x25519_public_key,
+};
+pub use policy::{
+    AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
+    IpCidr, PolicyAction, PolicyDecision, PolicyEvaluationResult, PolicyPrincipal, PolicyScope,
+    PolicyScopeKind, UtcTimeWindow, UtcWeekday, WorkspaceRole, WorkspaceRoleAssignment,
+    evaluate_policy,
+};
 pub use secret::{SecretBytes32, SecretString};
 pub use store::{
-    Clock, IdentityStore, InMemoryIdentityStore, PostgresIdentityStore, SystemClock, TestClock,
+    AuditStore, Clock, IdentityStore, InMemoryAuditStore, InMemoryIdentityStore,
+    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore,
+    PostgresIdentityStore, PostgresKeyVaultStore, PostgresPolicyStore, SystemClock, TestClock,
     TotpCommitOutcome,
 };
 pub use totp::{

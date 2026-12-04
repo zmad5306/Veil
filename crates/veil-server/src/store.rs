@@ -18,10 +18,24 @@ use sqlx::{PgPool, Row as _};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use veil_core::UserId;
+use veil_core::storage::BlobId;
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 
+use crate::audit::{
+    AuditLogEntry, GENESIS_AUDIT_HASH, NewAuditEvent, truncate_to_micros, verify_audit_chain,
+};
 use crate::auth::{AccountRole, AccountStatus};
 use crate::error::ServerError;
+use crate::keys::{
+    DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
+    DeviceTrustPosture, KeyRotationResult, OpaqueResourceRecord, UserKeyRevocationResult,
+    WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, parse_cipher_suite, parse_wrap_algorithm,
+    validate_classification_tags, validate_wrapped_envelope, validate_x25519_public_key,
+};
+use crate::policy::{
+    AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
+    WorkspaceRoleAssignment,
+};
 
 /// Abstract clock source enabling deterministic time-step and TTL testing.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -799,9 +813,12 @@ fn apply_rate_limit_failure(
 // ---------------------------------------------------------------------------
 
 const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_identity_and_totp.sql");
+const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_policy_and_key_vault.sql");
 
-const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] =
-    &[(1, "0001_identity_and_totp", MIGRATION_0001_SQL)];
+const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
+    (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
+    (2, "0002_policy_and_key_vault", MIGRATION_0002_SQL),
+];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
 /// across concurrent `veil-server` replicas.
@@ -809,6 +826,9 @@ const MIGRATION_ADVISORY_LOCK_KEY: i64 = 7_423_891_001;
 
 /// Fixed PostgreSQL advisory transaction lock key serializing initial admin bootstrap.
 const ADMIN_BOOTSTRAP_ADVISORY_LOCK_KEY: i64 = 7_423_891_002;
+
+/// Fixed PostgreSQL advisory transaction lock key serializing tamper-evident audit chain appends.
+const AUDIT_LOG_ADVISORY_LOCK_KEY: i64 = 7_423_891_003;
 
 /// Production PostgreSQL [`IdentityStore`] backed by `sqlx::PgPool`.
 #[derive(Debug, Clone)]
@@ -1655,6 +1675,2390 @@ impl IdentityStore for PostgresIdentityStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PolicyStore Trait (Story #18)
+// ---------------------------------------------------------------------------
+
+/// Persistence interface for workspace/resource RBAC role bindings and ABAC rules.
+#[async_trait]
+pub trait PolicyStore: Send + Sync + fmt::Debug {
+    /// Assigns or updates an RBAC role binding (clearing any prior `revoked_at`).
+    async fn upsert_role_assignment(
+        &self,
+        assignment: WorkspaceRoleAssignment,
+    ) -> Result<WorkspaceRoleAssignment, ServerError>;
+
+    /// Lists RBAC role assignments for a workspace (sorted deterministically).
+    async fn list_role_assignments(
+        &self,
+        workspace_id: &WorkspaceId,
+        include_revoked: bool,
+    ) -> Result<Vec<WorkspaceRoleAssignment>, ServerError>;
+
+    /// Lists active RBAC role assignments for a single user in a workspace.
+    async fn list_user_role_assignments(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> Result<Vec<WorkspaceRoleAssignment>, ServerError>;
+
+    /// Revokes a specific workspace or resource role binding for `user_id`.
+    /// Returns `true` if an active binding was revoked, `false` otherwise.
+    async fn revoke_role_assignment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ServerError>;
+
+    /// Creates a new validated ABAC rule. Fails with `RULE_ALREADY_EXISTS` on duplicate `rule_id`.
+    async fn create_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError>;
+
+    /// Updates an existing ABAC rule in a workspace. Fails with `NotFound` if absent.
+    async fn update_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError>;
+
+    /// Finds an ABAC rule by `(workspace_id, rule_id)`.
+    async fn find_abac_rule(
+        &self,
+        workspace_id: &WorkspaceId,
+        rule_id: Uuid,
+    ) -> Result<Option<AbacRule>, ServerError>;
+
+    /// Lists ABAC rules for a workspace ordered by `(priority DESC, rule_id ASC)`.
+    async fn list_abac_rules(
+        &self,
+        workspace_id: &WorkspaceId,
+        include_disabled: bool,
+    ) -> Result<Vec<AbacRule>, ServerError>;
+
+    /// Deletes an ABAC rule from a workspace. Returns `true` if deleted.
+    async fn delete_abac_rule(
+        &self,
+        workspace_id: &WorkspaceId,
+        rule_id: Uuid,
+    ) -> Result<bool, ServerError>;
+
+    /// Atomically replaces all ABAC rules in `workspace_id` with `rules`.
+    async fn replace_workspace_abac_rules(
+        &self,
+        workspace_id: &WorkspaceId,
+        rules: Vec<AbacRule>,
+    ) -> Result<Vec<AbacRule>, ServerError>;
+}
+
+// ---------------------------------------------------------------------------
+// KeyVaultStore Trait (Story #21)
+// ---------------------------------------------------------------------------
+
+/// Persistence interface for registered client X25519 public keys, opaque
+/// resource indexes, and wrapped-only per-recipient key envelopes.
+#[async_trait]
+pub trait KeyVaultStore: Send + Sync + fmt::Debug {
+    /// Registers a validated 32-byte X25519 public key for a client device.
+    ///
+    /// Rejects duplicate `device_id` belonging to another user (`DEVICE_ID_CONFLICT`)
+    /// or already registered by the same user (`DEVICE_ALREADY_REGISTERED`).
+    async fn register_device_key(
+        &self,
+        record: DevicePublicKeyRecord,
+    ) -> Result<DevicePublicKeyRecord, ServerError>;
+
+    /// Looks up a registered device public key by opaque `DeviceId`.
+    async fn find_device_key(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<Option<DevicePublicKeyRecord>, ServerError>;
+
+    /// Lists all registered device keys owned by `user_id`.
+    async fn list_user_devices(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Vec<DevicePublicKeyRecord>, ServerError>;
+
+    /// Atomically revokes `device_id` AND cascade-revokes all active wrapped key
+    /// envelopes targeting that `device_id`.
+    async fn revoke_device_key(
+        &self,
+        device_id: &DeviceId,
+        now: DateTime<Utc>,
+    ) -> Result<DeviceRevocationResult, ServerError>;
+
+    /// Creates a new opaque resource metadata index (zero plaintext filenames/content).
+    async fn create_opaque_resource(
+        &self,
+        resource: OpaqueResourceRecord,
+    ) -> Result<OpaqueResourceRecord, ServerError>;
+
+    /// Looks up an opaque resource by `(workspace_id, resource_id)`.
+    async fn find_opaque_resource(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<Option<OpaqueResourceRecord>, ServerError>;
+
+    /// Updates an opaque resource while enforcing strict `current_key_version` monotonicity.
+    async fn update_opaque_resource(
+        &self,
+        resource: OpaqueResourceRecord,
+    ) -> Result<OpaqueResourceRecord, ServerError>;
+
+    /// Persists a wrapped key envelope after verifying resource existence, active
+    /// recipient device ownership, version monotonicity, and anti-substitution uniqueness.
+    async fn store_wrapped_envelope(
+        &self,
+        envelope: WrappedKeyEnvelopeRecord,
+    ) -> Result<WrappedKeyEnvelopeRecord, ServerError>;
+
+    /// Atomically advances a resource to `new_key_version` (`> current_key_version`),
+    /// updates `current_blob_id`, revokes prior-version active envelopes, and inserts
+    /// the replacement wrapped envelopes for active recipient devices.
+    async fn rotate_resource_keys(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        now: DateTime<Utc>,
+    ) -> Result<KeyRotationResult, ServerError>;
+
+    /// Lists wrapped key envelopes for `(workspace_id, resource_id)`.
+    async fn list_wrapped_envelopes(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: Option<&UserId>,
+        active_only: bool,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError>;
+
+    /// Lists wrapped key envelopes targeting `recipient_user_id` for `resource_id`.
+    async fn list_user_envelopes_for_resource(
+        &self,
+        resource_id: &ResourceId,
+        recipient_user_id: &UserId,
+        active_only: bool,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError>;
+
+    /// Cascade-revokes active wrapped key envelopes for `user_id` in `workspace_id`
+    /// (scoped to `resource_id` if `Some`, or the whole workspace if `None`).
+    async fn revoke_user_envelopes_in_scope(
+        &self,
+        user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError>;
+
+    /// Atomically revokes all active device keys and active wrapped key envelopes
+    /// for `user_id` (e.g. upon account revocation).
+    async fn revoke_all_user_keys(
+        &self,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<UserKeyRevocationResult, ServerError>;
+}
+
+// ---------------------------------------------------------------------------
+// AuditStore Trait (Stories #18 & #21)
+// ---------------------------------------------------------------------------
+
+/// Persistence interface for the tamper-evident SHA-256 hash-chained audit log.
+#[async_trait]
+pub trait AuditStore: Send + Sync + fmt::Debug {
+    /// Atomically appends an audit event to the SHA-256 hash chain.
+    async fn append_audit_event(&self, event: NewAuditEvent) -> Result<AuditLogEntry, ServerError>;
+
+    /// Lists audit log entries in ascending `seq` order (optionally filtered by workspace).
+    async fn list_audit_entries(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> Result<Vec<AuditLogEntry>, ServerError>;
+
+    /// Loads the complete audit chain and verifies every SHA-256 link and sequence number.
+    /// Returns the total verified entry count.
+    async fn verify_chain(&self) -> Result<u64, ServerError>;
+}
+
+// ---------------------------------------------------------------------------
+// In-Memory PolicyStore, KeyVaultStore & AuditStore
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct MemoryPolicyState {
+    /// Key: `(workspace_id, resource_id_or_empty, user_id)`
+    roles: HashMap<(String, String, String), WorkspaceRoleAssignment>,
+    /// Key: `(workspace_id, rule_id)`
+    rules: HashMap<(String, Uuid), AbacRule>,
+}
+
+/// Thread-safe in-memory [`PolicyStore`] for deterministic unit & integration tests.
+#[derive(Debug, Default)]
+pub struct InMemoryPolicyStore {
+    state: RwLock<MemoryPolicyState>,
+}
+
+impl InMemoryPolicyStore {
+    /// Creates an empty in-memory policy store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn role_scope_sentinel(resource_id: Option<&ResourceId>) -> String {
+    resource_id.map_or_else(String::new, |id| id.as_str().to_owned())
+}
+
+fn sort_rules_deterministically(rules: &mut [AbacRule]) {
+    rules.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+}
+
+fn sort_roles_deterministically(roles: &mut [WorkspaceRoleAssignment]) {
+    roles.sort_by(|a, b| {
+        a.workspace_id
+            .as_str()
+            .cmp(b.workspace_id.as_str())
+            .then_with(|| {
+                let ra = a.resource_id.as_ref().map_or("", ResourceId::as_str);
+                let rb = b.resource_id.as_ref().map_or("", ResourceId::as_str);
+                ra.cmp(rb)
+            })
+            .then_with(|| a.user_id.as_str().cmp(b.user_id.as_str()))
+    });
+}
+
+#[async_trait]
+impl PolicyStore for InMemoryPolicyStore {
+    async fn upsert_role_assignment(
+        &self,
+        assignment: WorkspaceRoleAssignment,
+    ) -> Result<WorkspaceRoleAssignment, ServerError> {
+        let mut guard = self.state.write().await;
+        let key = (
+            assignment.workspace_id.as_str().to_owned(),
+            role_scope_sentinel(assignment.resource_id.as_ref()),
+            assignment.user_id.as_str().to_owned(),
+        );
+        guard.roles.insert(key, assignment.clone());
+        Ok(assignment)
+    }
+
+    async fn list_role_assignments(
+        &self,
+        workspace_id: &WorkspaceId,
+        include_revoked: bool,
+    ) -> Result<Vec<WorkspaceRoleAssignment>, ServerError> {
+        let guard = self.state.read().await;
+        let mut out: Vec<WorkspaceRoleAssignment> = guard
+            .roles
+            .values()
+            .filter(|r| {
+                r.workspace_id == *workspace_id && (include_revoked || r.revoked_at.is_none())
+            })
+            .cloned()
+            .collect();
+        sort_roles_deterministically(&mut out);
+        Ok(out)
+    }
+
+    async fn list_user_role_assignments(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> Result<Vec<WorkspaceRoleAssignment>, ServerError> {
+        let guard = self.state.read().await;
+        let mut out: Vec<WorkspaceRoleAssignment> = guard
+            .roles
+            .values()
+            .filter(|r| {
+                r.workspace_id == *workspace_id && r.user_id == *user_id && r.revoked_at.is_none()
+            })
+            .cloned()
+            .collect();
+        sort_roles_deterministically(&mut out);
+        Ok(out)
+    }
+
+    async fn revoke_role_assignment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ServerError> {
+        let mut guard = self.state.write().await;
+        let key = (
+            workspace_id.as_str().to_owned(),
+            role_scope_sentinel(resource_id),
+            user_id.as_str().to_owned(),
+        );
+        if let Some(binding) = guard.roles.get_mut(&key)
+            && binding.revoked_at.is_none()
+        {
+            binding.revoked_at = Some(now);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn create_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError> {
+        rule.validate()?;
+        let mut guard = self.state.write().await;
+        if guard.rules.keys().any(|(_, id)| *id == rule.rule_id) {
+            return Err(ServerError::Conflict {
+                code: "RULE_ALREADY_EXISTS",
+                message: "an ABAC policy rule with this rule_id already exists".to_owned(),
+            });
+        }
+        let key = (rule.workspace_id.as_str().to_owned(), rule.rule_id);
+        guard.rules.insert(key, rule.clone());
+        Ok(rule)
+    }
+
+    async fn update_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError> {
+        rule.validate()?;
+        let mut guard = self.state.write().await;
+        let key = (rule.workspace_id.as_str().to_owned(), rule.rule_id);
+        let existing = guard
+            .rules
+            .get_mut(&key)
+            .ok_or_else(|| ServerError::NotFound("ABAC rule not found".to_owned()))?;
+        let mut updated = rule;
+        updated.created_by = existing.created_by.clone();
+        updated.created_at = existing.created_at;
+        *existing = updated.clone();
+        Ok(updated)
+    }
+
+    async fn find_abac_rule(
+        &self,
+        workspace_id: &WorkspaceId,
+        rule_id: Uuid,
+    ) -> Result<Option<AbacRule>, ServerError> {
+        let guard = self.state.read().await;
+        Ok(guard
+            .rules
+            .get(&(workspace_id.as_str().to_owned(), rule_id))
+            .cloned())
+    }
+
+    async fn list_abac_rules(
+        &self,
+        workspace_id: &WorkspaceId,
+        include_disabled: bool,
+    ) -> Result<Vec<AbacRule>, ServerError> {
+        let guard = self.state.read().await;
+        let mut out: Vec<AbacRule> = guard
+            .rules
+            .values()
+            .filter(|r| r.workspace_id == *workspace_id && (include_disabled || r.enabled))
+            .cloned()
+            .collect();
+        sort_rules_deterministically(&mut out);
+        Ok(out)
+    }
+
+    async fn delete_abac_rule(
+        &self,
+        workspace_id: &WorkspaceId,
+        rule_id: Uuid,
+    ) -> Result<bool, ServerError> {
+        let mut guard = self.state.write().await;
+        Ok(guard
+            .rules
+            .remove(&(workspace_id.as_str().to_owned(), rule_id))
+            .is_some())
+    }
+
+    async fn replace_workspace_abac_rules(
+        &self,
+        workspace_id: &WorkspaceId,
+        rules: Vec<AbacRule>,
+    ) -> Result<Vec<AbacRule>, ServerError> {
+        let mut seen_ids = std::collections::HashSet::with_capacity(rules.len());
+        for rule in &rules {
+            if rule.workspace_id != *workspace_id {
+                return Err(ServerError::BadRequest {
+                    code: "WORKSPACE_MISMATCH",
+                    message: "all ABAC rules must belong to the target workspace".to_owned(),
+                });
+            }
+            if !seen_ids.insert(rule.rule_id) {
+                return Err(ServerError::Conflict {
+                    code: "RULE_ALREADY_EXISTS",
+                    message: "duplicate rule_id in replacement policy batch".to_owned(),
+                });
+            }
+            rule.validate()?;
+        }
+
+        let mut guard = self.state.write().await;
+        // Reject colliding rule IDs belonging to a different workspace.
+        for rule in &rules {
+            if guard
+                .rules
+                .keys()
+                .any(|(ws, id)| ws != workspace_id.as_str() && *id == rule.rule_id)
+            {
+                return Err(ServerError::Conflict {
+                    code: "RULE_ALREADY_EXISTS",
+                    message: "rule_id already exists in another workspace".to_owned(),
+                });
+            }
+        }
+        guard.rules.retain(|(ws, _), _| ws != workspace_id.as_str());
+        for rule in &rules {
+            guard.rules.insert(
+                (workspace_id.as_str().to_owned(), rule.rule_id),
+                rule.clone(),
+            );
+        }
+        let mut sorted = rules;
+        sort_rules_deterministically(&mut sorted);
+        Ok(sorted)
+    }
+}
+
+#[derive(Debug, Default)]
+struct MemoryKeyVaultState {
+    devices: HashMap<String, DevicePublicKeyRecord>,
+    /// Key: `(workspace_id, resource_id)`
+    resources: HashMap<(String, String), OpaqueResourceRecord>,
+    /// Key: `envelope_id`
+    envelopes: HashMap<Uuid, WrappedKeyEnvelopeRecord>,
+}
+
+/// Thread-safe in-memory [`KeyVaultStore`] enforcing identical uniqueness,
+/// version monotonicity, and cascade-revocation invariants as PostgreSQL.
+#[derive(Debug, Default)]
+pub struct InMemoryKeyVaultStore {
+    state: RwLock<MemoryKeyVaultState>,
+}
+
+impl InMemoryKeyVaultStore {
+    /// Creates an empty in-memory key vault store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn validate_envelope_for_state(
+    state: &MemoryKeyVaultState,
+    envelope: &WrappedKeyEnvelopeRecord,
+    min_key_version: u32,
+) -> Result<(), ServerError> {
+    validate_wrapped_envelope(envelope)?;
+    if envelope.key_version < min_key_version {
+        return Err(ServerError::Conflict {
+            code: "KEY_VERSION_ROLLBACK",
+            message: format!(
+                "envelope key_version {} is older than current resource key_version {}",
+                envelope.key_version, min_key_version
+            ),
+        });
+    }
+    let device = state
+        .devices
+        .get(envelope.recipient_device_id.as_str())
+        .ok_or_else(|| ServerError::NotFound("recipient device key not found".to_owned()))?;
+    if device.user_id != envelope.recipient_user_id {
+        return Err(ServerError::Conflict {
+            code: "DEVICE_OWNERSHIP_MISMATCH",
+            message: "recipient_device_id does not belong to recipient_user_id".to_owned(),
+        });
+    }
+    if device.status != DeviceKeyStatus::Active {
+        return Err(ServerError::Conflict {
+            code: "DEVICE_KEY_REVOKED",
+            message: "cannot store wrapped key envelope for a revoked device".to_owned(),
+        });
+    }
+    let duplicate_slot = state.envelopes.values().any(|existing| {
+        existing.workspace_id == envelope.workspace_id
+            && existing.resource_id == envelope.resource_id
+            && existing.recipient_device_id == envelope.recipient_device_id
+            && existing.key_version == envelope.key_version
+    });
+    if duplicate_slot {
+        return Err(ServerError::Conflict {
+            code: "ENVELOPE_VERSION_CONFLICT",
+            message: "an envelope already exists for this resource, device, and key_version"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn sort_envelopes(envelopes: &mut [WrappedKeyEnvelopeRecord]) {
+    envelopes.sort_by(|a, b| {
+        b.key_version
+            .cmp(&a.key_version)
+            .then_with(|| a.envelope_id.cmp(&b.envelope_id))
+    });
+}
+
+#[async_trait]
+impl KeyVaultStore for InMemoryKeyVaultStore {
+    async fn register_device_key(
+        &self,
+        record: DevicePublicKeyRecord,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        validate_x25519_public_key(&record.public_key_x25519)?;
+        let mut guard = self.state.write().await;
+        if let Some(existing) = guard.devices.get(record.device_id.as_str()) {
+            if existing.user_id != record.user_id {
+                return Err(ServerError::Conflict {
+                    code: "DEVICE_ID_CONFLICT",
+                    message: "device_id is already registered to another user".to_owned(),
+                });
+            }
+            return Err(ServerError::Conflict {
+                code: "DEVICE_ALREADY_REGISTERED",
+                message: "device_id is already registered".to_owned(),
+            });
+        }
+        guard
+            .devices
+            .insert(record.device_id.as_str().to_owned(), record.clone());
+        Ok(record)
+    }
+
+    async fn find_device_key(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<Option<DevicePublicKeyRecord>, ServerError> {
+        let guard = self.state.read().await;
+        Ok(guard.devices.get(device_id.as_str()).cloned())
+    }
+
+    async fn list_user_devices(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Vec<DevicePublicKeyRecord>, ServerError> {
+        let guard = self.state.read().await;
+        let mut devices: Vec<DevicePublicKeyRecord> = guard
+            .devices
+            .values()
+            .filter(|d| d.user_id == *user_id)
+            .cloned()
+            .collect();
+        devices.sort_by(|a, b| {
+            a.enrolled_at
+                .cmp(&b.enrolled_at)
+                .then_with(|| a.device_id.as_str().cmp(b.device_id.as_str()))
+        });
+        Ok(devices)
+    }
+
+    async fn revoke_device_key(
+        &self,
+        device_id: &DeviceId,
+        now: DateTime<Utc>,
+    ) -> Result<DeviceRevocationResult, ServerError> {
+        let mut guard = self.state.write().await;
+        let device = guard
+            .devices
+            .get_mut(device_id.as_str())
+            .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
+        let user_id = device.user_id.clone();
+        let revoked_at = if device.status == DeviceKeyStatus::Revoked {
+            device.revoked_at.unwrap_or(now)
+        } else {
+            device.status = DeviceKeyStatus::Revoked;
+            device.revoked_at = Some(now);
+            now
+        };
+
+        let mut revoked_envelopes = 0u64;
+        for env in guard.envelopes.values_mut() {
+            if env.recipient_device_id == *device_id && env.status == WrappedEnvelopeStatus::Active
+            {
+                env.status = WrappedEnvelopeStatus::Revoked;
+                env.revoked_at = Some(now);
+                revoked_envelopes += 1;
+            }
+        }
+
+        Ok(DeviceRevocationResult {
+            device_id: device_id.clone(),
+            user_id,
+            revoked_at,
+            revoked_envelopes,
+        })
+    }
+
+    async fn create_opaque_resource(
+        &self,
+        resource: OpaqueResourceRecord,
+    ) -> Result<OpaqueResourceRecord, ServerError> {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        let mut guard = self.state.write().await;
+        let key = (
+            resource.workspace_id.as_str().to_owned(),
+            resource.resource_id.as_str().to_owned(),
+        );
+        if guard.resources.contains_key(&key) {
+            return Err(ServerError::Conflict {
+                code: "RESOURCE_ALREADY_EXISTS",
+                message: "opaque resource already exists in this workspace".to_owned(),
+            });
+        }
+        guard.resources.insert(key, resource.clone());
+        Ok(resource)
+    }
+
+    async fn find_opaque_resource(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<Option<OpaqueResourceRecord>, ServerError> {
+        let guard = self.state.read().await;
+        Ok(guard
+            .resources
+            .get(&(
+                workspace_id.as_str().to_owned(),
+                resource_id.as_str().to_owned(),
+            ))
+            .cloned())
+    }
+
+    async fn update_opaque_resource(
+        &self,
+        resource: OpaqueResourceRecord,
+    ) -> Result<OpaqueResourceRecord, ServerError> {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        let mut guard = self.state.write().await;
+        let key = (
+            resource.workspace_id.as_str().to_owned(),
+            resource.resource_id.as_str().to_owned(),
+        );
+        let existing = guard
+            .resources
+            .get_mut(&key)
+            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+        if resource.current_key_version < existing.current_key_version {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_ROLLBACK",
+                message: format!(
+                    "cannot roll back key_version from {} to {}",
+                    existing.current_key_version, resource.current_key_version
+                ),
+            });
+        }
+        existing.current_blob_id = resource.current_blob_id;
+        existing.current_key_version = resource.current_key_version;
+        existing.classification_tags = resource.classification_tags;
+        existing.updated_at = resource.updated_at;
+        Ok(existing.clone())
+    }
+
+    async fn store_wrapped_envelope(
+        &self,
+        envelope: WrappedKeyEnvelopeRecord,
+    ) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
+        let mut guard = self.state.write().await;
+        let res_key = (
+            envelope.workspace_id.as_str().to_owned(),
+            envelope.resource_id.as_str().to_owned(),
+        );
+        let current_version = guard
+            .resources
+            .get(&res_key)
+            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
+            .current_key_version;
+
+        validate_envelope_for_state(&guard, &envelope, current_version)?;
+        if guard.envelopes.contains_key(&envelope.envelope_id) {
+            return Err(ServerError::Conflict {
+                code: "ENVELOPE_ALREADY_EXISTS",
+                message: "envelope_id already exists".to_owned(),
+            });
+        }
+        guard
+            .envelopes
+            .insert(envelope.envelope_id, envelope.clone());
+        Ok(envelope)
+    }
+
+    async fn rotate_resource_keys(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        now: DateTime<Utc>,
+    ) -> Result<KeyRotationResult, ServerError> {
+        let mut guard = self.state.write().await;
+        let res_key = (
+            workspace_id.as_str().to_owned(),
+            resource_id.as_str().to_owned(),
+        );
+        let existing_version = guard
+            .resources
+            .get(&res_key)
+            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
+            .current_key_version;
+
+        if new_key_version <= existing_version {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_ROLLBACK",
+                message: format!(
+                    "rotation target key_version {new_key_version} must be strictly greater than current version {existing_version}"
+                ),
+            });
+        }
+
+        // Validate every incoming envelope before mutating state (all-or-nothing atomicity).
+        let mut seen_devices = std::collections::HashSet::new();
+        for env in &new_envelopes {
+            if env.workspace_id != *workspace_id
+                || env.resource_id != *resource_id
+                || env.key_version != new_key_version
+            {
+                return Err(ServerError::BadRequest {
+                    code: "ENVELOPE_ROTATION_MISMATCH",
+                    message:
+                        "all rotated envelopes must match target workspace, resource, and key_version"
+                            .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in key rotation batch".to_owned(),
+                });
+            }
+            validate_envelope_for_state(&guard, env, new_key_version)?;
+        }
+
+        let mut revoked_previous_envelopes = 0u64;
+        for env in guard.envelopes.values_mut() {
+            if env.workspace_id == *workspace_id
+                && env.resource_id == *resource_id
+                && env.key_version < new_key_version
+                && env.status == WrappedEnvelopeStatus::Active
+            {
+                env.status = WrappedEnvelopeStatus::Revoked;
+                env.revoked_at = Some(now);
+                revoked_previous_envelopes += 1;
+            }
+        }
+
+        let stored_new_envelopes = u64::try_from(new_envelopes.len()).unwrap_or(u64::MAX);
+        for env in new_envelopes {
+            guard.envelopes.insert(env.envelope_id, env);
+        }
+
+        let updated_resource = {
+            let res = guard
+                .resources
+                .get_mut(&res_key)
+                .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+            res.current_blob_id = new_blob_id;
+            res.current_key_version = new_key_version;
+            res.updated_at = now;
+            res.clone()
+        };
+
+        Ok(KeyRotationResult {
+            resource: updated_resource,
+            revoked_previous_envelopes,
+            stored_new_envelopes,
+        })
+    }
+
+    async fn list_wrapped_envelopes(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: Option<&UserId>,
+        active_only: bool,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        let guard = self.state.read().await;
+        let mut out: Vec<WrappedKeyEnvelopeRecord> = guard
+            .envelopes
+            .values()
+            .filter(|e| {
+                e.workspace_id == *workspace_id
+                    && e.resource_id == *resource_id
+                    && recipient_user_id.is_none_or(|uid| e.recipient_user_id == *uid)
+                    && (!active_only || e.status == WrappedEnvelopeStatus::Active)
+            })
+            .cloned()
+            .collect();
+        sort_envelopes(&mut out);
+        Ok(out)
+    }
+
+    async fn list_user_envelopes_for_resource(
+        &self,
+        resource_id: &ResourceId,
+        recipient_user_id: &UserId,
+        active_only: bool,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        let guard = self.state.read().await;
+        let mut out: Vec<WrappedKeyEnvelopeRecord> = guard
+            .envelopes
+            .values()
+            .filter(|e| {
+                e.resource_id == *resource_id
+                    && e.recipient_user_id == *recipient_user_id
+                    && (!active_only || e.status == WrappedEnvelopeStatus::Active)
+            })
+            .cloned()
+            .collect();
+        sort_envelopes(&mut out);
+        Ok(out)
+    }
+
+    async fn revoke_user_envelopes_in_scope(
+        &self,
+        user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        let mut guard = self.state.write().await;
+        let mut revoked = 0u64;
+        for env in guard.envelopes.values_mut() {
+            let scope_matches = env.workspace_id == *workspace_id
+                && resource_id.is_none_or(|res| env.resource_id == *res);
+            if env.recipient_user_id == *user_id
+                && scope_matches
+                && env.status == WrappedEnvelopeStatus::Active
+            {
+                env.status = WrappedEnvelopeStatus::Revoked;
+                env.revoked_at = Some(now);
+                revoked += 1;
+            }
+        }
+        Ok(revoked)
+    }
+
+    async fn revoke_all_user_keys(
+        &self,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<UserKeyRevocationResult, ServerError> {
+        let mut guard = self.state.write().await;
+        let mut revoked_devices = 0u64;
+        for dev in guard.devices.values_mut() {
+            if dev.user_id == *user_id && dev.status == DeviceKeyStatus::Active {
+                dev.status = DeviceKeyStatus::Revoked;
+                dev.revoked_at = Some(now);
+                revoked_devices += 1;
+            }
+        }
+        let mut revoked_envelopes = 0u64;
+        for env in guard.envelopes.values_mut() {
+            if env.recipient_user_id == *user_id && env.status == WrappedEnvelopeStatus::Active {
+                env.status = WrappedEnvelopeStatus::Revoked;
+                env.revoked_at = Some(now);
+                revoked_envelopes += 1;
+            }
+        }
+        Ok(UserKeyRevocationResult {
+            revoked_devices,
+            revoked_envelopes,
+        })
+    }
+}
+
+/// Thread-safe in-memory [`AuditStore`] maintaining a tamper-evident SHA-256 chain.
+#[derive(Debug, Default)]
+pub struct InMemoryAuditStore {
+    entries: RwLock<Vec<AuditLogEntry>>,
+}
+
+impl InMemoryAuditStore {
+    /// Creates an empty in-memory audit log store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl AuditStore for InMemoryAuditStore {
+    async fn append_audit_event(&self, event: NewAuditEvent) -> Result<AuditLogEntry, ServerError> {
+        let mut guard = self.entries.write().await;
+        let (next_seq, prev_hash) = guard.last().map_or((1_i64, GENESIS_AUDIT_HASH), |last| {
+            (last.seq + 1, last.entry_hash)
+        });
+        let entry = AuditLogEntry::from_event(next_seq, prev_hash, event);
+        guard.push(entry.clone());
+        Ok(entry)
+    }
+
+    async fn list_audit_entries(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> Result<Vec<AuditLogEntry>, ServerError> {
+        let guard = self.entries.read().await;
+        Ok(guard
+            .iter()
+            .filter(|e| {
+                workspace_id.is_none_or(|ws| e.workspace_id.as_deref() == Some(ws.as_str()))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn verify_chain(&self) -> Result<u64, ServerError> {
+        let guard = self.entries.read().await;
+        verify_audit_chain(&guard).map_err(|violation| {
+            ServerError::Internal(format!("audit chain violation: {violation}"))
+        })?;
+        Ok(u64::try_from(guard.len()).unwrap_or(u64::MAX))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL PolicyStore, KeyVaultStore & AuditStore (SQLx + Migration 0002)
+// ---------------------------------------------------------------------------
+
+/// Production PostgreSQL [`PolicyStore`] backed by `sqlx::PgPool`.
+#[derive(Debug, Clone)]
+pub struct PostgresPolicyStore {
+    pool: PgPool,
+}
+
+impl PostgresPolicyStore {
+    /// Wraps an existing `sqlx::PgPool`.
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// Production PostgreSQL [`KeyVaultStore`] backed by `sqlx::PgPool`.
+#[derive(Debug, Clone)]
+pub struct PostgresKeyVaultStore {
+    pool: PgPool,
+}
+
+impl PostgresKeyVaultStore {
+    /// Wraps an existing `sqlx::PgPool`.
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// Production PostgreSQL [`AuditStore`] backed by `sqlx::PgPool`.
+#[derive(Debug, Clone)]
+pub struct PostgresAuditStore {
+    pool: PgPool,
+}
+
+impl PostgresAuditStore {
+    /// Wraps an existing `sqlx::PgPool`.
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn u32_to_pg_i32(value: u32, field: &'static str) -> Result<i32, ServerError> {
+    i32::try_from(value).map_err(|_| ServerError::BadRequest {
+        code: "INVALID_KEY_VERSION",
+        message: format!("{field} exceeds supported 32-bit range"),
+    })
+}
+
+fn pg_i32_to_u32(value: i32, field: &'static str) -> Result<u32, ServerError> {
+    u32::try_from(value)
+        .map_err(|_| ServerError::Internal(format!("negative {field} in database: {value}")))
+}
+
+fn parse_workspace_role_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<WorkspaceRoleAssignment, ServerError> {
+    let raw_ws: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_sqlx_err("read workspace_roles.workspace_id", &e))?;
+    let raw_res: String = row
+        .try_get("resource_id")
+        .map_err(|e| map_sqlx_err("read workspace_roles.resource_id", &e))?;
+    let raw_user: String = row
+        .try_get("user_id")
+        .map_err(|e| map_sqlx_err("read workspace_roles.user_id", &e))?;
+    let raw_role: String = row
+        .try_get("role")
+        .map_err(|e| map_sqlx_err("read workspace_roles.role", &e))?;
+    let raw_granter: String = row
+        .try_get("granted_by")
+        .map_err(|e| map_sqlx_err("read workspace_roles.granted_by", &e))?;
+
+    let resource_id = if raw_res.is_empty() {
+        None
+    } else {
+        Some(ResourceId::new(raw_res)?)
+    };
+
+    Ok(WorkspaceRoleAssignment {
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        resource_id,
+        user_id: UserId::new(raw_user)?,
+        role: WorkspaceRole::from_db_str(&raw_role)?,
+        granted_by: UserId::new(raw_granter)?,
+        granted_at: row
+            .try_get("granted_at")
+            .map_err(|e| map_sqlx_err("read workspace_roles.granted_at", &e))?,
+        revoked_at: row
+            .try_get("revoked_at")
+            .map_err(|e| map_sqlx_err("read workspace_roles.revoked_at", &e))?,
+    })
+}
+
+fn parse_abac_rule_row(row: &sqlx::postgres::PgRow) -> Result<AbacRule, ServerError> {
+    let raw_ws: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_sqlx_err("read abac_policies.workspace_id", &e))?;
+    let raw_res: Option<String> = row
+        .try_get("resource_id")
+        .map_err(|e| map_sqlx_err("read abac_policies.resource_id", &e))?;
+    let raw_effect: String = row
+        .try_get("effect")
+        .map_err(|e| map_sqlx_err("read abac_policies.effect", &e))?;
+    let raw_cond: String = row
+        .try_get("conditions_json")
+        .map_err(|e| map_sqlx_err("read abac_policies.conditions_json", &e))?;
+    let raw_caps: Option<String> = row
+        .try_get("capabilities_json")
+        .map_err(|e| map_sqlx_err("read abac_policies.capabilities_json", &e))?;
+    let raw_creator: String = row
+        .try_get("created_by")
+        .map_err(|e| map_sqlx_err("read abac_policies.created_by", &e))?;
+
+    let condition: AbacCondition = serde_json::from_str(&raw_cond)
+        .map_err(|e| ServerError::Internal(format!("invalid abac conditions_json: {e}")))?;
+    let capabilities: Option<CapabilityConstraints> = raw_caps
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| ServerError::Internal(format!("invalid abac capabilities_json: {e}")))?;
+
+    Ok(AbacRule {
+        rule_id: row
+            .try_get("rule_id")
+            .map_err(|e| map_sqlx_err("read abac_policies.rule_id", &e))?,
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        resource_id: raw_res.map(ResourceId::new).transpose()?,
+        effect: AbacEffect::from_db_str(&raw_effect)?,
+        priority: row
+            .try_get("priority")
+            .map_err(|e| map_sqlx_err("read abac_policies.priority", &e))?,
+        condition,
+        capabilities,
+        enabled: row
+            .try_get("enabled")
+            .map_err(|e| map_sqlx_err("read abac_policies.enabled", &e))?,
+        created_by: UserId::new(raw_creator)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| map_sqlx_err("read abac_policies.created_at", &e))?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|e| map_sqlx_err("read abac_policies.updated_at", &e))?,
+    })
+}
+
+fn parse_device_key_row(row: &sqlx::postgres::PgRow) -> Result<DevicePublicKeyRecord, ServerError> {
+    let raw_device: String = row
+        .try_get("device_id")
+        .map_err(|e| map_sqlx_err("read device_public_keys.device_id", &e))?;
+    let raw_user: String = row
+        .try_get("user_id")
+        .map_err(|e| map_sqlx_err("read device_public_keys.user_id", &e))?;
+    let pk_vec: Vec<u8> = row
+        .try_get("public_key_x25519")
+        .map_err(|e| map_sqlx_err("read device_public_keys.public_key_x25519", &e))?;
+    let raw_algo: String = row
+        .try_get("algorithm")
+        .map_err(|e| map_sqlx_err("read device_public_keys.algorithm", &e))?;
+    let raw_posture: String = row
+        .try_get("trust_posture")
+        .map_err(|e| map_sqlx_err("read device_public_keys.trust_posture", &e))?;
+    let raw_status: String = row
+        .try_get("status")
+        .map_err(|e| map_sqlx_err("read device_public_keys.status", &e))?;
+
+    Ok(DevicePublicKeyRecord {
+        device_id: DeviceId::new(raw_device)?,
+        user_id: UserId::new(raw_user)?,
+        public_key_x25519: bytes_to_array(&pk_vec, "public_key_x25519")?,
+        algorithm: DevicePublicKeyAlgorithm::from_db_str(&raw_algo)?,
+        trust_posture: DeviceTrustPosture::from_db_str(&raw_posture)?,
+        label: row
+            .try_get("label")
+            .map_err(|e| map_sqlx_err("read device_public_keys.label", &e))?,
+        status: DeviceKeyStatus::from_db_str(&raw_status)?,
+        enrolled_at: row
+            .try_get("enrolled_at")
+            .map_err(|e| map_sqlx_err("read device_public_keys.enrolled_at", &e))?,
+        revoked_at: row
+            .try_get("revoked_at")
+            .map_err(|e| map_sqlx_err("read device_public_keys.revoked_at", &e))?,
+    })
+}
+
+fn parse_opaque_resource_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<OpaqueResourceRecord, ServerError> {
+    let raw_ws: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_sqlx_err("read opaque_resources.workspace_id", &e))?;
+    let raw_res: String = row
+        .try_get("resource_id")
+        .map_err(|e| map_sqlx_err("read opaque_resources.resource_id", &e))?;
+    let raw_blob: String = row
+        .try_get("current_blob_id")
+        .map_err(|e| map_sqlx_err("read opaque_resources.current_blob_id", &e))?;
+    let raw_ver: i32 = row
+        .try_get("current_key_version")
+        .map_err(|e| map_sqlx_err("read opaque_resources.current_key_version", &e))?;
+    let raw_tags: String = row
+        .try_get("classification_tags_json")
+        .map_err(|e| map_sqlx_err("read opaque_resources.classification_tags_json", &e))?;
+    let raw_creator: String = row
+        .try_get("created_by")
+        .map_err(|e| map_sqlx_err("read opaque_resources.created_by", &e))?;
+
+    let classification_tags: Vec<String> = serde_json::from_str(&raw_tags).map_err(|e| {
+        ServerError::Internal(format!(
+            "invalid opaque_resources.classification_tags_json: {e}"
+        ))
+    })?;
+    let current_blob_id = BlobId::new(raw_blob)
+        .map_err(|e| ServerError::Internal(format!("invalid current_blob_id in database: {e}")))?;
+
+    Ok(OpaqueResourceRecord {
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        resource_id: ResourceId::new(raw_res)?,
+        current_blob_id,
+        current_key_version: pg_i32_to_u32(raw_ver, "current_key_version")?,
+        classification_tags,
+        created_by: UserId::new(raw_creator)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| map_sqlx_err("read opaque_resources.created_at", &e))?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|e| map_sqlx_err("read opaque_resources.updated_at", &e))?,
+    })
+}
+
+fn parse_wrapped_envelope_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
+    let raw_ws: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.workspace_id", &e))?;
+    let raw_res: String = row
+        .try_get("resource_id")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.resource_id", &e))?;
+    let raw_user: String = row
+        .try_get("recipient_user_id")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.recipient_user_id", &e))?;
+    let raw_dev: String = row
+        .try_get("recipient_device_id")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.recipient_device_id", &e))?;
+    let raw_ver: i32 = row
+        .try_get("key_version")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.key_version", &e))?;
+    let raw_wrap: String = row
+        .try_get("wrap_algorithm")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.wrap_algorithm", &e))?;
+    let raw_suite: String = row
+        .try_get("payload_cipher_suite")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.payload_cipher_suite", &e))?;
+    let eph_vec: Vec<u8> = row
+        .try_get("ephemeral_public_key")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.ephemeral_public_key", &e))?;
+    let nonce_vec: Vec<u8> = row
+        .try_get("nonce")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.nonce", &e))?;
+    let tag_vec: Vec<u8> = row
+        .try_get("integrity_tag")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.integrity_tag", &e))?;
+    let raw_status: String = row
+        .try_get("status")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.status", &e))?;
+
+    Ok(WrappedKeyEnvelopeRecord {
+        envelope_id: row
+            .try_get("envelope_id")
+            .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.envelope_id", &e))?,
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        resource_id: ResourceId::new(raw_res)?,
+        recipient_user_id: UserId::new(raw_user)?,
+        recipient_device_id: DeviceId::new(raw_dev)?,
+        key_version: pg_i32_to_u32(raw_ver, "key_version")?,
+        wrap_algorithm: parse_wrap_algorithm(&raw_wrap)?,
+        payload_cipher_suite: parse_cipher_suite(&raw_suite)?,
+        ephemeral_public_key: bytes_to_array(&eph_vec, "ephemeral_public_key")?,
+        nonce: bytes_to_array(&nonce_vec, "nonce")?,
+        wrapped_key_ciphertext: row
+            .try_get("wrapped_key_ciphertext")
+            .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.wrapped_key_ciphertext", &e))?,
+        integrity_tag: bytes_to_array(&tag_vec, "integrity_tag")?,
+        aad_context: row
+            .try_get("aad_context")
+            .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.aad_context", &e))?,
+        status: WrappedEnvelopeStatus::from_db_str(&raw_status)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.created_at", &e))?,
+        revoked_at: row
+            .try_get("revoked_at")
+            .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.revoked_at", &e))?,
+    })
+}
+
+fn parse_audit_log_row(row: &sqlx::postgres::PgRow) -> Result<AuditLogEntry, ServerError> {
+    let raw_meta: String = row
+        .try_get("metadata_json")
+        .map_err(|e| map_sqlx_err("read audit_log.metadata_json", &e))?;
+    let metadata_json: serde_json::Value = serde_json::from_str(&raw_meta)
+        .map_err(|e| ServerError::Internal(format!("invalid audit_log.metadata_json: {e}")))?;
+    let prev_vec: Vec<u8> = row
+        .try_get("prev_hash")
+        .map_err(|e| map_sqlx_err("read audit_log.prev_hash", &e))?;
+    let entry_vec: Vec<u8> = row
+        .try_get("entry_hash")
+        .map_err(|e| map_sqlx_err("read audit_log.entry_hash", &e))?;
+    let occurred_at: DateTime<Utc> = row
+        .try_get("occurred_at")
+        .map_err(|e| map_sqlx_err("read audit_log.occurred_at", &e))?;
+
+    Ok(AuditLogEntry {
+        seq: row
+            .try_get("seq")
+            .map_err(|e| map_sqlx_err("read audit_log.seq", &e))?,
+        event_id: row
+            .try_get("event_id")
+            .map_err(|e| map_sqlx_err("read audit_log.event_id", &e))?,
+        occurred_at: truncate_to_micros(occurred_at),
+        actor_user_id: row
+            .try_get("actor_user_id")
+            .map_err(|e| map_sqlx_err("read audit_log.actor_user_id", &e))?,
+        actor_device_id: row
+            .try_get("actor_device_id")
+            .map_err(|e| map_sqlx_err("read audit_log.actor_device_id", &e))?,
+        workspace_id: row
+            .try_get("workspace_id")
+            .map_err(|e| map_sqlx_err("read audit_log.workspace_id", &e))?,
+        resource_id: row
+            .try_get("resource_id")
+            .map_err(|e| map_sqlx_err("read audit_log.resource_id", &e))?,
+        action: row
+            .try_get("action")
+            .map_err(|e| map_sqlx_err("read audit_log.action", &e))?,
+        decision: row
+            .try_get("decision")
+            .map_err(|e| map_sqlx_err("read audit_log.decision", &e))?,
+        reason_code: row
+            .try_get("reason_code")
+            .map_err(|e| map_sqlx_err("read audit_log.reason_code", &e))?,
+        metadata_json,
+        prev_hash: bytes_to_array(&prev_vec, "prev_hash")?,
+        entry_hash: bytes_to_array(&entry_vec, "entry_hash")?,
+    })
+}
+
+fn serialize_abac_rule_json(rule: &AbacRule) -> Result<(String, Option<String>), ServerError> {
+    let cond_json = serde_json::to_string(&rule.condition)
+        .map_err(|e| ServerError::Internal(format!("serialize abac condition: {e}")))?;
+    let caps_json = rule
+        .capabilities
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| ServerError::Internal(format!("serialize abac capabilities: {e}")))?;
+    Ok((cond_json, caps_json))
+}
+
+#[async_trait]
+impl PolicyStore for PostgresPolicyStore {
+    async fn upsert_role_assignment(
+        &self,
+        assignment: WorkspaceRoleAssignment,
+    ) -> Result<WorkspaceRoleAssignment, ServerError> {
+        let resource_sentinel = role_scope_sentinel(assignment.resource_id.as_ref());
+        let row = sqlx::query(
+            "INSERT INTO workspace_roles \
+             (workspace_id, resource_id, user_id, role, granted_by, granted_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (workspace_id, resource_id, user_id) DO UPDATE SET \
+               role = EXCLUDED.role, \
+               granted_by = EXCLUDED.granted_by, \
+               granted_at = EXCLUDED.granted_at, \
+               revoked_at = EXCLUDED.revoked_at \
+             RETURNING workspace_id, resource_id, user_id, role, granted_by, granted_at, revoked_at",
+        )
+        .bind(assignment.workspace_id.as_str())
+        .bind(&resource_sentinel)
+        .bind(assignment.user_id.as_str())
+        .bind(assignment.role.as_db_str())
+        .bind(assignment.granted_by.as_str())
+        .bind(assignment.granted_at)
+        .bind(assignment.revoked_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("upsert_role_assignment", &e))?;
+
+        parse_workspace_role_row(&row)
+    }
+
+    async fn list_role_assignments(
+        &self,
+        workspace_id: &WorkspaceId,
+        include_revoked: bool,
+    ) -> Result<Vec<WorkspaceRoleAssignment>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT workspace_id, resource_id, user_id, role, granted_by, granted_at, revoked_at \
+             FROM workspace_roles \
+             WHERE workspace_id = $1 AND ($2 OR revoked_at IS NULL) \
+             ORDER BY workspace_id ASC, resource_id ASC, user_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(include_revoked)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_role_assignments", &e))?;
+
+        rows.iter().map(parse_workspace_role_row).collect()
+    }
+
+    async fn list_user_role_assignments(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> Result<Vec<WorkspaceRoleAssignment>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT workspace_id, resource_id, user_id, role, granted_by, granted_at, revoked_at \
+             FROM workspace_roles \
+             WHERE workspace_id = $1 AND user_id = $2 AND revoked_at IS NULL \
+             ORDER BY resource_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(user_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_user_role_assignments", &e))?;
+
+        rows.iter().map(parse_workspace_role_row).collect()
+    }
+
+    async fn revoke_role_assignment(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ServerError> {
+        let resource_sentinel = role_scope_sentinel(resource_id);
+        let affected = sqlx::query(
+            "UPDATE workspace_roles SET revoked_at = $4 \
+             WHERE workspace_id = $1 AND resource_id = $2 AND user_id = $3 AND revoked_at IS NULL",
+        )
+        .bind(workspace_id.as_str())
+        .bind(&resource_sentinel)
+        .bind(user_id.as_str())
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("revoke_role_assignment", &e))?
+        .rows_affected();
+
+        Ok(affected > 0)
+    }
+
+    async fn create_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError> {
+        rule.validate()?;
+        let (cond_json, caps_json) = serialize_abac_rule_json(&rule)?;
+        let row = sqlx::query(
+            "INSERT INTO abac_policies \
+             (rule_id, workspace_id, resource_id, effect, priority, conditions_json, \
+              capabilities_json, enabled, created_by, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11) \
+             RETURNING rule_id, workspace_id, resource_id, effect, priority, \
+                       conditions_json::text AS conditions_json, \
+                       capabilities_json::text AS capabilities_json, \
+                       enabled, created_by, created_at, updated_at",
+        )
+        .bind(rule.rule_id)
+        .bind(rule.workspace_id.as_str())
+        .bind(rule.resource_id.as_ref().map(ResourceId::as_str))
+        .bind(rule.effect.as_db_str())
+        .bind(rule.priority)
+        .bind(&cond_json)
+        .bind(caps_json.as_deref())
+        .bind(rule.enabled)
+        .bind(rule.created_by.as_str())
+        .bind(rule.created_at)
+        .bind(rule.updated_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                ServerError::Conflict {
+                    code: "RULE_ALREADY_EXISTS",
+                    message: "an ABAC policy rule with this rule_id already exists".to_owned(),
+                }
+            } else {
+                map_sqlx_err("create_abac_rule", &err)
+            }
+        })?;
+
+        parse_abac_rule_row(&row)
+    }
+
+    async fn update_abac_rule(&self, rule: AbacRule) -> Result<AbacRule, ServerError> {
+        rule.validate()?;
+        let (cond_json, caps_json) = serialize_abac_rule_json(&rule)?;
+        let row = sqlx::query(
+            "UPDATE abac_policies \
+             SET resource_id = $3, effect = $4, priority = $5, conditions_json = $6::jsonb, \
+                 capabilities_json = $7::jsonb, enabled = $8, updated_at = $9 \
+             WHERE workspace_id = $1 AND rule_id = $2 \
+             RETURNING rule_id, workspace_id, resource_id, effect, priority, \
+                       conditions_json::text AS conditions_json, \
+                       capabilities_json::text AS capabilities_json, \
+                       enabled, created_by, created_at, updated_at",
+        )
+        .bind(rule.workspace_id.as_str())
+        .bind(rule.rule_id)
+        .bind(rule.resource_id.as_ref().map(ResourceId::as_str))
+        .bind(rule.effect.as_db_str())
+        .bind(rule.priority)
+        .bind(&cond_json)
+        .bind(caps_json.as_deref())
+        .bind(rule.enabled)
+        .bind(rule.updated_at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("update_abac_rule", &e))?
+        .ok_or_else(|| ServerError::NotFound("ABAC rule not found".to_owned()))?;
+
+        parse_abac_rule_row(&row)
+    }
+
+    async fn find_abac_rule(
+        &self,
+        workspace_id: &WorkspaceId,
+        rule_id: Uuid,
+    ) -> Result<Option<AbacRule>, ServerError> {
+        let row = sqlx::query(
+            "SELECT rule_id, workspace_id, resource_id, effect, priority, \
+                    conditions_json::text AS conditions_json, \
+                    capabilities_json::text AS capabilities_json, \
+                    enabled, created_by, created_at, updated_at \
+             FROM abac_policies WHERE workspace_id = $1 AND rule_id = $2",
+        )
+        .bind(workspace_id.as_str())
+        .bind(rule_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("find_abac_rule", &e))?;
+
+        row.as_ref().map(parse_abac_rule_row).transpose()
+    }
+
+    async fn list_abac_rules(
+        &self,
+        workspace_id: &WorkspaceId,
+        include_disabled: bool,
+    ) -> Result<Vec<AbacRule>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT rule_id, workspace_id, resource_id, effect, priority, \
+                    conditions_json::text AS conditions_json, \
+                    capabilities_json::text AS capabilities_json, \
+                    enabled, created_by, created_at, updated_at \
+             FROM abac_policies \
+             WHERE workspace_id = $1 AND ($2 OR enabled = TRUE) \
+             ORDER BY priority DESC, rule_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(include_disabled)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_abac_rules", &e))?;
+
+        rows.iter().map(parse_abac_rule_row).collect()
+    }
+
+    async fn delete_abac_rule(
+        &self,
+        workspace_id: &WorkspaceId,
+        rule_id: Uuid,
+    ) -> Result<bool, ServerError> {
+        let affected =
+            sqlx::query("DELETE FROM abac_policies WHERE workspace_id = $1 AND rule_id = $2")
+                .bind(workspace_id.as_str())
+                .bind(rule_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| map_sqlx_err("delete_abac_rule", &e))?
+                .rows_affected();
+        Ok(affected > 0)
+    }
+
+    async fn replace_workspace_abac_rules(
+        &self,
+        workspace_id: &WorkspaceId,
+        rules: Vec<AbacRule>,
+    ) -> Result<Vec<AbacRule>, ServerError> {
+        for rule in &rules {
+            if rule.workspace_id != *workspace_id {
+                return Err(ServerError::BadRequest {
+                    code: "WORKSPACE_MISMATCH",
+                    message: "all ABAC rules must belong to the target workspace".to_owned(),
+                });
+            }
+            rule.validate()?;
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin replace_workspace_abac_rules tx", &e))?;
+
+        sqlx::query("DELETE FROM abac_policies WHERE workspace_id = $1")
+            .bind(workspace_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("clear workspace abac_policies", &e))?;
+
+        let mut inserted = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let (cond_json, caps_json) = serialize_abac_rule_json(&rule)?;
+            let row = sqlx::query(
+                "INSERT INTO abac_policies \
+                 (rule_id, workspace_id, resource_id, effect, priority, conditions_json, \
+                  capabilities_json, enabled, created_by, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11) \
+                 RETURNING rule_id, workspace_id, resource_id, effect, priority, \
+                           conditions_json::text AS conditions_json, \
+                           capabilities_json::text AS capabilities_json, \
+                           enabled, created_by, created_at, updated_at",
+            )
+            .bind(rule.rule_id)
+            .bind(rule.workspace_id.as_str())
+            .bind(rule.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(rule.effect.as_db_str())
+            .bind(rule.priority)
+            .bind(&cond_json)
+            .bind(caps_json.as_deref())
+            .bind(rule.enabled)
+            .bind(rule.created_by.as_str())
+            .bind(rule.created_at)
+            .bind(rule.updated_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|err| {
+                if is_unique_violation(&err) {
+                    ServerError::Conflict {
+                        code: "RULE_ALREADY_EXISTS",
+                        message: "rule_id already exists".to_owned(),
+                    }
+                } else {
+                    map_sqlx_err("insert replacement abac_rule", &err)
+                }
+            })?;
+            inserted.push(parse_abac_rule_row(&row)?);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit replace_workspace_abac_rules tx", &e))?;
+        sort_rules_deterministically(&mut inserted);
+        Ok(inserted)
+    }
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505"))
+}
+
+async fn pg_insert_envelope_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    envelope: &WrappedKeyEnvelopeRecord,
+) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
+    let ver_i32 = u32_to_pg_i32(envelope.key_version, "key_version")?;
+    let row = sqlx::query(
+        "INSERT INTO wrapped_key_envelopes \
+         (envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
+          key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, nonce, \
+          wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+         RETURNING envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
+                   key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, nonce, \
+                   wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at",
+    )
+    .bind(envelope.envelope_id)
+    .bind(envelope.workspace_id.as_str())
+    .bind(envelope.resource_id.as_str())
+    .bind(envelope.recipient_user_id.as_str())
+    .bind(envelope.recipient_device_id.as_str())
+    .bind(ver_i32)
+    .bind(envelope.wrap_algorithm.as_str())
+    .bind(envelope.payload_cipher_suite.as_str())
+    .bind(envelope.ephemeral_public_key.as_slice())
+    .bind(envelope.nonce.as_slice())
+    .bind(&envelope.wrapped_key_ciphertext)
+    .bind(envelope.integrity_tag.as_slice())
+    .bind(&envelope.aad_context)
+    .bind(envelope.status.as_db_str())
+    .bind(envelope.created_at)
+    .bind(envelope.revoked_at)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| {
+        if is_unique_violation(&err) {
+            ServerError::Conflict {
+                code: "ENVELOPE_VERSION_CONFLICT",
+                message: "an envelope already exists for this resource, device, and key_version"
+                    .to_owned(),
+            }
+        } else {
+            map_sqlx_err("insert wrapped_key_envelope", &err)
+        }
+    })?;
+    parse_wrapped_envelope_row(&row)
+}
+
+async fn pg_verify_active_device_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    recipient_user_id: &UserId,
+    recipient_device_id: &DeviceId,
+) -> Result<(), ServerError> {
+    let row = sqlx::query(
+        "SELECT user_id, status FROM device_public_keys WHERE device_id = $1 FOR SHARE",
+    )
+    .bind(recipient_device_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("verify recipient device", &e))?
+    .ok_or_else(|| ServerError::NotFound("recipient device key not found".to_owned()))?;
+
+    let owner: String = row
+        .try_get("user_id")
+        .map_err(|e| map_sqlx_err("read device owner", &e))?;
+    let status_str: String = row
+        .try_get("status")
+        .map_err(|e| map_sqlx_err("read device status", &e))?;
+    if owner != recipient_user_id.as_str() {
+        return Err(ServerError::Conflict {
+            code: "DEVICE_OWNERSHIP_MISMATCH",
+            message: "recipient_device_id does not belong to recipient_user_id".to_owned(),
+        });
+    }
+    if DeviceKeyStatus::from_db_str(&status_str)? != DeviceKeyStatus::Active {
+        return Err(ServerError::Conflict {
+            code: "DEVICE_KEY_REVOKED",
+            message: "cannot store wrapped key envelope for a revoked device".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl KeyVaultStore for PostgresKeyVaultStore {
+    async fn register_device_key(
+        &self,
+        record: DevicePublicKeyRecord,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        validate_x25519_public_key(&record.public_key_x25519)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin register_device_key tx", &e))?;
+
+        if let Some(existing) =
+            sqlx::query("SELECT user_id FROM device_public_keys WHERE device_id = $1 FOR UPDATE")
+                .bind(record.device_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check existing device_id", &e))?
+        {
+            let owner: String = existing
+                .try_get("user_id")
+                .map_err(|e| map_sqlx_err("read existing device owner", &e))?;
+            if owner != record.user_id.as_str() {
+                return Err(ServerError::Conflict {
+                    code: "DEVICE_ID_CONFLICT",
+                    message: "device_id is already registered to another user".to_owned(),
+                });
+            }
+            return Err(ServerError::Conflict {
+                code: "DEVICE_ALREADY_REGISTERED",
+                message: "device_id is already registered".to_owned(),
+            });
+        }
+
+        let row = sqlx::query(
+            "INSERT INTO device_public_keys \
+             (device_id, user_id, public_key_x25519, algorithm, trust_posture, label, status, enrolled_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, label, status, enrolled_at, revoked_at",
+        )
+        .bind(record.device_id.as_str())
+        .bind(record.user_id.as_str())
+        .bind(record.public_key_x25519.as_slice())
+        .bind(record.algorithm.as_db_str())
+        .bind(record.trust_posture.as_db_str())
+        .bind(record.label.as_deref())
+        .bind(record.status.as_db_str())
+        .bind(record.enrolled_at)
+        .bind(record.revoked_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("insert device_public_keys", &e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit register_device_key tx", &e))?;
+
+        parse_device_key_row(&row)
+    }
+
+    async fn find_device_key(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<Option<DevicePublicKeyRecord>, ServerError> {
+        let row = sqlx::query(
+            "SELECT device_id, user_id, public_key_x25519, algorithm, trust_posture, \
+                    label, status, enrolled_at, revoked_at \
+             FROM device_public_keys WHERE device_id = $1",
+        )
+        .bind(device_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("find_device_key", &e))?;
+
+        row.as_ref().map(parse_device_key_row).transpose()
+    }
+
+    async fn list_user_devices(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Vec<DevicePublicKeyRecord>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT device_id, user_id, public_key_x25519, algorithm, trust_posture, \
+                    label, status, enrolled_at, revoked_at \
+             FROM device_public_keys WHERE user_id = $1 \
+             ORDER BY enrolled_at ASC, device_id ASC",
+        )
+        .bind(user_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_user_devices", &e))?;
+
+        rows.iter().map(parse_device_key_row).collect()
+    }
+
+    async fn revoke_device_key(
+        &self,
+        device_id: &DeviceId,
+        now: DateTime<Utc>,
+    ) -> Result<DeviceRevocationResult, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin revoke_device_key tx", &e))?;
+
+        let existing = sqlx::query(
+            "SELECT user_id, status, revoked_at FROM device_public_keys \
+             WHERE device_id = $1 FOR UPDATE",
+        )
+        .bind(device_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock device_public_keys", &e))?
+        .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
+
+        let raw_user: String = existing
+            .try_get("user_id")
+            .map_err(|e| map_sqlx_err("read device user_id", &e))?;
+        let raw_status: String = existing
+            .try_get("status")
+            .map_err(|e| map_sqlx_err("read device status", &e))?;
+        let prev_revoked_at: Option<DateTime<Utc>> = existing
+            .try_get("revoked_at")
+            .map_err(|e| map_sqlx_err("read device revoked_at", &e))?;
+
+        let revoked_at = if DeviceKeyStatus::from_db_str(&raw_status)? == DeviceKeyStatus::Revoked {
+            prev_revoked_at.unwrap_or(now)
+        } else {
+            sqlx::query(
+                "UPDATE device_public_keys SET status = 'revoked', revoked_at = $2 \
+                 WHERE device_id = $1",
+            )
+            .bind(device_id.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke device key", &e))?;
+            now
+        };
+
+        let revoked_envelopes = sqlx::query(
+            "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $2 \
+             WHERE recipient_device_id = $1 AND status = 'active'",
+        )
+        .bind(device_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("cascade-revoke device envelopes", &e))?
+        .rows_affected();
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit revoke_device_key tx", &e))?;
+
+        Ok(DeviceRevocationResult {
+            device_id: device_id.clone(),
+            user_id: UserId::new(raw_user)?,
+            revoked_at,
+            revoked_envelopes,
+        })
+    }
+
+    async fn create_opaque_resource(
+        &self,
+        resource: OpaqueResourceRecord,
+    ) -> Result<OpaqueResourceRecord, ServerError> {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        let tags_json = serde_json::to_string(&resource.classification_tags)
+            .map_err(|e| ServerError::Internal(format!("serialize classification tags: {e}")))?;
+        let ver_i32 = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
+
+        let row = sqlx::query(
+            "INSERT INTO opaque_resources \
+             (workspace_id, resource_id, current_blob_id, current_key_version, \
+              classification_tags_json, created_by, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8) \
+             RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                       classification_tags_json::text AS classification_tags_json, \
+                       created_by, created_at, updated_at",
+        )
+        .bind(resource.workspace_id.as_str())
+        .bind(resource.resource_id.as_str())
+        .bind(resource.current_blob_id.as_str())
+        .bind(ver_i32)
+        .bind(&tags_json)
+        .bind(resource.created_by.as_str())
+        .bind(resource.created_at)
+        .bind(resource.updated_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                ServerError::Conflict {
+                    code: "RESOURCE_ALREADY_EXISTS",
+                    message: "opaque resource already exists in this workspace".to_owned(),
+                }
+            } else {
+                map_sqlx_err("create_opaque_resource", &err)
+            }
+        })?;
+
+        parse_opaque_resource_row(&row)
+    }
+
+    async fn find_opaque_resource(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<Option<OpaqueResourceRecord>, ServerError> {
+        let row = sqlx::query(
+            "SELECT workspace_id, resource_id, current_blob_id, current_key_version, \
+                    classification_tags_json::text AS classification_tags_json, \
+                    created_by, created_at, updated_at \
+             FROM opaque_resources WHERE workspace_id = $1 AND resource_id = $2",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("find_opaque_resource", &e))?;
+
+        row.as_ref().map(parse_opaque_resource_row).transpose()
+    }
+
+    async fn update_opaque_resource(
+        &self,
+        resource: OpaqueResourceRecord,
+    ) -> Result<OpaqueResourceRecord, ServerError> {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        let tags_json = serde_json::to_string(&resource.classification_tags)
+            .map_err(|e| ServerError::Internal(format!("serialize classification tags: {e}")))?;
+        let ver_i32 = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin update_opaque_resource tx", &e))?;
+
+        let existing = sqlx::query(
+            "SELECT current_key_version FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
+        )
+        .bind(resource.workspace_id.as_str())
+        .bind(resource.resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock opaque_resources", &e))?
+        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+
+        let existing_ver: i32 = existing
+            .try_get("current_key_version")
+            .map_err(|e| map_sqlx_err("read current_key_version", &e))?;
+        if ver_i32 < existing_ver {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_ROLLBACK",
+                message: format!("cannot roll back key_version from {existing_ver} to {ver_i32}"),
+            });
+        }
+
+        let row = sqlx::query(
+            "UPDATE opaque_resources \
+             SET current_blob_id = $3, current_key_version = $4, \
+                 classification_tags_json = $5::jsonb, updated_at = $6 \
+             WHERE workspace_id = $1 AND resource_id = $2 \
+             RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                       classification_tags_json::text AS classification_tags_json, \
+                       created_by, created_at, updated_at",
+        )
+        .bind(resource.workspace_id.as_str())
+        .bind(resource.resource_id.as_str())
+        .bind(resource.current_blob_id.as_str())
+        .bind(ver_i32)
+        .bind(&tags_json)
+        .bind(resource.updated_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("update opaque_resources", &e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit update_opaque_resource tx", &e))?;
+        parse_opaque_resource_row(&row)
+    }
+
+    async fn store_wrapped_envelope(
+        &self,
+        envelope: WrappedKeyEnvelopeRecord,
+    ) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
+        validate_wrapped_envelope(&envelope)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin store_wrapped_envelope tx", &e))?;
+
+        let res_row = sqlx::query(
+            "SELECT current_key_version FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 FOR SHARE",
+        )
+        .bind(envelope.workspace_id.as_str())
+        .bind(envelope.resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("check opaque_resource for envelope", &e))?
+        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+
+        let current_ver = pg_i32_to_u32(
+            res_row
+                .try_get("current_key_version")
+                .map_err(|e| map_sqlx_err("read resource current_key_version", &e))?,
+            "current_key_version",
+        )?;
+        if envelope.key_version < current_ver {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_ROLLBACK",
+                message: format!(
+                    "envelope key_version {} is older than current resource key_version {current_ver}",
+                    envelope.key_version
+                ),
+            });
+        }
+
+        pg_verify_active_device_tx(
+            &mut tx,
+            &envelope.recipient_user_id,
+            &envelope.recipient_device_id,
+        )
+        .await?;
+
+        let stored = pg_insert_envelope_tx(&mut tx, &envelope).await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit store_wrapped_envelope tx", &e))?;
+        Ok(stored)
+    }
+
+    async fn rotate_resource_keys(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        now: DateTime<Utc>,
+    ) -> Result<KeyRotationResult, ServerError> {
+        let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
+        for env in &new_envelopes {
+            if env.workspace_id != *workspace_id
+                || env.resource_id != *resource_id
+                || env.key_version != new_key_version
+            {
+                return Err(ServerError::BadRequest {
+                    code: "ENVELOPE_ROTATION_MISMATCH",
+                    message:
+                        "all rotated envelopes must match target workspace, resource, and key_version"
+                            .to_owned(),
+                });
+            }
+            validate_wrapped_envelope(env)?;
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin rotate_resource_keys tx", &e))?;
+
+        let res_row = sqlx::query(
+            "SELECT current_key_version FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock opaque_resources for rotation", &e))?
+        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+
+        let current_ver = pg_i32_to_u32(
+            res_row
+                .try_get("current_key_version")
+                .map_err(|e| map_sqlx_err("read current_key_version", &e))?,
+            "current_key_version",
+        )?;
+        if new_key_version <= current_ver {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_ROLLBACK",
+                message: format!(
+                    "rotation target key_version {new_key_version} must be strictly greater than current version {current_ver}"
+                ),
+            });
+        }
+
+        let revoked_previous_envelopes = sqlx::query(
+            "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $4 \
+             WHERE workspace_id = $1 AND resource_id = $2 AND key_version < $3 AND status = 'active'",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke prior version envelopes", &e))?
+        .rows_affected();
+
+        for env in &new_envelopes {
+            pg_verify_active_device_tx(&mut tx, &env.recipient_user_id, &env.recipient_device_id)
+                .await?;
+            let _ = pg_insert_envelope_tx(&mut tx, env).await?;
+        }
+
+        let updated_row = sqlx::query(
+            "UPDATE opaque_resources \
+             SET current_blob_id = $3, current_key_version = $4, updated_at = $5 \
+             WHERE workspace_id = $1 AND resource_id = $2 \
+             RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                       classification_tags_json::text AS classification_tags_json, \
+                       created_by, created_at, updated_at",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(new_blob_id.as_str())
+        .bind(ver_i32)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("advance opaque_resource key_version", &e))?;
+
+        let stored_new_envelopes = u64::try_from(new_envelopes.len()).unwrap_or(u64::MAX);
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit rotate_resource_keys tx", &e))?;
+
+        Ok(KeyRotationResult {
+            resource: parse_opaque_resource_row(&updated_row)?,
+            revoked_previous_envelopes,
+            stored_new_envelopes,
+        })
+    }
+
+    async fn list_wrapped_envelopes(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: Option<&UserId>,
+        active_only: bool,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
+                    key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, nonce, \
+                    wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at \
+             FROM wrapped_key_envelopes \
+             WHERE workspace_id = $1 AND resource_id = $2 \
+               AND ($3::text IS NULL OR recipient_user_id = $3) \
+               AND (NOT $4 OR status = 'active') \
+             ORDER BY key_version DESC, envelope_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(recipient_user_id.map(UserId::as_str))
+        .bind(active_only)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_wrapped_envelopes", &e))?;
+
+        rows.iter().map(parse_wrapped_envelope_row).collect()
+    }
+
+    async fn list_user_envelopes_for_resource(
+        &self,
+        resource_id: &ResourceId,
+        recipient_user_id: &UserId,
+        active_only: bool,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
+                    key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, nonce, \
+                    wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at \
+             FROM wrapped_key_envelopes \
+             WHERE resource_id = $1 AND recipient_user_id = $2 \
+               AND (NOT $3 OR status = 'active') \
+             ORDER BY key_version DESC, envelope_id ASC",
+        )
+        .bind(resource_id.as_str())
+        .bind(recipient_user_id.as_str())
+        .bind(active_only)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_user_envelopes_for_resource", &e))?;
+
+        rows.iter().map(parse_wrapped_envelope_row).collect()
+    }
+
+    async fn revoke_user_envelopes_in_scope(
+        &self,
+        user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        let affected = sqlx::query(
+            "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $4 \
+             WHERE recipient_user_id = $1 AND workspace_id = $2 \
+               AND ($3::text IS NULL OR resource_id = $3) \
+               AND status = 'active'",
+        )
+        .bind(user_id.as_str())
+        .bind(workspace_id.as_str())
+        .bind(resource_id.map(ResourceId::as_str))
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("revoke_user_envelopes_in_scope", &e))?
+        .rows_affected();
+
+        Ok(affected)
+    }
+
+    async fn revoke_all_user_keys(
+        &self,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<UserKeyRevocationResult, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin revoke_all_user_keys tx", &e))?;
+
+        let revoked_devices = sqlx::query(
+            "UPDATE device_public_keys SET status = 'revoked', revoked_at = $2 \
+             WHERE user_id = $1 AND status = 'active'",
+        )
+        .bind(user_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke all user devices", &e))?
+        .rows_affected();
+
+        let revoked_envelopes = sqlx::query(
+            "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $2 \
+             WHERE recipient_user_id = $1 AND status = 'active'",
+        )
+        .bind(user_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke all user envelopes", &e))?
+        .rows_affected();
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit revoke_all_user_keys tx", &e))?;
+
+        Ok(UserKeyRevocationResult {
+            revoked_devices,
+            revoked_envelopes,
+        })
+    }
+}
+
+#[async_trait]
+impl AuditStore for PostgresAuditStore {
+    async fn append_audit_event(&self, event: NewAuditEvent) -> Result<AuditLogEntry, ServerError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin append_audit_event tx", &e))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(AUDIT_LOG_ADVISORY_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("acquire audit log advisory lock", &e))?;
+
+        let last_row =
+            sqlx::query("SELECT seq, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("fetch audit chain head", &e))?;
+
+        let (next_seq, prev_hash) = if let Some(row) = last_row {
+            let last_seq: i64 = row
+                .try_get("seq")
+                .map_err(|e| map_sqlx_err("read audit head seq", &e))?;
+            let last_hash_vec: Vec<u8> = row
+                .try_get("entry_hash")
+                .map_err(|e| map_sqlx_err("read audit head entry_hash", &e))?;
+            (last_seq + 1, bytes_to_array(&last_hash_vec, "entry_hash")?)
+        } else {
+            (1_i64, GENESIS_AUDIT_HASH)
+        };
+
+        let entry = AuditLogEntry::from_event(next_seq, prev_hash, event);
+        let meta_str = serde_json::to_string(&entry.metadata_json)
+            .map_err(|e| ServerError::Internal(format!("serialize audit metadata_json: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO audit_log \
+             (seq, event_id, occurred_at, actor_user_id, actor_device_id, workspace_id, \
+              resource_id, action, decision, reason_code, metadata_json, prev_hash, entry_hash) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13)",
+        )
+        .bind(entry.seq)
+        .bind(entry.event_id)
+        .bind(entry.occurred_at)
+        .bind(&entry.actor_user_id)
+        .bind(entry.actor_device_id.as_deref())
+        .bind(entry.workspace_id.as_deref())
+        .bind(entry.resource_id.as_deref())
+        .bind(&entry.action)
+        .bind(&entry.decision)
+        .bind(&entry.reason_code)
+        .bind(&meta_str)
+        .bind(entry.prev_hash.as_slice())
+        .bind(entry.entry_hash.as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("insert audit_log entry", &e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit append_audit_event tx", &e))?;
+
+        Ok(entry)
+    }
+
+    async fn list_audit_entries(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> Result<Vec<AuditLogEntry>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT seq, event_id, occurred_at, actor_user_id, actor_device_id, workspace_id, \
+                    resource_id, action, decision, reason_code, \
+                    metadata_json::text AS metadata_json, prev_hash, entry_hash \
+             FROM audit_log \
+             WHERE $1::text IS NULL OR workspace_id = $1 \
+             ORDER BY seq ASC",
+        )
+        .bind(workspace_id.map(WorkspaceId::as_str))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_audit_entries", &e))?;
+
+        rows.iter().map(parse_audit_log_row).collect()
+    }
+
+    async fn verify_chain(&self) -> Result<u64, ServerError> {
+        let entries = self.list_audit_entries(None).await?;
+        verify_audit_chain(&entries).map_err(|violation| {
+            ServerError::Internal(format!("audit chain violation: {violation}"))
+        })?;
+        Ok(u64::try_from(entries.len()).unwrap_or(u64::MAX))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1674,5 +4078,47 @@ mod tests {
                 .iter()
                 .any(|s| s.starts_with("CREATE TABLE IF NOT EXISTS step_up_assertions"))
         );
+    }
+
+    #[test]
+    fn migration_0002_defines_all_policy_and_key_vault_tables_with_zero_plaintext_columns() {
+        let statements = split_sql_statements(MIGRATION_0002_SQL);
+        for table in [
+            "device_public_keys",
+            "workspace_roles",
+            "abac_policies",
+            "opaque_resources",
+            "wrapped_key_envelopes",
+            "audit_log",
+        ] {
+            let prefix = format!("CREATE TABLE IF NOT EXISTS {table}");
+            assert!(
+                statements.iter().any(|s| s.starts_with(&prefix)),
+                "missing table DDL for `{table}` in 0002_policy_and_key_vault.sql"
+            );
+        }
+
+        // Zero-knowledge schema invariant: no column may store plaintext filenames,
+        // plaintext document content, or raw symmetric keys.
+        let sql_without_comments: String = MIGRATION_0002_SQL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+        for forbidden_col in [
+            "filename",
+            "file_name",
+            "document_content",
+            "plaintext",
+            "raw_key",
+            "unwrapped_key",
+            "symmetric_key",
+        ] {
+            assert!(
+                !sql_without_comments.contains(forbidden_col),
+                "migration 0002 must never contain column `{forbidden_col}`"
+            );
+        }
     }
 }
