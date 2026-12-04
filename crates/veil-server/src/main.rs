@@ -93,6 +93,15 @@ fn print_help() {
     println!("    VEIL_TOTP_RATE_LIMIT_WINDOW_SECS Rate-limit window in seconds (default: 300)");
     println!("    VEIL_ADMIN_BOOTSTRAP_TOKEN       Optional bootstrap secret for initial admin");
     println!("    VEIL_BEHIND_TLS_PROXY            Set true when fronted by a TLS reverse proxy");
+    println!(
+        "    VEIL_CAPABILITY_SIGNING_KEY      Optional 64-hex-char Ed25519 capability signing seed"
+    );
+    println!(
+        "    VEIL_CAPABILITY_CLAIM_TTL_SECS   Signed capability claim TTL in seconds (default: 300)"
+    );
+    println!(
+        "    VEIL_EXCHANGE_SESSION_TTL_SECS   Ephemeral retrieval session TTL in seconds (default: 60)"
+    );
 }
 
 fn init_tracing() {
@@ -134,10 +143,13 @@ async fn run_server(config: Arc<ServerConfig>) -> Result<(), veil_server::Server
         "veil-server listening"
     );
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|err| veil_server::ServerError::Internal(format!("HTTP server error: {err}")))
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|err| veil_server::ServerError::Internal(format!("HTTP server error: {err}")))
 }
 
 async fn shutdown_signal() {

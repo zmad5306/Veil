@@ -418,20 +418,22 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
     assert_eq!(stored_active.len(), 1);
     assert_eq!(stored_active[0].key_version, 1);
 
-    // Placeholder GET /v1/keys/envelopes/{resource_id} must fail closed (never leak persisted
-    // envelopes without workspace-scoped RBAC/ABAC policy enforcement).
-    let placeholder_resp: Value = srv
+    // Policy-enforced GET /v1/keys/envelopes/{resource_id} MUST fail closed with 403
+    // NO_ROLE_ASSIGNMENT and zero envelope data when Alice has no workspace role.
+    let unauthorized_resp = srv
         .client
-        .get(srv.url("/v1/keys/envelopes/res_opaque_01"))
+        .get(srv.url(
+            "/v1/keys/envelopes/res_opaque_01?workspace_id=ws_vault_01&device_id=dev_alice_laptop",
+        ))
         .bearer_auth(&alice_access)
         .header(STEP_UP_HEADER, &alice_step_up)
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(placeholder_resp["envelopes"].as_array().unwrap().len(), 0);
+    assert_eq!(unauthorized_resp.status(), StatusCode::FORBIDDEN);
+    let unauthorized_body: Value = unauthorized_resp.json().await.unwrap();
+    assert_eq!(unauthorized_body["error"]["code"], "NO_ROLE_ASSIGNMENT");
+    assert!(unauthorized_body.get("envelopes").is_none());
 
     // Bob cannot revoke Alice's device.
     let bob_revoke = srv
@@ -482,8 +484,8 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         }
     ));
 
-    // Audit chain recorded enrollment, posture update, and revocation cleanly.
-    assert_eq!(srv.audit_store.verify_chain().await.unwrap(), 3);
+    // Audit chain recorded enrollment, posture update, denied retrieval, and revocation cleanly.
+    assert_eq!(srv.audit_store.verify_chain().await.unwrap(), 4);
 }
 
 #[tokio::test]

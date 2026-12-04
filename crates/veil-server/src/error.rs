@@ -66,6 +66,14 @@ pub enum ServerError {
     },
     /// Authenticated caller was denied by RBAC/ABAC policy enforcement.
     Forbidden(String),
+    /// Authenticated caller was denied by deterministic policy or key-exchange
+    /// enforcement with a structured auditable reason code.
+    PolicyDenied {
+        /// Stable machine-readable denial reason code (e.g. `EXPLICIT_ABAC_DENY`).
+        code: &'static str,
+        /// Safe client-facing description (zero secret or envelope data).
+        message: String,
+    },
     /// Administrative privileges are required for this endpoint.
     AdminRequired,
     /// Sensitive route requires the account to complete TOTP enrollment first.
@@ -111,6 +119,7 @@ impl ServerError {
                 status: AccountStatus::Revoked,
             } => (StatusCode::FORBIDDEN, "ACCOUNT_REVOKED"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
+            Self::PolicyDenied { code, .. } => (StatusCode::FORBIDDEN, code),
             Self::AdminRequired => (StatusCode::FORBIDDEN, "ADMIN_REQUIRED"),
             Self::TotpEnrollmentRequired => (StatusCode::FORBIDDEN, "TOTP_ENROLLMENT_REQUIRED"),
             Self::TotpStepUpRequired => (StatusCode::FORBIDDEN, "TOTP_STEP_UP_REQUIRED"),
@@ -199,6 +208,7 @@ impl fmt::Display for ServerError {
                 status: AccountStatus::Active,
             } => f.write_str("unexpected active account error"),
             Self::Forbidden(detail) => write!(f, "forbidden: {detail}"),
+            Self::PolicyDenied { message, .. } => f.write_str(message),
             Self::AdminRequired => f.write_str("administrator role required"),
             Self::TotpEnrollmentRequired => {
                 f.write_str("TOTP enrollment is required before accessing this endpoint")

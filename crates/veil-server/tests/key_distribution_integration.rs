@@ -1,0 +1,1786 @@
+//! End-to-end HTTP integration tests for Phase 1 Stories #19 and #22:
+//! - Full create -> ephemeral exchange -> retrieve (with offline Ed25519
+//!   `SignedCapabilityClaim` verification and real client-side X25519/AEAD unwrap)
+//!   -> share -> rotate -> revoke lifecycle
+//! - Mandatory 7-step policy enforcement proving `wrapped_key_envelopes` is
+//!   NEVER queried on any denial (role revocation, explicit ABAC Deny, IP CIDR,
+//!   UTC time window, device trust posture, revoked/unowned device, missing/stale TOTP)
+//! - Key-version monotonicity & rollback rejection on rotation
+//! - Tamper-evident SHA-256 hash-chained audit log recording every allow & deny
+//!   decision with zero secret/ciphertext/nonce leakage
+//! - `OpenAPI` 3.1 contract synchronization against `build_router` (`API_ROUTES`)
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::large_futures
+)]
+
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chrono::{DateTime, TimeZone as _, Utc};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use totp_rs::{Algorithm, Secret, TOTP};
+use veil_core::crypto::{
+    CipherSuite, ClientKeyPair, EnvelopeScope, KEY_ENVELOPE_VERSION, KeyWrapAlgorithm,
+    MemoryLockPolicy, SecretBuffer, WrapOptions, WrappedKeyEnvelope, X25519PublicKey, unwrap_key,
+    wrap_key_with_options,
+};
+use veil_core::storage::BlobId;
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_server::{
+    API_ROUTES, AccessMode, AppState, Argon2Config, AuditStore as _, BOOTSTRAP_TOKEN_HEADER,
+    CapabilityPublicKeyResponse, CapabilityVerifyingKey, Clock as _, DevicePublicKeyRecord,
+    DeviceRevocationResult, DeviceTrustPosture, InMemoryAuditStore, InMemoryIdentityStore,
+    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyRotationResult, KeyVaultStore,
+    OpaqueResourceRecord, STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, ServerError,
+    SignedCapabilityClaim, TestClock, UserKeyRevocationResult, WrappedKeyEnvelopeRecord,
+    build_router, verify_audit_chain,
+};
+
+/// Spy wrapper around [`InMemoryKeyVaultStore`] that counts every invocation of
+/// `list_wrapped_envelopes` to prove the policy engine runs BEFORE persistence
+/// queries for wrapped keys.
+#[derive(Debug)]
+struct SpyKeyVaultStore {
+    inner: InMemoryKeyVaultStore,
+    list_envelopes_calls: AtomicUsize,
+}
+
+impl SpyKeyVaultStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryKeyVaultStore::new(),
+            list_envelopes_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn list_envelopes_count(&self) -> usize {
+        self.list_envelopes_calls.load(Ordering::SeqCst)
+    }
+
+    fn reset_list_envelopes_count(&self) {
+        self.list_envelopes_calls.store(0, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl KeyVaultStore for SpyKeyVaultStore {
+    async fn register_device_key(
+        &self,
+        record: DevicePublicKeyRecord,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        self.inner.register_device_key(record).await
+    }
+
+    async fn find_device_key(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<Option<DevicePublicKeyRecord>, ServerError> {
+        self.inner.find_device_key(device_id).await
+    }
+
+    async fn list_user_devices(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Vec<DevicePublicKeyRecord>, ServerError> {
+        self.inner.list_user_devices(user_id).await
+    }
+
+    async fn update_device_trust_posture(
+        &self,
+        device_id: &DeviceId,
+        trust_posture: DeviceTrustPosture,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        self.inner
+            .update_device_trust_posture(device_id, trust_posture)
+            .await
+    }
+
+    async fn revoke_device_key(
+        &self,
+        device_id: &DeviceId,
+        now: DateTime<Utc>,
+    ) -> Result<DeviceRevocationResult, ServerError> {
+        self.inner.revoke_device_key(device_id, now).await
+    }
+
+    async fn create_opaque_resource(
+        &self,
+        resource: OpaqueResourceRecord,
+    ) -> Result<OpaqueResourceRecord, ServerError> {
+        self.inner.create_opaque_resource(resource).await
+    }
+
+    async fn find_opaque_resource(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+    ) -> Result<Option<OpaqueResourceRecord>, ServerError> {
+        self.inner
+            .find_opaque_resource(workspace_id, resource_id)
+            .await
+    }
+
+    async fn update_opaque_resource(
+        &self,
+        resource: OpaqueResourceRecord,
+    ) -> Result<OpaqueResourceRecord, ServerError> {
+        self.inner.update_opaque_resource(resource).await
+    }
+
+    async fn store_wrapped_envelope(
+        &self,
+        envelope: WrappedKeyEnvelopeRecord,
+    ) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
+        self.inner.store_wrapped_envelope(envelope).await
+    }
+
+    async fn rotate_resource_keys(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
+        now: DateTime<Utc>,
+    ) -> Result<KeyRotationResult, ServerError> {
+        self.inner
+            .rotate_resource_keys(
+                workspace_id,
+                resource_id,
+                new_blob_id,
+                new_key_version,
+                new_envelopes,
+                now,
+            )
+            .await
+    }
+
+    async fn list_wrapped_envelopes(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: Option<&UserId>,
+        active_only: bool,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        self.list_envelopes_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .list_wrapped_envelopes(workspace_id, resource_id, recipient_user_id, active_only)
+            .await
+    }
+
+    async fn create_resource_with_envelopes(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+    ) -> Result<(OpaqueResourceRecord, Vec<WrappedKeyEnvelopeRecord>), ServerError> {
+        self.inner
+            .create_resource_with_envelopes(resource, envelopes)
+            .await
+    }
+
+    async fn store_wrapped_envelopes_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        self.inner
+            .store_wrapped_envelopes_batch(workspace_id, resource_id, envelopes)
+            .await
+    }
+
+    async fn revoke_resource_envelopes(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: Option<&UserId>,
+        recipient_device_id: Option<&DeviceId>,
+        key_version: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        self.inner
+            .revoke_resource_envelopes(
+                workspace_id,
+                resource_id,
+                recipient_user_id,
+                recipient_device_id,
+                key_version,
+                now,
+            )
+            .await
+    }
+
+    async fn revoke_user_envelopes_in_scope(
+        &self,
+        user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        self.inner
+            .revoke_user_envelopes_in_scope(user_id, workspace_id, resource_id, now)
+            .await
+    }
+
+    async fn revoke_all_user_keys(
+        &self,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<UserKeyRevocationResult, ServerError> {
+        self.inner.revoke_all_user_keys(user_id, now).await
+    }
+}
+
+struct Actor {
+    user_id: String,
+    access_token: String,
+    step_up_token: String,
+    totp_secret: String,
+}
+
+struct KeyDistTestServer {
+    base_url: String,
+    client: Client,
+    clock: Arc<TestClock>,
+    key_vault: Arc<SpyKeyVaultStore>,
+    audit_store: Arc<InMemoryAuditStore>,
+    bootstrap_token: String,
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+impl KeyDistTestServer {
+    async fn spawn(behind_tls_proxy: bool) -> Self {
+        // 2026-06-03 14:00:00 UTC is a Wednesday during business hours.
+        let initial_time = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).single().unwrap();
+        let clock = Arc::new(TestClock::new(initial_time));
+        let identity_store = Arc::new(InMemoryIdentityStore::new());
+        let policy_store = Arc::new(InMemoryPolicyStore::new());
+        let key_vault = Arc::new(SpyKeyVaultStore::new());
+        let audit_store = Arc::new(InMemoryAuditStore::new());
+        let bootstrap_token = "veil_key_dist_bootstrap_secret_2026".to_owned();
+
+        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        config.argon2 = Argon2Config::fast_for_tests();
+        config.totp_encryption_key = SecretBytes32::new([0x2d; 32]);
+        config.using_dev_totp_key = false;
+        config.capability_signing_key = Some(SecretBytes32::new([0x77; 32]));
+        config.capability_claim_ttl_secs = 300;
+        config.exchange_session_ttl_secs = 60;
+        config.access_token_ttl_secs = 3600;
+        config.refresh_token_ttl_secs = 7200;
+        config.step_up_ttl_secs = 300;
+        config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
+        config.behind_tls_proxy = behind_tls_proxy;
+
+        let state = AppState::with_stores(
+            Arc::new(config),
+            identity_store,
+            policy_store,
+            Arc::clone(&key_vault) as Arc<dyn KeyVaultStore>,
+            Arc::clone(&audit_store) as Arc<dyn veil_server::AuditStore>,
+            Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+        )
+        .unwrap();
+        let router = build_router(state);
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            client: Client::new(),
+            clock,
+            key_vault,
+            audit_store,
+            bootstrap_token,
+            _handle: handle,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    fn generate_totp(&self, secret_base32: &str) -> String {
+        let secret = Secret::Encoded(secret_base32.to_owned())
+            .to_bytes()
+            .unwrap();
+        let totp = TOTP::new(
+            Algorithm::SHA1,
+            6,
+            1,
+            30,
+            secret,
+            Some("Veil".to_owned()),
+            "test".to_owned(),
+        )
+        .unwrap();
+        let unix_secs = u64::try_from(self.clock.now().timestamp()).unwrap();
+        totp.generate(unix_secs)
+    }
+
+    async fn provision_actor(&self, username: &str, password: &str, is_admin: bool) -> Actor {
+        let user_id = if is_admin {
+            let resp: Value = self
+                .client
+                .post(self.url("/v1/admin/bootstrap"))
+                .header(BOOTSTRAP_TOKEN_HEADER, &self.bootstrap_token)
+                .json(&json!({ "username": username, "password": password }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            resp["user_id"].as_str().unwrap().to_owned()
+        } else {
+            let resp: Value = self
+                .client
+                .post(self.url("/v1/auth/register"))
+                .json(&json!({ "username": username, "password": password }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            resp["user_id"].as_str().unwrap().to_owned()
+        };
+
+        let login: Value = self
+            .client
+            .post(self.url("/v1/auth/login"))
+            .json(&json!({ "username": username, "password": password }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let access_token = login["access_token"].as_str().unwrap().to_owned();
+
+        let enroll: Value = self
+            .client
+            .post(self.url("/v1/auth/totp/enroll"))
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let totp_secret = enroll["secret_base32"].as_str().unwrap().to_owned();
+        let code = self.generate_totp(&totp_secret);
+
+        let confirm: Value = self
+            .client
+            .post(self.url("/v1/auth/totp/confirm"))
+            .bearer_auth(&access_token)
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let step_up_token = confirm["step_up_token"].as_str().unwrap().to_owned();
+
+        Actor {
+            user_id,
+            access_token,
+            step_up_token,
+            totp_secret,
+        }
+    }
+
+    async fn refresh_step_up(&self, actor: &mut Actor) {
+        let code = self.generate_totp(&actor.totp_secret);
+        let resp = self
+            .client
+            .post(self.url("/v1/auth/totp/verify"))
+            .bearer_auth(&actor.access_token)
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        body["step_up_token"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut actor.step_up_token);
+    }
+
+    async fn enroll_device(&self, actor: &Actor, device_id: &str, kp: &ClientKeyPair) {
+        let pk_b64 = BASE64_STANDARD.encode(kp.public_key().as_bytes());
+        let resp = self
+            .client
+            .post(self.url("/v1/devices/enroll"))
+            .bearer_auth(&actor.access_token)
+            .header(STEP_UP_HEADER, &actor.step_up_token)
+            .json(&json!({
+                "device_id": device_id,
+                "public_key_b64": pk_b64,
+                "label": format!("device-{device_id}")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    async fn assign_role(&self, admin: &Actor, workspace_id: &str, user_id: &str, role: &str) {
+        let resp = self
+            .client
+            .post(self.url(&format!("/v1/policies/{workspace_id}/roles")))
+            .bearer_auth(&admin.access_token)
+            .header(STEP_UP_HEADER, &admin.step_up_token)
+            .json(&json!({ "user_id": user_id, "role": role }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+}
+
+/// Wraps a real 256-bit DEK (`SecretBuffer`) for `recipient_pk` using `veil_core::crypto`
+/// and formats the client-wrapped envelope JSON expected by the HTTP API.
+fn build_real_wrapped_envelope_json(
+    recipient_user_id: &str,
+    recipient_device_id: &str,
+    recipient_pk: &X25519PublicKey,
+    dek: &SecretBuffer,
+    key_version: u32,
+    aad_context: &[u8],
+) -> (Value, WrappedKeyEnvelope) {
+    let wrapped = wrap_key_with_options(
+        dek,
+        recipient_pk,
+        WrapOptions {
+            algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+            scope: EnvelopeScope::File,
+            key_version,
+            aad: aad_context,
+            lock_policy: Some(MemoryLockPolicy::NoLock),
+        },
+    )
+    .unwrap();
+    let (ct, tag) = wrapped
+        .wrapped_key_ciphertext
+        .split_at(wrapped.wrapped_key_ciphertext.len() - 16);
+    let payload = json!({
+        "recipient_user_id": recipient_user_id,
+        "recipient_device_id": recipient_device_id,
+        "key_version": key_version,
+        "wrap_algorithm": wrapped.algorithm.as_str(),
+        "payload_cipher_suite": CipherSuite::Aes256Gcm.as_str(),
+        "ephemeral_public_key_b64": BASE64_STANDARD.encode(&wrapped.ephemeral_public_key),
+        "nonce_b64": BASE64_STANDARD.encode(&wrapped.nonce),
+        "wrapped_key_ciphertext_b64": BASE64_STANDARD.encode(ct),
+        "integrity_tag_b64": BASE64_STANDARD.encode(tag),
+        "aad_context_b64": BASE64_STANDARD.encode(aad_context),
+    });
+    (payload, wrapped)
+}
+
+fn unwrap_response_envelope(env_json: &Value, recipient_kp: &ClientKeyPair) -> (Vec<u8>, Vec<u8>) {
+    let eph = BASE64_STANDARD
+        .decode(env_json["ephemeral_public_key_b64"].as_str().unwrap())
+        .unwrap();
+    let nonce = BASE64_STANDARD
+        .decode(env_json["nonce_b64"].as_str().unwrap())
+        .unwrap();
+    let mut combined_ct = BASE64_STANDARD
+        .decode(env_json["wrapped_key_ciphertext_b64"].as_str().unwrap())
+        .unwrap();
+    let tag = BASE64_STANDARD
+        .decode(env_json["integrity_tag_b64"].as_str().unwrap())
+        .unwrap();
+    combined_ct.extend_from_slice(&tag);
+    let aad = BASE64_STANDARD
+        .decode(env_json["aad_context_b64"].as_str().unwrap())
+        .unwrap();
+    let key_version = u32::try_from(env_json["key_version"].as_u64().unwrap()).unwrap();
+
+    let reconstructed = WrappedKeyEnvelope {
+        envelope_version: KEY_ENVELOPE_VERSION,
+        algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        scope: EnvelopeScope::File,
+        key_version,
+        ephemeral_public_key: eph,
+        nonce,
+        wrapped_key_ciphertext: combined_ct,
+    };
+    let unwrapped = unwrap_key(&reconstructed, recipient_kp.secret_key(), &aad).unwrap();
+    (unwrapped.try_as_slice().unwrap().to_vec(), aad)
+}
+
+#[tokio::test]
+async fn full_lifecycle_create_ephemeral_retrieve_share_rotate_revoke_and_ed25519_verify() {
+    let srv = KeyDistTestServer::spawn(false).await;
+    let admin = srv
+        .provision_actor("admin_life@veil.test", "AdminLifecyclePass!1", true)
+        .await;
+    let alice = srv
+        .provision_actor("alice_life@veil.test", "AliceLifecyclePass!1", false)
+        .await;
+    let bob = srv
+        .provision_actor("bob_life@veil.test", "BobLifecyclePass!1", false)
+        .await;
+
+    // 1. Fetch public Ed25519 capability verifying key for offline verification.
+    let pub_key_resp = srv
+        .client
+        .get(srv.url("/v1/keys/capability-public-key"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_key_resp.status(), StatusCode::OK);
+    let pub_key_info: CapabilityPublicKeyResponse = pub_key_resp.json().await.unwrap();
+    assert_eq!(pub_key_info.algorithm, "ed25519");
+    let verifying_key = CapabilityVerifyingKey::from_b64(&pub_key_info.public_key_b64).unwrap();
+
+    // Enroll real X25519 device keypairs for Alice and Bob.
+    let alice_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let bob_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    srv.enroll_device(&alice, "dev_alice_01", &alice_kp).await;
+    srv.enroll_device(&bob, "dev_bob_01", &bob_kp).await;
+
+    // Assign workspace roles: Alice = Admin, Bob = Viewer.
+    srv.assign_role(&admin, "ws_alpha", &alice.user_id, "admin")
+        .await;
+    srv.assign_role(&admin, "ws_alpha", &bob.user_id, "viewer")
+        .await;
+
+    // 2. Create opaque resource + initial v1 wrapped envelope.
+    let dek_v1_bytes = [0xA1u8; 32];
+    let dek_v1 = SecretBuffer::with_policy(dek_v1_bytes, MemoryLockPolicy::NoLock).unwrap();
+    let aad_v1 = b"ws_alpha:res_plan_01:dev_alice_01:v1";
+    let (alice_env_v1, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_alice_01",
+        alice_kp.public_key(),
+        &dek_v1,
+        1,
+        aad_v1,
+    );
+
+    // Bob (Viewer) is denied KeyWrapCreate.
+    let bob_create = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_alpha/resources/res_plan_01/envelopes"))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_plan_v1",
+            "key_version": 1,
+            "classification_tags": ["tier:confidential"],
+            "device_id": "dev_bob_01",
+            "envelopes": [alice_env_v1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_create.status(), StatusCode::FORBIDDEN);
+    let bob_create_err: Value = bob_create.json().await.unwrap();
+    assert_eq!(bob_create_err["error"]["code"], "ROLE_INSUFFICIENT");
+
+    // Alice (Admin) creates resource + v1 wrapped envelope.
+    let create_resp = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_alpha/resources/res_plan_01/envelopes"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_plan_v1",
+            "key_version": 1,
+            "classification_tags": ["tier:confidential"],
+            "device_id": "dev_alice_01",
+            "envelopes": [alice_env_v1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created_body: Value = create_resp.json().await.unwrap();
+    assert_eq!(created_body["current_key_version"], 1);
+    assert_eq!(created_body["stored_envelopes"], 1);
+
+    // 3. Negotiate ephemeral retrieval session & retrieve wrapped envelope + signed capability claim.
+    let exch_resp = srv
+        .client
+        .post(srv.url("/v1/keys/exchange/session"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_plan_01",
+            "device_id": "dev_alice_01",
+            "access_mode": "editable"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exch_resp.status(), StatusCode::CREATED);
+    let exch_body: Value = exch_resp.json().await.unwrap();
+    let exch_id = exch_body["exchange_session_id"].as_str().unwrap();
+    let retrieval_nonce = exch_body["retrieval_nonce"].as_str().unwrap();
+
+    let retrieve_resp = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_plan_01",
+            "device_id": "dev_alice_01",
+            "exchange_session_id": exch_id,
+            "retrieval_nonce": retrieval_nonce,
+            "access_mode": "editable"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retrieve_resp.status(), StatusCode::OK);
+    let retrieve_body: Value = retrieve_resp.json().await.unwrap();
+    assert_eq!(retrieve_body["current_key_version"], 1);
+    assert_eq!(retrieve_body["envelopes"].as_array().unwrap().len(), 1);
+
+    // Offline-verify Ed25519 SignedCapabilityClaim & check replay-nonce binding.
+    let mut claim: SignedCapabilityClaim =
+        serde_json::from_value(retrieve_body["capability_claim"].clone()).unwrap();
+    assert_eq!(claim.claims.user_id, alice.user_id);
+    assert_eq!(claim.claims.device_id, "dev_alice_01");
+    assert_eq!(claim.claims.workspace_id, "ws_alpha");
+    assert_eq!(claim.claims.resource_id, "res_plan_01");
+    assert_eq!(claim.claims.key_version, 1);
+    assert_eq!(claim.claims.access_mode, AccessMode::Editable);
+    assert_eq!(claim.claims.server_key_id, pub_key_info.server_key_id);
+    assert_eq!(
+        claim.claims.retrieval_nonce.as_deref(),
+        Some(retrieval_nonce)
+    );
+    assert!(claim.verify_at(&verifying_key, srv.clock.now()).is_ok());
+
+    // Tampering capability claim fields MUST fail offline Ed25519 verification.
+    claim.claims.watermark_required = true;
+    assert!(claim.verify(&verifying_key).is_err());
+
+    // Client-side unwrap proves zero-knowledge roundtrip recovers exact original DEK.
+    let (unwrapped_v1, _) = unwrap_response_envelope(&retrieve_body["envelopes"][0], &alice_kp);
+    assert_eq!(unwrapped_v1.as_slice(), &dek_v1_bytes);
+
+    // Replaying the same ephemeral exchange session MUST fail with 403 EXCHANGE_SESSION_REPLAYED.
+    let replay_resp = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_plan_01",
+            "device_id": "dev_alice_01",
+            "exchange_session_id": exch_id,
+            "retrieval_nonce": retrieval_nonce
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::FORBIDDEN);
+    let replay_body: Value = replay_resp.json().await.unwrap();
+    assert_eq!(replay_body["error"]["code"], "EXCHANGE_SESSION_REPLAYED");
+    assert!(replay_body.get("envelopes").is_none());
+
+    // 4. Share workflow: Alice fetches Bob's active X25519 public key and publishes re-wrapped envelope.
+    let bob_keys_resp = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_alpha",
+            bob.user_id
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_keys_resp.status(), StatusCode::OK);
+    let bob_keys_body: Value = bob_keys_resp.json().await.unwrap();
+    assert_eq!(bob_keys_body["devices"].as_array().unwrap().len(), 1);
+    let bob_fetched_pk_bytes: [u8; 32] = BASE64_STANDARD
+        .decode(
+            bob_keys_body["devices"][0]["public_key_b64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let bob_fetched_pk = X25519PublicKey::from_bytes(bob_fetched_pk_bytes);
+
+    let (bob_env_v1, _) = build_real_wrapped_envelope_json(
+        &bob.user_id,
+        "dev_bob_01",
+        &bob_fetched_pk,
+        &dek_v1,
+        1,
+        b"ws_alpha:res_plan_01:dev_bob_01:v1",
+    );
+    let share_resp = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_alpha/resources/res_plan_01/share"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "device_id": "dev_alice_01",
+            "envelopes": [bob_env_v1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_resp.status(), StatusCode::CREATED);
+    let share_body: Value = share_resp.json().await.unwrap();
+    assert_eq!(share_body["shared_envelopes"], 1);
+
+    // Bob (Viewer) retrieves via GET endpoint -> succeeds with AccessMode::ViewOnly & valid signature.
+    let bob_get = srv
+        .client
+        .get(srv.url("/v1/keys/envelopes/res_plan_01?workspace_id=ws_alpha&device_id=dev_bob_01"))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_get.status(), StatusCode::OK);
+    let bob_get_body: Value = bob_get.json().await.unwrap();
+    let bob_claim: SignedCapabilityClaim =
+        serde_json::from_value(bob_get_body["capability_claim"].clone()).unwrap();
+    assert_eq!(bob_claim.claims.access_mode, AccessMode::ViewOnly);
+    assert!(bob_claim.verify(&verifying_key).is_ok());
+    let (bob_unwrapped_v1, _) = unwrap_response_envelope(&bob_get_body["envelopes"][0], &bob_kp);
+    assert_eq!(bob_unwrapped_v1.as_slice(), &dek_v1_bytes);
+
+    // Bob requesting editable mode is denied with 403 ROLE_INSUFFICIENT.
+    let bob_edit = srv
+        .client
+        .get(srv.url(
+            "/v1/keys/envelopes/res_plan_01?workspace_id=ws_alpha&device_id=dev_bob_01&access_mode=editable",
+        ))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_edit.status(), StatusCode::FORBIDDEN);
+    let bob_edit_body: Value = bob_edit.json().await.unwrap();
+    assert_eq!(bob_edit_body["error"]["code"], "ROLE_INSUFFICIENT");
+
+    // 5. Key Rotation (v1 -> v2) with monotonic version enforcement & rollback rejection.
+    let dek_v2_bytes = [0xB2u8; 32];
+    let dek_v2 = SecretBuffer::with_policy(dek_v2_bytes, MemoryLockPolicy::NoLock).unwrap();
+    let (alice_env_v2, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_alice_01",
+        alice_kp.public_key(),
+        &dek_v2,
+        2,
+        b"ws_alpha:res_plan_01:dev_alice_01:v2",
+    );
+    let (bob_env_v2, _) = build_real_wrapped_envelope_json(
+        &bob.user_id,
+        "dev_bob_01",
+        &bob_fetched_pk,
+        &dek_v2,
+        2,
+        b"ws_alpha:res_plan_01:dev_bob_01:v2",
+    );
+
+    let rotate_resp = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_plan_01",
+            "new_blob_id": "blob_plan_v2",
+            "new_key_version": 2,
+            "device_id": "dev_alice_01",
+            "envelopes": [alice_env_v2, bob_env_v2]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
+    let rotate_body: Value = rotate_resp.json().await.unwrap();
+    assert_eq!(rotate_body["current_key_version"], 2);
+    assert_eq!(rotate_body["revoked_previous_envelopes"], 2);
+    assert_eq!(rotate_body["stored_new_envelopes"], 2);
+
+    // Duplicate/rollback key_version on rotate MUST be rejected with 409 KEY_VERSION_ROLLBACK.
+    let (stale_env_v2, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_alice_01",
+        alice_kp.public_key(),
+        &dek_v2,
+        2,
+        b"ws_alpha:res_plan_01:dev_alice_01:v2_dup",
+    );
+    let rollback_resp = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_plan_01",
+            "new_blob_id": "blob_plan_v2_dup",
+            "new_key_version": 2,
+            "device_id": "dev_alice_01",
+            "envelopes": [stale_env_v2]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rollback_resp.status(), StatusCode::CONFLICT);
+    let rollback_body: Value = rollback_resp.json().await.unwrap();
+    assert_eq!(rollback_body["error"]["code"], "KEY_VERSION_ROLLBACK");
+
+    // Retrieve after rotation returns ONLY v2 envelope and unwraps dek_v2.
+    let post_rot_get = srv
+        .client
+        .get(srv.url("/v1/keys/envelopes/res_plan_01?workspace_id=ws_alpha&device_id=dev_bob_01"))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_rot_get.status(), StatusCode::OK);
+    let post_rot_body: Value = post_rot_get.json().await.unwrap();
+    assert_eq!(post_rot_body["envelopes"].as_array().unwrap().len(), 1);
+    assert_eq!(post_rot_body["envelopes"][0]["key_version"], 2);
+    assert_eq!(
+        post_rot_body["capability_claim"]["claims"]["key_version"],
+        2
+    );
+    let (bob_unwrapped_v2, _) = unwrap_response_envelope(&post_rot_body["envelopes"][0], &bob_kp);
+    assert_eq!(bob_unwrapped_v2.as_slice(), &dek_v2_bytes);
+
+    // 6. Revoke Bob's envelopes specifically, then revoke all remaining envelopes.
+    let revoke_bob = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_alpha/resources/res_plan_01/revoke"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "recipient_user_id": bob.user_id,
+            "device_id": "dev_alice_01"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_bob.status(), StatusCode::OK);
+    let revoke_bob_body: Value = revoke_bob.json().await.unwrap();
+    assert_eq!(revoke_bob_body["revoked_envelopes"], 1);
+
+    let bob_after_revoke: Value = srv
+        .client
+        .get(srv.url("/v1/keys/envelopes/res_plan_01?workspace_id=ws_alpha&device_id=dev_bob_01"))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_after_revoke["envelopes"].as_array().unwrap().len(), 0);
+
+    let revoke_all = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_alpha/resources/res_plan_01/revoke"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({ "revoke_all": true, "device_id": "dev_alice_01" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_all.status(), StatusCode::OK);
+    let revoke_all_body: Value = revoke_all.json().await.unwrap();
+    assert_eq!(revoke_all_body["revoked_envelopes"], 1);
+}
+
+#[tokio::test]
+async fn policy_denials_never_query_wrapped_envelopes_and_audit_zero_secrets() {
+    // Enable behind_tls_proxy so X-Forwarded-For exercises deterministic IP CIDR ABAC rules.
+    let srv = KeyDistTestServer::spawn(true).await;
+    let mut admin = srv
+        .provision_actor("admin_gate@veil.test", "AdminGatePass!2026", true)
+        .await;
+    let mut editor = srv
+        .provision_actor("editor_gate@veil.test", "EditorGatePass!2026", false)
+        .await;
+    let other_user = srv
+        .provision_actor("other_gate@veil.test", "OtherGatePass!2026", false)
+        .await;
+
+    let editor_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let other_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    srv.enroll_device(&editor, "dev_editor_01", &editor_kp)
+        .await;
+    srv.enroll_device(&other_user, "dev_other_01", &other_kp)
+        .await;
+
+    srv.assign_role(&admin, "ws_strict", &editor.user_id, "editor")
+        .await;
+
+    // Create resource + wrapped envelope with distinctive sentinel ciphertext/nonce bytes.
+    let dek_bytes = [0xC3u8; 32];
+    let dek = SecretBuffer::with_policy(dek_bytes, MemoryLockPolicy::NoLock).unwrap();
+    let (env_json, wrapped) = build_real_wrapped_envelope_json(
+        &editor.user_id,
+        "dev_editor_01",
+        editor_kp.public_key(),
+        &dek,
+        1,
+        b"ws_strict:res_secret_01:dev_editor_01:v1",
+    );
+    let (ct_raw, tag_raw) = wrapped
+        .wrapped_key_ciphertext
+        .split_at(wrapped.wrapped_key_ciphertext.len() - 16);
+    let ct_b64 = BASE64_STANDARD.encode(ct_raw);
+    let nonce_b64 = BASE64_STANDARD.encode(&wrapped.nonce);
+    let tag_b64 = BASE64_STANDARD.encode(tag_raw);
+    let eph_b64 = BASE64_STANDARD.encode(&wrapped.ephemeral_public_key);
+
+    let create = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_strict/resources/res_secret_01/envelopes"))
+        .bearer_auth(&editor.access_token)
+        .header(STEP_UP_HEADER, &editor.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_strict_v1",
+            "key_version": 1,
+            "classification_tags": ["tier:restricted"],
+            "device_id": "dev_editor_01",
+            "envelopes": [env_json]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+
+    // Add ABAC Allow rule requiring:
+    // - IP in 10.0.0.0/8
+    // - Device posture >= Managed
+    // - Business hours UTC (09..=17, Mon-Fri)
+    // And narrowing capabilities to ViewOnly + watermark "BOARD_ONLY" + max_session_ttl_secs 120.
+    let allow_rule_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_strict/rules"))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 100,
+            "condition": {
+                "type": "all",
+                "conditions": [
+                    { "type": "ip_in_cidrs", "cidrs": ["10.0.0.0/8"] },
+                    { "type": "min_device_posture", "min_posture": "managed" },
+                    {
+                        "type": "utc_time_window",
+                        "allowed_hours_utc": [9, 10, 11, 12, 13, 14, 15, 16, 17],
+                        "allowed_days_utc": ["mon", "tue", "wed", "thu", "fri"]
+                    }
+                ]
+            },
+            "capabilities": {
+                "access_mode": "view_only",
+                "watermark_required": true,
+                "watermark_label": "BOARD_ONLY",
+                "max_session_ttl_secs": 120
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allow_rule_resp.status(), StatusCode::CREATED);
+
+    srv.key_vault.reset_list_envelopes_count();
+
+    // 1. Missing bearer token -> 401 before touching envelopes.
+    let no_auth =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // 2. Missing TOTP step-up -> 403 TOTP_STEP_UP_REQUIRED before touching envelopes.
+    let no_step_up =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(no_step_up.status(), StatusCode::FORBIDDEN);
+    let no_step_up_body: Value = no_step_up.json().await.unwrap();
+    assert_eq!(no_step_up_body["error"]["code"], "TOTP_STEP_UP_REQUIRED");
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // 3. Device ownership mismatch (editor trying to request other_user's device) -> 403, 0 queries.
+    let wrong_dev =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_other_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "10.1.2.3")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(wrong_dev.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        wrong_dev.json::<Value>().await.unwrap()["error"]["code"],
+        "DEVICE_OWNERSHIP_MISMATCH"
+    );
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // 4. Device posture too low (Trusted < Managed) -> 403 ABAC_POLICY_NOT_SATISFIED, 0 queries.
+    let low_posture =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "10.1.2.3")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(low_posture.status(), StatusCode::FORBIDDEN);
+    let low_posture_body: Value = low_posture.json().await.unwrap();
+    assert_eq!(
+        low_posture_body["error"]["code"],
+        "ABAC_POLICY_NOT_SATISFIED"
+    );
+    assert!(low_posture_body.get("envelopes").is_none());
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // Elevate device posture to Managed via admin endpoint.
+    let elevate = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_editor_01/posture"))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({ "trust_posture": "managed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(elevate.status(), StatusCode::OK);
+
+    // 5. Untrusted IP outside 10.0.0.0/8 -> 403 ABAC_POLICY_NOT_SATISFIED, 0 queries.
+    let bad_ip =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "203.0.113.42")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(bad_ip.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        bad_ip.json::<Value>().await.unwrap()["error"]["code"],
+        "ABAC_POLICY_NOT_SATISFIED"
+    );
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // 6. All predicates satisfied -> 200 OK with narrowed ViewOnly + watermark + 120s TTL!
+    let allowed =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "10.42.0.7")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let allowed_body: Value = allowed.json().await.unwrap();
+    assert_eq!(allowed_body["envelopes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        allowed_body["capability_claim"]["claims"]["access_mode"],
+        "view_only"
+    );
+    assert_eq!(
+        allowed_body["capability_claim"]["claims"]["watermark_required"],
+        true
+    );
+    assert_eq!(
+        allowed_body["capability_claim"]["claims"]["watermark_label"],
+        "BOARD_ONLY"
+    );
+    let issued_claim_id = allowed_body["capability_claim"]["claims"]["claim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let issued_sig = allowed_body["capability_claim"]["signature_b64"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(srv.key_vault.list_envelopes_count(), 1);
+
+    // 7. Add explicit ABAC Deny rule (lower priority than Allow) -> immediate 403 EXPLICIT_ABAC_DENY!
+    let deny_rule_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_strict/rules"))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({
+            "effect": "deny",
+            "priority": -10,
+            "condition": { "type": "resource_has_any_tag", "tags": ["tier:restricted"] },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny_rule_resp.status(), StatusCode::CREATED);
+    let deny_rule_id = deny_rule_resp.json::<Value>().await.unwrap()["rule_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    srv.key_vault.reset_list_envelopes_count();
+    let explicit_deny =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "10.42.0.7")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(explicit_deny.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        explicit_deny.json::<Value>().await.unwrap()["error"]["code"],
+        "EXPLICIT_ABAC_DENY"
+    );
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // Delete explicit deny rule so we can test time-window & stale step-up next.
+    let del_deny = srv
+        .client
+        .delete(srv.url(&format!("/v1/policies/ws_strict/rules/{deny_rule_id}")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_deny.status(), StatusCode::OK);
+
+    // 8. Advance clock 305s -> stale TOTP step-up rejected with 403 TOTP_STEP_UP_EXPIRED, 0 queries.
+    srv.clock.advance_secs(305);
+    let stale_totp =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "10.42.0.7")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(stale_totp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        stale_totp.json::<Value>().await.unwrap()["error"]["code"],
+        "TOTP_STEP_UP_EXPIRED"
+    );
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // 9. Advance clock to 21:00 UTC (outside allowed_hours_utc 09..=17) & refresh step-up -> 403!
+    srv.clock
+        .set(Utc.with_ymd_and_hms(2026, 6, 3, 21, 0, 0).single().unwrap());
+    // Re-login because access_token TTL (3600s) elapsed across clock jump.
+    let relogin_ed: Value = srv
+        .client
+        .post(srv.url("/v1/auth/login"))
+        .json(&json!({ "username": "editor_gate@veil.test", "password": "EditorGatePass!2026" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    editor.access_token = relogin_ed["access_token"].as_str().unwrap().to_owned();
+    srv.refresh_step_up(&mut editor).await;
+
+    let relogin_admin: Value = srv
+        .client
+        .post(srv.url("/v1/auth/login"))
+        .json(&json!({ "username": "admin_gate@veil.test", "password": "AdminGatePass!2026" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    admin.access_token = relogin_admin["access_token"].as_str().unwrap().to_owned();
+    srv.refresh_step_up(&mut admin).await;
+
+    let after_hours =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "10.42.0.7")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(after_hours.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        after_hours.json::<Value>().await.unwrap()["error"]["code"],
+        "ABAC_POLICY_NOT_SATISFIED"
+    );
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // Return clock to business hours on next day (Thursday 14:00 UTC) and revoke role -> 403 NO_ROLE_ASSIGNMENT!
+    srv.clock
+        .set(Utc.with_ymd_and_hms(2026, 6, 4, 14, 0, 0).single().unwrap());
+    let relogin_ed2: Value = srv
+        .client
+        .post(srv.url("/v1/auth/login"))
+        .json(&json!({ "username": "editor_gate@veil.test", "password": "EditorGatePass!2026" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    editor.access_token = relogin_ed2["access_token"].as_str().unwrap().to_owned();
+    srv.refresh_step_up(&mut editor).await;
+
+    let relogin_admin2: Value = srv
+        .client
+        .post(srv.url("/v1/auth/login"))
+        .json(&json!({ "username": "admin_gate@veil.test", "password": "AdminGatePass!2026" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    admin.access_token = relogin_admin2["access_token"].as_str().unwrap().to_owned();
+    srv.refresh_step_up(&mut admin).await;
+
+    let revoke_role = srv
+        .client
+        .delete(srv.url(&format!("/v1/policies/ws_strict/roles/{}", editor.user_id)))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_role.status(), StatusCode::OK);
+
+    let after_role_revoke =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "10.42.0.7")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(after_role_revoke.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        after_role_revoke.json::<Value>().await.unwrap()["error"]["code"],
+        "NO_ROLE_ASSIGNMENT"
+    );
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // 10. Revoke device key -> immediate 403 DEVICE_REVOKED, 0 queries.
+    let revoke_dev = srv
+        .client
+        .post(srv.url("/v1/devices/dev_editor_01/revoke"))
+        .bearer_auth(&editor.access_token)
+        .header(STEP_UP_HEADER, &editor.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_dev.status(), StatusCode::OK);
+
+    let after_dev_revoke =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_secret_01?workspace_id=ws_strict&device_id=dev_editor_01",
+            ))
+            .bearer_auth(&editor.access_token)
+            .header(STEP_UP_HEADER, &editor.step_up_token)
+            .header("x-forwarded-for", "10.42.0.7")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(after_dev_revoke.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        after_dev_revoke.json::<Value>().await.unwrap()["error"]["code"],
+        "DEVICE_REVOKED"
+    );
+    assert_eq!(srv.key_vault.list_envelopes_count(), 0);
+
+    // 11. Verify tamper-evident SHA-256 audit chain captures all allow & deny decisions
+    //     with ZERO secret/ciphertext/nonce/tag/signature leakage!
+    let audit_entries = srv.audit_store.list_audit_entries(None).await.unwrap();
+    assert_eq!(verify_audit_chain(&audit_entries), Ok(()));
+    assert_eq!(
+        srv.audit_store.verify_chain().await.unwrap(),
+        u64::try_from(audit_entries.len()).unwrap()
+    );
+
+    let has_allow_claim = audit_entries.iter().any(|e| {
+        e.action == "key_unwrap_read"
+            && e.decision == "allow"
+            && e.metadata_json.get("claim_id").and_then(Value::as_str)
+                == Some(issued_claim_id.as_str())
+    });
+    assert!(
+        has_allow_claim,
+        "audit log must correlate allow decision with claim_id"
+    );
+
+    for expected_deny_code in [
+        "DEVICE_OWNERSHIP_MISMATCH",
+        "ABAC_POLICY_NOT_SATISFIED",
+        "EXPLICIT_ABAC_DENY",
+        "NO_ROLE_ASSIGNMENT",
+        "DEVICE_REVOKED",
+    ] {
+        assert!(
+            audit_entries
+                .iter()
+                .any(|e| e.decision == "deny" && e.reason_code == expected_deny_code),
+            "audit log missing deny reason code `{expected_deny_code}`"
+        );
+    }
+
+    let serialized_audit = serde_json::to_string(&audit_entries).unwrap();
+    let ct_hex = hex::encode(ct_raw);
+    let dek_hex = hex::encode(dek_bytes);
+    for forbidden_secret in [
+        ct_b64.as_str(),
+        nonce_b64.as_str(),
+        tag_b64.as_str(),
+        eph_b64.as_str(),
+        issued_sig.as_str(),
+        ct_hex.as_str(),
+        dek_hex.as_str(),
+    ] {
+        assert!(
+            !serialized_audit.contains(forbidden_secret),
+            "secret/ciphertext material leaked into audit log: {forbidden_secret}"
+        );
+    }
+}
+
+fn check_openapi_refs(val: &Value, schemas: &serde_json::Map<String, Value>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(Value::String(ref_str)) = map.get("$ref") {
+                let name = ref_str
+                    .strip_prefix("#/components/schemas/")
+                    .expect("expected local component schema $ref");
+                assert!(
+                    schemas.contains_key(name),
+                    "unresolved OpenAPI schema ref: {ref_str}"
+                );
+            }
+            for child in map.values() {
+                check_openapi_refs(child, schemas);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                check_openapi_refs(child, schemas);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn openapi_3_1_contract_stays_in_sync_with_build_router_and_live_responses() {
+    let raw_spec = include_str!("../../../docs/openapi/veil-server-v1.json");
+    let spec: Value = serde_json::from_str(raw_spec).expect("valid OpenAPI JSON");
+
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["components"]["securitySchemes"]["bearerAuth"].is_object());
+    assert!(spec["components"]["securitySchemes"]["totpStepUp"].is_object());
+
+    // 1. Bidirectional 1:1 sync check between API_ROUTES in http.rs and spec["paths"].
+    let expected_routes: BTreeSet<(String, String)> = API_ROUTES
+        .iter()
+        .map(|(method, path)| (method.to_ascii_uppercase(), (*path).to_owned()))
+        .collect();
+
+    let mut spec_routes = BTreeSet::new();
+    let paths = spec["paths"].as_object().expect("paths object");
+    for (path, path_item) in paths {
+        let methods = path_item.as_object().expect("path item object");
+        for method in methods.keys() {
+            spec_routes.insert((method.to_ascii_uppercase(), path.clone()));
+        }
+    }
+
+    assert_eq!(
+        spec_routes, expected_routes,
+        "OpenAPI 3.1 paths must stay in exact 1:1 sync with build_router (API_ROUTES)"
+    );
+
+    // 2. Verify every `$ref` inside paths/schemas resolves inside components.schemas.
+    let schemas = spec["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas object");
+    check_openapi_refs(&spec, schemas);
+
+    // 3. Validate live response from GET /v1/keys/capability-public-key matches OpenAPI schema.
+    let srv = KeyDistTestServer::spawn(false).await;
+    let resp: Value = srv
+        .client
+        .get(srv.url("/v1/keys/capability-public-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let required_fields = schemas["CapabilityPublicKeyResponse"]["required"]
+        .as_array()
+        .unwrap();
+    for req in required_fields {
+        let field = req.as_str().unwrap();
+        assert!(
+            resp.get(field).is_some(),
+            "live response missing OpenAPI required field `{field}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn validation_expired_exchange_session_and_recipient_device_isolation() {
+    let srv = KeyDistTestServer::spawn(false).await;
+    let admin = srv
+        .provision_actor("admin_edge@veil.test", "AdminEdgePass!2026", true)
+        .await;
+    let alice = srv
+        .provision_actor("alice_edge@veil.test", "AliceEdgePass!2026", false)
+        .await;
+    let bob = srv
+        .provision_actor("bob_edge@veil.test", "BobEdgePass!2026", false)
+        .await;
+
+    let alice_kp1 = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let alice_kp2 = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let bob_kp_active = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let bob_kp_revoked = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+
+    srv.enroll_device(&alice, "dev_a1", &alice_kp1).await;
+    srv.enroll_device(&alice, "dev_a2", &alice_kp2).await;
+    srv.enroll_device(&bob, "dev_b_active", &bob_kp_active)
+        .await;
+    srv.enroll_device(&bob, "dev_b_revoked", &bob_kp_revoked)
+        .await;
+
+    // Revoke Bob's second device.
+    let rev_dev = srv
+        .client
+        .post(srv.url("/v1/devices/dev_b_revoked/revoke"))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_dev.status(), StatusCode::OK);
+
+    srv.assign_role(&admin, "ws_edge", &alice.user_id, "admin")
+        .await;
+    srv.assign_role(&admin, "ws_edge", &bob.user_id, "viewer")
+        .await;
+
+    // Unauthorized Viewer cannot enumerate Alice's device public keys for sharing.
+    let unauth_pks = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_edge",
+            alice.user_id
+        )))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_pks.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        unauth_pks.json::<Value>().await.unwrap()["error"]["code"],
+        "ROLE_INSUFFICIENT"
+    );
+
+    // Non-admin without workspace_id cannot query another user's public keys.
+    let missing_ws_pks = srv
+        .client
+        .get(srv.url(&format!("/v1/users/{}/devices/public-keys", alice.user_id)))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_ws_pks.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        missing_ws_pks.json::<Value>().await.unwrap()["error"]["code"],
+        "WORKSPACE_ID_REQUIRED"
+    );
+
+    // Authorized sharer sees ONLY Bob's active device (never dev_b_revoked).
+    let active_only: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_edge",
+            bob.user_id
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_devs = active_only["devices"].as_array().unwrap();
+    assert_eq!(bob_devs.len(), 1);
+    assert_eq!(bob_devs[0]["device_id"], "dev_b_active");
+
+    // Reject malformed envelope inputs (key_version=0, empty ciphertext, bad wrap_algorithm).
+    let dek = SecretBuffer::with_policy([0x55u8; 32], MemoryLockPolicy::NoLock).unwrap();
+    let (mut bad_env, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_a1",
+        alice_kp1.public_key(),
+        &dek,
+        1,
+        b"ws_edge:res_edge:dev_a1:v1",
+    );
+    bad_env["wrapped_key_ciphertext_b64"] = json!("");
+    let bad_ct_resp = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_edge/resources/res_edge/envelopes"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_edge_v1",
+            "key_version": 1,
+            "envelopes": [bad_env]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ct_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_ct_resp.json::<Value>().await.unwrap()["error"]["code"],
+        "INVALID_WRAPPED_ENVELOPE"
+    );
+
+    let (valid_a1, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_a1",
+        alice_kp1.public_key(),
+        &dek,
+        1,
+        b"ws_edge:res_edge:dev_a1:v1",
+    );
+    let (valid_a2, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_a2",
+        alice_kp2.public_key(),
+        &dek,
+        1,
+        b"ws_edge:res_edge:dev_a2:v1",
+    );
+    let bad_ver = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_edge/resources/res_edge/envelopes"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_edge_v1",
+            "key_version": 0,
+            "envelopes": [valid_a1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ver.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_ver.json::<Value>().await.unwrap()["error"]["code"],
+        "INVALID_KEY_VERSION"
+    );
+
+    // Create resource with envelopes for BOTH of Alice's active devices.
+    let create_ok = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_edge/resources/res_edge/envelopes"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_edge_v1",
+            "key_version": 1,
+            "envelopes": [valid_a1, valid_a2]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_ok.status(), StatusCode::CREATED);
+
+    // Retrieving for dev_a1 returns ONLY dev_a1's envelope (never dev_a2).
+    let dev_a1_get: Value = srv
+        .client
+        .get(srv.url("/v1/keys/envelopes/res_edge?workspace_id=ws_edge&device_id=dev_a1"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let envs = dev_a1_get["envelopes"].as_array().unwrap();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(envs[0]["recipient_device_id"], "dev_a1");
+
+    // Sharing to Bob's revoked device MUST fail with 409 DEVICE_KEY_REVOKED.
+    let (revoked_bob_env, _) = build_real_wrapped_envelope_json(
+        &bob.user_id,
+        "dev_b_revoked",
+        bob_kp_revoked.public_key(),
+        &dek,
+        1,
+        b"ws_edge:res_edge:dev_b_revoked:v1",
+    );
+    let share_revoked = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_edge/resources/res_edge/share"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({ "envelopes": [revoked_bob_env] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_revoked.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        share_revoked.json::<Value>().await.unwrap()["error"]["code"],
+        "DEVICE_KEY_REVOKED"
+    );
+
+    // Sharing with mismatched recipient_user_id vs device owner MUST fail with 409 DEVICE_OWNERSHIP_MISMATCH.
+    let (mismatched_env, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_b_active",
+        bob_kp_active.public_key(),
+        &dek,
+        1,
+        b"ws_edge:res_edge:dev_b_active:v1",
+    );
+    let share_mismatch = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_edge/resources/res_edge/share"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({ "envelopes": [mismatched_env] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_mismatch.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        share_mismatch.json::<Value>().await.unwrap()["error"]["code"],
+        "DEVICE_OWNERSHIP_MISMATCH"
+    );
+
+    // Expired ephemeral exchange session MUST fail with 403 EXCHANGE_SESSION_EXPIRED and zero envelopes.
+    let exch: Value = srv
+        .client
+        .post(srv.url("/v1/keys/exchange/session"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": "ws_edge",
+            "resource_id": "res_edge",
+            "device_id": "dev_a1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    srv.clock.advance_secs(65);
+    let expired_retrieve = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": "ws_edge",
+            "resource_id": "res_edge",
+            "device_id": "dev_a1",
+            "exchange_session_id": exch["exchange_session_id"],
+            "retrieval_nonce": exch["retrieval_nonce"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_retrieve.status(), StatusCode::FORBIDDEN);
+    let expired_body: Value = expired_retrieve.json().await.unwrap();
+    assert_eq!(expired_body["error"]["code"], "EXCHANGE_SESSION_EXPIRED");
+    assert!(expired_body.get("envelopes").is_none());
+}

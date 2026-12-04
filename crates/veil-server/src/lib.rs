@@ -9,6 +9,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod capability;
 pub mod config;
 pub mod error;
 pub mod health;
@@ -27,16 +28,23 @@ pub use auth::{
     AccountRole, AccountStatus, AccountSummary, AuthService, CredentialRotationResult,
     IssuedSession, SessionClaims,
 };
+pub use capability::{
+    CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_SIGNATURE_ALGORITHM, CapabilityClaimInput,
+    CapabilityClaims, CapabilityPublicKeyResponse, CapabilitySigner, CapabilityVerifyingKey,
+    EphemeralExchangeSession, ExchangeSessionBinding, ExchangeSessionManager,
+    SignedCapabilityClaim,
+};
 pub use config::{Argon2Config, ServerConfig, TlsConfig};
 pub use error::{ErrorBody, ErrorEnvelope, ServerError};
 pub use health::HealthStatus;
-pub use http::{AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router};
+pub use http::{API_ROUTES, AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router};
 pub use keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
     DeviceTrustPosture, KeyRotationResult, OpaqueResourceRecord, RegisteredDeviceKey,
     UserKeyRevocationResult, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
-    decode_and_validate_x25519_b64, public_key_fingerprint_hex, validate_classification_tags,
-    validate_device_record, validate_wrapped_envelope, validate_x25519_public_key,
+    decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_wrap_algorithm_input,
+    public_key_fingerprint_hex, validate_classification_tags, validate_device_record,
+    validate_wrapped_envelope, validate_x25519_public_key,
 };
 pub use policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
