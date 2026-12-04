@@ -9,6 +9,7 @@
 
 pub mod backend;
 pub mod error;
+pub mod gdrive;
 pub mod mock;
 pub mod nextcloud;
 pub mod onedrive;
@@ -22,6 +23,14 @@ pub use backend::{
     VersionToken, WorkspaceId, WriteCondition,
 };
 pub use error::StorageError;
+pub use gdrive::{
+    DEFAULT_INITIAL_BACKOFF, DEFAULT_LIST_PAGE_SIZE, DEFAULT_MAX_BACKOFF,
+    DEFAULT_MAX_RATE_LIMIT_RETRIES, DEFAULT_REQUEST_TIMEOUT, DEFAULT_UPLOAD_CHUNK_SIZE,
+    DEFAULT_WATCH_POLL_INTERVAL, GOOGLE_DRIVE_API_BASE_URL, GOOGLE_DRIVE_FOLDER_MIME_TYPE,
+    GOOGLE_DRIVE_RESUMABLE_CHUNK_GRANULARITY, GOOGLE_DRIVE_UPLOAD_BASE_URL,
+    GOOGLE_DRIVE_VEIL_ROOT_FOLDER, GoogleDriveConfig, GoogleDriveRoot, GoogleDriveStorageBackend,
+    StaticTokenProvider, TokenProvider as GoogleDriveTokenProvider,
+};
 pub use mock::{
     DEFAULT_CLOCK_STEP_MS, DEFAULT_EPOCH_MS, DEFAULT_EVENT_CAPACITY, InMemoryBlobStore, MockConfig,
 };
