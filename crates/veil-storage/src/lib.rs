@@ -11,6 +11,7 @@ pub mod backend;
 pub mod error;
 pub mod mock;
 pub mod nextcloud;
+pub mod onedrive;
 pub mod stream;
 pub mod sync;
 
@@ -27,6 +28,17 @@ pub use nextcloud::{
     DEFAULT_READ_CHUNK_SIZE, DEFAULT_WATCH_INTERVAL, NEXTCLOUD_CONFLICT_MARKER,
     NEXTCLOUD_VEIL_ROOT_DIR, NEXTCLOUD_VFS_SUFFIX, NextcloudSyncBackend, NextcloudSyncConfig,
     NextcloudWebDavConfig, NextcloudWebDavHook, parse_nextcloud_conflict_filename,
+};
+pub use onedrive::{
+    BearerToken, BearerTokenProvider, DEFAULT_ONEDRIVE_DELTA_INTERVAL,
+    DEFAULT_ONEDRIVE_INITIAL_BACKOFF, DEFAULT_ONEDRIVE_MAX_BACKOFF,
+    DEFAULT_ONEDRIVE_MAX_RATE_LIMIT_RETRIES, DEFAULT_ONEDRIVE_REQUEST_TIMEOUT,
+    DEFAULT_ONEDRIVE_UPLOAD_CHUNK_SIZE, MAX_GRAPH_PAGINATION_PAGES, ONEDRIVE_CONFLICT_MARKER,
+    ONEDRIVE_GRAPH_BASE_URL, ONEDRIVE_MAX_UPLOAD_CHUNK_BYTES, ONEDRIVE_SIMPLE_UPLOAD_LIMIT_BYTES,
+    ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT, ONEDRIVE_VEIL_ROOT_PATH, OneDriveConfig, OneDriveDriveTarget,
+    OneDriveLocalFolder, OneDriveLocalFolderKind, OneDriveStorageBackend,
+    StaticBearerTokenProvider, TokenProvider, detect_local_onedrive_sync_folders,
+    detect_local_onedrive_sync_folders_with_env, parse_onedrive_conflict_filename,
 };
 pub use stream::{AsyncByteStream, BLOB_CONTENT_TYPE, BlobStream, BoxFuture};
 pub use sync::{AsyncSyncEventStream, ConflictDetail, SyncEvent, SyncEventStream, SyncState};
