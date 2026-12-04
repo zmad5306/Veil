@@ -26,9 +26,9 @@ use tokio::net::TcpListener;
 
 use veil_storage::{
     BLOB_CONTENT_TYPE, BearerToken, BearerTokenProvider, BlobAddress, BlobId, BlobStream,
-    BoxFuture, OneDriveConfig, OneDriveDriveTarget, OneDriveStorageBackend,
-    StaticBearerTokenProvider, StorageBackend, StorageError, VersionToken, WorkspaceId,
-    WriteCondition,
+    BoxFuture, ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT, OneDriveConfig, OneDriveDriveTarget,
+    OneDriveStorageBackend, StaticBearerTokenProvider, StorageBackend, StorageError, VersionToken,
+    WorkspaceId, WriteCondition,
 };
 
 // ============================================================================
@@ -86,6 +86,8 @@ struct InjectedFault {
     status: StatusCode,
     retry_after: Option<String>,
     path_contains: Option<String>,
+    body_override: Option<String>,
+    location: Option<String>,
 }
 
 struct MockGraphState {
@@ -101,6 +103,8 @@ struct MockGraphState {
     next_delta_token_num: u64,
     page_size: usize,
     use_download_url: bool,
+    redirect_content_downloads: bool,
+    cyclic_children_next_link: bool,
     faults: VecDeque<InjectedFault>,
     requests: Vec<RecordedRequest>,
 }
@@ -120,6 +124,8 @@ impl MockGraphState {
             next_delta_token_num: 1,
             page_size: 100,
             use_download_url: false,
+            redirect_content_downloads: false,
+            cyclic_children_next_link: false,
             faults: VecDeque::new(),
             requests: Vec::new(),
         }
@@ -215,6 +221,14 @@ impl MockGraphState {
         Some(removed)
     }
 
+    /// Removes a blob silently without emitting a delta tombstone (modeling deletion
+    /// during a `410 Gone` gap where full resync returns only currently live items).
+    fn delete_blob_silently(&mut self, workspace_id: &str, name: &str) {
+        let _ = self
+            .blobs
+            .remove(&(workspace_id.to_owned(), name.to_owned()));
+    }
+
     fn blob_to_json(&self, blob: &MockBlob, include_download_url: bool) -> Value {
         let mut obj = json!({
             "id": blob.item_id,
@@ -286,6 +300,25 @@ impl MockGraphServer {
             status,
             retry_after: retry_after.map(str::to_owned),
             path_contains: path_contains.map(str::to_owned),
+            body_override: None,
+            location: None,
+        });
+    }
+
+    fn push_raw_fault(
+        &self,
+        status: StatusCode,
+        body: &str,
+        location: Option<&str>,
+        path_contains: Option<&str>,
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        guard.faults.push_back(InjectedFault {
+            status,
+            retry_after: None,
+            path_contains: path_contains.map(str::to_owned),
+            body_override: Some(body.to_owned()),
+            location: location.map(str::to_owned),
         });
     }
 
@@ -299,6 +332,14 @@ impl MockGraphServer {
 
     fn set_use_download_url(&self, enabled: bool) {
         self.state.lock().unwrap().use_download_url = enabled;
+    }
+
+    fn set_redirect_content_downloads(&self, enabled: bool) {
+        self.state.lock().unwrap().redirect_content_downloads = enabled;
+    }
+
+    fn set_cyclic_children_next_link(&self, enabled: bool) {
+        self.state.lock().unwrap().cyclic_children_next_link = enabled;
     }
 
     fn inject_remote_blob(&self, ws: &str, name: &str, bytes: &[u8]) -> MockBlob {
@@ -316,6 +357,10 @@ impl MockGraphServer {
             .delete_blob_entry(ws, name, omit_name_in_delta);
     }
 
+    fn delete_blob_silently(&self, ws: &str, name: &str) {
+        self.state.lock().unwrap().delete_blob_silently(ws, name);
+    }
+
     fn recorded_requests(&self) -> Vec<RecordedRequest> {
         self.state.lock().unwrap().requests.clone()
     }
@@ -326,15 +371,24 @@ impl MockGraphServer {
 }
 
 fn fault_response(fault: &InjectedFault) -> Response {
-    let mut resp = (
-        fault.status,
-        Json(json!({ "error": { "code": "injectedFault" } })),
-    )
-        .into_response();
+    let mut resp = if let Some(ref body) = fault.body_override {
+        (fault.status, body.clone()).into_response()
+    } else {
+        (
+            fault.status,
+            Json(json!({ "error": { "code": "injectedFault" } })),
+        )
+            .into_response()
+    };
     if let Some(ref ra) = fault.retry_after
         && let Ok(val) = HeaderValue::from_str(ra)
     {
         resp.headers_mut().insert("retry-after", val);
+    }
+    if let Some(ref loc) = fault.location
+        && let Ok(val) = HeaderValue::from_str(loc)
+    {
+        resp.headers_mut().insert("location", val);
     }
     resp
 }
@@ -427,6 +481,14 @@ async fn handle_upload_chunk(
     };
     if end - start + 1 != body.len() {
         return (StatusCode::BAD_REQUEST, "Content-Range length mismatch").into_response();
+    }
+    // Enforce Microsoft Graph 320 KiB alignment on non-final fragments.
+    if end + 1 < total && body.len() % ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT != 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "non-final upload chunk must be a multiple of 320 KiB",
+        )
+            .into_response();
     }
 
     let Some(session) = guard.sessions.get_mut(&session_id) else {
@@ -528,12 +590,10 @@ async fn handle_graph_fallback(
     }
 
     let path = uri.path();
-    // Match `/v1.0/me/drive/root:/<inner>` or `/v1.0/drives/<id>/root:/<inner>`
     let Some((_, after_colon)) = path.split_once(":/") else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    // Split optional action suffix `:/content`, `:/createUploadSession`, `:/children`, `:/delta`
     let (item_path, action) = match after_colon.split_once(":/") {
         Some((p, act)) => (p, Some(act)),
         None => (after_colon, None),
@@ -560,6 +620,16 @@ async fn handle_graph_fallback(
         (Method::GET, Some("content"), ["Veil", ws, blob_id]) => {
             match guard.blobs.get(&((*ws).to_owned(), (*blob_id).to_owned())) {
                 Some(blob) => {
+                    if guard.redirect_content_downloads {
+                        let dl = format!(
+                            "{}/download/{}/{}?tempauth=redirect-download-secret",
+                            guard.base_url, blob.workspace_id, blob.name
+                        );
+                        let mut resp = StatusCode::FOUND.into_response();
+                        resp.headers_mut()
+                            .insert("location", HeaderValue::from_str(&dl).unwrap());
+                        return resp;
+                    }
                     let mut resp = (StatusCode::OK, blob.bytes.clone()).into_response();
                     resp.headers_mut()
                         .insert("content-type", HeaderValue::from_static(BLOB_CONTENT_TYPE));
@@ -708,6 +778,21 @@ fn handle_list_children(
     ws: &str,
     query: &BTreeMap<String, String>,
 ) -> Response {
+    if guard.cyclic_children_next_link {
+        let cyclic_link = format!(
+            "{}/me/drive/root:/Veil/{ws}:/children?$skiptoken=loop",
+            guard.base_url
+        );
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "value": [],
+                "@odata.nextLink": cyclic_link
+            })),
+        )
+            .into_response();
+    }
+
     let mut items: Vec<Value> = guard
         .blobs
         .iter()
@@ -754,31 +839,74 @@ fn handle_delta(
     ws: &str,
     query: &BTreeMap<String, String>,
 ) -> Response {
-    let log_len = guard.delta_logs.get(ws).map_or(0, Vec::len);
-    let start_offset = if let Some(tok) = query.get("token") {
-        match guard.delta_tokens.get(tok) {
-            Some((tok_ws, idx)) if tok_ws == ws => *idx,
-            _ => {
-                return (
-                    StatusCode::GONE,
-                    Json(json!({ "error": { "code": "resyncRequired" } })),
-                )
-                    .into_response();
-            }
+    // Full snapshot query (no `token` and no `$skiptoken` after a resync): return currently
+    // existing live blobs (matching real Microsoft Graph full `/delta` semantics where
+    // previously deleted items do NOT appear as tombstones in a fresh snapshot).
+    if let Some(tok) = query.get("token") {
+        let Some((tok_ws, start_offset)) = guard.delta_tokens.get(tok).cloned() else {
+            return (
+                StatusCode::GONE,
+                Json(json!({ "error": { "code": "resyncRequired" } })),
+            )
+                .into_response();
+        };
+        if tok_ws != ws {
+            return StatusCode::GONE.into_response();
         }
-    } else if let Some(skip) = query.get("$skiptoken") {
-        skip.parse::<usize>().unwrap_or(0)
+        return build_incremental_delta_page(guard, ws, start_offset);
+    }
+
+    // Initial or full-resync snapshot: emit currently live blobs paginated by `$skiptoken`.
+    let live_items: Vec<Value> = guard
+        .blobs
+        .iter()
+        .filter(|((w, _), _)| w == ws)
+        .map(|(_, blob)| guard.blob_to_json(blob, false))
+        .collect();
+    let offset: usize = query
+        .get("$skiptoken")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let end = (offset + guard.page_size).min(live_items.len());
+    let slice = if offset < live_items.len() {
+        live_items[offset..end].to_vec()
     } else {
-        0
+        Vec::new()
     };
 
-    let end = (start_offset + guard.page_size).min(log_len);
+    let mut resp = json!({ "value": slice });
+    if end < live_items.len() {
+        resp["@odata.nextLink"] = Value::String(format!(
+            "{}/me/drive/root:/Veil/{ws}:/delta?$skiptoken={end}",
+            guard.base_url
+        ));
+    } else {
+        let log_len = guard.delta_logs.get(ws).map_or(0, Vec::len);
+        let token_id = format!("dtok_{}", guard.next_delta_token_num);
+        guard.next_delta_token_num += 1;
+        guard
+            .delta_tokens
+            .insert(token_id.clone(), (ws.to_owned(), log_len));
+        resp["@odata.deltaLink"] = Value::String(format!(
+            "{}/me/drive/root:/Veil/{ws}:/delta?token={token_id}",
+            guard.base_url
+        ));
+    }
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+fn build_incremental_delta_page(
+    guard: &mut MockGraphState,
+    ws: &str,
+    start_offset: usize,
+) -> Response {
+    let log_len = guard.delta_logs.get(ws).map_or(0, Vec::len);
     let entries: Vec<Value> = guard
         .delta_logs
         .get(ws)
         .map(|log| {
             if start_offset < log.len() {
-                log[start_offset..end]
+                log[start_offset..]
                     .iter()
                     .map(|entry| match entry {
                         DeltaLogEntry::Upsert {
@@ -813,25 +941,20 @@ fn handle_delta(
         })
         .unwrap_or_default();
 
-    let mut resp = json!({ "value": entries });
-    if end < log_len {
-        resp["@odata.nextLink"] = Value::String(format!(
-            "{}/me/drive/root:/Veil/{ws}:/delta?$skiptoken={end}",
-            guard.base_url
-        ));
-    } else {
-        let token_id = format!("dtok_{}", guard.next_delta_token_num);
-        guard.next_delta_token_num += 1;
-        guard
-            .delta_tokens
-            .insert(token_id.clone(), (ws.to_owned(), log_len));
-        resp["@odata.deltaLink"] = Value::String(format!(
-            "{}/me/drive/root:/Veil/{ws}:/delta?token={token_id}",
-            guard.base_url
-        ));
-    }
+    let token_id = format!("dtok_{}", guard.next_delta_token_num);
+    guard.next_delta_token_num += 1;
+    guard
+        .delta_tokens
+        .insert(token_id.clone(), (ws.to_owned(), log_len));
 
-    (StatusCode::OK, Json(resp)).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({
+            "value": entries,
+            "@odata.deltaLink": format!("{}/me/drive/root:/Veil/{ws}:/delta?token={token_id}", guard.base_url)
+        })),
+    )
+        .into_response()
 }
 
 // ============================================================================
@@ -872,22 +995,26 @@ impl BearerTokenProvider for RefreshingTestTokenProvider {
     }
 }
 
+fn mock_config(server: &MockGraphServer, auto_poll_delta: bool) -> OneDriveConfig {
+    OneDriveConfig::new()
+        .with_graph_base_url(&server.base_url)
+        .with_allow_insecure_http(true)
+        .with_drive_target(OneDriveDriveTarget::Me)
+        .with_root_path("/Veil")
+        .with_auto_poll_delta(auto_poll_delta)
+        .with_delta_poll_interval(Duration::from_millis(20))
+        .with_backoff(Duration::from_millis(10), Duration::from_millis(80))
+}
+
 fn build_backend(
     server: &MockGraphServer,
     token: &str,
     auto_poll_delta: bool,
 ) -> OneDriveStorageBackend {
-    let config = OneDriveConfig::new()
-        .with_graph_base_url(&server.base_url)
-        .with_drive_target(OneDriveDriveTarget::Me)
-        .with_root_path("/Veil")
-        .with_auto_poll_delta(auto_poll_delta)
-        .with_delta_poll_interval(Duration::from_millis(20))
-        .with_backoff(Duration::from_millis(10), Duration::from_millis(80));
     let provider = Arc::new(StaticBearerTokenProvider::new(
         BearerToken::new(token).unwrap(),
     ));
-    OneDriveStorageBackend::new(config, provider).unwrap()
+    OneDriveStorageBackend::new(mock_config(server, auto_poll_delta), provider).unwrap()
 }
 
 // ============================================================================
@@ -904,7 +1031,6 @@ async fn onedrive_enforces_mounted_workspace_isolation_and_zero_network_for_unmo
     let addr_a = BlobAddress::new(ws_a.clone(), BlobId::new("blob_a1").unwrap());
     let addr_b = BlobAddress::new(ws_b.clone(), BlobId::new("blob_b1").unwrap());
 
-    // Every operation on an unmounted workspace must fail locally before any HTTP call.
     assert!(
         backend
             .get_blob(&addr_a)
@@ -963,7 +1089,6 @@ async fn onedrive_enforces_mounted_workspace_isolation_and_zero_network_for_unmo
         "unmounted workspace calls must never touch the network"
     );
 
-    // Mount ws_a and ws_b (idempotent mount).
     backend.mount_workspace(&ws_a).await.unwrap();
     backend.mount_workspace(&ws_a).await.unwrap();
     backend.mount_workspace(&ws_b).await.unwrap();
@@ -992,7 +1117,6 @@ async fn onedrive_enforces_mounted_workspace_isolation_and_zero_network_for_unmo
         .await
         .unwrap();
 
-    // Workspace listings are strictly isolated.
     let list_a = backend.list_blobs(&ws_a).await.unwrap();
     let list_b = backend.list_blobs(&ws_b).await.unwrap();
     assert_eq!(list_a.len(), 1);
@@ -1000,7 +1124,6 @@ async fn onedrive_enforces_mounted_workspace_isolation_and_zero_network_for_unmo
     assert_eq!(list_b.len(), 1);
     assert_eq!(list_b[0].id, addr_b.blob_id);
 
-    // Drain Syncing + Synced from watcher_a, then unmount ws_a.
     assert!(
         watcher_a
             .next_event()
@@ -1034,7 +1157,6 @@ async fn onedrive_enforces_mounted_workspace_isolation_and_zero_network_for_unmo
             .is_workspace_not_mounted()
     );
 
-    // ws_b remains unaffected; re-mounting ws_a recovers persisted remote blobs.
     let (bytes_b, _) = backend
         .get_blob(&addr_b)
         .await
@@ -1065,10 +1187,8 @@ async fn onedrive_simple_upload_get_head_list_pagination_and_delete() {
     let ws = WorkspaceId::new("ws_simple_01").unwrap();
     backend.mount_workspace(&ws).await.unwrap();
 
-    // Empty workspace returns empty list without error.
     assert!(backend.list_blobs(&ws).await.unwrap().is_empty());
 
-    // Upload 5 opaque blobs including a 0-byte empty blob.
     let payloads: Vec<(&str, Vec<u8>)> = vec![
         ("blob_05", b"fifth-ciphertext".to_vec()),
         ("blob_01", b"".to_vec()),
@@ -1093,8 +1213,6 @@ async fn onedrive_simple_upload_get_head_list_pagination_and_delete() {
         versions.insert((*name).to_owned(), meta.version);
     }
 
-    // `list_blobs` paginates across `@odata.nextLink`, returns deterministic ascending order,
-    // and ignores non-file folder items.
     let listed = backend.list_blobs(&ws).await.unwrap();
     let listed_ids: Vec<&str> = listed.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
@@ -1102,7 +1220,6 @@ async fn onedrive_simple_upload_get_head_list_pagination_and_delete() {
         vec!["blob_01", "blob_02", "blob_03", "blob_04", "blob_05"]
     );
 
-    // `head_blob` + `get_blob` via `@microsoft.graph.downloadUrl`.
     let addr3 = BlobAddress::new(ws.clone(), BlobId::new("blob_03").unwrap());
     let head3 = backend.head_blob(&addr3).await.unwrap().unwrap();
     assert_eq!(head3.version, versions["blob_03"]);
@@ -1118,7 +1235,7 @@ async fn onedrive_simple_upload_get_head_list_pagination_and_delete() {
     assert_eq!(fetched3, b"third-ciphertext-payload");
     assert_eq!(meta3.version, versions["blob_03"]);
 
-    // Also test direct `:/content` download path when `@microsoft.graph.downloadUrl` is omitted.
+    // Direct `:/content` download path when `@microsoft.graph.downloadUrl` is omitted.
     server.set_use_download_url(false);
     let addr1 = BlobAddress::new(ws.clone(), BlobId::new("blob_01").unwrap());
     let (fetched1, _) = backend
@@ -1130,7 +1247,6 @@ async fn onedrive_simple_upload_get_head_list_pagination_and_delete() {
         .unwrap();
     assert!(fetched1.is_empty());
 
-    // Delete with matching ETag `If-Match`.
     backend
         .delete_blob(&addr3, Some(&versions["blob_03"]))
         .await
@@ -1147,13 +1263,11 @@ async fn onedrive_simple_upload_get_head_list_pagination_and_delete() {
 }
 
 #[tokio::test]
-async fn onedrive_chunked_upload_session_and_atomic_abort() {
+async fn onedrive_chunked_upload_session_spills_to_disk_and_aborts_atomically() {
     let server = MockGraphServer::start("tok_chunked").await;
-    let config = OneDriveConfig::new()
-        .with_graph_base_url(&server.base_url)
+    let config = mock_config(&server, false)
         .with_simple_upload_limit(64)
-        .with_upload_chunk_size(50)
-        .with_auto_poll_delta(false)
+        .with_upload_chunk_size(ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT)
         .with_max_rate_limit_retries(0);
     let backend = OneDriveStorageBackend::new(
         config,
@@ -1167,19 +1281,21 @@ async fn onedrive_chunked_upload_session_and_atomic_abort() {
     let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_large_01").unwrap());
     backend.mount_workspace(&ws).await.unwrap();
 
-    // 175-byte opaque blob exceeds 64-byte simple limit -> 4 chunks of 50, 50, 50, 25 bytes.
-    let large_payload: Vec<u8> = (0_u8..175)
-        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+    // 700 KiB opaque payload (exceeds 64-byte simple limit) -> 3 Graph-aligned 320 KiB fragments:
+    // bytes 0-327679/716800, bytes 327680-655359/716800, bytes 655360-716799/716800.
+    let total_size: usize = 700 * 1024;
+    let large_payload: Vec<u8> = (0..total_size)
+        .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
         .collect();
     let meta = backend
         .put_blob_atomic(
             &addr,
-            BlobStream::from_bytes_chunked(&large_payload, 30),
+            BlobStream::from_bytes_chunked(&large_payload, 65_536),
             WriteCondition::IfNotExists,
         )
         .await
         .unwrap();
-    assert_eq!(meta.size_bytes, 175);
+    assert_eq!(meta.size_bytes, total_size as u64);
 
     let (downloaded, dl_meta) = backend
         .get_blob(&addr)
@@ -1191,7 +1307,6 @@ async fn onedrive_chunked_upload_session_and_atomic_abort() {
     assert_eq!(downloaded, large_payload);
     assert_eq!(dl_meta.version, meta.version);
 
-    // Verify exact upload session protocol wire requests.
     let reqs = server.recorded_requests();
     assert!(reqs.iter().any(|r| {
         r.method == "POST"
@@ -1202,7 +1317,7 @@ async fn onedrive_chunked_upload_session_and_atomic_abort() {
         .iter()
         .filter(|r| r.method == "PUT" && r.path.starts_with("/v1.0/upload-session/"))
         .collect();
-    assert_eq!(chunk_puts.len(), 4);
+    assert_eq!(chunk_puts.len(), 3);
     let ranges: Vec<&str> = chunk_puts
         .iter()
         .map(|r| r.headers["content-range"].as_str())
@@ -1210,10 +1325,9 @@ async fn onedrive_chunked_upload_session_and_atomic_abort() {
     assert_eq!(
         ranges,
         vec![
-            "bytes 0-49/175",
-            "bytes 50-99/175",
-            "bytes 100-149/175",
-            "bytes 150-174/175"
+            "bytes 0-327679/716800",
+            "bytes 327680-655359/716800",
+            "bytes 655360-716799/716800"
         ]
     );
     for put_req in &chunk_puts {
@@ -1224,7 +1338,7 @@ async fn onedrive_chunked_upload_session_and_atomic_abort() {
     // Mid-stream read error aborts BEFORE creating any upload session; existing blob stays intact.
     let req_count_before = server.recorded_requests().len();
     let failing_stream = BlobStream::from_fallible_chunks([
-        Ok(vec![0xAA; 40]),
+        Ok(vec![0xAA; 128]),
         Err(StorageError::StreamError("simulated pipe break".to_owned())),
     ]);
     let stream_err = backend
@@ -1238,13 +1352,13 @@ async fn onedrive_chunked_upload_session_and_atomic_abort() {
         "mid-stream failure must not initiate an upload session"
     );
 
-    // Server error during chunk 2 cancels the upload session via DELETE and preserves existing blob.
+    // Server error during chunk upload cancels the upload session via DELETE and preserves blob.
     server.push_fault(
         StatusCode::INTERNAL_SERVER_ERROR,
         None,
         Some("/upload-session/"),
     );
-    let replacement = vec![0xBB; 120];
+    let replacement = vec![0xBB; ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT + 128];
     let err = backend
         .put_blob_atomic(
             &addr,
@@ -1260,7 +1374,6 @@ async fn onedrive_chunked_upload_session_and_atomic_abort() {
         "failed upload session must be explicitly cancelled via DELETE"
     );
 
-    // Original blob remains completely uncorrupted.
     let (still_original, _) = backend
         .get_blob(&addr)
         .await
@@ -1274,11 +1387,9 @@ async fn onedrive_chunked_upload_session_and_atomic_abort() {
 #[tokio::test]
 async fn onedrive_optimistic_concurrency_if_match_and_if_none_match_conflicts() {
     let server = MockGraphServer::start("tok_conflicts").await;
-    let config = OneDriveConfig::new()
-        .with_graph_base_url(&server.base_url)
+    let config = mock_config(&server, false)
         .with_simple_upload_limit(32)
-        .with_upload_chunk_size(25)
-        .with_auto_poll_delta(false);
+        .with_upload_chunk_size(ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT);
     let backend = OneDriveStorageBackend::new(
         config,
         Arc::new(StaticBearerTokenProvider::new(
@@ -1330,7 +1441,7 @@ async fn onedrive_optimistic_concurrency_if_match_and_if_none_match_conflicts() 
         .put_blob_atomic(
             &addr,
             BlobStream::from_bytes(b"bad".to_vec()),
-            WriteCondition::IfMatch(stale.clone()),
+            WriteCondition::IfMatch(stale),
         )
         .await
         .unwrap_err();
@@ -1357,8 +1468,9 @@ async fn onedrive_optimistic_concurrency_if_match_and_if_none_match_conflicts() 
     let _ = events.next_event().await; // Syncing
     let _ = events.next_event().await; // Synced(v2)
 
-    // 3. Large upload session respects IfNotExists (`conflictBehavior: fail`) and IfMatch.
-    let large_v3 = vec![0xCC; 60];
+    // 3. Large upload session: IfNotExists conflicts; stale IfMatch fails fast in preflight
+    //    WITHOUT calling createUploadSession!
+    let large_v3 = vec![0xCC; 128];
     let sess_dup = backend
         .put_blob_atomic(
             &addr,
@@ -1378,6 +1490,11 @@ async fn onedrive_optimistic_concurrency_if_match_and_if_none_match_conflicts() 
             .is_conflict()
     );
 
+    let session_posts_before = server
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.path.ends_with(":/createUploadSession"))
+        .count();
     let sess_stale = backend
         .put_blob_atomic(
             &addr,
@@ -1395,6 +1512,15 @@ async fn onedrive_optimistic_concurrency_if_match_and_if_none_match_conflicts() 
             .unwrap()
             .state
             .is_conflict()
+    );
+    let session_posts_after = server
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.path.ends_with(":/createUploadSession"))
+        .count();
+    assert_eq!(
+        session_posts_after, session_posts_before,
+        "stale IfMatch on large upload must fail fast in preflight without creating an upload session"
     );
 
     let m3 = backend
@@ -1450,11 +1576,8 @@ async fn onedrive_401_automatic_single_refresh_retry_and_token_redaction() {
         expired_secret,
         fresh_secret,
     ));
-    let config = OneDriveConfig::new()
-        .with_graph_base_url(&server.base_url)
-        .with_auto_poll_delta(false);
     let backend = OneDriveStorageBackend::new(
-        config,
+        mock_config(&server, false),
         Arc::clone(&provider) as Arc<dyn BearerTokenProvider>,
     )
     .unwrap();
@@ -1463,7 +1586,6 @@ async fn onedrive_401_automatic_single_refresh_retry_and_token_redaction() {
     let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_auth_01").unwrap());
     backend.mount_workspace(&ws).await.unwrap();
 
-    // First attempt sends expired token -> 401 -> automatic refresh_token() -> single retry succeeds!
     let meta = backend
         .put_blob_atomic(
             &addr,
@@ -1475,7 +1597,6 @@ async fn onedrive_401_automatic_single_refresh_retry_and_token_redaction() {
     assert_eq!(meta.size_bytes, 7);
     assert_eq!(provider.refresh_count(), 1);
 
-    // Now invalidate even the refreshed token on the server to verify single-retry cap (no loop).
     server.set_valid_token("completely_different_server_token");
     let err = backend.head_blob(&addr).await.unwrap_err();
     assert!(matches!(err, StorageError::BackendUnavailable(_)));
@@ -1485,7 +1606,6 @@ async fn onedrive_401_automatic_single_refresh_retry_and_token_redaction() {
         "401 handler must refresh at most once per request"
     );
 
-    // Verify neither token secret ever appears in Debug output or error messages.
     let err_str = err.to_string();
     let debug_str = format!("{backend:?}");
     for secret in [expired_secret, fresh_secret] {
@@ -1498,9 +1618,7 @@ async fn onedrive_401_automatic_single_refresh_retry_and_token_redaction() {
 #[tokio::test]
 async fn onedrive_429_retry_after_and_503_offline_recovery() {
     let server = MockGraphServer::start("tok_throttle").await;
-    let config = OneDriveConfig::new()
-        .with_graph_base_url(&server.base_url)
-        .with_auto_poll_delta(false)
+    let config = mock_config(&server, false)
         .with_max_rate_limit_retries(2)
         .with_backoff(Duration::from_millis(10), Duration::from_millis(40));
     let backend = OneDriveStorageBackend::new(
@@ -1515,8 +1633,6 @@ async fn onedrive_429_retry_after_and_503_offline_recovery() {
     let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_throttle_01").unwrap());
     backend.mount_workspace(&ws).await.unwrap();
 
-    // Inject two 429 responses (one with Retry-After: 0, one with Retry-After: 1 clamped to 40ms);
-    // the 3rd attempt must succeed.
     server.push_fault(StatusCode::TOO_MANY_REQUESTS, Some("0"), Some(":/content"));
     server.push_fault(StatusCode::TOO_MANY_REQUESTS, Some("1"), Some(":/content"));
 
@@ -1537,8 +1653,6 @@ async fn onedrive_429_retry_after_and_503_offline_recovery() {
         .count();
     assert_eq!(put_attempts, 3);
 
-    // Exhaust retries with persistent 503 during /delta poll -> workspace transitions to Offline,
-    // then recovers to Synced once 503 clears.
     let mut watcher = backend.watch_sync_state(&ws).await.unwrap();
     for _ in 0..3 {
         server.push_fault(StatusCode::SERVICE_UNAVAILABLE, Some("0"), Some(":/delta"));
@@ -1551,7 +1665,6 @@ async fn onedrive_429_retry_after_and_503_offline_recovery() {
     assert!(offline_evt.blob_id.is_none());
     assert!(offline_evt.state.is_offline());
 
-    // Service recovers -> next delta poll transitions workspace back to Synced.
     let recovered = backend.poll_workspace_delta(&ws).await.unwrap();
     assert!(
         recovered
@@ -1564,7 +1677,7 @@ async fn onedrive_429_retry_after_and_503_offline_recovery() {
 }
 
 #[tokio::test]
-async fn onedrive_delta_sync_observation_conflicts_deletions_and_410_resync() {
+async fn onedrive_delta_sync_observation_conflicts_nameless_deletions_and_410_resync_pruning() {
     let server = MockGraphServer::start("tok_delta").await;
     server.set_page_size(2);
     let backend = build_backend(&server, "tok_delta", false);
@@ -1587,7 +1700,6 @@ async fn onedrive_delta_sync_observation_conflicts_deletions_and_410_resync() {
         assert!(evt.version.is_some());
     }
 
-    // Re-polling with no changes yields zero duplicate events.
     assert!(backend.poll_workspace_delta(&ws).await.unwrap().is_empty());
 
     // Inject remote conflict artifacts: opaque `_conflict-` copy and OneDrive rename ` (1)`.
@@ -1612,7 +1724,17 @@ async fn onedrive_delta_sync_observation_conflicts_deletions_and_410_resync() {
     assert!(c2.state.is_conflict());
     assert!(c2.conflict.as_ref().unwrap().conflicting_blob_id.is_none());
 
-    // Remote deletion omitting `name` in `/delta` (only providing Graph item `id`).
+    // Nameless deletion of the non-opaque conflict copy (`blob_d2 (1)`) resolves `blob_d2`
+    // back to SyncState::Synced via Graph item.id indexing!
+    server.inject_remote_delete("ws_delta_01", "blob_d2 (1)", true);
+    let resolved_events = backend.poll_workspace_delta(&ws).await.unwrap();
+    assert_eq!(resolved_events.len(), 1);
+    let resolved_evt = stream.next_event().await.unwrap().unwrap();
+    assert_eq!(resolved_evt.blob_id, Some(BlobId::new("blob_d2").unwrap()));
+    assert!(resolved_evt.state.is_synced());
+    assert!(resolved_evt.version.is_some());
+
+    // Nameless deletion of regular blob `blob_d3` resolves via item_id_index.
     server.inject_remote_delete("ws_delta_01", "blob_d3", true);
     let del_events = backend.poll_workspace_delta(&ws).await.unwrap();
     assert_eq!(del_events.len(), 1);
@@ -1621,14 +1743,28 @@ async fn onedrive_delta_sync_observation_conflicts_deletions_and_410_resync() {
     assert!(del_evt.state.is_synced());
     assert!(del_evt.version.is_none());
 
-    // Simulate expired delta token (`410 Gone` -> `resyncRequired`) + a new blob update.
-    server.push_fault(StatusCode::GONE, None, Some(":/delta"));
+    // Simulate `410 Gone` gap where `blob_d1` and its conflict disappeared silently and
+    // `blob_d4` appeared: full resync snapshot must prune vanished `blob_d1` and emit `blob_d4`.
+    server.delete_blob_silently("ws_delta_01", "blob_d1");
+    server.delete_blob_silently("ws_delta_01", "blob_d1_conflict-20261204");
     server.inject_remote_blob("ws_delta_01", "blob_d4", b"after-resync");
+    server.push_fault(StatusCode::GONE, None, Some(":/delta"));
+
     let resync_events = backend.poll_workspace_delta(&ws).await.unwrap();
     assert!(
         resync_events
             .iter()
-            .any(|e| e.blob_id == Some(BlobId::new("blob_d4").unwrap()) && e.state.is_synced())
+            .any(|e| e.blob_id == Some(BlobId::new("blob_d4").unwrap())
+                && e.state.is_synced()
+                && e.version.is_some())
+    );
+    assert!(
+        resync_events
+            .iter()
+            .any(|e| e.blob_id == Some(BlobId::new("blob_d1").unwrap())
+                && e.state.is_synced()
+                && e.version.is_none()),
+        "410 Gone full resync must prune vanished blobs instead of leaving ghosts"
     );
 }
 
@@ -1641,7 +1777,6 @@ async fn onedrive_background_delta_watcher_streams_remote_updates_live() {
     backend.mount_workspace(&ws).await.unwrap();
     let mut watcher = backend.watch_sync_state(&ws).await.unwrap();
 
-    // Inject remote blob asynchronously and await live background /delta notification.
     server.inject_remote_blob("ws_live_01", "blob_remote_live", b"remote-ciphertext");
 
     let evt = tokio::time::timeout(Duration::from_secs(2), watcher.next_event())
@@ -1656,14 +1791,95 @@ async fn onedrive_background_delta_watcher_streams_remote_updates_live() {
 }
 
 #[tokio::test]
+async fn onedrive_security_hardening_https_redirects_cyclic_nextlink_and_chunked_reads() {
+    let server = MockGraphServer::start("tok_hardening").await;
+
+    // 1. Cleartext http:// is rejected unless `allow_insecure_http` is explicitly enabled.
+    let insecure_err = OneDriveStorageBackend::new(
+        OneDriveConfig::new().with_graph_base_url(&server.base_url),
+        Arc::new(StaticBearerTokenProvider::new(
+            BearerToken::new("tok_hardening").unwrap(),
+        )),
+    )
+    .unwrap_err();
+    assert!(insecure_err.to_string().contains("insecure http://"));
+
+    // 2. Explicit 302 redirect on GET :/content succeeds without forwarding Authorization,
+    //    and `read_chunk_size` slices streamed downloads cleanly.
+    let config = mock_config(&server, false).with_read_chunk_size(16);
+    let backend = OneDriveStorageBackend::new(
+        config,
+        Arc::new(StaticBearerTokenProvider::new(
+            BearerToken::new("tok_hardening").unwrap(),
+        )),
+    )
+    .unwrap();
+
+    let ws = WorkspaceId::new("ws_hardening_01").unwrap();
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_redir_01").unwrap());
+    backend.mount_workspace(&ws).await.unwrap();
+
+    let payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+    backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(payload.clone()),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+
+    server.set_use_download_url(false);
+    server.set_redirect_content_downloads(true);
+    let obj = backend.get_blob(&addr).await.unwrap();
+    let mut stream = obj.stream;
+    let mut chunks = Vec::new();
+    let mut reassembled = Vec::new();
+    while let Some(chunk) = stream.next_chunk().await {
+        let c = chunk.unwrap();
+        assert!(
+            c.len() <= 16,
+            "read_chunk_size must bound yielded chunk size"
+        );
+        reassembled.extend_from_slice(&c);
+        chunks.push(c);
+    }
+    assert_eq!(reassembled, payload);
+    assert!(chunks.len() >= 4);
+
+    // 3. Redirect on a metadata endpoint (not :/content) is NOT followed under Policy::none().
+    server.push_raw_fault(
+        StatusCode::FOUND,
+        "",
+        Some("https://evil.example.com/steal"),
+        Some("/Veil/ws_hardening_01/blob_redir_01"),
+    );
+    assert!(backend.head_blob(&addr).await.is_err());
+
+    // 4. Cyclic `@odata.nextLink` in `/children` is rejected instead of infinite-looping.
+    server.set_cyclic_children_next_link(true);
+    let cycle_err = backend.list_blobs(&ws).await.unwrap_err();
+    assert!(cycle_err.to_string().contains("cyclic @odata.nextLink"));
+    server.set_cyclic_children_next_link(false);
+
+    // 5. Malformed JSON on a URL containing `?tempauth=` redacts the query token in errors.
+    server.push_raw_fault(
+        StatusCode::OK,
+        "not-valid-json",
+        None,
+        Some("/Veil/ws_hardening_01/blob_redir_01"),
+    );
+    let json_err = backend.head_blob(&addr).await.unwrap_err();
+    assert!(!json_err.to_string().contains("$select="));
+}
+
+#[tokio::test]
 async fn onedrive_zero_plaintext_wire_assertions() {
     let server = MockGraphServer::start("tok_zero_plaintext").await;
     server.set_use_download_url(true);
-    let config = OneDriveConfig::new()
-        .with_graph_base_url(&server.base_url)
+    let config = mock_config(&server, false)
         .with_simple_upload_limit(32)
-        .with_upload_chunk_size(24)
-        .with_auto_poll_delta(false);
+        .with_upload_chunk_size(ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT);
     let backend = OneDriveStorageBackend::new(
         config,
         Arc::new(StaticBearerTokenProvider::new(
@@ -1677,7 +1893,6 @@ async fn onedrive_zero_plaintext_wire_assertions() {
     let large_addr = BlobAddress::new(ws.clone(), BlobId::new("blob_0194f1e0-2222").unwrap());
     backend.mount_workspace(&ws).await.unwrap();
 
-    // Exercise every Graph wire path: simple PUT, chunked upload session, head, download, list, delta, delete.
     let m_small = backend
         .put_blob_atomic(
             &small_addr,
@@ -1689,7 +1904,7 @@ async fn onedrive_zero_plaintext_wire_assertions() {
     let m_large = backend
         .put_blob_atomic(
             &large_addr,
-            BlobStream::from_bytes(vec![0x5A; 64]),
+            BlobStream::from_bytes(vec![0x5A; ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT + 100]),
             WriteCondition::IfNotExists,
         )
         .await
@@ -1735,7 +1950,6 @@ async fn onedrive_zero_plaintext_wire_assertions() {
     assert!(!requests.is_empty());
 
     for req in &requests {
-        // 1. Zero forbidden metadata headers.
         for forbidden in forbidden_headers {
             assert!(
                 !req.headers.contains_key(forbidden),
@@ -1745,13 +1959,11 @@ async fn onedrive_zero_plaintext_wire_assertions() {
             );
         }
 
-        // 2. Neutral blind User-Agent only.
         assert_eq!(
             req.headers.get("user-agent").map(String::as_str),
             Some("veil-storage/0.1")
         );
 
-        // 3. No plaintext filename/metadata strings in path or query.
         for bad in forbidden_substrings {
             assert!(
                 !req.path
@@ -1768,7 +1980,6 @@ async fn onedrive_zero_plaintext_wire_assertions() {
             }
         }
 
-        // 4. Strict content-type and JSON schema assertions.
         if req.method == "PUT" {
             assert_eq!(
                 req.headers.get("content-type").map(String::as_str),
@@ -1788,7 +1999,6 @@ async fn onedrive_zero_plaintext_wire_assertions() {
             );
         }
 
-        // 5. Pre-authenticated upload/download URLs must never receive Bearer Authorization.
         if req.path.starts_with("/v1.0/upload-session/") || req.path.starts_with("/v1.0/download/")
         {
             assert!(
@@ -1798,7 +2008,6 @@ async fn onedrive_zero_plaintext_wire_assertions() {
             );
         }
 
-        // 6. All `/Veil/...` Graph item path segments must be valid opaque WorkspaceId / BlobId.
         if let Some((_, after_veil)) = req.path.split_once(":/Veil/") {
             let item_part = after_veil.split(":/").next().unwrap_or(after_veil);
             let parts: Vec<&str> = item_part.split('/').filter(|s| !s.is_empty()).collect();

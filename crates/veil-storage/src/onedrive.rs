@@ -14,38 +14,57 @@
 //! - Simple upload (`<= simple_upload_limit_bytes`, default 4 MiB):
 //!   `PUT <drive-root>:/Veil/<workspace-id>/<blob-id>:/content`
 //! - Large upload session (`> simple_upload_limit_bytes`):
-//!   `POST <drive-root>:/Veil/<workspace-id>/<blob-id>:/createUploadSession` followed by
-//!   chunked `PUT` requests with `Content-Range` to the pre-authenticated `uploadUrl`.
+//!   Spills ciphertext to an owner-only auto-cleaned temporary staging file so RAM usage
+//!   stays bounded to `max(simple_upload_limit_bytes, upload_chunk_size)`, creates a Graph
+//!   upload session via `POST <drive-root>:/Veil/<workspace-id>/<blob-id>:/createUploadSession`,
+//!   and uploads `320 KiB`-aligned fragments via `PUT` with `Content-Range` to the
+//!   pre-authenticated `uploadUrl`.
+//! - Optimistic concurrency note: for multi-chunk Graph upload sessions with
+//!   [`WriteCondition::IfMatch`], Microsoft Graph's path-addressed `createUploadSession`
+//!   and pre-authenticated `uploadUrl` staging endpoints do not universally enforce
+//!   `If-Match` across concurrent writers during fragment upload. This driver performs a
+//!   fail-fast preflight `ETag` verification before opening the session and forwards
+//!   `If-Match` on session creation and final fragment commit; callers requiring strictly
+//!   atomic CAS for arbitrarily large blobs should write to a fresh rotated [`BlobId`]
+//!   using [`WriteCondition::IfNotExists`] (`@microsoft.graph.conflictBehavior: "fail"`).
 //! - Delta sync observation:
 //!   `GET <drive-root>:/Veil/<workspace-id>:/delta` using opaque `@odata.deltaLink` cursors.
 //!
-//! # OAuth Token Hygiene
-//! OAuth 2.0 bearer tokens are acquired and refreshed solely through the async
-//! [`BearerTokenProvider`] (aliased as [`TokenProvider`]) trait, held transiently in
-//! zeroizing [`BearerToken`] buffers, redacted in all [`core::fmt::Debug`] output and
-//! `tracing` spans, never persisted to disk by `veil-storage`, and never forwarded to
-//! cross-origin URLs or pre-authenticated `uploadUrl` / `@microsoft.graph.downloadUrl`
-//! endpoints.
+//! # OAuth Token & Transport Hygiene
+//! - OAuth 2.0 bearer tokens are acquired and refreshed solely through the async
+//!   [`BearerTokenProvider`] (aliased as [`TokenProvider`]) trait, held transiently in
+//!   zeroizing [`BearerToken`] buffers, marked `sensitive` on outbound `HeaderValue`s,
+//!   redacted in all [`core::fmt::Debug`] output and `tracing` spans, and never persisted
+//!   to disk by `veil-storage`.
+//! - HTTPS is strictly enforced by default (`allow_insecure_http = false`); automatic
+//!   HTTP redirects are disabled (`Policy::none()`) to prevent cross-origin token
+//!   forwarding, HTTPS-to-HTTP downgrades, and `307`/`308` body replay.
+//! - All `reqwest::Error` messages are scrubbed via URL sanitization so pre-authenticated
+//!   `?tempauth=...` / `@odata.deltaLink` query tokens and credentials never appear in
+//!   errors or logs.
 
 use core::fmt;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderMap,
-    HeaderValue, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER,
+    HeaderValue, IF_MATCH, IF_NONE_MATCH, LOCATION, RETRY_AFTER,
 };
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use tokio::task::JoinHandle;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::mock::DEFAULT_EVENT_CAPACITY;
 use crate::nextcloud::DEFAULT_READ_CHUNK_SIZE;
@@ -68,6 +87,9 @@ pub const ONEDRIVE_SIMPLE_UPLOAD_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 /// Microsoft Graph upload session fragment alignment quantum (320 KiB).
 pub const ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT: usize = 320 * 1024;
 
+/// Microsoft Graph maximum single upload session fragment size (60 MiB).
+pub const ONEDRIVE_MAX_UPLOAD_CHUNK_BYTES: usize = 60 * 1024 * 1024;
+
 /// Default upload session chunk size (3.2 MiB = `10 * 320 KiB`, aligned per Graph spec).
 pub const DEFAULT_ONEDRIVE_UPLOAD_CHUNK_SIZE: usize = 10 * ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT;
 
@@ -83,8 +105,11 @@ pub const DEFAULT_ONEDRIVE_INITIAL_BACKOFF: Duration = Duration::from_millis(250
 /// Default upper bound on retry / `Retry-After` backoff delays (30 seconds).
 pub const DEFAULT_ONEDRIVE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Default HTTP request timeout for Microsoft Graph operations (60 seconds).
+/// Default HTTP connect/read/metadata timeout for Microsoft Graph operations (60 seconds).
 pub const DEFAULT_ONEDRIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Upper bound on Graph `@odata.nextLink` pages followed in a single `/children` or `/delta` pass.
+pub const MAX_GRAPH_PAGINATION_PAGES: usize = 10_000;
 
 /// Opaque conflict marker recognized in `OneDrive` delta observations.
 pub const ONEDRIVE_CONFLICT_MARKER: &str = "_conflict-";
@@ -286,12 +311,16 @@ fn sanitize_root_path(raw: &str) -> Result<String, StorageError> {
 
 /// Configuration for [`OneDriveStorageBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct OneDriveConfig {
     /// Microsoft Graph base URL (default: `https://graph.microsoft.com/v1.0`).
     ///
     /// Override for sovereign clouds (e.g. `https://graph.microsoft.us/v1.0`) or
     /// local mock Graph HTTP servers during integration testing.
     pub graph_base_url: String,
+    /// Explicit opt-in permitting cleartext `http://` Graph, upload, and download URLs
+    /// (default: `false`; MUST remain `false` in production so HTTPS is strictly enforced).
+    pub allow_insecure_http: bool,
     /// Target `OneDrive` / `SharePoint` drive root.
     pub drive_target: OneDriveDriveTarget,
     /// Root folder path housing opaque workspace partitions (default: `"/Veil"`).
@@ -301,10 +330,13 @@ pub struct OneDriveConfig {
     /// Maximum blob byte length uploaded via simple single-request `PUT .../content`
     /// before switching to a chunked Graph upload session (default: 4 MiB).
     pub simple_upload_limit_bytes: usize,
-    /// Fragment byte size for chunked Graph upload sessions (default: 3.2 MiB,
-    /// aligned to Microsoft Graph's 320 KiB requirement).
+    /// Fragment byte size for chunked Graph upload sessions (default: 3.2 MiB).
+    ///
+    /// Must be a positive multiple of [`ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT`] (320 KiB)
+    /// and at most [`ONEDRIVE_MAX_UPLOAD_CHUNK_BYTES`] (60 MiB) per Microsoft Graph spec.
     pub upload_chunk_size: usize,
-    /// Nominal chunk size hint for streaming reads (default: 64 KiB).
+    /// Maximum byte slice yielded per `next_chunk()` poll from [`StorageBackend::get_blob`]
+    /// (default: 64 KiB).
     pub read_chunk_size: usize,
     /// Per-workspace bounded sync-event broadcast ring-buffer capacity.
     pub event_capacity: usize,
@@ -313,7 +345,8 @@ pub struct OneDriveConfig {
     /// When `true` (default), calling [`StorageBackend::watch_sync_state`] starts
     /// an asynchronous background `/delta` polling task for that mounted workspace.
     pub auto_poll_delta: bool,
-    /// HTTP timeout applied to individual Microsoft Graph requests.
+    /// HTTP connect/read timeout applied to Microsoft Graph operations (and total timeout
+    /// for bounded metadata/JSON calls; streaming downloads use idle read timeout).
     pub request_timeout: Duration,
     /// Maximum automatic retry attempts on `429 Too Many Requests` / `503 Service Unavailable`.
     pub max_rate_limit_retries: u32,
@@ -333,11 +366,12 @@ impl Default for OneDriveConfig {
 
 impl OneDriveConfig {
     /// Creates a default [`OneDriveConfig`] targeting `https://graph.microsoft.com/v1.0`
-    /// under `/Veil/<workspace-id>/<blob-id>`.
+    /// under `/Veil/<workspace-id>/<blob-id>` with strict HTTPS enforcement.
     #[must_use]
     pub fn new() -> Self {
         Self {
             graph_base_url: ONEDRIVE_GRAPH_BASE_URL.to_owned(),
+            allow_insecure_http: false,
             drive_target: OneDriveDriveTarget::Me,
             root_path: ONEDRIVE_VEIL_ROOT_PATH.to_owned(),
             simple_upload_limit_bytes: ONEDRIVE_SIMPLE_UPLOAD_LIMIT_BYTES,
@@ -358,6 +392,13 @@ impl OneDriveConfig {
     #[must_use]
     pub fn with_graph_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.graph_base_url = base_url.into();
+        self
+    }
+
+    /// Explicitly opts in to cleartext `http://` URLs (strictly for local mock testing).
+    #[must_use]
+    pub const fn with_allow_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
         self
     }
 
@@ -382,14 +423,18 @@ impl OneDriveConfig {
         self
     }
 
-    /// Configures the chunk size for Graph upload sessions (clamped to `>= 1`).
+    /// Configures the chunk size for Graph upload sessions.
+    ///
+    /// Validated by [`Self::validate`] to be a positive multiple of
+    /// [`ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT`] (320 KiB) and at most
+    /// [`ONEDRIVE_MAX_UPLOAD_CHUNK_BYTES`] (60 MiB).
     #[must_use]
-    pub fn with_upload_chunk_size(mut self, chunk_size: usize) -> Self {
-        self.upload_chunk_size = chunk_size.max(1);
+    pub const fn with_upload_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.upload_chunk_size = chunk_size;
         self
     }
 
-    /// Configures the streaming read chunk size hint (clamped to `>= 1`).
+    /// Configures the maximum chunk size yielded by [`StorageBackend::get_blob`] (clamped to `>= 1`).
     #[must_use]
     pub fn with_read_chunk_size(mut self, chunk_size: usize) -> Self {
         self.read_chunk_size = chunk_size.max(1);
@@ -417,7 +462,7 @@ impl OneDriveConfig {
         self
     }
 
-    /// Configures the per-request HTTP timeout.
+    /// Configures the per-request HTTP connect/read/metadata timeout.
     #[must_use]
     pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
@@ -461,17 +506,15 @@ impl OneDriveConfig {
     }
 
     /// Resolves the local sync directory for `workspace_id` if a local `OneDrive`
-    /// sync folder is configured (e.g. `<local_sync_root>/Veil/<workspace-id>`).
+    /// sync folder is configured and `root_path` is valid (no traversal segments).
     #[must_use]
     pub fn resolve_local_workspace_dir(&self, workspace_id: &WorkspaceId) -> Option<PathBuf> {
         let base = self.local_sync_root.as_ref()?;
-        let trimmed = self.root_path.trim().trim_matches('/');
+        let sanitized = sanitize_root_path(&self.root_path).ok()?;
         let mut path = base.clone();
-        if !trimmed.is_empty() {
-            for seg in trimmed.split('/') {
-                if !seg.is_empty() {
-                    path.push(seg);
-                }
+        if !sanitized.is_empty() {
+            for seg in sanitized.split('/') {
+                path.push(seg);
             }
         }
         path.push(workspace_id.as_str());
@@ -497,19 +540,39 @@ impl OneDriveConfig {
         address.nextcloud_path(&self.root_path)
     }
 
-    /// Validates configuration invariants (URL scheme/host, drive target, root path).
+    /// Validates configuration invariants (HTTPS/TLS policy, clean base URL, drive target,
+    /// traversal-free `root_path`, and Graph `320 KiB` upload chunk alignment).
     pub fn validate(&self) -> Result<Url, StorageError> {
-        let base = parse_http_url(&self.graph_base_url)?;
+        let base = parse_http_url(&self.graph_base_url, self.allow_insecure_http)?;
         if base.host_str().is_none() {
             return Err(StorageError::BackendUnavailable(
                 "OneDrive graph_base_url must include a host".to_owned(),
             ));
         }
+        if base.query().is_some() || base.fragment().is_some() {
+            return Err(StorageError::BackendUnavailable(
+                "OneDrive graph_base_url must not contain query parameters or fragments".to_owned(),
+            ));
+        }
+        if !base.username().is_empty() || base.password().is_some() {
+            return Err(StorageError::BackendUnavailable(
+                "OneDrive graph_base_url must not embed userinfo credentials".to_owned(),
+            ));
+        }
         self.drive_target.validate()?;
         let _ = sanitize_root_path(&self.root_path)?;
-        if self.upload_chunk_size == 0 {
+        if self.upload_chunk_size == 0
+            || self.upload_chunk_size > ONEDRIVE_MAX_UPLOAD_CHUNK_BYTES
+            || self.upload_chunk_size % ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT != 0
+        {
+            return Err(StorageError::BackendUnavailable(format!(
+                "OneDrive upload_chunk_size ({}) must be a positive multiple of {ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT} bytes and at most {ONEDRIVE_MAX_UPLOAD_CHUNK_BYTES} bytes",
+                self.upload_chunk_size
+            )));
+        }
+        if self.read_chunk_size == 0 {
             return Err(StorageError::BackendUnavailable(
-                "OneDrive upload_chunk_size must be greater than zero".to_owned(),
+                "OneDrive read_chunk_size must be greater than zero".to_owned(),
             ));
         }
         Ok(base)
@@ -539,26 +602,26 @@ pub struct OneDriveLocalFolder {
 }
 
 impl OneDriveLocalFolder {
-    /// Returns the Veil root folder inside this local `OneDrive` folder
-    /// (defaulting to `<root>/Veil`).
-    #[must_use]
-    pub fn veil_root(&self, root_path: &str) -> PathBuf {
-        let trimmed = root_path.trim().trim_matches('/');
+    /// Returns the validated Veil root folder inside this local `OneDrive` folder
+    /// (defaulting to `<root>/Veil`), rejecting path-traversal or invalid segments.
+    pub fn veil_root(&self, root_path: &str) -> Result<PathBuf, StorageError> {
+        let sanitized = sanitize_root_path(root_path)?;
         let mut path = self.root.clone();
-        if !trimmed.is_empty() {
-            for seg in trimmed.split('/') {
-                if !seg.is_empty() {
-                    path.push(seg);
-                }
+        if !sanitized.is_empty() {
+            for seg in sanitized.split('/') {
+                path.push(seg);
             }
         }
-        path
+        Ok(path)
     }
 
-    /// Returns the local workspace folder `<root>/<root_path>/<workspace-id>`.
-    #[must_use]
-    pub fn workspace_path(&self, root_path: &str, workspace_id: &WorkspaceId) -> PathBuf {
-        self.veil_root(root_path).join(workspace_id.as_str())
+    /// Returns the validated local workspace folder `<root>/<root_path>/<workspace-id>`.
+    pub fn workspace_path(
+        &self,
+        root_path: &str,
+        workspace_id: &WorkspaceId,
+    ) -> Result<PathBuf, StorageError> {
+        Ok(self.veil_root(root_path)?.join(workspace_id.as_str()))
     }
 }
 
@@ -575,6 +638,9 @@ pub fn detect_local_onedrive_sync_folders() -> Vec<OneDriveLocalFolder> {
 
 /// Deterministic helper for detecting local `OneDrive` sync folders using an injected
 /// environment lookup and home directory path (enabling side-effect-free cross-platform testing).
+///
+/// Only existing absolute directories are returned; relative paths from environment
+/// variables are rejected to prevent path traversal outside the user's sync root.
 #[must_use]
 pub fn detect_local_onedrive_sync_folders_with_env<F>(
     env_lookup: F,
@@ -587,7 +653,7 @@ where
     let mut seen = BTreeSet::new();
 
     let mut push_if_dir = |candidate: PathBuf, kind: OneDriveLocalFolderKind| {
-        if candidate.as_os_str().is_empty() {
+        if candidate.as_os_str().is_empty() || !candidate.is_absolute() {
             return;
         }
         if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_dir())
@@ -613,7 +679,7 @@ where
         }
     }
 
-    if let Some(home) = home_dir {
+    if let Some(home) = home_dir.filter(|h| h.is_absolute()) {
         // macOS FileProvider CloudStorage locations: ~/Library/CloudStorage/OneDrive-*
         let cloud_storage = home.join("Library").join("CloudStorage");
         if let Ok(entries) = fs::read_dir(&cloud_storage) {
@@ -765,6 +831,166 @@ struct GraphCollectionResponse {
 }
 
 // ============================================================================
+// Bounded-RAM Upload Staging (In-Memory for Small Blobs, Temp-Spill for Large)
+// ============================================================================
+
+/// RAII cleanup guard removing a temporary encrypted spill file on drop.
+struct SpillFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl SpillFileGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+}
+
+impl Drop for SpillFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Staged opaque ciphertext awaiting upload.
+///
+/// Field ordering in `SpilledFile` ensures `file` is closed BEFORE `_guard` unlinks
+/// the temporary path (required on Windows).
+enum StagedPayload {
+    InMemory(Bytes),
+    SpilledFile {
+        file: File,
+        _guard: SpillFileGuard,
+        total_len: u64,
+    },
+}
+
+fn create_spill_file(path: &Path) -> Result<File, StorageError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|err| {
+        StorageError::Io(format!(
+            "failed to create temporary OneDrive upload staging file: {err}"
+        ))
+    })
+}
+
+async fn run_blocking_io<F, T>(f: F) -> Result<T, StorageError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(f).await.map_err(|err| {
+            StorageError::BackendUnavailable(format!("blocking storage I/O task failed: {err}"))
+        })
+    } else {
+        Ok(f())
+    }
+}
+
+async fn stage_blob_stream(
+    mut stream: BlobStream,
+    simple_limit: usize,
+) -> Result<StagedPayload, StorageError> {
+    let mut ram_buf = Vec::new();
+    let mut spilled: Option<(File, SpillFileGuard)> = None;
+    let mut total_len = 0_u64;
+
+    while let Some(chunk_res) = stream.next_chunk().await {
+        let chunk = chunk_res?;
+        if chunk.is_empty() {
+            continue;
+        }
+        let chunk_len_u64 = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+
+        if let Some((mut file, guard)) = spilled.take() {
+            file = run_blocking_io(move || {
+                file.write_all(&chunk).map_err(|err| {
+                    StorageError::Io(format!(
+                        "failed writing encrypted upload staging chunk: {err}"
+                    ))
+                })?;
+                Ok::<File, StorageError>(file)
+            })
+            .await??;
+            spilled = Some((file, guard));
+        } else if ram_buf
+            .len()
+            .checked_add(chunk.len())
+            .is_some_and(|next_len| next_len <= simple_limit)
+        {
+            ram_buf.extend_from_slice(&chunk);
+        } else {
+            let spill_path =
+                std::env::temp_dir().join(format!(".veil-onedrive-stage-{}.tmp", Uuid::new_v4()));
+            let guard = SpillFileGuard::new(spill_path.clone());
+            let initial = std::mem::take(&mut ram_buf);
+            let file = run_blocking_io(move || {
+                let mut f = create_spill_file(&spill_path)?;
+                if !initial.is_empty() {
+                    f.write_all(&initial).map_err(|err| {
+                        StorageError::Io(format!(
+                            "failed flushing encrypted upload prefix to staging file: {err}"
+                        ))
+                    })?;
+                }
+                f.write_all(&chunk).map_err(|err| {
+                    StorageError::Io(format!(
+                        "failed writing encrypted upload chunk to staging file: {err}"
+                    ))
+                })?;
+                Ok::<File, StorageError>(f)
+            })
+            .await??;
+            spilled = Some((file, guard));
+        }
+
+        total_len = total_len.saturating_add(chunk_len_u64);
+    }
+
+    if let Some((mut file, guard)) = spilled {
+        file = run_blocking_io(move || {
+            file.seek(SeekFrom::Start(0)).map_err(|err| {
+                StorageError::Io(format!(
+                    "failed rewinding OneDrive upload staging file: {err}"
+                ))
+            })?;
+            Ok::<File, StorageError>(file)
+        })
+        .await??;
+        Ok(StagedPayload::SpilledFile {
+            file,
+            _guard: guard,
+            total_len,
+        })
+    } else {
+        Ok(StagedPayload::InMemory(Bytes::from(ram_buf)))
+    }
+}
+
+fn read_exact_or_eof(file: &mut File, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0_u8; max_bytes];
+    let mut filled = 0_usize;
+    while filled < max_bytes {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+// ============================================================================
 // Mounted Workspace & Background Delta Watcher State
 // ============================================================================
 
@@ -773,6 +999,9 @@ struct DeltaWorkspaceState {
     delta_link: Option<String>,
     known_blobs: BTreeMap<BlobId, BlobMetadata>,
     item_id_index: BTreeMap<String, BlobId>,
+    /// Tracks Graph `item.id` -> `(original_blob_id, raw_conflict_name)` so even nameless
+    /// `/delta` deletion tombstones clear `active_conflicts` cleanly.
+    conflict_item_id_index: BTreeMap<String, (BlobId, String)>,
     active_conflicts: BTreeMap<BlobId, BTreeSet<String>>,
     workspace_state: SyncState,
 }
@@ -783,6 +1012,7 @@ impl DeltaWorkspaceState {
             delta_link: None,
             known_blobs: BTreeMap::new(),
             item_id_index: BTreeMap::new(),
+            conflict_item_id_index: BTreeMap::new(),
             active_conflicts: BTreeMap::new(),
             workspace_state: SyncState::Synced,
         }
@@ -791,6 +1021,9 @@ impl DeltaWorkspaceState {
 
 struct MountedOneDriveWorkspace {
     workspace_id: WorkspaceId,
+    /// Serializes concurrent manual `poll_workspace_delta` and background poller calls
+    /// so `@odata.deltaLink` cursors can never race backwards.
+    delta_poll_lock: AsyncMutex<()>,
     delta_state: Mutex<DeltaWorkspaceState>,
     broker: WorkspaceEventBroker,
     poller_task: Mutex<Option<JoinHandle<()>>>,
@@ -821,7 +1054,9 @@ struct OneDriveInner {
     sanitized_root: String,
     http: Client,
     token_provider: Arc<dyn BearerTokenProvider>,
-    refresh_gate: AsyncMutex<u64>,
+    /// `RwLock` serializing token refresh (`.write()`) against concurrent token reads (`.read()`),
+    /// eliminating lock-gap races between reading generation and fetching the current token.
+    refresh_gate: AsyncRwLock<u64>,
     workspaces: RwLock<BTreeMap<WorkspaceId, Arc<MountedOneDriveWorkspace>>>,
 }
 
@@ -835,10 +1070,11 @@ impl fmt::Debug for OneDriveInner {
         f.debug_struct("OneDriveInner")
             .field(
                 "graph_base_url",
-                &redact_url_query(&self.config.graph_base_url),
+                &redact_url_sensitive(&self.config.graph_base_url),
             )
             .field("drive_target", &self.config.drive_target)
             .field("root_path", &self.config.root_path)
+            .field("allow_insecure_http", &self.config.allow_insecure_http)
             .field("mounted_workspaces", &mounted_count)
             .field("token_provider", &"[REDACTED]")
             .finish_non_exhaustive()
@@ -898,14 +1134,21 @@ impl OneDriveStorageBackend {
         let base_url = config.validate()?;
         let sanitized_root = sanitize_root_path(&config.root_path)?;
 
+        // Enforce TLS unless explicitly opted out, disable automatic redirects to prevent
+        // cross-origin token forwarding / HTTPS->HTTP downgrades / 307 body replay, and
+        // use connect + idle read timeouts rather than a whole-response deadline so large
+        // streaming downloads are never aborted while bytes are flowing.
         let http = Client::builder()
-            .timeout(config.request_timeout)
+            .https_only(!config.allow_insecure_http)
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout)
             .user_agent(BLIND_USER_AGENT)
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
                 StorageError::BackendUnavailable(format!(
-                    "failed to initialize OneDrive HTTP client: {err}"
+                    "failed to initialize OneDrive HTTP client: {}",
+                    sanitize_reqwest_error(&err)
                 ))
             })?;
 
@@ -915,7 +1158,7 @@ impl OneDriveStorageBackend {
             sanitized_root,
             http,
             token_provider,
-            refresh_gate: AsyncMutex::new(0),
+            refresh_gate: AsyncRwLock::new(0),
             workspaces: RwLock::new(BTreeMap::new()),
         });
 
@@ -966,9 +1209,9 @@ impl OneDriveStorageBackend {
         }
     }
 
-    /// Executes a single Microsoft Graph `/delta` synchronization pass for `workspace_id`,
-    /// advancing the stored opaque `@odata.deltaLink` cursor and returning any newly
-    /// emitted normalized [`SyncEvent`]s.
+    /// Executes a single serialized Microsoft Graph `/delta` synchronization pass for
+    /// `workspace_id`, advancing the stored opaque `@odata.deltaLink` cursor and returning
+    /// any newly emitted normalized [`SyncEvent`]s.
     pub async fn poll_workspace_delta(
         &self,
         workspace_id: &WorkspaceId,
@@ -991,7 +1234,7 @@ impl OneDriveStorageBackend {
         let url = self.inner.blob_item_url(address, GRAPH_BLIND_ITEM_SELECT);
         let resp = self
             .inner
-            .send_graph_request(Method::GET, &url, |req| {
+            .send_graph_request(Method::GET, &url, true, |req| {
                 req.header(ACCEPT, "application/json")
             })
             .await?;
@@ -1000,7 +1243,8 @@ impl OneDriveStorageBackend {
             StatusCode::OK => {
                 let item: GraphDriveItem = resp.json().await.map_err(|err| {
                     StorageError::BackendUnavailable(format!(
-                        "invalid Microsoft Graph DriveItem metadata payload for `{address}`: {err}"
+                        "invalid Microsoft Graph DriveItem metadata payload for `{address}`: {}",
+                        sanitize_reqwest_error(&err)
                     ))
                 })?;
                 if item.deleted.is_some() {
@@ -1032,7 +1276,7 @@ impl OneDriveStorageBackend {
         &self,
         mounted: &Arc<MountedOneDriveWorkspace>,
         address: &BlobAddress,
-        payload: Vec<u8>,
+        payload: Bytes,
         condition: &WriteCondition,
     ) -> Result<BlobMetadata, StorageError> {
         let url = self.inner.blob_content_upload_url(address, condition);
@@ -1044,7 +1288,7 @@ impl OneDriveStorageBackend {
 
         let resp = self
             .inner
-            .send_graph_request(Method::PUT, &url, |mut req| {
+            .send_graph_request(Method::PUT, &url, true, |mut req| {
                 req = req
                     .header(CONTENT_TYPE, BLOB_CONTENT_TYPE)
                     .header(ACCEPT, "application/json")
@@ -1081,7 +1325,8 @@ impl OneDriveStorageBackend {
         let fallback_etag = extract_etag_header(resp.headers());
         let item: GraphDriveItem = resp.json().await.map_err(|err| {
             StorageError::BackendUnavailable(format!(
-                "invalid Microsoft Graph DriveItem response after simple upload for `{address}`: {err}"
+                "invalid Microsoft Graph DriveItem response after simple upload for `{address}`: {}",
+                sanitize_reqwest_error(&err)
             ))
         })?;
         let meta = drive_item_to_metadata(
@@ -1092,6 +1337,35 @@ impl OneDriveStorageBackend {
         )?;
         record_and_publish_write(mounted, &address.blob_id, &meta, item.id.as_deref());
         Ok(meta)
+    }
+
+    /// Preflights [`WriteCondition::IfMatch`] before opening a multi-chunk upload session
+    /// so missing or mismatched `ETag`s fail fast without uploading any chunks even on Graph
+    /// endpoints that ignore `If-Match` during `createUploadSession` / fragment commit.
+    async fn preflight_session_if_match(
+        &self,
+        mounted: &Arc<MountedOneDriveWorkspace>,
+        address: &BlobAddress,
+        condition: &WriteCondition,
+    ) -> Result<(), StorageError> {
+        let WriteCondition::IfMatch(expected) = condition else {
+            return Ok(());
+        };
+        let Some(item) = self.fetch_item_metadata(address).await? else {
+            return Err(publish_and_build_conflict(
+                mounted, address, condition, None,
+            ));
+        };
+        let actual = extract_item_version(&item, None)?;
+        if &actual != expected {
+            return Err(publish_and_build_conflict(
+                mounted,
+                address,
+                condition,
+                Some(actual),
+            ));
+        }
+        Ok(())
     }
 
     async fn create_upload_session(
@@ -1106,19 +1380,21 @@ impl OneDriveStorageBackend {
             WriteCondition::IfNotExists => "fail",
             WriteCondition::Any | WriteCondition::IfMatch(_) => "replace",
         };
-        let session_body = serde_json::to_vec(&CreateUploadSessionRequest {
-            item: UploadSessionItemDescriptor { conflict_behavior },
-        })
-        .map_err(|err| {
-            StorageError::BackendUnavailable(format!(
-                "failed to serialize upload session request: {err}"
-            ))
-        })?;
+        let session_body = Bytes::from(
+            serde_json::to_vec(&CreateUploadSessionRequest {
+                item: UploadSessionItemDescriptor { conflict_behavior },
+            })
+            .map_err(|err| {
+                StorageError::BackendUnavailable(format!(
+                    "failed to serialize upload session request: {err}"
+                ))
+            })?,
+        );
         let is_if_not_exists = matches!(condition, WriteCondition::IfNotExists);
 
         let create_resp = self
             .inner
-            .send_graph_request(Method::POST, &session_url, |mut req| {
+            .send_graph_request(Method::POST, &session_url, true, |mut req| {
                 req = req
                     .header(CONTENT_TYPE, "application/json")
                     .header(ACCEPT, "application/json")
@@ -1156,10 +1432,11 @@ impl OneDriveStorageBackend {
 
         let session: CreateUploadSessionResponse = create_resp.json().await.map_err(|err| {
             StorageError::BackendUnavailable(format!(
-                "invalid Microsoft Graph createUploadSession response for `{address}`: {err}"
+                "invalid Microsoft Graph createUploadSession response for `{address}`: {}",
+                sanitize_reqwest_error(&err)
             ))
         })?;
-        parse_http_url(&session.upload_url)
+        parse_preauth_url(&session.upload_url, self.inner.config.allow_insecure_http)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1168,7 +1445,7 @@ impl OneDriveStorageBackend {
         mounted: &Arc<MountedOneDriveWorkspace>,
         address: &BlobAddress,
         upload_url: &Url,
-        chunk: &[u8],
+        chunk: Bytes,
         content_range: &str,
         is_final_chunk: bool,
         condition: &WriteCondition,
@@ -1209,7 +1486,8 @@ impl OneDriveStorageBackend {
                 let fallback_etag = extract_etag_header(resp.headers());
                 let item: GraphDriveItem = resp.json().await.map_err(|err| {
                     StorageError::BackendUnavailable(format!(
-                        "invalid Microsoft Graph DriveItem response on final upload chunk for `{address}`: {err}"
+                        "invalid Microsoft Graph DriveItem response on final upload chunk for `{address}`: {}",
+                        sanitize_reqwest_error(&err)
                     ))
                 })?;
                 return Ok(Some((item, fallback_etag)));
@@ -1240,13 +1518,17 @@ impl OneDriveStorageBackend {
         Ok(None)
     }
 
-    async fn upload_via_session(
+    async fn upload_via_session_from_file(
         &self,
         mounted: &Arc<MountedOneDriveWorkspace>,
         address: &BlobAddress,
-        payload: &[u8],
+        mut file: File,
+        total_len: u64,
         condition: &WriteCondition,
     ) -> Result<BlobMetadata, StorageError> {
+        self.preflight_session_if_match(mounted, address, condition)
+            .await?;
+
         let if_match_val = match condition {
             WriteCondition::IfMatch(token) => Some(header_value_from_str(token.as_str())?),
             WriteCondition::Any | WriteCondition::IfNotExists => None,
@@ -1255,13 +1537,39 @@ impl OneDriveStorageBackend {
             .create_upload_session(mounted, address, condition, if_match_val.as_ref())
             .await?;
 
-        let total_len = payload.len();
-        let chunk_size = self.inner.config.upload_chunk_size.max(1);
-        let mut offset = 0_usize;
+        let chunk_size = self.inner.config.upload_chunk_size;
+        let mut offset = 0_u64;
         let mut committed_item: Option<(GraphDriveItem, Option<String>)> = None;
 
         while offset < total_len {
-            let end_exclusive = offset.saturating_add(chunk_size).min(total_len);
+            let remaining = total_len.saturating_sub(offset);
+            let to_read = usize::try_from(remaining)
+                .unwrap_or(chunk_size)
+                .min(chunk_size);
+
+            let (returned_file, chunk_vec) = run_blocking_io(move || {
+                let res = read_exact_or_eof(&mut file, to_read);
+                (file, res)
+            })
+            .await?;
+            file = returned_file;
+
+            let chunk_bytes = Bytes::from(chunk_vec.map_err(|err| {
+                StorageError::Io(format!(
+                    "failed reading staged OneDrive upload fragment for `{address}`: {err}"
+                ))
+            })?);
+            if chunk_bytes.is_empty() {
+                self.inner
+                    .cancel_upload_session_best_effort(upload_url.as_str())
+                    .await;
+                return Err(StorageError::StreamError(format!(
+                    "staged OneDrive upload file truncated prematurely for `{address}`"
+                )));
+            }
+
+            let chunk_len = u64::try_from(chunk_bytes.len()).unwrap_or(u64::MAX);
+            let end_exclusive = offset.saturating_add(chunk_len);
             let end_inclusive = end_exclusive.saturating_sub(1);
             let content_range = format!("bytes {offset}-{end_inclusive}/{total_len}");
             let is_final_chunk = end_exclusive == total_len;
@@ -1278,7 +1586,7 @@ impl OneDriveStorageBackend {
                     mounted,
                     address,
                     &upload_url,
-                    &payload[offset..end_exclusive],
+                    chunk_bytes,
                     &content_range,
                     is_final_chunk,
                     condition,
@@ -1393,19 +1701,29 @@ impl OneDriveInner {
     }
 
     fn ensure_same_graph_origin(&self, target_url: &str) -> Result<Url, StorageError> {
-        let parsed = parse_http_url(target_url)?;
+        let parsed = parse_http_url(target_url, self.config.allow_insecure_http)?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(StorageError::BackendUnavailable(
+                "refusing Graph URL containing embedded userinfo credentials".to_owned(),
+            ));
+        }
         if !is_same_origin(&self.base_url, &parsed) {
             return Err(StorageError::BackendUnavailable(format!(
                 "refusing to send OAuth bearer token to cross-origin Graph link `{}`",
-                redact_url_query(target_url)
+                redact_url_sensitive(target_url)
             )));
         }
         Ok(parsed)
     }
 
+    /// Acquires the current token and refresh generation atomically under the shared
+    /// `RwLock` read guard so a concurrent refresh cannot advance the generation between
+    /// reading the generation counter and reading the token.
     async fn current_token_with_gen(&self) -> Result<(BearerToken, u64), StorageError> {
-        let generation = *self.refresh_gate.lock().await;
+        let gate = self.refresh_gate.read().await;
         let token = self.token_provider.access_token().await?;
+        let generation = *gate;
+        drop(gate);
         Ok((token, generation))
     }
 
@@ -1413,7 +1731,7 @@ impl OneDriveInner {
         &self,
         observed_generation: u64,
     ) -> Result<(BearerToken, u64), StorageError> {
-        let mut gate = self.refresh_gate.lock().await;
+        let mut gate = self.refresh_gate.write().await;
         if *gate == observed_generation {
             let refreshed = self.token_provider.refresh_token().await?;
             *gate = gate.saturating_add(1);
@@ -1425,14 +1743,17 @@ impl OneDriveInner {
     }
 
     /// Sends an authenticated Microsoft Graph request with:
-    /// - Strict same-origin verification before attaching `Authorization: Bearer`
+    /// - Strict same-origin + TLS verification before attaching sensitive `Authorization: Bearer`
     /// - Automatic single retry on `401 Unauthorized` after serialized token refresh
     /// - Automatic `429 Too Many Requests` / `503 Service Unavailable` retries honoring
     ///   `Retry-After` (clamped to `max_backoff`) with exponential backoff fallback
+    /// - Optional bounded per-request total timeout (`apply_total_timeout = true` for
+    ///   metadata/upload calls; `false` for streaming downloads that rely on idle `read_timeout`)
     async fn send_graph_request<F>(
         &self,
         method: Method,
         url: &str,
+        apply_total_timeout: bool,
         configure: F,
     ) -> Result<Response, StorageError>
     where
@@ -1445,11 +1766,14 @@ impl OneDriveInner {
 
         loop {
             let auth_header = build_bearer_header(&token)?;
-            let req = configure(
-                self.http
-                    .request(method.clone(), url)
-                    .header(AUTHORIZATION, auth_header),
-            );
+            let mut base_req = self
+                .http
+                .request(method.clone(), url)
+                .header(AUTHORIZATION, auth_header);
+            if apply_total_timeout {
+                base_req = base_req.timeout(self.config.request_timeout);
+            }
+            let req = configure(base_req);
 
             let resp = req
                 .send()
@@ -1461,7 +1785,7 @@ impl OneDriveInner {
                 if !refreshed_once {
                     refreshed_once = true;
                     tracing::debug!(
-                        url = redact_url_query(url),
+                        url = %redact_url_sensitive(url),
                         "Microsoft Graph returned 401 Unauthorized; refreshing OAuth bearer token and retrying once"
                     );
                     let (new_token, new_gen) = self.refresh_token_serialized(token_gen).await?;
@@ -1489,7 +1813,7 @@ impl OneDriveInner {
                         status = status.as_u16(),
                         attempt = throttle_attempts,
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                        url = redact_url_query(url),
+                        url = %redact_url_sensitive(url),
                         "Microsoft Graph rate limit / transient unavailability; backing off before retry"
                     );
                     tokio::time::sleep(delay).await;
@@ -1510,11 +1834,12 @@ impl OneDriveInner {
     }
 
     /// Sends an unauthenticated (pre-authorized) fragment `PUT` to a Graph `uploadUrl`,
-    /// omitting `Authorization` per Microsoft Graph specification and honoring `429`/`503` backoff.
+    /// omitting `Authorization` per Microsoft Graph specification and sharing `Bytes`
+    /// zero-copy across `429`/`503` retries.
     async fn send_preauth_chunk_put(
         &self,
         upload_url: &str,
-        chunk: &[u8],
+        chunk: Bytes,
         content_range: &str,
         if_match: Option<&HeaderValue>,
     ) -> Result<Response, StorageError> {
@@ -1525,11 +1850,12 @@ impl OneDriveInner {
             let mut req = self
                 .http
                 .put(upload_url)
+                .timeout(self.config.request_timeout)
                 .header(CONTENT_TYPE, BLOB_CONTENT_TYPE)
                 .header(CONTENT_LENGTH, chunk.len())
                 .header(CONTENT_RANGE, content_range_val.clone())
                 .header(ACCEPT, "application/json")
-                .body(chunk.to_vec());
+                .body(chunk.clone());
             if let Some(etag) = if_match {
                 req = req.header(IF_MATCH, etag.clone());
             }
@@ -1574,14 +1900,21 @@ impl OneDriveInner {
     }
 
     async fn cancel_upload_session_best_effort(&self, upload_url: &str) {
-        let _ = self.http.delete(upload_url).send().await;
+        let _ = self
+            .http
+            .delete(upload_url)
+            .timeout(self.config.request_timeout)
+            .send()
+            .await;
     }
 
     async fn send_preauth_download(&self, download_url: &str) -> Result<Response, StorageError> {
-        let _verified = parse_http_url(download_url)?;
+        let _verified = parse_preauth_url(download_url, self.config.allow_insecure_http)?;
         let mut throttle_attempts = 0_u32;
 
         loop {
+            // Streaming downloads rely on client `connect_timeout` + `read_timeout`
+            // (no whole-response `.timeout()` that would cut off large active transfers).
             let resp = self
                 .http
                 .get(download_url)
@@ -1618,10 +1951,76 @@ impl OneDriveInner {
         }
     }
 
+    async fn fetch_delta_pages(
+        &self,
+        mounted: &Arc<MountedOneDriveWorkspace>,
+        start_url: String,
+    ) -> Result<DeltaFetchOutcome, StorageError> {
+        let mut current_url = start_url;
+        let mut collected_items: Vec<GraphDriveItem> = Vec::new();
+        let mut visited_links: BTreeSet<String> = BTreeSet::new();
+        let mut pages = 0_usize;
+
+        loop {
+            if pages >= MAX_GRAPH_PAGINATION_PAGES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Microsoft Graph /delta exceeded maximum page limit ({MAX_GRAPH_PAGINATION_PAGES}) for workspace `{}`",
+                    mounted.workspace_id
+                )));
+            }
+            pages += 1;
+
+            let resp = self
+                .send_graph_request(Method::GET, &current_url, true, |req| {
+                    req.header(ACCEPT, "application/json")
+                })
+                .await?;
+
+            match resp.status() {
+                StatusCode::OK => {
+                    let page: GraphCollectionResponse = resp.json().await.map_err(|err| {
+                        StorageError::BackendUnavailable(format!(
+                            "invalid Microsoft Graph /delta payload for workspace `{}`: {}",
+                            mounted.workspace_id,
+                            sanitize_reqwest_error(&err)
+                        ))
+                    })?;
+                    collected_items.extend(page.value);
+                    if let Some(next) = page.next_link {
+                        let _ = self.ensure_same_graph_origin(&next)?;
+                        if !visited_links.insert(next.clone()) {
+                            return Err(StorageError::BackendUnavailable(format!(
+                                "Microsoft Graph /delta returned cyclic @odata.nextLink for workspace `{}`",
+                                mounted.workspace_id
+                            )));
+                        }
+                        current_url = next;
+                    } else {
+                        let new_delta_link = match page.delta_link {
+                            Some(delta) => {
+                                let _ = self.ensure_same_graph_origin(&delta)?;
+                                Some(delta)
+                            }
+                            None => None,
+                        };
+                        return Ok(DeltaFetchOutcome::Items {
+                            items: collected_items,
+                            delta_link: new_delta_link,
+                        });
+                    }
+                }
+                StatusCode::NOT_FOUND => return Ok(DeltaFetchOutcome::WorkspaceMissing),
+                StatusCode::GONE => return Ok(DeltaFetchOutcome::ResyncRequired),
+                status => return Err(map_unexpected_graph_status("delta", status, None)),
+            }
+        }
+    }
+
     async fn poll_mounted_delta(
         &self,
         mounted: &Arc<MountedOneDriveWorkspace>,
     ) -> Result<Vec<SyncEvent>, StorageError> {
+        let _poll_guard = mounted.delta_poll_lock.lock().await;
         let mut reset_attempted = false;
 
         loop {
@@ -1636,88 +2035,47 @@ impl OneDriveInner {
                     .unwrap_or_else(|| self.workspace_delta_url(&mounted.workspace_id))
             };
 
-            let mut current_url = start_url;
-            let mut collected_items: Vec<GraphDriveItem> = Vec::new();
-            let mut new_delta_link: Option<String> = None;
-            let mut needs_resync = false;
+            let outcome = match self.fetch_delta_pages(mounted, start_url).await {
+                Ok(out) => out,
+                Err(err) => {
+                    let posture = match &err {
+                        StorageError::Offline(_) => SyncState::Offline,
+                        _ => SyncState::Error(err.to_string()),
+                    };
+                    let wakers = transition_workspace_posture(mounted, posture);
+                    wake_all(wakers);
+                    return Err(err);
+                }
+            };
 
-            loop {
-                let resp = match self
-                    .send_graph_request(Method::GET, &current_url, |req| {
-                        req.header(ACCEPT, "application/json")
-                    })
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let posture = match &err {
-                            StorageError::Offline(_) => SyncState::Offline,
-                            _ => SyncState::Error(err.to_string()),
-                        };
-                        let wakers = transition_workspace_posture(mounted, posture);
-                        wake_all(wakers);
-                        return Err(err);
-                    }
-                };
-
-                match resp.status() {
-                    StatusCode::OK => {
-                        let page: GraphCollectionResponse = resp.json().await.map_err(|err| {
-                            StorageError::BackendUnavailable(format!(
-                                "invalid Microsoft Graph /delta payload for workspace `{}`: {err}",
-                                mounted.workspace_id
-                            ))
-                        })?;
-                        collected_items.extend(page.value);
-                        if let Some(next) = page.next_link {
-                            let _ = self.ensure_same_graph_origin(&next)?;
-                            current_url = next;
-                        } else {
-                            if let Some(delta) = page.delta_link {
-                                let _ = self.ensure_same_graph_origin(&delta)?;
-                                new_delta_link = Some(delta);
-                            }
-                            break;
-                        }
-                    }
-                    StatusCode::NOT_FOUND => {
-                        // Workspace partition folder has not been created yet; treat as empty synced.
-                        let (emitted, wakers) = recover_workspace_synced_if_needed(mounted);
-                        wake_all(wakers);
-                        return Ok(emitted);
-                    }
-                    StatusCode::GONE if !reset_attempted => {
-                        // Graph `resyncRequired`: clear stale delta cursor and re-sync once.
-                        reset_attempted = true;
-                        needs_resync = true;
-                        let mut state = mounted
-                            .delta_state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        state.delta_link = None;
-                        break;
-                    }
-                    status => {
-                        let err = map_unexpected_graph_status("delta", status, None);
-                        let posture = if matches!(err, StorageError::Offline(_)) {
-                            SyncState::Offline
-                        } else {
-                            SyncState::Error(err.to_string())
-                        };
-                        let wakers = transition_workspace_posture(mounted, posture);
-                        wake_all(wakers);
-                        return Err(err);
-                    }
+            match outcome {
+                DeltaFetchOutcome::WorkspaceMissing => {
+                    let (emitted, wakers) = recover_workspace_synced_if_needed(mounted);
+                    wake_all(wakers);
+                    return Ok(emitted);
+                }
+                DeltaFetchOutcome::ResyncRequired if !reset_attempted => {
+                    reset_attempted = true;
+                    let mut state = mounted
+                        .delta_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.delta_link = None;
+                }
+                DeltaFetchOutcome::ResyncRequired => {
+                    let err = map_unexpected_graph_status("delta", StatusCode::GONE, None);
+                    let wakers =
+                        transition_workspace_posture(mounted, SyncState::Error(err.to_string()));
+                    wake_all(wakers);
+                    return Err(err);
+                }
+                DeltaFetchOutcome::Items { items, delta_link } => {
+                    let (emitted, wakers) =
+                        apply_delta_batch(mounted, items, delta_link, reset_attempted);
+                    wake_all(wakers);
+                    return Ok(emitted);
                 }
             }
-
-            if needs_resync {
-                continue;
-            }
-
-            let (emitted, wakers) = apply_delta_batch(mounted, collected_items, new_delta_link);
-            wake_all(wakers);
-            return Ok(emitted);
         }
     }
 
@@ -1786,6 +2144,15 @@ impl OneDriveInner {
     }
 }
 
+enum DeltaFetchOutcome {
+    Items {
+        items: Vec<GraphDriveItem>,
+        delta_link: Option<String>,
+    },
+    WorkspaceMissing,
+    ResyncRequired,
+}
+
 // ============================================================================
 // StorageBackend Implementation
 // ============================================================================
@@ -1806,6 +2173,7 @@ impl StorageBackend for OneDriveStorageBackend {
             }
             let mounted = Arc::new(MountedOneDriveWorkspace {
                 workspace_id: workspace_id.clone(),
+                delta_poll_lock: AsyncMutex::new(()),
                 delta_state: Mutex::new(DeltaWorkspaceState::new()),
                 broker: WorkspaceEventBroker::new(
                     workspace_id.clone(),
@@ -1880,9 +2248,42 @@ impl StorageBackend for OneDriveStorageBackend {
                 self.inner.send_preauth_download(download_url).await?
             } else {
                 let content_url = self.inner.blob_content_url(address);
-                self.inner
-                    .send_graph_request(Method::GET, &content_url, |req| req)
-                    .await?
+                let initial = self
+                    .inner
+                    .send_graph_request(Method::GET, &content_url, false, |req| req)
+                    .await?;
+                if matches!(
+                    initial.status(),
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                ) {
+                    let loc = initial
+                        .headers()
+                        .get(LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            StorageError::BackendUnavailable(format!(
+                                "Microsoft Graph content redirect for `{address}` omitted Location header"
+                            ))
+                        })?;
+                    let base = Url::parse(&content_url).map_err(|_| {
+                        StorageError::BackendUnavailable("invalid content URL".to_owned())
+                    })?;
+                    let resolved = base.join(loc).map_err(|_| {
+                        StorageError::BackendUnavailable(format!(
+                            "Microsoft Graph content redirect for `{address}` had malformed Location"
+                        ))
+                    })?;
+                    let validated = parse_preauth_url(
+                        resolved.as_str(),
+                        self.inner.config.allow_insecure_http,
+                    )?;
+                    self.inner.send_preauth_download(validated.as_str()).await?
+                } else {
+                    initial
+                }
             };
 
             match resp.status() {
@@ -1894,7 +2295,10 @@ impl StorageBackend for OneDriveStorageBackend {
                         &item,
                         fallback_etag.as_deref(),
                     )?;
-                    let stream = BlobStream::from_stream(HttpResponseChunkStream::new(resp));
+                    let stream = BlobStream::from_stream(HttpResponseChunkStream::new(
+                        resp,
+                        self.inner.config.read_chunk_size,
+                    ));
                     Ok(BlobObject::new(metadata, stream))
                 }
                 StatusCode::NOT_FOUND => Err(StorageError::NotFound {
@@ -1913,21 +2317,17 @@ impl StorageBackend for OneDriveStorageBackend {
     fn put_blob_atomic<'a>(
         &'a self,
         address: &'a BlobAddress,
-        mut stream: BlobStream,
+        stream: BlobStream,
         condition: WriteCondition,
     ) -> BoxFuture<'a, Result<BlobMetadata, StorageError>> {
         Box::pin(async move {
             let mounted = self.get_mounted(&address.workspace_id)?;
             let simple_limit = self.inner.config.simple_upload_limit_bytes;
 
-            // Drain ciphertext stream completely before issuing any remote mutation so
-            // mid-stream read errors guarantee zero partial remote state and give us
-            // exact total length for Graph `Content-Range` upload sessions.
-            let mut payload = Vec::new();
-            while let Some(chunk_res) = stream.next_chunk().await {
-                let chunk = chunk_res?;
-                payload.extend_from_slice(&chunk);
-            }
+            // Buffer small payloads up to `simple_upload_limit_bytes` in memory and spill
+            // larger blobs to an auto-cleaned temporary file so RAM usage stays bounded
+            // and mid-stream failures never initiate partial remote uploads.
+            let staged = stage_blob_stream(stream, simple_limit).await?;
 
             // Re-check mount ownership in case the workspace was unmounted while streaming.
             let current = self.get_mounted(&address.workspace_id)?;
@@ -1937,14 +2337,21 @@ impl StorageBackend for OneDriveStorageBackend {
                 ));
             }
 
-            // Empty (0-byte) blobs always use simple PUT because Graph upload sessions
-            // require a non-empty byte range (`bytes 0-(N-1)/N`).
-            if payload.is_empty() || payload.len() <= simple_limit {
-                self.upload_simple(&mounted, address, payload, &condition)
+            match staged {
+                StagedPayload::InMemory(bytes) => {
+                    self.upload_simple(&mounted, address, bytes, &condition)
+                        .await
+                }
+                StagedPayload::SpilledFile {
+                    file,
+                    _guard,
+                    total_len,
+                } => {
+                    self.upload_via_session_from_file(
+                        &mounted, address, file, total_len, &condition,
+                    )
                     .await
-            } else {
-                self.upload_via_session(&mounted, address, &payload, &condition)
-                    .await
+                }
             }
         })
     }
@@ -1964,7 +2371,7 @@ impl StorageBackend for OneDriveStorageBackend {
 
             let resp = self
                 .inner
-                .send_graph_request(Method::DELETE, &url, |mut req| {
+                .send_graph_request(Method::DELETE, &url, true, |mut req| {
                     if let Some(ref etag) = if_match_val {
                         req = req.header(IF_MATCH, etag.clone());
                     }
@@ -2008,11 +2415,20 @@ impl StorageBackend for OneDriveStorageBackend {
             let _mounted = self.get_mounted(workspace_id)?;
             let mut next_url = self.inner.workspace_children_url(workspace_id);
             let mut blobs: BTreeMap<BlobId, BlobMetadata> = BTreeMap::new();
+            let mut visited_links: BTreeSet<String> = BTreeSet::new();
+            let mut pages = 0_usize;
 
             loop {
+                if pages >= MAX_GRAPH_PAGINATION_PAGES {
+                    return Err(StorageError::BackendUnavailable(format!(
+                        "Microsoft Graph /children exceeded maximum page limit ({MAX_GRAPH_PAGINATION_PAGES}) for workspace `{workspace_id}`"
+                    )));
+                }
+                pages += 1;
+
                 let resp = self
                     .inner
-                    .send_graph_request(Method::GET, &next_url, |req| {
+                    .send_graph_request(Method::GET, &next_url, true, |req| {
                         req.header(ACCEPT, "application/json")
                     })
                     .await?;
@@ -2021,7 +2437,8 @@ impl StorageBackend for OneDriveStorageBackend {
                     StatusCode::OK => {
                         let page: GraphCollectionResponse = resp.json().await.map_err(|err| {
                             StorageError::BackendUnavailable(format!(
-                                "invalid Microsoft Graph /children payload for workspace `{workspace_id}`: {err}"
+                                "invalid Microsoft Graph /children payload for workspace `{workspace_id}`: {}",
+                                sanitize_reqwest_error(&err)
                             ))
                         })?;
 
@@ -2041,6 +2458,11 @@ impl StorageBackend for OneDriveStorageBackend {
 
                         if let Some(link) = page.next_link {
                             let _ = self.inner.ensure_same_graph_origin(&link)?;
+                            if !visited_links.insert(link.clone()) {
+                                return Err(StorageError::BackendUnavailable(format!(
+                                    "Microsoft Graph /children returned cyclic @odata.nextLink for workspace `{workspace_id}`"
+                                )));
+                            }
                             next_url = link;
                         } else {
                             break;
@@ -2073,10 +2495,10 @@ impl StorageBackend for OneDriveStorageBackend {
 }
 
 // ============================================================================
-// Streaming HTTP Download Adapter
+// Streaming HTTP Download Adapter (Honors `read_chunk_size` & Scrubs Errors)
 // ============================================================================
 
-type HttpChunkReadFuture = BoxFuture<'static, (Response, Result<Option<Vec<u8>>, reqwest::Error>)>;
+type HttpChunkReadFuture = BoxFuture<'static, (Response, Result<Option<Bytes>, reqwest::Error>)>;
 
 enum HttpReadState {
     Idle(Option<Response>),
@@ -2086,12 +2508,16 @@ enum HttpReadState {
 
 struct HttpResponseChunkStream {
     state: HttpReadState,
+    pending: Bytes,
+    read_chunk_size: usize,
 }
 
 impl HttpResponseChunkStream {
-    const fn new(response: Response) -> Self {
+    const fn new(response: Response, read_chunk_size: usize) -> Self {
         Self {
             state: HttpReadState::Idle(Some(response)),
+            pending: Bytes::new(),
+            read_chunk_size,
         }
     }
 }
@@ -2101,6 +2527,14 @@ impl AsyncByteStream for HttpResponseChunkStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Vec<u8>, StorageError>>> {
+        let max_chunk = self.read_chunk_size.max(1);
+
+        if !self.pending.is_empty() {
+            let take = self.pending.len().min(max_chunk);
+            let out = self.pending.split_to(take).to_vec();
+            return Poll::Ready(Some(Ok(out)));
+        }
+
         loop {
             match &mut self.state {
                 HttpReadState::Done => return Poll::Ready(None),
@@ -2110,18 +2544,24 @@ impl AsyncByteStream for HttpResponseChunkStream {
                         return Poll::Ready(None);
                     };
                     let fut = Box::pin(async move {
-                        let res = resp.chunk().await.map(|opt| opt.map(|b| b.to_vec()));
+                        let res = resp.chunk().await;
                         (resp, res)
                     });
                     self.state = HttpReadState::Reading(fut);
                 }
                 HttpReadState::Reading(fut) => match fut.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready((resp, Ok(Some(bytes)))) => {
+                    Poll::Ready((resp, Ok(Some(mut bytes)))) => {
                         self.state = HttpReadState::Idle(Some(resp));
-                        if !bytes.is_empty() {
-                            return Poll::Ready(Some(Ok(bytes)));
+                        if bytes.is_empty() {
+                            continue;
                         }
+                        if bytes.len() <= max_chunk {
+                            return Poll::Ready(Some(Ok(bytes.to_vec())));
+                        }
+                        let first = bytes.split_to(max_chunk);
+                        self.pending = bytes;
+                        return Poll::Ready(Some(Ok(first.to_vec())));
                     }
                     Poll::Ready((_, Ok(None))) => {
                         self.state = HttpReadState::Done;
@@ -2130,7 +2570,8 @@ impl AsyncByteStream for HttpResponseChunkStream {
                     Poll::Ready((_, Err(err))) => {
                         self.state = HttpReadState::Done;
                         return Poll::Ready(Some(Err(StorageError::StreamError(format!(
-                            "failed streaming ciphertext chunk from OneDrive: {err}"
+                            "failed streaming ciphertext chunk from OneDrive: {}",
+                            sanitize_reqwest_error(&err)
                         )))));
                     }
                 },
@@ -2183,10 +2624,13 @@ fn apply_delta_batch(
     mounted: &MountedOneDriveWorkspace,
     items: Vec<GraphDriveItem>,
     new_delta_link: Option<String>,
+    is_full_resync: bool,
 ) -> (Vec<SyncEvent>, Vec<core::task::Waker>) {
     let mut emitted = Vec::new();
     let mut wakers = Vec::new();
     let ts = now_epoch_ms();
+    let mut seen_blobs: BTreeSet<BlobId> = BTreeSet::new();
+    let mut seen_conflicts: BTreeMap<BlobId, BTreeSet<String>> = BTreeMap::new();
 
     let mut state = mounted
         .delta_state
@@ -2220,44 +2664,19 @@ fn apply_delta_batch(
 
         // Check conflict artifact patterns first (e.g., `<blob-id>_conflict-<suffix>` or `<blob-id> (1)`).
         if let Some((orig_id, opaque_conflict_id)) = parse_onedrive_conflict_filename(raw_name) {
-            let conflict_version = extract_item_version(&item, None).ok();
-            let local_version = state.known_blobs.get(&orig_id).map(|m| m.version.clone());
-
-            let newly_tracked = state
-                .active_conflicts
-                .entry(orig_id.clone())
-                .or_default()
-                .insert(raw_name.clone());
-
-            if let Some(ref conflict_blob_id) = opaque_conflict_id
-                && let Ok(conflict_meta) =
-                    drive_item_to_metadata(&mounted.workspace_id, conflict_blob_id, &item, None)
-            {
-                if let Some(ref item_id) = item.id {
-                    state
-                        .item_id_index
-                        .insert(item_id.clone(), conflict_blob_id.clone());
-                }
-                state
-                    .known_blobs
-                    .insert(conflict_blob_id.clone(), conflict_meta);
-            }
-
-            if newly_tracked {
-                let mut detail = ConflictDetail::new(local_version, conflict_version.clone());
-                if let Some(conflict_blob_id) = opaque_conflict_id {
-                    detail = detail.with_conflicting_blob_id(conflict_blob_id);
-                }
-                let (evt, w) = mounted.broker.publish_locked(
-                    Some(orig_id),
-                    SyncState::Conflict,
-                    conflict_version,
-                    Some(detail),
-                    ts,
-                );
-                emitted.push(evt);
-                wakers.extend(w);
-            }
+            handle_delta_conflict_upsert(
+                mounted,
+                &mut state,
+                &item,
+                raw_name,
+                orig_id,
+                opaque_conflict_id,
+                ts,
+                &mut seen_blobs,
+                &mut seen_conflicts,
+                &mut emitted,
+                &mut wakers,
+            );
             continue;
         }
 
@@ -2268,6 +2687,7 @@ fn apply_delta_batch(
             continue;
         };
 
+        seen_blobs.insert(blob_id.clone());
         if let Some(ref item_id) = item.id {
             state.item_id_index.insert(item_id.clone(), blob_id.clone());
         }
@@ -2291,7 +2711,155 @@ fn apply_delta_batch(
         }
     }
 
+    if is_full_resync {
+        prune_vanished_after_full_resync(
+            mounted,
+            &mut state,
+            &seen_blobs,
+            &seen_conflicts,
+            ts,
+            &mut emitted,
+            &mut wakers,
+        );
+    }
+
     (emitted, wakers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_delta_conflict_upsert(
+    mounted: &MountedOneDriveWorkspace,
+    state: &mut DeltaWorkspaceState,
+    item: &GraphDriveItem,
+    raw_name: &str,
+    orig_id: BlobId,
+    opaque_conflict_id: Option<BlobId>,
+    ts: u64,
+    seen_blobs: &mut BTreeSet<BlobId>,
+    seen_conflicts: &mut BTreeMap<BlobId, BTreeSet<String>>,
+    emitted: &mut Vec<SyncEvent>,
+    wakers: &mut Vec<core::task::Waker>,
+) {
+    let conflict_version = extract_item_version(item, None).ok();
+    let local_version = state.known_blobs.get(&orig_id).map(|m| m.version.clone());
+
+    seen_conflicts
+        .entry(orig_id.clone())
+        .or_default()
+        .insert(raw_name.to_owned());
+
+    if let Some(ref item_id) = item.id {
+        state
+            .conflict_item_id_index
+            .insert(item_id.clone(), (orig_id.clone(), raw_name.to_owned()));
+    }
+
+    let newly_tracked = state
+        .active_conflicts
+        .entry(orig_id.clone())
+        .or_default()
+        .insert(raw_name.to_owned());
+
+    if let Some(ref conflict_blob_id) = opaque_conflict_id
+        && let Ok(conflict_meta) =
+            drive_item_to_metadata(&mounted.workspace_id, conflict_blob_id, item, None)
+    {
+        seen_blobs.insert(conflict_blob_id.clone());
+        if let Some(ref item_id) = item.id {
+            state
+                .item_id_index
+                .insert(item_id.clone(), conflict_blob_id.clone());
+        }
+        state
+            .known_blobs
+            .insert(conflict_blob_id.clone(), conflict_meta);
+    }
+
+    if newly_tracked {
+        let mut detail = ConflictDetail::new(local_version, conflict_version.clone());
+        if let Some(conflict_blob_id) = opaque_conflict_id {
+            detail = detail.with_conflicting_blob_id(conflict_blob_id);
+        }
+        let (evt, w) = mounted.broker.publish_locked(
+            Some(orig_id),
+            SyncState::Conflict,
+            conflict_version,
+            Some(detail),
+            ts,
+        );
+        emitted.push(evt);
+        wakers.extend(w);
+    }
+}
+
+/// Prunes stale entries from `known_blobs` and `active_conflicts` that were absent
+/// from a full `/delta` resync snapshot (e.g. deleted during a `410 Gone` gap).
+fn prune_vanished_after_full_resync(
+    mounted: &MountedOneDriveWorkspace,
+    state: &mut DeltaWorkspaceState,
+    seen_blobs: &BTreeSet<BlobId>,
+    seen_conflicts: &BTreeMap<BlobId, BTreeSet<String>>,
+    ts: u64,
+    emitted: &mut Vec<SyncEvent>,
+    wakers: &mut Vec<core::task::Waker>,
+) {
+    // 1. Prune vanished conflicts first and track origins whose conflict set became empty.
+    let mut resolved_conflict_origins: Vec<BlobId> = Vec::new();
+    let existing_conflict_origins: Vec<BlobId> = state.active_conflicts.keys().cloned().collect();
+    for orig_id in existing_conflict_origins {
+        let live_names = seen_conflicts.get(&orig_id);
+        let became_empty = if let Some(tracked) = state.active_conflicts.get_mut(&orig_id) {
+            tracked.retain(|name| live_names.is_some_and(|live| live.contains(name)));
+            tracked.is_empty()
+        } else {
+            false
+        };
+        if became_empty {
+            state.active_conflicts.remove(&orig_id);
+            resolved_conflict_origins.push(orig_id);
+        }
+    }
+    state.conflict_item_id_index.retain(|_, (orig_id, name)| {
+        state
+            .active_conflicts
+            .get(orig_id)
+            .is_some_and(|names| names.contains(name))
+    });
+
+    // 2. Prune vanished blobs and emit deletion convergence events.
+    let vanished_blobs: Vec<BlobId> = state
+        .known_blobs
+        .keys()
+        .filter(|id| !seen_blobs.contains(*id))
+        .cloned()
+        .collect();
+    for blob_id in vanished_blobs {
+        let _ = state.known_blobs.remove(&blob_id);
+        state.item_id_index.retain(|_, v| v != &blob_id);
+        if parse_onedrive_conflict_filename(blob_id.as_str()).is_none() {
+            let (evt, w) =
+                mounted
+                    .broker
+                    .publish_locked(Some(blob_id), SyncState::Synced, None, None, ts);
+            emitted.push(evt);
+            wakers.extend(w);
+        }
+    }
+
+    // 3. Emit Synced for original blobs whose conflicts all vanished while the blob remains.
+    for orig_id in resolved_conflict_origins {
+        if let Some(orig_meta) = state.known_blobs.get(&orig_id) {
+            let (evt, w) = mounted.broker.publish_locked(
+                Some(orig_id),
+                SyncState::Synced,
+                Some(orig_meta.version.clone()),
+                None,
+                ts,
+            );
+            emitted.push(evt);
+            wakers.extend(w);
+        }
+    }
 }
 
 fn handle_delta_deleted_item(
@@ -2302,7 +2870,13 @@ fn handle_delta_deleted_item(
     emitted: &mut Vec<SyncEvent>,
     wakers: &mut Vec<core::task::Waker>,
 ) {
-    // Resolve deleted blob either by opaque name or by Graph DriveItem ID index.
+    // Check conflict index by Graph `item.id` first so nameless deleted conflict tombstones
+    // cleanly clear `active_conflicts` (including non-opaque rename copies like `blob (1)`).
+    let indexed_conflict = item
+        .id
+        .as_deref()
+        .and_then(|id| state.conflict_item_id_index.remove(id));
+
     let resolved_blob_id = item
         .name
         .as_deref()
@@ -2317,11 +2891,18 @@ fn handle_delta_deleted_item(
         let _ = state.item_id_index.remove(item_id);
     }
 
-    if let Some(raw_name) = item.name.as_deref()
-        && let Some((orig_id, _)) = parse_onedrive_conflict_filename(raw_name)
-    {
+    let conflict_entry = indexed_conflict.or_else(|| {
+        let raw_name = item.name.as_deref()?;
+        let (orig_id, _) = parse_onedrive_conflict_filename(raw_name)?;
+        Some((orig_id, raw_name.to_owned()))
+    });
+
+    if let Some((orig_id, raw_name)) = conflict_entry {
+        state
+            .conflict_item_id_index
+            .retain(|_, (o, n)| !(o == &orig_id && n == &raw_name));
         if let Some(set) = state.active_conflicts.get_mut(&orig_id) {
-            set.remove(raw_name);
+            set.remove(&raw_name);
             if set.is_empty() {
                 state.active_conflicts.remove(&orig_id);
                 let orig_ver = state.known_blobs.get(&orig_id).map(|m| m.version.clone());
@@ -2462,18 +3043,37 @@ fn publish_and_build_conflict(
 // HTTP, URL, ETag, and Retry-After Utility Helpers
 // ============================================================================
 
-fn parse_http_url(raw: &str) -> Result<Url, StorageError> {
+fn parse_http_url(raw: &str, allow_insecure_http: bool) -> Result<Url, StorageError> {
     let parsed = Url::parse(raw).map_err(|err| {
         StorageError::BackendUnavailable(format!(
             "invalid OneDrive HTTP URL `{}`: {err}",
-            redact_url_query(raw)
+            redact_url_sensitive(raw)
         ))
     })?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(StorageError::BackendUnavailable(format!(
-            "unsupported OneDrive URL scheme `{}`",
-            parsed.scheme()
-        )));
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if allow_insecure_http => Ok(parsed),
+        "http" => Err(StorageError::BackendUnavailable(
+            "refusing insecure http:// OneDrive URL; set allow_insecure_http=true only for local mock testing"
+                .to_owned(),
+        )),
+        scheme => Err(StorageError::BackendUnavailable(format!(
+            "unsupported OneDrive URL scheme `{scheme}`"
+        ))),
+    }
+}
+
+fn parse_preauth_url(raw: &str, allow_insecure_http: bool) -> Result<Url, StorageError> {
+    let parsed = parse_http_url(raw, allow_insecure_http)?;
+    if parsed.host_str().is_none() {
+        return Err(StorageError::BackendUnavailable(
+            "pre-authenticated OneDrive URL omitted host".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(StorageError::BackendUnavailable(
+            "refusing pre-authenticated OneDrive URL containing embedded userinfo".to_owned(),
+        ));
     }
     Ok(parsed)
 }
@@ -2484,19 +3084,31 @@ fn is_same_origin(base: &Url, target: &Url) -> bool {
         && base.port_or_known_default() == target.port_or_known_default()
 }
 
-/// Strips any query string or fragment from a URL before logging or formatting errors
-/// so pre-authenticated upload/download/delta tokens are never leaked.
-fn redact_url_query(url: &str) -> &str {
-    let without_query = url.split('?').next().unwrap_or(url);
-    without_query.split('#').next().unwrap_or(without_query)
+/// Strips userinfo (`user:pass@`), query strings (`?...`), and fragments (`#...`) from a URL
+/// before logging or formatting errors so pre-authenticated upload/download/delta tokens
+/// and embedded credentials are never leaked.
+fn redact_url_sensitive(raw: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.into();
+    }
+    let without_query = raw.split('?').next().unwrap_or(raw);
+    let without_frag = without_query.split('#').next().unwrap_or(without_query);
+    without_frag.to_owned()
 }
 
 fn build_bearer_header(token: &BearerToken) -> Result<HeaderValue, StorageError> {
-    HeaderValue::from_str(&format!("Bearer {}", token.expose_secret())).map_err(|_| {
+    let formatted = Zeroizing::new(format!("Bearer {}", token.expose_secret()));
+    let mut header = HeaderValue::from_str(&formatted).map_err(|_| {
         StorageError::BackendUnavailable(
             "failed to encode OAuth bearer Authorization header".to_owned(),
         )
-    })
+    })?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 fn header_value_from_str(val: &str) -> Result<HeaderValue, StorageError> {
@@ -2592,7 +3204,6 @@ fn compute_retry_delay(
 }
 
 fn classify_transport_error(err: &reqwest::Error) -> StorageError {
-    // Strip URL query strings so pre-authenticated tokens cannot leak via reqwest error messages.
     if err.is_connect() || err.is_timeout() {
         StorageError::Offline(format!(
             "Microsoft Graph endpoint unreachable or timed out: {}",
@@ -2610,8 +3221,9 @@ fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
     let mut cleaned = err.to_string();
     if let Some(url) = err.url() {
         let raw_url = url.as_str();
-        if raw_url.contains('?') {
-            cleaned = cleaned.replace(raw_url, redact_url_query(raw_url));
+        let redacted = redact_url_sensitive(raw_url);
+        if raw_url != redacted {
+            cleaned = cleaned.replace(raw_url, &redacted);
         }
     }
     cleaned
@@ -2649,7 +3261,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn bearer_token_redacts_debug_and_rejects_header_injection() {
+    fn bearer_token_redacts_debug_marks_header_sensitive_and_rejects_injection() {
         let secret = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.super-secret-token";
         let token = BearerToken::new(secret).unwrap();
         assert_eq!(token.expose_secret(), secret);
@@ -2657,6 +3269,13 @@ mod tests {
         let debug_out = format!("{token:?}");
         assert_eq!(debug_out, "BearerToken(\"[REDACTED]\")");
         assert!(!debug_out.contains("super-secret-token"));
+
+        let hdr = build_bearer_header(&token).unwrap();
+        assert!(hdr.is_sensitive());
+        let mut map = HeaderMap::new();
+        map.insert(AUTHORIZATION, hdr);
+        let map_debug = format!("{map:?}");
+        assert!(!map_debug.contains("super-secret-token"));
 
         let provider = StaticBearerTokenProvider::new(token);
         let provider_debug = format!("{provider:?}");
@@ -2672,13 +3291,14 @@ mod tests {
     }
 
     #[test]
-    fn config_validates_urls_and_builds_opaque_paths() {
+    fn config_validates_tls_clean_urls_chunk_alignment_and_paths() {
         let ws = WorkspaceId::new("ws_0194f1e0-884c").unwrap();
         let blob = BlobId::new("blob_9f86d081-aabb").unwrap();
         let addr = BlobAddress::new(ws.clone(), blob);
 
         let cfg = OneDriveConfig::new();
         assert!(cfg.validate().is_ok());
+        assert!(!cfg.allow_insecure_http);
         assert_eq!(cfg.workspace_relative_path(&ws), "/Veil/ws_0194f1e0-884c");
         assert_eq!(
             cfg.blob_relative_path(&addr),
@@ -2688,19 +3308,61 @@ mod tests {
         let gov_cfg = OneDriveConfig::new()
             .with_graph_base_url("https://graph.microsoft.us/v1.0")
             .with_drive_target(OneDriveDriveTarget::DriveId("b!drive_123".to_owned()))
-            .with_root_path("/OrgVault/Veil");
+            .with_root_path("/OrgVault/Veil")
+            .with_upload_chunk_size(ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT);
         assert!(gov_cfg.validate().is_ok());
         assert_eq!(
             gov_cfg.blob_relative_path(&addr),
             "/OrgVault/Veil/ws_0194f1e0-884c/blob_9f86d081-aabb"
         );
 
+        // Cleartext http:// rejected by default; accepted only with explicit opt-in.
         assert!(
             OneDriveConfig::new()
-                .with_graph_base_url("ftp://graph.microsoft.com/v1.0")
+                .with_graph_base_url("http://127.0.0.1:8080/v1.0")
                 .validate()
                 .is_err()
         );
+        assert!(
+            OneDriveConfig::new()
+                .with_graph_base_url("http://127.0.0.1:8080/v1.0")
+                .with_allow_insecure_http(true)
+                .validate()
+                .is_ok()
+        );
+
+        // Reject query, fragment, embedded credentials, bad schemes, and traversal paths.
+        for bad_url in [
+            "ftp://graph.microsoft.com/v1.0",
+            "https://graph.microsoft.com/v1.0?foo=bar",
+            "https://graph.microsoft.com/v1.0#frag",
+            "https://user:pass@graph.microsoft.com/v1.0",
+        ] {
+            assert!(
+                OneDriveConfig::new()
+                    .with_graph_base_url(bad_url)
+                    .validate()
+                    .is_err(),
+                "expected invalid graph_base_url `{bad_url}` to be rejected"
+            );
+        }
+
+        // Reject unaligned or oversized Graph upload chunk sizes.
+        for bad_chunk in [
+            0,
+            1024,
+            ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT + 1,
+            ONEDRIVE_MAX_UPLOAD_CHUNK_BYTES + ONEDRIVE_UPLOAD_CHUNK_ALIGNMENT,
+        ] {
+            assert!(
+                OneDriveConfig::new()
+                    .with_upload_chunk_size(bad_chunk)
+                    .validate()
+                    .is_err(),
+                "expected invalid upload_chunk_size `{bad_chunk}` to be rejected"
+            );
+        }
+
         assert!(
             OneDriveConfig::new()
                 .with_root_path("/Veil/../escape")
@@ -2738,21 +3400,21 @@ mod tests {
     }
 
     #[test]
-    fn redact_url_query_strips_tokens_and_fragments() {
+    fn redact_url_sensitive_strips_userinfo_tokens_and_fragments() {
         assert_eq!(
-            redact_url_query(
-                "https://storage.live.com/upload/abc?tempauth=SECRET_TOKEN&sig=123#frag"
+            redact_url_sensitive(
+                "https://alice:hunter2@storage.live.com/upload/abc?tempauth=SECRET_TOKEN&sig=123#frag"
             ),
             "https://storage.live.com/upload/abc"
         );
         assert_eq!(
-            redact_url_query("https://graph.microsoft.com/v1.0/me/drive"),
+            redact_url_sensitive("https://graph.microsoft.com/v1.0/me/drive"),
             "https://graph.microsoft.com/v1.0/me/drive"
         );
     }
 
     #[test]
-    fn detect_local_onedrive_sync_folders_discovers_env_and_platform_dirs() {
+    fn detect_local_onedrive_sync_folders_rejects_relative_env_and_traversal() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let commercial = tmp.path().join("OneDrive - Acme Corp");
@@ -2772,12 +3434,9 @@ mod tests {
         let found = detect_local_onedrive_sync_folders_with_env(
             |key| match key {
                 "OneDriveCommercial" => Some(commercial_str.clone()),
-                "OneDriveConsumer" => Some(
-                    tmp.path()
-                        .join("nonexistent")
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
+                // Relative env paths must be rejected even if they exist (e.g. `.`).
+                "OneDriveConsumer" => Some(".".to_owned()),
+                "OneDrive" => Some("../relative_escape".to_owned()),
                 _ => None,
             },
             Some(&home),
@@ -2795,9 +3454,24 @@ mod tests {
 
         let ws = WorkspaceId::new("ws_local_01").unwrap();
         assert_eq!(
-            found[0].workspace_path("/Veil", &ws),
+            found[0].workspace_path("/Veil", &ws).unwrap(),
             commercial.join("Veil").join("ws_local_01")
         );
+
+        // Traversal and backslash-escape root paths must be rejected cleanly.
+        for bad_root in [
+            "/../../etc",
+            "..\\..\\escape",
+            "/Veil/../other",
+            "C:/Windows",
+        ] {
+            assert!(found[0].veil_root(bad_root).is_err());
+            assert!(found[0].workspace_path(bad_root, &ws).is_err());
+            let bad_cfg = OneDriveConfig::new()
+                .with_local_sync_root(&commercial)
+                .with_root_path(bad_root);
+            assert!(bad_cfg.resolve_local_workspace_dir(&ws).is_none());
+        }
 
         let cfg = OneDriveConfig::new().with_local_sync_root(&commercial);
         assert_eq!(
@@ -2852,13 +3526,16 @@ mod tests {
             "https://graph.microsoft.com/v1.0/me/drive/special/approot"
         );
 
-        let base_url = parse_http_url(base).unwrap();
-        let same =
-            parse_http_url("https://graph.microsoft.com/v1.0/me/drive/root:/Veil:/delta?token=1")
-                .unwrap();
-        let diff_host = parse_http_url("https://evil.example.com/v1.0/me/drive").unwrap();
-        let diff_scheme = parse_http_url("http://graph.microsoft.com/v1.0/me/drive").unwrap();
-        let diff_port = parse_http_url("https://graph.microsoft.com:8443/v1.0/me/drive").unwrap();
+        let base_url = parse_http_url(base, false).unwrap();
+        let same = parse_http_url(
+            "https://graph.microsoft.com/v1.0/me/drive/root:/Veil:/delta?token=1",
+            false,
+        )
+        .unwrap();
+        let diff_host = parse_http_url("https://evil.example.com/v1.0/me/drive", false).unwrap();
+        let diff_scheme = parse_http_url("http://graph.microsoft.com/v1.0/me/drive", true).unwrap();
+        let diff_port =
+            parse_http_url("https://graph.microsoft.com:8443/v1.0/me/drive", false).unwrap();
 
         assert!(is_same_origin(&base_url, &same));
         assert!(!is_same_origin(&base_url, &diff_host));
