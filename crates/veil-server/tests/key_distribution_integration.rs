@@ -41,11 +41,11 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_server::{
     API_ROUTES, AccessMode, AppState, Argon2Config, AuditStore as _, BOOTSTRAP_TOKEN_HEADER,
     CapabilityPublicKeyResponse, CapabilityVerifyingKey, Clock as _, DevicePublicKeyRecord,
-    DeviceRevocationResult, DeviceTrustPosture, InMemoryAuditStore, InMemoryIdentityStore,
-    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyRotationResult, KeyVaultStore,
-    OpaqueResourceRecord, STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, ServerError,
-    SignedCapabilityClaim, TestClock, UserKeyRevocationResult, WrappedKeyEnvelopeRecord,
-    build_router, verify_audit_chain,
+    DeviceRevocationResult, DeviceTrustPosture, ExchangeSessionManager, ExchangeSessionStore,
+    InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore,
+    KeyRotationResult, KeyVaultStore, OpaqueResourceRecord, STEP_UP_HEADER, SecretBytes32,
+    SecretString, ServerConfig, ServerError, SignedCapabilityClaim, TestClock,
+    UserKeyRevocationResult, WrappedKeyEnvelopeRecord, build_router, verify_audit_chain,
 };
 
 /// Spy wrapper around [`InMemoryKeyVaultStore`] that counts every invocation of
@@ -262,6 +262,13 @@ struct KeyDistTestServer {
 
 impl KeyDistTestServer {
     async fn spawn(behind_tls_proxy: bool) -> Self {
+        Self::spawn_with_exchange_capacity(behind_tls_proxy, None).await
+    }
+
+    async fn spawn_with_exchange_capacity(
+        behind_tls_proxy: bool,
+        max_exchange_sessions: Option<usize>,
+    ) -> Self {
         // 2026-06-03 14:00:00 UTC is a Wednesday during business hours.
         let initial_time = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).single().unwrap();
         let clock = Arc::new(TestClock::new(initial_time));
@@ -269,6 +276,10 @@ impl KeyDistTestServer {
         let policy_store = Arc::new(InMemoryPolicyStore::new());
         let key_vault = Arc::new(SpyKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
+        let exchange_sessions: Arc<dyn ExchangeSessionStore> = match max_exchange_sessions {
+            Some(cap) => Arc::new(ExchangeSessionManager::with_max_sessions(cap)),
+            None => Arc::new(ExchangeSessionManager::new()),
+        };
         let bootstrap_token = "veil_key_dist_bootstrap_secret_2026".to_owned();
 
         let mut config = ServerConfig::from_lookup(|_| None).unwrap();
@@ -284,12 +295,13 @@ impl KeyDistTestServer {
         config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
         config.behind_tls_proxy = behind_tls_proxy;
 
-        let state = AppState::with_stores(
+        let state = AppState::with_all_stores(
             Arc::new(config),
             identity_store,
             policy_store,
             Arc::clone(&key_vault) as Arc<dyn KeyVaultStore>,
             Arc::clone(&audit_store) as Arc<dyn veil_server::AuditStore>,
+            exchange_sessions,
             Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
         )
         .unwrap();
@@ -717,7 +729,7 @@ async fn full_lifecycle_create_ephemeral_retrieve_share_rotate_revoke_and_ed2551
     let bob_keys_resp = srv
         .client
         .get(srv.url(&format!(
-            "/v1/users/{}/devices/public-keys?workspace_id=ws_alpha",
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_alpha&device_id=dev_alice_01",
             bob.user_id
         )))
         .bearer_auth(&alice.access_token)
@@ -1553,7 +1565,7 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
     let unauth_pks = srv
         .client
         .get(srv.url(&format!(
-            "/v1/users/{}/devices/public-keys?workspace_id=ws_edge",
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_edge&device_id=dev_b_active",
             alice.user_id
         )))
         .bearer_auth(&bob.access_token)
@@ -1570,7 +1582,10 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
     // Non-admin without workspace_id cannot query another user's public keys.
     let missing_ws_pks = srv
         .client
-        .get(srv.url(&format!("/v1/users/{}/devices/public-keys", alice.user_id)))
+        .get(srv.url(&format!(
+            "/v1/users/{}/devices/public-keys?device_id=dev_b_active",
+            alice.user_id
+        )))
         .bearer_auth(&bob.access_token)
         .header(STEP_UP_HEADER, &bob.step_up_token)
         .send()
@@ -1586,7 +1601,7 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
     let active_only: Value = srv
         .client
         .get(srv.url(&format!(
-            "/v1/users/{}/devices/public-keys?workspace_id=ws_edge",
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_edge&device_id=dev_a1",
             bob.user_id
         )))
         .bearer_auth(&alice.access_token)
@@ -1620,6 +1635,7 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
         .json(&json!({
             "current_blob_id": "blob_edge_v1",
             "key_version": 1,
+            "device_id": "dev_a1",
             "envelopes": [bad_env]
         }))
         .send()
@@ -1655,6 +1671,7 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
         .json(&json!({
             "current_blob_id": "blob_edge_v1",
             "key_version": 0,
+            "device_id": "dev_a1",
             "envelopes": [valid_a1]
         }))
         .send()
@@ -1675,6 +1692,7 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
         .json(&json!({
             "current_blob_id": "blob_edge_v1",
             "key_version": 1,
+            "device_id": "dev_a1",
             "envelopes": [valid_a1, valid_a2]
         }))
         .send()
@@ -1712,7 +1730,7 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
         .post(srv.url("/v1/workspaces/ws_edge/resources/res_edge/share"))
         .bearer_auth(&alice.access_token)
         .header(STEP_UP_HEADER, &alice.step_up_token)
-        .json(&json!({ "envelopes": [revoked_bob_env] }))
+        .json(&json!({ "device_id": "dev_a1", "envelopes": [revoked_bob_env] }))
         .send()
         .await
         .unwrap();
@@ -1736,7 +1754,7 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
         .post(srv.url("/v1/workspaces/ws_edge/resources/res_edge/share"))
         .bearer_auth(&alice.access_token)
         .header(STEP_UP_HEADER, &alice.step_up_token)
-        .json(&json!({ "envelopes": [mismatched_env] }))
+        .json(&json!({ "device_id": "dev_a1", "envelopes": [mismatched_env] }))
         .send()
         .await
         .unwrap();
@@ -1783,4 +1801,366 @@ async fn validation_expired_exchange_session_and_recipient_device_isolation() {
     let expired_body: Value = expired_retrieve.json().await.unwrap();
     assert_eq!(expired_body["error"]["code"], "EXCHANGE_SESSION_EXPIRED");
     assert!(expired_body.get("envelopes").is_none());
+}
+
+#[tokio::test]
+async fn security_review_hardening_xff_spoofing_device_binding_cross_workspace_and_capacity() {
+    let srv = KeyDistTestServer::spawn_with_exchange_capacity(true, Some(1)).await;
+    let admin = srv
+        .provision_actor("admin_sec@veil.test", "AdminSecPass!2026", true)
+        .await;
+    let alice = srv
+        .provision_actor("alice_sec@veil.test", "AliceSecPass!2026", false)
+        .await;
+    let bob_other_ws = srv
+        .provision_actor("bob_other_ws@veil.test", "BobOtherPass!2026", false)
+        .await;
+
+    let alice_managed_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let alice_untrusted_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let bob_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+
+    srv.enroll_device(&alice, "dev_alice_managed", &alice_managed_kp)
+        .await;
+    srv.enroll_device(&alice, "dev_alice_untrusted", &alice_untrusted_kp)
+        .await;
+    srv.enroll_device(&bob_other_ws, "dev_bob_beta", &bob_kp)
+        .await;
+
+    // Set dev_alice_managed -> Managed and dev_alice_untrusted -> Untrusted.
+    for (dev_id, posture) in [
+        ("dev_alice_managed", "managed"),
+        ("dev_alice_untrusted", "untrusted"),
+    ] {
+        let posture_resp = srv
+            .client
+            .put(srv.url(&format!("/v1/admin/devices/{dev_id}/posture")))
+            .bearer_auth(&admin.access_token)
+            .header(STEP_UP_HEADER, &admin.step_up_token)
+            .json(&json!({ "trust_posture": posture }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(posture_resp.status(), StatusCode::OK);
+    }
+
+    // Alice is Owner in ws_alpha; Bob is ONLY a member of ws_beta.
+    srv.assign_role(&admin, "ws_alpha", &alice.user_id, "owner")
+        .await;
+    srv.assign_role(&admin, "ws_beta", &bob_other_ws.user_id, "viewer")
+        .await;
+
+    // Add ABAC rules: require corporate IP 10.0.0.0/8 AND block Untrusted devices.
+    let ip_rule_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_alpha/rules"))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({
+            "effect": "deny",
+            "priority": 10,
+            "condition": {
+                "type": "not",
+                "condition": { "type": "ip_in_cidrs", "cidrs": ["10.0.0.0/8"] }
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ip_rule_resp.status(), StatusCode::CREATED);
+
+    let posture_rule_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_alpha/rules"))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({
+            "effect": "deny",
+            "priority": 20,
+            "condition": {
+                "type": "device_posture_in",
+                "postures": ["untrusted"]
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posture_rule_resp.status(), StatusCode::CREATED);
+
+    let dek = SecretBuffer::with_policy([0x7Au8; 32], MemoryLockPolicy::NoLock).unwrap();
+    let (env_v1, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_alice_managed",
+        alice_managed_kp.public_key(),
+        &dek,
+        1,
+        b"ws_alpha:res_sec_01:dev_alice_managed:v1",
+    );
+
+    // 1. Omitting device_id on create/share/rotate/revoke/public-keys MUST fail (no ABAC device bypass).
+    let create_no_dev = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_alpha/resources/res_sec_01/envelopes"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .json(&json!({
+            "current_blob_id": "blob_sec_v1",
+            "key_version": 1,
+            "envelopes": [env_v1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_no_dev.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let pks_no_dev = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_alpha",
+            bob_other_ws.user_id
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pks_no_dev.status(), StatusCode::BAD_REQUEST);
+
+    // Untrusted device is blocked by ABAC Deny on create (cannot bypass by omitting or using untrusted device).
+    let create_untrusted = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_alpha/resources/res_sec_01/envelopes"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .json(&json!({
+            "current_blob_id": "blob_sec_v1",
+            "key_version": 1,
+            "device_id": "dev_alice_untrusted",
+            "envelopes": [env_v1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_untrusted.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        create_untrusted.json::<Value>().await.unwrap()["error"]["code"],
+        "EXPLICIT_ABAC_DENY"
+    );
+
+    // Managed device from trusted corporate IP succeeds in creating the resource.
+    let create_ok = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_alpha/resources/res_sec_01/envelopes"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .json(&json!({
+            "current_blob_id": "blob_sec_v1",
+            "key_version": 1,
+            "device_id": "dev_alice_managed",
+            "envelopes": [env_v1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_ok.status(), StatusCode::CREATED);
+
+    // 2. Spoofed leftmost X-Forwarded-For MUST NOT bypass IpNotInCidrs ABAC Deny!
+    // Attacker sends "10.0.0.1"; proxy appends real external IP "198.51.100.77" on the right.
+    let spoofed_xff =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-forwarded-for", "10.0.0.1, 198.51.100.77")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(spoofed_xff.status(), StatusCode::FORBIDDEN);
+    let spoofed_body: Value = spoofed_xff.json().await.unwrap();
+    assert_eq!(spoofed_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+    assert!(spoofed_body.get("envelopes").is_none());
+
+    // Rightmost corporate IP or proxy-overwritten X-Real-IP succeeds.
+    let real_ip_ok =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-forwarded-for", "198.51.100.77")
+            .header("x-real-ip", "10.0.0.42")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(real_ip_ok.status(), StatusCode::OK);
+
+    // 3. Cross-workspace user/device enumeration via GET /v1/users/{id}/devices/public-keys is blocked
+    // with a uniform 404 identical to querying a nonexistent user.
+    let cross_ws_resp = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            bob_other_ws.user_id
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_ws_resp.status(), StatusCode::NOT_FOUND);
+    let cross_ws_body: Value = cross_ws_resp.json().await.unwrap();
+
+    let nonexistent_resp = srv
+        .client
+        .get(srv.url(
+            "/v1/users/usr_nonexistent_probe/devices/public-keys?workspace_id=ws_alpha&device_id=dev_alice_managed",
+        ))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nonexistent_resp.status(), StatusCode::NOT_FOUND);
+    let nonexistent_body: Value = nonexistent_resp.json().await.unwrap();
+    assert_eq!(
+        cross_ws_body, nonexistent_body,
+        "out-of-workspace and nonexistent user responses must be indistinguishable"
+    );
+
+    // Once Bob is actually granted a role in ws_alpha, lookup succeeds.
+    srv.assign_role(&admin, "ws_alpha", &bob_other_ws.user_id, "viewer")
+        .await;
+    let same_ws_ok = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{}/devices/public-keys?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            bob_other_ws.user_id
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_ws_ok.status(), StatusCode::OK);
+    let same_ws_body: Value = same_ws_ok.json().await.unwrap();
+    assert_eq!(same_ws_body["devices"].as_array().unwrap().len(), 1);
+
+    // 4. Hard exchange session capacity bound (max_sessions = 1):
+    // First session returns 201; concurrent second active session returns 429 with Retry-After.
+    let exch1_resp = srv
+        .client
+        .post(srv.url("/v1/keys/exchange/session"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_sec_01",
+            "device_id": "dev_alice_managed"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exch1_resp.status(), StatusCode::CREATED);
+    let exch1: Value = exch1_resp.json().await.unwrap();
+
+    let exch2_cap = srv
+        .client
+        .post(srv.url("/v1/keys/exchange/session"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_sec_01",
+            "device_id": "dev_alice_managed"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exch2_cap.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(exch2_cap.headers().contains_key("retry-after"));
+    assert_eq!(
+        exch2_cap.json::<Value>().await.unwrap()["error"]["code"],
+        "EXCHANGE_SESSION_CAPACITY_EXCEEDED"
+    );
+
+    // 5. GET /v1/keys/envelopes/{resource_id} ignores query-string exchange_session_id
+    // (never skips nonce verification or consumes the session), and POST retrieve rejects wrong nonce.
+    let get_with_ignored_sid = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed&exchange_session_id={}",
+            exch1["exchange_session_id"].as_str().unwrap()
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_with_ignored_sid.status(), StatusCode::OK);
+    let get_body: Value = get_with_ignored_sid.json().await.unwrap();
+    assert_ne!(
+        get_body["capability_claim"]["claims"]["retrieval_nonce"], exch1["retrieval_nonce"],
+        "GET must not leak or consume an ephemeral exchange session without nonce verification"
+    );
+
+    let wrong_nonce_post = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_sec_01",
+            "device_id": "dev_alice_managed",
+            "exchange_session_id": exch1["exchange_session_id"],
+            "retrieval_nonce": "spoofed_wrong_nonce"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_nonce_post.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        wrong_nonce_post.json::<Value>().await.unwrap()["error"]["code"],
+        "EXCHANGE_SESSION_NONCE_MISMATCH"
+    );
+
+    // Legitimate POST redemption with exact exchange_session_id + retrieval_nonce succeeds once.
+    let valid_post = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .header("x-real-ip", "10.0.0.10")
+        .json(&json!({
+            "workspace_id": "ws_alpha",
+            "resource_id": "res_sec_01",
+            "device_id": "dev_alice_managed",
+            "exchange_session_id": exch1["exchange_session_id"],
+            "retrieval_nonce": exch1["retrieval_nonce"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_post.status(), StatusCode::OK);
+    let valid_body: Value = valid_post.json().await.unwrap();
+    assert_eq!(
+        valid_body["capability_claim"]["claims"]["retrieval_nonce"],
+        exch1["retrieval_nonce"]
+    );
 }

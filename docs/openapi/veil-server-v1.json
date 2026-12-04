@@ -194,7 +194,7 @@
       },
       "CreateResourceEnvelopesRequest": {
         "type": "object",
-        "required": ["current_blob_id", "envelopes"],
+        "required": ["current_blob_id", "device_id", "envelopes"],
         "properties": {
           "current_blob_id": { "type": "string" },
           "key_version": { "type": "integer", "minimum": 1, "default": 1 },
@@ -315,7 +315,7 @@
       },
       "ShareResourceEnvelopesRequest": {
         "type": "object",
-        "required": ["envelopes"],
+        "required": ["device_id", "envelopes"],
         "properties": {
           "device_id": { "type": "string" },
           "envelopes": {
@@ -347,7 +347,14 @@
       },
       "KeyRotateRequest": {
         "type": "object",
-        "required": ["workspace_id", "resource_id", "new_blob_id", "new_key_version", "envelopes"],
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "new_blob_id",
+          "new_key_version",
+          "device_id",
+          "envelopes"
+        ],
         "properties": {
           "workspace_id": { "type": "string" },
           "resource_id": { "type": "string" },
@@ -384,6 +391,7 @@
       },
       "RevokeResourceEnvelopesRequest": {
         "type": "object",
+        "required": ["device_id"],
         "properties": {
           "recipient_user_id": { "type": "string" },
           "recipient_device_id": { "type": "string" },
@@ -609,19 +617,25 @@
     },
     "/v1/users/{user_id}/devices/public-keys": {
       "get": {
-        "summary": "Fetch active registered X25519 device public keys for an authorized recipient during sharing",
+        "summary": "Fetch active registered X25519 device public keys for an authorized recipient in the same workspace during sharing",
         "security": [{ "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } },
           {
+            "name": "device_id",
+            "in": "query",
+            "required": true,
+            "description": "Active caller-owned device identifier verified against device-status and ABAC posture policies",
+            "schema": { "type": "string" }
+          },
+          {
             "name": "workspace_id",
             "in": "query",
             "required": false,
-            "description": "Workspace authorizing KeyShare policy evaluation (required for cross-user non-admin lookup)",
+            "description": "Workspace authorizing KeyShare policy evaluation and target workspace membership (required for cross-user non-admin lookup)",
             "schema": { "type": "string" }
           },
-          { "name": "resource_id", "in": "query", "required": false, "schema": { "type": "string" } },
-          { "name": "device_id", "in": "query", "required": false, "schema": { "type": "string" } }
+          { "name": "resource_id", "in": "query", "required": false, "schema": { "type": "string" } }
         ],
         "responses": {
           "200": {
@@ -632,9 +646,9 @@
               }
             }
           },
-          "400": { "description": "Missing workspace_id for cross-user lookup or invalid ID" },
-          "403": { "description": "Policy denied KeyShare or missing/expired TOTP step-up" },
-          "404": { "description": "Target user not found" }
+          "400": { "description": "Missing device_id, missing workspace_id for cross-user lookup, or invalid ID" },
+          "403": { "description": "Policy denied KeyShare, revoked/unowned caller device, or missing/expired TOTP step-up" },
+          "404": { "description": "Target user not found in workspace" }
         }
       }
     },
@@ -667,25 +681,26 @@
                 "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
               }
             }
+          },
+          "429": {
+            "description": "Ephemeral exchange session capacity limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
           }
         }
       }
     },
     "/v1/keys/envelopes/{resource_id}": {
       "get": {
-        "summary": "Policy-gated retrieval of active wrapped key envelope(s) for an active user device with Ed25519 SignedCapabilityClaim",
+        "summary": "Policy-gated retrieval of active wrapped key envelope(s) for an active user device with Ed25519 SignedCapabilityClaim (use POST /v1/keys/envelopes/retrieve to redeem ephemeral exchange sessions)",
         "security": [{ "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "workspace_id", "in": "query", "required": true, "schema": { "type": "string" } },
           { "name": "device_id", "in": "query", "required": true, "schema": { "type": "string" } },
-          {
-            "name": "exchange_session_id",
-            "in": "query",
-            "required": false,
-            "schema": { "type": "string", "format": "uuid" }
-          },
-          { "name": "retrieval_nonce", "in": "query", "required": false, "schema": { "type": "string" } },
           {
             "name": "access_mode",
             "in": "query",
@@ -703,7 +718,7 @@
             }
           },
           "403": {
-            "description": "Policy denied, revoked device, replayed/expired exchange session, or missing TOTP step-up (zero envelope data)",
+            "description": "Policy denied, revoked device, or missing TOTP step-up (zero envelope data)",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }

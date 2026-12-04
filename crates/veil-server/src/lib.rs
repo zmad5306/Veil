@@ -31,7 +31,7 @@ pub use auth::{
 pub use capability::{
     CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_SIGNATURE_ALGORITHM, CapabilityClaimInput,
     CapabilityClaims, CapabilityPublicKeyResponse, CapabilitySigner, CapabilityVerifyingKey,
-    EphemeralExchangeSession, ExchangeSessionBinding, ExchangeSessionManager,
+    EphemeralExchangeSession, ExchangeSessionBinding, ExchangeSessionManager, ExchangeSessionStore,
     SignedCapabilityClaim,
 };
 pub use config::{Argon2Config, ServerConfig, TlsConfig};
@@ -56,8 +56,8 @@ pub use secret::{SecretBytes32, SecretString};
 pub use store::{
     AuditStore, Clock, IdentityStore, InMemoryAuditStore, InMemoryIdentityStore,
     InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore,
-    PostgresIdentityStore, PostgresKeyVaultStore, PostgresPolicyStore, SystemClock, TestClock,
-    TotpCommitOutcome,
+    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    PostgresPolicyStore, SystemClock, TestClock, TotpCommitOutcome,
 };
 pub use totp::{
     EncryptedTotpSeed, StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload,

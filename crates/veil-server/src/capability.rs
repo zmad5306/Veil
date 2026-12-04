@@ -15,6 +15,7 @@
 use core::fmt;
 use std::collections::HashMap;
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -431,12 +432,12 @@ impl fmt::Debug for EphemeralExchangeSession {
 }
 
 /// Parameters verifying an ephemeral retrieval session binding during consumption.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExchangeSessionBinding<'a> {
     /// Ephemeral exchange session ID issued by `POST /v1/keys/exchange/session`.
     pub exchange_session_id: Uuid,
-    /// Optional client-echoed `retrieval_nonce` verified in constant time when provided.
-    pub expected_nonce: Option<&'a str>,
+    /// Client-echoed `retrieval_nonce` verified as non-empty in constant time.
+    pub expected_nonce: &'a str,
     /// Authenticated caller user identifier.
     pub user_id: &'a UserId,
     /// Authenticated caller session identifier.
@@ -451,21 +452,90 @@ pub struct ExchangeSessionBinding<'a> {
     pub now: DateTime<Utc>,
 }
 
-/// Concurrency-safe in-memory manager for short-lived single-use retrieval sessions.
-#[derive(Debug, Default)]
+impl fmt::Debug for ExchangeSessionBinding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExchangeSessionBinding")
+            .field("exchange_session_id", &self.exchange_session_id)
+            .field("expected_nonce", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("session_id", &self.session_id)
+            .field("device_id", &self.device_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("now", &self.now)
+            .finish()
+    }
+}
+
+/// Persistence abstraction for short-lived single-use ephemeral key-exchange sessions.
+///
+/// Implemented by [`ExchangeSessionManager`] (bounded in-memory backend for tests /
+/// single-node dev) and [`crate::store::PostgresExchangeSessionStore`] (atomic
+/// multi-replica PostgreSQL backend).
+#[async_trait]
+pub trait ExchangeSessionStore: Send + Sync + fmt::Debug {
+    /// Creates and stores a fresh ephemeral retrieval session bound to
+    /// `(user_id, session_id, device_id, workspace_id, resource_id)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_session(
+        &self,
+        user_id: UserId,
+        session_id: Uuid,
+        device_id: DeviceId,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        now: DateTime<Utc>,
+        ttl_secs: i64,
+    ) -> Result<EphemeralExchangeSession, ServerError>;
+
+    /// Atomically verifies scope binding, constant-time nonce match, expiration,
+    /// and single-use replay status, marking the session consumed and returning
+    /// the verified `retrieval_nonce`.
+    async fn consume_session(
+        &self,
+        binding: &ExchangeSessionBinding<'_>,
+    ) -> Result<Result<String, &'static str>, ServerError>;
+}
+
+/// Concurrency-safe, strictly capacity-bounded in-memory manager for short-lived
+/// single-use retrieval sessions.
+#[derive(Debug)]
 pub struct ExchangeSessionManager {
     sessions: RwLock<HashMap<Uuid, EphemeralExchangeSession>>,
+    max_sessions: usize,
+}
+
+impl Default for ExchangeSessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ExchangeSessionManager {
-    /// Creates an empty [`ExchangeSessionManager`].
+    /// Creates an empty [`ExchangeSessionManager`] with the default hard capacity
+    /// (`MAX_CACHED_EXCHANGE_SESSIONS`).
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_sessions(MAX_CACHED_EXCHANGE_SESSIONS)
+    }
+
+    /// Creates an empty [`ExchangeSessionManager`] enforcing an explicit hard
+    /// maximum number of tracked sessions (clamped to at least 1).
+    #[must_use]
+    pub fn with_max_sessions(max_sessions: usize) -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            max_sessions: max_sessions.max(1),
+        }
     }
 
     /// Creates and stores a fresh ephemeral retrieval session bound to
     /// `(user_id, session_id, device_id, workspace_id, resource_id)`.
+    ///
+    /// Enforces a hard capacity limit: expired sessions are evicted first, then
+    /// already-consumed sessions; if the table is still full of active unconsumed
+    /// sessions, returns `ServerError::TooManyRequests` (`429`) instead of allowing
+    /// unbounded memory growth.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_session(
         &self,
@@ -476,7 +546,7 @@ impl ExchangeSessionManager {
         resource_id: ResourceId,
         now: DateTime<Utc>,
         ttl_secs: i64,
-    ) -> EphemeralExchangeSession {
+    ) -> Result<EphemeralExchangeSession, ServerError> {
         let issued_at = truncate_to_micros(now);
         let expires_at = truncate_to_micros(issued_at + TimeDelta::seconds(ttl_secs.max(1)));
         let nonce = generate_opaque_token().expose_secret().to_owned();
@@ -494,20 +564,37 @@ impl ExchangeSessionManager {
         };
 
         let mut guard = self.sessions.write().await;
-        if guard.len() >= MAX_CACHED_EXCHANGE_SESSIONS {
-            let cutoff = issued_at - TimeDelta::minutes(10);
-            guard.retain(|_, existing| existing.expires_at >= cutoff);
+        if guard.len() >= self.max_sessions {
+            // Step 1: Evict all expired sessions immediately.
+            guard.retain(|_, existing| existing.expires_at > issued_at);
+        }
+        if guard.len() >= self.max_sessions {
+            // Step 2: Evict already-consumed sessions before rejecting new traffic.
+            guard.retain(|_, existing| existing.consumed_at.is_none());
+        }
+        if guard.len() >= self.max_sessions {
+            // Step 3: Enforce hard capacity limit to prevent unbounded memory growth (DoS).
+            return Err(ServerError::TooManyRequests {
+                code: "EXCHANGE_SESSION_CAPACITY_EXCEEDED",
+                message: "too many active key-exchange sessions; retry shortly".to_owned(),
+                retry_after_secs: 5,
+            });
         }
         guard.insert(session.exchange_session_id, session.clone());
-        session
+        Ok(session)
     }
 
-    /// Atomically verifies scope binding, expiration, and single-use replay status,
-    /// marking the session consumed and returning its bound `retrieval_nonce`.
+    /// Atomically verifies scope binding, required non-empty nonce, expiration,
+    /// and single-use replay status, marking the session consumed and returning
+    /// its bound `retrieval_nonce`.
     pub async fn consume_session(
         &self,
         binding: &ExchangeSessionBinding<'_>,
     ) -> Result<String, &'static str> {
+        if binding.expected_nonce.trim().is_empty() {
+            return Err("EXCHANGE_SESSION_NONCE_MISMATCH");
+        }
+
         let mut guard = self.sessions.write().await;
         let Some(record) = guard.get_mut(&binding.exchange_session_id) else {
             return Err("EXCHANGE_SESSION_INVALID");
@@ -522,9 +609,7 @@ impl ExchangeSessionManager {
             return Err("EXCHANGE_SESSION_MISMATCH");
         }
 
-        if let Some(expected_nonce) = binding.expected_nonce
-            && !constant_time_str_eq(expected_nonce, &record.retrieval_nonce)
-        {
+        if !constant_time_str_eq(binding.expected_nonce, &record.retrieval_nonce) {
             return Err("EXCHANGE_SESSION_NONCE_MISMATCH");
         }
 
@@ -538,6 +623,39 @@ impl ExchangeSessionManager {
 
         record.consumed_at = Some(truncate_to_micros(binding.now));
         Ok(record.retrieval_nonce.clone())
+    }
+}
+
+#[async_trait]
+impl ExchangeSessionStore for ExchangeSessionManager {
+    async fn create_session(
+        &self,
+        user_id: UserId,
+        session_id: Uuid,
+        device_id: DeviceId,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        now: DateTime<Utc>,
+        ttl_secs: i64,
+    ) -> Result<EphemeralExchangeSession, ServerError> {
+        Self::create_session(
+            self,
+            user_id,
+            session_id,
+            device_id,
+            workspace_id,
+            resource_id,
+            now,
+            ttl_secs,
+        )
+        .await
+    }
+
+    async fn consume_session(
+        &self,
+        binding: &ExchangeSessionBinding<'_>,
+    ) -> Result<Result<String, &'static str>, ServerError> {
+        Ok(Self::consume_session(self, binding).await)
     }
 }
 
@@ -634,7 +752,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exchange_session_enforces_binding_single_use_and_expiry() {
+    #[allow(clippy::too_many_lines)]
+    async fn exchange_session_enforces_binding_required_nonce_single_use_and_expiry() {
         let mgr = ExchangeSessionManager::new();
         let now = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).unwrap();
         let uid = UserId::new("usr_alice").unwrap();
@@ -653,14 +772,45 @@ mod tests {
                 now,
                 60,
             )
-            .await;
+            .await
+            .unwrap();
+
+        // Empty or mismatched nonce fails without consuming.
+        assert_eq!(
+            mgr.consume_session(&ExchangeSessionBinding {
+                exchange_session_id: created.exchange_session_id,
+                expected_nonce: "",
+                user_id: &uid,
+                session_id: sid,
+                device_id: &dev,
+                workspace_id: &ws,
+                resource_id: &res,
+                now,
+            })
+            .await,
+            Err("EXCHANGE_SESSION_NONCE_MISMATCH")
+        );
+        assert_eq!(
+            mgr.consume_session(&ExchangeSessionBinding {
+                exchange_session_id: created.exchange_session_id,
+                expected_nonce: "wrong_nonce",
+                user_id: &uid,
+                session_id: sid,
+                device_id: &dev,
+                workspace_id: &ws,
+                resource_id: &res,
+                now,
+            })
+            .await,
+            Err("EXCHANGE_SESSION_NONCE_MISMATCH")
+        );
 
         // Wrong device fails mismatch without consuming.
         let other_dev = DeviceId::new("dev_02").unwrap();
         assert_eq!(
             mgr.consume_session(&ExchangeSessionBinding {
                 exchange_session_id: created.exchange_session_id,
-                expected_nonce: Some(&created.retrieval_nonce),
+                expected_nonce: &created.retrieval_nonce,
                 user_id: &uid,
                 session_id: sid,
                 device_id: &other_dev,
@@ -676,7 +826,7 @@ mod tests {
         let nonce = mgr
             .consume_session(&ExchangeSessionBinding {
                 exchange_session_id: created.exchange_session_id,
-                expected_nonce: Some(&created.retrieval_nonce),
+                expected_nonce: &created.retrieval_nonce,
                 user_id: &uid,
                 session_id: sid,
                 device_id: &dev,
@@ -692,7 +842,7 @@ mod tests {
         assert_eq!(
             mgr.consume_session(&ExchangeSessionBinding {
                 exchange_session_id: created.exchange_session_id,
-                expected_nonce: Some(&created.retrieval_nonce),
+                expected_nonce: &created.retrieval_nonce,
                 user_id: &uid,
                 session_id: sid,
                 device_id: &dev,
@@ -715,11 +865,12 @@ mod tests {
                 now,
                 30,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             mgr.consume_session(&ExchangeSessionBinding {
                 exchange_session_id: expiring.exchange_session_id,
-                expected_nonce: Some(&expiring.retrieval_nonce),
+                expected_nonce: &expiring.retrieval_nonce,
                 user_id: &uid,
                 session_id: sid,
                 device_id: &dev,
@@ -730,5 +881,94 @@ mod tests {
             .await,
             Err("EXCHANGE_SESSION_EXPIRED")
         );
+    }
+
+    #[tokio::test]
+    async fn exchange_session_manager_enforces_hard_capacity_bound_and_evicts_expired_first() {
+        let mgr = ExchangeSessionManager::with_max_sessions(2);
+        let now = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).unwrap();
+        let uid = UserId::new("usr_alice").unwrap();
+        let sid = Uuid::new_v4();
+        let dev = DeviceId::new("dev_01").unwrap();
+        let ws = WorkspaceId::new("ws_01").unwrap();
+        let res = ResourceId::new("res_01").unwrap();
+
+        let s1 = mgr
+            .create_session(
+                uid.clone(),
+                sid,
+                dev.clone(),
+                ws.clone(),
+                res.clone(),
+                now,
+                30,
+            )
+            .await
+            .unwrap();
+        let _s2 = mgr
+            .create_session(
+                uid.clone(),
+                sid,
+                dev.clone(),
+                ws.clone(),
+                res.clone(),
+                now,
+                60,
+            )
+            .await
+            .unwrap();
+
+        // Active burst exceeding capacity returns 429 TooManyRequests instead of unbounded growth.
+        let burst_err = mgr
+            .create_session(
+                uid.clone(),
+                sid,
+                dev.clone(),
+                ws.clone(),
+                res.clone(),
+                now,
+                60,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            burst_err,
+            ServerError::TooManyRequests {
+                code: "EXCHANGE_SESSION_CAPACITY_EXCEEDED",
+                ..
+            }
+        ));
+
+        // Consuming s1 allows eviction of consumed entries and admits a new session.
+        mgr.consume_session(&ExchangeSessionBinding {
+            exchange_session_id: s1.exchange_session_id,
+            expected_nonce: &s1.retrieval_nonce,
+            user_id: &uid,
+            session_id: sid,
+            device_id: &dev,
+            workspace_id: &ws,
+            resource_id: &res,
+            now,
+        })
+        .await
+        .unwrap();
+        let _s3 = mgr
+            .create_session(
+                uid.clone(),
+                sid,
+                dev.clone(),
+                ws.clone(),
+                res.clone(),
+                now,
+                30,
+            )
+            .await
+            .unwrap();
+
+        // Once active sessions expire, expired entries are evicted automatically.
+        let _s4 = mgr
+            .create_session(uid, sid, dev, ws, res, now + TimeDelta::seconds(61), 60)
+            .await
+            .unwrap();
     }
 }

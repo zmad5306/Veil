@@ -25,6 +25,7 @@ use crate::audit::{
     AuditLogEntry, GENESIS_AUDIT_HASH, NewAuditEvent, truncate_to_micros, verify_audit_chain,
 };
 use crate::auth::{AccountRole, AccountStatus};
+use crate::capability::{EphemeralExchangeSession, ExchangeSessionBinding, ExchangeSessionStore};
 use crate::error::ServerError;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
@@ -36,6 +37,7 @@ use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
     WorkspaceRoleAssignment,
 };
+use crate::secret::{generate_opaque_token, hash_token};
 
 /// Abstract clock source enabling deterministic time-step and TTL testing.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -814,10 +816,12 @@ fn apply_rate_limit_failure(
 
 const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_identity_and_totp.sql");
 const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_policy_and_key_vault.sql");
+const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_ephemeral_exchange_sessions.sql");
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
     (2, "0002_policy_and_key_vault", MIGRATION_0002_SQL),
+    (3, "0003_ephemeral_exchange_sessions", MIGRATION_0003_SQL),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -4540,6 +4544,181 @@ impl AuditStore for PostgresAuditStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PostgreSQL Ephemeral Exchange Session Store (Multi-Replica Safe)
+// ---------------------------------------------------------------------------
+
+/// Production PostgreSQL [`ExchangeSessionStore`] storing SHA-256 hashed
+/// anti-replay nonces with atomic row-locked single-use consumption across
+/// horizontally scaled replicas.
+#[derive(Debug, Clone)]
+pub struct PostgresExchangeSessionStore {
+    pool: PgPool,
+}
+
+impl PostgresExchangeSessionStore {
+    /// Creates a PostgreSQL-backed [`ExchangeSessionStore`] over an existing pool.
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl ExchangeSessionStore for PostgresExchangeSessionStore {
+    async fn create_session(
+        &self,
+        user_id: UserId,
+        session_id: Uuid,
+        device_id: DeviceId,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        now: DateTime<Utc>,
+        ttl_secs: i64,
+    ) -> Result<EphemeralExchangeSession, ServerError> {
+        let issued_at = truncate_to_micros(now);
+        let expires_at = truncate_to_micros(issued_at + TimeDelta::seconds(ttl_secs.max(1)));
+        let exchange_session_id = Uuid::new_v4();
+        let retrieval_nonce = generate_opaque_token().expose_secret().to_owned();
+        let nonce_hash = hash_token(&retrieval_nonce);
+
+        // Opportunistically prune expired sessions to keep the table bounded.
+        sqlx::query("DELETE FROM ephemeral_exchange_sessions WHERE expires_at <= $1")
+            .bind(issued_at)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| map_sqlx_err("prune expired ephemeral exchange sessions", &err))?;
+
+        sqlx::query(
+            "INSERT INTO ephemeral_exchange_sessions \
+             (exchange_session_id, retrieval_nonce_hash, user_id, session_id, \
+              device_id, workspace_id, resource_id, issued_at, expires_at, consumed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
+        )
+        .bind(exchange_session_id)
+        .bind(nonce_hash.as_slice())
+        .bind(user_id.as_str())
+        .bind(session_id)
+        .bind(device_id.as_str())
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(issued_at)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_sqlx_err("insert ephemeral exchange session", &err))?;
+
+        Ok(EphemeralExchangeSession {
+            exchange_session_id,
+            retrieval_nonce,
+            user_id,
+            session_id,
+            device_id,
+            workspace_id,
+            resource_id,
+            issued_at,
+            expires_at,
+            consumed_at: None,
+        })
+    }
+
+    async fn consume_session(
+        &self,
+        binding: &ExchangeSessionBinding<'_>,
+    ) -> Result<Result<String, &'static str>, ServerError> {
+        if binding.expected_nonce.trim().is_empty() {
+            return Ok(Err("EXCHANGE_SESSION_NONCE_MISMATCH"));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin consume exchange session tx", &err))?;
+
+        let Some(row) = sqlx::query(
+            "SELECT retrieval_nonce_hash, user_id, session_id, device_id, \
+                    workspace_id, resource_id, expires_at, consumed_at \
+             FROM ephemeral_exchange_sessions \
+             WHERE exchange_session_id = $1 \
+             FOR UPDATE",
+        )
+        .bind(binding.exchange_session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("select ephemeral exchange session for update", &err))?
+        else {
+            return Ok(Err("EXCHANGE_SESSION_INVALID"));
+        };
+
+        let stored_hash: Vec<u8> = row
+            .try_get("retrieval_nonce_hash")
+            .map_err(|e| map_sqlx_err("read exchange.retrieval_nonce_hash", &e))?;
+        let stored_user_id: String = row
+            .try_get("user_id")
+            .map_err(|e| map_sqlx_err("read exchange.user_id", &e))?;
+        let stored_session_id: Uuid = row
+            .try_get("session_id")
+            .map_err(|e| map_sqlx_err("read exchange.session_id", &e))?;
+        let stored_device_id: String = row
+            .try_get("device_id")
+            .map_err(|e| map_sqlx_err("read exchange.device_id", &e))?;
+        let stored_workspace_id: String = row
+            .try_get("workspace_id")
+            .map_err(|e| map_sqlx_err("read exchange.workspace_id", &e))?;
+        let stored_resource_id: String = row
+            .try_get("resource_id")
+            .map_err(|e| map_sqlx_err("read exchange.resource_id", &e))?;
+        let expires_at: DateTime<Utc> = row
+            .try_get("expires_at")
+            .map_err(|e| map_sqlx_err("read exchange.expires_at", &e))?;
+        let consumed_at: Option<DateTime<Utc>> = row
+            .try_get("consumed_at")
+            .map_err(|e| map_sqlx_err("read exchange.consumed_at", &e))?;
+
+        if stored_user_id != binding.user_id.as_str()
+            || stored_session_id != binding.session_id
+            || stored_device_id != binding.device_id.as_str()
+            || stored_workspace_id != binding.workspace_id.as_str()
+            || stored_resource_id != binding.resource_id.as_str()
+        {
+            return Ok(Err("EXCHANGE_SESSION_MISMATCH"));
+        }
+
+        let expected_hash = hash_token(binding.expected_nonce);
+        let nonce_matches: bool = stored_hash.as_slice().ct_eq(&expected_hash).into();
+        if !nonce_matches {
+            return Ok(Err("EXCHANGE_SESSION_NONCE_MISMATCH"));
+        }
+
+        if consumed_at.is_some() {
+            return Ok(Err("EXCHANGE_SESSION_REPLAYED"));
+        }
+
+        if binding.now > expires_at {
+            return Ok(Err("EXCHANGE_SESSION_EXPIRED"));
+        }
+
+        let consumed_now = truncate_to_micros(binding.now);
+        sqlx::query(
+            "UPDATE ephemeral_exchange_sessions \
+             SET consumed_at = $2 \
+             WHERE exchange_session_id = $1 AND consumed_at IS NULL",
+        )
+        .bind(binding.exchange_session_id)
+        .bind(consumed_now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("mark ephemeral exchange session consumed", &err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit consume exchange session tx", &err))?;
+
+        Ok(Ok(binding.expected_nonce.to_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4601,5 +4780,17 @@ mod tests {
                 "migration 0002 must never contain column `{forbidden_col}`"
             );
         }
+    }
+
+    #[test]
+    fn migration_0003_defines_ephemeral_exchange_sessions_with_hashed_nonces() {
+        let statements = split_sql_statements(MIGRATION_0003_SQL);
+        assert_eq!(statements.len(), 3);
+        assert!(
+            statements[0].starts_with("CREATE TABLE IF NOT EXISTS ephemeral_exchange_sessions")
+        );
+        let lower = MIGRATION_0003_SQL.to_ascii_lowercase();
+        assert!(lower.contains("retrieval_nonce_hash bytea not null"));
+        assert!(!lower.contains("retrieval_nonce text"));
     }
 }

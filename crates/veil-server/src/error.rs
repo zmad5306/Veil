@@ -93,6 +93,15 @@ pub enum ServerError {
         /// Seconds remaining until the rate-limit lockout expires.
         retry_after_secs: u64,
     },
+    /// Request rejected because a bounded rate or capacity limit was exceeded.
+    TooManyRequests {
+        /// Stable machine-readable error code.
+        code: &'static str,
+        /// Safe client-facing description.
+        message: String,
+        /// Seconds recommended before retrying.
+        retry_after_secs: u64,
+    },
     /// Requested opaque resource or account was not found.
     NotFound(String),
     /// Internal server or database failure (safe to log, redacted externally).
@@ -128,6 +137,7 @@ impl ServerError {
             Self::TotpInvalidCode => (StatusCode::UNAUTHORIZED, "TOTP_INVALID_CODE"),
             Self::TotpReplayDetected => (StatusCode::UNAUTHORIZED, "TOTP_REPLAY_DETECTED"),
             Self::TotpRateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "TOTP_RATE_LIMITED"),
+            Self::TooManyRequests { code, .. } => (StatusCode::TOO_MANY_REQUESTS, code),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::AccountInactive {
                 status: AccountStatus::Active,
@@ -150,10 +160,12 @@ impl ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let (status, code) = self.http_parts();
-        let retry_after_seconds = if let Self::TotpRateLimited { retry_after_secs } = self {
-            Some(retry_after_secs)
-        } else {
-            None
+        let retry_after_seconds = match self {
+            Self::TotpRateLimited { retry_after_secs }
+            | Self::TooManyRequests {
+                retry_after_secs, ..
+            } => Some(retry_after_secs),
+            _ => None,
         };
 
         if let Self::Internal(detail) = &self {
@@ -190,9 +202,10 @@ impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Core(err) => write!(f, "core error: {err}"),
-            Self::BadRequest { message, .. } | Self::Conflict { message, .. } => {
-                f.write_str(message)
-            }
+            Self::BadRequest { message, .. }
+            | Self::Conflict { message, .. }
+            | Self::PolicyDenied { message, .. }
+            | Self::TooManyRequests { message, .. } => f.write_str(message),
             Self::Unauthorized(detail) => write!(f, "unauthorized: {detail}"),
             Self::InvalidCredentials => f.write_str("invalid username or password"),
             Self::SessionInvalid => f.write_str("invalid session token"),
@@ -208,7 +221,6 @@ impl fmt::Display for ServerError {
                 status: AccountStatus::Active,
             } => f.write_str("unexpected active account error"),
             Self::Forbidden(detail) => write!(f, "forbidden: {detail}"),
-            Self::PolicyDenied { message, .. } => f.write_str(message),
             Self::AdminRequired => f.write_str("administrator role required"),
             Self::TotpEnrollmentRequired => {
                 f.write_str("TOTP enrollment is required before accessing this endpoint")

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -35,7 +35,7 @@ use crate::auth::{
 };
 use crate::capability::{
     CapabilityClaimInput, CapabilityPublicKeyResponse, CapabilitySigner, ExchangeSessionBinding,
-    ExchangeSessionManager, SignedCapabilityClaim,
+    ExchangeSessionManager, ExchangeSessionStore, SignedCapabilityClaim,
 };
 use crate::config::ServerConfig;
 use crate::error::ServerError;
@@ -55,8 +55,9 @@ use crate::policy::{
 use crate::secret::{SecretString, constant_time_str_eq, generate_opaque_token};
 use crate::store::{
     AuditStore, Clock, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
-    InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore, PostgresIdentityStore,
-    PostgresKeyVaultStore, PostgresPolicyStore, StatusTransitionResult,
+    InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore,
+    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    PostgresPolicyStore, StatusTransitionResult,
 };
 use crate::totp::{StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload, TotpService};
 
@@ -147,8 +148,8 @@ pub struct AppState {
     pub totp: Arc<TotpService>,
     /// Ed25519 capability-signing service for authorized key envelope responses.
     pub capability_signer: Arc<CapabilitySigner>,
-    /// Short-lived single-use ephemeral key-exchange session manager.
-    pub exchange_sessions: Arc<ExchangeSessionManager>,
+    /// Short-lived single-use ephemeral key-exchange session store.
+    pub exchange_sessions: Arc<dyn ExchangeSessionStore>,
 }
 
 impl fmt::Debug for AppState {
@@ -170,7 +171,8 @@ impl fmt::Debug for AppState {
 
 impl AppState {
     /// Constructs a wired [`AppState`] using default in-memory policy, key-vault,
-    /// and audit stores alongside the supplied [`IdentityStore`] and [`Clock`].
+    /// audit, and exchange-session stores alongside the supplied [`IdentityStore`]
+    /// and [`Clock`].
     pub fn new(
         config: Arc<ServerConfig>,
         store: Arc<dyn IdentityStore>,
@@ -186,13 +188,37 @@ impl AppState {
         )
     }
 
-    /// Constructs a fully wired [`AppState`] with explicit store implementations.
+    /// Constructs a fully wired [`AppState`] with explicit store implementations
+    /// and a bounded in-memory [`ExchangeSessionManager`].
     pub fn with_stores(
         config: Arc<ServerConfig>,
         store: Arc<dyn IdentityStore>,
         policy_store: Arc<dyn PolicyStore>,
         key_vault: Arc<dyn KeyVaultStore>,
         audit_store: Arc<dyn AuditStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ServerError> {
+        Self::with_all_stores(
+            config,
+            store,
+            policy_store,
+            key_vault,
+            audit_store,
+            Arc::new(ExchangeSessionManager::new()),
+            clock,
+        )
+    }
+
+    /// Constructs a fully wired [`AppState`] with explicit store implementations
+    /// including a custom [`ExchangeSessionStore`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_stores(
+        config: Arc<ServerConfig>,
+        store: Arc<dyn IdentityStore>,
+        policy_store: Arc<dyn PolicyStore>,
+        key_vault: Arc<dyn KeyVaultStore>,
+        audit_store: Arc<dyn AuditStore>,
+        exchange_sessions: Arc<dyn ExchangeSessionStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
         let auth = Arc::new(AuthService::new(
@@ -206,7 +232,6 @@ impl AppState {
             Arc::clone(&clock),
         )?);
         let capability_signer = Arc::new(CapabilitySigner::from_config(&config)?);
-        let exchange_sessions = Arc::new(ExchangeSessionManager::new());
         Ok(Self {
             config,
             store,
@@ -222,7 +247,8 @@ impl AppState {
     }
 
     /// Constructs a production PostgreSQL-backed [`AppState`] sharing the
-    /// migrated `PgPool` across identity, policy, key-vault, and audit stores.
+    /// migrated `PgPool` across identity, policy, key-vault, audit, and
+    /// multi-replica ephemeral exchange-session stores.
     pub fn with_postgres(
         config: Arc<ServerConfig>,
         identity_store: Arc<PostgresIdentityStore>,
@@ -231,20 +257,54 @@ impl AppState {
         let pool = identity_store.pool().clone();
         let policy_store: Arc<dyn PolicyStore> = Arc::new(PostgresPolicyStore::new(pool.clone()));
         let key_vault: Arc<dyn KeyVaultStore> = Arc::new(PostgresKeyVaultStore::new(pool.clone()));
-        let audit_store: Arc<dyn AuditStore> = Arc::new(PostgresAuditStore::new(pool));
-        Self::with_stores(
+        let audit_store: Arc<dyn AuditStore> = Arc::new(PostgresAuditStore::new(pool.clone()));
+        let exchange_sessions: Arc<dyn ExchangeSessionStore> =
+            Arc::new(PostgresExchangeSessionStore::new(pool));
+        Self::with_all_stores(
             config,
             identity_store,
             policy_store,
             key_vault,
             audit_store,
+            exchange_sessions,
             clock,
         )
     }
 }
 
+/// Extracts the authoritative observed client IP address.
+///
+/// When `behind_tls_proxy` is enabled, prefers the proxy-overwritten `X-Real-IP`
+/// header and otherwise takes the **rightmost** hop from `X-Forwarded-For`
+/// (appended by the trusted TLS-terminating reverse proxy), preventing clients
+/// from spoofing leftmost `X-Forwarded-For` entries to bypass IP CIDR ABAC rules.
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    behind_tls_proxy: bool,
+) -> Option<IpAddr> {
+    if behind_tls_proxy {
+        headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .and_then(|val| val.parse::<IpAddr>().ok())
+            .or_else(|| {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw| raw.rsplit(',').next())
+                    .map(str::trim)
+                    .and_then(|rightmost| rightmost.parse::<IpAddr>().ok())
+            })
+            .or(peer_ip)
+    } else {
+        peer_ip
+    }
+}
+
 /// Optional observed client IP extractor supporting both direct `ConnectInfo<SocketAddr>`
-/// and trusted reverse-proxy `X-Forwarded-For` / `X-Real-IP` headers when
+/// and trusted reverse-proxy `X-Real-IP` / rightmost `X-Forwarded-For` headers when
 /// `config.behind_tls_proxy` is enabled.
 #[derive(Debug, Clone, Copy)]
 struct ObservedClientIp(Option<IpAddr>);
@@ -256,32 +316,11 @@ impl FromRequestParts<AppState> for ObservedClientIp {
         parts: &mut Parts,
         state: &AppState,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let observed = if state.config.behind_tls_proxy {
-            parts
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|raw| raw.split(',').next())
-                .map(str::trim)
-                .and_then(|first| first.parse::<IpAddr>().ok())
-                .or_else(|| {
-                    parts
-                        .headers
-                        .get("x-real-ip")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .and_then(|val| val.parse::<IpAddr>().ok())
-                })
-        } else {
-            None
-        }
-        .or_else(|| {
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ci| ci.0.ip())
-        });
-
+        let peer_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        let observed = extract_client_ip(&parts.headers, peer_ip, state.config.behind_tls_proxy);
         std::future::ready(Ok(Self(observed)))
     }
 }
@@ -495,8 +534,7 @@ struct CreateResourceEnvelopesRequest {
     key_version: u32,
     #[serde(default)]
     classification_tags: Vec<String>,
-    #[serde(default)]
-    device_id: Option<String>,
+    device_id: String,
     envelopes: Vec<WrappedEnvelopeInput>,
 }
 
@@ -553,10 +591,6 @@ struct RetrieveEnvelopesQuery {
     workspace_id: String,
     device_id: String,
     #[serde(default)]
-    exchange_session_id: Option<Uuid>,
-    #[serde(default)]
-    retrieval_nonce: Option<String>,
-    #[serde(default)]
     access_mode: Option<AccessMode>,
 }
 
@@ -586,8 +620,7 @@ impl fmt::Debug for RetrieveEnvelopesRequest {
 
 #[derive(Debug, Deserialize)]
 struct ShareResourceEnvelopesRequest {
-    #[serde(default)]
-    device_id: Option<String>,
+    device_id: String,
     envelopes: Vec<WrappedEnvelopeInput>,
 }
 
@@ -607,8 +640,7 @@ struct KeyRotateRequest {
     new_blob_id: String,
     #[serde(alias = "target_key_version")]
     new_key_version: u32,
-    #[serde(default)]
-    device_id: Option<String>,
+    device_id: String,
     envelopes: Vec<WrappedEnvelopeInput>,
 }
 
@@ -633,8 +665,7 @@ struct RevokeResourceEnvelopesRequest {
     key_version: Option<u32>,
     #[serde(default)]
     revoke_all: bool,
-    #[serde(default)]
-    device_id: Option<String>,
+    device_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -645,15 +676,14 @@ struct RevokeResourceEnvelopesResponse {
     revoked_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 #[allow(clippy::struct_field_names)]
 struct UserDeviceKeysQuery {
     #[serde(default)]
     workspace_id: Option<String>,
     #[serde(default)]
     resource_id: Option<String>,
-    #[serde(default)]
-    device_id: Option<String>,
+    device_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -2315,8 +2345,9 @@ struct EnvelopeRetrievalParams {
     workspace_id: WorkspaceId,
     resource_id: ResourceId,
     device_id: DeviceId,
-    exchange_session_id: Option<Uuid>,
-    expected_nonce: Option<String>,
+    /// Optional `(exchange_session_id, retrieval_nonce)` pair supplied strictly
+    /// via `POST /v1/keys/envelopes/retrieve` JSON body (never URL query strings).
+    ephemeral_exchange: Option<(Uuid, String)>,
     requested_access_mode: Option<AccessMode>,
 }
 
@@ -2415,52 +2446,53 @@ async fn execute_envelope_retrieval(
     };
 
     // Validate & atomically consume ephemeral retrieval session if supplied (anti-replay).
-    let retrieval_nonce = if let Some(exchange_session_id) = params.exchange_session_id {
-        match state
-            .exchange_sessions
-            .consume_session(&ExchangeSessionBinding {
-                exchange_session_id,
-                expected_nonce: params.expected_nonce.as_deref(),
-                user_id: &claims.user_id,
-                session_id: claims.session_id,
-                device_id: &params.device_id,
-                workspace_id: &params.workspace_id,
-                resource_id: &params.resource_id,
-                now,
-            })
-            .await
-        {
-            Ok(nonce) => nonce,
-            Err(code) => {
-                state
-                    .audit_store
-                    .append_audit_event(
-                        NewAuditEvent::new(
-                            now,
-                            claims.user_id.clone(),
-                            action_name,
-                            "deny",
-                            code,
-                            json!({
-                                "exchange_session_id": exchange_session_id,
-                                "device_posture": device.trust_posture.as_db_str(),
-                                "client_ip": client_ip.map(|ip| ip.to_string()),
-                            }),
+    let (exchange_session_id_for_audit, retrieval_nonce) =
+        if let Some((exchange_session_id, expected_nonce)) = params.ephemeral_exchange {
+            match state
+                .exchange_sessions
+                .consume_session(&ExchangeSessionBinding {
+                    exchange_session_id,
+                    expected_nonce: &expected_nonce,
+                    user_id: &claims.user_id,
+                    session_id: claims.session_id,
+                    device_id: &params.device_id,
+                    workspace_id: &params.workspace_id,
+                    resource_id: &params.resource_id,
+                    now,
+                })
+                .await?
+            {
+                Ok(nonce) => (Some(exchange_session_id), nonce),
+                Err(code) => {
+                    state
+                        .audit_store
+                        .append_audit_event(
+                            NewAuditEvent::new(
+                                now,
+                                claims.user_id.clone(),
+                                action_name,
+                                "deny",
+                                code,
+                                json!({
+                                    "exchange_session_id": exchange_session_id,
+                                    "device_posture": device.trust_posture.as_db_str(),
+                                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                                }),
+                            )
+                            .with_device(Some(params.device_id.clone()))
+                            .with_workspace(Some(params.workspace_id.clone()))
+                            .with_resource(Some(params.resource_id.clone())),
                         )
-                        .with_device(Some(params.device_id.clone()))
-                        .with_workspace(Some(params.workspace_id.clone()))
-                        .with_resource(Some(params.resource_id.clone())),
-                    )
-                    .await?;
-                return Err(ServerError::PolicyDenied {
-                    code,
-                    message: format!("ephemeral key exchange session rejected: {code}"),
-                });
+                        .await?;
+                    return Err(ServerError::PolicyDenied {
+                        code,
+                        message: format!("ephemeral key exchange session rejected: {code}"),
+                    });
+                }
             }
-        }
-    } else {
-        generate_opaque_token().expose_secret().to_owned()
-    };
+        } else {
+            (None, generate_opaque_token().expose_secret().to_owned())
+        };
 
     let Some(resource) = maybe_resource else {
         state
@@ -2507,7 +2539,7 @@ async fn execute_envelope_retrieval(
                     "watermark_required": capabilities.watermark_required,
                     "watermark_label": capabilities.watermark_label,
                     "matched_rule_ids": matched_rule_ids,
-                    "exchange_session_id": params.exchange_session_id,
+                    "exchange_session_id": exchange_session_id_for_audit,
                     "device_posture": device.trust_posture.as_db_str(),
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
@@ -2564,32 +2596,28 @@ async fn execute_envelope_retrieval(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn resolve_optional_caller_device(
+async fn resolve_required_caller_device(
     state: &AppState,
     claims: &SessionClaims,
-    raw_device_id: Option<String>,
-    workspace_id: &WorkspaceId,
+    raw_device_id: String,
+    workspace_id: Option<&WorkspaceId>,
     resource_id: Option<&ResourceId>,
     action_name: &'static str,
     client_ip: Option<IpAddr>,
     now: DateTime<Utc>,
-) -> Result<Option<DevicePublicKeyRecord>, ServerError> {
-    let Some(raw_dev) = raw_device_id else {
-        return Ok(None);
-    };
-    let dev_id = DeviceId::new(raw_dev)?;
-    let device = verify_caller_active_device(
+) -> Result<DevicePublicKeyRecord, ServerError> {
+    let dev_id = DeviceId::new(raw_device_id)?;
+    verify_caller_active_device(
         state,
         claims,
         &dev_id,
-        Some(workspace_id),
+        workspace_id,
         resource_id,
         action_name,
         client_ip,
         now,
     )
-    .await?;
-    Ok(Some(device))
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2705,7 +2733,7 @@ async fn create_exchange_session_handler(
             now,
             state.config.exchange_session_ttl_secs,
         )
-        .await;
+        .await?;
 
     state
         .audit_store
@@ -2763,8 +2791,7 @@ async fn get_key_envelopes_handler(
             workspace_id,
             resource_id,
             device_id,
-            exchange_session_id: query.exchange_session_id,
-            expected_nonce: query.retrieval_nonce,
+            ephemeral_exchange: None,
             requested_access_mode: query.access_mode,
         },
     )
@@ -2797,8 +2824,7 @@ async fn retrieve_key_envelopes_handler(
             workspace_id,
             resource_id,
             device_id,
-            exchange_session_id: Some(payload.exchange_session_id),
-            expected_nonce: Some(payload.retrieval_nonce),
+            ephemeral_exchange: Some((payload.exchange_session_id, payload.retrieval_nonce)),
             requested_access_mode: payload.access_mode,
         },
     )
@@ -2877,11 +2903,11 @@ async fn create_resource_envelopes_handler(
         workspace_id: workspace_id.clone(),
         resource_id: resource_id.clone(),
     };
-    let caller_device = resolve_optional_caller_device(
+    let caller_device = resolve_required_caller_device(
         &state,
         &claims,
         payload.device_id,
-        &workspace_id,
+        Some(&workspace_id),
         Some(&resource_id),
         "key_wrap_create",
         client_ip,
@@ -2893,7 +2919,7 @@ async fn create_resource_envelopes_handler(
         &claims,
         &step_up,
         client_ip,
-        caller_device.as_ref(),
+        Some(&caller_device),
         PolicyAction::KeyWrapCreate,
         &scope,
         payload.classification_tags.clone(),
@@ -2943,7 +2969,7 @@ async fn create_resource_envelopes_handler(
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
-            .with_device(caller_device.map(|d| d.device_id))
+            .with_device(Some(caller_device.device_id))
             .with_workspace(Some(workspace_id))
             .with_resource(Some(resource_id)),
         )
@@ -2979,11 +3005,11 @@ async fn share_resource_envelopes_handler(
         workspace_id: workspace_id.clone(),
         resource_id: resource_id.clone(),
     };
-    let caller_device = resolve_optional_caller_device(
+    let caller_device = resolve_required_caller_device(
         &state,
         &claims,
         payload.device_id,
-        &workspace_id,
+        Some(&workspace_id),
         Some(&resource_id),
         "key_share",
         client_ip,
@@ -3004,7 +3030,7 @@ async fn share_resource_envelopes_handler(
         &claims,
         &step_up,
         client_ip,
-        caller_device.as_ref(),
+        Some(&caller_device),
         PolicyAction::KeyShare,
         &scope,
         resource_tags,
@@ -3052,7 +3078,7 @@ async fn share_resource_envelopes_handler(
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
-            .with_device(caller_device.map(|d| d.device_id))
+            .with_device(Some(caller_device.device_id))
             .with_workspace(Some(workspace_id.clone()))
             .with_resource(Some(resource_id.clone())),
         )
@@ -3087,11 +3113,11 @@ async fn rotate_keys_handler(
         workspace_id: workspace_id.clone(),
         resource_id: resource_id.clone(),
     };
-    let caller_device = resolve_optional_caller_device(
+    let caller_device = resolve_required_caller_device(
         &state,
         &claims,
         payload.device_id,
-        &workspace_id,
+        Some(&workspace_id),
         Some(&resource_id),
         "key_rotate",
         client_ip,
@@ -3112,7 +3138,7 @@ async fn rotate_keys_handler(
         &claims,
         &step_up,
         client_ip,
-        caller_device.as_ref(),
+        Some(&caller_device),
         PolicyAction::KeyRotate,
         &scope,
         resource_tags,
@@ -3165,7 +3191,7 @@ async fn rotate_keys_handler(
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
-            .with_device(caller_device.map(|d| d.device_id))
+            .with_device(Some(caller_device.device_id))
             .with_workspace(Some(workspace_id))
             .with_resource(Some(resource_id)),
         )
@@ -3218,11 +3244,11 @@ async fn revoke_resource_envelopes_handler(
         workspace_id: workspace_id.clone(),
         resource_id: resource_id.clone(),
     };
-    let caller_device = resolve_optional_caller_device(
+    let caller_device = resolve_required_caller_device(
         &state,
         &claims,
         payload.device_id,
-        &workspace_id,
+        Some(&workspace_id),
         Some(&resource_id),
         "key_revoke",
         client_ip,
@@ -3241,7 +3267,7 @@ async fn revoke_resource_envelopes_handler(
         &claims,
         &step_up,
         client_ip,
-        caller_device.as_ref(),
+        Some(&caller_device),
         PolicyAction::KeyRevoke,
         &scope,
         resource_tags,
@@ -3280,7 +3306,7 @@ async fn revoke_resource_envelopes_handler(
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
-            .with_device(caller_device.map(|d| d.device_id))
+            .with_device(Some(caller_device.device_id))
             .with_workspace(Some(workspace_id.clone()))
             .with_resource(Some(resource_id.clone())),
         )
@@ -3294,6 +3320,59 @@ async fn revoke_resource_envelopes_handler(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn ensure_target_in_workspace(
+    state: &AppState,
+    claims: &SessionClaims,
+    caller_device: &DevicePublicKeyRecord,
+    workspace_id: &WorkspaceId,
+    resource_id: Option<&ResourceId>,
+    target_user_id: &UserId,
+    client_ip: Option<IpAddr>,
+    now: DateTime<Utc>,
+) -> Result<(), ServerError> {
+    let has_workspace_role = state
+        .policy_store
+        .list_user_role_assignments(workspace_id, target_user_id)
+        .await?
+        .iter()
+        .any(|assignment| assignment.revoked_at.is_none());
+    let target_active = state
+        .store
+        .find_account_by_id(target_user_id)
+        .await?
+        .is_some_and(|account| account.status == AccountStatus::Active);
+
+    if has_workspace_role && target_active {
+        return Ok(());
+    }
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                "key_share",
+                "deny",
+                "TARGET_NOT_IN_WORKSPACE",
+                json!({
+                    "target_user_id": target_user_id.as_str(),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(caller_device.device_id.clone()))
+            .with_workspace(Some(workspace_id.clone()))
+            .with_resource(resource_id.cloned()),
+        )
+        .await?;
+    // Return a uniform 404 for nonexistent, inactive, or out-of-workspace
+    // users to prevent cross-workspace user/device enumeration.
+    Err(ServerError::NotFound(
+        "target user not found in workspace".to_owned(),
+    ))
+}
+
 async fn get_user_device_public_keys_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -3303,35 +3382,39 @@ async fn get_user_device_public_keys_handler(
     Query(query): Query<UserDeviceKeysQuery>,
 ) -> Result<Json<UserDevicePublicKeysResponse>, ServerError> {
     let target_user_id = UserId::new(raw_user_id)?;
+    let workspace_id = query.workspace_id.map(WorkspaceId::new).transpose()?;
+    let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
     let now = state.clock.now();
 
-    if let Some(raw_ws) = query.workspace_id {
-        let workspace_id = WorkspaceId::new(raw_ws)?;
-        let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
+    let caller_device = resolve_required_caller_device(
+        &state,
+        &claims,
+        query.device_id,
+        workspace_id.as_ref(),
+        resource_id.as_ref(),
+        "key_share",
+        client_ip,
+        now,
+    )
+    .await?;
+
+    let cross_user_non_admin =
+        target_user_id != claims.user_id && claims.role != AccountRole::Admin;
+
+    if let Some(ws_id) = workspace_id {
         let scope = match resource_id.clone() {
             Some(res_id) => PolicyScope::Resource {
-                workspace_id: workspace_id.clone(),
+                workspace_id: ws_id.clone(),
                 resource_id: res_id,
             },
             None => PolicyScope::Workspace {
-                workspace_id: workspace_id.clone(),
+                workspace_id: ws_id.clone(),
             },
         };
-        let caller_device = resolve_optional_caller_device(
-            &state,
-            &claims,
-            query.device_id,
-            &workspace_id,
-            resource_id.as_ref(),
-            "key_share",
-            client_ip,
-            now,
-        )
-        .await?;
         let resource_tags = match &resource_id {
             Some(res_id) => state
                 .key_vault
-                .find_opaque_resource(&workspace_id, res_id)
+                .find_opaque_resource(&ws_id, res_id)
                 .await?
                 .map_or_else(Vec::new, |r| r.classification_tags),
             None => Vec::new(),
@@ -3341,14 +3424,28 @@ async fn get_user_device_public_keys_handler(
             &claims,
             &step_up,
             client_ip,
-            caller_device.as_ref(),
+            Some(&caller_device),
             PolicyAction::KeyShare,
             &scope,
             resource_tags,
             now,
         )
         .await?;
-    } else if target_user_id != claims.user_id && claims.role != AccountRole::Admin {
+
+        if cross_user_non_admin {
+            ensure_target_in_workspace(
+                &state,
+                &claims,
+                &caller_device,
+                &ws_id,
+                resource_id.as_ref(),
+                &target_user_id,
+                client_ip,
+                now,
+            )
+            .await?;
+        }
+    } else if cross_user_non_admin {
         return Err(ServerError::BadRequest {
             code: "WORKSPACE_ID_REQUIRED",
             message: "workspace_id query parameter is required to authorize cross-user device public-key lookup".to_owned(),
@@ -3380,4 +3477,47 @@ async fn get_user_device_public_keys_handler(
         user_id: target_user_id.as_str().to_owned(),
         devices: active_devices,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use axum::http::HeaderMap;
+
+    use super::*;
+
+    #[test]
+    fn extract_client_ip_rejects_leftmost_xff_spoofing_and_prefers_x_real_ip() {
+        let peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        // Behind TLS proxy: attacker prepends spoofed 10.0.0.1 to X-Forwarded-For;
+        // trusted proxy appends real external IP 198.51.100.77 on the right.
+        let mut xff_headers = HeaderMap::new();
+        xff_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, 198.51.100.77"),
+        );
+        assert_eq!(
+            extract_client_ip(&xff_headers, peer, true),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        // When behind_tls_proxy is false, proxy headers are completely ignored.
+        assert_eq!(extract_client_ip(&xff_headers, peer, false), peer);
+
+        // Proxy-overwritten X-Real-IP takes precedence over X-Forwarded-For.
+        let mut both_headers = xff_headers.clone();
+        both_headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.42"));
+        assert_eq!(
+            extract_client_ip(&both_headers, peer, true),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
+        );
+
+        // Invalid header values fall back cleanly to peer IP.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("x-real-ip", HeaderValue::from_static("not-an-ip"));
+        bad_headers.insert("x-forwarded-for", HeaderValue::from_static("also-bad"));
+        assert_eq!(extract_client_ip(&bad_headers, peer, true), peer);
+    }
 }
