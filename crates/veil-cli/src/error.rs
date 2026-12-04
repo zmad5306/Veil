@@ -3,6 +3,7 @@
 use thiserror::Error;
 use veil_core::CoreError;
 use veil_crypto::CryptoError;
+use veil_storage::StorageError;
 
 /// Top-level error type returned by `veil-cli` operations.
 ///
@@ -25,6 +26,10 @@ pub enum CliError {
     /// TOTP verification code was required but not supplied.
     #[error("TOTP verification code required: {0}")]
     TotpCodeRequired(String),
+
+    /// Server capability claim verification failed or returned capabilities forbid the operation.
+    #[error("capability denied: {0}")]
+    CapabilityDenied(String),
 
     /// Orchestration Server rejected the request with a structured error response.
     #[error("server error {status} ({code}): {message}")]
@@ -55,6 +60,10 @@ pub enum CliError {
     #[error("cryptographic error: {0}")]
     Crypto(#[from] CryptoError),
 
+    /// Blind storage backend failure.
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+
     /// Core domain identifier or configuration validation failure.
     #[error("validation error: {0}")]
     Core(#[from] CoreError),
@@ -66,6 +75,15 @@ impl CliError {
     pub fn server_code(&self) -> Option<&str> {
         match self {
             Self::Server { code, .. } => Some(code.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the HTTP status code if this error originated from an Orchestration Server response.
+    #[must_use]
+    pub const fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Server { status, .. } => Some(*status),
             _ => None,
         }
     }
