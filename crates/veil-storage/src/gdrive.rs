@@ -46,9 +46,9 @@ use reqwest::header::{
     AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH,
     LOCATION, RANGE, RETRY_AFTER,
 };
-use reqwest::{Client, Method, Response, StatusCode};
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -206,6 +206,11 @@ pub struct GoogleDriveConfig {
     pub api_base_url: String,
     /// Base URL for Google Drive v3 upload endpoints.
     pub upload_base_url: String,
+    /// Explicitly permits plaintext `http://` endpoints (default: `false`, HTTPS required).
+    ///
+    /// Intended strictly for local mock testing; production deployments MUST keep this `false`
+    /// so OAuth 2.0 bearer tokens are never transmitted over cleartext HTTP.
+    pub allow_insecure_http: bool,
     /// Root Drive partition (`appDataFolder`, dedicated `Veil` folder, or Shared Drive).
     pub root: GoogleDriveRoot,
     /// Optional explicit per-workspace Drive folder ID overrides.
@@ -224,11 +229,11 @@ pub struct GoogleDriveConfig {
     pub watch_poll_interval: Duration,
     /// Per-workspace bounded sync-event ring buffer capacity.
     pub event_capacity: usize,
-    /// Maximum retry attempts when Drive returns HTTP `429` or rate-limit `403`.
+    /// Maximum retry attempts when Drive returns HTTP `429`, rate-limit `403`, or transient `5xx`.
     pub max_rate_limit_retries: u32,
-    /// Initial exponential backoff duration for rate-limit retries.
+    /// Initial exponential backoff duration for transient/rate-limit retries.
     pub initial_backoff: Duration,
-    /// Maximum exponential backoff cap for rate-limit retries.
+    /// Maximum exponential backoff cap for transient/rate-limit retries.
     pub max_backoff: Duration,
     /// Per-request HTTP timeout.
     pub request_timeout: Duration,
@@ -247,6 +252,7 @@ impl GoogleDriveConfig {
         Self {
             api_base_url: GOOGLE_DRIVE_API_BASE_URL.to_owned(),
             upload_base_url: GOOGLE_DRIVE_UPLOAD_BASE_URL.to_owned(),
+            allow_insecure_http: false,
             root,
             workspace_folder_ids: BTreeMap::new(),
             create_missing_folders: true,
@@ -319,6 +325,13 @@ impl GoogleDriveConfig {
     #[must_use]
     pub fn with_upload_base_url(mut self, upload_base_url: impl Into<String>) -> Self {
         self.upload_base_url = upload_base_url.into();
+        self
+    }
+
+    /// Explicitly allows or forbids plaintext `http://` base URLs (default: `false`).
+    #[must_use]
+    pub const fn with_allow_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
         self
     }
 
@@ -510,6 +523,9 @@ struct WorkspaceCache {
     known_versions: BTreeMap<BlobId, VersionToken>,
     blob_to_file_id: BTreeMap<BlobId, String>,
     file_id_to_blob: BTreeMap<String, BlobId>,
+    /// Observed HTTP `ETag` header (raw RFC 9110 quoted tag) keyed by `(file_id, version)`
+    /// so `If-Match` can use the exact server entity-tag when available.
+    blob_etags: BTreeMap<(String, VersionToken), String>,
     change_page_token: Option<String>,
     offline: bool,
 }
@@ -564,7 +580,13 @@ impl MountedWorkspace {
         }
     }
 
-    fn record_blob(&self, blob_id: &BlobId, file_id: &str, version: &VersionToken) {
+    fn record_blob(
+        &self,
+        blob_id: &BlobId,
+        file_id: &str,
+        version: &VersionToken,
+        etag: Option<&str>,
+    ) {
         let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(prev_file_id) = cache
             .blob_to_file_id
@@ -572,6 +594,7 @@ impl MountedWorkspace {
             && prev_file_id != file_id
         {
             cache.file_id_to_blob.remove(&prev_file_id);
+            cache.blob_etags.retain(|(fid, _), _| fid != &prev_file_id);
         }
         cache
             .file_id_to_blob
@@ -579,6 +602,12 @@ impl MountedWorkspace {
         cache
             .known_versions
             .insert(blob_id.clone(), version.clone());
+        if let Some(raw_etag) = etag {
+            cache.blob_etags.retain(|(fid, _), _| fid != file_id);
+            cache
+                .blob_etags
+                .insert((file_id.to_owned(), version.clone()), raw_etag.to_owned());
+        }
     }
 
     fn evict_blob(&self, blob_id: &BlobId) {
@@ -586,6 +615,7 @@ impl MountedWorkspace {
         cache.known_versions.remove(blob_id);
         if let Some(file_id) = cache.blob_to_file_id.remove(blob_id) {
             cache.file_id_to_blob.remove(&file_id);
+            cache.blob_etags.retain(|(fid, _), _| fid != &file_id);
         }
     }
 
@@ -596,6 +626,19 @@ impl MountedWorkspace {
             .blob_to_file_id
             .get(blob_id)
             .cloned()
+    }
+
+    /// Formats an RFC 9110 §13.1.1 quoted `If-Match` entity-tag header value for
+    /// `(file_id, expected)`, preferring the exact observed HTTP `ETag` for that
+    /// `(file_id, version)` pair when cached.
+    fn resolve_if_match_header(&self, file_id: Option<&str>, expected: &VersionToken) -> String {
+        if let Some(fid) = file_id {
+            let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(raw_etag) = cache.blob_etags.get(&(fid.to_owned(), expected.clone())) {
+                return format_if_match_etag(raw_etag);
+            }
+        }
+        format_if_match_etag(expected.as_str())
     }
 
     fn emit_event(
@@ -616,6 +659,7 @@ struct GoogleDriveInner {
     config: GoogleDriveConfig,
     token_provider: Arc<dyn TokenProvider>,
     http: Client,
+    folder_lock: AsyncMutex<()>,
     root_folder_id: RwLock<Option<String>>,
     workspaces: RwLock<BTreeMap<WorkspaceId, Arc<MountedWorkspace>>>,
 }
@@ -667,37 +711,49 @@ impl fmt::Debug for GoogleDriveStorageBackend {
 impl GoogleDriveStorageBackend {
     /// Creates a new [`GoogleDriveStorageBackend`] using the supplied configuration and
     /// async OAuth [`TokenProvider`].
+    ///
+    /// Enforces HTTPS by default (`https_only(!config.allow_insecure_http)`) and disables
+    /// automatic HTTP redirects (`reqwest::redirect::Policy::none()`) to prevent OAuth
+    /// bearer token exfiltration and misinterpretation of `308 Resume Incomplete` responses.
     pub fn new(
         config: GoogleDriveConfig,
         token_provider: Arc<dyn TokenProvider>,
     ) -> Result<Self, StorageError> {
+        validate_base_urls(&config)?;
         let http = Client::builder()
             .timeout(config.request_timeout)
+            .https_only(!config.allow_insecure_http)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
                 StorageError::BackendUnavailable(format!(
                     "failed to initialize Google Drive HTTP client: {err}"
                 ))
             })?;
-        Ok(Self::with_http_client(config, token_provider, http))
+        Self::with_http_client(config, token_provider, http)
     }
 
     /// Creates a new [`GoogleDriveStorageBackend`] with a caller-supplied [`reqwest::Client`].
-    #[must_use]
+    ///
+    /// Validates `api_base_url` and `upload_base_url` against `config.allow_insecure_http`.
+    /// Callers providing a custom `reqwest::Client` should configure `.https_only(true)`
+    /// and `.redirect(reqwest::redirect::Policy::none())`.
     pub fn with_http_client(
         config: GoogleDriveConfig,
         token_provider: Arc<dyn TokenProvider>,
         http: Client,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, StorageError> {
+        validate_base_urls(&config)?;
+        Ok(Self {
             inner: Arc::new(GoogleDriveInner {
                 config,
                 token_provider,
                 http,
+                folder_lock: AsyncMutex::new(()),
                 root_folder_id: RwLock::new(None),
                 workspaces: RwLock::new(BTreeMap::new()),
             }),
-        }
+        })
     }
 
     /// Returns the active [`GoogleDriveConfig`].
@@ -720,8 +776,8 @@ impl GoogleDriveStorageBackend {
             .resolve_blob_file(&mounted, address)
             .await?
             .ok_or_else(|| not_found_error(address))?;
-        let metadata = drive_file_to_metadata(&address.workspace_id, &file, etag.as_deref())?;
-        mounted.record_blob(&metadata.id, &file.id, &metadata.version);
+        let metadata = drive_file_to_metadata(&address.workspace_id, &file)?;
+        mounted.record_blob(&metadata.id, &file.id, &metadata.version, etag.as_deref());
         Ok(metadata)
     }
 
@@ -772,23 +828,63 @@ impl GoogleDriveStorageBackend {
         Ok(resolved)
     }
 
-    async fn find_or_create_folder(
+    async fn find_matching_folders(
         &self,
         parent_id: &str,
         folder_name: &str,
-    ) -> Result<String, StorageError> {
+    ) -> Result<Vec<DriveFile>, StorageError> {
         let query = format!(
             "name = '{}' and '{}' in parents and mimeType = '{}' and trashed = false",
             escape_drive_query_literal(folder_name),
             escape_drive_query_literal(parent_id),
             GOOGLE_DRIVE_FOLDER_MIME_TYPE
         );
-        let existing = self.query_files_single_page(&query, Some(10)).await?;
-        if let Some(folder) = existing
-            .into_iter()
-            .find(|f| !f.trashed.unwrap_or(false) && f.name == folder_name)
-        {
-            return Ok(folder.id);
+        let mut results = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = BTreeSet::new();
+
+        loop {
+            let page = self
+                .inner
+                .list_files_page(
+                    &query,
+                    page_token.as_deref(),
+                    self.inner.config.list_page_size,
+                    Some("createdTime,id"),
+                )
+                .await?;
+            for file in page.files {
+                if !file.trashed.unwrap_or(false) && file.name == folder_name {
+                    results.push(file);
+                }
+            }
+            match page.next_page_token.filter(|t| !t.is_empty()) {
+                Some(next) => {
+                    if !seen_tokens.insert(next.clone()) {
+                        return Err(StorageError::BackendUnavailable(
+                            "Google Drive files.list returned a cyclic nextPageToken".to_owned(),
+                        ));
+                    }
+                    page_token = Some(next);
+                }
+                None => break,
+            }
+        }
+        Ok(results)
+    }
+
+    async fn find_or_create_folder(
+        &self,
+        parent_id: &str,
+        folder_name: &str,
+    ) -> Result<String, StorageError> {
+        // Serialize intra-process folder resolution so concurrent mounts do not create
+        // duplicate `Veil` or `<workspace-id>` folders.
+        let _folder_guard = self.inner.folder_lock.lock().await;
+
+        let existing = self.find_matching_folders(parent_id, folder_name).await?;
+        if !existing.is_empty() {
+            return Ok(select_canonical_file(&existing).id.clone());
         }
 
         if !self.inner.config.create_missing_folders {
@@ -834,23 +930,19 @@ impl GoogleDriveStorageBackend {
         }
 
         let created: DriveFile = parse_json_response(response, "folder creation").await?;
-        Ok(created.id)
-    }
 
-    async fn query_files_single_page(
-        &self,
-        query: &str,
-        page_size: Option<u32>,
-    ) -> Result<Vec<DriveFile>, StorageError> {
-        let page = self
-            .inner
-            .list_files_page(
-                query,
-                None,
-                page_size.unwrap_or(self.inner.config.list_page_size),
-            )
-            .await?;
-        Ok(page.files)
+        // Reconcile cross-device concurrent folder creation: if another client created a
+        // duplicate folder concurrently, deterministically converge on the earliest canonical
+        // folder and delete our newly created empty duplicate.
+        let siblings = self.find_matching_folders(parent_id, folder_name).await?;
+        if siblings.len() > 1 {
+            let winner = select_canonical_file(&siblings);
+            if winner.id != created.id {
+                self.best_effort_delete_file_by_id(&created.id).await;
+                return Ok(winner.id.clone());
+            }
+        }
+        Ok(created.id)
     }
 
     async fn find_blob_files(
@@ -875,6 +967,7 @@ impl GoogleDriveStorageBackend {
                     &query,
                     page_token.as_deref(),
                     self.inner.config.list_page_size,
+                    None,
                 )
                 .await?;
             for file in page.files {
@@ -924,7 +1017,7 @@ impl GoogleDriveStorageBackend {
         if !status.is_success() {
             return Err(map_http_error(status, response, None, None).await);
         }
-        let etag = extract_etag_header(&response);
+        let etag = extract_raw_etag_header(&response);
         let file: DriveFile = parse_json_response(response, "files.get metadata").await?;
         if file.trashed.unwrap_or(false) {
             return Ok(None);
@@ -938,9 +1031,11 @@ impl GoogleDriveStorageBackend {
         address: &BlobAddress,
     ) -> Result<Option<(DriveFile, Option<String>)>, StorageError> {
         if let Some(cached_id) = mounted.cached_file_id(&address.blob_id) {
+            // Strictly enforce parent containment in `mounted.folder_id` (since `FILE_FIELDS`
+            // always requests `parents`); orphaned or moved files must be evicted immediately.
             if let Some((file, etag)) = self.fetch_file_metadata_by_id(&cached_id).await?
                 && file.name == address.blob_id.as_str()
-                && (file.parents.is_empty() || file.parents.iter().any(|p| p == &mounted.folder_id))
+                && file.parents.iter().any(|p| p == &mounted.folder_id)
             {
                 return Ok(Some((file, etag)));
             }
@@ -955,7 +1050,7 @@ impl GoogleDriveStorageBackend {
         }
         if files.len() > 1 {
             let winner = select_canonical_file(&files);
-            let actual = extract_version_token(winner, None).ok();
+            let actual = extract_version_token(winner).ok();
             mounted.emit_event(
                 Some(address.blob_id.clone()),
                 SyncState::Conflict,
@@ -1006,10 +1101,13 @@ impl GoogleDriveStorageBackend {
             (Method::POST, url, body)
         };
 
-        let expected_if_match = match condition {
-            WriteCondition::IfMatch(token) => Some(token.as_str().to_owned()),
+        let expected_version = match condition {
+            WriteCondition::IfMatch(token) => Some(token.clone()),
             WriteCondition::Any | WriteCondition::IfNotExists => None,
         };
+        let if_match_header = expected_version
+            .as_ref()
+            .map(|token| mounted.resolve_if_match_header(existing_file_id, token));
         let is_if_not_exists = matches!(condition, WriteCondition::IfNotExists);
 
         let response = self
@@ -1027,8 +1125,8 @@ impl GoogleDriveStorageBackend {
                     .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
                     .header(X_UPLOAD_CONTENT_TYPE, BLOB_CONTENT_TYPE)
                     .body(body.clone());
-                if let Some(ref token) = expected_if_match {
-                    req = req.header(IF_MATCH, token.as_str());
+                if let Some(ref etag) = if_match_header {
+                    req = req.header(IF_MATCH, etag.as_str());
                 } else if is_if_not_exists {
                     req = req.header(IF_NONE_MATCH, "*");
                 }
@@ -1039,17 +1137,19 @@ impl GoogleDriveStorageBackend {
         let status = response.status();
         if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::CONFLICT {
             let actual = self.best_effort_current_version(mounted, address).await;
-            let expected = expected_if_match.and_then(|s| VersionToken::new(s).ok());
             mounted.emit_event(
                 Some(address.blob_id.clone()),
                 SyncState::Conflict,
                 actual.clone(),
-                Some(ConflictDetail::new(expected.clone(), actual.clone())),
+                Some(ConflictDetail::new(
+                    expected_version.clone(),
+                    actual.clone(),
+                )),
             );
             return Err(StorageError::Conflict {
                 workspace_id: address.workspace_id.as_str().to_owned(),
                 blob_id: address.blob_id.as_str().to_owned(),
-                expected: expected.map(VersionToken::into_inner),
+                expected: expected_version.map(VersionToken::into_inner),
                 actual: actual.map(VersionToken::into_inner),
             });
         }
@@ -1079,14 +1179,18 @@ impl GoogleDriveStorageBackend {
         mounted: &MountedWorkspace,
         address: &BlobAddress,
         session_uri: &str,
+        target_file_id: Option<&str>,
         mut stream: BlobStream,
         condition: &WriteCondition,
     ) -> Result<(DriveFile, Option<String>), StorageError> {
         let chunk_size = self.inner.config.upload_chunk_size.max(1);
-        let expected_if_match = match condition {
-            WriteCondition::IfMatch(token) => Some(token.as_str().to_owned()),
+        let expected_version = match condition {
+            WriteCondition::IfMatch(token) => Some(token.clone()),
             WriteCondition::Any | WriteCondition::IfNotExists => None,
         };
+        let if_match_header = expected_version
+            .as_ref()
+            .map(|token| mounted.resolve_if_match_header(target_file_id, token));
 
         let mut buffer = Vec::<u8>::with_capacity(chunk_size.min(1024 * 1024));
         let mut offset: u64 = 0;
@@ -1115,7 +1219,8 @@ impl GoogleDriveStorageBackend {
                                 session_uri,
                                 &content_range,
                                 chunk_to_send,
-                                expected_if_match.as_deref(),
+                                expected_version.as_ref(),
+                                if_match_header.as_deref(),
                                 false,
                             )
                             .await
@@ -1169,7 +1274,8 @@ impl GoogleDriveStorageBackend {
                             session_uri,
                             &content_range,
                             buffer,
-                            expected_if_match.as_deref(),
+                            expected_version.as_ref(),
+                            if_match_header.as_deref(),
                             true,
                         )
                         .await
@@ -1199,7 +1305,8 @@ impl GoogleDriveStorageBackend {
         session_uri: &str,
         content_range: &str,
         payload: Vec<u8>,
-        expected_if_match: Option<&str>,
+        expected_version: Option<&VersionToken>,
+        if_match_header: Option<&str>,
         is_final: bool,
     ) -> Result<ChunkOutcome, StorageError> {
         let response = self
@@ -1212,8 +1319,8 @@ impl GoogleDriveStorageBackend {
                     .header(CONTENT_TYPE, BLOB_CONTENT_TYPE)
                     .header(CONTENT_RANGE, content_range)
                     .body(payload.clone());
-                if let Some(token) = expected_if_match {
-                    req = req.header(IF_MATCH, token);
+                if let Some(etag) = if_match_header {
+                    req = req.header(IF_MATCH, etag);
                 }
                 req
             })
@@ -1231,7 +1338,7 @@ impl GoogleDriveStorageBackend {
         }
         if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::CONFLICT {
             let actual = self.best_effort_current_version(mounted, address).await;
-            let expected = expected_if_match.and_then(|s| VersionToken::new(s).ok());
+            let expected = expected_version.cloned();
             mounted.emit_event(
                 Some(address.blob_id.clone()),
                 SyncState::Conflict,
@@ -1246,18 +1353,18 @@ impl GoogleDriveStorageBackend {
             });
         }
         if status == StatusCode::NOT_FOUND {
-            if let Some(expected) = expected_if_match {
+            if let Some(expected) = expected_version {
                 return Err(StorageError::Conflict {
                     workspace_id: address.workspace_id.as_str().to_owned(),
                     blob_id: address.blob_id.as_str().to_owned(),
-                    expected: Some(expected.to_owned()),
+                    expected: Some(expected.as_str().to_owned()),
                     actual: None,
                 });
             }
             return Err(not_found_error(address));
         }
         if status.is_success() {
-            let etag = extract_etag_header(&response);
+            let etag = extract_raw_etag_header(&response);
             let file: DriveFile =
                 parse_json_response(response, "resumable upload completion").await?;
             return Ok(ChunkOutcome::Completed(Box::new(file), etag));
@@ -1313,8 +1420,8 @@ impl GoogleDriveStorageBackend {
             .find_blob_files(&mounted.folder_id, &address.blob_id)
             .await
             .ok()?;
-        let winner = files.first()?;
-        extract_version_token(winner, None).ok()
+        let winner = select_canonical_file(&files);
+        extract_version_token(winner).ok()
     }
 
     async fn ensure_workspace_watcher(
@@ -1331,15 +1438,9 @@ impl GoogleDriveStorageBackend {
             return Ok(());
         }
 
-        // Seed the workspace cache with current folder entries so subsequent remote
-        // removals/duplicates can be mapped back to opaque BlobIds accurately.
-        let initial_blobs = self.list_workspace_files_internal(mounted).await?;
-        for (file, meta) in initial_blobs {
-            mounted.record_blob(&meta.id, &file.id, &meta.version);
-        }
-
-        // Acquire the Drive change-stream startPageToken BEFORE returning SyncEventStream
-        // so changes occurring after `watch_sync_state` returns are never missed.
+        // Acquire the Drive change-stream startPageToken BEFORE seeding the folder snapshot
+        // so changes occurring during initialization are never missed (overlapping changes
+        // already reflected in the snapshot are deduplicated by `ChangeEffect::AlreadyKnown`).
         let start_token = self.inner.fetch_start_page_token().await?;
         {
             let mut cache = mounted
@@ -1349,6 +1450,13 @@ impl GoogleDriveStorageBackend {
             if cache.change_page_token.is_none() {
                 cache.change_page_token = Some(start_token);
             }
+        }
+
+        // Seed the workspace cache with current folder entries so subsequent remote
+        // removals/duplicates can be mapped back to opaque BlobIds accurately.
+        let initial_blobs = self.list_workspace_files_internal(mounted).await?;
+        for (file, meta) in initial_blobs {
+            mounted.record_blob(&meta.id, &file.id, &meta.version, None);
         }
 
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -1388,7 +1496,7 @@ impl GoogleDriveStorageBackend {
             escape_drive_query_literal(&mounted.folder_id),
             GOOGLE_DRIVE_FOLDER_MIME_TYPE
         );
-        let mut results: BTreeMap<BlobId, (DriveFile, BlobMetadata)> = BTreeMap::new();
+        let mut grouped: BTreeMap<BlobId, Vec<DriveFile>> = BTreeMap::new();
         let mut page_token: Option<String> = None;
         let mut seen_tokens = BTreeSet::new();
 
@@ -1399,6 +1507,7 @@ impl GoogleDriveStorageBackend {
                     &query,
                     page_token.as_deref(),
                     self.inner.config.list_page_size,
+                    None,
                 )
                 .await?;
             for file in page.files {
@@ -1411,8 +1520,7 @@ impl GoogleDriveStorageBackend {
                     // Ignore non-opaque stray entries so plaintext names never enter blind listings.
                     continue;
                 };
-                let metadata = drive_file_to_metadata(&mounted.workspace_id, &file, None)?;
-                results.entry(blob_id).or_insert((file, metadata));
+                grouped.entry(blob_id).or_default().push(file);
             }
             match page.next_page_token.filter(|t| !t.is_empty()) {
                 Some(next) => {
@@ -1427,7 +1535,13 @@ impl GoogleDriveStorageBackend {
             }
         }
 
-        Ok(results.into_values().collect())
+        let mut results = Vec::with_capacity(grouped.len());
+        for (_, files) in grouped {
+            let canonical = select_canonical_file(&files).clone();
+            let metadata = drive_file_to_metadata(&mounted.workspace_id, &canonical)?;
+            results.push((canonical, metadata));
+        }
+        Ok(results)
     }
 
     async fn check_put_precondition(
@@ -1441,7 +1555,7 @@ impl GoogleDriveStorageBackend {
             .await?;
         if existing_files.len() > 1 {
             let winner = select_canonical_file(&existing_files);
-            let actual = extract_version_token(winner, None).ok();
+            let actual = extract_version_token(winner).ok();
             let expected = match condition {
                 WriteCondition::IfMatch(tok) => Some(tok.clone()),
                 WriteCondition::Any | WriteCondition::IfNotExists => None,
@@ -1462,7 +1576,7 @@ impl GoogleDriveStorageBackend {
 
         let existing_file = existing_files.into_iter().next();
         let existing_version = match existing_file.as_ref() {
-            Some(file) => Some(extract_version_token(file, None)?),
+            Some(file) => Some(extract_version_token(file)?),
             None => None,
         };
 
@@ -1539,18 +1653,22 @@ impl GoogleDriveStorageBackend {
         Ok((session_uri, creating_new))
     }
 
-    /// Post-create duplicate check for [`WriteCondition::IfNotExists`].
+    /// Post-create duplicate reconciliation for new Drive blobs (`IfNotExists` and `Any`).
     ///
     /// Google Drive allows two concurrent `POST /files` calls with the same `name`
     /// in the same parent folder. Detects any concurrent sibling, deterministically
-    /// keeps the earliest file, and deletes the losing duplicate before returning
-    /// [`StorageError::Conflict`].
-    async fn verify_no_post_create_duplicate(
+    /// keeps the canonical earliest file, and deletes our losing duplicate:
+    /// - Under [`WriteCondition::IfNotExists`], emits [`SyncState::Conflict`] and returns
+    ///   [`StorageError::Conflict`].
+    /// - Under [`WriteCondition::Any`], converges cleanly onto the canonical surviving file
+    ///   so concurrent unconditional creates never wedge the blob in permanent conflict.
+    async fn reconcile_post_create_duplicates(
         &self,
         mounted: &MountedWorkspace,
         address: &BlobAddress,
-        created_file: &DriveFile,
-    ) -> Result<(), StorageError> {
+        created_file: DriveFile,
+        condition: &WriteCondition,
+    ) -> Result<(DriveFile, bool), StorageError> {
         let siblings = self
             .find_blob_files(&mounted.folder_id, &address.blob_id)
             .await?;
@@ -1558,22 +1676,25 @@ impl GoogleDriveStorageBackend {
             let winner = select_canonical_file(&siblings);
             if winner.id != created_file.id {
                 self.best_effort_delete_file_by_id(&created_file.id).await;
-                let winner_version = extract_version_token(winner, None).ok();
-                mounted.emit_event(
-                    Some(address.blob_id.clone()),
-                    SyncState::Conflict,
-                    winner_version.clone(),
-                    Some(ConflictDetail::new(None, winner_version.clone())),
-                );
-                return Err(StorageError::Conflict {
-                    workspace_id: address.workspace_id.as_str().to_owned(),
-                    blob_id: address.blob_id.as_str().to_owned(),
-                    expected: None,
-                    actual: winner_version.map(VersionToken::into_inner),
-                });
+                if matches!(condition, WriteCondition::IfNotExists) {
+                    let winner_version = extract_version_token(winner).ok();
+                    mounted.emit_event(
+                        Some(address.blob_id.clone()),
+                        SyncState::Conflict,
+                        winner_version.clone(),
+                        Some(ConflictDetail::new(None, winner_version.clone())),
+                    );
+                    return Err(StorageError::Conflict {
+                        workspace_id: address.workspace_id.as_str().to_owned(),
+                        blob_id: address.blob_id.as_str().to_owned(),
+                        expected: None,
+                        actual: winner_version.map(VersionToken::into_inner),
+                    });
+                }
+                return Ok((winner.clone(), true));
             }
         }
-        Ok(())
+        Ok((created_file, false))
     }
 }
 
@@ -1606,6 +1727,17 @@ impl GoogleDriveInner {
         }
     }
 
+    /// Query parameters strictly accepted by `GET /drive/v3/changes/startPageToken`.
+    ///
+    /// Per Google Drive API v3, `changes.getStartPageToken` only supports
+    /// `supportsAllDrives` and `driveId` (never `spaces` or `includeItemsFromAllDrives`).
+    fn append_start_page_token_params(&self, params: &mut Vec<(String, String)>) {
+        params.push(("supportsAllDrives".to_owned(), "true".to_owned()));
+        if let GoogleDriveRoot::SharedDrive { drive_id, .. } = &self.config.root {
+            params.push(("driveId".to_owned(), drive_id.clone()));
+        }
+    }
+
     fn append_root_changes_params(&self, params: &mut Vec<(String, String)>) {
         params.push(("supportsAllDrives".to_owned(), "true".to_owned()));
         match &self.config.root {
@@ -1628,6 +1760,7 @@ impl GoogleDriveInner {
         query: &str,
         page_token: Option<&str>,
         page_size: u32,
+        order_by: Option<&str>,
     ) -> Result<DriveFileList, StorageError> {
         let url = format!("{}/files", self.config.api_base_url.trim_end_matches('/'));
         let response = self
@@ -1638,6 +1771,9 @@ impl GoogleDriveInner {
                     ("fields".to_owned(), FILE_LIST_FIELDS.to_owned()),
                 ];
                 self.append_root_list_params(&mut params);
+                if let Some(order) = order_by {
+                    params.push(("orderBy".to_owned(), order.to_owned()));
+                }
                 if let Some(token) = page_token {
                     params.push(("pageToken".to_owned(), token.to_owned()));
                 }
@@ -1660,7 +1796,7 @@ impl GoogleDriveInner {
         let response = self
             .execute_with_auth_and_retry(|| {
                 let mut params = Vec::new();
-                self.append_root_changes_params(&mut params);
+                self.append_start_page_token_params(&mut params);
                 self.http.get(&url).query(&params)
             })
             .await?;
@@ -1706,8 +1842,8 @@ impl GoogleDriveInner {
 
     /// Executes an authenticated Google Drive HTTP request with:
     /// - Single HTTP `401 Unauthorized` token refresh-and-retry.
-    /// - Exponential backoff retries on HTTP `429` (and Drive `403` rate-limit reasons),
-    ///   honoring `Retry-After` headers when present.
+    /// - Exponential backoff retries on HTTP `429`, Drive `403` rate-limit reasons,
+    ///   and transient `500`/`502`/`503`/`504` responses (honoring `Retry-After`).
     ///
     /// Security invariant: bearer tokens are NEVER logged or included in error messages.
     async fn execute_with_auth_and_retry<F>(&self, build: F) -> Result<Response, StorageError>
@@ -1716,7 +1852,7 @@ impl GoogleDriveInner {
     {
         let mut token = self.token_provider.access_token().await?;
         let mut refreshed_after_401 = false;
-        let mut rate_limit_attempt: u32 = 0;
+        let mut backoff_attempt: u32 = 0;
 
         loop {
             let response = build()
@@ -1742,30 +1878,34 @@ impl GoogleDriveInner {
                 continue;
             }
 
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                if rate_limit_attempt < self.config.max_rate_limit_retries {
+            if status == StatusCode::TOO_MANY_REQUESTS || is_transient_server_error(status) {
+                if backoff_attempt < self.config.max_rate_limit_retries {
                     let delay = compute_rate_limit_backoff(
                         &response,
-                        rate_limit_attempt,
+                        backoff_attempt,
                         self.config.initial_backoff,
                         self.config.max_backoff,
                     );
                     debug!(
-                        attempt = rate_limit_attempt + 1,
+                        status = status.as_u16(),
+                        attempt = backoff_attempt + 1,
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                        "Google Drive rate limit (HTTP 429); backing off before retry"
+                        "Google Drive transient/rate-limit error; backing off before retry"
                     );
-                    rate_limit_attempt = rate_limit_attempt.saturating_add(1);
+                    backoff_attempt = backoff_attempt.saturating_add(1);
                     tokio::time::sleep(delay).await;
                     continue;
                 }
-                return Err(StorageError::BackendUnavailable(
-                    "Google Drive rate limit exceeded (HTTP 429) after retries".to_owned(),
-                ));
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    return Err(StorageError::BackendUnavailable(
+                        "Google Drive rate limit exceeded (HTTP 429) after retries".to_owned(),
+                    ));
+                }
+                return Ok(response);
             }
 
             if status == StatusCode::FORBIDDEN
-                && rate_limit_attempt < self.config.max_rate_limit_retries
+                && backoff_attempt < self.config.max_rate_limit_retries
             {
                 let retry_after = parse_retry_after_header(&response, self.config.max_backoff);
                 let body_bytes = response
@@ -1775,17 +1915,17 @@ impl GoogleDriveInner {
                 if is_drive_rate_limit_error(&body_bytes) {
                     let delay = retry_after.unwrap_or_else(|| {
                         exponential_backoff(
-                            rate_limit_attempt,
+                            backoff_attempt,
                             self.config.initial_backoff,
                             self.config.max_backoff,
                         )
                     });
                     debug!(
-                        attempt = rate_limit_attempt + 1,
+                        attempt = backoff_attempt + 1,
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         "Google Drive rate limit (HTTP 403 rateLimitExceeded); backing off before retry"
                     );
-                    rate_limit_attempt = rate_limit_attempt.saturating_add(1);
+                    backoff_attempt = backoff_attempt.saturating_add(1);
                     tokio::time::sleep(delay).await;
                     continue;
                 }
@@ -1897,8 +2037,7 @@ impl StorageBackend for GoogleDriveStorageBackend {
                 .resolve_blob_file(&mounted, address)
                 .await?
                 .ok_or_else(|| not_found_error(address))?;
-            let mut metadata =
-                drive_file_to_metadata(&address.workspace_id, &file, etag.as_deref())?;
+            let mut metadata = drive_file_to_metadata(&address.workspace_id, &file)?;
 
             let url = format!(
                 "{}/files/{}",
@@ -1933,7 +2072,13 @@ impl StorageBackend for GoogleDriveStorageBackend {
             {
                 metadata.size_bytes = len;
             }
-            mounted.record_blob(&metadata.id, &file.id, &metadata.version);
+            let effective_etag = etag.or_else(|| extract_raw_etag_header(&response));
+            mounted.record_blob(
+                &metadata.id,
+                &file.id,
+                &metadata.version,
+                effective_etag.as_deref(),
+            );
 
             let stream = BlobStream::from_stream(ReqwestResponseStream::new(response));
             Ok(BlobObject::new(metadata, stream))
@@ -1963,18 +2108,36 @@ impl StorageBackend for GoogleDriveStorageBackend {
                 .open_put_session(&mounted, address, existing_file.as_ref(), &condition)
                 .await?;
 
+            let target_file_id = if creating_new {
+                None
+            } else {
+                existing_file.as_ref().map(|f| f.id.as_str())
+            };
             let (created_file, etag) = self
-                .upload_resumable_stream(&mounted, address, &session_uri, stream, &condition)
+                .upload_resumable_stream(
+                    &mounted,
+                    address,
+                    &session_uri,
+                    target_file_id,
+                    stream,
+                    &condition,
+                )
                 .await?;
 
-            if creating_new && matches!(condition, WriteCondition::IfNotExists) {
-                self.verify_no_post_create_duplicate(&mounted, address, &created_file)
-                    .await?;
-            }
+            let (final_file, reconciled_to_sibling) = if creating_new {
+                self.reconcile_post_create_duplicates(&mounted, address, created_file, &condition)
+                    .await?
+            } else {
+                (created_file, false)
+            };
 
-            let metadata =
-                drive_file_to_metadata(&address.workspace_id, &created_file, etag.as_deref())?;
-            mounted.record_blob(&metadata.id, &created_file.id, &metadata.version);
+            let metadata = drive_file_to_metadata(&address.workspace_id, &final_file)?;
+            let final_etag = if reconciled_to_sibling {
+                None
+            } else {
+                etag.as_deref()
+            };
+            mounted.record_blob(&metadata.id, &final_file.id, &metadata.version, final_etag);
             mounted.emit_event(
                 Some(address.blob_id.clone()),
                 SyncState::Synced,
@@ -1997,7 +2160,10 @@ impl StorageBackend for GoogleDriveStorageBackend {
                 .await?
                 .ok_or_else(|| not_found_error(address))?;
 
-            let current_version = extract_version_token(&file, etag.as_deref())?;
+            let current_version = extract_version_token(&file)?;
+            if let Some(raw_etag) = etag.as_deref() {
+                mounted.record_blob(&address.blob_id, &file.id, &current_version, Some(raw_etag));
+            }
             if let Some(expected) = expected_version
                 && &current_version != expected
             {
@@ -2023,7 +2189,8 @@ impl StorageBackend for GoogleDriveStorageBackend {
                 self.inner.config.api_base_url.trim_end_matches('/'),
                 encode_path_segment(&file.id)
             );
-            let expected_if_match = expected_version.map(|tok| tok.as_str().to_owned());
+            let if_match_header =
+                expected_version.map(|tok| mounted.resolve_if_match_header(Some(&file.id), tok));
 
             let response = self
                 .inner
@@ -2033,8 +2200,8 @@ impl StorageBackend for GoogleDriveStorageBackend {
                         .http
                         .delete(&url)
                         .query(&[("supportsAllDrives", "true")]);
-                    if let Some(ref token) = expected_if_match {
-                        req = req.header(IF_MATCH, token.as_str());
+                    if let Some(ref etag_val) = if_match_header {
+                        req = req.header(IF_MATCH, etag_val.as_str());
                     }
                     req
                 })
@@ -2080,7 +2247,7 @@ impl StorageBackend for GoogleDriveStorageBackend {
             let pairs = self.list_workspace_files_internal(&mounted).await?;
             let mut out = Vec::with_capacity(pairs.len());
             for (file, meta) in pairs {
-                mounted.record_blob(&meta.id, &file.id, &meta.version);
+                mounted.record_blob(&meta.id, &file.id, &meta.version, None);
                 out.push(meta);
             }
             Ok(out)
@@ -2144,6 +2311,7 @@ async fn poll_workspace_changes_once(inner: &GoogleDriveInner, mounted: &Mounted
     };
 
     let mut seen_tokens = BTreeSet::new();
+    seen_tokens.insert(page_token.clone());
     loop {
         match inner.list_changes_page(&page_token).await {
             Ok(page) => {
@@ -2178,6 +2346,13 @@ async fn poll_workspace_changes_once(inner: &GoogleDriveInner, mounted: &Mounted
                         );
                         break;
                     }
+                    // Persist per-page progress so mid-poll errors resume at `next`
+                    // rather than replaying already-processed pages.
+                    mounted
+                        .cache
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .change_page_token = Some(next.clone());
                     page_token = next;
                 } else {
                     if let Some(new_start) = page.new_start_page_token.filter(|t| !t.is_empty()) {
@@ -2234,6 +2409,24 @@ enum ChangeEffect {
     AlreadyKnown,
 }
 
+fn evict_tracked_file_id(mounted: &MountedWorkspace, file_id: &str) -> Option<BlobId> {
+    let mut cache = mounted
+        .cache
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let blob_id = cache.file_id_to_blob.remove(file_id)?;
+    cache.blob_etags.retain(|(fid, _), _| fid != file_id);
+    if cache
+        .blob_to_file_id
+        .get(&blob_id)
+        .is_some_and(|id| id == file_id)
+    {
+        cache.blob_to_file_id.remove(&blob_id);
+        cache.known_versions.remove(&blob_id);
+    }
+    Some(blob_id)
+}
+
 fn apply_removed_drive_change(mounted: &MountedWorkspace, change: &DriveChange) {
     let removed_file_id = change
         .file_id
@@ -2243,31 +2436,15 @@ fn apply_removed_drive_change(mounted: &MountedWorkspace, change: &DriveChange) 
         return;
     };
 
-    let resolved_blob_id = {
-        let mut cache = mounted
-            .cache
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(blob_id) = cache.file_id_to_blob.remove(file_id) {
-            if cache
-                .blob_to_file_id
-                .get(&blob_id)
-                .is_some_and(|id| id == file_id)
-            {
-                cache.blob_to_file_id.remove(&blob_id);
-                cache.known_versions.remove(&blob_id);
+    let resolved_blob_id = evict_tracked_file_id(mounted, file_id).or_else(|| {
+        change.file.as_ref().and_then(|file| {
+            if file.parents.iter().any(|p| p == &mounted.folder_id) {
+                BlobId::new(file.name.as_str()).ok()
+            } else {
+                None
             }
-            Some(blob_id)
-        } else {
-            change.file.as_ref().and_then(|file| {
-                if file.parents.iter().any(|p| p == &mounted.folder_id) {
-                    BlobId::new(file.name.as_str()).ok()
-                } else {
-                    None
-                }
-            })
-        }
-    };
+        })
+    });
 
     if let Some(blob_id) = resolved_blob_id {
         mounted.emit_event(Some(blob_id), SyncState::Synced, None, None);
@@ -2291,16 +2468,21 @@ fn apply_drive_change(mounted: &MountedWorkspace, change: DriveChange) {
         return;
     };
 
-    // Strict workspace isolation: ignore changes outside this workspace's Drive folder.
-    if !file.parents.iter().any(|p| p == &mounted.folder_id)
-        || file.mime_type.as_deref() == Some(GOOGLE_DRIVE_FOLDER_MIME_TYPE)
-    {
+    // Strict workspace isolation: if a previously tracked file was reparented out of
+    // `mounted.folder_id`, evict it and emit removal; ignore unrelated external files.
+    if !file.parents.iter().any(|p| p == &mounted.folder_id) {
+        if let Some(evicted_blob) = evict_tracked_file_id(mounted, &file.id) {
+            mounted.emit_event(Some(evicted_blob), SyncState::Synced, None, None);
+        }
+        return;
+    }
+    if file.mime_type.as_deref() == Some(GOOGLE_DRIVE_FOLDER_MIME_TYPE) {
         return;
     }
     let Ok(blob_id) = BlobId::new(file.name.as_str()) else {
         return;
     };
-    let Ok(new_version) = extract_version_token(&file, None) else {
+    let Ok(new_version) = extract_version_token(&file) else {
         return;
     };
 
@@ -2335,6 +2517,7 @@ fn apply_drive_change(mounted: &MountedWorkspace, change: DriveChange) {
                 cache
                     .known_versions
                     .insert(blob_id.clone(), new_version.clone());
+                cache.blob_etags.retain(|(fid, _), _| fid != &file.id);
                 ChangeEffect::RemoteUpdated(new_version)
             }
         }
@@ -2434,10 +2617,53 @@ fn select_canonical_file(files: &[DriveFile]) -> &DriveFile {
         .unwrap_or(&files[0])
 }
 
+fn validate_base_urls(config: &GoogleDriveConfig) -> Result<(), StorageError> {
+    let _ = validate_base_url(
+        &config.api_base_url,
+        "api_base_url",
+        config.allow_insecure_http,
+    )?;
+    let _ = validate_base_url(
+        &config.upload_base_url,
+        "upload_base_url",
+        config.allow_insecure_http,
+    )?;
+    Ok(())
+}
+
+fn validate_base_url(
+    raw: &str,
+    label: &str,
+    allow_insecure_http: bool,
+) -> Result<Url, StorageError> {
+    let parsed = Url::parse(raw).map_err(|err| {
+        StorageError::BackendUnavailable(format!("invalid Google Drive `{label}` URL: {err}"))
+    })?;
+    if !parsed.has_host() {
+        return Err(StorageError::BackendUnavailable(format!(
+            "invalid Google Drive `{label}` URL: missing host"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(StorageError::BackendUnavailable(format!(
+            "invalid Google Drive `{label}` URL: embedded credentials are not permitted"
+        )));
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if allow_insecure_http => Ok(parsed),
+        "http" => Err(StorageError::BackendUnavailable(format!(
+            "Google Drive `{label}` requires HTTPS unless `allow_insecure_http` is explicitly enabled"
+        ))),
+        other => Err(StorageError::BackendUnavailable(format!(
+            "unsupported Google Drive `{label}` URL scheme `{other}`"
+        ))),
+    }
+}
+
 fn drive_file_to_metadata(
     workspace_id: &WorkspaceId,
     file: &DriveFile,
-    etag_header: Option<&str>,
 ) -> Result<BlobMetadata, StorageError> {
     let id = BlobId::new(file.name.as_str())?;
     let size_bytes = file
@@ -2445,7 +2671,7 @@ fn drive_file_to_metadata(
         .as_deref()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    let version = extract_version_token(file, etag_header)?;
+    let version = extract_version_token(file)?;
     let updated_at_ms = file
         .modified_time
         .as_deref()
@@ -2462,17 +2688,12 @@ fn drive_file_to_metadata(
     })
 }
 
-fn extract_version_token(
-    file: &DriveFile,
-    etag_header: Option<&str>,
-) -> Result<VersionToken, StorageError> {
+/// Derives a consistent optimistic concurrency [`VersionToken`] strictly from Drive JSON
+/// fields present across `files.get`, `files.list`, upload responses, and `changes.list`:
+/// `headRevisionId` → `v{version}` → `id`.
+fn extract_version_token(file: &DriveFile) -> Result<VersionToken, StorageError> {
     if let Some(rev) = file.head_revision_id.as_deref().filter(|s| !s.is_empty())
         && let Ok(token) = VersionToken::new(rev)
-    {
-        return Ok(token);
-    }
-    if let Some(etag) = etag_header.and_then(normalize_etag)
-        && let Ok(token) = VersionToken::new(etag)
     {
         return Ok(token);
     }
@@ -2485,27 +2706,33 @@ fn extract_version_token(
     VersionToken::new(file.id.as_str())
 }
 
-fn extract_etag_header(response: &Response) -> Option<String> {
-    response
-        .headers()
-        .get(ETAG)
-        .and_then(|val| val.to_str().ok())
-        .and_then(normalize_etag)
-        .map(str::to_owned)
-}
-
-fn normalize_etag(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let without_weak = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-    let unquoted = without_weak
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(without_weak);
-    if unquoted.is_empty() {
+fn extract_raw_etag_header(response: &Response) -> Option<String> {
+    let raw = response.headers().get(ETAG)?.to_str().ok()?.trim();
+    if raw.is_empty() {
         None
     } else {
-        Some(unquoted)
+        Some(raw.to_owned())
     }
+}
+
+/// Formats an entity-tag as a valid RFC 9110 §13.1.1 `If-Match` value (`*` or a quoted
+/// strong entity-tag `"..."`).
+fn format_if_match_etag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return "*".to_owned();
+    }
+    let without_weak = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+    if let Some(inner) = without_weak
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        && !inner.is_empty()
+        && !inner.contains('"')
+    {
+        return format!("\"{inner}\"");
+    }
+    let escaped = without_weak.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 fn parse_rfc3339_millis(raw: &str) -> Option<u64> {
@@ -2519,26 +2746,52 @@ fn parse_range_header_end(raw: &str) -> Option<u64> {
     end_str.trim().parse::<u64>().ok()
 }
 
+/// Resolves and strictly validates a Google Drive resumable upload `Location` header
+/// against `upload_base_url`.
+///
+/// Prevents SSRF and OAuth bearer token exfiltration by rejecting protocol-relative
+/// (`//...`) paths, scheme downgrades, embedded credentials, and any host or port
+/// differing from `upload_base_url`.
 fn resolve_location_url(upload_base_url: &str, location: &str) -> Result<String, StorageError> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return Ok(location.to_owned());
+    let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return Err(StorageError::BackendUnavailable(
+            "Google Drive returned an invalid or protocol-relative resumable `Location` header"
+                .to_owned(),
+        ));
     }
-    if location.starts_with('/') {
-        let scheme_end = upload_base_url.find("://").ok_or_else(|| {
-            StorageError::BackendUnavailable(
-                "invalid upload_base_url: missing URL scheme".to_owned(),
-            )
-        })?;
-        let after_scheme = &upload_base_url[scheme_end + 3..];
-        let origin_end = after_scheme
-            .find('/')
-            .map_or(upload_base_url.len(), |idx| scheme_end + 3 + idx);
-        let origin = &upload_base_url[..origin_end];
-        return Ok(format!("{origin}{location}"));
+
+    let base = Url::parse(upload_base_url).map_err(|err| {
+        StorageError::BackendUnavailable(format!("invalid upload_base_url: {err}"))
+    })?;
+    let resolved = if trimmed.starts_with('/') {
+        base.join(trimmed).map_err(|err| {
+            StorageError::BackendUnavailable(format!(
+                "invalid relative Google Drive resumable `Location` header: {err}"
+            ))
+        })?
+    } else {
+        Url::parse(trimmed).map_err(|err| {
+            StorageError::BackendUnavailable(format!(
+                "invalid Google Drive resumable `Location` URL: {err}"
+            ))
+        })?
+    };
+
+    if resolved.scheme() != base.scheme()
+        || resolved.host_str().is_none()
+        || resolved.host_str() != base.host_str()
+        || resolved.port_or_known_default() != base.port_or_known_default()
+        || !resolved.username().is_empty()
+        || resolved.password().is_some()
+    {
+        return Err(StorageError::BackendUnavailable(
+            "Google Drive resumable session `Location` origin does not match `upload_base_url`"
+                .to_owned(),
+        ));
     }
-    Err(StorageError::BackendUnavailable(
-        "Google Drive returned an unsupported resumable session `Location` header".to_owned(),
-    ))
+
+    Ok(resolved.into())
 }
 
 fn escape_drive_query_literal(value: &str) -> String {
@@ -2566,6 +2819,16 @@ fn encode_path_segment(segment: &str) -> String {
         }
     }
     out
+}
+
+const fn is_transient_server_error(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
 }
 
 fn parse_retry_after_header(response: &Response, max_backoff: Duration) -> Option<Duration> {
@@ -2702,6 +2965,50 @@ mod tests {
     }
 
     #[test]
+    fn base_url_validation_enforces_https_by_default_and_rejects_bad_schemes() {
+        let provider: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new("tok"));
+
+        // Plaintext HTTP rejected by default in both `new` and `with_http_client`.
+        let insecure_cfg = GoogleDriveConfig::app_data_folder().with_endpoints(
+            "http://127.0.0.1:8080/drive/v3",
+            "http://127.0.0.1:8080/upload/drive/v3",
+        );
+        assert!(
+            GoogleDriveStorageBackend::new(insecure_cfg.clone(), Arc::clone(&provider)).is_err()
+        );
+        assert!(
+            GoogleDriveStorageBackend::with_http_client(
+                insecure_cfg.clone(),
+                Arc::clone(&provider),
+                Client::new(),
+            )
+            .is_err()
+        );
+
+        // Explicitly enabling `allow_insecure_http` allows localhost HTTP for mock testing.
+        let allowed_cfg = insecure_cfg.with_allow_insecure_http(true);
+        assert!(GoogleDriveStorageBackend::new(allowed_cfg.clone(), Arc::clone(&provider)).is_ok());
+        assert!(
+            GoogleDriveStorageBackend::with_http_client(
+                allowed_cfg,
+                Arc::clone(&provider),
+                Client::new(),
+            )
+            .is_ok()
+        );
+
+        // Non-HTTP(S) schemes and embedded credentials are always rejected.
+        let bad_scheme = GoogleDriveConfig::app_data_folder()
+            .with_allow_insecure_http(true)
+            .with_api_base_url("ftp://example.com/drive/v3");
+        assert!(GoogleDriveStorageBackend::new(bad_scheme, Arc::clone(&provider)).is_err());
+
+        let embedded_creds = GoogleDriveConfig::app_data_folder()
+            .with_api_base_url("https://user:pass@www.googleapis.com/drive/v3");
+        assert!(GoogleDriveStorageBackend::new(embedded_creds, provider).is_err());
+    }
+
+    #[test]
     fn drive_query_escaping_and_path_encoding_prevent_injection() {
         assert_eq!(
             escape_drive_query_literal("Veil's\\Root"),
@@ -2712,11 +3019,11 @@ mod tests {
     }
 
     #[test]
-    fn etag_normalization_and_version_extraction_prefer_head_revision_id() {
-        assert_eq!(normalize_etag("W/\"etag-1\""), Some("etag-1"));
-        assert_eq!(normalize_etag("\"etag-2\""), Some("etag-2"));
-        assert_eq!(normalize_etag("etag-3"), Some("etag-3"));
-        assert_eq!(normalize_etag("\"\""), None);
+    fn version_extraction_is_consistent_and_if_match_is_rfc9110_quoted() {
+        assert_eq!(format_if_match_etag("rev_99"), "\"rev_99\"");
+        assert_eq!(format_if_match_etag("\"etag-2\""), "\"etag-2\"");
+        assert_eq!(format_if_match_etag("W/\"etag-1\""), "\"etag-1\"");
+        assert_eq!(format_if_match_etag("*"), "*");
 
         let file = DriveFile {
             id: "file_id_1".to_owned(),
@@ -2730,22 +3037,18 @@ mod tests {
             trashed: Some(false),
             parents: vec!["folder_1".to_owned()],
         };
-        assert_eq!(
-            extract_version_token(&file, Some("\"etag-fallback\""))
-                .unwrap()
-                .as_str(),
-            "rev_99"
-        );
+        assert_eq!(extract_version_token(&file).unwrap().as_str(), "rev_99");
 
+        // When headRevisionId is absent (e.g. 0-byte Drive files), strictly uses `v{version}` -> `id`.
         let mut no_rev = file.clone();
         no_rev.head_revision_id = None;
+        assert_eq!(extract_version_token(&no_rev).unwrap().as_str(), "v7");
+
+        no_rev.version = None;
         assert_eq!(
-            extract_version_token(&no_rev, Some("W/\"etag-fallback\""))
-                .unwrap()
-                .as_str(),
-            "etag-fallback"
+            extract_version_token(&no_rev).unwrap().as_str(),
+            "file_id_1"
         );
-        assert_eq!(extract_version_token(&no_rev, None).unwrap().as_str(), "v7");
     }
 
     #[test]
@@ -2778,17 +3081,45 @@ mod tests {
     }
 
     #[test]
-    fn resolve_location_handles_absolute_and_relative_uris() {
-        let base = "http://127.0.0.1:9000/upload/drive/v3";
+    fn resolve_location_enforces_same_origin_and_blocks_ssrf() {
+        let https_base = "https://www.googleapis.com/upload/drive/v3";
         assert_eq!(
-            resolve_location_url(base, "http://127.0.0.1:9000/upload/session/1").unwrap(),
+            resolve_location_url(
+                https_base,
+                "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"
+            )
+            .unwrap(),
+            "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"
+        );
+        assert_eq!(
+            resolve_location_url(https_base, "/upload/drive/v3/files?upload_id=abc").unwrap(),
+            "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"
+        );
+
+        // Must reject cross-host, scheme downgrade, port mismatch, protocol-relative `//`, and userinfo.
+        for malicious in [
+            "https://evil.example/upload/session/1",
+            "http://www.googleapis.com/upload/drive/v3/files?upload_id=abc",
+            "https://www.googleapis.com:8443/upload/drive/v3/files?upload_id=abc",
+            "//evil.example/steal-token",
+            "https://user:pass@www.googleapis.com/upload/session/1",
+            "relative/no-slash",
+            "",
+        ] {
+            assert!(
+                resolve_location_url(https_base, malicious).is_err(),
+                "expected malicious Location `{malicious}` to be rejected"
+            );
+        }
+
+        let local_base = "http://127.0.0.1:9000/upload/drive/v3";
+        assert_eq!(
+            resolve_location_url(local_base, "http://127.0.0.1:9000/upload/session/1").unwrap(),
             "http://127.0.0.1:9000/upload/session/1"
         );
-        assert_eq!(
-            resolve_location_url(base, "/upload/drive/v3/files?upload_id=abc").unwrap(),
-            "http://127.0.0.1:9000/upload/drive/v3/files?upload_id=abc"
+        assert!(
+            resolve_location_url(local_base, "http://127.0.0.1:9001/upload/session/1").is_err()
         );
-        assert!(resolve_location_url(base, "relative/no-slash").is_err());
     }
 
     #[test]

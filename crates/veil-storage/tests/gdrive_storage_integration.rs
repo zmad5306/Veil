@@ -56,6 +56,7 @@ struct MockDriveFile {
     created_time: String,
     modified_time: String,
     trashed: bool,
+    omit_head_revision_id: bool,
 }
 
 impl MockDriveFile {
@@ -63,19 +64,53 @@ impl MockDriveFile {
         format!("rev_{}", self.revision)
     }
 
+    fn etag_header(&self) -> String {
+        if self.omit_head_revision_id {
+            format!("\"http_etag_v{}\"", self.revision)
+        } else {
+            format!("\"{}\"", self.head_revision_id())
+        }
+    }
+
+    fn matches_if_match(&self, raw_if_match: &str) -> Result<bool, StatusCode> {
+        let trimmed = raw_if_match.trim();
+        if trimmed == "*" {
+            return Ok(true);
+        }
+        // Enforce RFC 9110 §13.1.1: If-Match must be `*` or a quoted entity-tag `"..."`.
+        if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if trimmed == self.etag_header() {
+            return Ok(true);
+        }
+        if self.omit_head_revision_id && trimmed == format!("\"v{}\"", self.revision) {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "id": self.id,
             "name": self.name,
             "size": self.content.len().to_string(),
             "mimeType": self.mime_type,
-            "headRevisionId": self.head_revision_id(),
             "version": self.revision.to_string(),
             "createdTime": self.created_time,
             "modifiedTime": self.modified_time,
             "trashed": self.trashed,
             "parents": self.parents,
-        })
+        });
+        if !self.omit_head_revision_id
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(
+                "headRevisionId".to_owned(),
+                Value::String(self.head_revision_id()),
+            );
+        }
+        obj
     }
 }
 
@@ -104,9 +139,13 @@ enum InjectedFault {
     TooManyRequests { retry_after: Option<&'static str> },
     RateLimitForbidden,
     PreconditionFailedOnNextChunk,
+    InternalServerError,
+    ServiceUnavailable { retry_after: Option<&'static str> },
+    RedirectTo { location: &'static str },
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct MockDriveState {
     valid_token: String,
     next_id: u64,
@@ -118,6 +157,9 @@ struct MockDriveState {
     cancelled_sessions: usize,
     enforce_if_none_match: bool,
     inject_duplicate_on_create: bool,
+    inject_duplicate_folder_on_create: bool,
+    omit_head_revision_on_empty: bool,
+    override_upload_location: Option<String>,
     faults: VecDeque<(String, InjectedFault)>,
 }
 
@@ -134,6 +176,9 @@ impl MockDriveState {
             cancelled_sessions: 0,
             enforce_if_none_match: false,
             inject_duplicate_on_create: false,
+            inject_duplicate_folder_on_create: false,
+            omit_head_revision_on_empty: false,
+            override_upload_location: None,
             faults: VecDeque::new(),
         }
     }
@@ -225,6 +270,7 @@ impl MockDriveServer {
     fn config(&self, root: GoogleDriveRoot) -> GoogleDriveConfig {
         GoogleDriveConfig::new(root)
             .with_endpoints(self.api_base_url(), self.upload_base_url())
+            .with_allow_insecure_http(true)
             .with_watch_poll_interval(Duration::from_millis(25))
             .with_backoff(Duration::from_millis(5), Duration::from_millis(20))
     }
@@ -252,6 +298,27 @@ impl MockDriveServer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .inject_duplicate_on_create = enable;
+    }
+
+    fn set_inject_duplicate_folder_on_create(&self, enable: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .inject_duplicate_folder_on_create = enable;
+    }
+
+    fn set_omit_head_revision_on_empty(&self, enable: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .omit_head_revision_on_empty = enable;
+    }
+
+    fn set_override_upload_location(&self, location: Option<String>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .override_upload_location = location;
     }
 
     fn set_enforce_if_none_match(&self, enable: bool) {
@@ -287,6 +354,19 @@ impl MockDriveServer {
             .collect()
     }
 
+    fn active_folders_named(&self, name: &str) -> Vec<MockDriveFile> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .files
+            .values()
+            .filter(|f| {
+                !f.trashed && f.mime_type == GOOGLE_DRIVE_FOLDER_MIME_TYPE && f.name == name
+            })
+            .cloned()
+            .collect()
+    }
+
     fn inject_remote_file(
         &self,
         folder_id: &str,
@@ -306,6 +386,7 @@ impl MockDriveServer {
             created_time: "2026-12-04T12:00:00Z".to_owned(),
             modified_time: "2026-12-04T12:00:00Z".to_owned(),
             trashed: false,
+            omit_head_revision_id: false,
         };
         st.files.insert(id.clone(), file.clone());
         st.record_change(id, false, Some(file.clone()));
@@ -319,6 +400,23 @@ impl MockDriveServer {
             file.content = new_content;
             file.revision += 1;
             file.modified_time = format!("2026-12-04T12:00:{:02}Z", file.revision.min(59));
+            file.clone()
+        };
+        st.record_change(file_id.to_owned(), false, Some(updated.clone()));
+        Some(updated)
+    }
+
+    fn reparent_remote_file(
+        &self,
+        file_id: &str,
+        new_parents: Vec<String>,
+    ) -> Option<MockDriveFile> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let updated = {
+            let file = st.files.get_mut(file_id)?;
+            file.parents = new_parents;
+            file.revision += 1;
+            file.modified_time = format!("2026-12-04T12:02:{:02}Z", file.revision.min(59));
             file.clone()
         };
         st.record_change(file_id.to_owned(), false, Some(updated.clone()));
@@ -404,6 +502,31 @@ fn record_and_authorize(
                     Json(json!({ "error": { "code": 412, "message": "Precondition Failed" } })),
                 )
                     .into_response());
+            }
+            InjectedFault::InternalServerError => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": { "code": 500, "message": "Backend Error" } })),
+                )
+                    .into_response());
+            }
+            InjectedFault::ServiceUnavailable { retry_after } => {
+                let mut resp = (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": { "code": 503, "message": "Service Unavailable" } })),
+                )
+                    .into_response();
+                if let Some(val) = retry_after {
+                    resp.headers_mut()
+                        .insert("retry-after", HeaderValue::from_static(val));
+                }
+                return Err(resp);
+            }
+            InjectedFault::RedirectTo { location } => {
+                let mut resp = StatusCode::FOUND.into_response();
+                resp.headers_mut()
+                    .insert("location", HeaderValue::from_static(location));
+                return Err(resp);
             }
         }
     }
@@ -530,6 +653,24 @@ async fn handle_create_metadata_file(
         .unwrap_or_default();
 
     let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if st.inject_duplicate_folder_on_create && mime_type == GOOGLE_DRIVE_FOLDER_MIME_TYPE {
+        st.inject_duplicate_folder_on_create = false;
+        let earlier_id = st.alloc_id("folder_earlier");
+        let earlier = MockDriveFile {
+            id: earlier_id.clone(),
+            name: name.clone(),
+            mime_type: mime_type.clone(),
+            parents: parents.clone(),
+            content: Vec::new(),
+            revision: 1,
+            created_time: "2026-12-04T11:58:00Z".to_owned(),
+            modified_time: "2026-12-04T11:58:00Z".to_owned(),
+            trashed: false,
+            omit_head_revision_id: false,
+        };
+        st.files.insert(earlier_id, earlier);
+    }
+
     let id = st.alloc_id("folder");
     let file = MockDriveFile {
         id: id.clone(),
@@ -541,6 +682,7 @@ async fn handle_create_metadata_file(
         created_time: "2026-12-04T12:00:00Z".to_owned(),
         modified_time: "2026-12-04T12:00:00Z".to_owned(),
         trashed: false,
+        omit_head_revision_id: false,
     };
     st.files.insert(id, file.clone());
     (StatusCode::OK, Json(file.to_json())).into_response()
@@ -567,7 +709,7 @@ async fn handle_get_file(
     };
     drop(st);
 
-    let etag = format!("\"{}\"", file.head_revision_id());
+    let etag = file.etag_header();
     if query.get("alt").map(String::as_str) == Some("media") {
         let mut resp = (StatusCode::OK, file.content).into_response();
         resp.headers_mut()
@@ -610,14 +752,18 @@ async fn handle_delete_file(
             .into_response();
     };
 
-    if let Some(expected) = if_match
-        && expected != existing.head_revision_id()
-    {
-        return (
-            StatusCode::PRECONDITION_FAILED,
-            Json(json!({ "error": { "code": 412, "message": "Precondition Failed" } })),
-        )
-            .into_response();
+    if let Some(expected) = if_match {
+        match existing.matches_if_match(&expected) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::PRECONDITION_FAILED,
+                    Json(json!({ "error": { "code": 412, "message": "Precondition Failed" } })),
+                )
+                    .into_response();
+            }
+            Err(code) => return code.into_response(),
+        }
     }
 
     st.files.remove(&file_id);
@@ -692,7 +838,10 @@ async fn handle_initiate_create_upload(
         },
     );
 
-    let location = format!("/upload/drive/v3/sessions/{session_id}");
+    let location = st
+        .override_upload_location
+        .take()
+        .unwrap_or_else(|| format!("/upload/drive/v3/sessions/{session_id}"));
     let mut resp = StatusCode::OK.into_response();
     if let Ok(val) = HeaderValue::from_str(&location) {
         resp.headers_mut().insert("location", val);
@@ -730,14 +879,18 @@ async fn handle_initiate_update_upload(
             .into_response();
     };
 
-    if let Some(ref expected) = if_match
-        && expected != &existing.head_revision_id()
-    {
-        return (
-            StatusCode::PRECONDITION_FAILED,
-            Json(json!({ "error": { "code": 412, "message": "Precondition Failed" } })),
-        )
-            .into_response();
+    if let Some(ref expected) = if_match {
+        match existing.matches_if_match(expected) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::PRECONDITION_FAILED,
+                    Json(json!({ "error": { "code": 412, "message": "Precondition Failed" } })),
+                )
+                    .into_response();
+            }
+            Err(code) => return code.into_response(),
+        }
     }
 
     let session_id = st.alloc_id("sess");
@@ -755,7 +908,10 @@ async fn handle_initiate_update_upload(
         },
     );
 
-    let location = format!("/upload/drive/v3/sessions/{session_id}");
+    let location = st
+        .override_upload_location
+        .take()
+        .unwrap_or_else(|| format!("/upload/drive/v3/sessions/{session_id}"));
     let mut resp = StatusCode::OK.into_response();
     if let Ok(val) = HeaderValue::from_str(&location) {
         resp.headers_mut().insert("location", val);
@@ -802,12 +958,14 @@ fn finalize_mock_upload_session(
     st: &mut MockDriveState,
     finalized_session: MockUploadSession,
 ) -> Result<MockDriveFile, StatusCode> {
+    let omit_head_rev = st.omit_head_revision_on_empty && finalized_session.buffer.is_empty();
     if let Some(target_id) = finalized_session.target_file_id {
         let updated = {
             let file = st.files.get_mut(&target_id).ok_or(StatusCode::NOT_FOUND)?;
             file.content = finalized_session.buffer;
             file.mime_type = finalized_session.mime_type;
             file.revision += 1;
+            file.omit_head_revision_id = omit_head_rev;
             file.modified_time = format!("2026-12-04T12:01:{:02}Z", file.revision.min(59));
             file.clone()
         };
@@ -828,6 +986,7 @@ fn finalize_mock_upload_session(
             created_time: "2026-12-04T11:59:00Z".to_owned(),
             modified_time: "2026-12-04T11:59:00Z".to_owned(),
             trashed: false,
+            omit_head_revision_id: false,
         };
         st.files.insert(earlier_id.clone(), earlier.clone());
         st.record_change(earlier_id, false, Some(earlier));
@@ -844,6 +1003,7 @@ fn finalize_mock_upload_session(
         created_time: "2026-12-04T12:00:00Z".to_owned(),
         modified_time: "2026-12-04T12:00:00Z".to_owned(),
         trashed: false,
+        omit_head_revision_id: omit_head_rev,
     };
     st.files.insert(new_id.clone(), created.clone());
     st.record_change(new_id, false, Some(created.clone()));
@@ -901,13 +1061,17 @@ async fn handle_upload_session(
         active_if_match.as_deref(),
     ) {
         match st.files.get(target_id).filter(|f| !f.trashed) {
-            Some(live) if live.head_revision_id() != expected => {
-                return (
-                    StatusCode::PRECONDITION_FAILED,
-                    Json(json!({ "error": { "code": 412, "message": "Precondition Failed" } })),
-                )
-                    .into_response();
-            }
+            Some(live) => match live.matches_if_match(expected) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return (
+                        StatusCode::PRECONDITION_FAILED,
+                        Json(json!({ "error": { "code": 412, "message": "Precondition Failed" } })),
+                    )
+                        .into_response();
+                }
+                Err(code) => return code.into_response(),
+            },
             None => {
                 return (
                     StatusCode::NOT_FOUND,
@@ -915,7 +1079,6 @@ async fn handle_upload_session(
                 )
                     .into_response();
             }
-            Some(_) => {}
         }
     }
 
@@ -955,7 +1118,7 @@ async fn handle_upload_session(
         Err(code) => return code.into_response(),
     };
 
-    let etag = format!("\"{}\"", finalized_file.head_revision_id());
+    let etag = finalized_file.etag_header();
     let mut resp = (StatusCode::OK, Json(finalized_file.to_json())).into_response();
     if let Ok(val) = HeaderValue::from_str(&etag) {
         resp.headers_mut().insert("etag", val);
@@ -977,6 +1140,21 @@ async fn handle_start_page_token(
         &[],
     ) {
         return resp;
+    }
+
+    // Enforce Drive API v3 contract: `changes.getStartPageToken` rejects `spaces` and
+    // `includeItemsFromAllDrives` (only `supportsAllDrives` and `driveId` are valid).
+    if query.contains_key("spaces") || query.contains_key("includeItemsFromAllDrives") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "code": 400,
+                    "message": "Invalid query parameter for changes.getStartPageToken"
+                }
+            })),
+        )
+            .into_response();
     }
 
     let token = state
@@ -1899,4 +2077,318 @@ async fn strict_zero_plaintext_metadata_request_inspection() {
         audited >= 4,
         "expected >= 4 JSON metadata requests to be audited, got {audited}"
     );
+}
+
+#[tokio::test]
+async fn tls_enforcement_redirect_blocking_and_ssrf_location_rejection() {
+    let server = MockDriveServer::start("tok_sec").await.unwrap();
+    let provider: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new("tok_sec"));
+
+    // 1. Plaintext HTTP base URLs are rejected unless `allow_insecure_http` is enabled.
+    let insecure_cfg = GoogleDriveConfig::app_data_folder()
+        .with_endpoints(server.api_base_url(), server.upload_base_url());
+    assert!(GoogleDriveStorageBackend::new(insecure_cfg, Arc::clone(&provider)).is_err());
+
+    let backend =
+        GoogleDriveStorageBackend::new(server.config(GoogleDriveRoot::AppDataFolder), provider)
+            .unwrap();
+    let ws = WorkspaceId::new("ws_sec_01").unwrap();
+
+    // 2. HTTP 302 redirects are NOT followed (`Policy::none()`) so bearer tokens never leak.
+    server.push_fault(
+        "/drive/v3/files",
+        InjectedFault::RedirectTo {
+            location: "http://127.0.0.1:1/exfiltrate",
+        },
+    );
+    let redirect_err = backend.mount_workspace(&ws).await.unwrap_err();
+    assert!(redirect_err.to_string().contains("302"));
+
+    backend.mount_workspace(&ws).await.unwrap();
+    let addr = BlobAddress::new(ws, BlobId::new("blob_ssrf_01").unwrap());
+
+    // 3. Cross-origin and protocol-relative resumable `Location` headers are rejected before PUT.
+    for malicious in [
+        "https://evil.example/upload/session/steal",
+        "//evil.example/upload/session/steal",
+        "http://127.0.0.1:1/upload/session/steal",
+    ] {
+        server.set_override_upload_location(Some(malicious.to_owned()));
+        let err = backend
+            .put_blob_atomic(
+                &addr,
+                BlobStream::from_bytes(b"ciphertext".to_vec()),
+                WriteCondition::IfNotExists,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::BackendUnavailable(_)));
+    }
+    assert!(
+        !server
+            .recorded_requests()
+            .iter()
+            .any(|r| r.method == "PUT" && r.path.starts_with("/upload/drive/v3/sessions/"))
+    );
+}
+
+#[tokio::test]
+async fn concurrent_mount_and_duplicate_folder_reconciliation() {
+    let server = MockDriveServer::start("tok_mount").await.unwrap();
+    let backend = GoogleDriveStorageBackend::new(
+        server.config(GoogleDriveRoot::default()),
+        Arc::new(StaticTokenProvider::new("tok_mount")),
+    )
+    .unwrap();
+
+    // Concurrent intra-process mounts for the same workspace converge on one Drive folder.
+    let ws_a = WorkspaceId::new("ws_concurrent_mount_a").unwrap();
+    let (r1, r2, r3, r4) = tokio::join!(
+        backend.mount_workspace(&ws_a),
+        backend.mount_workspace(&ws_a),
+        backend.mount_workspace(&ws_a),
+        backend.mount_workspace(&ws_a),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    r3.unwrap();
+    r4.unwrap();
+    assert_eq!(server.active_folders_named("Veil").len(), 1);
+    assert_eq!(server.active_folders_named(ws_a.as_str()).len(), 1);
+
+    // Cross-device race where an earlier sibling folder appears concurrently during creation:
+    // client converges on the canonical earlier folder and deletes its newly created duplicate.
+    let ws_b = WorkspaceId::new("ws_concurrent_mount_b").unwrap();
+    server.set_inject_duplicate_folder_on_create(true);
+    backend.mount_workspace(&ws_b).await.unwrap();
+
+    let remaining = server.active_folders_named(ws_b.as_str());
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].id.starts_with("folder_earlier_"));
+    assert_eq!(backend.workspace_folder_id(&ws_b).unwrap(), remaining[0].id);
+}
+
+#[tokio::test]
+async fn zero_byte_without_head_revision_id_has_consistent_version_and_quoted_if_match() {
+    let server = MockDriveServer::start("tok_empty_ver").await.unwrap();
+    server.set_omit_head_revision_on_empty(true);
+    let backend = GoogleDriveStorageBackend::new(
+        server.config(GoogleDriveRoot::AppDataFolder),
+        Arc::new(StaticTokenProvider::new("tok_empty_ver")),
+    )
+    .unwrap();
+
+    let ws = WorkspaceId::new("ws_zero_byte_01").unwrap();
+    backend.mount_workspace(&ws).await.unwrap();
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_empty_cas").unwrap());
+
+    let v1 = backend
+        .put_blob_atomic(&addr, BlobStream::empty(), WriteCondition::IfNotExists)
+        .await
+        .unwrap();
+    assert_eq!(v1.version.as_str(), "v1");
+
+    // head_blob and list_blobs must derive the exact same VersionToken (`v1`), never the raw HTTP ETag.
+    assert_eq!(backend.head_blob(&addr).await.unwrap().version, v1.version);
+    assert_eq!(
+        backend.list_blobs(&ws).await.unwrap()[0].version,
+        v1.version
+    );
+
+    // IfMatch update succeeds using RFC 9110 quoted If-Match and advances to v2 (still 0-byte).
+    let v2 = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::empty(),
+            WriteCondition::IfMatch(v1.version),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2.version.as_str(), "v2");
+
+    // Conditional delete with v2 succeeds cleanly.
+    backend.delete_blob(&addr, Some(&v2.version)).await.unwrap();
+
+    let if_match_headers: Vec<String> = server
+        .recorded_requests()
+        .into_iter()
+        .filter_map(|r| r.headers.get("if-match").cloned())
+        .collect();
+    assert!(if_match_headers.len() >= 2);
+    for header in if_match_headers {
+        assert!(
+            header.starts_with('"') && header.ends_with('"'),
+            "expected RFC 9110 quoted If-Match header, got `{header}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_containment_evicts_reparented_and_orphaned_files() {
+    let server = MockDriveServer::start("tok_contain").await.unwrap();
+    let backend = GoogleDriveStorageBackend::new(
+        server.config(GoogleDriveRoot::AppDataFolder),
+        Arc::new(StaticTokenProvider::new("tok_contain")),
+    )
+    .unwrap();
+
+    let ws = WorkspaceId::new("ws_contain_01").unwrap();
+    backend.mount_workspace(&ws).await.unwrap();
+    let folder_id = backend.workspace_folder_id(&ws).unwrap();
+
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_moved_01").unwrap());
+    backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(b"secret-blob".to_vec()),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+    let file_id = server.active_files_in_folder(&folder_id)[0].id.clone();
+
+    let mut watch = backend.watch_sync_state(&ws).await.unwrap();
+
+    // Reparent the cached file outside `mounted.folder_id` (empty parents = orphaned).
+    assert!(server.reparent_remote_file(&file_id, Vec::new()).is_some());
+
+    // Watcher must evict the moved file and emit a removal event (`Synced`, `version: None`).
+    let removed_evt = recv_matching_event(&mut watch, |evt| {
+        evt.blob_id.as_ref().map(BlobId::as_str) == Some("blob_moved_01")
+            && evt.state == SyncState::Synced
+            && evt.version.is_none()
+    })
+    .await
+    .unwrap();
+    assert_eq!(removed_evt.workspace_id, ws);
+
+    // Direct head_blob and get_blob MUST strictly reject moved/orphaned files as NotFound.
+    assert!(backend.head_blob(&addr).await.unwrap_err().is_not_found());
+    assert!(backend.get_blob(&addr).await.unwrap_err().is_not_found());
+}
+
+#[tokio::test]
+async fn concurrent_any_create_reconciles_duplicates_without_wedging_blob() {
+    let server = MockDriveServer::start("tok_any_race").await.unwrap();
+    let backend = GoogleDriveStorageBackend::new(
+        server.config(GoogleDriveRoot::AppDataFolder),
+        Arc::new(StaticTokenProvider::new("tok_any_race")),
+    )
+    .unwrap();
+
+    let ws = WorkspaceId::new("ws_any_race_01").unwrap();
+    backend.mount_workspace(&ws).await.unwrap();
+    let folder_id = backend.workspace_folder_id(&ws).unwrap();
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_any_race").unwrap());
+
+    // Simulate a concurrent sibling file appearing during `WriteCondition::Any` create.
+    server.set_inject_duplicate_on_create(true);
+    let meta = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(b"concurrent-any-payload".to_vec()),
+            WriteCondition::Any,
+        )
+        .await
+        .unwrap();
+
+    // Duplicate was cleaned up leaving exactly 1 canonical file; blob is never wedged.
+    let remaining: Vec<_> = server
+        .active_files_in_folder(&folder_id)
+        .into_iter()
+        .filter(|f| f.name == "blob_any_race")
+        .collect();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        backend.head_blob(&addr).await.unwrap().version,
+        meta.version
+    );
+    let (data, _) = backend
+        .get_blob(&addr)
+        .await
+        .unwrap()
+        .into_bytes()
+        .await
+        .unwrap();
+    assert_eq!(data, b"winner-ciphertext");
+    backend.delete_blob(&addr, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn transient_5xx_retries_watcher_init_order_and_change_page_persistence() {
+    let server = MockDriveServer::start("tok_5xx").await.unwrap();
+    let backend = GoogleDriveStorageBackend::new(
+        server
+            .config(GoogleDriveRoot::AppDataFolder)
+            .with_upload_chunk_size(1024)
+            .with_list_page_size(1)
+            .with_watch_poll_interval(Duration::from_millis(20))
+            .with_backoff(Duration::from_millis(5), Duration::from_millis(15)),
+        Arc::new(StaticTokenProvider::new("tok_5xx")),
+    )
+    .unwrap();
+
+    let ws = WorkspaceId::new("ws_5xx_01").unwrap();
+    backend.mount_workspace(&ws).await.unwrap();
+    let folder_id = backend.workspace_folder_id(&ws).unwrap();
+
+    // Inject transient 500 and 503 (Retry-After: 0) on resumable upload chunks -> must succeed.
+    server.push_fault(
+        "/upload/drive/v3/sessions/",
+        InjectedFault::InternalServerError,
+    );
+    server.push_fault(
+        "/upload/drive/v3/sessions/",
+        InjectedFault::ServiceUnavailable {
+            retry_after: Some("0"),
+        },
+    );
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_5xx_retry").unwrap());
+    let payload = vec![0x42; 2500];
+    backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(payload.clone()),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+    let (downloaded, _) = backend
+        .get_blob(&addr)
+        .await
+        .unwrap()
+        .into_bytes()
+        .await
+        .unwrap();
+    assert_eq!(downloaded, payload);
+
+    // Record request index before starting watcher to verify init order:
+    // `changes/startPageToken` MUST precede the initial `files.list` snapshot.
+    let pre_watch_len = server.recorded_requests().len();
+    let mut stream = backend.watch_sync_state(&ws).await.unwrap();
+    let init_reqs = &server.recorded_requests()[pre_watch_len..];
+    let start_tok_pos = init_reqs
+        .iter()
+        .position(|r| r.path == "/drive/v3/changes/startPageToken")
+        .unwrap();
+    let snapshot_list_pos = init_reqs
+        .iter()
+        .position(|r| r.path == "/drive/v3/files")
+        .unwrap();
+    assert!(start_tok_pos < snapshot_list_pos);
+    assert!(!init_reqs[start_tok_pos].query.contains_key("spaces"));
+    assert!(
+        !init_reqs[start_tok_pos]
+            .query
+            .contains_key("includeItemsFromAllDrives")
+    );
+
+    // Inject 2 remote changes with pageSize=1 and verify paginated delivery completes cleanly.
+    server.inject_remote_file(&folder_id, "blob_pg_1", b"p1".to_vec(), BLOB_CONTENT_TYPE);
+    server.inject_remote_file(&folder_id, "blob_pg_2", b"p2".to_vec(), BLOB_CONTENT_TYPE);
+    let _ = recv_matching_event(&mut stream, |e| {
+        e.blob_id.as_ref().map(BlobId::as_str) == Some("blob_pg_2") && e.state == SyncState::Synced
+    })
+    .await
+    .unwrap();
 }
