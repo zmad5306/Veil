@@ -1,0 +1,385 @@
+//! Authentication subcommand handlers (`register`, `login`, `logout`, `whoami`).
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::client::{AccountSummaryDto, DeviceKeyDto};
+use crate::commands::CommandContext;
+use crate::error::CliError;
+use crate::session::{LocalSession, SESSION_SCHEMA_VERSION};
+use crate::{LoginArgs, RegisterArgs};
+
+/// Non-secret summary emitted after successful `veil login`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LoginOutput {
+    /// Authenticated opaque user identifier.
+    pub user_id: String,
+    /// Normalized account email/username.
+    pub username: String,
+    /// Issued server-side session identifier.
+    pub session_id: Uuid,
+    /// Account authorization role.
+    pub role: String,
+    /// Whether TOTP MFA is confirmed on this account.
+    pub totp_enrolled: bool,
+    /// Whether this login completed fresh TOTP MFA verification.
+    pub totp_verified: bool,
+    /// Access token expiration timestamp.
+    pub access_expires_at: DateTime<Utc>,
+    /// Optional TOTP step-up assertion expiration timestamp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_up_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Non-secret summary emitted after successful `veil logout`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LogoutOutput {
+    /// Whether the server session was revoked.
+    pub session_revoked: bool,
+    /// Whether the local session token file was scrubbed and removed.
+    pub local_session_cleared: bool,
+}
+
+/// Non-secret account and device status emitted by `veil whoami`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WhoamiOutput {
+    /// Active server URL.
+    pub server_url: String,
+    /// Authenticated opaque user identifier.
+    pub user_id: String,
+    /// Normalized username/email.
+    pub username: String,
+    /// Active server-side session identifier.
+    pub session_id: Uuid,
+    /// Account authorization role.
+    pub role: String,
+    /// Whether TOTP MFA is enrolled and confirmed.
+    pub totp_enrolled: bool,
+    /// Whether a local TOTP step-up assertion is currently cached.
+    pub step_up_cached: bool,
+    /// Expiration timestamp of the cached step-up assertion, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_up_expires_at: Option<DateTime<Utc>>,
+    /// Session access token expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+    /// Active local device identifier, if a device has been enrolled on this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_device_id: Option<String>,
+    /// Total enrolled devices registered on the Orchestration Server.
+    pub devices: Vec<DeviceKeyDto>,
+}
+
+/// Executes `veil register --email <EMAIL>`.
+pub async fn register(
+    ctx: &mut CommandContext<'_>,
+    args: &RegisterArgs,
+) -> Result<AccountSummaryDto, CliError> {
+    let email = args.email.trim();
+    if email.is_empty() {
+        return Err(CliError::InvalidInput(
+            "--email must not be empty".to_owned(),
+        ));
+    }
+
+    let mut password = ctx
+        .input
+        .read_secret("Password: ", args.password_stdin, ctx.stderr)?;
+    if password.is_empty() {
+        password.purge();
+        return Err(CliError::InvalidInput(
+            "password must not be empty".to_owned(),
+        ));
+    }
+
+    let result = ctx.api.register(email, &password).await;
+    password.purge();
+    let summary = result?;
+
+    tracing::info!(user_id = %summary.user_id, "registered account");
+
+    if ctx.json {
+        ctx.write_json(&summary)?;
+    } else {
+        writeln!(ctx.stdout, "Registered account:")?;
+        writeln!(ctx.stdout, "  user_id:  {}", summary.user_id)?;
+        writeln!(ctx.stdout, "  email:    {}", summary.username)?;
+        writeln!(ctx.stdout, "  role:     {}", summary.role)?;
+        writeln!(ctx.stdout, "  status:   {}", summary.status)?;
+        writeln!(ctx.stdout, "  created:  {}", summary.created_at)?;
+        ctx.stdout.flush()?;
+    }
+
+    Ok(summary)
+}
+
+/// Executes `veil login --email <EMAIL>`.
+///
+/// When the account has confirmed TOTP MFA (`totp_enrolled == true`), a live
+/// RFC 6238 TOTP code is strictly required and verified via `POST /v1/auth/totp/verify`
+/// before any local session state is persisted. If TOTP verification is missing or
+/// rejected, the temporary server session is immediately revoked via `POST /v1/auth/logout`.
+pub async fn login(
+    ctx: &mut CommandContext<'_>,
+    args: &LoginArgs,
+) -> Result<LoginOutput, CliError> {
+    let email = args.email.trim();
+    if email.is_empty() {
+        return Err(CliError::InvalidInput(
+            "--email must not be empty".to_owned(),
+        ));
+    }
+
+    let mut password = ctx
+        .input
+        .read_secret("Password: ", args.password_stdin, ctx.stderr)?;
+    if password.is_empty() {
+        password.purge();
+        return Err(CliError::InvalidInput(
+            "password must not be empty".to_owned(),
+        ));
+    }
+
+    let login_res = ctx.api.login(email, &password).await;
+    password.purge();
+    let issued = login_res?;
+
+    // Preserve any existing local active device ID if re-logging into the same account
+    // on the same Orchestration Server.
+    let prior_device_id = ctx
+        .store
+        .load_optional()
+        .ok()
+        .flatten()
+        .filter(|prev| prev.user_id == issued.user_id && prev.server_url == ctx.api.base_url())
+        .and_then(|prev| prev.active_device_id);
+
+    let mut session = LocalSession {
+        version: SESSION_SCHEMA_VERSION,
+        server_url: ctx.api.base_url().to_owned(),
+        user_id: issued.user_id,
+        username: email.to_ascii_lowercase(),
+        session_id: issued.session_id,
+        role: issued.role,
+        access_token: issued.access_token,
+        refresh_token: issued.refresh_token,
+        access_expires_at: issued.access_expires_at,
+        refresh_expires_at: issued.refresh_expires_at,
+        totp_enrolled: issued.totp_enrolled,
+        step_up_token: None,
+        step_up_verified_at: None,
+        step_up_expires_at: None,
+        active_device_id: prior_device_id,
+    };
+
+    let totp_verified = if session.totp_enrolled {
+        verify_login_totp(ctx, &mut session, args.totp_stdin).await?;
+        true
+    } else {
+        false
+    };
+
+    let save_res = ctx.store.save(&session);
+    let output = LoginOutput {
+        user_id: session.user_id.clone(),
+        username: session.username.clone(),
+        session_id: session.session_id,
+        role: session.role.clone(),
+        totp_enrolled: session.totp_enrolled,
+        totp_verified,
+        access_expires_at: session.access_expires_at,
+        step_up_expires_at: session.step_up_expires_at,
+    };
+    session.purge();
+    save_res?;
+
+    tracing::info!(
+        user_id = %output.user_id,
+        session_id = %output.session_id,
+        totp_verified = output.totp_verified,
+        "authenticated session stored"
+    );
+
+    render_login_output(ctx, &output)?;
+    Ok(output)
+}
+
+async fn verify_login_totp(
+    ctx: &mut CommandContext<'_>,
+    session: &mut LocalSession,
+    totp_stdin: bool,
+) -> Result<(), CliError> {
+    let code_result = ctx
+        .input
+        .read_totp_code("TOTP code: ", totp_stdin, ctx.stderr);
+
+    let mut code = match code_result {
+        Ok(code) if !code.is_empty() => code,
+        Ok(mut empty) => {
+            empty.purge();
+            let _ = ctx.api.logout(&session.access_token).await;
+            session.purge();
+            return Err(CliError::TotpCodeRequired(
+                "TOTP verification code must not be empty".to_owned(),
+            ));
+        }
+        Err(err) => {
+            let _ = ctx.api.logout(&session.access_token).await;
+            session.purge();
+            return Err(err);
+        }
+    };
+
+    let verify_res = ctx.api.totp_verify(&session.access_token, &code).await;
+    code.purge();
+
+    match verify_res {
+        Ok(assertion) => {
+            session.step_up_token = Some(assertion.step_up_token);
+            session.step_up_verified_at = Some(assertion.verified_at);
+            session.step_up_expires_at = Some(assertion.expires_at);
+            Ok(())
+        }
+        Err(err) => {
+            // Fail closed: revoke the unverified server session and do not persist locally.
+            let _ = ctx.api.logout(&session.access_token).await;
+            session.purge();
+            Err(err)
+        }
+    }
+}
+
+fn render_login_output(ctx: &mut CommandContext<'_>, output: &LoginOutput) -> Result<(), CliError> {
+    if ctx.json {
+        return ctx.write_json(output);
+    }
+
+    writeln!(ctx.stdout, "Authenticated session:")?;
+    writeln!(ctx.stdout, "  user_id:       {}", output.user_id)?;
+    writeln!(ctx.stdout, "  email:         {}", output.username)?;
+    writeln!(ctx.stdout, "  session_id:    {}", output.session_id)?;
+    writeln!(ctx.stdout, "  role:          {}", output.role)?;
+    writeln!(ctx.stdout, "  totp_enrolled: {}", output.totp_enrolled)?;
+    writeln!(ctx.stdout, "  totp_verified: {}", output.totp_verified)?;
+    writeln!(ctx.stdout, "  expires_at:    {}", output.access_expires_at)?;
+    if let Some(step_up_exp) = output.step_up_expires_at {
+        writeln!(ctx.stdout, "  step_up_until: {step_up_exp}")?;
+    }
+    ctx.stdout.flush()?;
+    Ok(())
+}
+
+/// Executes `veil logout`.
+///
+/// Revokes the active session on the Orchestration Server, zeroizes in-memory tokens,
+/// and overwrites + deletes the local session file.
+pub async fn logout(ctx: &mut CommandContext<'_>) -> Result<LogoutOutput, CliError> {
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
+    let user_id = session.user_id.clone();
+    let session_id = session.session_id;
+
+    let api_res = ctx.api.logout(&session.access_token).await;
+    session.purge();
+
+    match api_res {
+        Ok(()) => {
+            let local_session_cleared = ctx.store.clear()?;
+            let output = LogoutOutput {
+                session_revoked: true,
+                local_session_cleared,
+            };
+            tracing::info!(user_id = %user_id, session_id = %session_id, "logged out");
+
+            if ctx.json {
+                ctx.write_json(&output)?;
+            } else {
+                writeln!(ctx.stdout, "Logged out and cleared local session.")?;
+                ctx.stdout.flush()?;
+            }
+            Ok(output)
+        }
+        Err(err) => {
+            // If the server reports the token is already unauthorized/revoked/expired,
+            // scrub the stale local session file anyway so tokens do not linger on disk.
+            if matches!(err, CliError::Server { status: 401, .. }) {
+                let _ = ctx.store.clear();
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Executes `veil whoami`.
+pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliError> {
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
+    let profile_res = ctx.api.me(&session.access_token).await;
+    let devices_res = if profile_res.is_ok() {
+        Some(ctx.api.list_devices(&session.access_token).await)
+    } else {
+        None
+    };
+
+    let step_up_cached = session.step_up_token.is_some();
+    let step_up_expires_at = session.step_up_expires_at;
+    let active_device_id = session.active_device_id.clone();
+    session.purge();
+
+    let profile = profile_res?;
+    let devices = match devices_res {
+        Some(Ok(list)) => list.devices,
+        Some(Err(err)) => return Err(err),
+        None => Vec::new(),
+    };
+
+    let output = WhoamiOutput {
+        server_url: ctx.api.base_url().to_owned(),
+        user_id: profile.user_id,
+        username: profile.username,
+        session_id: profile.session_id,
+        role: profile.role,
+        totp_enrolled: profile.totp_enrolled,
+        step_up_cached,
+        step_up_expires_at,
+        expires_at: profile.expires_at,
+        active_device_id,
+        devices,
+    };
+
+    if ctx.json {
+        ctx.write_json(&output)?;
+    } else {
+        writeln!(ctx.stdout, "Active Veil account:")?;
+        writeln!(ctx.stdout, "  server:        {}", output.server_url)?;
+        writeln!(ctx.stdout, "  user_id:       {}", output.user_id)?;
+        writeln!(ctx.stdout, "  email:         {}", output.username)?;
+        writeln!(ctx.stdout, "  role:          {}", output.role)?;
+        writeln!(ctx.stdout, "  session_id:    {}", output.session_id)?;
+        writeln!(ctx.stdout, "  expires_at:    {}", output.expires_at)?;
+        writeln!(ctx.stdout, "  totp_enrolled: {}", output.totp_enrolled)?;
+        writeln!(ctx.stdout, "  step_up:       {}", output.step_up_cached)?;
+        if let Some(exp) = output.step_up_expires_at {
+            writeln!(ctx.stdout, "  step_up_until: {exp}")?;
+        }
+        writeln!(
+            ctx.stdout,
+            "  active_device: {}",
+            output.active_device_id.as_deref().unwrap_or("<none>")
+        )?;
+        writeln!(ctx.stdout, "  devices ({}):", output.devices.len())?;
+        for dev in &output.devices {
+            let marker = if output.active_device_id.as_deref() == Some(dev.device_id.as_str()) {
+                " [local]"
+            } else {
+                ""
+            };
+            writeln!(
+                ctx.stdout,
+                "    - {} ({}, {}, {}){marker}",
+                dev.device_id, dev.algorithm, dev.trust_posture, dev.status
+            )?;
+        }
+        ctx.stdout.flush()?;
+    }
+
+    Ok(output)
+}

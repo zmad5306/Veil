@@ -13,5 +13,26 @@ veil-core.workspace = true
 veil-crypto.workspace = true
 veil-storage.workspace = true
 
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+totp-rs.workspace = true
+veil-server = { path = "../veil-server" }
+
 [lints]
 workspace = true
