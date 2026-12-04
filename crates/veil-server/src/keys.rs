@@ -557,6 +557,22 @@ pub fn parse_wrap_algorithm(raw: &str) -> Result<KeyWrapAlgorithm, ServerError> 
     }
 }
 
+/// Parses a client-supplied [`KeyWrapAlgorithm`] identifier string.
+pub fn parse_wrap_algorithm_input(raw: &str) -> Result<KeyWrapAlgorithm, ServerError> {
+    match raw.trim() {
+        "x25519-hkdf-sha256-aes-256-gcm" => Ok(KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm),
+        "x25519-hkdf-sha256-chacha20-poly1305" => {
+            Ok(KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305)
+        }
+        other => Err(ServerError::BadRequest {
+            code: "INVALID_WRAP_ALGORITHM",
+            message: format!(
+                "unsupported wrap_algorithm `{other}`; expected `x25519-hkdf-sha256-aes-256-gcm` or `x25519-hkdf-sha256-chacha20-poly1305`"
+            ),
+        }),
+    }
+}
+
 /// Parses a database [`CipherSuite`] string.
 pub fn parse_cipher_suite(raw: &str) -> Result<CipherSuite, ServerError> {
     match raw {
@@ -565,6 +581,20 @@ pub fn parse_cipher_suite(raw: &str) -> Result<CipherSuite, ServerError> {
         other => Err(ServerError::Internal(format!(
             "unknown payload_cipher_suite in database: `{other}`"
         ))),
+    }
+}
+
+/// Parses a client-supplied [`CipherSuite`] identifier string.
+pub fn parse_cipher_suite_input(raw: &str) -> Result<CipherSuite, ServerError> {
+    match raw.trim() {
+        "aes-256-gcm" => Ok(CipherSuite::Aes256Gcm),
+        "chacha20-poly1305" => Ok(CipherSuite::ChaCha20Poly1305),
+        other => Err(ServerError::BadRequest {
+            code: "INVALID_CIPHER_SUITE",
+            message: format!(
+                "unsupported payload_cipher_suite `{other}`; expected `aes-256-gcm` or `chacha20-poly1305`"
+            ),
+        }),
     }
 }
 

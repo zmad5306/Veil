@@ -66,6 +66,14 @@ pub enum ServerError {
     },
     /// Authenticated caller was denied by RBAC/ABAC policy enforcement.
     Forbidden(String),
+    /// Authenticated caller was denied by deterministic policy or key-exchange
+    /// enforcement with a structured auditable reason code.
+    PolicyDenied {
+        /// Stable machine-readable denial reason code (e.g. `EXPLICIT_ABAC_DENY`).
+        code: &'static str,
+        /// Safe client-facing description (zero secret or envelope data).
+        message: String,
+    },
     /// Administrative privileges are required for this endpoint.
     AdminRequired,
     /// Sensitive route requires the account to complete TOTP enrollment first.
@@ -83,6 +91,15 @@ pub enum ServerError {
     /// Too many failed TOTP attempts; caller must wait before retrying.
     TotpRateLimited {
         /// Seconds remaining until the rate-limit lockout expires.
+        retry_after_secs: u64,
+    },
+    /// Request rejected because a bounded rate or capacity limit was exceeded.
+    TooManyRequests {
+        /// Stable machine-readable error code.
+        code: &'static str,
+        /// Safe client-facing description.
+        message: String,
+        /// Seconds recommended before retrying.
         retry_after_secs: u64,
     },
     /// Requested opaque resource or account was not found.
@@ -111,6 +128,7 @@ impl ServerError {
                 status: AccountStatus::Revoked,
             } => (StatusCode::FORBIDDEN, "ACCOUNT_REVOKED"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
+            Self::PolicyDenied { code, .. } => (StatusCode::FORBIDDEN, code),
             Self::AdminRequired => (StatusCode::FORBIDDEN, "ADMIN_REQUIRED"),
             Self::TotpEnrollmentRequired => (StatusCode::FORBIDDEN, "TOTP_ENROLLMENT_REQUIRED"),
             Self::TotpStepUpRequired => (StatusCode::FORBIDDEN, "TOTP_STEP_UP_REQUIRED"),
@@ -119,6 +137,7 @@ impl ServerError {
             Self::TotpInvalidCode => (StatusCode::UNAUTHORIZED, "TOTP_INVALID_CODE"),
             Self::TotpReplayDetected => (StatusCode::UNAUTHORIZED, "TOTP_REPLAY_DETECTED"),
             Self::TotpRateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "TOTP_RATE_LIMITED"),
+            Self::TooManyRequests { code, .. } => (StatusCode::TOO_MANY_REQUESTS, code),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::AccountInactive {
                 status: AccountStatus::Active,
@@ -141,10 +160,12 @@ impl ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let (status, code) = self.http_parts();
-        let retry_after_seconds = if let Self::TotpRateLimited { retry_after_secs } = self {
-            Some(retry_after_secs)
-        } else {
-            None
+        let retry_after_seconds = match self {
+            Self::TotpRateLimited { retry_after_secs }
+            | Self::TooManyRequests {
+                retry_after_secs, ..
+            } => Some(retry_after_secs),
+            _ => None,
         };
 
         if let Self::Internal(detail) = &self {
@@ -181,9 +202,10 @@ impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Core(err) => write!(f, "core error: {err}"),
-            Self::BadRequest { message, .. } | Self::Conflict { message, .. } => {
-                f.write_str(message)
-            }
+            Self::BadRequest { message, .. }
+            | Self::Conflict { message, .. }
+            | Self::PolicyDenied { message, .. }
+            | Self::TooManyRequests { message, .. } => f.write_str(message),
             Self::Unauthorized(detail) => write!(f, "unauthorized: {detail}"),
             Self::InvalidCredentials => f.write_str("invalid username or password"),
             Self::SessionInvalid => f.write_str("invalid session token"),

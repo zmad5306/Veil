@@ -1,0 +1,1064 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Veil Orchestration & Key Management Server API",
+    "version": "0.1.0",
+    "summary": "Zero-knowledge identity, TOTP MFA, deterministic RBAC/ABAC policy enforcement, signed capability claims, and wrapped-only key envelope distribution API.",
+    "description": "Zero-knowledge orchestration API for Veil. The server validates wrapped key envelope structure, monotonic key versions, active client X25519 device keys, and RBAC/ABAC authorization policies without ever decrypting wrapped document keys or handling plaintext filenames or content."
+  },
+  "servers": [
+    {
+      "url": "https://127.0.0.1:8443",
+      "description": "Local isolated development server (behind TLS reverse proxy)"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Short-lived opaque session access token issued by /v1/auth/login or /v1/auth/refresh."
+      },
+      "totpStepUp": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Veil-Step-Up",
+        "description": "Fresh session-bound RFC 6238 TOTP step-up assertion token issued by /v1/auth/totp/confirm or /v1/auth/totp/verify."
+      },
+      "adminBootstrap": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Veil-Bootstrap-Token",
+        "description": "One-time bootstrap secret for initial administrator provisioning."
+      }
+    },
+    "schemas": {
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "retry_after_seconds": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      },
+      "HealthStatus": {
+        "type": "object",
+        "required": ["service", "version", "ready", "tls_terminated_by_proxy"],
+        "properties": {
+          "service": { "type": "string" },
+          "version": { "type": "string" },
+          "ready": { "type": "boolean" },
+          "tls_terminated_by_proxy": { "type": "boolean" }
+        }
+      },
+      "CapabilityPublicKeyResponse": {
+        "type": "object",
+        "required": ["server_key_id", "algorithm", "public_key_b64", "fingerprint_sha256"],
+        "properties": {
+          "server_key_id": { "type": "string" },
+          "algorithm": { "type": "string", "enum": ["ed25519"] },
+          "public_key_b64": { "type": "string", "format": "byte" },
+          "fingerprint_sha256": { "type": "string" }
+        }
+      },
+      "CapabilityClaims": {
+        "type": "object",
+        "required": [
+          "claim_id",
+          "user_id",
+          "device_id",
+          "workspace_id",
+          "resource_id",
+          "key_version",
+          "access_mode",
+          "watermark_required",
+          "issued_at",
+          "expires_at",
+          "server_key_id"
+        ],
+        "properties": {
+          "claim_id": { "type": "string", "format": "uuid" },
+          "user_id": { "type": "string" },
+          "device_id": { "type": "string" },
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "key_version": { "type": "integer", "minimum": 1 },
+          "access_mode": { "type": "string", "enum": ["view_only", "editable"] },
+          "watermark_required": { "type": "boolean" },
+          "watermark_label": { "type": "string" },
+          "issued_at": { "type": "string", "format": "date-time" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "server_key_id": { "type": "string" },
+          "retrieval_nonce": { "type": "string" }
+        }
+      },
+      "SignedCapabilityClaim": {
+        "type": "object",
+        "required": ["claims", "signature_algorithm", "signature_b64"],
+        "properties": {
+          "claims": { "$ref": "#/components/schemas/CapabilityClaims" },
+          "signature_algorithm": { "type": "string", "enum": ["ed25519"] },
+          "signature_b64": { "type": "string", "format": "byte" }
+        }
+      },
+      "WrappedEnvelopeInput": {
+        "type": "object",
+        "required": [
+          "recipient_user_id",
+          "recipient_device_id",
+          "key_version",
+          "wrap_algorithm",
+          "payload_cipher_suite",
+          "ephemeral_public_key_b64",
+          "nonce_b64",
+          "wrapped_key_ciphertext_b64",
+          "integrity_tag_b64",
+          "aad_context_b64"
+        ],
+        "properties": {
+          "envelope_id": { "type": "string", "format": "uuid" },
+          "recipient_user_id": { "type": "string" },
+          "recipient_device_id": { "type": "string" },
+          "key_version": { "type": "integer", "minimum": 1 },
+          "wrap_algorithm": {
+            "type": "string",
+            "enum": [
+              "x25519-hkdf-sha256-aes-256-gcm",
+              "x25519-hkdf-sha256-chacha20-poly1305"
+            ]
+          },
+          "payload_cipher_suite": {
+            "type": "string",
+            "enum": ["aes-256-gcm", "chacha20-poly1305"]
+          },
+          "ephemeral_public_key_b64": { "type": "string", "format": "byte" },
+          "nonce_b64": { "type": "string", "format": "byte" },
+          "wrapped_key_ciphertext_b64": { "type": "string", "format": "byte" },
+          "integrity_tag_b64": { "type": "string", "format": "byte" },
+          "aad_context_b64": { "type": "string", "format": "byte" }
+        }
+      },
+      "WrappedKeyEnvelopeResponse": {
+        "type": "object",
+        "required": [
+          "envelope_id",
+          "workspace_id",
+          "resource_id",
+          "recipient_user_id",
+          "recipient_device_id",
+          "key_version",
+          "wrap_algorithm",
+          "payload_cipher_suite",
+          "ephemeral_public_key_b64",
+          "nonce_b64",
+          "wrapped_key_ciphertext_b64",
+          "integrity_tag_b64",
+          "aad_context_b64",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "envelope_id": { "type": "string", "format": "uuid" },
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "recipient_user_id": { "type": "string" },
+          "recipient_device_id": { "type": "string" },
+          "key_version": { "type": "integer", "minimum": 1 },
+          "wrap_algorithm": {
+            "type": "string",
+            "enum": [
+              "x25519-hkdf-sha256-aes-256-gcm",
+              "x25519-hkdf-sha256-chacha20-poly1305"
+            ]
+          },
+          "payload_cipher_suite": {
+            "type": "string",
+            "enum": ["aes-256-gcm", "chacha20-poly1305"]
+          },
+          "ephemeral_public_key_b64": { "type": "string", "format": "byte" },
+          "nonce_b64": { "type": "string", "format": "byte" },
+          "wrapped_key_ciphertext_b64": { "type": "string", "format": "byte" },
+          "integrity_tag_b64": { "type": "string", "format": "byte" },
+          "aad_context_b64": { "type": "string", "format": "byte" },
+          "status": { "type": "string", "enum": ["active", "revoked"] },
+          "created_at": { "type": "string", "format": "date-time" },
+          "revoked_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateResourceEnvelopesRequest": {
+        "type": "object",
+        "required": ["current_blob_id", "device_id", "envelopes"],
+        "properties": {
+          "current_blob_id": { "type": "string" },
+          "key_version": { "type": "integer", "minimum": 1, "default": 1 },
+          "classification_tags": { "type": "array", "items": { "type": "string" } },
+          "device_id": { "type": "string" },
+          "envelopes": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/WrappedEnvelopeInput" }
+          }
+        }
+      },
+      "CreateResourceEnvelopesResponse": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "current_blob_id",
+          "current_key_version",
+          "classification_tags",
+          "stored_envelopes",
+          "envelope_ids",
+          "created_at"
+        ],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "current_blob_id": { "type": "string" },
+          "current_key_version": { "type": "integer", "minimum": 1 },
+          "classification_tags": { "type": "array", "items": { "type": "string" } },
+          "stored_envelopes": { "type": "integer", "minimum": 1 },
+          "envelope_ids": {
+            "type": "array",
+            "items": { "type": "string", "format": "uuid" }
+          },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateExchangeSessionRequest": {
+        "type": "object",
+        "required": ["workspace_id", "resource_id", "device_id"],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "device_id": { "type": "string" },
+          "client_ephemeral_public_key_b64": { "type": "string", "format": "byte" },
+          "access_mode": { "type": "string", "enum": ["view_only", "editable"] }
+        }
+      },
+      "CreateExchangeSessionResponse": {
+        "type": "object",
+        "required": [
+          "exchange_session_id",
+          "retrieval_nonce",
+          "workspace_id",
+          "resource_id",
+          "device_id",
+          "issued_at",
+          "expires_at"
+        ],
+        "properties": {
+          "exchange_session_id": { "type": "string", "format": "uuid" },
+          "retrieval_nonce": { "type": "string" },
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "device_id": { "type": "string" },
+          "issued_at": { "type": "string", "format": "date-time" },
+          "expires_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RetrieveEnvelopesRequest": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "device_id",
+          "exchange_session_id",
+          "retrieval_nonce"
+        ],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "device_id": { "type": "string" },
+          "exchange_session_id": { "type": "string", "format": "uuid" },
+          "retrieval_nonce": { "type": "string" },
+          "access_mode": { "type": "string", "enum": ["view_only", "editable"] }
+        }
+      },
+      "KeyEnvelopeAccessResponse": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "current_blob_id",
+          "current_key_version",
+          "user_id",
+          "device_id",
+          "totp_verified",
+          "totp_verified_at",
+          "envelopes",
+          "capability_claim"
+        ],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "current_blob_id": { "type": "string" },
+          "current_key_version": { "type": "integer", "minimum": 1 },
+          "user_id": { "type": "string" },
+          "device_id": { "type": "string" },
+          "totp_verified": { "type": "boolean" },
+          "totp_verified_at": { "type": "string", "format": "date-time" },
+          "envelopes": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/WrappedKeyEnvelopeResponse" }
+          },
+          "capability_claim": { "$ref": "#/components/schemas/SignedCapabilityClaim" }
+        }
+      },
+      "ShareResourceEnvelopesRequest": {
+        "type": "object",
+        "required": ["device_id", "envelopes"],
+        "properties": {
+          "device_id": { "type": "string" },
+          "envelopes": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/WrappedEnvelopeInput" }
+          }
+        }
+      },
+      "ShareResourceEnvelopesResponse": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "key_version",
+          "shared_envelopes",
+          "envelope_ids"
+        ],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "key_version": { "type": "integer", "minimum": 1 },
+          "shared_envelopes": { "type": "integer", "minimum": 1 },
+          "envelope_ids": {
+            "type": "array",
+            "items": { "type": "string", "format": "uuid" }
+          }
+        }
+      },
+      "KeyRotateRequest": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "new_blob_id",
+          "new_key_version",
+          "device_id",
+          "envelopes"
+        ],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "new_blob_id": { "type": "string" },
+          "new_key_version": { "type": "integer", "minimum": 1 },
+          "device_id": { "type": "string" },
+          "envelopes": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/WrappedEnvelopeInput" }
+          }
+        }
+      },
+      "KeyRotateResponse": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "current_blob_id",
+          "current_key_version",
+          "revoked_previous_envelopes",
+          "stored_new_envelopes",
+          "updated_at"
+        ],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "current_blob_id": { "type": "string" },
+          "current_key_version": { "type": "integer", "minimum": 1 },
+          "revoked_previous_envelopes": { "type": "integer", "minimum": 0 },
+          "stored_new_envelopes": { "type": "integer", "minimum": 1 },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RevokeResourceEnvelopesRequest": {
+        "type": "object",
+        "required": ["device_id"],
+        "properties": {
+          "recipient_user_id": { "type": "string" },
+          "recipient_device_id": { "type": "string" },
+          "key_version": { "type": "integer", "minimum": 1 },
+          "revoke_all": { "type": "boolean", "default": false },
+          "device_id": { "type": "string" }
+        }
+      },
+      "RevokeResourceEnvelopesResponse": {
+        "type": "object",
+        "required": ["workspace_id", "resource_id", "revoked_envelopes", "revoked_at"],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "revoked_envelopes": { "type": "integer", "minimum": 0 },
+          "revoked_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "UserDevicePublicKeysResponse": {
+        "type": "object",
+        "required": ["user_id", "devices"],
+        "properties": {
+          "user_id": { "type": "string" },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "device_id",
+                "user_id",
+                "public_key_b64",
+                "algorithm",
+                "trust_posture",
+                "status",
+                "enrolled_at"
+              ],
+              "properties": {
+                "device_id": { "type": "string" },
+                "user_id": { "type": "string" },
+                "public_key_b64": { "type": "string", "format": "byte" },
+                "algorithm": { "type": "string", "enum": ["x25519"] },
+                "trust_posture": {
+                  "type": "string",
+                  "enum": ["untrusted", "trusted", "managed"]
+                },
+                "status": { "type": "string", "enum": ["active"] },
+                "enrolled_at": { "type": "string", "format": "date-time" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/v1/health": {
+      "get": {
+        "summary": "Service readiness and TLS proxy posture",
+        "responses": {
+          "200": {
+            "description": "Server healthy",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HealthStatus" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/keys/capability-public-key": {
+      "get": {
+        "summary": "Fetch server Ed25519 verifying key for offline verification of SignedCapabilityClaim",
+        "responses": {
+          "200": {
+            "description": "Ed25519 public verifying key metadata",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CapabilityPublicKeyResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/register": {
+      "post": {
+        "summary": "Register a new standard user account",
+        "responses": {
+          "201": { "description": "Account created" },
+          "400": { "description": "Validation failure" },
+          "409": { "description": "Username already registered" }
+        }
+      }
+    },
+    "/v1/auth/login": {
+      "post": {
+        "summary": "Authenticate with Argon2id password and issue short-lived session tokens",
+        "responses": {
+          "200": { "description": "Session issued" },
+          "401": { "description": "Invalid credentials" },
+          "403": { "description": "Account suspended or revoked" }
+        }
+      }
+    },
+    "/v1/auth/refresh": {
+      "post": {
+        "summary": "Rotate session access and refresh tokens",
+        "responses": {
+          "200": { "description": "Session rotated" },
+          "401": { "description": "Invalid, expired, or revoked refresh token" }
+        }
+      }
+    },
+    "/v1/admin/bootstrap": {
+      "post": {
+        "summary": "Provision the initial administrator account using bootstrap token",
+        "security": [{ "adminBootstrap": [] }],
+        "responses": {
+          "201": { "description": "Initial admin created" },
+          "401": { "description": "Invalid bootstrap token" },
+          "409": { "description": "Admin already bootstrapped" }
+        }
+      }
+    },
+    "/v1/auth/me": {
+      "get": {
+        "summary": "Inspect current authenticated session profile",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Session profile" },
+          "401": { "description": "Unauthenticated" }
+        }
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "summary": "Revoke current session and bound step-up assertions",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "204": { "description": "Logged out" },
+          "401": { "description": "Unauthenticated" }
+        }
+      }
+    },
+    "/v1/auth/rotate-credentials": {
+      "post": {
+        "summary": "Rotate password hash and revoke all other sessions",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Credentials rotated" },
+          "401": { "description": "Invalid current password or session" }
+        }
+      }
+    },
+    "/v1/auth/totp/enroll": {
+      "post": {
+        "summary": "Begin RFC 6238 TOTP MFA enrollment",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "One-time otpauth provisioning URI and secret" },
+          "409": { "description": "TOTP already confirmed" }
+        }
+      }
+    },
+    "/v1/auth/totp/confirm": {
+      "post": {
+        "summary": "Confirm TOTP enrollment and issue initial step-up assertion",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "TOTP confirmed and step-up issued" },
+          "401": { "description": "Invalid or replayed TOTP code" },
+          "429": { "description": "TOTP rate limited" }
+        }
+      }
+    },
+    "/v1/auth/totp/verify": {
+      "post": {
+        "summary": "Verify a live TOTP code to mint a fresh session-bound step-up assertion",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Fresh step-up assertion issued" },
+          "401": { "description": "Invalid or replayed TOTP code" },
+          "429": { "description": "TOTP rate limited" }
+        }
+      }
+    },
+    "/v1/devices": {
+      "get": {
+        "summary": "List registered X25519 device keys owned by the caller",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Device key list" },
+          "401": { "description": "Unauthenticated" }
+        }
+      }
+    },
+    "/v1/devices/enroll": {
+      "post": {
+        "summary": "Register a validated 32-byte X25519 client device public key",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "responses": {
+          "200": { "description": "Device enrolled" },
+          "400": { "description": "Invalid X25519 public key" },
+          "403": { "description": "Missing or expired TOTP step-up" },
+          "409": { "description": "Device ID conflict" }
+        }
+      }
+    },
+    "/v1/devices/{device_id}/revoke": {
+      "post": {
+        "summary": "Atomically revoke a device public key and cascade-revoke its active wrapped envelopes",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "device_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Device and active envelopes revoked" },
+          "403": { "description": "Forbidden or missing step-up" },
+          "404": { "description": "Device not found" }
+        }
+      }
+    },
+    "/v1/users/{user_id}/devices/public-keys": {
+      "get": {
+        "summary": "Fetch active registered X25519 device public keys for an authorized recipient in the same workspace during sharing",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          {
+            "name": "device_id",
+            "in": "query",
+            "required": true,
+            "description": "Active caller-owned device identifier verified against device-status and ABAC posture policies",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "description": "Workspace authorizing KeyShare policy evaluation and target workspace membership (required for cross-user non-admin lookup)",
+            "schema": { "type": "string" }
+          },
+          { "name": "resource_id", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active recipient X25519 public keys",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UserDevicePublicKeysResponse" }
+              }
+            }
+          },
+          "400": { "description": "Missing device_id, missing workspace_id for cross-user lookup, or invalid ID" },
+          "403": { "description": "Policy denied KeyShare, revoked/unowned caller device, or missing/expired TOTP step-up" },
+          "404": { "description": "Target user not found in workspace" }
+        }
+      }
+    },
+    "/v1/keys/exchange/session": {
+      "post": {
+        "summary": "Negotiate a short-lived, single-use ephemeral key-retrieval session and anti-replay nonce",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateExchangeSessionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Ephemeral retrieval session negotiated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CreateExchangeSessionResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid opaque ID or ephemeral X25519 key" },
+          "403": {
+            "description": "Policy denied, device revoked/unowned, or missing/expired TOTP step-up",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "429": {
+            "description": "Ephemeral exchange session capacity limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/keys/envelopes/{resource_id}": {
+      "get": {
+        "summary": "Policy-gated retrieval of active wrapped key envelope(s) for an active user device with Ed25519 SignedCapabilityClaim (use POST /v1/keys/envelopes/retrieve to redeem ephemeral exchange sessions)",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "workspace_id", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "device_id", "in": "query", "required": true, "schema": { "type": "string" } },
+          {
+            "name": "access_mode",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["view_only", "editable"] }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized wrapped key envelope(s) and signed capability claim",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KeyEnvelopeAccessResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy denied, revoked device, or missing TOTP step-up (zero envelope data)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": { "description": "Opaque resource not found" }
+        }
+      }
+    },
+    "/v1/keys/envelopes/retrieve": {
+      "post": {
+        "summary": "Ephemeral session-bound retrieval of active wrapped key envelope(s) with nonce-bound Ed25519 SignedCapabilityClaim",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RetrieveEnvelopesRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authorized wrapped key envelope(s) and nonce-bound signed capability claim",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KeyEnvelopeAccessResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid identifier or empty retrieval_nonce" },
+          "403": {
+            "description": "Policy denied, revoked device, replayed/expired exchange session, or missing TOTP step-up (zero envelope data)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": { "description": "Opaque resource not found" }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes": {
+      "post": {
+        "summary": "Create an opaque resource and atomically store initial client-wrapped key envelope(s)",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateResourceEnvelopesRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Opaque resource and initial wrapped envelope(s) created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CreateResourceEnvelopesResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid opaque ID, key_version, or envelope structure" },
+          "403": { "description": "Policy denied KeyWrapCreate or missing TOTP step-up" },
+          "409": { "description": "Resource exists, revoked/mismatched device, or key version conflict" }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/resources/{resource_id}/share": {
+      "post": {
+        "summary": "Publish client-re-wrapped key envelope(s) for additional authorized recipient active devices",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ShareResourceEnvelopesRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Recipient wrapped key envelope(s) persisted",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ShareResourceEnvelopesResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid wrapped envelope payload" },
+          "403": { "description": "Policy denied KeyShare or missing TOTP step-up" },
+          "404": { "description": "Resource or recipient device/account not found" },
+          "409": { "description": "Key version mismatch/rollback, revoked device, or duplicate slot" }
+        }
+      }
+    },
+    "/v1/keys/rotate": {
+      "post": {
+        "summary": "Atomically advance resource key_version, store re-wrapped envelopes for active devices, and revoke superseded versions",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/KeyRotateRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Key version rotated and superseded envelopes revoked",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KeyRotateResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid key_version or envelope payload" },
+          "403": { "description": "Policy denied KeyRotate or missing TOTP step-up" },
+          "404": { "description": "Opaque resource not found" },
+          "409": { "description": "Key version rollback/duplicate or revoked recipient device" }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/resources/{resource_id}/revoke": {
+      "post": {
+        "summary": "Revoke specific recipient user/device envelopes or all envelopes for a resource version",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "resource_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RevokeResourceEnvelopesRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Matching active wrapped envelopes revoked",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RevokeResourceEnvelopesResponse" }
+              }
+            }
+          },
+          "400": { "description": "Empty revoke scope or invalid key_version" },
+          "403": { "description": "Policy denied KeyRevoke or missing TOTP step-up" },
+          "404": { "description": "Opaque resource not found" }
+        }
+      }
+    },
+    "/v1/admin/accounts": {
+      "post": {
+        "summary": "Admin: create a user or admin account",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "responses": {
+          "201": { "description": "Account created" },
+          "403": { "description": "Admin role and TOTP step-up required" }
+        }
+      }
+    },
+    "/v1/admin/accounts/{user_id}": {
+      "get": {
+        "summary": "Admin: fetch account summary",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Account summary" },
+          "404": { "description": "Account not found" }
+        }
+      }
+    },
+    "/v1/admin/accounts/{user_id}/suspend": {
+      "post": {
+        "summary": "Admin: suspend an account and revoke active sessions",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Account suspended" } }
+      }
+    },
+    "/v1/admin/accounts/{user_id}/revoke": {
+      "post": {
+        "summary": "Admin: permanently revoke an account, sessions, devices, and wrapped envelopes",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Account permanently revoked" } }
+      }
+    },
+    "/v1/admin/accounts/{user_id}/activate": {
+      "post": {
+        "summary": "Admin: reactivate a suspended account",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Account reactivated" },
+          "409": { "description": "Permanently revoked accounts cannot be reactivated" }
+        }
+      }
+    },
+    "/v1/admin/devices/{device_id}/posture": {
+      "put": {
+        "summary": "Admin: update server-controlled device trust posture (untrusted/trusted/managed)",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "device_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Device posture updated" },
+          "404": { "description": "Device not found" },
+          "409": { "description": "Device is revoked" }
+        }
+      }
+    },
+    "/v1/admin/audit-log": {
+      "get": {
+        "summary": "Admin: verify and list tamper-evident SHA-256 hash-chained audit entries",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Verified audit log entries" } }
+      }
+    },
+    "/v1/policies/{workspace_id}": {
+      "get": {
+        "summary": "Admin: get workspace RBAC roles and ABAC rules",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Workspace policy snapshot" } }
+      },
+      "put": {
+        "summary": "Admin: atomically replace workspace ABAC rules",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Workspace ABAC rules replaced" } }
+      }
+    },
+    "/v1/policies/{workspace_id}/roles": {
+      "get": {
+        "summary": "Admin: list workspace RBAC role assignments",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Role assignment list" } }
+      },
+      "post": {
+        "summary": "Admin: assign or update a workspace/resource RBAC role",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "201": { "description": "Role assigned" } }
+      }
+    },
+    "/v1/policies/{workspace_id}/roles/revoke": {
+      "post": {
+        "summary": "Admin: revoke a workspace/resource RBAC role and cascade-revoke envelopes",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Role revoked" } }
+      }
+    },
+    "/v1/policies/{workspace_id}/roles/{user_id}": {
+      "delete": {
+        "summary": "Admin: revoke a user's workspace/resource RBAC role and cascade-revoke envelopes",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Role revoked" } }
+      }
+    },
+    "/v1/policies/{workspace_id}/rules": {
+      "get": {
+        "summary": "Admin: list workspace ABAC rules",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "ABAC rules list" } }
+      },
+      "post": {
+        "summary": "Admin: create a new ABAC rule",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "201": { "description": "ABAC rule created" } }
+      }
+    },
+    "/v1/policies/{workspace_id}/rules/{rule_id}": {
+      "put": {
+        "summary": "Admin: update an existing ABAC rule",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "rule_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": { "200": { "description": "ABAC rule updated" } }
+      },
+      "delete": {
+        "summary": "Admin: delete an ABAC rule",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "rule_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": { "200": { "description": "ABAC rule deleted" } }
+      }
+    }
+  }
+}

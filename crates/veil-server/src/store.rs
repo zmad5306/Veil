@@ -25,6 +25,7 @@ use crate::audit::{
     AuditLogEntry, GENESIS_AUDIT_HASH, NewAuditEvent, truncate_to_micros, verify_audit_chain,
 };
 use crate::auth::{AccountRole, AccountStatus};
+use crate::capability::{EphemeralExchangeSession, ExchangeSessionBinding, ExchangeSessionStore};
 use crate::error::ServerError;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
@@ -36,6 +37,7 @@ use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
     WorkspaceRoleAssignment,
 };
+use crate::secret::{generate_opaque_token, hash_token};
 
 /// Abstract clock source enabling deterministic time-step and TTL testing.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -814,10 +816,12 @@ fn apply_rate_limit_failure(
 
 const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_identity_and_totp.sql");
 const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_policy_and_key_vault.sql");
+const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_ephemeral_exchange_sessions.sql");
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
     (2, "0002_policy_and_key_vault", MIGRATION_0002_SQL),
+    (3, "0003_ephemeral_exchange_sessions", MIGRATION_0003_SQL),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -1841,6 +1845,35 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         active_only: bool,
     ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError>;
 
+    /// Atomically creates a new opaque resource and persists its initial batch
+    /// of client-wrapped key envelopes for active recipient devices.
+    async fn create_resource_with_envelopes(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+    ) -> Result<(OpaqueResourceRecord, Vec<WrappedKeyEnvelopeRecord>), ServerError>;
+
+    /// Atomically persists a batch of client-wrapped key envelopes for an existing
+    /// resource (e.g. sharing with additional authorized recipient devices).
+    async fn store_wrapped_envelopes_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError>;
+
+    /// Revokes active wrapped key envelopes for a specific resource, optionally
+    /// narrowed by recipient user, recipient device, and/or key version.
+    async fn revoke_resource_envelopes(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: Option<&UserId>,
+        recipient_device_id: Option<&DeviceId>,
+        key_version: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError>;
+
     /// Cascade-revokes active wrapped key envelopes for `user_id` in `workspace_id`
     /// (scoped to `resource_id` if `Some`, or the whole workspace if `None`).
     async fn revoke_user_envelopes_in_scope(
@@ -2537,6 +2570,167 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .collect();
         sort_envelopes(&mut out);
         Ok(out)
+    }
+
+    async fn create_resource_with_envelopes(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+    ) -> Result<(OpaqueResourceRecord, Vec<WrappedKeyEnvelopeRecord>), ServerError> {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        if envelopes.is_empty() {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WRAPPED_ENVELOPE",
+                message: "at least one wrapped key envelope is required".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+
+        let mut guard = self.state.write().await;
+        let res_key = (
+            resource.workspace_id.as_str().to_owned(),
+            resource.resource_id.as_str().to_owned(),
+        );
+        if guard.resources.contains_key(&res_key) {
+            return Err(ServerError::Conflict {
+                code: "RESOURCE_ALREADY_EXISTS",
+                message: "opaque resource already exists in this workspace".to_owned(),
+            });
+        }
+
+        let mut seen_devices = std::collections::HashSet::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        for env in &envelopes {
+            if env.workspace_id != resource.workspace_id || env.resource_id != resource.resource_id
+            {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: "envelope workspace_id and resource_id must match target resource"
+                        .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in envelope batch".to_owned(),
+                });
+            }
+            if !seen_ids.insert(env.envelope_id) || guard.envelopes.contains_key(&env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                });
+            }
+            validate_envelope_for_state(&guard, env, resource.current_key_version)?;
+        }
+
+        guard.resources.insert(res_key, resource.clone());
+        for env in &envelopes {
+            guard.envelopes.insert(env.envelope_id, env.clone());
+        }
+        Ok((resource, envelopes))
+    }
+
+    async fn store_wrapped_envelopes_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        if envelopes.is_empty() {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WRAPPED_ENVELOPE",
+                message: "at least one wrapped key envelope is required".to_owned(),
+            });
+        }
+
+        let mut guard = self.state.write().await;
+        let res_key = (
+            workspace_id.as_str().to_owned(),
+            resource_id.as_str().to_owned(),
+        );
+        let current_version = guard
+            .resources
+            .get(&res_key)
+            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
+            .current_key_version;
+
+        let mut seen_devices = std::collections::HashSet::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        for env in &envelopes {
+            if env.workspace_id != *workspace_id || env.resource_id != *resource_id {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: "envelope workspace_id and resource_id must match target resource"
+                        .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in share batch".to_owned(),
+                });
+            }
+            if !seen_ids.insert(env.envelope_id) || guard.envelopes.contains_key(&env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                });
+            }
+            validate_envelope_for_state(&guard, env, current_version)?;
+        }
+
+        for env in &envelopes {
+            guard.envelopes.insert(env.envelope_id, env.clone());
+        }
+        Ok(envelopes)
+    }
+
+    async fn revoke_resource_envelopes(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: Option<&UserId>,
+        recipient_device_id: Option<&DeviceId>,
+        key_version: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        if key_version == Some(0) {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "key_version must be >= 1".to_owned(),
+            });
+        }
+        let mut guard = self.state.write().await;
+        let res_key = (
+            workspace_id.as_str().to_owned(),
+            resource_id.as_str().to_owned(),
+        );
+        if !guard.resources.contains_key(&res_key) {
+            return Err(ServerError::NotFound(
+                "opaque resource not found".to_owned(),
+            ));
+        }
+        let mut revoked = 0u64;
+        for env in guard.envelopes.values_mut() {
+            if env.workspace_id == *workspace_id
+                && env.resource_id == *resource_id
+                && env.status == WrappedEnvelopeStatus::Active
+                && recipient_user_id.is_none_or(|uid| env.recipient_user_id == *uid)
+                && recipient_device_id.is_none_or(|did| env.recipient_device_id == *did)
+                && key_version.is_none_or(|ver| env.key_version == ver)
+            {
+                env.status = WrappedEnvelopeStatus::Revoked;
+                env.revoked_at = Some(now);
+                revoked += 1;
+            }
+        }
+        Ok(revoked)
     }
 
     async fn revoke_user_envelopes_in_scope(
@@ -3933,6 +4127,258 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         rows.iter().map(parse_wrapped_envelope_row).collect()
     }
 
+    async fn create_resource_with_envelopes(
+        &self,
+        resource: OpaqueResourceRecord,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+    ) -> Result<(OpaqueResourceRecord, Vec<WrappedKeyEnvelopeRecord>), ServerError> {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        if envelopes.is_empty() {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WRAPPED_ENVELOPE",
+                message: "at least one wrapped key envelope is required".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        let mut seen_devices = std::collections::HashSet::new();
+        for env in &envelopes {
+            if env.workspace_id != resource.workspace_id || env.resource_id != resource.resource_id
+            {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: "envelope workspace_id and resource_id must match target resource"
+                        .to_owned(),
+                });
+            }
+            if env.key_version != resource.current_key_version {
+                return Err(ServerError::Conflict {
+                    code: "KEY_VERSION_MISMATCH",
+                    message: format!(
+                        "envelope key_version {} does not match resource key_version {}",
+                        env.key_version, resource.current_key_version
+                    ),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in envelope batch".to_owned(),
+                });
+            }
+            validate_wrapped_envelope(env)?;
+        }
+
+        let tags_json = serde_json::to_string(&resource.classification_tags)
+            .map_err(|e| ServerError::Internal(format!("serialize classification tags: {e}")))?;
+        let ver_i32 = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin create_resource_with_envelopes tx", &e))?;
+
+        let row = sqlx::query(
+            "INSERT INTO opaque_resources \
+             (workspace_id, resource_id, current_blob_id, current_key_version, \
+              classification_tags_json, created_by, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8) \
+             RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                       classification_tags_json::text AS classification_tags_json, \
+                       created_by, created_at, updated_at",
+        )
+        .bind(resource.workspace_id.as_str())
+        .bind(resource.resource_id.as_str())
+        .bind(resource.current_blob_id.as_str())
+        .bind(ver_i32)
+        .bind(&tags_json)
+        .bind(resource.created_by.as_str())
+        .bind(resource.created_at)
+        .bind(resource.updated_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                ServerError::Conflict {
+                    code: "RESOURCE_ALREADY_EXISTS",
+                    message: "opaque resource already exists in this workspace".to_owned(),
+                }
+            } else {
+                map_sqlx_err("create_resource_with_envelopes insert resource", &err)
+            }
+        })?;
+        let created_resource = parse_opaque_resource_row(&row)?;
+
+        let mut persisted_envelopes = Vec::with_capacity(envelopes.len());
+        for env in &envelopes {
+            pg_verify_active_device_tx(&mut tx, &env.recipient_user_id, &env.recipient_device_id)
+                .await?;
+            persisted_envelopes.push(pg_insert_envelope_tx(&mut tx, env).await?);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit create_resource_with_envelopes tx", &e))?;
+        Ok((created_resource, persisted_envelopes))
+    }
+
+    async fn store_wrapped_envelopes_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        envelopes: Vec<WrappedKeyEnvelopeRecord>,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        if envelopes.is_empty() {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WRAPPED_ENVELOPE",
+                message: "at least one wrapped key envelope is required".to_owned(),
+            });
+        }
+        let mut seen_devices = std::collections::HashSet::new();
+        for env in &envelopes {
+            if env.workspace_id != *workspace_id || env.resource_id != *resource_id {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: "envelope workspace_id and resource_id must match target resource"
+                        .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in share batch".to_owned(),
+                });
+            }
+            validate_wrapped_envelope(env)?;
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin store_wrapped_envelopes_batch tx", &e))?;
+
+        let res_row = sqlx::query(
+            "SELECT current_key_version FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 FOR SHARE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("check opaque_resource for share batch", &e))?
+        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+
+        let current_ver = pg_i32_to_u32(
+            res_row
+                .try_get("current_key_version")
+                .map_err(|e| map_sqlx_err("read resource current_key_version", &e))?,
+            "current_key_version",
+        )?;
+
+        let mut persisted = Vec::with_capacity(envelopes.len());
+        for env in &envelopes {
+            if env.key_version < current_ver {
+                return Err(ServerError::Conflict {
+                    code: "KEY_VERSION_ROLLBACK",
+                    message: format!(
+                        "envelope key_version {} is older than current resource key_version {current_ver}",
+                        env.key_version
+                    ),
+                });
+            }
+            if env.key_version > current_ver {
+                return Err(ServerError::Conflict {
+                    code: "KEY_VERSION_MISMATCH",
+                    message: format!(
+                        "envelope key_version {} does not match current resource key_version {current_ver}; use rotate_resource_keys to advance versions",
+                        env.key_version
+                    ),
+                });
+            }
+            pg_verify_active_device_tx(&mut tx, &env.recipient_user_id, &env.recipient_device_id)
+                .await?;
+            persisted.push(pg_insert_envelope_tx(&mut tx, env).await?);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit store_wrapped_envelopes_batch tx", &e))?;
+        Ok(persisted)
+    }
+
+    async fn revoke_resource_envelopes(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: Option<&UserId>,
+        recipient_device_id: Option<&DeviceId>,
+        key_version: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        let ver_i32 = key_version
+            .map(|ver| {
+                if ver == 0 {
+                    return Err(ServerError::BadRequest {
+                        code: "INVALID_KEY_VERSION",
+                        message: "key_version must be >= 1".to_owned(),
+                    });
+                }
+                u32_to_pg_i32(ver, "key_version")
+            })
+            .transpose()?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin revoke_resource_envelopes tx", &e))?;
+
+        let exists = sqlx::query(
+            "SELECT 1 FROM opaque_resources WHERE workspace_id = $1 AND resource_id = $2 FOR SHARE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("check opaque_resource for revoke", &e))?
+        .is_some();
+        if !exists {
+            return Err(ServerError::NotFound(
+                "opaque resource not found".to_owned(),
+            ));
+        }
+
+        let affected = sqlx::query(
+            "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $6 \
+             WHERE workspace_id = $1 AND resource_id = $2 \
+               AND ($3::text IS NULL OR recipient_user_id = $3) \
+               AND ($4::text IS NULL OR recipient_device_id = $4) \
+               AND ($5::integer IS NULL OR key_version = $5) \
+               AND status = 'active'",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(recipient_user_id.map(UserId::as_str))
+        .bind(recipient_device_id.map(DeviceId::as_str))
+        .bind(ver_i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke_resource_envelopes", &e))?
+        .rows_affected();
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit revoke_resource_envelopes tx", &e))?;
+        Ok(affected)
+    }
+
     async fn revoke_user_envelopes_in_scope(
         &self,
         user_id: &UserId,
@@ -4098,6 +4544,181 @@ impl AuditStore for PostgresAuditStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PostgreSQL Ephemeral Exchange Session Store (Multi-Replica Safe)
+// ---------------------------------------------------------------------------
+
+/// Production PostgreSQL [`ExchangeSessionStore`] storing SHA-256 hashed
+/// anti-replay nonces with atomic row-locked single-use consumption across
+/// horizontally scaled replicas.
+#[derive(Debug, Clone)]
+pub struct PostgresExchangeSessionStore {
+    pool: PgPool,
+}
+
+impl PostgresExchangeSessionStore {
+    /// Creates a PostgreSQL-backed [`ExchangeSessionStore`] over an existing pool.
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl ExchangeSessionStore for PostgresExchangeSessionStore {
+    async fn create_session(
+        &self,
+        user_id: UserId,
+        session_id: Uuid,
+        device_id: DeviceId,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        now: DateTime<Utc>,
+        ttl_secs: i64,
+    ) -> Result<EphemeralExchangeSession, ServerError> {
+        let issued_at = truncate_to_micros(now);
+        let expires_at = truncate_to_micros(issued_at + TimeDelta::seconds(ttl_secs.max(1)));
+        let exchange_session_id = Uuid::new_v4();
+        let retrieval_nonce = generate_opaque_token().expose_secret().to_owned();
+        let nonce_hash = hash_token(&retrieval_nonce);
+
+        // Opportunistically prune expired sessions to keep the table bounded.
+        sqlx::query("DELETE FROM ephemeral_exchange_sessions WHERE expires_at <= $1")
+            .bind(issued_at)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| map_sqlx_err("prune expired ephemeral exchange sessions", &err))?;
+
+        sqlx::query(
+            "INSERT INTO ephemeral_exchange_sessions \
+             (exchange_session_id, retrieval_nonce_hash, user_id, session_id, \
+              device_id, workspace_id, resource_id, issued_at, expires_at, consumed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
+        )
+        .bind(exchange_session_id)
+        .bind(nonce_hash.as_slice())
+        .bind(user_id.as_str())
+        .bind(session_id)
+        .bind(device_id.as_str())
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(issued_at)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_sqlx_err("insert ephemeral exchange session", &err))?;
+
+        Ok(EphemeralExchangeSession {
+            exchange_session_id,
+            retrieval_nonce,
+            user_id,
+            session_id,
+            device_id,
+            workspace_id,
+            resource_id,
+            issued_at,
+            expires_at,
+            consumed_at: None,
+        })
+    }
+
+    async fn consume_session(
+        &self,
+        binding: &ExchangeSessionBinding<'_>,
+    ) -> Result<Result<String, &'static str>, ServerError> {
+        if binding.expected_nonce.trim().is_empty() {
+            return Ok(Err("EXCHANGE_SESSION_NONCE_MISMATCH"));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin consume exchange session tx", &err))?;
+
+        let Some(row) = sqlx::query(
+            "SELECT retrieval_nonce_hash, user_id, session_id, device_id, \
+                    workspace_id, resource_id, expires_at, consumed_at \
+             FROM ephemeral_exchange_sessions \
+             WHERE exchange_session_id = $1 \
+             FOR UPDATE",
+        )
+        .bind(binding.exchange_session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("select ephemeral exchange session for update", &err))?
+        else {
+            return Ok(Err("EXCHANGE_SESSION_INVALID"));
+        };
+
+        let stored_hash: Vec<u8> = row
+            .try_get("retrieval_nonce_hash")
+            .map_err(|e| map_sqlx_err("read exchange.retrieval_nonce_hash", &e))?;
+        let stored_user_id: String = row
+            .try_get("user_id")
+            .map_err(|e| map_sqlx_err("read exchange.user_id", &e))?;
+        let stored_session_id: Uuid = row
+            .try_get("session_id")
+            .map_err(|e| map_sqlx_err("read exchange.session_id", &e))?;
+        let stored_device_id: String = row
+            .try_get("device_id")
+            .map_err(|e| map_sqlx_err("read exchange.device_id", &e))?;
+        let stored_workspace_id: String = row
+            .try_get("workspace_id")
+            .map_err(|e| map_sqlx_err("read exchange.workspace_id", &e))?;
+        let stored_resource_id: String = row
+            .try_get("resource_id")
+            .map_err(|e| map_sqlx_err("read exchange.resource_id", &e))?;
+        let expires_at: DateTime<Utc> = row
+            .try_get("expires_at")
+            .map_err(|e| map_sqlx_err("read exchange.expires_at", &e))?;
+        let consumed_at: Option<DateTime<Utc>> = row
+            .try_get("consumed_at")
+            .map_err(|e| map_sqlx_err("read exchange.consumed_at", &e))?;
+
+        if stored_user_id != binding.user_id.as_str()
+            || stored_session_id != binding.session_id
+            || stored_device_id != binding.device_id.as_str()
+            || stored_workspace_id != binding.workspace_id.as_str()
+            || stored_resource_id != binding.resource_id.as_str()
+        {
+            return Ok(Err("EXCHANGE_SESSION_MISMATCH"));
+        }
+
+        let expected_hash = hash_token(binding.expected_nonce);
+        let nonce_matches: bool = stored_hash.as_slice().ct_eq(&expected_hash).into();
+        if !nonce_matches {
+            return Ok(Err("EXCHANGE_SESSION_NONCE_MISMATCH"));
+        }
+
+        if consumed_at.is_some() {
+            return Ok(Err("EXCHANGE_SESSION_REPLAYED"));
+        }
+
+        if binding.now > expires_at {
+            return Ok(Err("EXCHANGE_SESSION_EXPIRED"));
+        }
+
+        let consumed_now = truncate_to_micros(binding.now);
+        sqlx::query(
+            "UPDATE ephemeral_exchange_sessions \
+             SET consumed_at = $2 \
+             WHERE exchange_session_id = $1 AND consumed_at IS NULL",
+        )
+        .bind(binding.exchange_session_id)
+        .bind(consumed_now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("mark ephemeral exchange session consumed", &err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit consume exchange session tx", &err))?;
+
+        Ok(Ok(binding.expected_nonce.to_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4159,5 +4780,17 @@ mod tests {
                 "migration 0002 must never contain column `{forbidden_col}`"
             );
         }
+    }
+
+    #[test]
+    fn migration_0003_defines_ephemeral_exchange_sessions_with_hashed_nonces() {
+        let statements = split_sql_statements(MIGRATION_0003_SQL);
+        assert_eq!(statements.len(), 3);
+        assert!(
+            statements[0].starts_with("CREATE TABLE IF NOT EXISTS ephemeral_exchange_sessions")
+        );
+        let lower = MIGRATION_0003_SQL.to_ascii_lowercase();
+        assert!(lower.contains("retrieval_nonce_hash bytea not null"));
+        assert!(!lower.contains("retrieval_nonce text"));
     }
 }

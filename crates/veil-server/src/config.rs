@@ -38,6 +38,12 @@ pub const DEFAULT_TOTP_MAX_ATTEMPTS: u32 = 5;
 /// Default TOTP brute-force rate-limit window and lockout duration (5 minutes).
 pub const DEFAULT_TOTP_RATE_LIMIT_WINDOW_SECS: i64 = 300;
 
+/// Default Ed25519 signed capability claim lifetime (5 minutes).
+pub const DEFAULT_CAPABILITY_CLAIM_TTL_SECS: i64 = 300;
+
+/// Default ephemeral key-exchange retrieval session lifetime (60 seconds).
+pub const DEFAULT_EXCHANGE_SESSION_TTL_SECS: i64 = 60;
+
 /// OWASP-aligned memory-hard Argon2id parameters for password hashing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Config {
@@ -155,6 +161,13 @@ pub struct ServerConfig {
     /// Explicitly declares that a TLS-terminating reverse proxy fronts this server,
     /// enabling `Strict-Transport-Security` response headers.
     pub behind_tls_proxy: bool,
+    /// Optional 256-bit Ed25519 seed for signing capability claims (`VEIL_CAPABILITY_SIGNING_KEY`).
+    /// When `None`, the server generates a fresh ephemeral Ed25519 keypair at startup.
+    pub capability_signing_key: Option<SecretBytes32>,
+    /// Default lifetime in seconds for Ed25519 signed capability claims.
+    pub capability_claim_ttl_secs: i64,
+    /// Short-lived TTL in seconds for ephemeral key-exchange retrieval sessions.
+    pub exchange_session_ttl_secs: i64,
     /// Memory-hard Argon2id parameters for password hashing.
     pub argon2: Argon2Config,
 }
@@ -244,6 +257,21 @@ impl ServerConfig {
             lookup("VEIL_BEHIND_TLS_PROXY").as_deref(),
         )?;
 
+        let capability_signing_key = lookup("VEIL_CAPABILITY_SIGNING_KEY")
+            .filter(|v| !v.trim().is_empty())
+            .map(|raw_hex| parse_hex_key32("VEIL_CAPABILITY_SIGNING_KEY", &raw_hex))
+            .transpose()?;
+        let capability_claim_ttl_secs = parse_positive_i64(
+            "VEIL_CAPABILITY_CLAIM_TTL_SECS",
+            lookup("VEIL_CAPABILITY_CLAIM_TTL_SECS").as_deref(),
+            DEFAULT_CAPABILITY_CLAIM_TTL_SECS,
+        )?;
+        let exchange_session_ttl_secs = parse_positive_i64(
+            "VEIL_EXCHANGE_SESSION_TTL_SECS",
+            lookup("VEIL_EXCHANGE_SESSION_TTL_SECS").as_deref(),
+            DEFAULT_EXCHANGE_SESSION_TTL_SECS,
+        )?;
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -258,6 +286,9 @@ impl ServerConfig {
             admin_bootstrap_token,
             tls,
             behind_tls_proxy,
+            capability_signing_key,
+            capability_claim_ttl_secs,
+            exchange_session_ttl_secs,
             argon2: Argon2Config::default(),
         })
     }
@@ -371,6 +402,9 @@ impl fmt::Debug for ServerConfig {
             .field("admin_bootstrap_token", &self.admin_bootstrap_token)
             .field("tls", &self.tls)
             .field("behind_tls_proxy", &self.behind_tls_proxy)
+            .field("capability_signing_key", &self.capability_signing_key)
+            .field("capability_claim_ttl_secs", &self.capability_claim_ttl_secs)
+            .field("exchange_session_ttl_secs", &self.exchange_session_ttl_secs)
             .field("argon2", &self.argon2)
             .finish()
     }
@@ -387,6 +421,7 @@ mod tests {
                 Some("postgres://veil:super_secret_pw@127.0.0.1:54329/veil".to_owned())
             }
             "VEIL_TOTP_ENCRYPTION_KEY" => Some("aa".repeat(32)),
+            "VEIL_CAPABILITY_SIGNING_KEY" => Some("bb".repeat(32)),
             "VEIL_ADMIN_BOOTSTRAP_TOKEN" => Some("bootstrap_secret_value".to_owned()),
             "VEIL_BEHIND_TLS_PROXY" => Some("true".to_owned()),
             _ => None,
@@ -398,8 +433,10 @@ mod tests {
         assert!(!rendered.contains("super_secret_pw"));
         assert!(!rendered.contains("bootstrap_secret_value"));
         assert!(!rendered.contains(&"aa".repeat(32)));
+        assert!(!rendered.contains(&"bb".repeat(32)));
         assert!(!cfg.using_dev_totp_key);
         assert!(cfg.behind_tls_proxy);
+        assert!(cfg.capability_signing_key.is_some());
     }
 
     #[test]

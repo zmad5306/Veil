@@ -6,20 +6,26 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use core::fmt;
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+use veil_core::storage::BlobId;
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 
 use crate::audit::{AuditLogEntry, NewAuditEvent};
@@ -27,22 +33,31 @@ use crate::auth::{
     AccountRole, AccountStatus, AccountSummary, AuthService, CredentialRotationResult,
     IssuedSession, SessionClaims,
 };
+use crate::capability::{
+    CapabilityClaimInput, CapabilityPublicKeyResponse, CapabilitySigner, ExchangeSessionBinding,
+    ExchangeSessionManager, ExchangeSessionStore, SignedCapabilityClaim,
+};
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::health::HealthStatus;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
-    decode_and_validate_x25519_b64, validate_device_label,
+    OpaqueResourceRecord, WRAP_NONCE_LEN, WRAP_TAG_LEN, WrappedEnvelopeStatus,
+    WrappedKeyEnvelopeRecord, decode_and_validate_x25519_b64, parse_cipher_suite_input,
+    parse_wrap_algorithm_input, validate_classification_tags, validate_device_label,
+    validate_wrapped_envelope,
 };
 use crate::policy::{
-    AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
-    WorkspaceRoleAssignment,
+    AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
+    PolicyAction, PolicyDecision, PolicyPrincipal, PolicyScope, WorkspaceRole,
+    WorkspaceRoleAssignment, evaluate_policy,
 };
-use crate::secret::{SecretString, constant_time_str_eq};
+use crate::secret::{SecretString, constant_time_str_eq, generate_opaque_token};
 use crate::store::{
     AuditStore, Clock, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
-    InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore, PostgresIdentityStore,
-    PostgresKeyVaultStore, PostgresPolicyStore, StatusTransitionResult,
+    InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore,
+    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    PostgresPolicyStore, StatusTransitionResult,
 };
 use crate::totp::{StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload, TotpService};
 
@@ -51,6 +66,66 @@ pub const STEP_UP_HEADER: &str = "x-veil-step-up";
 
 /// HTTP request header carrying the configured bootstrap secret for initial admin provisioning.
 pub const BOOTSTRAP_TOKEN_HEADER: &str = "x-veil-bootstrap-token";
+
+/// Canonical manifest of every `(HTTP_METHOD, PATH)` route registered by [`build_router`].
+///
+/// Verified by automated `OpenAPI` contract tests against `docs/openapi/veil-server-v1.json`.
+pub const API_ROUTES: &[(&str, &str)] = &[
+    // Public
+    ("GET", "/v1/health"),
+    ("GET", "/v1/keys/capability-public-key"),
+    ("POST", "/v1/auth/register"),
+    ("POST", "/v1/auth/login"),
+    ("POST", "/v1/auth/refresh"),
+    ("POST", "/v1/admin/bootstrap"),
+    // Session-authenticated
+    ("GET", "/v1/auth/me"),
+    ("POST", "/v1/auth/logout"),
+    ("POST", "/v1/auth/rotate-credentials"),
+    ("POST", "/v1/auth/totp/enroll"),
+    ("POST", "/v1/auth/totp/confirm"),
+    ("POST", "/v1/auth/totp/verify"),
+    ("GET", "/v1/devices"),
+    // Step-up-protected user key & device operations
+    ("POST", "/v1/devices/enroll"),
+    ("POST", "/v1/devices/{device_id}/revoke"),
+    ("GET", "/v1/users/{user_id}/devices/public-keys"),
+    ("POST", "/v1/keys/exchange/session"),
+    ("GET", "/v1/keys/envelopes/{resource_id}"),
+    ("POST", "/v1/keys/envelopes/retrieve"),
+    ("POST", "/v1/keys/rotate"),
+    (
+        "POST",
+        "/v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes",
+    ),
+    (
+        "POST",
+        "/v1/workspaces/{workspace_id}/resources/{resource_id}/share",
+    ),
+    (
+        "POST",
+        "/v1/workspaces/{workspace_id}/resources/{resource_id}/revoke",
+    ),
+    // Admin account lifecycle & audit
+    ("POST", "/v1/admin/accounts"),
+    ("GET", "/v1/admin/accounts/{user_id}"),
+    ("POST", "/v1/admin/accounts/{user_id}/suspend"),
+    ("POST", "/v1/admin/accounts/{user_id}/revoke"),
+    ("POST", "/v1/admin/accounts/{user_id}/activate"),
+    ("PUT", "/v1/admin/devices/{device_id}/posture"),
+    ("GET", "/v1/admin/audit-log"),
+    // Admin RBAC/ABAC policy management
+    ("GET", "/v1/policies/{workspace_id}"),
+    ("PUT", "/v1/policies/{workspace_id}"),
+    ("GET", "/v1/policies/{workspace_id}/roles"),
+    ("POST", "/v1/policies/{workspace_id}/roles"),
+    ("POST", "/v1/policies/{workspace_id}/roles/revoke"),
+    ("DELETE", "/v1/policies/{workspace_id}/roles/{user_id}"),
+    ("GET", "/v1/policies/{workspace_id}/rules"),
+    ("POST", "/v1/policies/{workspace_id}/rules"),
+    ("PUT", "/v1/policies/{workspace_id}/rules/{rule_id}"),
+    ("DELETE", "/v1/policies/{workspace_id}/rules/{rule_id}"),
+];
 
 /// Shared application state injected into Axum handlers and middleware.
 #[derive(Clone)]
@@ -71,6 +146,10 @@ pub struct AppState {
     pub auth: Arc<AuthService>,
     /// RFC 6238 TOTP MFA and step-up assertion service.
     pub totp: Arc<TotpService>,
+    /// Ed25519 capability-signing service for authorized key envelope responses.
+    pub capability_signer: Arc<CapabilitySigner>,
+    /// Short-lived single-use ephemeral key-exchange session store.
+    pub exchange_sessions: Arc<dyn ExchangeSessionStore>,
 }
 
 impl fmt::Debug for AppState {
@@ -84,13 +163,16 @@ impl fmt::Debug for AppState {
             .field("clock", &self.clock)
             .field("auth", &self.auth)
             .field("totp", &self.totp)
+            .field("capability_signer", &self.capability_signer)
+            .field("exchange_sessions", &self.exchange_sessions)
             .finish()
     }
 }
 
 impl AppState {
     /// Constructs a wired [`AppState`] using default in-memory policy, key-vault,
-    /// and audit stores alongside the supplied [`IdentityStore`] and [`Clock`].
+    /// audit, and exchange-session stores alongside the supplied [`IdentityStore`]
+    /// and [`Clock`].
     pub fn new(
         config: Arc<ServerConfig>,
         store: Arc<dyn IdentityStore>,
@@ -106,13 +188,37 @@ impl AppState {
         )
     }
 
-    /// Constructs a fully wired [`AppState`] with explicit store implementations.
+    /// Constructs a fully wired [`AppState`] with explicit store implementations
+    /// and a bounded in-memory [`ExchangeSessionManager`].
     pub fn with_stores(
         config: Arc<ServerConfig>,
         store: Arc<dyn IdentityStore>,
         policy_store: Arc<dyn PolicyStore>,
         key_vault: Arc<dyn KeyVaultStore>,
         audit_store: Arc<dyn AuditStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ServerError> {
+        Self::with_all_stores(
+            config,
+            store,
+            policy_store,
+            key_vault,
+            audit_store,
+            Arc::new(ExchangeSessionManager::new()),
+            clock,
+        )
+    }
+
+    /// Constructs a fully wired [`AppState`] with explicit store implementations
+    /// including a custom [`ExchangeSessionStore`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_stores(
+        config: Arc<ServerConfig>,
+        store: Arc<dyn IdentityStore>,
+        policy_store: Arc<dyn PolicyStore>,
+        key_vault: Arc<dyn KeyVaultStore>,
+        audit_store: Arc<dyn AuditStore>,
+        exchange_sessions: Arc<dyn ExchangeSessionStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
         let auth = Arc::new(AuthService::new(
@@ -125,6 +231,7 @@ impl AppState {
             Arc::clone(&store),
             Arc::clone(&clock),
         )?);
+        let capability_signer = Arc::new(CapabilitySigner::from_config(&config)?);
         Ok(Self {
             config,
             store,
@@ -134,11 +241,14 @@ impl AppState {
             clock,
             auth,
             totp,
+            capability_signer,
+            exchange_sessions,
         })
     }
 
     /// Constructs a production PostgreSQL-backed [`AppState`] sharing the
-    /// migrated `PgPool` across identity, policy, key-vault, and audit stores.
+    /// migrated `PgPool` across identity, policy, key-vault, audit, and
+    /// multi-replica ephemeral exchange-session stores.
     pub fn with_postgres(
         config: Arc<ServerConfig>,
         identity_store: Arc<PostgresIdentityStore>,
@@ -147,15 +257,71 @@ impl AppState {
         let pool = identity_store.pool().clone();
         let policy_store: Arc<dyn PolicyStore> = Arc::new(PostgresPolicyStore::new(pool.clone()));
         let key_vault: Arc<dyn KeyVaultStore> = Arc::new(PostgresKeyVaultStore::new(pool.clone()));
-        let audit_store: Arc<dyn AuditStore> = Arc::new(PostgresAuditStore::new(pool));
-        Self::with_stores(
+        let audit_store: Arc<dyn AuditStore> = Arc::new(PostgresAuditStore::new(pool.clone()));
+        let exchange_sessions: Arc<dyn ExchangeSessionStore> =
+            Arc::new(PostgresExchangeSessionStore::new(pool));
+        Self::with_all_stores(
             config,
             identity_store,
             policy_store,
             key_vault,
             audit_store,
+            exchange_sessions,
             clock,
         )
+    }
+}
+
+/// Extracts the authoritative observed client IP address.
+///
+/// When `behind_tls_proxy` is enabled, prefers the proxy-overwritten `X-Real-IP`
+/// header and otherwise takes the **rightmost** hop from `X-Forwarded-For`
+/// (appended by the trusted TLS-terminating reverse proxy), preventing clients
+/// from spoofing leftmost `X-Forwarded-For` entries to bypass IP CIDR ABAC rules.
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    behind_tls_proxy: bool,
+) -> Option<IpAddr> {
+    if behind_tls_proxy {
+        headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .and_then(|val| val.parse::<IpAddr>().ok())
+            .or_else(|| {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw| raw.rsplit(',').next())
+                    .map(str::trim)
+                    .and_then(|rightmost| rightmost.parse::<IpAddr>().ok())
+            })
+            .or(peer_ip)
+    } else {
+        peer_ip
+    }
+}
+
+/// Optional observed client IP extractor supporting both direct `ConnectInfo<SocketAddr>`
+/// and trusted reverse-proxy `X-Real-IP` / rightmost `X-Forwarded-For` headers when
+/// `config.behind_tls_proxy` is enabled.
+#[derive(Debug, Clone, Copy)]
+struct ObservedClientIp(Option<IpAddr>);
+
+impl FromRequestParts<AppState> for ObservedClientIp {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let peer_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        let observed = extract_client_ip(&parts.headers, peer_ip, state.config.behind_tls_proxy);
+        std::future::ready(Ok(Self(observed)))
     }
 }
 
@@ -256,10 +422,299 @@ struct DeviceRevokeResponse {
     revoked_envelopes: u64,
 }
 
+#[derive(Deserialize)]
+struct WrappedEnvelopeInput {
+    #[serde(default)]
+    envelope_id: Option<Uuid>,
+    recipient_user_id: String,
+    recipient_device_id: String,
+    key_version: u32,
+    wrap_algorithm: String,
+    payload_cipher_suite: String,
+    ephemeral_public_key_b64: String,
+    nonce_b64: String,
+    wrapped_key_ciphertext_b64: String,
+    integrity_tag_b64: String,
+    aad_context_b64: String,
+}
+
+impl fmt::Debug for WrappedEnvelopeInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WrappedEnvelopeInput")
+            .field("envelope_id", &self.envelope_id)
+            .field("recipient_user_id", &self.recipient_user_id)
+            .field("recipient_device_id", &self.recipient_device_id)
+            .field("key_version", &self.key_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("ephemeral_public_key_b64", &"[REDACTED]")
+            .field("nonce_b64", &"[REDACTED]")
+            .field("wrapped_key_ciphertext_b64", &"[REDACTED]")
+            .field("integrity_tag_b64", &"[REDACTED]")
+            .field("aad_context_b64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
+struct WrappedKeyEnvelopeResponse {
+    envelope_id: Uuid,
+    workspace_id: String,
+    resource_id: String,
+    recipient_user_id: String,
+    recipient_device_id: String,
+    key_version: u32,
+    wrap_algorithm: String,
+    payload_cipher_suite: String,
+    ephemeral_public_key_b64: String,
+    nonce_b64: String,
+    wrapped_key_ciphertext_b64: String,
+    integrity_tag_b64: String,
+    aad_context_b64: String,
+    status: WrappedEnvelopeStatus,
+    created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for WrappedKeyEnvelopeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WrappedKeyEnvelopeResponse")
+            .field("envelope_id", &self.envelope_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("recipient_user_id", &self.recipient_user_id)
+            .field("recipient_device_id", &self.recipient_device_id)
+            .field("key_version", &self.key_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("ephemeral_public_key_b64", &"[REDACTED]")
+            .field("nonce_b64", &"[REDACTED]")
+            .field("wrapped_key_ciphertext_b64", &"[REDACTED]")
+            .field("integrity_tag_b64", &"[REDACTED]")
+            .field("aad_context_b64", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+impl From<&WrappedKeyEnvelopeRecord> for WrappedKeyEnvelopeResponse {
+    fn from(rec: &WrappedKeyEnvelopeRecord) -> Self {
+        Self {
+            envelope_id: rec.envelope_id,
+            workspace_id: rec.workspace_id.as_str().to_owned(),
+            resource_id: rec.resource_id.as_str().to_owned(),
+            recipient_user_id: rec.recipient_user_id.as_str().to_owned(),
+            recipient_device_id: rec.recipient_device_id.as_str().to_owned(),
+            key_version: rec.key_version,
+            wrap_algorithm: rec.wrap_algorithm.as_str().to_owned(),
+            payload_cipher_suite: rec.payload_cipher_suite.as_str().to_owned(),
+            ephemeral_public_key_b64: BASE64_STANDARD.encode(rec.ephemeral_public_key),
+            nonce_b64: BASE64_STANDARD.encode(rec.nonce),
+            wrapped_key_ciphertext_b64: BASE64_STANDARD.encode(&rec.wrapped_key_ciphertext),
+            integrity_tag_b64: BASE64_STANDARD.encode(rec.integrity_tag),
+            aad_context_b64: BASE64_STANDARD.encode(&rec.aad_context),
+            status: rec.status,
+            created_at: rec.created_at,
+            revoked_at: rec.revoked_at,
+        }
+    }
+}
+
+const fn default_key_version_one() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateResourceEnvelopesRequest {
+    current_blob_id: String,
+    #[serde(default = "default_key_version_one")]
+    key_version: u32,
+    #[serde(default)]
+    classification_tags: Vec<String>,
+    device_id: String,
+    envelopes: Vec<WrappedEnvelopeInput>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateResourceEnvelopesResponse {
+    workspace_id: String,
+    resource_id: String,
+    current_blob_id: String,
+    current_key_version: u32,
+    classification_tags: Vec<String>,
+    stored_envelopes: u64,
+    envelope_ids: Vec<Uuid>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateExchangeSessionRequest {
+    workspace_id: String,
+    resource_id: String,
+    device_id: String,
+    #[serde(default)]
+    client_ephemeral_public_key_b64: Option<String>,
+    #[serde(default)]
+    access_mode: Option<AccessMode>,
+}
+
+#[derive(Serialize)]
+struct CreateExchangeSessionResponse {
+    exchange_session_id: Uuid,
+    retrieval_nonce: String,
+    workspace_id: String,
+    resource_id: String,
+    device_id: String,
+    issued_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for CreateExchangeSessionResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateExchangeSessionResponse")
+            .field("exchange_session_id", &self.exchange_session_id)
+            .field("retrieval_nonce", &"[REDACTED]")
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("device_id", &self.device_id)
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RetrieveEnvelopesQuery {
+    workspace_id: String,
+    device_id: String,
+    #[serde(default)]
+    access_mode: Option<AccessMode>,
+}
+
+#[derive(Deserialize)]
+struct RetrieveEnvelopesRequest {
+    workspace_id: String,
+    resource_id: String,
+    device_id: String,
+    exchange_session_id: Uuid,
+    retrieval_nonce: String,
+    #[serde(default)]
+    access_mode: Option<AccessMode>,
+}
+
+impl fmt::Debug for RetrieveEnvelopesRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetrieveEnvelopesRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("device_id", &self.device_id)
+            .field("exchange_session_id", &self.exchange_session_id)
+            .field("retrieval_nonce", &"[REDACTED]")
+            .field("access_mode", &self.access_mode)
+            .finish()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareResourceEnvelopesRequest {
+    device_id: String,
+    envelopes: Vec<WrappedEnvelopeInput>,
+}
+
+#[derive(Debug, Serialize)]
+struct ShareResourceEnvelopesResponse {
+    workspace_id: String,
+    resource_id: String,
+    key_version: u32,
+    shared_envelopes: u64,
+    envelope_ids: Vec<Uuid>,
+}
+
 #[derive(Debug, Deserialize)]
 struct KeyRotateRequest {
+    workspace_id: String,
     resource_id: String,
-    target_key_version: u32,
+    new_blob_id: String,
+    #[serde(alias = "target_key_version")]
+    new_key_version: u32,
+    device_id: String,
+    envelopes: Vec<WrappedEnvelopeInput>,
+}
+
+#[derive(Debug, Serialize)]
+struct KeyRotateResponse {
+    workspace_id: String,
+    resource_id: String,
+    current_blob_id: String,
+    current_key_version: u32,
+    revoked_previous_envelopes: u64,
+    stored_new_envelopes: u64,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeResourceEnvelopesRequest {
+    #[serde(default)]
+    recipient_user_id: Option<String>,
+    #[serde(default)]
+    recipient_device_id: Option<String>,
+    #[serde(default)]
+    key_version: Option<u32>,
+    #[serde(default)]
+    revoke_all: bool,
+    device_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RevokeResourceEnvelopesResponse {
+    workspace_id: String,
+    resource_id: String,
+    revoked_envelopes: u64,
+    revoked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(clippy::struct_field_names)]
+struct UserDeviceKeysQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    resource_id: Option<String>,
+    device_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct UserDevicePublicKeyItem {
+    device_id: String,
+    user_id: String,
+    public_key_b64: String,
+    algorithm: DevicePublicKeyAlgorithm,
+    trust_posture: DeviceTrustPosture,
+    status: DeviceKeyStatus,
+    enrolled_at: DateTime<Utc>,
+}
+
+impl From<&DevicePublicKeyRecord> for UserDevicePublicKeyItem {
+    fn from(rec: &DevicePublicKeyRecord) -> Self {
+        Self {
+            device_id: rec.device_id.as_str().to_owned(),
+            user_id: rec.user_id.as_str().to_owned(),
+            public_key_b64: rec.public_key_b64(),
+            algorithm: rec.algorithm,
+            trust_posture: rec.trust_posture,
+            status: rec.status,
+            enrolled_at: rec.enrolled_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct UserDevicePublicKeysResponse {
+    user_id: String,
+    devices: Vec<UserDevicePublicKeyItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -450,20 +905,16 @@ struct AccountStatusResponse {
 
 #[derive(Debug, Serialize)]
 struct KeyEnvelopeAccessResponse {
+    workspace_id: String,
     resource_id: String,
+    current_blob_id: String,
+    current_key_version: u32,
     user_id: String,
+    device_id: String,
     totp_verified: bool,
     totp_verified_at: DateTime<Utc>,
-    envelopes: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Serialize)]
-struct SensitiveActionAck {
-    action: &'static str,
-    target_id: String,
-    actor_user_id: String,
-    totp_verified: bool,
-    totp_verified_at: DateTime<Utc>,
+    envelopes: Vec<WrappedKeyEnvelopeResponse>,
+    capability_claim: SignedCapabilityClaim,
 }
 
 // ---------------------------------------------------------------------------
@@ -476,6 +927,10 @@ struct SensitiveActionAck {
 pub fn build_router(state: AppState) -> Router {
     let public_routes = Router::new()
         .route("/v1/health", get(health_handler))
+        .route(
+            "/v1/keys/capability-public-key",
+            get(capability_public_key_handler),
+        )
         .route("/v1/auth/register", post(register_handler))
         .route("/v1/auth/login", post(login_handler))
         .route("/v1/auth/refresh", post(refresh_handler))
@@ -569,14 +1024,39 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
 }
 
 fn sensitive_routes(state: &AppState) -> Router<AppState> {
-    // Sensitive operational flows gated behind protocol-level TOTP step-up MFA (Stories #16, #21):
-    // key envelope retrieval, key rotation, device key enrollment & revocation.
+    // Sensitive operational flows gated behind protocol-level TOTP step-up MFA
+    // (Stories #16, #19, #21, #22): key envelope lifecycle, ephemeral key exchange,
+    // key rotation, sharing, revocation, and device key management.
     let sensitive_user_routes = Router::new()
+        .route(
+            "/v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes",
+            post(create_resource_envelopes_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/resources/{resource_id}/share",
+            post(share_resource_envelopes_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/resources/{resource_id}/revoke",
+            post(revoke_resource_envelopes_handler),
+        )
+        .route(
+            "/v1/keys/exchange/session",
+            post(create_exchange_session_handler),
+        )
         .route(
             "/v1/keys/envelopes/{resource_id}",
             get(get_key_envelopes_handler),
         )
+        .route(
+            "/v1/keys/envelopes/retrieve",
+            post(retrieve_key_envelopes_handler),
+        )
         .route("/v1/keys/rotate", post(rotate_keys_handler))
+        .route(
+            "/v1/users/{user_id}/devices/public-keys",
+            get(get_user_device_public_keys_handler),
+        )
         .route("/v1/devices/enroll", post(enroll_device_handler))
         .route(
             "/v1/devices/{device_id}/revoke",
@@ -1546,47 +2026,1498 @@ fn build_abac_rule(
 }
 
 // ---------------------------------------------------------------------------
-// Key Vault Operational Flows Protected by TOTP Step-Up Middleware
+// Policy-Enforced Key Distribution, Ephemeral Exchange & Capability Signing
+// (Stories #19 & #22)
 // ---------------------------------------------------------------------------
 
-/// Placeholder step-up-gated endpoint retained for Story #16 TOTP enforcement tests.
-///
-/// Intentionally fails closed (returns zero persisted envelopes) until Stories #19 & #22
-/// wire workspace-scoped RBAC/ABAC policy evaluation (`evaluate_policy`) and access auditing.
 #[allow(clippy::unused_async)] // Axum route handlers must be async
-async fn get_key_envelopes_handler(
-    Extension(claims): Extension<SessionClaims>,
-    Extension(step_up): Extension<StepUpClaims>,
-    Path(raw_resource_id): Path<String>,
+async fn capability_public_key_handler(
+    State(state): State<AppState>,
+) -> Json<CapabilityPublicKeyResponse> {
+    Json(state.capability_signer.public_key_info())
+}
+
+const fn policy_action_name(action: PolicyAction) -> &'static str {
+    match action {
+        PolicyAction::WorkspaceRead => "workspace_read",
+        PolicyAction::WorkspaceManage => "workspace_manage",
+        PolicyAction::KeyWrapCreate => "key_wrap_create",
+        PolicyAction::KeyUnwrapRead => "key_unwrap_read",
+        PolicyAction::KeyUnwrapEdit => "key_unwrap_edit",
+        PolicyAction::KeyShare => "key_share",
+        PolicyAction::KeyRotate => "key_rotate",
+        PolicyAction::KeyRevoke => "key_revoke",
+    }
+}
+
+fn decode_b64_fixed<const N: usize>(
+    encoded: &str,
+    field: &'static str,
+) -> Result<[u8; N], ServerError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: format!("{field} must not be empty"),
+        });
+    }
+    let decoded = BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|_| ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: format!("{field} is not valid standard Base64"),
+        })?;
+    decoded.try_into().map_err(|_| ServerError::BadRequest {
+        code: "INVALID_WRAPPED_ENVELOPE",
+        message: format!("{field} must decode to exactly {N} bytes"),
+    })
+}
+
+fn decode_b64_vec(encoded: &str, field: &'static str) -> Result<Vec<u8>, ServerError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: format!("{field} must not be empty"),
+        });
+    }
+    BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|_| ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: format!("{field} is not valid standard Base64"),
+        })
+}
+
+fn parse_wrapped_envelope_input(
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    input: WrappedEnvelopeInput,
+    now: DateTime<Utc>,
+) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
+    let recipient_user_id = UserId::new(input.recipient_user_id)?;
+    let recipient_device_id = DeviceId::new(input.recipient_device_id)?;
+    let wrap_algorithm = parse_wrap_algorithm_input(&input.wrap_algorithm)?;
+    let payload_cipher_suite = parse_cipher_suite_input(&input.payload_cipher_suite)?;
+    let ephemeral_public_key = decode_and_validate_x25519_b64(&input.ephemeral_public_key_b64)?;
+    let nonce = decode_b64_fixed::<WRAP_NONCE_LEN>(&input.nonce_b64, "nonce_b64")?;
+    let wrapped_key_ciphertext = decode_b64_vec(
+        &input.wrapped_key_ciphertext_b64,
+        "wrapped_key_ciphertext_b64",
+    )?;
+    let integrity_tag =
+        decode_b64_fixed::<WRAP_TAG_LEN>(&input.integrity_tag_b64, "integrity_tag_b64")?;
+    let aad_context = decode_b64_vec(&input.aad_context_b64, "aad_context_b64")?;
+
+    let record = WrappedKeyEnvelopeRecord {
+        envelope_id: input.envelope_id.unwrap_or_else(Uuid::new_v4),
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+        recipient_user_id,
+        recipient_device_id,
+        key_version: input.key_version,
+        wrap_algorithm,
+        payload_cipher_suite,
+        ephemeral_public_key,
+        nonce,
+        wrapped_key_ciphertext,
+        integrity_tag,
+        aad_context,
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    validate_wrapped_envelope(&record)?;
+    Ok(record)
+}
+
+async fn verify_recipient_accounts_active(
+    state: &AppState,
+    envelopes: &[WrappedKeyEnvelopeRecord],
+) -> Result<(), ServerError> {
+    let mut checked = std::collections::HashSet::new();
+    for env in envelopes {
+        if !checked.insert(env.recipient_user_id.as_str().to_owned()) {
+            continue;
+        }
+        let account = state
+            .store
+            .find_account_by_id(&env.recipient_user_id)
+            .await?
+            .ok_or_else(|| ServerError::NotFound("recipient user account not found".to_owned()))?;
+        if account.status != AccountStatus::Active {
+            return Err(ServerError::Conflict {
+                code: "RECIPIENT_ACCOUNT_INACTIVE",
+                message: "cannot publish wrapped key envelope for an inactive recipient account"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that `device_id` exists, belongs to `claims.user_id`, and has
+/// `DeviceKeyStatus::Active`. Any failure is recorded in the tamper-evident
+/// `AuditStore` and fails closed with `403 Forbidden`.
+#[allow(clippy::too_many_arguments)]
+async fn verify_caller_active_device(
+    state: &AppState,
+    claims: &SessionClaims,
+    device_id: &DeviceId,
+    workspace_id: Option<&WorkspaceId>,
+    resource_id: Option<&ResourceId>,
+    action_name: &'static str,
+    client_ip: Option<IpAddr>,
+    now: DateTime<Utc>,
+) -> Result<DevicePublicKeyRecord, ServerError> {
+    let Some(device) = state.key_vault.find_device_key(device_id).await? else {
+        state
+            .audit_store
+            .append_audit_event(
+                NewAuditEvent::new(
+                    now,
+                    claims.user_id.clone(),
+                    action_name,
+                    "deny",
+                    "DEVICE_NOT_REGISTERED",
+                    json!({
+                        "client_ip": client_ip.map(|ip| ip.to_string()),
+                    }),
+                )
+                .with_device(Some(device_id.clone()))
+                .with_workspace(workspace_id.cloned())
+                .with_resource(resource_id.cloned()),
+            )
+            .await?;
+        return Err(ServerError::PolicyDenied {
+            code: "DEVICE_NOT_REGISTERED",
+            message: "target device is not registered".to_owned(),
+        });
+    };
+
+    if device.user_id != claims.user_id {
+        state
+            .audit_store
+            .append_audit_event(
+                NewAuditEvent::new(
+                    now,
+                    claims.user_id.clone(),
+                    action_name,
+                    "deny",
+                    "DEVICE_OWNERSHIP_MISMATCH",
+                    json!({
+                        "client_ip": client_ip.map(|ip| ip.to_string()),
+                    }),
+                )
+                .with_device(Some(device_id.clone()))
+                .with_workspace(workspace_id.cloned())
+                .with_resource(resource_id.cloned()),
+            )
+            .await?;
+        return Err(ServerError::PolicyDenied {
+            code: "DEVICE_OWNERSHIP_MISMATCH",
+            message: "target device does not belong to the authenticated user".to_owned(),
+        });
+    }
+
+    if device.status != DeviceKeyStatus::Active {
+        state
+            .audit_store
+            .append_audit_event(
+                NewAuditEvent::new(
+                    now,
+                    claims.user_id.clone(),
+                    action_name,
+                    "deny",
+                    "DEVICE_REVOKED",
+                    json!({
+                        "device_posture": device.trust_posture.as_db_str(),
+                        "client_ip": client_ip.map(|ip| ip.to_string()),
+                    }),
+                )
+                .with_device(Some(device_id.clone()))
+                .with_workspace(workspace_id.cloned())
+                .with_resource(resource_id.cloned()),
+            )
+            .await?;
+        return Err(ServerError::PolicyDenied {
+            code: "DEVICE_REVOKED",
+            message: "target device key has been revoked".to_owned(),
+        });
+    }
+
+    Ok(device)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_request_policy(
+    state: &AppState,
+    claims: &SessionClaims,
+    step_up: &StepUpClaims,
+    client_ip: Option<IpAddr>,
+    device: Option<&DevicePublicKeyRecord>,
+    action: PolicyAction,
+    scope: &PolicyScope,
+    resource_tags: Vec<String>,
+    now: DateTime<Utc>,
+) -> Result<PolicyDecision, ServerError> {
+    let account = state
+        .store
+        .find_account_by_id(&claims.user_id)
+        .await?
+        .ok_or(ServerError::SessionInvalid)?;
+
+    let principal = PolicyPrincipal {
+        user_id: claims.user_id.clone(),
+        account_role: account.role,
+        account_status: account.status,
+    };
+    let context = EvaluationContext {
+        now,
+        client_ip,
+        device_id: device.map(|d| d.device_id.clone()),
+        device_status: device.map(|d| d.status),
+        device_posture: device.map(|d| d.trust_posture),
+        mfa_verified_at: Some(step_up.verified_at),
+        resource_tags,
+    };
+
+    let role_assignments = state
+        .policy_store
+        .list_user_role_assignments(scope.workspace_id(), &claims.user_id)
+        .await?;
+    let abac_rules = state
+        .policy_store
+        .list_abac_rules(scope.workspace_id(), false)
+        .await?;
+
+    Ok(evaluate_policy(
+        &principal,
+        &context,
+        action,
+        scope,
+        &role_assignments,
+        &abac_rules,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audit_policy_denial(
+    state: &AppState,
+    claims: &SessionClaims,
+    device: Option<&DevicePublicKeyRecord>,
+    scope: &PolicyScope,
+    action: PolicyAction,
+    reason: &'static str,
+    matched_rule_ids: &[Uuid],
+    client_ip: Option<IpAddr>,
+    now: DateTime<Utc>,
+) -> Result<ServerError, ServerError> {
+    let action_name = policy_action_name(action);
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                reason,
+                json!({
+                    "matched_rule_ids": matched_rule_ids,
+                    "device_posture": device.map(|d| d.trust_posture.as_db_str()),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(device.map(|d| d.device_id.clone()))
+            .with_workspace(Some(scope.workspace_id().clone()))
+            .with_resource(scope.resource_id().cloned()),
+        )
+        .await?;
+
+    Ok(ServerError::PolicyDenied {
+        code: reason,
+        message: format!("policy denied {action_name}: {reason}"),
+    })
+}
+
+struct EnvelopeRetrievalParams {
+    workspace_id: WorkspaceId,
+    resource_id: ResourceId,
+    device_id: DeviceId,
+    /// Optional `(exchange_session_id, retrieval_nonce)` pair supplied strictly
+    /// via `POST /v1/keys/envelopes/retrieve` JSON body (never URL query strings).
+    ephemeral_exchange: Option<(Uuid, String)>,
+    requested_access_mode: Option<AccessMode>,
+}
+
+/// Core 7-step policy-enforced key envelope retrieval flow shared by
+/// `GET /v1/keys/envelopes/{resource_id}` and `POST /v1/keys/envelopes/retrieve`
+/// (Stories #19 & #22).
+///
+/// Strict execution order:
+/// 1. Authenticated session + fresh TOTP step-up (enforced by Axum middleware).
+/// 2. Verify target `device_id` belongs to authenticated user & is `Active`.
+/// 3. Build `EvaluationContext` from identity, device posture, IP, `Clock`,
+///    MFA freshness, and opaque resource classification tags.
+/// 4. Evaluate deterministic RBAC/ABAC policy engine BEFORE touching `wrapped_key_envelopes`.
+/// 5. Record EVERY allow/deny decision in tamper-evident `AuditStore` (zero secrets).
+/// 6. On `Deny`, return `403 Forbidden` with structured reason code & zero envelope data.
+/// 7. On `Allow`, fetch active wrapped envelopes for that active device and sign
+///    a canonical Ed25519 [`SignedCapabilityClaim`] bound to the retrieval nonce.
+#[allow(clippy::too_many_lines)]
+async fn execute_envelope_retrieval(
+    state: &AppState,
+    claims: &SessionClaims,
+    step_up: &StepUpClaims,
+    client_ip: Option<IpAddr>,
+    params: EnvelopeRetrievalParams,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
-    let resource_id = ResourceId::new(raw_resource_id)?;
+    let now = state.clock.now();
+    let action = match params.requested_access_mode {
+        Some(AccessMode::Editable) => PolicyAction::KeyUnwrapEdit,
+        Some(AccessMode::ViewOnly) | None => PolicyAction::KeyUnwrapRead,
+    };
+    let action_name = policy_action_name(action);
+    let scope = PolicyScope::Resource {
+        workspace_id: params.workspace_id.clone(),
+        resource_id: params.resource_id.clone(),
+    };
+
+    // Step 2: Verify target device belongs to authenticated user and is Active.
+    let device = verify_caller_active_device(
+        state,
+        claims,
+        &params.device_id,
+        Some(&params.workspace_id),
+        Some(&params.resource_id),
+        action_name,
+        client_ip,
+        now,
+    )
+    .await?;
+
+    // Step 3: Load opaque resource metadata (classification tags only; NEVER wrapped envelopes yet).
+    let maybe_resource = state
+        .key_vault
+        .find_opaque_resource(&params.workspace_id, &params.resource_id)
+        .await?;
+    let resource_tags = maybe_resource
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.classification_tags.clone());
+
+    // Step 4: Invoke deterministic RBAC/ABAC policy engine BEFORE querying wrapped_key_envelopes.
+    let decision = evaluate_request_policy(
+        state,
+        claims,
+        step_up,
+        client_ip,
+        Some(&device),
+        action,
+        &scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
+    let (capabilities, matched_rule_ids) = match decision {
+        PolicyDecision::Deny {
+            reason,
+            matched_rule_ids,
+        } => {
+            // Steps 5 & 6: Audit deny decision and fail closed with 403 and zero envelope data.
+            return Err(audit_policy_denial(
+                state,
+                claims,
+                Some(&device),
+                &scope,
+                action,
+                reason,
+                &matched_rule_ids,
+                client_ip,
+                now,
+            )
+            .await?);
+        }
+        PolicyDecision::Allow {
+            capabilities,
+            matched_rule_ids,
+        } => (capabilities, matched_rule_ids),
+    };
+
+    // Validate & atomically consume ephemeral retrieval session if supplied (anti-replay).
+    let (exchange_session_id_for_audit, retrieval_nonce) =
+        if let Some((exchange_session_id, expected_nonce)) = params.ephemeral_exchange {
+            match state
+                .exchange_sessions
+                .consume_session(&ExchangeSessionBinding {
+                    exchange_session_id,
+                    expected_nonce: &expected_nonce,
+                    user_id: &claims.user_id,
+                    session_id: claims.session_id,
+                    device_id: &params.device_id,
+                    workspace_id: &params.workspace_id,
+                    resource_id: &params.resource_id,
+                    now,
+                })
+                .await?
+            {
+                Ok(nonce) => (Some(exchange_session_id), nonce),
+                Err(code) => {
+                    state
+                        .audit_store
+                        .append_audit_event(
+                            NewAuditEvent::new(
+                                now,
+                                claims.user_id.clone(),
+                                action_name,
+                                "deny",
+                                code,
+                                json!({
+                                    "exchange_session_id": exchange_session_id,
+                                    "device_posture": device.trust_posture.as_db_str(),
+                                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                                }),
+                            )
+                            .with_device(Some(params.device_id.clone()))
+                            .with_workspace(Some(params.workspace_id.clone()))
+                            .with_resource(Some(params.resource_id.clone())),
+                        )
+                        .await?;
+                    return Err(ServerError::PolicyDenied {
+                        code,
+                        message: format!("ephemeral key exchange session rejected: {code}"),
+                    });
+                }
+            }
+        } else {
+            (None, generate_opaque_token().expose_secret().to_owned())
+        };
+
+    let Some(resource) = maybe_resource else {
+        state
+            .audit_store
+            .append_audit_event(
+                NewAuditEvent::new(
+                    now,
+                    claims.user_id.clone(),
+                    action_name,
+                    "deny",
+                    "RESOURCE_NOT_FOUND",
+                    json!({
+                        "matched_rule_ids": matched_rule_ids,
+                        "client_ip": client_ip.map(|ip| ip.to_string()),
+                    }),
+                )
+                .with_device(Some(params.device_id.clone()))
+                .with_workspace(Some(params.workspace_id.clone()))
+                .with_resource(Some(params.resource_id.clone())),
+            )
+            .await?;
+        return Err(ServerError::NotFound(
+            "opaque resource not found".to_owned(),
+        ));
+    };
+
+    let claim_id = Uuid::new_v4();
+
+    // Step 5 (Allow): Record allow decision in tamper-evident AuditStore BEFORE releasing envelopes.
+    // Never log key ciphertext, nonces, tags, or capability signatures.
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "allow",
+                "POLICY_ALLOW",
+                json!({
+                    "claim_id": claim_id,
+                    "key_version": resource.current_key_version,
+                    "access_mode": capabilities.access_mode,
+                    "watermark_required": capabilities.watermark_required,
+                    "watermark_label": capabilities.watermark_label,
+                    "matched_rule_ids": matched_rule_ids,
+                    "exchange_session_id": exchange_session_id_for_audit,
+                    "device_posture": device.trust_posture.as_db_str(),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(params.device_id.clone()))
+            .with_workspace(Some(params.workspace_id.clone()))
+            .with_resource(Some(params.resource_id.clone())),
+        )
+        .await?;
+
+    // Step 7: Fetch recipient's active wrapped envelopes strictly for this active device
+    // and return alongside an Ed25519 SignedCapabilityClaim bound to the retrieval nonce.
+    let envelopes: Vec<WrappedKeyEnvelopeResponse> = state
+        .key_vault
+        .list_wrapped_envelopes(
+            &params.workspace_id,
+            &params.resource_id,
+            Some(&claims.user_id),
+            true,
+        )
+        .await?
+        .iter()
+        .filter(|env| env.recipient_device_id == params.device_id)
+        .map(WrappedKeyEnvelopeResponse::from)
+        .collect();
+
+    let capability_claim = state.capability_signer.issue_signed_claim(
+        CapabilityClaimInput {
+            claim_id,
+            user_id: claims.user_id.clone(),
+            device_id: params.device_id.clone(),
+            workspace_id: params.workspace_id.clone(),
+            resource_id: params.resource_id.clone(),
+            key_version: resource.current_key_version,
+            retrieval_nonce: Some(retrieval_nonce),
+        },
+        &capabilities,
+        now,
+        state.config.capability_claim_ttl_secs,
+    )?;
+
     Ok(Json(KeyEnvelopeAccessResponse {
-        resource_id: resource_id.as_str().to_owned(),
+        workspace_id: params.workspace_id.as_str().to_owned(),
+        resource_id: params.resource_id.as_str().to_owned(),
+        current_blob_id: resource.current_blob_id.as_str().to_owned(),
+        current_key_version: resource.current_key_version,
         user_id: claims.user_id.as_str().to_owned(),
+        device_id: params.device_id.as_str().to_owned(),
         totp_verified: claims.totp_verified,
         totp_verified_at: step_up.verified_at,
-        envelopes: Vec::new(),
+        envelopes,
+        capability_claim,
     }))
 }
 
-#[allow(clippy::unused_async)] // Axum route handlers must be async
-async fn rotate_keys_handler(
+#[allow(clippy::too_many_arguments)]
+async fn resolve_required_caller_device(
+    state: &AppState,
+    claims: &SessionClaims,
+    raw_device_id: String,
+    workspace_id: Option<&WorkspaceId>,
+    resource_id: Option<&ResourceId>,
+    action_name: &'static str,
+    client_ip: Option<IpAddr>,
+    now: DateTime<Utc>,
+) -> Result<DevicePublicKeyRecord, ServerError> {
+    let dev_id = DeviceId::new(raw_device_id)?;
+    verify_caller_active_device(
+        state,
+        claims,
+        &dev_id,
+        workspace_id,
+        resource_id,
+        action_name,
+        client_ip,
+        now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enforce_policy_allow(
+    state: &AppState,
+    claims: &SessionClaims,
+    step_up: &StepUpClaims,
+    client_ip: Option<IpAddr>,
+    device: Option<&DevicePublicKeyRecord>,
+    action: PolicyAction,
+    scope: &PolicyScope,
+    resource_tags: Vec<String>,
+    now: DateTime<Utc>,
+) -> Result<(CapabilityConstraints, Vec<Uuid>), ServerError> {
+    let decision = evaluate_request_policy(
+        state,
+        claims,
+        step_up,
+        client_ip,
+        device,
+        action,
+        scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+    match decision {
+        PolicyDecision::Deny {
+            reason,
+            matched_rule_ids,
+        } => Err(audit_policy_denial(
+            state,
+            claims,
+            device,
+            scope,
+            action,
+            reason,
+            &matched_rule_ids,
+            client_ip,
+            now,
+        )
+        .await?),
+        PolicyDecision::Allow {
+            capabilities,
+            matched_rule_ids,
+        } => Ok((capabilities, matched_rule_ids)),
+    }
+}
+
+async fn create_exchange_session_handler(
+    State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    Json(payload): Json<KeyRotateRequest>,
-) -> Result<Json<SensitiveActionAck>, ServerError> {
+    ObservedClientIp(client_ip): ObservedClientIp,
+    Json(payload): Json<CreateExchangeSessionRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
-    if payload.target_key_version == 0 {
+    let device_id = DeviceId::new(payload.device_id)?;
+    if let Some(ephemeral_pk) = payload.client_ephemeral_public_key_b64.as_deref() {
+        let _ = decode_and_validate_x25519_b64(ephemeral_pk)?;
+    }
+
+    let now = state.clock.now();
+    let action = match payload.access_mode {
+        Some(AccessMode::Editable) => PolicyAction::KeyUnwrapEdit,
+        Some(AccessMode::ViewOnly) | None => PolicyAction::KeyUnwrapRead,
+    };
+    let scope = PolicyScope::Resource {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+    };
+
+    let device = verify_caller_active_device(
+        &state,
+        &claims,
+        &device_id,
+        Some(&workspace_id),
+        Some(&resource_id),
+        "key_exchange_session",
+        client_ip,
+        now,
+    )
+    .await?;
+
+    let resource_tags = state
+        .key_vault
+        .find_opaque_resource(&workspace_id, &resource_id)
+        .await?
+        .map_or_else(Vec::new, |r| r.classification_tags);
+
+    let _ = enforce_policy_allow(
+        &state,
+        &claims,
+        &step_up,
+        client_ip,
+        Some(&device),
+        action,
+        &scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
+    let session = state
+        .exchange_sessions
+        .create_session(
+            claims.user_id.clone(),
+            claims.session_id,
+            device_id.clone(),
+            workspace_id.clone(),
+            resource_id.clone(),
+            now,
+            state.config.exchange_session_ttl_secs,
+        )
+        .await?;
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "key_exchange_session",
+                "allow",
+                "SESSION_CREATED",
+                json!({
+                    "exchange_session_id": session.exchange_session_id,
+                    "device_posture": device.trust_posture.as_db_str(),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(device_id.clone()))
+            .with_workspace(Some(workspace_id.clone()))
+            .with_resource(Some(resource_id.clone())),
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateExchangeSessionResponse {
+            exchange_session_id: session.exchange_session_id,
+            retrieval_nonce: session.retrieval_nonce,
+            workspace_id: workspace_id.as_str().to_owned(),
+            resource_id: resource_id.as_str().to_owned(),
+            device_id: device_id.as_str().to_owned(),
+            issued_at: session.issued_at,
+            expires_at: session.expires_at,
+        }),
+    ))
+}
+
+async fn get_key_envelopes_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
+    Path(raw_resource_id): Path<String>,
+    Query(query): Query<RetrieveEnvelopesQuery>,
+) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
+    let resource_id = ResourceId::new(raw_resource_id)?;
+    let workspace_id = WorkspaceId::new(query.workspace_id)?;
+    let device_id = DeviceId::new(query.device_id)?;
+
+    execute_envelope_retrieval(
+        &state,
+        &claims,
+        &step_up,
+        client_ip,
+        EnvelopeRetrievalParams {
+            workspace_id,
+            resource_id,
+            device_id,
+            ephemeral_exchange: None,
+            requested_access_mode: query.access_mode,
+        },
+    )
+    .await
+}
+
+async fn retrieve_key_envelopes_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
+    Json(payload): Json<RetrieveEnvelopesRequest>,
+) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
+    let workspace_id = WorkspaceId::new(payload.workspace_id)?;
+    let resource_id = ResourceId::new(payload.resource_id)?;
+    let device_id = DeviceId::new(payload.device_id)?;
+    if payload.retrieval_nonce.trim().is_empty() {
         return Err(ServerError::BadRequest {
-            code: "INVALID_KEY_VERSION",
-            message: "target_key_version must be >= 1".to_owned(),
+            code: "INVALID_RETRIEVAL_NONCE",
+            message: "retrieval_nonce must not be empty".to_owned(),
         });
     }
-    Ok(Json(SensitiveActionAck {
-        action: "key_rotate",
-        target_id: resource_id.as_str().to_owned(),
-        actor_user_id: claims.user_id.as_str().to_owned(),
-        totp_verified: claims.totp_verified,
-        totp_verified_at: step_up.verified_at,
+
+    execute_envelope_retrieval(
+        &state,
+        &claims,
+        &step_up,
+        client_ip,
+        EnvelopeRetrievalParams {
+            workspace_id,
+            resource_id,
+            device_id,
+            ephemeral_exchange: Some((payload.exchange_session_id, payload.retrieval_nonce)),
+            requested_access_mode: payload.access_mode,
+        },
+    )
+    .await
+}
+
+fn parse_blob_id(raw: String, field: &str) -> Result<BlobId, ServerError> {
+    BlobId::new(raw).map_err(|err| ServerError::BadRequest {
+        code: "INVALID_BLOB_ID",
+        message: format!("invalid {field}: {err}"),
+    })
+}
+
+fn ensure_nonzero_key_version(version: u32, field: &str) -> Result<(), ServerError> {
+    if version == 0 {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_KEY_VERSION",
+            message: format!("{field} must be >= 1"),
+        });
+    }
+    Ok(())
+}
+
+async fn parse_and_verify_envelope_batch(
+    state: &AppState,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    raw_envelopes: Vec<WrappedEnvelopeInput>,
+    expected_key_version: Option<u32>,
+    now: DateTime<Utc>,
+) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+    if raw_envelopes.is_empty() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: "at least one wrapped key envelope is required".to_owned(),
+        });
+    }
+    let envelopes: Vec<WrappedKeyEnvelopeRecord> = raw_envelopes
+        .into_iter()
+        .map(|item| {
+            let parsed = parse_wrapped_envelope_input(workspace_id, resource_id, item, now)?;
+            if let Some(expected) = expected_key_version {
+                if parsed.key_version != expected {
+                    return Err(ServerError::Conflict {
+                        code: "KEY_VERSION_MISMATCH",
+                        message: format!(
+                            "envelope key_version {} must match resource key_version {expected}",
+                            parsed.key_version
+                        ),
+                    });
+                }
+            }
+            Ok(parsed)
+        })
+        .collect::<Result<_, _>>()?;
+    verify_recipient_accounts_active(state, &envelopes).await?;
+    Ok(envelopes)
+}
+
+async fn create_resource_envelopes_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
+    Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
+    Json(payload): Json<CreateResourceEnvelopesRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let resource_id = ResourceId::new(raw_resource_id)?;
+    let current_blob_id = parse_blob_id(payload.current_blob_id, "current_blob_id")?;
+    ensure_nonzero_key_version(payload.key_version, "key_version")?;
+    validate_classification_tags(&payload.classification_tags)?;
+
+    let now = state.clock.now();
+    let scope = PolicyScope::Resource {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+    };
+    let caller_device = resolve_required_caller_device(
+        &state,
+        &claims,
+        payload.device_id,
+        Some(&workspace_id),
+        Some(&resource_id),
+        "key_wrap_create",
+        client_ip,
+        now,
+    )
+    .await?;
+    let (_, matched_rule_ids) = enforce_policy_allow(
+        &state,
+        &claims,
+        &step_up,
+        client_ip,
+        Some(&caller_device),
+        PolicyAction::KeyWrapCreate,
+        &scope,
+        payload.classification_tags.clone(),
+        now,
+    )
+    .await?;
+
+    let envelopes = parse_and_verify_envelope_batch(
+        &state,
+        &workspace_id,
+        &resource_id,
+        payload.envelopes,
+        Some(payload.key_version),
+        now,
+    )
+    .await?;
+    let resource = OpaqueResourceRecord {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+        current_blob_id,
+        current_key_version: payload.key_version,
+        classification_tags: payload.classification_tags,
+        created_by: claims.user_id.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    let (created_resource, persisted_envelopes) = state
+        .key_vault
+        .create_resource_with_envelopes(resource, envelopes)
+        .await?;
+    let envelope_ids: Vec<Uuid> = persisted_envelopes.iter().map(|e| e.envelope_id).collect();
+    let stored_envelopes = u64::try_from(envelope_ids.len()).unwrap_or(u64::MAX);
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "key_wrap_create",
+                "allow",
+                "CREATED",
+                json!({
+                    "key_version": created_resource.current_key_version,
+                    "stored_envelopes": stored_envelopes,
+                    "matched_rule_ids": matched_rule_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(caller_device.device_id))
+            .with_workspace(Some(workspace_id))
+            .with_resource(Some(resource_id)),
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateResourceEnvelopesResponse {
+            workspace_id: created_resource.workspace_id.as_str().to_owned(),
+            resource_id: created_resource.resource_id.as_str().to_owned(),
+            current_blob_id: created_resource.current_blob_id.as_str().to_owned(),
+            current_key_version: created_resource.current_key_version,
+            classification_tags: created_resource.classification_tags,
+            stored_envelopes,
+            envelope_ids,
+            created_at: created_resource.created_at,
+        }),
+    ))
+}
+
+async fn share_resource_envelopes_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
+    Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
+    Json(payload): Json<ShareResourceEnvelopesRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let resource_id = ResourceId::new(raw_resource_id)?;
+    let now = state.clock.now();
+    let scope = PolicyScope::Resource {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+    };
+    let caller_device = resolve_required_caller_device(
+        &state,
+        &claims,
+        payload.device_id,
+        Some(&workspace_id),
+        Some(&resource_id),
+        "key_share",
+        client_ip,
+        now,
+    )
+    .await?;
+
+    let maybe_resource = state
+        .key_vault
+        .find_opaque_resource(&workspace_id, &resource_id)
+        .await?;
+    let resource_tags = maybe_resource
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.classification_tags.clone());
+
+    let (_, matched_rule_ids) = enforce_policy_allow(
+        &state,
+        &claims,
+        &step_up,
+        client_ip,
+        Some(&caller_device),
+        PolicyAction::KeyShare,
+        &scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
+    let resource = maybe_resource
+        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+    let envelopes = parse_and_verify_envelope_batch(
+        &state,
+        &workspace_id,
+        &resource_id,
+        payload.envelopes,
+        None,
+        now,
+    )
+    .await?;
+
+    let persisted = state
+        .key_vault
+        .store_wrapped_envelopes_batch(&workspace_id, &resource_id, envelopes)
+        .await?;
+    let envelope_ids: Vec<Uuid> = persisted.iter().map(|e| e.envelope_id).collect();
+    let recipient_device_ids: Vec<String> = persisted
+        .iter()
+        .map(|e| e.recipient_device_id.as_str().to_owned())
+        .collect();
+    let shared_envelopes = u64::try_from(envelope_ids.len()).unwrap_or(u64::MAX);
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "key_share",
+                "allow",
+                "SHARED",
+                json!({
+                    "key_version": resource.current_key_version,
+                    "shared_envelopes": shared_envelopes,
+                    "recipient_device_ids": recipient_device_ids,
+                    "matched_rule_ids": matched_rule_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(caller_device.device_id))
+            .with_workspace(Some(workspace_id.clone()))
+            .with_resource(Some(resource_id.clone())),
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ShareResourceEnvelopesResponse {
+            workspace_id: workspace_id.as_str().to_owned(),
+            resource_id: resource_id.as_str().to_owned(),
+            key_version: resource.current_key_version,
+            shared_envelopes,
+            envelope_ids,
+        }),
+    ))
+}
+
+async fn rotate_keys_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
+    Json(payload): Json<KeyRotateRequest>,
+) -> Result<Json<KeyRotateResponse>, ServerError> {
+    let workspace_id = WorkspaceId::new(payload.workspace_id)?;
+    let resource_id = ResourceId::new(payload.resource_id)?;
+    let new_blob_id = parse_blob_id(payload.new_blob_id, "new_blob_id")?;
+    ensure_nonzero_key_version(payload.new_key_version, "new_key_version")?;
+
+    let now = state.clock.now();
+    let scope = PolicyScope::Resource {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+    };
+    let caller_device = resolve_required_caller_device(
+        &state,
+        &claims,
+        payload.device_id,
+        Some(&workspace_id),
+        Some(&resource_id),
+        "key_rotate",
+        client_ip,
+        now,
+    )
+    .await?;
+
+    let maybe_resource = state
+        .key_vault
+        .find_opaque_resource(&workspace_id, &resource_id)
+        .await?;
+    let resource_tags = maybe_resource
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.classification_tags.clone());
+
+    let (_, matched_rule_ids) = enforce_policy_allow(
+        &state,
+        &claims,
+        &step_up,
+        client_ip,
+        Some(&caller_device),
+        PolicyAction::KeyRotate,
+        &scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
+    if maybe_resource.is_none() {
+        return Err(ServerError::NotFound(
+            "opaque resource not found".to_owned(),
+        ));
+    }
+
+    let envelopes = parse_and_verify_envelope_batch(
+        &state,
+        &workspace_id,
+        &resource_id,
+        payload.envelopes,
+        None,
+        now,
+    )
+    .await?;
+
+    let result = state
+        .key_vault
+        .rotate_resource_keys(
+            &workspace_id,
+            &resource_id,
+            new_blob_id,
+            payload.new_key_version,
+            envelopes,
+            now,
+        )
+        .await?;
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "key_rotate",
+                "allow",
+                "ROTATED",
+                json!({
+                    "new_key_version": result.resource.current_key_version,
+                    "revoked_previous_envelopes": result.revoked_previous_envelopes,
+                    "stored_new_envelopes": result.stored_new_envelopes,
+                    "matched_rule_ids": matched_rule_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(caller_device.device_id))
+            .with_workspace(Some(workspace_id))
+            .with_resource(Some(resource_id)),
+        )
+        .await?;
+
+    Ok(Json(KeyRotateResponse {
+        workspace_id: result.resource.workspace_id.as_str().to_owned(),
+        resource_id: result.resource.resource_id.as_str().to_owned(),
+        current_blob_id: result.resource.current_blob_id.as_str().to_owned(),
+        current_key_version: result.resource.current_key_version,
+        revoked_previous_envelopes: result.revoked_previous_envelopes,
+        stored_new_envelopes: result.stored_new_envelopes,
+        updated_at: result.resource.updated_at,
     }))
+}
+
+async fn revoke_resource_envelopes_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
+    Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
+    Json(payload): Json<RevokeResourceEnvelopesRequest>,
+) -> Result<Json<RevokeResourceEnvelopesResponse>, ServerError> {
+    let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let resource_id = ResourceId::new(raw_resource_id)?;
+    let recipient_user_id = payload.recipient_user_id.map(UserId::new).transpose()?;
+    let recipient_device_id = payload.recipient_device_id.map(DeviceId::new).transpose()?;
+    if payload.key_version == Some(0) {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_KEY_VERSION",
+            message: "key_version must be >= 1".to_owned(),
+        });
+    }
+    if !payload.revoke_all
+        && recipient_user_id.is_none()
+        && recipient_device_id.is_none()
+        && payload.key_version.is_none()
+    {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_REVOKE_SCOPE",
+            message:
+                "specify recipient_user_id, recipient_device_id, key_version, or revoke_all=true"
+                    .to_owned(),
+        });
+    }
+
+    let now = state.clock.now();
+    let scope = PolicyScope::Resource {
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+    };
+    let caller_device = resolve_required_caller_device(
+        &state,
+        &claims,
+        payload.device_id,
+        Some(&workspace_id),
+        Some(&resource_id),
+        "key_revoke",
+        client_ip,
+        now,
+    )
+    .await?;
+
+    let resource_tags = state
+        .key_vault
+        .find_opaque_resource(&workspace_id, &resource_id)
+        .await?
+        .map_or_else(Vec::new, |r| r.classification_tags);
+
+    let (_, matched_rule_ids) = enforce_policy_allow(
+        &state,
+        &claims,
+        &step_up,
+        client_ip,
+        Some(&caller_device),
+        PolicyAction::KeyRevoke,
+        &scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
+    let revoked_envelopes = state
+        .key_vault
+        .revoke_resource_envelopes(
+            &workspace_id,
+            &resource_id,
+            recipient_user_id.as_ref(),
+            recipient_device_id.as_ref(),
+            payload.key_version,
+            now,
+        )
+        .await?;
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "key_revoke",
+                "allow",
+                "REVOKED",
+                json!({
+                    "recipient_user_id": recipient_user_id.as_ref().map(UserId::as_str),
+                    "recipient_device_id": recipient_device_id.as_ref().map(DeviceId::as_str),
+                    "key_version": payload.key_version,
+                    "revoke_all": payload.revoke_all,
+                    "revoked_envelopes": revoked_envelopes,
+                    "matched_rule_ids": matched_rule_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(caller_device.device_id))
+            .with_workspace(Some(workspace_id.clone()))
+            .with_resource(Some(resource_id.clone())),
+        )
+        .await?;
+
+    Ok(Json(RevokeResourceEnvelopesResponse {
+        workspace_id: workspace_id.as_str().to_owned(),
+        resource_id: resource_id.as_str().to_owned(),
+        revoked_envelopes,
+        revoked_at: now,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_target_in_workspace(
+    state: &AppState,
+    claims: &SessionClaims,
+    caller_device: &DevicePublicKeyRecord,
+    workspace_id: &WorkspaceId,
+    resource_id: Option<&ResourceId>,
+    target_user_id: &UserId,
+    client_ip: Option<IpAddr>,
+    now: DateTime<Utc>,
+) -> Result<(), ServerError> {
+    let has_workspace_role = state
+        .policy_store
+        .list_user_role_assignments(workspace_id, target_user_id)
+        .await?
+        .iter()
+        .any(|assignment| assignment.revoked_at.is_none());
+    let target_active = state
+        .store
+        .find_account_by_id(target_user_id)
+        .await?
+        .is_some_and(|account| account.status == AccountStatus::Active);
+
+    if has_workspace_role && target_active {
+        return Ok(());
+    }
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                "key_share",
+                "deny",
+                "TARGET_NOT_IN_WORKSPACE",
+                json!({
+                    "target_user_id": target_user_id.as_str(),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(caller_device.device_id.clone()))
+            .with_workspace(Some(workspace_id.clone()))
+            .with_resource(resource_id.cloned()),
+        )
+        .await?;
+    // Return a uniform 404 for nonexistent, inactive, or out-of-workspace
+    // users to prevent cross-workspace user/device enumeration.
+    Err(ServerError::NotFound(
+        "target user not found in workspace".to_owned(),
+    ))
+}
+
+async fn get_user_device_public_keys_handler(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
+    Path(raw_user_id): Path<String>,
+    Query(query): Query<UserDeviceKeysQuery>,
+) -> Result<Json<UserDevicePublicKeysResponse>, ServerError> {
+    let target_user_id = UserId::new(raw_user_id)?;
+    let workspace_id = query.workspace_id.map(WorkspaceId::new).transpose()?;
+    let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
+    let now = state.clock.now();
+
+    let caller_device = resolve_required_caller_device(
+        &state,
+        &claims,
+        query.device_id,
+        workspace_id.as_ref(),
+        resource_id.as_ref(),
+        "key_share",
+        client_ip,
+        now,
+    )
+    .await?;
+
+    let cross_user_non_admin =
+        target_user_id != claims.user_id && claims.role != AccountRole::Admin;
+
+    if let Some(ws_id) = workspace_id {
+        let scope = match resource_id.clone() {
+            Some(res_id) => PolicyScope::Resource {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id,
+            },
+            None => PolicyScope::Workspace {
+                workspace_id: ws_id.clone(),
+            },
+        };
+        let resource_tags = match &resource_id {
+            Some(res_id) => state
+                .key_vault
+                .find_opaque_resource(&ws_id, res_id)
+                .await?
+                .map_or_else(Vec::new, |r| r.classification_tags),
+            None => Vec::new(),
+        };
+        let _ = enforce_policy_allow(
+            &state,
+            &claims,
+            &step_up,
+            client_ip,
+            Some(&caller_device),
+            PolicyAction::KeyShare,
+            &scope,
+            resource_tags,
+            now,
+        )
+        .await?;
+
+        if cross_user_non_admin {
+            ensure_target_in_workspace(
+                &state,
+                &claims,
+                &caller_device,
+                &ws_id,
+                resource_id.as_ref(),
+                &target_user_id,
+                client_ip,
+                now,
+            )
+            .await?;
+        }
+    } else if cross_user_non_admin {
+        return Err(ServerError::BadRequest {
+            code: "WORKSPACE_ID_REQUIRED",
+            message: "workspace_id query parameter is required to authorize cross-user device public-key lookup".to_owned(),
+        });
+    }
+
+    let target_account = state
+        .store
+        .find_account_by_id(&target_user_id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound("target user account not found".to_owned()))?;
+    if target_account.status != AccountStatus::Active {
+        return Ok(Json(UserDevicePublicKeysResponse {
+            user_id: target_user_id.as_str().to_owned(),
+            devices: Vec::new(),
+        }));
+    }
+
+    let active_devices: Vec<UserDevicePublicKeyItem> = state
+        .key_vault
+        .list_user_devices(&target_user_id)
+        .await?
+        .iter()
+        .filter(|d| d.status == DeviceKeyStatus::Active)
+        .map(UserDevicePublicKeyItem::from)
+        .collect();
+
+    Ok(Json(UserDevicePublicKeysResponse {
+        user_id: target_user_id.as_str().to_owned(),
+        devices: active_devices,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use axum::http::HeaderMap;
+
+    use super::*;
+
+    #[test]
+    fn extract_client_ip_rejects_leftmost_xff_spoofing_and_prefers_x_real_ip() {
+        let peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        // Behind TLS proxy: attacker prepends spoofed 10.0.0.1 to X-Forwarded-For;
+        // trusted proxy appends real external IP 198.51.100.77 on the right.
+        let mut xff_headers = HeaderMap::new();
+        xff_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, 198.51.100.77"),
+        );
+        assert_eq!(
+            extract_client_ip(&xff_headers, peer, true),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        // When behind_tls_proxy is false, proxy headers are completely ignored.
+        assert_eq!(extract_client_ip(&xff_headers, peer, false), peer);
+
+        // Proxy-overwritten X-Real-IP takes precedence over X-Forwarded-For.
+        let mut both_headers = xff_headers.clone();
+        both_headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.42"));
+        assert_eq!(
+            extract_client_ip(&both_headers, peer, true),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
+        );
+
+        // Invalid header values fall back cleanly to peer IP.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("x-real-ip", HeaderValue::from_static("not-an-ip"));
+        bad_headers.insert("x-forwarded-for", HeaderValue::from_static("also-bad"));
+        assert_eq!(extract_client_ip(&bad_headers, peer, true), peer);
+    }
 }

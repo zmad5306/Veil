@@ -378,20 +378,9 @@ async fn totp_enrollment_step_up_middleware_replay_rejection_and_rate_limiting()
     let missing_body: Value = missing_step_up.json().await.unwrap();
     assert_eq!(missing_body["error"]["code"], "TOTP_STEP_UP_REQUIRED");
 
-    // 5. Sensitive routes WITH valid step-up token succeed.
-    let envelopes = srv
-        .client
-        .get(srv.url("/v1/keys/envelopes/res_confidential_01"))
-        .bearer_auth(&access_token)
-        .header(STEP_UP_HEADER, &step_up_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(envelopes.status(), StatusCode::OK);
-    let env_body: Value = envelopes.json().await.unwrap();
-    assert_eq!(env_body["totp_verified"], true);
-    assert_eq!(env_body["resource_id"], "res_confidential_01");
-
+    // 5. Sensitive routes WITH valid step-up token pass TOTP step-up middleware:
+    //    device enrollment succeeds (200 OK) and key envelope retrieval advances past TOTP
+    //    step-up into deterministic RBAC/ABAC policy enforcement (403 NO_ROLE_ASSIGNMENT).
     let valid_pk = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([0x11; 32]));
     let valid_pk_b64 = base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,
@@ -407,6 +396,20 @@ async fn totp_enrollment_step_up_middleware_replay_rejection_and_rate_limiting()
         .await
         .unwrap();
     assert_eq!(device_enroll.status(), StatusCode::OK);
+
+    let envelopes = srv
+        .client
+        .get(srv.url(
+            "/v1/keys/envelopes/res_confidential_01?workspace_id=ws_test&device_id=dev_laptop_01",
+        ))
+        .bearer_auth(&access_token)
+        .header(STEP_UP_HEADER, &step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(envelopes.status(), StatusCode::FORBIDDEN);
+    let env_body: Value = envelopes.json().await.unwrap();
+    assert_eq!(env_body["error"]["code"], "NO_ROLE_ASSIGNMENT");
 
     // 6. Replay protection: reusing code_t0 within same time-step MUST be rejected!
     let replay_same = srv
@@ -523,16 +526,22 @@ async fn totp_enrollment_step_up_middleware_replay_rejection_and_rate_limiting()
     let verify_body: Value = verify_ok.json().await.unwrap();
     let new_step_up = verify_body["step_up_token"].as_str().unwrap();
 
-    let rotate_ok = srv
+    let second_device_pk =
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([0x22; 32]));
+    let second_device_pk_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        second_device_pk.as_bytes(),
+    );
+    let post_lockout_ok = srv
         .client
-        .post(srv.url("/v1/keys/rotate"))
+        .post(srv.url("/v1/devices/enroll"))
         .bearer_auth(fresh_access)
         .header(STEP_UP_HEADER, new_step_up)
-        .json(&json!({ "resource_id": "res_confidential_01", "target_key_version": 2 }))
+        .json(&json!({ "device_id": "dev_laptop_02", "public_key_b64": second_device_pk_b64 }))
         .send()
         .await
         .unwrap();
-    assert_eq!(rotate_ok.status(), StatusCode::OK);
+    assert_eq!(post_lockout_ok.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -668,12 +677,18 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
         .unwrap();
     let victim_step_up = confirm["step_up_token"].as_str().unwrap().to_owned();
 
-    // Confirm victim can access key envelopes before revocation.
+    // Confirm victim can access step-up-gated device/key endpoints before revocation.
+    let victim_pk = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([0x33; 32]));
+    let victim_pk_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        victim_pk.as_bytes(),
+    );
     let pre_revoke = srv
         .client
-        .get(srv.url("/v1/keys/envelopes/res_doc_99"))
+        .post(srv.url("/v1/devices/enroll"))
         .bearer_auth(&victim_access)
         .header(STEP_UP_HEADER, &victim_step_up)
+        .json(&json!({ "device_id": "dev_victim_01", "public_key_b64": victim_pk_b64 }))
         .send()
         .await
         .unwrap();
@@ -696,7 +711,7 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
     // Victim's existing access + step-up token can NO LONGER fetch key envelopes.
     let post_revoke_keys = srv
         .client
-        .get(srv.url("/v1/keys/envelopes/res_doc_99"))
+        .get(srv.url("/v1/keys/envelopes/res_doc_99?workspace_id=ws_doc&device_id=dev_victim_01"))
         .bearer_auth(&victim_access)
         .header(STEP_UP_HEADER, &victim_step_up)
         .send()
