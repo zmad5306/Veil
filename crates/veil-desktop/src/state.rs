@@ -2,20 +2,27 @@
 //! and deterministic memory-hygiene lifecycle coordination for `veil-desktop`.
 //!
 //! # Zero-Knowledge & Memory Hygiene Guarantees
-//! - All bearer/refresh/step-up tokens live strictly inside a [`SharedSecretHandle<LocalSession>`]
-//!   tracked by [`DesktopAppState::session_registry`].
+//! - All bearer/refresh/step-up tokens live **strictly** inside a
+//!   [`SharedSecretHandle<LocalSession>`] tracked by [`DesktopAppState::session_registry`]
+//!   in RAM. `veil-desktop` NEVER writes plaintext session tokens to `session.json` on disk,
+//!   ensuring zero live tokens linger on disk after lock, window close, or exit.
 //! - All decrypted document plaintexts ([`ZeroizingPlaintext`]) and [`DocumentMetadata`]
 //!   live strictly inside per-document [`ActiveDocumentSession`] records owned by
 //!   [`DesktopAppState`] and tracked by dedicated [`PurgeRegistry`] instances.
 //! - Keystore passphrases, unlocked X25519 [`ClientKeyPair`]s, WKEKs, and DEKs are
 //!   registered in scoped [`PurgeRegistry`] instances with RAII [`ScopedFileCloseGuard`]s
 //!   that unconditionally invoke [`PurgeRegistry::on_file_close()`] on every return path.
+//! - All session mutations enforce strict lock ordering (`session` -> `active_documents`)
+//!   and `expected_session_id` continuity checks across `.await` boundaries so no
+//!   in-flight `verify_totp`, `list_workspace_entries`, or `open_document_session` can
+//!   ever resurrect credentials, leak post-lock metadata, or attach documents to another user.
 //! - Window close, app exit, logout, and session lock immediately invoke
 //!   [`PurgeRegistry::on_file_close()`] across every open document session and scrub
 //!   all active session secret handles.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -82,7 +89,7 @@ pub struct DesktopRuntimeConfig {
     pub server_url: String,
     /// Base URL of the Nextcloud storage endpoint (for status display).
     pub nextcloud_url: String,
-    /// Owner-only directory storing session state, capability pins, and encrypted device keystores.
+    /// Owner-only directory storing capability pins and encrypted device keystores.
     pub config_dir: PathBuf,
     /// Optional local Nextcloud sync root housing `/Veil/<opaque-workspace-id>/<opaque-blob-id>`.
     pub sync_root: Option<PathBuf>,
@@ -214,6 +221,27 @@ impl SessionSlot {
             Self::Unauthenticated | Self::Locked { .. } => {}
         }
     }
+
+    fn active_device_for_user(&self, target_user_id: &str) -> Option<String> {
+        match self {
+            Self::PendingTotp {
+                user_id,
+                active_device_id,
+                ..
+            }
+            | Self::Authenticated {
+                user_id,
+                active_device_id,
+                ..
+            }
+            | Self::Locked {
+                user_id,
+                active_device_id,
+                ..
+            } if user_id == target_user_id => active_device_id.clone(),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Debug for SessionSlot {
@@ -252,7 +280,7 @@ impl fmt::Debug for SessionSlot {
 
 /// Shared Rust-side application state managed by Tauri (`Arc<DesktopAppState>`).
 ///
-/// Owns all cryptographic key lifetimes, session tokens, capability pinning,
+/// Owns all cryptographic key lifetimes, RAM-only session tokens, capability pinning,
 /// and active in-memory document sessions strictly on the Rust side of IPC.
 pub struct DesktopAppState {
     config: DesktopRuntimeConfig,
@@ -268,8 +296,8 @@ pub struct DesktopAppState {
 
 impl fmt::Debug for DesktopAppState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let doc_count = lock_unpoisoned(&self.active_documents).len();
         let session_dbg = format!("{:?}", *lock_unpoisoned(&self.session));
+        let doc_count = lock_unpoisoned(&self.active_documents).len();
         f.debug_struct("DesktopAppState")
             .field("server_url", &self.config.server_url)
             .field("csp_enforced", &self.csp_enforced)
@@ -351,13 +379,14 @@ impl DesktopAppState {
     #[must_use]
     pub fn session_state(&self) -> SessionStateDto {
         let now = self.now();
+        // Acquire `session` -> `active_documents` in canonical lock order for a consistent snapshot.
+        let slot = lock_unpoisoned(&self.session);
         let open_document_sessions: Vec<OpenDocumentSessionDto> =
             lock_unpoisoned(&self.active_documents)
                 .values()
                 .map(|doc| doc.summary.clone())
                 .collect();
 
-        let slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => SessionStateDto {
                 status: SessionLifecycleStatus::Unauthenticated,
@@ -451,7 +480,8 @@ impl DesktopAppState {
         }
     }
 
-    /// Authenticates against `veil-server` (`login`).
+    /// Authenticates against `veil-server` (`login`), keeping all issued session
+    /// tokens strictly in [`PurgeRegistry`]-managed RAM (never persisted to `session.json`).
     ///
     /// Purges the caller's password and optional inline TOTP code immediately after
     /// the HTTP exchange. When `totp_enrolled == true` and no inline `totp_code` is
@@ -491,13 +521,7 @@ impl DesktopAppState {
             }
         };
 
-        let prior_device_id = self
-            .store
-            .load_optional()
-            .ok()
-            .flatten()
-            .filter(|prev| prev.user_id == issued.user_id && prev.server_url == self.api.base_url())
-            .and_then(|prev| prev.active_device_id);
+        let active_device_id = self.discover_active_device_id(&issued.user_id);
 
         let mut local_session = LocalSession {
             version: SESSION_SCHEMA_VERSION,
@@ -514,7 +538,7 @@ impl DesktopAppState {
             step_up_token: None,
             step_up_verified_at: None,
             step_up_expires_at: None,
-            active_device_id: prior_device_id,
+            active_device_id,
         };
 
         let mut inline_totp = request.totp_code.take().map(|c| c.trimmed());
@@ -540,7 +564,6 @@ impl DesktopAppState {
                 }
             } else {
                 // Two-step desktop MFA login: keep session in PendingTotp until verify_totp succeeds.
-                let _ = self.purge_all_documents();
                 let user_id = local_session.user_id.clone();
                 let username = local_session.username.clone();
                 let session_id = local_session.session_id;
@@ -550,22 +573,27 @@ impl DesktopAppState {
                 let active_device_id = local_session.active_device_id.clone();
                 let handle = self.session_registry.register_secret(local_session);
 
-                let mut slot = lock_unpoisoned(&self.session);
-                slot.purge_handle_if_present();
-                *slot = SessionSlot::PendingTotp {
-                    handle,
-                    user_id,
-                    username,
-                    session_id,
-                    role,
-                    totp_enrolled,
-                    access_expires_at,
-                    active_device_id,
+                // Atomically transition `session` and drain any prior open documents.
+                let drained = {
+                    let mut slot = lock_unpoisoned(&self.session);
+                    slot.purge_handle_if_present();
+                    *slot = SessionSlot::PendingTotp {
+                        handle,
+                        user_id: user_id.clone(),
+                        username,
+                        session_id,
+                        role,
+                        totp_enrolled,
+                        access_expires_at,
+                        active_device_id,
+                    };
+                    let mut docs = lock_unpoisoned(&self.active_documents);
+                    drain_active_documents_locked(&mut docs)
                 };
-                drop(slot);
+                let _ = purge_drained_documents(drained);
 
                 tracing::info!(
-                    user_id = %self.session_state().user_id.as_deref().unwrap_or(""),
+                    user_id = %user_id,
                     "login password verified; awaiting TOTP MFA verification"
                 );
                 return Ok(self.session_state());
@@ -574,14 +602,7 @@ impl DesktopAppState {
             unused_code.purge();
         }
 
-        // Persist owner-only 0o600 session file and store handle strictly in Rust PurgeRegistry.
-        let save_res = self.store.save(&local_session);
-        if let Err(err) = save_res {
-            local_session.purge();
-            return Err(err.into());
-        }
-
-        let _ = self.purge_all_documents();
+        // Keep desktop session tokens strictly in PurgeRegistry-managed RAM (never written to disk).
         let totp_verified = local_session.step_up_token.is_some();
         let user_id = local_session.user_id.clone();
         let username = local_session.username.clone();
@@ -593,27 +614,32 @@ impl DesktopAppState {
         let active_device_id = local_session.active_device_id.clone();
         let handle = self.session_registry.register_secret(local_session);
 
-        let mut slot = lock_unpoisoned(&self.session);
-        slot.purge_handle_if_present();
-        *slot = SessionSlot::Authenticated {
-            handle,
-            user_id: user_id.clone(),
-            username,
-            session_id,
-            role,
-            totp_enrolled,
-            totp_verified,
-            access_expires_at,
-            step_up_expires_at,
-            active_device_id,
+        // Atomically transition `session` and drain any prior open documents.
+        let drained = {
+            let mut slot = lock_unpoisoned(&self.session);
+            slot.purge_handle_if_present();
+            *slot = SessionSlot::Authenticated {
+                handle,
+                user_id: user_id.clone(),
+                username,
+                session_id,
+                role,
+                totp_enrolled,
+                totp_verified,
+                access_expires_at,
+                step_up_expires_at,
+                active_device_id,
+            };
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_active_documents_locked(&mut docs)
         };
-        drop(slot);
+        let _ = purge_drained_documents(drained);
 
         tracing::info!(
             user_id = %user_id,
             session_id = %session_id,
             totp_verified = totp_verified,
-            "desktop session authenticated"
+            "desktop session authenticated in RAM"
         );
         Ok(self.session_state())
     }
@@ -621,6 +647,10 @@ impl DesktopAppState {
     /// Verifies a live RFC 6238 TOTP code (`verify_totp`), either promoting a
     /// `PendingTotp` session to `Authenticated` or refreshing the step-up assertion
     /// of an already `Authenticated` session.
+    ///
+    /// Enforces session-continuity checking under `self.session` before committing the
+    /// refreshed in-memory handle so concurrent `lock_session`, `logout`, window close,
+    /// or exit can never resurrect revoked or locked credentials.
     #[allow(clippy::too_many_lines)]
     pub async fn verify_totp(
         &self,
@@ -687,8 +717,6 @@ impl DesktopAppState {
         });
         session_copy.purge_now();
 
-        self.store.save(&updated_session)?;
-
         let user_id = updated_session.user_id.clone();
         let username = updated_session.username.clone();
         let session_id = updated_session.session_id;
@@ -699,6 +727,8 @@ impl DesktopAppState {
         let active_device_id = updated_session.active_device_id.clone();
         let new_handle = self.session_registry.register_secret(updated_session);
 
+        // Verify session continuity under `self.session` BEFORE committing the handle
+        // (and never write tokens to disk).
         let mut slot = lock_unpoisoned(&self.session);
         let current_matches = match &*slot {
             SessionSlot::PendingTotp {
@@ -734,33 +764,38 @@ impl DesktopAppState {
         tracing::info!(
             user_id = %user_id,
             session_id = %session_id,
-            "verified TOTP step-up assertion"
+            "verified TOTP step-up assertion in RAM"
         );
         Ok(self.session_state())
     }
 
-    /// Purges all open document sessions, revokes the active server session, scrubs
-    /// in-memory tokens, and zero-overwrites + deletes `session.json` (`logout`).
+    /// Atomically clears the active session, purges all open document sessions,
+    /// revokes the active server session, and scrubs all in-memory tokens (`logout`).
     pub async fn logout(&self) -> Result<LogoutResponseDto, DesktopError> {
-        let doc_purge = self.purge_all_documents();
-
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
 
-        let token_for_revoke = {
+        // Atomically transition `session` -> `Unauthenticated` and drain `active_documents`
+        // under canonical lock order (`session` -> `active_documents`).
+        let (token_for_revoke, had_local_session, drained_docs) = {
             let mut slot = lock_unpoisoned(&self.session);
-            let extracted = match &*slot {
+            let (extracted, had_session) = match &*slot {
                 SessionSlot::PendingTotp { handle, .. }
                 | SessionSlot::Authenticated { handle, .. } => {
                     let tok = handle.with_lock(|s| s.access_token.clone());
                     handle.purge_now();
-                    Some(op_registry.register_secret(tok))
+                    (Some(op_registry.register_secret(tok)), true)
                 }
-                SessionSlot::Unauthenticated | SessionSlot::Locked { .. } => None,
+                SessionSlot::Locked { .. } => (None, true),
+                SessionSlot::Unauthenticated => (None, false),
             };
             *slot = SessionSlot::Unauthenticated;
-            extracted
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            let drained = drain_active_documents_locked(&mut docs);
+            (extracted, had_session, drained)
         };
+
+        let doc_purge = purge_drained_documents(drained_docs);
 
         let session_revoked = if let Some(tok_handle) = token_for_revoke {
             let tok = tok_handle.with_lock(|v| v.clone());
@@ -771,7 +806,6 @@ impl DesktopAppState {
                 Ok(()) => true,
                 Err(veil_cli::CliError::Server { status: 401, .. }) => false,
                 Err(err) => {
-                    let _ = self.store.clear();
                     let _ = self.session_registry.on_file_close();
                     return Err(err.into());
                 }
@@ -780,7 +814,6 @@ impl DesktopAppState {
             false
         };
 
-        let local_session_cleared = self.store.clear()?;
         let session_report = self.session_registry.on_file_close();
 
         tracing::info!(
@@ -791,7 +824,7 @@ impl DesktopAppState {
 
         Ok(LogoutResponseDto {
             session_revoked,
-            local_session_cleared,
+            local_session_cleared: had_local_session,
             purged_document_sessions: doc_purge.purged_document_sessions,
             purged_secret_targets: doc_purge.purged_secret_targets + session_report.purged_targets,
         })
@@ -801,9 +834,9 @@ impl DesktopAppState {
     /// without revoking the remote account, transitioning into `Locked` (`lock_session`).
     #[must_use]
     pub fn lock_session(&self) -> LockSessionResponseDto {
-        let doc_purge = self.purge_all_documents();
-
-        let resulting_status = {
+        // Atomically transition `session` and drain `active_documents` under canonical
+        // lock order (`session` -> `active_documents`).
+        let (resulting_status, drained_docs) = {
             let mut slot = lock_unpoisoned(&self.session);
             let next = match &*slot {
                 SessionSlot::Unauthenticated => SessionSlot::Unauthenticated,
@@ -849,14 +882,18 @@ impl DesktopAppState {
                 },
             };
             *slot = next;
-            match &*slot {
+            let status = match &*slot {
                 SessionSlot::Locked { .. } => SessionLifecycleStatus::Locked,
                 SessionSlot::Unauthenticated => SessionLifecycleStatus::Unauthenticated,
                 SessionSlot::PendingTotp { .. } => SessionLifecycleStatus::PendingTotp,
                 SessionSlot::Authenticated { .. } => SessionLifecycleStatus::Authenticated,
-            }
+            };
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            let drained = drain_active_documents_locked(&mut docs);
+            (status, drained)
         };
 
+        let doc_purge = purge_drained_documents(drained_docs);
         let file_close_report = self.session_registry.on_file_close();
         let idle_report = self.session_registry.on_idle_timeout();
 
@@ -878,6 +915,9 @@ impl DesktopAppState {
     /// offline-verifying the pinned Ed25519 manifest capability, unwrapping the WKEK
     /// into swap-pinned memory, decrypting ONLY the workspace manifest blob, and
     /// immediately scrubbing all keys & manifest buffers via `PurgeRegistry::on_file_close()`.
+    ///
+    /// Re-verifies `expected_session_id` continuity after I/O so an in-flight call
+    /// cannot return decrypted workspace metadata after `lock_session` or `logout`.
     #[allow(clippy::too_many_lines)]
     pub async fn list_workspace_entries(
         &self,
@@ -890,7 +930,8 @@ impl DesktopAppState {
         let crypto_ws_id = veil_crypto::WorkspaceId::parse(&request.workspace_id)?;
         let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
 
-        let session_handle = self.clone_authenticated_session(&op_registry)?;
+        let (session_handle, expected_session_id) =
+            self.clone_authenticated_session(&op_registry)?;
         let device_id = session_handle
             .with_lock(|session| resolve_device_id(session, request.device_id.as_deref()))?;
         let keypair_handle = self.unlock_device_keypair(
@@ -1035,6 +1076,14 @@ impl DesktopAppState {
         });
         manifest_handle.purge_now();
 
+        // Enforce session continuity after async I/O so an in-flight listing cannot leak
+        // decrypted workspace names or virtual filenames after lock, logout, or account switch.
+        if !self.is_authenticated_session(expected_session_id) {
+            return Err(DesktopError::SessionLocked(
+                "session changed, locked, or logged out while listing workspace entries".to_owned(),
+            ));
+        }
+
         tracing::info!(
             workspace_id = %output.workspace_id,
             entry_count = output.entries.len(),
@@ -1047,8 +1096,9 @@ impl DesktopAppState {
     ///
     /// Performs pinned Ed25519 capability verification, unwraps the per-file DEK into
     /// swap-pinned memory, decrypts the document strictly into [`ZeroizingPlaintext`],
-    /// immediately scrubs the device keypair and DEK, stores the active document session
-    /// inside Rust-side `PurgeRegistry` state, and returns ONLY non-secret metadata.
+    /// immediately scrubs the device keypair and DEK, verifies `expected_session_id`
+    /// continuity under `self.session` before storing the active document session inside
+    /// Rust-side `PurgeRegistry` state, and returns ONLY non-secret metadata.
     #[allow(clippy::too_many_lines)]
     pub async fn open_document_session(
         &self,
@@ -1067,7 +1117,8 @@ impl DesktopAppState {
             )));
         }
 
-        let session_handle = self.clone_authenticated_session(&op_registry)?;
+        let (session_handle, expected_session_id) =
+            self.clone_authenticated_session(&op_registry)?;
         let device_id = session_handle
             .with_lock(|session| resolve_device_id(session, request.device_id.as_deref()))?;
         let keypair_handle = self.unlock_device_keypair(
@@ -1181,17 +1232,29 @@ impl DesktopAppState {
             _plaintext_handle: plaintext_handle,
         };
 
-        // Ensure the session was not locked or logged out concurrently while decrypting.
-        {
+        // Atomically verify exact session continuity (`session_id == expected_session_id`)
+        // and insert `active_doc` in canonical lock order (`session` -> `active_documents`).
+        let inserted = {
             let slot = lock_unpoisoned(&self.session);
-            if !matches!(*slot, SessionSlot::Authenticated { .. }) {
-                let _ = active_doc.purge_and_close();
-                return Err(DesktopError::SessionLocked(
-                    "session was locked or logged out while opening document; buffers purged"
-                        .to_owned(),
-                ));
+            let matches_expected = matches!(
+                *slot,
+                SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
+            );
+            if matches_expected {
+                lock_unpoisoned(&self.active_documents).insert(document_session_id, active_doc);
+                None
+            } else {
+                Some(active_doc)
             }
-            lock_unpoisoned(&self.active_documents).insert(document_session_id, active_doc);
+        };
+
+        if let Some(rejected_doc) = inserted {
+            let _ = rejected_doc.purge_and_close();
+            drop(rejected_doc);
+            return Err(DesktopError::SessionLocked(
+                "session changed, locked, or logged out while opening document; buffers purged"
+                    .to_owned(),
+            ));
         }
 
         tracing::info!(
@@ -1254,12 +1317,15 @@ impl DesktopAppState {
     /// across all Rust-side secret handles upon application exit (`RunEvent::ExitRequested` / `Exit`).
     #[must_use]
     pub fn purge_all_for_app_exit(&self) -> PurgeSummary {
-        let doc_purge = self.purge_all_documents();
-        {
+        let drained_docs = {
             let mut slot = lock_unpoisoned(&self.session);
             slot.purge_handle_if_present();
             *slot = SessionSlot::Unauthenticated;
-        }
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_active_documents_locked(&mut docs)
+        };
+
+        let doc_purge = purge_drained_documents(drained_docs);
         let close_report = self.session_registry.on_file_close();
         let term_report = self.session_registry.on_app_termination();
 
@@ -1281,36 +1347,64 @@ impl DesktopAppState {
     // Internal Helpers
     // -----------------------------------------------------------------------
 
-    fn purge_all_documents(&self) -> PurgeSummary {
-        let drained: Vec<ActiveDocumentSession> = {
-            let mut docs = lock_unpoisoned(&self.active_documents);
-            let keys: Vec<Uuid> = docs.keys().copied().collect();
-            let mut removed = Vec::with_capacity(keys.len());
-            for id in keys {
-                if let Some(doc) = docs.remove(&id) {
-                    removed.push(doc);
-                }
-            }
-            removed
-        };
+    fn is_authenticated_session(&self, expected_session_id: Uuid) -> bool {
+        matches!(
+            *lock_unpoisoned(&self.session),
+            SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
+        )
+    }
 
-        let purged_document_sessions = drained.len();
-        let mut purged_secret_targets = 0usize;
-        for doc in drained {
-            purged_secret_targets += doc.purge_and_close();
-            drop(doc);
+    /// Discovers a non-secret `active_device_id` hint for `user_id` without ever
+    /// writing session tokens to disk:
+    /// 1. Prior in-memory session slot for the same `user_id`.
+    /// 2. Read-only inspection of any CLI `session.json` for `(user_id, server_url)`
+    ///    (immediately purged in memory after reading `active_device_id`).
+    /// 3. Unique matching encrypted keystore metadata under `<config_dir>/devices/*.keystore.json`.
+    fn discover_active_device_id(&self, user_id: &str) -> Option<String> {
+        if let Some(in_mem) = lock_unpoisoned(&self.session).active_device_for_user(user_id) {
+            return Some(in_mem);
         }
 
-        PurgeSummary {
-            purged_document_sessions,
-            purged_secret_targets,
+        if let Ok(Some(mut cli_session)) = self.store.load_optional() {
+            let matched = if cli_session.user_id == user_id
+                && cli_session.server_url.trim().trim_end_matches('/') == self.api.base_url()
+            {
+                cli_session.active_device_id.clone()
+            } else {
+                None
+            };
+            cli_session.purge();
+            if matched.is_some() {
+                return matched;
+            }
+        }
+
+        let devices_dir = self.store.devices_dir();
+        let entries = fs::read_dir(devices_dir).ok()?;
+        let mut matched_devices = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".keystore.json"))
+                && let Ok(ks) = EncryptedDeviceKeystore::load(&path)
+                && ks.user_id == user_id
+            {
+                matched_devices.push(ks.device_id);
+            }
+        }
+        if matched_devices.len() == 1 {
+            matched_devices.into_iter().next()
+        } else {
+            None
         }
     }
 
     fn clone_authenticated_session(
         &self,
         op_registry: &PurgeRegistry,
-    ) -> Result<SharedSecretHandle<LocalSession>, DesktopError> {
+    ) -> Result<(SharedSecretHandle<LocalSession>, Uuid), DesktopError> {
         let slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
@@ -1322,9 +1416,11 @@ impl DesktopAppState {
             SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
                 "desktop session is locked; re-authenticate to continue".to_owned(),
             )),
-            SessionSlot::Authenticated { handle, .. } => {
+            SessionSlot::Authenticated {
+                handle, session_id, ..
+            } => {
                 let copy = handle.with_lock(|v| v.clone());
-                Ok(op_registry.register_secret(copy))
+                Ok((op_registry.register_secret(copy), *session_id))
             }
         }
     }
@@ -1432,6 +1528,32 @@ impl DesktopAppState {
         };
         lock_unpoisoned(&self.active_documents).insert(doc_id, active);
         (doc_id, meta_handle, pt_handle)
+    }
+}
+
+fn drain_active_documents_locked(
+    docs: &mut BTreeMap<Uuid, ActiveDocumentSession>,
+) -> Vec<ActiveDocumentSession> {
+    let keys: Vec<Uuid> = docs.keys().copied().collect();
+    let mut removed = Vec::with_capacity(keys.len());
+    for id in keys {
+        if let Some(doc) = docs.remove(&id) {
+            removed.push(doc);
+        }
+    }
+    removed
+}
+
+fn purge_drained_documents(drained: Vec<ActiveDocumentSession>) -> PurgeSummary {
+    let purged_document_sessions = drained.len();
+    let mut purged_secret_targets = 0usize;
+    for doc in drained {
+        purged_secret_targets += doc.purge_and_close();
+        drop(doc);
+    }
+    PurgeSummary {
+        purged_document_sessions,
+        purged_secret_targets,
     }
 }
 

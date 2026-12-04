@@ -329,7 +329,7 @@ function renderWorkspaceCard(): HTMLElement {
 
   card.appendChild(form);
 
-  if (state.workspaceListing) {
+  if (state.session?.status === "authenticated" && state.workspaceListing) {
     const listing = state.workspaceListing;
     const header = el(
       "p",
@@ -376,10 +376,12 @@ function renderWorkspaceCard(): HTMLElement {
               render();
               return;
             }
+            const currentDeviceId = devField.input.value.trim();
+            state.lastDeviceId = currentDeviceId;
             void handleOpenDocument(
               listing.workspace_id,
               resId,
-              state.lastDeviceId || undefined,
+              currentDeviceId || state.lastDeviceId || undefined,
               pass,
             );
           });
@@ -530,6 +532,8 @@ async function handleLogout(): Promise<void> {
   await runAction(async () => {
     const res = await logout();
     state.workspaceListing = null;
+    state.lastWorkspaceId = "";
+    state.lastDeviceId = "";
     await refreshSnapshot();
     setBanner(
       `Logged out (revoked=${String(res.session_revoked)}). Purged ${res.purged_document_sessions} document session(s).`,
@@ -544,11 +548,19 @@ async function handleListWorkspace(
   passphrase: string,
 ): Promise<void> {
   await runAction(async () => {
+    const expectedSessionId = state.session?.session_id;
     const listing = await listWorkspaceEntries({
       workspace_id: workspaceId,
       device_id: deviceId,
       passphrase,
     });
+    if (
+      state.session?.status !== "authenticated" ||
+      state.session.session_id !== expectedSessionId
+    ) {
+      state.workspaceListing = null;
+      return;
+    }
     state.workspaceListing = listing;
     setBanner(
       `Loaded ${listing.entries.length} encrypted workspace entry(s) via verified manifest.`,
@@ -604,6 +616,8 @@ async function bootstrap(): Promise<void> {
     });
     await onSessionPurged((evt) => {
       state.workspaceListing = null;
+      state.lastWorkspaceId = "";
+      state.lastDeviceId = "";
       setBanner(
         `Memory purge complete (${evt.reason}): scrubbed ${evt.purged_secret_targets} target(s).`,
         null,

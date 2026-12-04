@@ -246,7 +246,7 @@ pub struct SessionStateDto {
 pub struct LogoutResponseDto {
     /// Whether the remote session on `veil-server` was revoked.
     pub session_revoked: bool,
-    /// Whether the local `session.json` file was overwritten and removed.
+    /// Whether active in-memory desktop session state was scrubbed.
     pub local_session_cleared: bool,
     /// Number of open Rust-side document sessions closed and zeroized.
     pub purged_document_sessions: usize,

@@ -20,8 +20,11 @@
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use axum::extract::Request;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use chrono::Utc;
 use clap::Parser as _;
 use reqwest::{Client, StatusCode};
@@ -30,6 +33,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use totp_rs::{Algorithm, Secret, TOTP};
 use veil_cli::{
     CapabilityAccessMode, Cli, CliClock, ScriptedSecretInput, SecretText, SessionStore,
@@ -57,12 +61,53 @@ struct AdminActor {
     totp_secret: String,
 }
 
+#[derive(Default)]
+struct PathGateInner {
+    paused_path: Option<String>,
+    arrived: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[derive(Clone, Default)]
+struct PathGate {
+    inner: Arc<Mutex<PathGateInner>>,
+}
+
+impl PathGate {
+    fn arm(&self, path: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut guard = self.inner.lock().unwrap();
+        guard.paused_path = Some(path.to_owned());
+        guard.arrived = Arc::clone(&arrived);
+        guard.release = Arc::clone(&release);
+        (arrived, release)
+    }
+
+    async fn maybe_pause(&self, path: &str) {
+        let handles = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.paused_path.as_deref() == Some(path) {
+                guard.paused_path = None;
+                Some((Arc::clone(&guard.arrived), Arc::clone(&guard.release)))
+            } else {
+                None
+            }
+        };
+        if let Some((arrived, release)) = handles {
+            arrived.notify_one();
+            release.notified().await;
+        }
+    }
+}
+
 struct DesktopTestHarness {
     server_url: String,
     clock: Arc<TestClock>,
     http: Client,
     sync_root: TempDir,
     work_dir: TempDir,
+    gate: PathGate,
     _server_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -96,7 +141,18 @@ impl DesktopTestHarness {
         )
         .unwrap();
 
-        let router = build_router(state);
+        let gate = PathGate::default();
+        let gate_for_mw = gate.clone();
+        let router =
+            build_router(state).layer(middleware::from_fn(move |req: Request, next: Next| {
+                let gate = gate_for_mw.clone();
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let resp: Response = next.run(req).await;
+                    gate.maybe_pause(&path).await;
+                    resp
+                }
+            }));
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .unwrap();
@@ -111,6 +167,7 @@ impl DesktopTestHarness {
             http: Client::new(),
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
+            gate,
             _server_handle: server_handle,
         }
     }
@@ -471,8 +528,24 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
         .await;
     let resource_id = enc_out["resource_id"].as_str().unwrap().to_owned();
 
-    // 2. Boot DesktopAppState for Alice and test full IPC state transitions.
-    let desktop = h.desktop_state(&alice_cfg, None, None);
+    // 2. Boot DesktopAppState in a clean desktop config dir containing ONLY Alice's
+    //    encrypted device keystore (NO session.json), proving desktop sessions stay
+    //    strictly in RAM and never persist plaintext tokens to disk.
+    let alice_desktop_cfg = h.work_dir.path().join("alice-desktop-cfg");
+    fs::create_dir_all(alice_desktop_cfg.join("devices")).unwrap();
+    fs::copy(
+        alice_cfg
+            .join("devices")
+            .join(format!("{alice_device}.keystore.json")),
+        alice_desktop_cfg
+            .join("devices")
+            .join(format!("{alice_device}.keystore.json")),
+    )
+    .unwrap();
+    let desktop_session_file = alice_desktop_cfg.join("session.json");
+    assert!(!desktop_session_file.exists());
+
+    let desktop = h.desktop_state(&alice_desktop_cfg, None, None);
 
     let status = desktop.app_status();
     assert!(status.csp_enforced);
@@ -485,7 +558,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
         SessionLifecycleStatus::Unauthenticated
     );
 
-    // Two-step login: password first -> PendingTotp.
+    // Two-step login: password first -> PendingTotp (zero session.json written).
     let pending = desktop
         .login(LoginRequest {
             email: alice_email.to_owned(),
@@ -498,6 +571,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
     assert!(pending.totp_enrolled);
     assert!(!pending.totp_verified);
     assert_eq!(pending.active_device_id.as_deref(), Some(alice_device));
+    assert!(!desktop_session_file.exists());
 
     // Protected workspace/document commands MUST fail closed while PendingTotp.
     let pending_list_err = desktop
@@ -510,7 +584,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
         .unwrap_err();
     assert!(matches!(pending_list_err, DesktopError::TotpRequired(_)));
 
-    // Complete MFA via verify_totp -> Authenticated.
+    // Complete MFA via verify_totp -> Authenticated (still zero session.json written).
     h.advance_totp_window();
     let live_code = h.generate_totp_code(&alice_totp_secret);
     let authed = desktop
@@ -522,14 +596,18 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
     assert_eq!(authed.status, SessionLifecycleStatus::Authenticated);
     assert!(authed.totp_verified);
     assert!(authed.step_up_valid);
+    assert!(
+        !desktop_session_file.exists(),
+        "veil-desktop must NEVER persist plaintext tokens to session.json"
+    );
 
-    // Grab persisted raw tokens strictly to prove they NEVER appear in any IPC response.
-    let persisted = SessionStore::new(alice_cfg.clone())
+    // Grab CLI session tokens strictly as additional sentinels alongside secrets.
+    let cli_persisted = SessionStore::new(alice_cfg.clone())
         .load_required()
         .unwrap();
-    let raw_access = persisted.access_token.expose_secret().to_owned();
-    let raw_refresh = persisted.refresh_token.expose_secret().to_owned();
-    let raw_step_up = persisted
+    let raw_access = cli_persisted.access_token.expose_secret().to_owned();
+    let raw_refresh = cli_persisted.refresh_token.expose_secret().to_owned();
+    let raw_step_up = cli_persisted
         .step_up_token
         .as_ref()
         .unwrap()
@@ -856,4 +934,204 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
         bob_desktop.session_state().status,
         SessionLifecycleStatus::Unauthenticated
     );
+}
+
+#[tokio::test]
+async fn concurrent_session_switch_and_lock_races_fail_closed() {
+    let h = DesktopTestHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cli_cfg = h.work_dir.path().join("race-alice-cli");
+    let bob_cli_cfg = h.work_dir.path().join("race-bob-cli");
+    let shared_desktop_cfg = h.work_dir.path().join("race-shared-desktop");
+    fs::create_dir_all(shared_desktop_cfg.join("devices")).unwrap();
+
+    let (alice_user_id, alice_totp) = h
+        .provision_user(
+            &alice_cli_cfg,
+            "race_alice@veil.test",
+            "RaceAlicePass!2026",
+            "dev_race_alice",
+            "RaceAliceKey!2026",
+        )
+        .await;
+    let (_bob_user_id, bob_totp) = h
+        .provision_user(
+            &bob_cli_cfg,
+            "race_bob@veil.test",
+            "RaceBobPass!2026",
+            "dev_race_bob",
+            "RaceBobKey!2026",
+        )
+        .await;
+
+    // Copy both users' encrypted device keystores into a single desktop profile directory
+    // (simulating shared workstation / account switching; zero session.json exists).
+    fs::copy(
+        alice_cli_cfg.join("devices/dev_race_alice.keystore.json"),
+        shared_desktop_cfg.join("devices/dev_race_alice.keystore.json"),
+    )
+    .unwrap();
+    fs::copy(
+        bob_cli_cfg.join("devices/dev_race_bob.keystore.json"),
+        shared_desktop_cfg.join("devices/dev_race_bob.keystore.json"),
+    )
+    .unwrap();
+
+    h.advance_totp_window();
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice_totp)]);
+    let ws_out = h
+        .run_cli(
+            &alice_cli_cfg,
+            &["workspace", "create", "--name", "Race Room", "--totp-stdin"],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
+        .await;
+
+    let input_file = h.work_dir.path().join("race_secret.pdf");
+    fs::write(&input_file, PLAINTEXT_SENTINEL).unwrap();
+
+    h.advance_totp_window();
+    let mut enc_in = ScriptedSecretInput::from_stdin_lines([
+        "RaceAliceKey!2026".to_owned(),
+        h.generate_totp_code(&alice_totp),
+    ]);
+    let enc_out = h
+        .run_cli(
+            &alice_cli_cfg,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &workspace_id,
+                "--input",
+                &input_file.display().to_string(),
+                "--virtual-path",
+                "/Race/Secret.pdf",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc_in,
+        )
+        .await;
+    let resource_id = enc_out["resource_id"].as_str().unwrap().to_owned();
+
+    let desktop = Arc::new(h.desktop_state(&shared_desktop_cfg, None, None));
+
+    // --- Race A: verify_totp in flight while lock_session runs ---
+    let pending = desktop
+        .login(LoginRequest {
+            email: "race_alice@veil.test".to_owned(),
+            password: SecretText::new("RaceAlicePass!2026"),
+            totp_code: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending.status, SessionLifecycleStatus::PendingTotp);
+
+    h.advance_totp_window();
+    let totp_code = h.generate_totp_code(&alice_totp);
+    let (arrived, release) = h.gate.arm("/v1/auth/totp/verify");
+    let desktop_a = Arc::clone(&desktop);
+    let totp_task = tokio::spawn(async move {
+        desktop_a
+            .verify_totp(VerifyTotpRequest {
+                code: SecretText::new(totp_code),
+            })
+            .await
+    });
+    arrived.notified().await;
+    let lock_res = desktop.lock_session();
+    assert_eq!(lock_res.status, SessionLifecycleStatus::Locked);
+    release.notify_one();
+
+    let totp_err = totp_task.await.unwrap().unwrap_err();
+    assert!(matches!(totp_err, DesktopError::SessionLocked(_)));
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Locked
+    );
+    assert!(!shared_desktop_cfg.join("session.json").exists());
+
+    // --- Race B: Alice starts open_document_session, then logs out & Bob logs in ---
+    h.advance_totp_window();
+    let _ = desktop
+        .login(LoginRequest {
+            email: "race_alice@veil.test".to_owned(),
+            password: SecretText::new("RaceAlicePass!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&alice_totp))),
+        })
+        .await
+        .unwrap();
+
+    let (arrived, release) = h.gate.arm("/v1/keys/envelopes/retrieve");
+    let desktop_b = Arc::clone(&desktop);
+    let ws_b = workspace_id.clone();
+    let res_b = resource_id.clone();
+    let open_task = tokio::spawn(async move {
+        desktop_b
+            .open_document_session(OpenDocumentSessionRequest {
+                workspace_id: ws_b,
+                resource_id: res_b,
+                device_id: Some("dev_race_alice".to_owned()),
+                passphrase: SecretText::new("RaceAliceKey!2026"),
+            })
+            .await
+    });
+    arrived.notified().await;
+
+    // While Alice's open_document_session is awaiting envelope retrieval, Alice logs out
+    // and Bob authenticates on the same DesktopAppState.
+    let _ = desktop.logout().await.unwrap();
+    h.advance_totp_window();
+    let bob_authed = desktop
+        .login(LoginRequest {
+            email: "race_bob@veil.test".to_owned(),
+            password: SecretText::new("RaceBobPass!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&bob_totp))),
+        })
+        .await
+        .unwrap();
+    assert_eq!(bob_authed.status, SessionLifecycleStatus::Authenticated);
+    assert_eq!(bob_authed.username.as_deref(), Some("race_bob@veil.test"));
+
+    release.notify_one();
+    let open_err = open_task.await.unwrap().unwrap_err();
+    assert!(matches!(open_err, DesktopError::SessionLocked(_)));
+    // Bob MUST see zero documents from Alice's aborted open_document_session.
+    assert_eq!(desktop.open_document_session_count(), 0);
+    assert_eq!(desktop.session_state().open_document_sessions.len(), 0);
+
+    // --- Race C: list_workspace_entries in flight while lock_session runs ---
+    h.advance_totp_window();
+    let _ = desktop
+        .login(LoginRequest {
+            email: "race_alice@veil.test".to_owned(),
+            password: SecretText::new("RaceAlicePass!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&alice_totp))),
+        })
+        .await
+        .unwrap();
+
+    let (arrived, release) = h.gate.arm("/v1/keys/envelopes/retrieve");
+    let desktop_c = Arc::clone(&desktop);
+    let ws_c = workspace_id.clone();
+    let list_task = tokio::spawn(async move {
+        desktop_c
+            .list_workspace_entries(ListWorkspaceEntriesRequest {
+                workspace_id: ws_c,
+                device_id: Some("dev_race_alice".to_owned()),
+                passphrase: SecretText::new("RaceAliceKey!2026"),
+            })
+            .await
+    });
+    arrived.notified().await;
+    let _ = desktop.lock_session();
+    release.notify_one();
+
+    let list_err = list_task.await.unwrap().unwrap_err();
+    assert!(matches!(list_err, DesktopError::SessionLocked(_)));
+    assert!(!shared_desktop_cfg.join("session.json").exists());
 }

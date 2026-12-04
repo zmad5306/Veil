@@ -10,6 +10,8 @@
 //!   `open_document_session`, `close_document_session`).
 //! - Raw private keys, WKEKs, DEKs, keystore passphrases, bearer/refresh/step-up
 //!   tokens, and decrypted document plaintexts NEVER cross IPC into `WebView` JS memory.
+//! - Enforces top-level navigation lockdown (`veil-nav-guard` plugin + window
+//!   `on_navigation`) and denies all `window.open` / popup creations (`NewWindowResponse::Deny`).
 //! - Window close (`WindowEvent::CloseRequested` / `Destroyed`), application exit
 //!   (`RunEvent::ExitRequested` / `Exit`), logout, and session-lock hooks immediately
 //!   invoke `PurgeRegistry::on_file_close()` and full session zeroization across all
@@ -24,7 +26,8 @@ pub mod state;
 
 use std::sync::Arc;
 
-use tauri::{Emitter as _, RunEvent, WindowEvent};
+use tauri::webview::NewWindowResponse;
+use tauri::{Emitter as _, RunEvent, WebviewWindowBuilder, WindowEvent};
 
 pub use crate::error::{DesktopError, IpcErrorDto};
 pub use crate::ipc::{
@@ -36,22 +39,49 @@ pub use crate::ipc::{
 };
 pub use crate::security::{
     ALLOWED_CAPABILITY_PERMISSIONS, DESKTOP_CAPABILITY_JSON, TAURI_CONFIG_JSON,
-    validate_capability_config, validate_csp_policy, validate_embedded_security_configs,
-    validate_tauri_security_config,
+    is_allowed_navigation_url, is_allowed_navigation_url_for_profile, validate_capability_config,
+    validate_csp_policy, validate_embedded_security_configs, validate_tauri_security_config,
 };
 pub use crate::state::{
     DesktopAppState, DesktopRuntimeConfig, PurgeSummary, SessionLifecycleStatus,
 };
 
 /// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, typed IPC handlers,
-/// and window-close zeroization hooks.
+/// top-level navigation + popup lockdown, and window-close zeroization hooks.
 pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError> {
     validate_embedded_security_configs()?;
 
     let window_state = Arc::clone(&state);
 
+    let nav_guard_plugin = tauri::plugin::Builder::<tauri::Wry, ()>::new("veil-nav-guard")
+        .on_navigation(|_webview, url| is_allowed_navigation_url(url))
+        .build();
+
     tauri::Builder::default()
+        .plugin(nav_guard_plugin)
         .manage(state)
+        .setup(|app| {
+            let main_cfg = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .cloned()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "missing `main` window configuration in tauri.conf.json",
+                    )
+                })?;
+
+            let _window = WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?
+                .on_navigation(is_allowed_navigation_url)
+                .on_new_window(|_url, _features| NewWindowResponse::Deny)
+                .build()?;
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             ipc::app_status,
             ipc::session_state,
