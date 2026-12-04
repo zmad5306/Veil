@@ -263,6 +263,7 @@ struct BrokerState {
     capacity: usize,
     next_sequence: u64,
     next_subscriber_id: u64,
+    active_subscribers: usize,
     closed: bool,
     buffer: VecDeque<(u64, SyncEvent)>,
     wakers: BTreeMap<u64, Waker>,
@@ -276,11 +277,18 @@ impl WorkspaceEventBroker {
                 capacity: capacity.max(1),
                 next_sequence: 1,
                 next_subscriber_id: 1,
+                active_subscribers: 0,
                 closed: false,
                 buffer: VecDeque::new(),
                 wakers: BTreeMap::new(),
             })),
         }
+    }
+
+    /// Returns `true` if at least one live [`SyncEventStream`] subscriber is attached.
+    pub(crate) fn has_subscribers(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.active_subscribers > 0
     }
 
     /// Publishes an event into the ring buffer and returns `(event, wakers)` so the caller
@@ -321,6 +329,7 @@ impl WorkspaceEventBroker {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let subscriber_id = guard.next_subscriber_id;
         guard.next_subscriber_id = guard.next_subscriber_id.saturating_add(1);
+        guard.active_subscribers = guard.active_subscribers.saturating_add(1);
         let next_cursor = guard.next_sequence;
         drop(guard);
 
@@ -398,6 +407,7 @@ impl Drop for BrokerStream {
     fn drop(&mut self) {
         let mut broker = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = broker.wakers.remove(&self.subscriber_id);
+        broker.active_subscribers = broker.active_subscribers.saturating_sub(1);
     }
 }
 

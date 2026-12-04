@@ -34,7 +34,8 @@ use reqwest::header::{
 };
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::mock::DEFAULT_EVENT_CAPACITY;
@@ -57,7 +58,10 @@ pub const MAX_S3_MULTIPART_PARTS: usize = 10_000;
 /// Default background polling interval for [`StorageBackend::watch_sync_state`] (2 seconds).
 pub const DEFAULT_S3_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Default per-request HTTP timeout for S3 API calls (60 seconds).
+/// Maximum exponential backoff interval for background sync polling after consecutive errors (60 seconds).
+pub const MAX_S3_WATCH_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Default per-request HTTP timeout for bounded S3 control/metadata calls and per-read idle stall timeout (60 seconds).
 pub const DEFAULT_S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default TCP/TLS connection timeout for S3 API calls (10 seconds).
@@ -498,6 +502,8 @@ fn sanitize_key_prefix(raw: Option<&str>) -> Result<Option<String>, StorageError
 struct WorkspaceSnapshot {
     blobs: BTreeMap<BlobId, BlobMetadata>,
     sync_state: SyncState,
+    mutation_epoch: u64,
+    consecutive_poll_errors: u32,
 }
 
 impl WorkspaceSnapshot {
@@ -505,6 +511,8 @@ impl WorkspaceSnapshot {
         Self {
             blobs: BTreeMap::new(),
             sync_state: SyncState::Synced,
+            mutation_epoch: 0,
+            consecutive_poll_errors: 0,
         }
     }
 }
@@ -517,14 +525,12 @@ struct MountedWorkspace {
 }
 
 struct WatcherDropGuard {
-    shutdown_flag: Arc<AtomicBool>,
-    shutdown_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl Drop for WatcherDropGuard {
     fn drop(&mut self) {
-        self.shutdown_flag.store(true, Ordering::Release);
-        self.shutdown_notify.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -535,8 +541,7 @@ struct S3Inner {
     client: Client,
     workspaces: RwLock<BTreeMap<WorkspaceId, Arc<MountedWorkspace>>>,
     watcher_started: AtomicBool,
-    shutdown_flag: Arc<AtomicBool>,
-    shutdown_notify: Arc<Notify>,
+    shutdown_rx: watch::Receiver<bool>,
     nudge_notify: Arc<Notify>,
 }
 
@@ -586,9 +591,13 @@ impl S3StorageBackend {
     pub fn new(config: S3StorageConfig) -> Result<Self, StorageError> {
         let (endpoint_url, sanitized_prefix) = config.validated_parts()?;
 
+        // Use per-read idle stall timeout (`read_timeout`) on the shared client so
+        // multi-GiB streaming downloads/uploads are not aborted by a fixed wall-clock cap
+        // while bytes are actively flowing; bounded control/metadata calls additionally
+        // apply `.timeout(config.request_timeout)` per request.
         let mut builder = Client::builder()
             .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
+            .read_timeout(config.request_timeout)
             .https_only(!config.allow_insecure_http)
             .redirect(reqwest::redirect::Policy::none());
 
@@ -605,8 +614,7 @@ impl S3StorageBackend {
             StorageError::BackendUnavailable(format!("failed to initialize S3 HTTP client: {err}"))
         })?;
 
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let shutdown_notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let nudge_notify = Arc::new(Notify::new());
 
         let inner = Arc::new(S3Inner {
@@ -616,17 +624,13 @@ impl S3StorageBackend {
             client,
             workspaces: RwLock::new(BTreeMap::new()),
             watcher_started: AtomicBool::new(false),
-            shutdown_flag: Arc::clone(&shutdown_flag),
-            shutdown_notify: Arc::clone(&shutdown_notify),
+            shutdown_rx,
             nudge_notify,
         });
 
         Ok(Self {
             inner,
-            _watcher_guard: Arc::new(WatcherDropGuard {
-                shutdown_flag,
-                shutdown_notify,
-            }),
+            _watcher_guard: Arc::new(WatcherDropGuard { shutdown_tx }),
         })
     }
 
@@ -661,7 +665,8 @@ impl S3StorageBackend {
         workspace_id: &WorkspaceId,
     ) -> Result<Vec<SyncEvent>, StorageError> {
         let mounted = self.inner.get_mounted(workspace_id)?;
-        Ok(reconcile_mounted_workspace(&self.inner, &mounted).await)
+        let (events, _) = reconcile_mounted_workspace(&self.inner, &mounted).await;
+        Ok(events)
     }
 
     fn ensure_watcher_started(&self) {
@@ -677,19 +682,11 @@ impl S3StorageBackend {
                 .config
                 .watch_interval
                 .max(Duration::from_millis(5));
-            let shutdown_flag = Arc::clone(&self.inner.shutdown_flag);
-            let shutdown_notify = Arc::clone(&self.inner.shutdown_notify);
+            let shutdown_rx = self.inner.shutdown_rx.clone();
             let nudge_notify = Arc::clone(&self.inner.nudge_notify);
 
             handle.spawn(async move {
-                run_s3_watch_loop(
-                    weak_inner,
-                    interval,
-                    shutdown_flag,
-                    shutdown_notify,
-                    nudge_notify,
-                )
-                .await;
+                run_s3_watch_loop(weak_inner, interval, shutdown_rx, nudge_notify).await;
             });
         }
     }
@@ -741,8 +738,6 @@ impl StorageBackend for S3StorageBackend {
                 guard.insert(workspace_id.clone(), mounted);
             }
 
-            self.ensure_watcher_started();
-            self.inner.nudge_notify.notify_one();
             Ok(())
         })
     }
@@ -802,7 +797,7 @@ impl StorageBackend for S3StorageBackend {
 
             let resp = self
                 .inner
-                .send_signed(Method::GET, Some(&key), &[], &[], Bytes::new())
+                .send_signed_transfer(Method::GET, Some(&key), &[], &[], Bytes::new())
                 .await?;
 
             let status = resp.status();
@@ -888,7 +883,7 @@ impl StorageBackend for S3StorageBackend {
 
             let resp = self
                 .inner
-                .send_signed(
+                .send_signed_control(
                     Method::DELETE,
                     Some(&key),
                     &[],
@@ -943,8 +938,10 @@ impl StorageBackend for S3StorageBackend {
     ) -> BoxFuture<'a, Result<SyncEventStream, StorageError>> {
         Box::pin(async move {
             let mounted = self.inner.get_mounted(workspace_id)?;
+            let stream = mounted.broker.subscribe();
             self.ensure_watcher_started();
-            Ok(mounted.broker.subscribe())
+            self.inner.nudge_notify.notify_one();
+            Ok(stream)
         })
     }
 }
@@ -991,7 +988,7 @@ impl S3Inner {
     ) -> Result<BlobMetadata, StorageError> {
         let key = self.object_key(address);
         let resp = self
-            .send_signed(Method::HEAD, Some(&key), &[], &[], Bytes::new())
+            .send_signed_control(Method::HEAD, Some(&key), &[], &[], Bytes::new())
             .await?;
 
         let status = resp.status();
@@ -1041,7 +1038,7 @@ impl S3Inner {
             }
 
             let resp = self
-                .send_signed(Method::GET, None, &query, &[], Bytes::new())
+                .send_signed_control(Method::GET, None, &query, &[], Bytes::new())
                 .await?;
             let status = resp.status();
             let body = resp.text().await.map_err(|err| {
@@ -1152,7 +1149,7 @@ impl S3Inner {
         append_write_condition_headers(&mut headers, condition);
 
         let resp = self
-            .send_signed(Method::PUT, Some(&key), &[], &headers, Bytes::from(payload))
+            .send_signed_transfer(Method::PUT, Some(&key), &[], &headers, Bytes::from(payload))
             .await?;
         let status = resp.status();
 
@@ -1186,15 +1183,12 @@ impl S3Inner {
             return Ok(meta);
         }
 
-        if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::CONFLICT {
+        let body = resp.text().await.unwrap_or_default();
+        if is_conditional_put_conflict(status, &body, condition) {
             return Err(self.handle_put_conflict(mounted, address, condition).await);
         }
 
-        Err(map_s3_error_response(
-            status,
-            &resp.text().await.unwrap_or_default(),
-            Some(address),
-        ))
+        Err(map_s3_error_response(status, &body, Some(address)))
     }
 
     async fn put_multipart_streaming(
@@ -1395,7 +1389,7 @@ impl S3Inner {
     ) -> Result<String, StorageError> {
         let headers = vec![(CONTENT_TYPE, BLOB_CONTENT_TYPE.to_owned())];
         let resp = self
-            .send_signed(
+            .send_signed_control(
                 Method::POST,
                 Some(key),
                 &[("uploads", "")],
@@ -1438,7 +1432,7 @@ impl S3Inner {
         ];
 
         let resp = self
-            .send_signed(Method::PUT, Some(key), &query, &[], payload)
+            .send_signed_transfer(Method::PUT, Some(key), &query, &[], payload)
             .await?;
         let status = resp.status();
 
@@ -1477,7 +1471,7 @@ impl S3Inner {
         append_write_condition_headers(&mut headers, condition);
 
         let resp = self
-            .send_signed(
+            .send_signed_control(
                 Method::POST,
                 Some(key),
                 &[("uploadId", upload_id)],
@@ -1497,7 +1491,7 @@ impl S3Inner {
             ))
         })?;
 
-        if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::CONFLICT {
+        if is_conditional_put_conflict(status, &body, condition) {
             return Err(StorageError::Conflict {
                 workspace_id: address.workspace_id.as_str().to_owned(),
                 blob_id: address.blob_id.as_str().to_owned(),
@@ -1518,7 +1512,7 @@ impl S3Inner {
         if body.contains("<Error>") || body.contains("<Error ") {
             let code = extract_xml_tag(&body, "Code").unwrap_or_else(|| "InternalError".to_owned());
             let msg = extract_xml_tag(&body, "Message").unwrap_or_default();
-            if code == "PreconditionFailed" || code == "ConditionalRequestConflict" {
+            if is_conditional_put_error_code(&code, condition) {
                 return Err(StorageError::Conflict {
                     workspace_id: address.workspace_id.as_str().to_owned(),
                     blob_id: address.blob_id.as_str().to_owned(),
@@ -1546,7 +1540,7 @@ impl S3Inner {
 
     async fn abort_multipart_upload(&self, key: &str, upload_id: &str) {
         let res = self
-            .send_signed(
+            .send_signed_control(
                 Method::DELETE,
                 Some(key),
                 &[("uploadId", upload_id)],
@@ -1589,13 +1583,48 @@ impl S3Inner {
         }
     }
 
-    async fn send_signed(
+    /// Sends a bounded control/metadata S3 request enforcing a per-request total timeout.
+    async fn send_signed_control(
         &self,
         method: Method,
         object_key: Option<&str>,
         query_params: &[(&str, &str)],
         extra_headers: &[(HeaderName, String)],
         body: Bytes,
+    ) -> Result<Response, StorageError> {
+        self.send_signed_inner(
+            method,
+            object_key,
+            query_params,
+            extra_headers,
+            body,
+            Some(self.config.request_timeout),
+        )
+        .await
+    }
+
+    /// Sends a data-transfer S3 request (streaming GET / object PUT / part PUT) relying
+    /// on the client's `connect_timeout` and per-read `read_timeout` rather than a total wall-clock cap.
+    async fn send_signed_transfer(
+        &self,
+        method: Method,
+        object_key: Option<&str>,
+        query_params: &[(&str, &str)],
+        extra_headers: &[(HeaderName, String)],
+        body: Bytes,
+    ) -> Result<Response, StorageError> {
+        self.send_signed_inner(method, object_key, query_params, extra_headers, body, None)
+            .await
+    }
+
+    async fn send_signed_inner(
+        &self,
+        method: Method,
+        object_key: Option<&str>,
+        query_params: &[(&str, &str)],
+        extra_headers: &[(HeaderName, String)],
+        body: Bytes,
+        total_timeout: Option<Duration>,
     ) -> Result<Response, StorageError> {
         let target = build_s3_request_target(
             &self.endpoint_url,
@@ -1625,6 +1654,9 @@ impl S3Inner {
         )?;
 
         let mut req = self.client.request(method, &target.full_url);
+        if let Some(timeout) = total_timeout {
+            req = req.timeout(timeout);
+        }
         for (name, value) in signed.headers {
             req = req.header(name, value);
         }
@@ -1755,45 +1787,122 @@ impl AsyncByteStream for S3ResponseStream {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileStatus {
+    Ok,
+    Error { consecutive_errors: u32 },
+    StaleEpoch,
+    Unmounted,
+}
+
+fn compute_watch_backoff(base_interval: Duration, consecutive_errors: u32) -> Duration {
+    if consecutive_errors == 0 {
+        return base_interval;
+    }
+    let shift = consecutive_errors.min(5);
+    let factor = 1_u32 << shift;
+    let cap = MAX_S3_WATCH_BACKOFF.max(base_interval);
+    base_interval.saturating_mul(factor).min(cap)
+}
+
 async fn run_s3_watch_loop(
     weak_inner: Weak<S3Inner>,
     interval: Duration,
-    shutdown_flag: Arc<AtomicBool>,
-    shutdown_notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
     nudge_notify: Arc<Notify>,
 ) {
+    let mut next_poll_at: BTreeMap<WorkspaceId, Instant> = BTreeMap::new();
+
     loop {
-        if shutdown_flag.load(Ordering::Acquire) {
+        if *shutdown_rx.borrow_and_update() {
             return;
         }
         let Some(inner) = weak_inner.upgrade() else {
             return;
         };
 
-        let mounted_list: Vec<Arc<MountedWorkspace>> = inner
+        let subscribed_workspaces: Vec<Arc<MountedWorkspace>> = inner
             .workspaces
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
+            .filter(|ws| ws.broker.has_subscribers())
             .cloned()
             .collect();
 
-        for mounted in mounted_list {
-            if shutdown_flag.load(Ordering::Acquire) {
+        // Prune schedules for workspaces that were unmounted or lost all subscribers.
+        next_poll_at.retain(|ws_id, _| {
+            subscribed_workspaces
+                .iter()
+                .any(|ws| &ws.workspace_id == ws_id)
+        });
+
+        if subscribed_workspaces.is_empty() {
+            drop(inner);
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                () = nudge_notify.notified() => {}
+            }
+            continue;
+        }
+
+        let now = Instant::now();
+        let mut due_workspaces = Vec::new();
+        for mounted in &subscribed_workspaces {
+            let due = *next_poll_at
+                .entry(mounted.workspace_id.clone())
+                .or_insert_with(|| now + interval);
+            if now >= due {
+                due_workspaces.push(Arc::clone(mounted));
+            }
+        }
+
+        for mounted in due_workspaces {
+            if *shutdown_rx.borrow_and_update() {
                 return;
             }
-            let _ = reconcile_mounted_workspace(&inner, &mounted).await;
+            let (_, status) = reconcile_mounted_workspace(&inner, &mounted).await;
+            let finished = Instant::now();
+            match status {
+                ReconcileStatus::Ok => {
+                    next_poll_at.insert(mounted.workspace_id.clone(), finished + interval);
+                }
+                ReconcileStatus::Error { consecutive_errors } => {
+                    let backoff = compute_watch_backoff(interval, consecutive_errors);
+                    next_poll_at.insert(mounted.workspace_id.clone(), finished + backoff);
+                }
+                ReconcileStatus::StaleEpoch => {
+                    // Schedule a prompt follow-up pass after discarding a stale listing.
+                    let retry_delay = interval.min(Duration::from_millis(10));
+                    next_poll_at.insert(mounted.workspace_id.clone(), finished + retry_delay);
+                }
+                ReconcileStatus::Unmounted => {
+                    next_poll_at.remove(&mounted.workspace_id);
+                }
+            }
         }
         drop(inner);
 
-        if shutdown_flag.load(Ordering::Acquire) {
+        if *shutdown_rx.borrow_and_update() {
             return;
         }
 
+        let Some(earliest_due) = next_poll_at.values().copied().min() else {
+            continue;
+        };
+
         tokio::select! {
-            () = shutdown_notify.notified() => return,
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+            }
             () = nudge_notify.notified() => {}
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep_until(earliest_due) => {}
         }
     }
 }
@@ -1801,92 +1910,135 @@ async fn run_s3_watch_loop(
 async fn reconcile_mounted_workspace(
     inner: &S3Inner,
     mounted: &Arc<MountedWorkspace>,
-) -> Vec<SyncEvent> {
+) -> (Vec<SyncEvent>, ReconcileStatus) {
+    if !inner.is_current_mount(&mounted.workspace_id, mounted) {
+        return (Vec::new(), ReconcileStatus::Unmounted);
+    }
+
+    let start_epoch = mounted
+        .snapshot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mutation_epoch;
+
     let list_res = inner.list_workspace_remote(&mounted.workspace_id).await;
+
+    if !inner.is_current_mount(&mounted.workspace_id, mounted) {
+        return (Vec::new(), ReconcileStatus::Unmounted);
+    }
+
     let ts = now_epoch_ms();
     let mut emitted = Vec::new();
     let mut wakers: Vec<Waker> = Vec::new();
 
-    {
+    let status = {
         let mut snap = mounted
             .snapshot
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        match list_res {
-            Err(err) => {
-                let next_state = match &err {
-                    StorageError::Offline(_) => SyncState::Offline,
-                    other => SyncState::Error(other.to_string()),
-                };
-                if snap.sync_state != next_state {
-                    snap.sync_state = next_state.clone();
-                    let (evt, w) = mounted
-                        .broker
-                        .publish_locked(None, next_state, None, None, ts);
-                    emitted.push(evt);
-                    wakers.extend(w);
-                }
-            }
-            Ok(remote_list) => {
-                if snap.sync_state != SyncState::Synced {
-                    snap.sync_state = SyncState::Synced;
-                    let (evt, w) =
-                        mounted
-                            .broker
-                            .publish_locked(None, SyncState::Synced, None, None, ts);
-                    emitted.push(evt);
-                    wakers.extend(w);
-                }
-
-                let mut next_blobs: BTreeMap<BlobId, BlobMetadata> = BTreeMap::new();
-                for meta in remote_list {
-                    let changed = match snap.blobs.get(&meta.id) {
-                        None => true,
-                        Some(prev) => {
-                            prev.version != meta.version || prev.size_bytes != meta.size_bytes
-                        }
-                    };
-                    if changed {
-                        let (evt, w) = mounted.broker.publish_locked(
-                            Some(meta.id.clone()),
-                            SyncState::Synced,
-                            Some(meta.version.clone()),
-                            None,
-                            ts,
-                        );
-                        emitted.push(evt);
-                        wakers.extend(w);
-                    }
-                    next_blobs.insert(meta.id.clone(), meta);
-                }
-
-                for old_id in snap.blobs.keys() {
-                    if !next_blobs.contains_key(old_id) {
-                        let (evt, w) = mounted.broker.publish_locked(
-                            Some(old_id.clone()),
-                            SyncState::Synced,
-                            None,
-                            None,
-                            ts,
-                        );
-                        emitted.push(evt);
-                        wakers.extend(w);
-                    }
-                }
-
-                snap.blobs = next_blobs;
-            }
+        if !inner.is_current_mount(&mounted.workspace_id, mounted) {
+            return (Vec::new(), ReconcileStatus::Unmounted);
         }
-    }
+        if snap.mutation_epoch != start_epoch {
+            drop(snap);
+            if mounted.broker.has_subscribers() {
+                inner.nudge_notify.notify_one();
+            }
+            return (Vec::new(), ReconcileStatus::StaleEpoch);
+        }
+
+        apply_reconcile_result(mounted, &mut snap, list_res, ts, &mut emitted, &mut wakers)
+    };
 
     wake_all(wakers);
-    emitted
+    (emitted, status)
+}
+
+fn apply_reconcile_result(
+    mounted: &MountedWorkspace,
+    snap: &mut WorkspaceSnapshot,
+    list_res: Result<Vec<BlobMetadata>, StorageError>,
+    ts: u64,
+    emitted: &mut Vec<SyncEvent>,
+    wakers: &mut Vec<Waker>,
+) -> ReconcileStatus {
+    match list_res {
+        Err(err) => {
+            snap.consecutive_poll_errors = snap.consecutive_poll_errors.saturating_add(1);
+            let next_state = match &err {
+                StorageError::Offline(_) => SyncState::Offline,
+                other => SyncState::Error(other.to_string()),
+            };
+            if snap.sync_state != next_state {
+                snap.sync_state = next_state.clone();
+                let (evt, w) = mounted
+                    .broker
+                    .publish_locked(None, next_state, None, None, ts);
+                emitted.push(evt);
+                wakers.extend(w);
+            }
+            ReconcileStatus::Error {
+                consecutive_errors: snap.consecutive_poll_errors,
+            }
+        }
+        Ok(remote_list) => {
+            snap.consecutive_poll_errors = 0;
+            if snap.sync_state != SyncState::Synced {
+                snap.sync_state = SyncState::Synced;
+                let (evt, w) =
+                    mounted
+                        .broker
+                        .publish_locked(None, SyncState::Synced, None, None, ts);
+                emitted.push(evt);
+                wakers.extend(w);
+            }
+
+            let mut next_blobs: BTreeMap<BlobId, BlobMetadata> = BTreeMap::new();
+            for meta in remote_list {
+                let changed = match snap.blobs.get(&meta.id) {
+                    None => true,
+                    Some(prev) => {
+                        prev.version != meta.version || prev.size_bytes != meta.size_bytes
+                    }
+                };
+                if changed {
+                    let (evt, w) = mounted.broker.publish_locked(
+                        Some(meta.id.clone()),
+                        SyncState::Synced,
+                        Some(meta.version.clone()),
+                        None,
+                        ts,
+                    );
+                    emitted.push(evt);
+                    wakers.extend(w);
+                }
+                next_blobs.insert(meta.id.clone(), meta);
+            }
+
+            for old_id in snap.blobs.keys() {
+                if !next_blobs.contains_key(old_id) {
+                    let (evt, w) = mounted.broker.publish_locked(
+                        Some(old_id.clone()),
+                        SyncState::Synced,
+                        None,
+                        None,
+                        ts,
+                    );
+                    emitted.push(evt);
+                    wakers.extend(w);
+                }
+            }
+
+            snap.blobs = next_blobs;
+            ReconcileStatus::Ok
+        }
+    }
 }
 
 fn record_local_put(mounted: &MountedWorkspace, meta: &BlobMetadata) {
     let ts = now_epoch_ms();
-    let (prev_version, wakers) = {
+    let wakers = {
         let mut snap = mounted
             .snapshot
             .lock()
@@ -1894,11 +2046,13 @@ fn record_local_put(mounted: &MountedWorkspace, meta: &BlobMetadata) {
         let prev = snap.blobs.get(&meta.id).map(|m| m.version.clone());
         snap.blobs.insert(meta.id.clone(), meta.clone());
         snap.sync_state = SyncState::Synced;
+        snap.mutation_epoch = snap.mutation_epoch.wrapping_add(1);
+        snap.consecutive_poll_errors = 0;
 
         let (_, mut w1) = mounted.broker.publish_locked(
             Some(meta.id.clone()),
             SyncState::Syncing,
-            prev.clone(),
+            prev,
             None,
             ts,
         );
@@ -1910,9 +2064,8 @@ fn record_local_put(mounted: &MountedWorkspace, meta: &BlobMetadata) {
             now_epoch_ms(),
         );
         w1.extend(w2);
-        (prev, w1)
+        w1
     };
-    let _ = prev_version;
     wake_all(wakers);
 }
 
@@ -1929,6 +2082,8 @@ fn record_local_delete(
             .unwrap_or_else(PoisonError::into_inner);
         let _ = snap.blobs.remove(blob_id);
         snap.sync_state = SyncState::Synced;
+        snap.mutation_epoch = snap.mutation_epoch.wrapping_add(1);
+        snap.consecutive_poll_errors = 0;
 
         let (_, mut w1) = mounted.broker.publish_locked(
             Some(blob_id.clone()),
@@ -2061,6 +2216,30 @@ fn map_reqwest_transport_error(err: &reqwest::Error) -> StorageError {
     }
 }
 
+fn is_conditional_put_error_code(code: &str, condition: &WriteCondition) -> bool {
+    matches!(code, "PreconditionFailed" | "ConditionalRequestConflict")
+        || (matches!(condition, WriteCondition::IfMatch(_))
+            && matches!(code, "NoSuchKey" | "NotFound"))
+}
+
+fn is_conditional_put_conflict(status: StatusCode, body: &str, condition: &WriteCondition) -> bool {
+    if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::CONFLICT {
+        return true;
+    }
+    let code = extract_xml_tag(body, "Code");
+    if let Some(ref c) = code
+        && is_conditional_put_error_code(c, condition)
+    {
+        return true;
+    }
+    // Per AWS S3 Conditional Writes specification, PutObject / CompleteMultipartUpload
+    // with `If-Match` returns HTTP 404 (`NoSuchKey`) when the target object does not exist.
+    // Exclude non-key 404s such as `NoSuchBucket` or `NoSuchUpload`.
+    status == StatusCode::NOT_FOUND
+        && matches!(condition, WriteCondition::IfMatch(_))
+        && code.is_none()
+}
+
 fn map_s3_error_response(
     status: StatusCode,
     body: &str,
@@ -2069,31 +2248,29 @@ fn map_s3_error_response(
     let code = extract_xml_tag(body, "Code");
     let message = extract_xml_tag(body, "Message");
 
-    if status == StatusCode::NOT_FOUND
-        || code.as_deref() == Some("NoSuchKey")
-        || code.as_deref() == Some("NotFound")
-    {
-        if let Some(addr) = address {
-            return StorageError::NotFound {
-                workspace_id: addr.workspace_id.as_str().to_owned(),
-                blob_id: addr.blob_id.as_str().to_owned(),
-            };
-        }
+    let is_object_not_found = matches!(code.as_deref(), Some("NoSuchKey" | "NotFound"))
+        || (status == StatusCode::NOT_FOUND && code.is_none());
+    if is_object_not_found && let Some(addr) = address {
+        return StorageError::NotFound {
+            workspace_id: addr.workspace_id.as_str().to_owned(),
+            blob_id: addr.blob_id.as_str().to_owned(),
+        };
     }
 
-    if status == StatusCode::PRECONDITION_FAILED
+    if (status == StatusCode::PRECONDITION_FAILED
         || status == StatusCode::CONFLICT
-        || code.as_deref() == Some("PreconditionFailed")
-        || code.as_deref() == Some("ConditionalRequestConflict")
+        || matches!(
+            code.as_deref(),
+            Some("PreconditionFailed" | "ConditionalRequestConflict")
+        ))
+        && let Some(addr) = address
     {
-        if let Some(addr) = address {
-            return StorageError::Conflict {
-                workspace_id: addr.workspace_id.as_str().to_owned(),
-                blob_id: addr.blob_id.as_str().to_owned(),
-                expected: None,
-                actual: None,
-            };
-        }
+        return StorageError::Conflict {
+            workspace_id: addr.workspace_id.as_str().to_owned(),
+            blob_id: addr.blob_id.as_str().to_owned(),
+            expected: None,
+            actual: None,
+        };
     }
 
     let detail = match (code, message) {
@@ -2142,12 +2319,15 @@ fn build_s3_request_target(
     };
     let host_header = format!("{effective_host}{port_suffix}");
 
+    // `endpoint_url.path()` is already percent-encoded by `url::Url::parse`; decode each
+    // segment once before re-encoding per SigV4 RFC 3986 rules to avoid double-encoding `%`.
     let base_path = endpoint_url.path().trim_end_matches('/');
     let mut path_segments: Vec<String> = Vec::new();
     if !base_path.is_empty() {
         for seg in base_path.trim_start_matches('/').split('/') {
             if !seg.is_empty() {
-                path_segments.push(sigv4_uri_encode(seg, true));
+                let decoded = percent_decode_bytes(seg);
+                path_segments.push(sigv4_uri_encode_bytes(&decoded, true));
             }
         }
     }
@@ -2280,18 +2460,16 @@ fn sign_sigv4_request(
         to_header_value(&amz_date, "x-amz-date")?,
     ));
     if let Some(session_token) = credentials.session_token() {
-        out_headers.push((
-            HeaderName::from_static("x-amz-security-token"),
-            to_header_value(session_token.expose_secret(), "x-amz-security-token")?,
-        ));
+        let mut token_val = to_header_value(session_token.expose_secret(), "x-amz-security-token")?;
+        token_val.set_sensitive(true);
+        out_headers.push((HeaderName::from_static("x-amz-security-token"), token_val));
     }
     for (name, value) in extra_headers {
         out_headers.push((name.clone(), to_header_value(value, name.as_str())?));
     }
-    out_headers.push((
-        reqwest::header::AUTHORIZATION,
-        to_header_value(&authorization, "authorization")?,
-    ));
+    let mut auth_val = to_header_value(&authorization, "authorization")?;
+    auth_val.set_sensitive(true);
+    out_headers.push((reqwest::header::AUTHORIZATION, auth_val));
 
     Ok(SignedHeadersOutput {
         headers: out_headers,
@@ -2369,11 +2547,32 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
     out
 }
 
-/// AWS `SigV4` RFC 3986 URI percent-encoding.
-fn sigv4_uri_encode(input: &str, encode_slash: bool) -> String {
+/// Decodes `%XX` percent-encoded sequences once into raw bytes.
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = core::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// AWS `SigV4` RFC 3986 URI percent-encoding over raw bytes.
+fn sigv4_uri_encode_bytes(input: &[u8], encode_slash: bool) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(input.len());
-    for byte in input.bytes() {
+    for &byte in input {
         let is_unreserved = byte.is_ascii_alphanumeric()
             || byte == b'-'
             || byte == b'_'
@@ -2389,6 +2588,11 @@ fn sigv4_uri_encode(input: &str, encode_slash: bool) -> String {
         }
     }
     encoded
+}
+
+/// AWS `SigV4` RFC 3986 URI percent-encoding.
+fn sigv4_uri_encode(input: &str, encode_slash: bool) -> String {
+    sigv4_uri_encode_bytes(input.as_bytes(), encode_slash)
 }
 
 fn build_complete_multipart_xml(parts: &[(u32, String)]) -> String {
@@ -2866,5 +3070,129 @@ mod tests {
         let err_xml = "<Error><Code>InternalError</Code><Message>disk full</Message></Error>";
         let err = parse_list_objects_v2_xml(err_xml).unwrap_err();
         assert!(err.to_string().contains("InternalError"));
+    }
+
+    #[test]
+    fn error_mapping_distinguishes_no_such_key_from_no_such_bucket_and_no_such_upload() {
+        let addr = BlobAddress::new(
+            WorkspaceId::new("ws_err").unwrap(),
+            BlobId::new("blob_err").unwrap(),
+        );
+
+        let no_such_key = map_s3_error_response(
+            StatusCode::NOT_FOUND,
+            "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>",
+            Some(&addr),
+        );
+        assert!(no_such_key.is_not_found());
+
+        let bare_404 = map_s3_error_response(StatusCode::NOT_FOUND, "", Some(&addr));
+        assert!(bare_404.is_not_found());
+
+        let no_such_bucket = map_s3_error_response(
+            StatusCode::NOT_FOUND,
+            "<Error><Code>NoSuchBucket</Code><Message>bucket gone</Message></Error>",
+            Some(&addr),
+        );
+        assert!(!no_such_bucket.is_not_found());
+        assert!(
+            matches!(no_such_bucket, StorageError::BackendUnavailable(ref m) if m.contains("NoSuchBucket"))
+        );
+
+        let no_such_upload = map_s3_error_response(
+            StatusCode::NOT_FOUND,
+            "<Error><Code>NoSuchUpload</Code><Message>upload expired</Message></Error>",
+            Some(&addr),
+        );
+        assert!(!no_such_upload.is_not_found());
+        assert!(
+            matches!(no_such_upload, StorageError::BackendUnavailable(ref m) if m.contains("NoSuchUpload"))
+        );
+
+        // Conditional PUT `IfMatch` treats 404 NoSuchKey as conflict, but NOT 404 NoSuchBucket.
+        let if_match = WriteCondition::if_match(VersionToken::new("etag1").unwrap());
+        assert!(is_conditional_put_conflict(
+            StatusCode::NOT_FOUND,
+            "<Error><Code>NoSuchKey</Code></Error>",
+            &if_match
+        ));
+        assert!(!is_conditional_put_conflict(
+            StatusCode::NOT_FOUND,
+            "<Error><Code>NoSuchBucket</Code></Error>",
+            &if_match
+        ));
+        assert!(!is_conditional_put_conflict(
+            StatusCode::NOT_FOUND,
+            "<Error><Code>NoSuchKey</Code></Error>",
+            &WriteCondition::any()
+        ));
+    }
+
+    #[test]
+    fn sigv4_marks_authorization_and_session_token_headers_sensitive() {
+        let secret_token = "FwoGZXIvYXdz_secret_sts_token_value";
+        let creds = test_creds().with_session_token(secret_token);
+        let ts = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+        let signed = sign_sigv4_request(
+            &Method::GET,
+            "/veil-bucket/ws_1/blob_1",
+            "",
+            "127.0.0.1:9000",
+            EMPTY_SHA256_HEX,
+            &[],
+            &creds,
+            "us-east-1",
+            ts,
+        )
+        .unwrap();
+
+        let mut map = HeaderMap::new();
+        for (name, value) in signed.headers {
+            if name == reqwest::header::AUTHORIZATION || name.as_str() == "x-amz-security-token" {
+                assert!(
+                    value.is_sensitive(),
+                    "header `{name}` must be marked sensitive"
+                );
+            }
+            map.insert(name, value);
+        }
+
+        let dbg = format!("{map:?}");
+        assert!(dbg.contains("Sensitive"));
+        assert!(!dbg.contains(secret_token));
+        assert!(!dbg.contains("Signature="));
+    }
+
+    #[test]
+    fn endpoint_base_path_is_not_double_percent_encoded() {
+        let endpoint = Url::parse("https://minio.example.com/s3%20v1/gateway").unwrap();
+        let target =
+            build_s3_request_target(&endpoint, "veil-bucket", true, Some("ws_1/blob_1"), &[])
+                .unwrap();
+        assert_eq!(
+            target.canonical_uri,
+            "/s3%20v1/gateway/veil-bucket/ws_1/blob_1"
+        );
+        assert_eq!(
+            target.full_url,
+            "https://minio.example.com/s3%20v1/gateway/veil-bucket/ws_1/blob_1"
+        );
+        assert!(!target.canonical_uri.contains("%2520"));
+    }
+
+    #[test]
+    fn watch_backoff_grows_exponentially_and_caps_cleanly() {
+        let base = Duration::from_secs(2);
+        assert_eq!(compute_watch_backoff(base, 0), Duration::from_secs(2));
+        assert_eq!(compute_watch_backoff(base, 1), Duration::from_secs(4));
+        assert_eq!(compute_watch_backoff(base, 2), Duration::from_secs(8));
+        assert_eq!(compute_watch_backoff(base, 3), Duration::from_secs(16));
+        assert_eq!(compute_watch_backoff(base, 4), Duration::from_secs(32));
+        assert_eq!(compute_watch_backoff(base, 5), MAX_S3_WATCH_BACKOFF);
+        assert_eq!(compute_watch_backoff(base, 100), MAX_S3_WATCH_BACKOFF);
+
+        // Large base intervals > MAX_S3_WATCH_BACKOFF never shrink below base.
+        let large_base = Duration::from_secs(120);
+        assert_eq!(compute_watch_backoff(large_base, 3), large_base);
     }
 }

@@ -33,7 +33,9 @@ use axum::http::header::{
 use axum::http::response::Builder as ResponseBuilder;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::Response;
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures_util::stream;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -86,10 +88,15 @@ struct MockS3State {
     requests: Vec<RecordedRequest>,
     list_page_size: usize,
     conflict_status: StatusCode,
+    aws_404_on_if_match_missing: bool,
     fail_upload_part_number: Option<u32>,
     force_status: Option<StatusCode>,
     mutate_key_on_next_delete: Option<String>,
     insert_key_on_next_complete: Option<String>,
+    delete_key_on_next_complete: Option<String>,
+    stream_get_slow_chunks: Option<(usize, Duration)>,
+    delay_next_head: Option<Duration>,
+    next_list_barrier: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 #[derive(Clone)]
@@ -122,10 +129,15 @@ impl MockS3Handle {
             requests: Vec::new(),
             list_page_size: 1_000,
             conflict_status: StatusCode::PRECONDITION_FAILED,
+            aws_404_on_if_match_missing: false,
             fail_upload_part_number: None,
             force_status: None,
             mutate_key_on_next_delete: None,
             insert_key_on_next_complete: None,
+            delete_key_on_next_complete: None,
+            stream_get_slow_chunks: None,
+            delay_next_head: None,
+            next_list_barrier: None,
         }));
         let sigv4_verified_count = Arc::new(AtomicUsize::new(0));
 
@@ -199,6 +211,13 @@ impl MockS3Handle {
             .conflict_status = status;
     }
 
+    fn set_aws_404_on_if_match_missing(&self, enabled: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .aws_404_on_if_match_missing = enabled;
+    }
+
     fn set_fail_upload_part_number(&self, part_number: Option<u32>) {
         self.state
             .lock()
@@ -225,6 +244,37 @@ impl MockS3Handle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert_key_on_next_complete = Some(key.to_owned());
+    }
+
+    fn arm_delete_on_next_complete(&self, key: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delete_key_on_next_complete = Some(key.to_owned());
+    }
+
+    fn set_stream_get_slow_chunks(&self, cfg: Option<(usize, Duration)>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stream_get_slow_chunks = cfg;
+    }
+
+    fn arm_delay_next_head(&self, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delay_next_head = Some(delay);
+    }
+
+    fn arm_next_list_barrier(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_list_barrier = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
     }
 
     fn active_uploads(&self) -> usize {
@@ -313,7 +363,7 @@ async fn handle_s3_request(
         }
     }
 
-    {
+    let head_delay = {
         let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.requests.push(RecordedRequest {
             method: method.as_str().to_owned(),
@@ -339,12 +389,41 @@ async fn handle_s3_request(
         ) {
             return xml_error(StatusCode::FORBIDDEN, code, msg);
         }
-    }
+
+        if method == Method::HEAD {
+            guard.delay_next_head.take()
+        } else {
+            None
+        }
+    };
     sigv4_count.fetch_add(1, Ordering::SeqCst);
 
+    if let Some(delay) = head_delay {
+        tokio::time::sleep(delay).await;
+    }
+
     let query_params = parse_query_params(&raw_query);
-    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-    dispatch_s3_operation(&mut guard, &method, &path, &query_params, &headers, &body)
+    let is_list_v2 =
+        method == Method::GET && query_params.get("list-type").map(String::as_str) == Some("2");
+
+    let (response, list_barrier) = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let resp =
+            dispatch_s3_operation(&mut guard, &method, &path, &query_params, &headers, &body);
+        let barrier = if is_list_v2 {
+            guard.next_list_barrier.take()
+        } else {
+            None
+        };
+        (resp, barrier)
+    };
+
+    if let Some((entered_tx, release_rx)) = list_barrier {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+
+    response
 }
 
 fn dispatch_s3_operation(
@@ -499,6 +578,24 @@ fn handle_get_object(state: &MockS3State, key: &str) -> Response {
     let Some(obj) = state.objects.get(key) else {
         return xml_error(StatusCode::NOT_FOUND, "NoSuchKey", "key does not exist");
     };
+    let body = if let Some((chunk_size, delay)) = state.stream_get_slow_chunks {
+        let chunks: Vec<Bytes> = obj
+            .data
+            .chunks(chunk_size.max(1))
+            .map(Bytes::copy_from_slice)
+            .collect();
+        let slow_stream = stream::unfold(
+            (chunks.into_iter(), delay),
+            |(mut iter, delay)| async move {
+                let chunk = iter.next()?;
+                tokio::time::sleep(delay).await;
+                Some((Ok::<Bytes, std::io::Error>(chunk), (iter, delay)))
+            },
+        );
+        Body::from_stream(slow_stream)
+    } else {
+        Body::from(obj.data.clone())
+    };
     finalize_response(
         Response::builder()
             .status(StatusCode::OK)
@@ -506,7 +603,7 @@ fn handle_get_object(state: &MockS3State, key: &str) -> Response {
             .header(CONTENT_LENGTH, obj.data.len().to_string())
             .header(CONTENT_TYPE, &obj.content_type)
             .header(LAST_MODIFIED, format_http_date(obj.last_modified)),
-        Body::from(obj.data.clone()),
+        body,
     )
 }
 
@@ -631,6 +728,10 @@ fn handle_complete_multipart(
                 last_modified: Utc::now(),
             },
         );
+    }
+    if state.delete_key_on_next_complete.as_deref() == Some(key) {
+        state.delete_key_on_next_complete = None;
+        let _ = state.objects.remove(key);
     }
 
     if !state.uploads.contains_key(upload_id) {
@@ -771,6 +872,13 @@ fn check_preconditions(state: &MockS3State, key: &str, headers: &HeaderMap) -> O
         let expected = if_match.trim().trim_matches('"');
         match state.objects.get(key) {
             Some(existing) if existing.etag.trim_matches('"') == expected => {}
+            None if state.aws_404_on_if_match_missing => {
+                return Some(xml_error(
+                    StatusCode::NOT_FOUND,
+                    "NoSuchKey",
+                    "The specified key does not exist.",
+                ));
+            }
             _ => {
                 return Some(xml_error(
                     state.conflict_status,
@@ -1793,5 +1901,232 @@ async fn s3_sigv4_rejects_bad_credentials_and_supports_session_token_and_prefix(
             |r| r.headers.get("x-amz-security-token").map(String::as_str) == Some(session_token)
         ),
         "expected x-amz-security-token on every STS-authenticated request"
+    );
+}
+
+#[tokio::test]
+async fn s3_if_match_aws_404_nosuchkey_maps_to_conflict_for_single_and_multipart_put() {
+    let mock = MockS3Handle::start().await.unwrap();
+    mock.set_aws_404_on_if_match_missing(true);
+    let driver = mock.backend().unwrap();
+    let ws = WorkspaceId::random();
+    driver.mount_workspace(&ws).await.unwrap();
+
+    let mut watcher = driver.watch_sync_state(&ws).await.unwrap();
+    let missing_addr = BlobAddress::new(ws.clone(), BlobId::new("blob_aws_404_single").unwrap());
+    let expected_ver = VersionToken::new("expected-v1").unwrap();
+
+    // 1. Single-part PUT with IfMatch on a missing object returns AWS 404 NoSuchKey -> Conflict + SyncState::Conflict.
+    let err = driver
+        .put_blob_atomic(
+            &missing_addr,
+            BlobStream::from_bytes(b"payload".to_vec()),
+            WriteCondition::if_match(expected_ver.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        StorageError::Conflict {
+            workspace_id: ws.as_str().to_owned(),
+            blob_id: "blob_aws_404_single".to_owned(),
+            expected: Some("expected-v1".to_owned()),
+            actual: None,
+        }
+    );
+    let conflict_evt = recv_matching_event(&mut watcher, |e| {
+        e.state.is_conflict() && e.blob_id.as_ref() == Some(&missing_addr.blob_id)
+    })
+    .await
+    .unwrap();
+    assert!(conflict_evt.conflict.is_some());
+
+    // 2. Multipart PUT with IfMatch where the object is deleted mid-upload before CompleteMultipartUpload
+    // returns AWS 404 NoSuchKey -> Conflict + SyncState::Conflict + AbortMultipartUpload (zero orphans).
+    let mp_addr = BlobAddress::new(ws.clone(), BlobId::new("blob_aws_404_mp").unwrap());
+    let initial = driver
+        .put_blob_atomic(
+            &mp_addr,
+            BlobStream::from_bytes(b"seed-v1".to_vec()),
+            WriteCondition::if_not_exists(),
+        )
+        .await
+        .unwrap();
+
+    mock.arm_delete_on_next_complete(&mp_addr.s3_key(None));
+    let mp_stream = BlobStream::from_chunks([
+        vec![0x55; MIN_S3_MULTIPART_PART_SIZE],
+        vec![0x66; 64 * 1024],
+    ]);
+    let mp_err = driver
+        .put_blob_atomic(
+            &mp_addr,
+            mp_stream,
+            WriteCondition::if_match(initial.version.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mp_err,
+        StorageError::Conflict {
+            workspace_id: ws.as_str().to_owned(),
+            blob_id: "blob_aws_404_mp".to_owned(),
+            expected: Some(initial.version.as_str().to_owned()),
+            actual: None,
+        }
+    );
+    assert_eq!(mock.active_uploads(), 0);
+    assert_eq!(mock.aborted_uploads(), 1);
+    let mp_conflict_evt = recv_matching_event(&mut watcher, |e| {
+        e.state.is_conflict() && e.blob_id.as_ref() == Some(&mp_addr.blob_id)
+    })
+    .await
+    .unwrap();
+    assert!(mp_conflict_evt.conflict.is_some());
+}
+
+#[tokio::test]
+async fn s3_streaming_get_exceeds_request_timeout_while_stalled_control_call_times_out() {
+    let mock = MockS3Handle::start().await.unwrap();
+    let cfg = mock
+        .config()
+        .with_request_timeout(Duration::from_millis(200));
+    let driver = S3StorageBackend::new(cfg).unwrap();
+    let ws = WorkspaceId::random();
+    driver.mount_workspace(&ws).await.unwrap();
+
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_slow_stream").unwrap());
+    let payload: Vec<u8> = (0_u8..250).collect();
+    driver
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(payload.clone()),
+            WriteCondition::if_not_exists(),
+        )
+        .await
+        .unwrap();
+
+    // Stream 5 chunks of 50 bytes spaced 70 ms apart (~350 ms total > 200 ms request_timeout,
+    // while each inter-chunk read stays well under the 200 ms per-read stall timeout).
+    mock.set_stream_get_slow_chunks(Some((50, Duration::from_millis(70))));
+    let (downloaded, _) = driver
+        .get_blob(&addr)
+        .await
+        .unwrap()
+        .into_bytes()
+        .await
+        .unwrap();
+    assert_eq!(downloaded, payload);
+    mock.set_stream_get_slow_chunks(None);
+
+    // Bounded control call (`HeadObject`) delayed past `request_timeout` MUST time out cleanly.
+    mock.arm_delay_next_head(Duration::from_millis(350));
+    let head_err = driver.head_blob(&addr).await.unwrap_err();
+    assert!(
+        matches!(head_err, StorageError::Offline(_)),
+        "expected timed-out HEAD to map to Offline, got: {head_err}"
+    );
+}
+
+#[tokio::test]
+async fn s3_stale_reconcile_listing_during_local_put_emits_no_phantom_deletion() {
+    let mock = MockS3Handle::start().await.unwrap();
+    let driver = mock.backend().unwrap();
+    let ws = WorkspaceId::random();
+    driver.mount_workspace(&ws).await.unwrap();
+
+    let mut watcher = driver.watch_sync_state(&ws).await.unwrap();
+
+    // Pause the next `ListObjectsV2` response AFTER it snapshots the empty remote workspace.
+    let (entered_rx, release_tx) = mock.arm_next_list_barrier();
+    let driver_reconcile = driver.clone();
+    let ws_reconcile = ws.clone();
+    let reconcile_task = tokio::spawn(async move {
+        driver_reconcile
+            .reconcile_workspace(&ws_reconcile)
+            .await
+            .unwrap()
+    });
+
+    timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Perform a local put while the stale empty listing is paused in flight.
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_concurrent_put").unwrap());
+    let put_meta = driver
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(b"fresh-local-ciphertext".to_vec()),
+            WriteCondition::if_not_exists(),
+        )
+        .await
+        .unwrap();
+
+    // Drain the expected local Syncing -> Synced events.
+    let _ = recv_matching_event(&mut watcher, |e| {
+        e.state.is_synced()
+            && e.blob_id.as_ref() == Some(&addr.blob_id)
+            && e.version.as_ref() == Some(&put_meta.version)
+    })
+    .await
+    .unwrap();
+
+    // Release the stale pre-put empty listing; mutation_epoch guard must discard it completely.
+    let _ = release_tx.send(());
+    let stale_events = reconcile_task.await.unwrap();
+    assert!(
+        stale_events.is_empty(),
+        "stale listing must not emit phantom deletion events: {stale_events:?}"
+    );
+
+    // Subsequent fresh reconcile observes the blob intact with zero phantom deletions.
+    let fresh_events = driver.reconcile_workspace(&ws).await.unwrap();
+    assert!(
+        fresh_events.is_empty(),
+        "fresh reconcile should match local snapshot with zero spurious diff: {fresh_events:?}"
+    );
+}
+
+#[tokio::test]
+async fn s3_no_such_bucket_404_returns_backend_unavailable_and_unsubscribed_mounts_do_not_poll() {
+    let mock = MockS3Handle::start().await.unwrap();
+    let ws = WorkspaceId::random();
+
+    // 1. Missing bucket returns HTTP 404 NoSuchBucket -> BackendUnavailable (NOT StorageError::NotFound).
+    let wrong_bucket_cfg = S3StorageConfig::new(
+        &mock.endpoint,
+        "nonexistent-bucket",
+        TEST_REGION,
+        S3Credentials::new(TEST_ACCESS_KEY, TEST_SECRET_KEY),
+    )
+    .with_force_path_style(true)
+    .with_allow_insecure_http(true);
+    let wrong_driver = S3StorageBackend::new(wrong_bucket_cfg).unwrap();
+    let mount_err = wrong_driver.mount_workspace(&ws).await.unwrap_err();
+    assert!(!mount_err.is_not_found());
+    assert!(
+        matches!(mount_err, StorageError::BackendUnavailable(ref msg) if msg.contains("NoSuchBucket")),
+        "expected NoSuchBucket BackendUnavailable, got: {mount_err}"
+    );
+
+    // 2. Mounting a workspace with zero `watch_sync_state` subscribers does NOT fire redundant
+    // background `ListObjectsV2` polls.
+    mock.clear_recorded_requests();
+    let driver =
+        S3StorageBackend::new(mock.config().with_watch_interval(Duration::from_millis(15)))
+            .unwrap();
+    driver.mount_workspace(&ws).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(90)).await;
+
+    let list_calls = mock
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.method == "GET" && r.query.contains("list-type=2"))
+        .count();
+    assert_eq!(
+        list_calls, 1,
+        "expected exactly 1 initial ListObjectsV2 on mount and zero unsubscribed background polls"
     );
 }
