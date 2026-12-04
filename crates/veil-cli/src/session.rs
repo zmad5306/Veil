@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use veil_core::DeviceId;
 use veil_crypto::Purgeable;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -222,11 +223,11 @@ impl SessionStore {
         self.config_dir.join(DEVICES_SUBDIR)
     }
 
-    /// Returns the keystore path for a validated `device_id`.
+    /// Returns the keystore path for a validated [`DeviceId`].
     #[must_use]
-    pub fn device_keystore_path(&self, device_id: &str) -> PathBuf {
+    pub fn device_keystore_path(&self, device_id: &DeviceId) -> PathBuf {
         self.devices_dir()
-            .join(format!("{device_id}.keystore.json"))
+            .join(format!("{}.keystore.json", device_id.as_str()))
     }
 
     /// Ensures the config directory and `devices/` subdirectory exist with
@@ -270,6 +271,8 @@ impl SessionStore {
     }
 
     /// Loads the active local session if present, returning `Ok(None)` when not logged in.
+    ///
+    /// Rejects unsupported session schema versions fail-closed.
     pub fn load_optional(&self) -> Result<Option<LocalSession>, CliError> {
         let path = self.session_path();
         let raw = match fs::read(&path) {
@@ -278,11 +281,19 @@ impl SessionStore {
             Err(err) => return Err(CliError::Io(err)),
         };
 
-        let session: LocalSession = serde_json::from_slice(raw.as_slice()).map_err(|_| {
+        let mut session: LocalSession = serde_json::from_slice(raw.as_slice()).map_err(|_| {
             CliError::Serialization(
                 "local session file is malformed; run `veil login` to re-authenticate".to_owned(),
             )
         })?;
+        if session.version != SESSION_SCHEMA_VERSION {
+            let found = session.version;
+            session.purge();
+            return Err(CliError::Config(format!(
+                "unsupported local session schema version {found} (expected {SESSION_SCHEMA_VERSION}); \
+                 run `veil login` to re-authenticate"
+            )));
+        }
         Ok(Some(session))
     }
 
@@ -291,6 +302,24 @@ impl SessionStore {
         self.load_optional()?.ok_or_else(|| {
             CliError::NotAuthenticated("no active local session; run `veil login` first".to_owned())
         })
+    }
+
+    /// Loads the active local session and verifies that its bound `server_url`
+    /// matches `expected_server_url`, failing closed so bearer and step-up tokens
+    /// are never transmitted to a different Orchestration Server.
+    pub fn load_for_server(&self, expected_server_url: &str) -> Result<LocalSession, CliError> {
+        let mut session = self.load_required()?;
+        let stored = normalize_server_url(&session.server_url);
+        let expected = normalize_server_url(expected_server_url);
+        if stored != expected {
+            let stored_owned = session.server_url.clone();
+            session.purge();
+            return Err(CliError::NotAuthenticated(format!(
+                "active local session is bound to server `{stored_owned}`, not `{expected}`; \
+                 run `veil login` for this server"
+            )));
+        }
+        Ok(session)
     }
 
     /// Overwrites the local session token file with zero bytes and deletes it.
@@ -404,6 +433,10 @@ pub fn secure_remove_file(path: &Path) -> Result<bool, CliError> {
     }
 }
 
+fn normalize_server_url(raw: &str) -> &str {
+    raw.trim().trim_end_matches('/')
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -456,12 +489,34 @@ mod tests {
             assert_eq!(file_mode, 0o600);
         }
 
-        let loaded = store.load_required().unwrap();
+        let loaded = store.load_for_server("http://127.0.0.1:8443/").unwrap();
         assert_eq!(loaded.user_id, "usr_alice");
         assert_eq!(loaded.access_token.expose_secret(), "access_secret_tok_987");
         assert_eq!(
             loaded.step_up_token.as_ref().unwrap().expose_secret(),
             "step_up_secret_tok_321"
+        );
+
+        // Switching to a different server URL must fail closed without releasing tokens.
+        let mismatch = store.load_for_server("http://127.0.0.1:9999").unwrap_err();
+        assert!(matches!(mismatch, CliError::NotAuthenticated(_)));
+        assert!(!mismatch.to_string().contains("access_secret_tok_987"));
+        assert!(!mismatch.to_string().contains("step_up_secret_tok_321"));
+
+        // Unsupported schema version must be rejected fail-closed.
+        let mut future_session = session.clone();
+        future_session.version = SESSION_SCHEMA_VERSION + 1;
+        store.save(&future_session).unwrap();
+        let version_err = store.load_optional().unwrap_err();
+        assert!(matches!(version_err, CliError::Config(_)));
+        assert!(!version_err.to_string().contains("access_secret_tok_987"));
+
+        // Keystore path uses validated DeviceId.
+        let dev_id = DeviceId::new("dev_laptop_01").unwrap();
+        assert!(
+            store
+                .device_keystore_path(&dev_id)
+                .ends_with("dev_laptop_01.keystore.json")
         );
 
         assert!(store.clear().unwrap());

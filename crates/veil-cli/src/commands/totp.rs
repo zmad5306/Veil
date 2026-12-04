@@ -41,7 +41,7 @@ struct TotpEnrollJson<'a> {
 /// cleanly to `stdout` for authenticator app setup without logging either value
 /// to `tracing` or `stderr`, then immediately zeroizes both in memory.
 pub async fn enroll(ctx: &mut CommandContext<'_>) -> Result<(), CliError> {
-    let mut session = ctx.store.load_required()?;
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let user_id = session.user_id.clone();
     let res = ctx.api.totp_enroll(&session.access_token).await;
     session.purge();
@@ -127,7 +127,7 @@ async fn verify_or_confirm(
     args: &TotpCodeArgs,
     is_confirm: bool,
 ) -> Result<StepUpOutput, CliError> {
-    let mut session = ctx.store.load_required()?;
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
 
     let mut code = read_totp_arg(ctx, args)?;
     if code.is_empty() {

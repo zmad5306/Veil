@@ -144,13 +144,14 @@ pub async fn login(
     password.purge();
     let issued = login_res?;
 
-    // Preserve any existing local active device ID if re-logging into the same account.
+    // Preserve any existing local active device ID if re-logging into the same account
+    // on the same Orchestration Server.
     let prior_device_id = ctx
         .store
         .load_optional()
         .ok()
         .flatten()
-        .filter(|prev| prev.user_id == issued.user_id)
+        .filter(|prev| prev.user_id == issued.user_id && prev.server_url == ctx.api.base_url())
         .and_then(|prev| prev.active_device_id);
 
     let mut session = LocalSession {
@@ -273,7 +274,7 @@ fn render_login_output(ctx: &mut CommandContext<'_>, output: &LoginOutput) -> Re
 /// Revokes the active session on the Orchestration Server, zeroizes in-memory tokens,
 /// and overwrites + deletes the local session file.
 pub async fn logout(ctx: &mut CommandContext<'_>) -> Result<LogoutOutput, CliError> {
-    let mut session = ctx.store.load_required()?;
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let user_id = session.user_id.clone();
     let session_id = session.session_id;
 
@@ -310,7 +311,7 @@ pub async fn logout(ctx: &mut CommandContext<'_>) -> Result<LogoutOutput, CliErr
 
 /// Executes `veil whoami`.
 pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliError> {
-    let mut session = ctx.store.load_required()?;
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let profile_res = ctx.api.me(&session.access_token).await;
     let devices_res = if profile_res.is_ok() {
         Some(ctx.api.list_devices(&session.access_token).await)

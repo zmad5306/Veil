@@ -57,10 +57,10 @@ pub async fn enroll(
     args: &DeviceEnrollArgs,
 ) -> Result<DeviceEnrollOutput, CliError> {
     let device_id = DeviceId::new(&args.device_id)?;
-    let mut session = ctx.store.load_required()?;
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let user_id = UserId::new(&session.user_id)?;
 
-    let keystore_path = ctx.store.device_keystore_path(device_id.as_str());
+    let keystore_path = ctx.store.device_keystore_path(&device_id);
     if keystore_path.exists() {
         session.purge();
         return Err(CliError::InvalidInput(format!(
@@ -83,8 +83,8 @@ pub async fn enroll(
     }
 
     // Obtain or refresh the TOTP step-up assertion when --totp-stdin is supplied,
-    // or when no step-up token is cached and an interactive terminal is available.
-    if (args.totp_stdin || (session.step_up_token.is_none() && ctx.input.is_interactive()))
+    // or interactively when the cached step-up token is missing or expired.
+    if needs_step_up_refresh(&session, args.totp_stdin, ctx.input.is_interactive())
         && let Err(err) = refresh_step_up_for_device(ctx, &mut session, args.totp_stdin).await
     {
         passphrase.purge();
@@ -116,7 +116,7 @@ pub async fn enroll(
         .enroll_device(
             &session.access_token,
             session.step_up_token.as_ref(),
-            device_id.as_str(),
+            &device_id,
             &keystore.public_key_b64,
             args.label.as_deref(),
         )
@@ -160,6 +160,24 @@ pub async fn enroll(
 
     render_device_enroll_output(ctx, &output)?;
     Ok(output)
+}
+
+fn needs_step_up_refresh(
+    session: &crate::session::LocalSession,
+    totp_stdin: bool,
+    is_interactive: bool,
+) -> bool {
+    if totp_stdin {
+        return true;
+    }
+    if !is_interactive {
+        return false;
+    }
+    match (&session.step_up_token, session.step_up_expires_at) {
+        (None, _) => true,
+        (Some(_), Some(expires_at)) => expires_at <= Utc::now(),
+        (Some(_), None) => false,
+    }
 }
 
 async fn refresh_step_up_for_device(
@@ -213,7 +231,7 @@ fn render_device_enroll_output(
 
 /// Executes `veil device list`.
 pub async fn list(ctx: &mut CommandContext<'_>) -> Result<DeviceListOutput, CliError> {
-    let mut session = ctx.store.load_required()?;
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let active_device_id = session.active_device_id.clone();
     let res = ctx.api.list_devices(&session.access_token).await;
     session.purge();
@@ -255,31 +273,13 @@ pub async fn revoke(
     args: &DeviceRevokeArgs,
 ) -> Result<DeviceRevokeDto, CliError> {
     let device_id = DeviceId::new(&args.device_id)?;
-    let mut session = ctx.store.load_required()?;
+    let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
 
-    if args.totp_stdin {
-        let mut code = ctx.input.read_totp_code("TOTP code: ", true, ctx.stderr)?;
-        if code.is_empty() {
-            code.purge();
-            session.purge();
-            return Err(CliError::TotpCodeRequired(
-                "TOTP verification code must not be empty".to_owned(),
-            ));
-        }
-        let verify_res = ctx.api.totp_verify(&session.access_token, &code).await;
-        code.purge();
-        match verify_res {
-            Ok(assertion) => {
-                session.step_up_token = Some(assertion.step_up_token);
-                session.step_up_verified_at = Some(assertion.verified_at);
-                session.step_up_expires_at = Some(assertion.expires_at);
-                ctx.store.save(&session)?;
-            }
-            Err(err) => {
-                session.purge();
-                return Err(err);
-            }
-        }
+    if needs_step_up_refresh(&session, args.totp_stdin, ctx.input.is_interactive())
+        && let Err(err) = refresh_step_up_for_device(ctx, &mut session, args.totp_stdin).await
+    {
+        session.purge();
+        return Err(err);
     }
 
     let revoke_res = ctx
@@ -287,7 +287,7 @@ pub async fn revoke(
         .revoke_device(
             &session.access_token,
             session.step_up_token.as_ref(),
-            device_id.as_str(),
+            &device_id,
         )
         .await;
 

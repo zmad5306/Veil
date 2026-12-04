@@ -9,7 +9,9 @@
 
 use core::fmt;
 use std::collections::VecDeque;
-use std::io::{self, BufRead as _, IsTerminal as _};
+#[cfg(unix)]
+use std::io::IsTerminal as _;
+use std::io::{self, BufRead as _};
 
 use serde::{Deserialize, Deserializer};
 use veil_crypto::Purgeable;
@@ -187,6 +189,7 @@ impl StdioSecretInput {
         Ok(SecretText(line))
     }
 
+    #[cfg(unix)]
     fn read_hidden_tty(prompt: &str, stderr: &mut dyn io::Write) -> Result<SecretText, CliError> {
         if !io::stdin().is_terminal() {
             return Err(CliError::InvalidInput(
@@ -198,7 +201,6 @@ impl StdioSecretInput {
         write!(stderr, "{prompt}")?;
         stderr.flush()?;
 
-        #[cfg(unix)]
         let _echo_guard = TerminalEchoGuard::disable_echo()?;
 
         let mut line = Zeroizing::new(String::new());
@@ -221,11 +223,27 @@ impl StdioSecretInput {
         strip_line_ending(&mut line);
         Ok(SecretText(line))
     }
+
+    #[cfg(not(unix))]
+    fn read_hidden_tty(_prompt: &str, _stderr: &mut dyn io::Write) -> Result<SecretText, CliError> {
+        Err(CliError::InvalidInput(
+            "hidden interactive terminal input is not supported on this platform; \
+             pass --password-stdin, --passphrase-stdin, or --totp-stdin instead"
+                .to_owned(),
+        ))
+    }
 }
 
 impl SecretInput for StdioSecretInput {
     fn is_interactive(&self) -> bool {
-        io::stdin().is_terminal()
+        #[cfg(unix)]
+        {
+            io::stdin().is_terminal()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     fn read_secret(

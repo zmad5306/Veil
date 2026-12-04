@@ -12,13 +12,16 @@
 //!   never headers, query strings, tokens, passwords, or bodies.
 
 use core::fmt;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Method, Response};
+use reqwest::redirect::Policy as RedirectPolicy;
+use reqwest::{Client, Method, Response, Url};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use veil_core::DeviceId;
 use zeroize::Zeroizing;
 
 use crate::error::CliError;
@@ -275,25 +278,25 @@ pub struct VeilApiClient {
 
 impl VeilApiClient {
     /// Constructs a new [`VeilApiClient`] targeting `server_url`.
+    ///
+    /// # Transport Security
+    /// - Automatic HTTP redirects are disabled (`Policy::none()`) so custom headers
+    ///   (`X-Veil-Step-Up`) and credential JSON bodies are never forwarded across redirects.
+    /// - Plaintext `http://` is permitted strictly for loopback addresses (`localhost`,
+    ///   `127.0.0.0/8`, `[::1]`); all remote endpoints must use `https://`.
     pub fn new(server_url: &str) -> Result<Self, CliError> {
-        let trimmed = server_url.trim().trim_end_matches('/');
-        if trimmed.is_empty()
-            || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
-        {
-            return Err(CliError::Config(format!(
-                "invalid server URL `{trimmed}`: expected http:// or https:// URL"
-            )));
-        }
+        let normalized = validate_server_url(server_url)?;
 
         let http = Client::builder()
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .redirect(RedirectPolicy::none())
             .build()
             .map_err(|err| {
                 CliError::Transport(format!("failed to initialize HTTP client: {err}"))
             })?;
 
         Ok(Self {
-            base_url: trimmed.to_owned(),
+            base_url: normalized,
             http,
         })
     }
@@ -430,12 +433,12 @@ impl VeilApiClient {
         &self,
         access_token: &SecretText,
         step_up_token: Option<&SecretText>,
-        device_id: &str,
+        device_id: &DeviceId,
         public_key_b64: &str,
         label: Option<&str>,
     ) -> Result<DeviceKeyDto, CliError> {
         let payload = DeviceEnrollPayload {
-            device_id,
+            device_id: device_id.as_str(),
             public_key_b64,
             label,
         };
@@ -464,9 +467,9 @@ impl VeilApiClient {
         &self,
         access_token: &SecretText,
         step_up_token: Option<&SecretText>,
-        device_id: &str,
+        device_id: &DeviceId,
     ) -> Result<DeviceRevokeDto, CliError> {
-        let path = format!("/v1/devices/{device_id}/revoke");
+        let path = format!("/v1/devices/{}/revoke", device_id.as_str());
         let resp = self
             .send_empty(Method::POST, &path, Some(access_token), step_up_token)
             .await?;
@@ -629,4 +632,100 @@ fn sanitize_reqwest_error(path: &str, err: &reqwest::Error) -> CliError {
         "network transport failed"
     };
     CliError::Transport(format!("{kind} while calling {path}"))
+}
+
+fn validate_server_url(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(CliError::Config("server URL must not be empty".to_owned()));
+    }
+
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| CliError::Config("invalid server URL syntax".to_owned()))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CliError::Config(
+            "server URL must not contain embedded credentials".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(CliError::Config(
+            "server URL must not contain query parameters or fragments".to_owned(),
+        ));
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| CliError::Config("server URL must include a host".to_owned()))?;
+
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            if !is_loopback_host(host) {
+                return Err(CliError::Config(format!(
+                    "refusing insecure plaintext http:// server URL for non-loopback host `{host}`; \
+                     use https:// for remote servers (http:// is only permitted for localhost, 127.0.0.1, or [::1])"
+                )));
+            }
+        }
+        scheme => {
+            return Err(CliError::Config(format!(
+                "unsupported server URL scheme `{scheme}`: expected https:// (or http:// for loopback)"
+            )));
+        }
+    }
+
+    Ok(trimmed.to_owned())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip_str = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    ip_str.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_https_and_loopback_http_server_urls() {
+        assert_eq!(
+            validate_server_url("https://api.veil.example.com/").unwrap(),
+            "https://api.veil.example.com"
+        );
+        assert_eq!(
+            validate_server_url("http://127.0.0.1:8443/").unwrap(),
+            "http://127.0.0.1:8443"
+        );
+        assert_eq!(
+            validate_server_url("http://localhost:8443").unwrap(),
+            "http://localhost:8443"
+        );
+        assert_eq!(
+            validate_server_url("http://[::1]:8443").unwrap(),
+            "http://[::1]:8443"
+        );
+    }
+
+    #[test]
+    fn rejects_remote_plaintext_http_and_malformed_server_urls() {
+        assert!(validate_server_url("http://remote.example.com:8443").is_err());
+        assert!(validate_server_url("http://localhost.evil.com:8443").is_err());
+        assert!(validate_server_url("http://192.168.1.10:8443").is_err());
+        assert!(validate_server_url("http://[2001:db8::1]:8443").is_err());
+        assert!(validate_server_url("ftp://127.0.0.1:8443").is_err());
+        assert!(validate_server_url("https://api.veil.example.com?foo=bar").is_err());
+        assert!(validate_server_url("https://api.veil.example.com#frag").is_err());
+
+        // Embedded credentials must be rejected without echoing them into the error message.
+        let cred_err =
+            validate_server_url("https://user:super_secret_pw@api.veil.example.com").unwrap_err();
+        assert!(!cred_err.to_string().contains("super_secret_pw"));
+    }
 }

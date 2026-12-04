@@ -667,7 +667,7 @@ async fn rejects_missing_wrong_and_replayed_totp_during_login_step_up_and_device
     assert!(
         !harness
             .session_store()
-            .device_keystore_path("dev_expired")
+            .device_keystore_path(&DeviceId::new("dev_expired").unwrap())
             .exists(),
         "failed device enrollment must not persist local keystore"
     );
@@ -695,7 +695,7 @@ async fn rejects_missing_wrong_and_replayed_totp_during_login_step_up_and_device
     assert!(
         !harness
             .session_store()
-            .device_keystore_path("dev_no_stepup")
+            .device_keystore_path(&DeviceId::new("dev_no_stepup").unwrap())
             .exists()
     );
 
@@ -719,7 +719,7 @@ async fn rejects_missing_wrong_and_replayed_totp_during_login_step_up_and_device
     assert!(
         !harness
             .session_store()
-            .device_keystore_path("dev_wrong_code")
+            .device_keystore_path(&DeviceId::new("dev_wrong_code").unwrap())
             .exists()
     );
 
@@ -750,7 +750,7 @@ async fn rejects_missing_wrong_and_replayed_totp_during_login_step_up_and_device
     assert!(
         !harness
             .session_store()
-            .device_keystore_path("dev_replayed")
+            .device_keystore_path(&DeviceId::new("dev_replayed").unwrap())
             .exists()
     );
     assert!(
@@ -1160,4 +1160,247 @@ async fn human_readable_flow_and_device_revoke_leaks_zero_secrets() {
             &secret_base32,
         ],
     );
+}
+
+#[tokio::test]
+async fn cross_server_session_mismatch_fails_closed_without_transmitting_tokens() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let harness = TestHarness::spawn().await;
+    let password = "CrossServerIsolationPass!2026";
+
+    let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &[
+                "--json",
+                "register",
+                "--email",
+                "frank@veil.test",
+                "--password-stdin",
+            ],
+            &mut reg_in,
+        )
+        .await
+        .unwrap();
+
+    let mut login_in = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &[
+                "--json",
+                "login",
+                "--email",
+                "frank@veil.test",
+                "--password-stdin",
+            ],
+            &mut login_in,
+        )
+        .await
+        .unwrap();
+
+    // Spin up a second loopback server that counts every received request.
+    let rogue_hits = Arc::new(AtomicUsize::new(0));
+    let rogue_counter = Arc::clone(&rogue_hits);
+    let rogue_router = axum::Router::new().fallback(move || {
+        let counter = Arc::clone(&rogue_counter);
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            axum::http::StatusCode::OK
+        }
+    });
+    let rogue_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let rogue_url = format!("http://{}", rogue_listener.local_addr().unwrap());
+    let _rogue_handle = tokio::spawn(async move {
+        let _ = axum::serve(rogue_listener, rogue_router).await;
+    });
+
+    // Running any authenticated command with a different --server-url must fail closed
+    // before sending any HTTP request to the other server.
+    let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
+    for cmd_args in [
+        vec!["whoami"],
+        vec!["logout"],
+        vec!["totp", "enroll"],
+        vec!["device", "list"],
+    ] {
+        let mut full_args = vec![
+            "veil".to_owned(),
+            "--server-url".to_owned(),
+            rogue_url.clone(),
+            "--config-dir".to_owned(),
+            harness.config_path().display().to_string(),
+        ];
+        full_args.extend(cmd_args.into_iter().map(str::to_owned));
+
+        let cli = Cli::try_parse_from(full_args).unwrap();
+        let mut input = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let err = run_cli_with_io(cli, fast_kdf, &mut input, &mut stdout, &mut stderr)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::NotAuthenticated(_)));
+    }
+
+    assert_eq!(
+        rogue_hits.load(Ordering::SeqCst),
+        0,
+        "tokens must NEVER be transmitted to a mismatched server URL"
+    );
+}
+
+#[tokio::test]
+async fn client_refuses_http_redirects_and_never_forwards_step_up_headers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Trap server that should never receive redirected requests.
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_counter = Arc::clone(&trap_hits);
+    let trap_router = axum::Router::new().fallback(move || {
+        let counter = Arc::clone(&trap_counter);
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            axum::http::StatusCode::OK
+        }
+    });
+    let trap_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let trap_url = format!("http://{}/stolen", trap_listener.local_addr().unwrap());
+    let _trap_handle = tokio::spawn(async move {
+        let _ = axum::serve(trap_listener, trap_router).await;
+    });
+
+    // Redirector returning 307 Temporary Redirect to the trap server.
+    let redirect_target = trap_url.clone();
+    let redirect_router = axum::Router::new().fallback(move || {
+        let loc = redirect_target.clone();
+        async move {
+            (
+                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                [(axum::http::header::LOCATION, loc)],
+            )
+        }
+    });
+    let redirect_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let redirect_url = format!("http://{}", redirect_listener.local_addr().unwrap());
+    let _redirect_handle = tokio::spawn(async move {
+        let _ = axum::serve(redirect_listener, redirect_router).await;
+    });
+
+    let client = veil_cli::VeilApiClient::new(&redirect_url).unwrap();
+    let err = client
+        .enroll_device(
+            &SecretText::new("access_tok_secret"),
+            Some(&SecretText::new("step_up_tok_secret")),
+            &DeviceId::new("dev_redirect_test").unwrap(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, CliError::Server { status: 307, .. }));
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "client must never follow HTTP redirects or forward X-Veil-Step-Up headers"
+    );
+}
+
+#[tokio::test]
+async fn interactive_device_enroll_and_revoke_refresh_expired_and_missing_step_up() {
+    let harness = TestHarness::spawn().await;
+    let password = "InteractiveStepUpPass!2026";
+    let passphrase = "InteractiveKeystorePass!2026";
+
+    let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &[
+                "--json",
+                "register",
+                "--email",
+                "grace@veil.test",
+                "--password-stdin",
+            ],
+            &mut reg_in,
+        )
+        .await
+        .unwrap();
+
+    let mut login_in = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &[
+                "--json",
+                "login",
+                "--email",
+                "grace@veil.test",
+                "--password-stdin",
+            ],
+            &mut login_in,
+        )
+        .await
+        .unwrap();
+
+    let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+    let enroll_out = harness
+        .run(&["--json", "totp", "enroll"], &mut empty_in)
+        .await
+        .unwrap();
+    let secret_base32 = enroll_out.json()["secret_base32"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let code_t0 = harness.generate_totp_code(&secret_base32);
+    harness
+        .run(
+            &["--json", "totp", "confirm", "--code", &code_t0],
+            &mut empty_in,
+        )
+        .await
+        .unwrap();
+
+    // Advance TestClock past step_up_ttl_secs (90s) so the cached step-up token is expired.
+    // Interactive `device enroll` must detect expiry, prompt for a fresh TOTP code, refresh
+    // step-up, and enroll the device cleanly.
+    harness.clock.advance_secs(120);
+    let code_t1 = harness.generate_totp_code(&secret_base32);
+    let mut interactive_enroll =
+        ScriptedSecretInput::from_interactive_lines([passphrase, code_t1.as_str()]);
+    let enroll_dev = harness
+        .run(
+            &["--json", "device", "enroll", "--device-id", "dev_grace_01"],
+            &mut interactive_enroll,
+        )
+        .await
+        .unwrap();
+    assert_eq!(enroll_dev.json()["device_id"], "dev_grace_01");
+
+    // Clear the cached step-up token and run interactive `device revoke` without --totp-stdin:
+    // it must prompt interactively for a fresh TOTP code, refresh step-up, and revoke the device.
+    let mut sess = harness.session_store().load_required().unwrap();
+    sess.step_up_token = None;
+    sess.step_up_expires_at = None;
+    harness.session_store().save(&sess).unwrap();
+
+    harness.clock.advance_secs(30);
+    let code_t2 = harness.generate_totp_code(&secret_base32);
+    let mut interactive_revoke = ScriptedSecretInput::from_interactive_lines([code_t2.as_str()]);
+    let revoke_dev = harness
+        .run(
+            &["--json", "device", "revoke", "--device-id", "dev_grace_01"],
+            &mut interactive_revoke,
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_dev.json()["device_id"], "dev_grace_01");
+    assert_eq!(revoke_dev.json()["status"], "revoked");
 }
