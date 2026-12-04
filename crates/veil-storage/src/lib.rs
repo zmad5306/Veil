@@ -12,6 +12,7 @@ pub mod error;
 pub mod mock;
 pub mod nextcloud;
 pub mod onedrive;
+pub mod s3;
 pub mod stream;
 pub mod sync;
 
@@ -39,6 +40,11 @@ pub use onedrive::{
     OneDriveLocalFolder, OneDriveLocalFolderKind, OneDriveStorageBackend,
     StaticBearerTokenProvider, TokenProvider, detect_local_onedrive_sync_folders,
     detect_local_onedrive_sync_folders_with_env, parse_onedrive_conflict_filename,
+};
+pub use s3::{
+    DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_MULTIPART_PART_SIZE, DEFAULT_S3_REQUEST_TIMEOUT,
+    DEFAULT_S3_WATCH_INTERVAL, MAX_S3_MULTIPART_PARTS, MAX_S3_WATCH_BACKOFF,
+    MIN_S3_MULTIPART_PART_SIZE, S3Credentials, S3StorageBackend, S3StorageConfig, SecretString,
 };
 pub use stream::{AsyncByteStream, BLOB_CONTENT_TYPE, BlobStream, BoxFuture};
 pub use sync::{AsyncSyncEventStream, ConflictDetail, SyncEvent, SyncEventStream, SyncState};
