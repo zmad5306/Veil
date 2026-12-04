@@ -1,0 +1,347 @@
+/* Embedded Document Editor Viewport styles (#36)
+ * Loaded directly from editorViewport.ts so Vite bundles into single CSS
+ * with zero inline style attributes (strict `style-src 'self'` CSP).
+ */
+
+.editor-card {
+  grid-column: 1 / -1;
+}
+
+.editor-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.editor-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.editor-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.editor-health-healthy {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.editor-health-recovering,
+.editor-health-starting,
+.editor-health-degraded {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.editor-health-failed {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.editor-health-stopped {
+  color: var(--muted);
+}
+
+.editor-transport-badge {
+  border-color: var(--accent-strong);
+  color: var(--accent);
+}
+
+.editor-format-badge {
+  border-color: #6366f1;
+  color: #a5b4fc;
+}
+
+.editor-dirty-badge {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.editor-clean-badge {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.editor-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.editor-meta-strip {
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin: 0 0 12px;
+}
+
+.editor-banner {
+  padding: 8px 12px;
+  border-radius: 6px;
+  margin-bottom: 12px;
+  font-size: 0.82rem;
+  border: 1px solid var(--border);
+}
+
+.editor-banner-notice {
+  background: #0f293a;
+  border-color: var(--accent-strong);
+  color: #e0f2fe;
+}
+
+.editor-banner-error {
+  background: #3b1116;
+  border-color: var(--danger);
+  color: #fee2e2;
+}
+
+/* Dedicated surface container ready for #44 dynamic watermark overlay attachment */
+.editor-viewport-surface {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  padding: 14px;
+  min-height: 240px;
+}
+
+.editor-txt-area {
+  width: 100%;
+  min-height: 240px;
+  resize: vertical;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88rem;
+  line-height: 1.5;
+}
+
+.editor-txt-area:focus,
+.editor-docx-input:focus,
+.editor-xlsx-cell:focus,
+.editor-pptx-input:focus,
+.editor-pptx-body:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.editor-surface-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* DOCX structured paragraph editor */
+.editor-docx-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.editor-docx-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid #1f2937;
+}
+
+.editor-docx-row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.editor-docx-input {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+.editor-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* XLSX structured spreadsheet editor */
+.editor-xlsx-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.editor-tab-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.editor-tab-btn-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: #0f293a;
+}
+
+.editor-xlsx-scroll {
+  overflow-x: auto;
+}
+
+.editor-xlsx-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.editor-xlsx-table th,
+.editor-xlsx-table td {
+  border: 1px solid #1f2937;
+  padding: 4px;
+}
+
+.editor-xlsx-table th {
+  background: var(--surface);
+  color: var(--muted);
+  font-weight: 600;
+  text-align: center;
+  min-width: 44px;
+}
+
+.editor-xlsx-cell {
+  width: 100%;
+  min-width: 110px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 5px 7px;
+  font-size: 0.83rem;
+}
+
+.editor-xlsx-add-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-left: auto;
+}
+
+.editor-xlsx-sheet-input {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 0.8rem;
+  width: 150px;
+}
+
+/* PPTX structured slide deck editor */
+.editor-pptx-layout {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 12px;
+}
+
+.editor-pptx-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.editor-pptx-slide-btn {
+  text-align: left;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.editor-pptx-slide-btn-active {
+  border-color: var(--accent);
+  background: #0f293a;
+  color: #e0f2fe;
+}
+
+.editor-pptx-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid #1f2937;
+}
+
+.editor-pptx-input {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 0.94rem;
+  font-weight: 600;
+}
+
+.editor-pptx-body {
+  width: 100%;
+  min-height: 150px;
+  resize: vertical;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-family: inherit;
+  font-size: 0.86rem;
+  line-height: 1.5;
+}

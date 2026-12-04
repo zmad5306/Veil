@@ -18,6 +18,13 @@ import {
 } from "./ipc";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
+import { isEditableDocumentFilename } from "./editorIpc";
+import {
+  getActiveEditorDocumentId,
+  openInEmbeddedEditor,
+  renderEditorViewportCard,
+  wipeEditorViewportForPurge,
+} from "./editorViewport";
 import { isSupportedViewOnlyDocument } from "./viewerIpc";
 import { SecureViewerController } from "./viewerPanel";
 import { getDocumentWatermarkSpec, type WatermarkSpecDto } from "./watermarkIpc";
@@ -380,11 +387,16 @@ async function refreshSnapshot(skipAutoWatermarkSync?: Set<string>): Promise<voi
     state.workspaceListing = null;
     destroyAllWatermarks(true);
     void viewerController.purgeLocalOnly("session_inactive");
+    wipeEditorViewportForPurge("session_inactive");
   } else {
     const activeIds = new Set(session.open_document_sessions.map((d) => d.document_session_id));
     const displayedViewerDocId = viewerController.getDisplayedDocumentSessionId();
     if (displayedViewerDocId && !activeIds.has(displayedViewerDocId)) {
       void viewerController.purgeLocalOnly("document_closed");
+    }
+    const activeEditorDocId = getActiveEditorDocumentId();
+    if (activeEditorDocId && !activeIds.has(activeEditorDocId)) {
+      wipeEditorViewportForPurge("document_closed");
     }
     const trackedIds = new Set<string>([
       ...watermarkSpecs.keys(),
@@ -848,6 +860,23 @@ function renderActiveDocumentsCard(pendingMounts: PendingWatermarkMount[]): HTML
       actions.appendChild(viewBtn);
     }
 
+    if (
+      doc.access_mode === "editable" &&
+      isEditableDocumentFilename(doc.original_filename)
+    ) {
+      const editBtn = el("button", "btn btn-primary btn-sm", "Open in Editor");
+      editBtn.type = "button";
+      editBtn.disabled = state.busy;
+      editBtn.addEventListener("click", () => {
+        void openInEmbeddedEditor(
+          doc.document_session_id,
+          state.session?.session_id,
+          render,
+        );
+      });
+      actions.appendChild(editBtn);
+    }
+
     const closeBtn = el("button", "btn btn-danger btn-sm", "Close & Purge Memory");
     closeBtn.type = "button";
     closeBtn.disabled = state.busy;
@@ -954,6 +983,12 @@ function render(): void {
     main.appendChild(renderWorkspaceCard());
     main.appendChild(renderActiveDocumentsCard(pendingMounts));
     main.appendChild(viewerController.getElement());
+    if (
+      state.session?.status === "authenticated" ||
+      getActiveEditorDocumentId() !== null
+    ) {
+      main.appendChild(renderEditorViewportCard(state.busy, render));
+    }
     root.appendChild(main);
 
     // Mount overlays AFTER appending `main` so initial canvas draw executes synchronously
@@ -1050,6 +1085,7 @@ async function handleVerifyTotp(code: string): Promise<void> {
 async function handleLock(): Promise<void> {
   await runAction(async () => {
     clearLocalActiveSessionState("locked");
+    wipeEditorViewportForPurge("lock_session");
     const viewerPurgePromise = viewerController.purgeLocalOnly("lock_session");
     render();
     await viewerPurgePromise;
@@ -1065,6 +1101,7 @@ async function handleLock(): Promise<void> {
 async function handleLogout(): Promise<void> {
   await runAction(async () => {
     clearLocalActiveSessionState("unauthenticated");
+    wipeEditorViewportForPurge("logout");
     state.lastWorkspaceId = "";
     state.lastDeviceId = "";
     const viewerPurgePromise = viewerController.purgeLocalOnly("logout");
@@ -1165,6 +1202,9 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
     const wasActiveInViewer =
       viewerController.getDisplayedDocumentSessionId() === documentSessionId;
     destroyWatermarkForDocument(documentSessionId);
+    if (getActiveEditorDocumentId() === documentSessionId) {
+      wipeEditorViewportForPurge("document_closed");
+    }
     if (state.session) {
       state.session = {
         ...state.session,
@@ -1200,6 +1240,7 @@ async function bootstrap(): Promise<void> {
     await onSessionLocked((evt) => {
       clearLocalActiveSessionState("locked");
       void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
+      wipeEditorViewportForPurge(evt.reason);
       setBanner(
         `Session locked (${evt.reason}): purged ${evt.purged_document_sessions} document session(s).`,
         null,
@@ -1212,6 +1253,7 @@ async function bootstrap(): Promise<void> {
       void viewerController.purgeLocalOnly(`session_purged:${evt.reason}`);
       state.lastWorkspaceId = "";
       state.lastDeviceId = "";
+      wipeEditorViewportForPurge(evt.reason);
       setBanner(
         `Memory purge complete (${evt.reason}): scrubbed ${evt.purged_secret_targets} target(s).`,
         null,
