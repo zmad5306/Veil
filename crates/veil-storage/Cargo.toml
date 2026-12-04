@@ -13,9 +13,11 @@ authors.workspace = true
 # zero-knowledge blind-storage boundary at the crate graph level.
 bytes.workspace = true
 chrono.workspace = true
+hex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
