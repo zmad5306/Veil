@@ -32,8 +32,9 @@ use veil_crypto::{CipherSuite, ENVELOPE_FORMAT_VERSION, KdfParams, PurgeRegistry
 use zeroize::Zeroize as _;
 
 pub use crate::capability::{
-    CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_SIGNATURE_ALGORITHM, CapabilityAccessMode,
-    CapabilityClaimsDto, CapabilityPublicKeyDto, ExpectedCapabilityContext,
+    CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_PINS_FILENAME, CAPABILITY_PINS_SCHEMA_VERSION,
+    CAPABILITY_SIGNATURE_ALGORITHM, CapabilityAccessMode, CapabilityClaimsDto, CapabilityKeyPin,
+    CapabilityPinStore, CapabilityPublicKeyDto, ExpectedCapabilityContext,
     SignedCapabilityClaimDto,
 };
 pub use crate::client::{
@@ -77,6 +78,10 @@ pub struct Cli {
     /// Local Nextcloud sync root housing `/Veil/<opaque-workspace-id>/<opaque-blob-id>`.
     #[arg(long, env = "VEIL_SYNC_ROOT", global = true)]
     pub sync_root: Option<PathBuf>,
+
+    /// Optional 64-hex SHA-256 fingerprint pin for the server's Ed25519 capability verifying key.
+    #[arg(long, env = "VEIL_SERVER_CAPABILITY_KEY_FINGERPRINT", global = true)]
+    pub server_capability_key_fingerprint: Option<String>,
 
     /// Emit machine-readable JSON output to stdout.
     #[arg(long, global = true, default_value_t = false)]
@@ -644,6 +649,7 @@ pub async fn run_cli_with_io_and_clock(
         api,
         store,
         sync_root,
+        pinned_capability_key_fingerprint: cli.server_capability_key_fingerprint,
         json: cli.json,
         kdf_params,
         registry,

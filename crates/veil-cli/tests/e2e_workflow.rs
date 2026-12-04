@@ -838,10 +838,20 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
     assert_eq!(upd_json["cipher_suite"], "chacha20-poly1305");
     assert_eq!(upd_json["revoked_previous_envelopes"], 1);
     assert_eq!(upd_json["stored_new_envelopes"], 1);
-    assert_eq!(upd_json["opaque_blob_id"], opaque_blob_id);
+    assert_eq!(upd_json["previous_opaque_blob_id"], opaque_blob_id);
+    let opaque_blob_id_v2 = upd_json["opaque_blob_id"].as_str().unwrap().to_owned();
+    assert_ne!(
+        opaque_blob_id_v2, opaque_blob_id,
+        "crash-safe update must allocate a fresh opaque blob ID prior to server rotation"
+    );
 
-    // Verify ciphertext changed on disk and old blob was atomically replaced in place.
-    let ciphertext_v2 = fs::read(&blob_disk_path).unwrap();
+    // Verify old v1 blob was removed ONLY after commit and new v2 blob contains distinct ciphertext.
+    assert!(!blob_disk_path.exists());
+    let blob_disk_path_v2 = harness
+        .veil_sync_dir()
+        .join(&workspace_id)
+        .join(&opaque_blob_id_v2);
+    let ciphertext_v2 = fs::read(&blob_disk_path_v2).unwrap();
     assert_ne!(ciphertext_v1, ciphertext_v2);
     assert_sync_root_zero_plaintext(
         harness.sync_root_path(),
@@ -956,6 +966,10 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
         .unwrap();
     assert_eq!(bob_list.json()["access_mode"], "view_only");
     assert_eq!(bob_list.json()["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        bob_list.json()["entries"][0]["opaque_blob_id"],
+        opaque_blob_id_v2
+    );
 
     harness.advance_totp_window();
     let bob_open_code = harness.generate_totp_code(&bob.totp_secret);
@@ -982,6 +996,74 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
     assert_eq!(bob_open_json["access_mode"], "view_only");
     assert_eq!(bob_open_json["key_version"], 2);
     assert_eq!(bob_open_json["plaintext_sha256"], sha256_hex(plaintext_v2));
+
+    // Collaborator preservation check: Alice updates (v2 -> v3) WITHOUT passing --recipient-user;
+    // Bob must automatically receive a v3 envelope and remain able to open the rotated revision.
+    let plaintext_v3 = b"REVISION THREE: COLLABORATOR PRESERVATION VERIFIED $3.25B";
+    let input_v3 = harness.work_dir.path().join("Q4_Term_Sheet_v3.docx");
+    fs::write(&input_v3, plaintext_v3).unwrap();
+
+    harness.advance_totp_window();
+    let rot3_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut rot3_in = ScriptedSecretInput::from_stdin_lines([&alice.passphrase, &rot3_code]);
+    let rot3_out = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "update",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &resource_id,
+                "--input",
+                input_v3.to_str().unwrap(),
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot3_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot3_out["previous_key_version"], 2);
+    assert_eq!(rot3_out["new_key_version"], 3);
+    assert_eq!(
+        rot3_out["stored_new_envelopes"], 2,
+        "v3 rotation must wrap for both Alice and previously shared collaborator Bob"
+    );
+    let opaque_blob_id_v3 = rot3_out["opaque_blob_id"].as_str().unwrap().to_owned();
+    let blob_disk_path_v3 = harness
+        .veil_sync_dir()
+        .join(&workspace_id)
+        .join(&opaque_blob_id_v3);
+    let ciphertext_v3 = fs::read(&blob_disk_path_v3).unwrap();
+
+    harness.advance_totp_window();
+    let bob_v3_code = harness.generate_totp_code(&bob.totp_secret);
+    let mut bob_v3_in = ScriptedSecretInput::from_stdin_lines([&bob.passphrase, &bob_v3_code]);
+    let bob_v3_open = harness
+        .run_cli(
+            &bob.config_dir,
+            &[
+                "--json",
+                "open",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &resource_id,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut bob_v3_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(bob_v3_open["access_mode"], "view_only");
+    assert_eq!(bob_v3_open["key_version"], 3);
+    assert_eq!(bob_v3_open["plaintext_sha256"], sha256_hex(plaintext_v3));
 
     // Bob attempting `--output` under verified ViewOnly capability MUST be blocked locally.
     let bob_export_path = harness.work_dir.path().join("bob_forbidden_export.bin");
@@ -1036,12 +1118,13 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
     assert_eq!(bob_update_err.http_status(), Some(403));
     assert_eq!(bob_update_err.server_code(), Some("ROLE_INSUFFICIENT"));
     assert_eq!(
-        fs::read(&blob_disk_path).unwrap(),
-        ciphertext_v2,
+        fs::read(&blob_disk_path_v3).unwrap(),
+        ciphertext_v3,
         "denied update must never mutate on-disk ciphertext"
     );
 
-    // 4a. Admin revokes Bob's workspace role -> Bob's next `open` receives explicit 403 & zero keys.
+    // 4a. Admin revokes Bob's workspace role -> Bob's next `open` receives explicit 403 & zero keys,
+    // and Alice's subsequent rotation (v3 -> v4) automatically prunes revoked Bob.
     harness
         .admin_revoke_role(&mut admin, &workspace_id, &bob.user_id)
         .await;
@@ -1069,6 +1152,38 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
         .unwrap_err();
     assert_eq!(bob_revoked_err.http_status(), Some(403));
     assert_eq!(bob_revoked_err.server_code(), Some("NO_ROLE_ASSIGNMENT"));
+
+    let plaintext_v4 = b"REVISION FOUR: REVOKED COLLABORATOR PRUNED AUTOMATICALLY";
+    let input_v4 = harness.work_dir.path().join("Q4_Term_Sheet_v4.docx");
+    fs::write(&input_v4, plaintext_v4).unwrap();
+    harness.advance_totp_window();
+    let rot4_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut rot4_in = ScriptedSecretInput::from_stdin_lines([&alice.passphrase, &rot4_code]);
+    let rot4_out = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "update",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &resource_id,
+                "--input",
+                input_v4.to_str().unwrap(),
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot4_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot4_out["new_key_version"], 4);
+    assert_eq!(
+        rot4_out["stored_new_envelopes"], 1,
+        "revoked collaborator Bob must be pruned automatically during rotation"
+    );
 
     // 4b. Re-assign Viewer role + add explicit ABAC Deny rule -> Bob receives 403 EXPLICIT_ABAC_DENY.
     harness
@@ -1481,4 +1596,271 @@ async fn open_rejects_expired_capability_claim_offline() {
         matches!(err, CliError::CapabilityDenied(ref msg) if msg.contains("expired")),
         "expected CapabilityDenied(expired), got: {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Capability Key TOFU Pinning & Unexpected Substitution Rejection
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn capability_key_tofu_pinning_rejects_unexpected_server_key_substitution() {
+    let harness = E2eHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice = harness
+        .provision_cli_user(
+            "alice_pin",
+            "alice_pin@veil.test",
+            "AlicePinPassword!2026",
+            "dev_alice_pin",
+            "AlicePinPassphrase!2026",
+        )
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut create_input = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let ws_id = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "create",
+                "--name",
+                "Pin_Test_WS",
+                "--totp-stdin",
+            ],
+            &mut create_input,
+        )
+        .await
+        .unwrap()
+        .json()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    harness
+        .admin_assign_role(&mut admin, &ws_id, &alice.user_id, "owner")
+        .await;
+
+    let sample = harness.work_dir.path().join("pin_doc.txt");
+    fs::write(&sample, b"PINNED_KEY_DOCUMENT").unwrap();
+
+    // First encrypt triggers TOFU pinning of the server Ed25519 verifying key.
+    harness.advance_totp_window();
+    let enc_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut enc_in = ScriptedSecretInput::from_stdin_lines([&alice.passphrase, &enc_code]);
+    let res_id = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "encrypt",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                sample.to_str().unwrap(),
+                "--virtual-path",
+                "/Pin/doc.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc_in,
+        )
+        .await
+        .unwrap()
+        .json()["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pins_path = alice.config_dir.join(veil_cli::CAPABILITY_PINS_FILENAME);
+    assert!(
+        pins_path.exists(),
+        "expected TOFU capability_pins.json to be created on first retrieval"
+    );
+
+    // Mismatched explicit --server-capability-key-fingerprint must fail closed.
+    harness.advance_totp_window();
+    let bad_fp_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut bad_fp_in = ScriptedSecretInput::from_stdin_lines([&alice.passphrase, &bad_fp_code]);
+    let bad_fp_err = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--server-capability-key-fingerprint",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "open",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &res_id,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut bad_fp_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_fp_err, CliError::CapabilityDenied(_)));
+
+    // Simulate server key substitution by mutating the locally pinned fingerprint -> open must fail closed!
+    let mut pins_json: Value = serde_json::from_slice(&fs::read(&pins_path).unwrap()).unwrap();
+    let server_pin = pins_json["pins"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    server_pin["fingerprint_sha256"] =
+        json!("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    fs::write(&pins_path, serde_json::to_vec_pretty(&pins_json).unwrap()).unwrap();
+
+    harness.advance_totp_window();
+    let sub_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut sub_in = ScriptedSecretInput::from_stdin_lines([&alice.passphrase, &sub_code]);
+    let sub_err = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "open",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &res_id,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut sub_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(sub_err, CliError::CapabilityDenied(ref msg) if msg.contains("changed unexpectedly")),
+        "expected TOFU substitution rejection, got: {sub_err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Multi-Device Deferred Workspace Sync Preserves All Active Devices
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn multi_device_deferred_workspace_create_syncs_all_active_devices() {
+    let harness = E2eHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice = harness
+        .provision_cli_user(
+            "alice_mdev",
+            "alice_mdev@veil.test",
+            "AliceMdevPassword!2026",
+            "dev_alice_laptop",
+            "AliceLaptopPassphrase!2026",
+        )
+        .await;
+
+    // Enroll a second active device for Alice in the same config_dir.
+    let second_passphrase = "AliceDesktopPassphrase!2026";
+    harness.advance_totp_window();
+    let dev2_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut dev2_in = ScriptedSecretInput::from_stdin_lines([second_passphrase, &dev2_code]);
+    harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_alice_desktop",
+                "--label",
+                "desktop",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut dev2_in,
+        )
+        .await
+        .unwrap();
+
+    // Create workspace prior to role assignment -> defers sync for BOTH active devices.
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let create_json = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "create",
+                "--name",
+                "MultiDevice_WS",
+                "--totp-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let ws_id = create_json["workspace_id"].as_str().unwrap().to_owned();
+    assert_eq!(create_json["wrapped_devices"], 2);
+    assert_eq!(create_json["server_synced"], false);
+
+    // Admin assigns Owner; Alice mounts to publish the full deferred multi-device WKEK batch.
+    harness
+        .admin_assign_role(&mut admin, &ws_id, &alice.user_id, "owner")
+        .await;
+    harness.advance_totp_window();
+    let mount_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut mount_in = ScriptedSecretInput::from_stdin_lines([mount_code]);
+    let mount_json = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(mount_json["pending_envelope_synced"], true);
+
+    // BOTH devices (`dev_alice_laptop` and `dev_alice_desktop`) must independently decrypt the manifest!
+    for (dev_id, passphrase) in [
+        ("dev_alice_laptop", alice.passphrase.as_str()),
+        ("dev_alice_desktop", second_passphrase),
+    ] {
+        harness.advance_totp_window();
+        let list_code = harness.generate_totp_code(&alice.totp_secret);
+        let mut list_in = ScriptedSecretInput::from_stdin_lines([passphrase, &list_code]);
+        let list_json = harness
+            .run_cli(
+                &alice.config_dir,
+                &[
+                    "--json",
+                    "list",
+                    "--workspace-id",
+                    &ws_id,
+                    "--device-id",
+                    dev_id,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut list_in,
+            )
+            .await
+            .unwrap()
+            .json();
+        assert_eq!(list_json["display_name"], "MultiDevice_WS");
+    }
 }

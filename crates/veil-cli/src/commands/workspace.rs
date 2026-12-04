@@ -152,13 +152,6 @@ async fn create_inner(
         })?;
         wrapped_envelopes.push(wrapped);
     }
-    let caller_wrapped_env = wrapped_envelopes
-        .iter()
-        .find(|env| env.recipient_device_id == device_id.as_str())
-        .cloned()
-        .ok_or_else(|| {
-            CliError::Config("active device was missing from wrapped WKEK batch".to_owned())
-        })?;
 
     // Mount ONLY this workspace in NextcloudSyncBackend and initialize the encrypted manifest.
     let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
@@ -236,13 +229,14 @@ async fn create_inner(
         )
         .await;
 
-    let (server_synced, pending_env) = match publish_res {
-        Ok(_) => (true, None),
+    let wrapped_devices = wrapped_envelopes.len();
+    let (server_synced, pending_envelopes) = match publish_res {
+        Ok(_) => (true, Vec::new()),
         Err(CliError::Server {
             status: 403,
             ref code,
             ..
-        }) if code == "NO_ROLE_ASSIGNMENT" => (false, Some(caller_wrapped_env)),
+        }) if code == "NO_ROLE_ASSIGNMENT" => (false, wrapped_envelopes),
         Err(err) => {
             let _ = backend.delete_blob(&manifest_addr, None).await;
             return Err(err);
@@ -256,7 +250,7 @@ async fn create_inner(
         manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
         manifest_blob_id: Some(manifest_blob_name.as_str().to_owned()),
         mounted_at: now,
-        pending_wkek_envelope: pending_env,
+        pending_wkek_envelopes: pending_envelopes,
     };
     ws_store.save(core_ws_id, &local_state)?;
 
@@ -267,7 +261,7 @@ async fn create_inner(
         cipher_suite: cipher_suite.as_str().to_owned(),
         workspace_dir: workspace_dir.display().to_string(),
         key_version: 1,
-        wrapped_devices: wrapped_envelopes.len(),
+        wrapped_devices,
         server_synced,
     };
 
@@ -360,7 +354,7 @@ async fn mount_inner(
 
     if existing
         .as_ref()
-        .is_some_and(|st| st.pending_wkek_envelope.is_some())
+        .is_some_and(|st| !st.pending_wkek_envelopes.is_empty())
     {
         let device_id: DeviceId = resolve_device_id(session, args.device_id.as_deref())?;
         ensure_step_up(ctx, session, args.totp_stdin).await?;
@@ -379,7 +373,7 @@ async fn mount_inner(
             manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
             manifest_blob_id: None,
             mounted_at: ctx.now(),
-            pending_wkek_envelope: None,
+            pending_wkek_envelopes: Vec::new(),
         },
     };
     ws_store.save(core_ws_id, &updated)?;

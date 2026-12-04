@@ -103,15 +103,24 @@ pub fn wrap_file_dek_for_server(
 }
 
 /// Reconstructs a [`FileKeyEnvelope`] from a server [`WrappedKeyEnvelopeDto`] and unwraps
-/// the 256-bit DEK directly into a swap-pinned [`SecretBuffer`].
+/// the 256-bit DEK directly into a swap-pinned [`SecretBuffer`], failing closed if
+/// `dto.key_version != expected_key_version`.
+#[allow(clippy::too_many_arguments)]
 pub fn unwrap_file_dek_from_server(
     dto: &WrappedKeyEnvelopeDto,
     client_privkey: &X25519SecretKey,
     expected_workspace_id: &str,
     expected_resource_id: &str,
     expected_device_id: &str,
+    expected_key_version: u32,
     policy: MemoryLockPolicy,
 ) -> Result<(SecretBuffer, CipherSuite), CliError> {
+    if dto.key_version != expected_key_version {
+        return Err(CliError::CapabilityDenied(format!(
+            "file key envelope key_version mismatch: expected {expected_key_version}, got {}",
+            dto.key_version
+        )));
+    }
     let payload_cipher_suite = parse_cipher_suite_str(&dto.payload_cipher_suite)?;
     let wrapped_key = decode_wrapped_key_from_server(dto, EnvelopeScope::File)?;
 
@@ -169,14 +178,22 @@ pub fn wrap_workspace_key_for_server(
 }
 
 /// Reconstructs a [`WorkspaceKeyEnvelope`] from a server [`WrappedKeyEnvelopeDto`] and unwraps
-/// the 256-bit WKEK directly into a swap-pinned [`SecretBuffer`].
+/// the 256-bit WKEK directly into a swap-pinned [`SecretBuffer`], failing closed if
+/// `dto.key_version != expected_key_version`.
 pub fn unwrap_workspace_key_from_server(
     dto: &WrappedKeyEnvelopeDto,
     client_privkey: &X25519SecretKey,
     expected_workspace_id: &str,
     expected_device_id: &str,
+    expected_key_version: u32,
     policy: MemoryLockPolicy,
 ) -> Result<(SecretBuffer, CipherSuite), CliError> {
+    if dto.key_version != expected_key_version {
+        return Err(CliError::CapabilityDenied(format!(
+            "workspace key envelope key_version mismatch: expected {expected_key_version}, got {}",
+            dto.key_version
+        )));
+    }
     let payload_cipher_suite = parse_cipher_suite_str(&dto.payload_cipher_suite)?;
     let wrapped_key = decode_wrapped_key_from_server(dto, EnvelopeScope::Workspace)?;
 
@@ -344,11 +361,26 @@ mod tests {
             "ws_alpha",
             "res_doc_01",
             "dev_alice_01",
+            3,
             MemoryLockPolicy::NoLock,
         )
         .unwrap();
         assert_eq!(suite, CipherSuite::ChaCha20Poly1305);
         assert_eq!(recovered_dek.as_slice(), dek.as_slice());
+
+        // Mismatched expected_key_version must fail closed.
+        assert!(matches!(
+            unwrap_file_dek_from_server(
+                &file_dto,
+                kp.secret_key(),
+                "ws_alpha",
+                "res_doc_01",
+                "dev_alice_01",
+                4,
+                MemoryLockPolicy::NoLock,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
 
         // Cross-scope substitution (file envelope opened as workspace envelope) must fail.
         assert!(matches!(
@@ -357,6 +389,7 @@ mod tests {
                 kp.secret_key(),
                 "ws_alpha",
                 "dev_alice_01",
+                3,
                 MemoryLockPolicy::NoLock,
             ),
             Err(CliError::Crypto(CryptoError::AuthenticationFailed))
@@ -381,10 +414,24 @@ mod tests {
             kp.secret_key(),
             "ws_alpha",
             "dev_alice_01",
+            1,
             MemoryLockPolicy::NoLock,
         )
         .unwrap();
         assert_eq!(ws_suite, CipherSuite::Aes256Gcm);
         assert_eq!(recovered_wkek.as_slice(), wkek.as_slice());
+
+        // Workspace envelope version mismatch must fail closed.
+        assert!(matches!(
+            unwrap_workspace_key_from_server(
+                &ws_dto,
+                kp.secret_key(),
+                "ws_alpha",
+                "dev_alice_01",
+                2,
+                MemoryLockPolicy::NoLock,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
     }
 }

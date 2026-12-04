@@ -9,8 +9,8 @@
 //! - Plaintext temporary files are NEVER created inside the Nextcloud sync
 //!   directory or OS temp directory.
 //! - Every `open`, `update`, `list`, `encrypt`, and `share` retrieval offline-verifies
-//!   the server's RFC 8032 Ed25519 `SignedCapabilityClaim` signature, expiry,
-//!   and single-use anti-replay nonce before using any key material.
+//!   the server's pinned RFC 8032 Ed25519 `SignedCapabilityClaim` signature, key ID,
+//!   expiry, and single-use anti-replay nonce before using any key material.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -24,12 +24,12 @@ use uuid::Uuid;
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
     CipherSuite, DEFAULT_CHUNK_SIZE, DocumentMetadata, EncryptedWorkspaceManifest,
-    MemoryLockPolicy, OpaqueBlobName, PayloadKey, SealedBlob, WorkspaceManifest,
-    decrypt_sealed_blob_metadata, generate_symmetric_key, seal_blob_stream,
+    MemoryLockPolicy, OpaqueBlobName, PayloadKey, SealedBlob, SharedSecretHandle,
+    WorkspaceManifest, decrypt_sealed_blob_metadata, generate_symmetric_key, seal_blob_stream,
 };
 use veil_storage::{
-    BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BlobStream, StorageBackend as _,
-    WriteCondition,
+    BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BlobStream, NextcloudSyncBackend,
+    StorageBackend as _, WriteCondition,
 };
 
 use crate::capability::CapabilityAccessMode;
@@ -46,6 +46,13 @@ use crate::envelope_codec::{
 use crate::error::CliError;
 use crate::session::write_secure_file_atomic;
 use crate::{EncryptArgs, ListArgs, OpenArgs, ShareArgs, UpdateArgs};
+
+/// Maximum optimistic-concurrency retry attempts for read-modify-write updates
+/// against the encrypted workspace manifest blob.
+const MAX_MANIFEST_UPDATE_RETRIES: usize = 5;
+
+/// Maximum symlink indirection depth followed when checking `--output` safety.
+const MAX_SYMLINK_HOPS: usize = 16;
 
 /// Non-secret summary emitted by `veil encrypt`.
 #[derive(Debug, Clone, Serialize)]
@@ -163,7 +170,9 @@ pub struct UpdateOutput {
     pub workspace_id: String,
     /// Opaque resource identifier.
     pub resource_id: String,
-    /// Opaque blob identifier atomically replaced in blind storage.
+    /// Superseded opaque blob identifier replaced after server rotation committed.
+    pub previous_opaque_blob_id: String,
+    /// New opaque blob identifier committed for the rotated revision.
     pub opaque_blob_id: String,
     /// Previous monotonic key version before rotation.
     pub previous_key_version: u32,
@@ -196,6 +205,14 @@ pub struct ShareOutput {
     pub shared_envelopes: u64,
     /// Whether the workspace manifest WKEK envelope was also shared with the recipient.
     pub manifest_shared: bool,
+}
+
+/// Unlocked manifest update context holding the pinned WKEK, manifest storage address,
+/// and payload cipher suite for optimistic-concurrency read-modify-write retries.
+struct UnlockedManifestContext {
+    wkek_handle: SharedSecretHandle<PayloadKey>,
+    manifest_addr: BlobAddress,
+    manifest_cipher: CipherSuite,
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +285,7 @@ async fn encrypt_inner(
     resource_id: &ResourceId,
     cipher_suite: CipherSuite,
     wrap_alg: veil_crypto::KeyWrapAlgorithm,
-    doc_meta_handle: &veil_crypto::SharedSecretHandle<DocumentMetadata>,
+    doc_meta_handle: &SharedSecretHandle<DocumentMetadata>,
 ) -> Result<EncryptOutput, CliError> {
     let device_id = resolve_device_id(session, args.device_id.as_deref())?;
     let keypair_handle = unlock_device_keypair(ctx, session, &device_id, args.passphrase_stdin)?;
@@ -278,76 +295,32 @@ async fn encrypt_inner(
     let storage_ws_id = core_ws_id.to_storage_id()?;
 
     // If this workspace was initialized before an admin assigned a role, publish its pending
-    // wrapped WKEK envelope now (enforcing KeyWrapCreate on veil-server).
+    // wrapped WKEK envelopes now (enforcing KeyWrapCreate on veil-server).
     let _ = sync_pending_workspace_manifest_envelope(ctx, session, core_ws_id, &device_id).await?;
 
     // Check editable manifest access BEFORE writing any blob to blind storage so ViewOnly
     // principals are rejected cleanly by veil-server without touching storage.
-    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
-    let manifest_ctx = match ephemeral_retrieve_verified(
+    let manifest_ctx = unlock_manifest_for_mutation(
         ctx,
         session,
         core_ws_id,
-        &manifest_res_id,
+        &storage_ws_id,
         &device_id,
-        Some(CapabilityAccessMode::Editable),
+        &keypair_handle,
+        true,
     )
-    .await
-    {
-        Ok(resp) => {
-            if resp.capability_claim.claims.access_mode != CapabilityAccessMode::Editable {
-                return Err(CliError::CapabilityDenied(
-                    "workspace capability claim is view_only; encryption/upload is not permitted"
-                        .to_owned(),
-                ));
-            }
-            let manifest_env = find_active_device_envelope(
-                &resp.envelopes,
-                device_id.as_str(),
-                resp.current_key_version,
-            )?;
-            let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
-                unwrap_workspace_key_from_server(
-                    manifest_env,
-                    kp.secret_key(),
-                    core_ws_id.as_str(),
-                    device_id.as_str(),
-                    MemoryLockPolicy::BestEffort,
-                )
-            })?;
-            let wkek_key = PayloadKey::from_secret_buffer(wkek_buf)?;
-            let wkek_handle = ctx.registry.register_secret(wkek_key);
-
-            let manifest_blob_id = BlobId::new(&resp.current_blob_id)?;
-            let manifest_addr = BlobAddress::new(storage_ws_id.clone(), manifest_blob_id);
-            let (manifest_bytes, manifest_meta) =
-                backend.get_blob(&manifest_addr).await?.into_bytes().await?;
-            let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
-            let manifest = wkek_handle.with_lock(|key| {
-                encrypted_manifest.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
-            })?;
-            let manifest_handle = ctx.registry.register_secret(manifest);
-            Some((
-                wkek_handle,
-                manifest_handle,
-                manifest_addr,
-                manifest_meta.version,
-                manifest_cipher,
-            ))
-        }
-        Err(CliError::Server { status: 404, .. }) => None,
-        Err(err) => return Err(err),
-    };
+    .await?;
 
     // Resolve recipient device public keys: all active devices of the caller plus any
     // explicitly requested --recipient-user devices.
-    let target_recipients = collect_target_device_pubkeys(
+    let (target_recipients, active_collaborators) = collect_target_device_pubkeys(
         ctx,
         session,
         core_ws_id,
         None,
         &device_id,
         &args.recipient_user,
+        &BTreeSet::new(),
     )
     .await?;
 
@@ -437,48 +410,31 @@ async fn encrypt_inner(
         }
     };
 
-    // Update the encrypted WorkspaceManifest atomically with optimistic concurrency.
-    let manifest_revision = if let Some((
-        wkek_handle,
-        manifest_handle,
-        manifest_addr,
-        manifest_version,
-        manifest_cipher,
-    )) = manifest_ctx
-    {
+    // Update the encrypted WorkspaceManifest atomically with bounded retry on concurrent
+    // optimistic-concurrency conflicts so the document is never left orphaned.
+    let manifest_revision = if let Some(mctx) = manifest_ctx {
         let now = ctx.now();
-        let (new_rev, updated_wire) = manifest_handle.with_lock(|manifest| {
-            manifest.record_entry(&args.virtual_path, blob_name.clone())?;
-            manifest.custom_attributes.insert(
-                manifest_resource_attr_key(&args.virtual_path),
-                resource_id.as_str().to_owned(),
-            );
-            manifest.bump_revision(now)?;
-            let rev = manifest.revision;
-            let wire = wkek_handle.with_lock(|key| {
-                let enc = EncryptedWorkspaceManifest::seal(
-                    crypto_ws_id,
-                    manifest,
-                    manifest_cipher,
-                    key,
-                    WORKSPACE_MANIFEST_AAD_CONTEXT,
-                )?;
-                enc.to_bytes()
-            })?;
-            Ok::<(u64, Vec<u8>), CliError>((rev, wire))
-        })?;
-
-        manifest_handle.purge_now();
-        wkek_handle.purge_now();
-
-        backend
-            .put_blob_atomic(
-                &manifest_addr,
-                BlobStream::from_bytes(updated_wire),
-                WriteCondition::IfMatch(manifest_version),
-            )
-            .await?;
-        Some(new_rev)
+        let rev = update_workspace_manifest_with_retry(
+            &backend,
+            &ctx.registry,
+            crypto_ws_id,
+            &mctx,
+            now,
+            |manifest| {
+                manifest.record_entry(&args.virtual_path, blob_name.clone())?;
+                manifest.custom_attributes.insert(
+                    manifest_resource_attr_key(&args.virtual_path),
+                    resource_id.as_str().to_owned(),
+                );
+                if !active_collaborators.is_empty() {
+                    set_manifest_shares(manifest, resource_id.as_str(), &active_collaborators);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        mctx.wkek_handle.purge_now();
+        Some(rev)
     } else {
         None
     };
@@ -565,7 +521,7 @@ async fn list_inner(
     let keypair_handle = unlock_device_keypair(ctx, session, &device_id, args.passphrase_stdin)?;
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
-    // Policy-checked ephemeral retrieval + Ed25519 signature & expiry verification for manifest.
+    // Policy-checked ephemeral retrieval + pinned Ed25519 signature & expiry verification.
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let retrieved =
         ephemeral_retrieve_verified(ctx, session, core_ws_id, &manifest_res_id, &device_id, None)
@@ -584,6 +540,7 @@ async fn list_inner(
             kp.secret_key(),
             core_ws_id.as_str(),
             device_id.as_str(),
+            retrieved.current_key_version,
             MemoryLockPolicy::BestEffort,
         )
     })?;
@@ -731,7 +688,7 @@ async fn list_inner(
 /// Executes `veil open --workspace-id <WS_ID> --resource-id <RES_ID> [--inspect-only | --output <PATH>]`.
 ///
 /// Obtains fresh TOTP step-up assertion, executes ephemeral key retrieval from `veil-server`,
-/// offline-verifies the Ed25519 `SignedCapabilityClaim` signature & expiry, enforces
+/// offline-verifies the pinned Ed25519 `SignedCapabilityClaim` signature & expiry, enforces
 /// `view_only` restrictions (blocking `--output`), unwraps DEK into swap-pinned `PayloadKey`,
 /// decrypts ciphertext from `NextcloudSyncBackend::get_blob` strictly in memory
 /// (`ZeroizingPlaintext`), emits inspection metadata (or writes output only if explicitly
@@ -774,7 +731,7 @@ async fn open_inner(
     let keypair_handle = unlock_device_keypair(ctx, session, &device_id, args.passphrase_stdin)?;
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
-    // Ephemeral retrieval + strict offline Ed25519 SignedCapabilityClaim verification.
+    // Ephemeral retrieval + strict pinned Ed25519 SignedCapabilityClaim verification.
     let retrieved =
         ephemeral_retrieve_verified(ctx, session, core_ws_id, resource_id, &device_id, None)
             .await?;
@@ -800,6 +757,7 @@ async fn open_inner(
             core_ws_id.as_str(),
             resource_id.as_str(),
             device_id.as_str(),
+            retrieved.current_key_version,
             MemoryLockPolicy::BestEffort,
         )
     })?;
@@ -936,10 +894,17 @@ async fn open_inner(
 
 /// Executes `veil update --workspace-id <WS_ID> --resource-id <RES_ID> --input <LOCAL_FILE>`.
 ///
-/// Verifies `Editable` capability claim from `veil-server` (rejecting both server-side and
-/// locally if `ViewOnly`), rotates DEK + fresh CSPRNG nonce (`key_version + 1`), atomically
-/// replaces the opaque blob via `put_blob_atomic` with `WriteCondition::IfMatch`, publishes
-/// rotated wrapped envelopes to `POST /v1/keys/rotate`, and purges all keys/plaintext before exit.
+/// Crash-safe rotation workflow:
+/// 1. Verifies `Editable` capability claim from `veil-server` (rejecting both server-side
+///    and locally if `ViewOnly`).
+/// 2. Preserves existing authorized collaborators tracked in `WorkspaceManifest` (pruning
+///    any revoked collaborators automatically) alongside any explicit `--recipient-user` flags.
+/// 3. Rotates DEK + fresh CSPRNG nonces (`key_version + 1`) and writes a brand-new opaque
+///    blob via `put_blob_atomic(..., WriteCondition::IfNotExists)` without mutating the live
+///    superseded blob.
+/// 4. Commits rotation atomically on `veil-server` via `POST /v1/keys/rotate` with `new_blob_id`.
+/// 5. Updates `WorkspaceManifest` with bounded optimistic-concurrency (`IfMatch`) retry and
+///    only then deletes the superseded blob via `delete_blob(..., Some(&prev_version))`.
 pub async fn update(
     ctx: &mut CommandContext<'_>,
     args: &UpdateArgs,
@@ -993,7 +958,7 @@ async fn update_inner(
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
     // Request Editable access mode so veil-server denies ViewOnly/Viewer principals with 403
-    // before releasing any wrapped envelope, and offline-verify the signed claim.
+    // before releasing any wrapped envelope, and offline-verify the pinned signed claim.
     let retrieved = ephemeral_retrieve_verified(
         ctx,
         session,
@@ -1029,10 +994,10 @@ async fn update_inner(
             core_ws_id.as_str(),
             resource_id.as_str(),
             device_id.as_str(),
+            current_key_version,
             MemoryLockPolicy::BestEffort,
         )
     })?;
-    keypair_handle.purge_now();
 
     let old_dek_key = PayloadKey::from_secret_buffer(old_dek_buf)?;
     let old_dek_handle = ctx.registry.register_secret(old_dek_key);
@@ -1042,18 +1007,44 @@ async fn update_inner(
 
     let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
     let storage_ws_id = core_ws_id.to_storage_id()?;
-    let blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
-    let blob_id = BlobId::new(blob_name.as_str())?;
-    let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
+    let old_blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
+    let old_blob_id = BlobId::new(old_blob_name.as_str())?;
+    let old_blob_addr = BlobAddress::new(storage_ws_id.clone(), old_blob_id);
 
-    // Fetch existing blob to capture its optimistic-concurrency VersionToken and
-    // decrypt ONLY its DocumentMetadata header for revision tracking.
+    // Unlock workspace manifest context so we preserve existing collaborators during rotation
+    // and update the manifest's opaque blob reference after commit.
+    let manifest_ctx = unlock_manifest_for_mutation(
+        ctx,
+        session,
+        core_ws_id,
+        &storage_ws_id,
+        &device_id,
+        &keypair_handle,
+        false,
+    )
+    .await?;
+    keypair_handle.purge_now();
+
+    let tracked_collaborators = if let Some(mctx) = &manifest_ctx {
+        read_tracked_collaborators(
+            &backend,
+            &ctx.registry,
+            crypto_ws_id,
+            mctx,
+            resource_id.as_str(),
+        )
+        .await?
+    } else {
+        BTreeSet::new()
+    };
+
+    // Fetch existing blob to capture its VersionToken and decrypt ONLY its DocumentMetadata header.
     let (previous_blob_bytes, previous_blob_meta) =
-        backend.get_blob(&blob_addr).await?.into_bytes().await?;
+        backend.get_blob(&old_blob_addr).await?.into_bytes().await?;
     let mut doc_meta = old_dek_handle.with_lock(|old_key| {
         decrypt_sealed_blob_metadata(
             crypto_ws_id,
-            &blob_name,
+            &old_blob_name,
             old_key,
             resource_id.as_str().as_bytes(),
             Cursor::new(&previous_blob_bytes),
@@ -1062,33 +1053,41 @@ async fn update_inner(
     old_dek_handle.purge_now();
 
     doc_meta.record_revision(ctx.now(), Some(new_plaintext_len))?;
+    let doc_virtual_path = doc_meta.virtual_path.clone();
     let doc_meta_handle = ctx.registry.register_secret(doc_meta);
 
-    // Collect target device public keys for the rotated wrapped envelopes.
-    let target_recipients = collect_target_device_pubkeys(
+    // Collect target device public keys: caller's active devices + explicit --recipient-user
+    // flags + still-authorized tracked collaborators (automatically pruning revoked ones).
+    let (target_recipients, surviving_collaborators) = collect_target_device_pubkeys(
         ctx,
         session,
         core_ws_id,
         Some(resource_id),
         &device_id,
         &args.recipient_user,
+        &tracked_collaborators,
     )
     .await?;
 
-    // Generate a fresh rotated 256-bit DEK inside swap-pinned SecretBuffer memory.
+    // Generate a fresh rotated 256-bit DEK and a brand-new opaque blob ID so the live v1 blob
+    // is never overwritten in place prior to server commit (crash-safe rotation).
     let new_dek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
     let new_dek_key = PayloadKey::from_secret_buffer(new_dek_buf.try_clone()?)?;
     let new_dek_buf_handle = ctx.registry.register_secret(new_dek_buf);
     let new_dek_key_handle = ctx.registry.register_secret(new_dek_key);
 
-    // Seal updated DocumentMetadata + new plaintext stream with rotated DEK & fresh CSPRNG nonces.
+    let new_blob_name = OpaqueBlobName::random();
+    let new_blob_id = BlobId::new(new_blob_name.as_str())?;
+    let new_blob_addr = BlobAddress::new(storage_ws_id, new_blob_id);
+
+    // Seal updated DocumentMetadata + new plaintext stream bound to new_blob_name.
     let input_file = File::open(&args.input)?;
     let mut rotated_ciphertext = Vec::new();
     doc_meta_handle.with_lock(|meta| {
         new_dek_key_handle.with_lock(|key| {
             seal_blob_stream(
                 crypto_ws_id,
-                &blob_name,
+                &new_blob_name,
                 meta,
                 new_cipher,
                 key,
@@ -1124,16 +1123,16 @@ async fn update_inner(
     new_dek_buf_handle.purge_now();
     doc_meta_handle.purge_now();
 
-    // Atomically replace opaque blob on disk guarded by optimistic concurrency (IfMatch).
-    let replaced_meta = backend
+    // Step 1: Write new ciphertext blob atomically under fresh opaque ID (old blob untouched).
+    backend
         .put_blob_atomic(
-            &blob_addr,
+            &new_blob_addr,
             BlobStream::from_bytes(rotated_ciphertext),
-            WriteCondition::IfMatch(previous_blob_meta.version),
+            WriteCondition::IfNotExists,
         )
         .await?;
 
-    // Publish rotated wrapped envelopes to POST /v1/keys/rotate; roll back blob on failure.
+    // Step 2: Commit rotation + new_blob_id on veil-server; on failure clean up uncommitted new blob.
     let rotate_resp = match ctx
         .api
         .rotate_keys(
@@ -1141,7 +1140,7 @@ async fn update_inner(
             session.step_up_token.as_ref(),
             core_ws_id,
             resource_id,
-            blob_name.as_str(),
+            new_blob_name.as_str(),
             new_key_version,
             &device_id,
             &rotated_envelopes,
@@ -1150,20 +1149,44 @@ async fn update_inner(
     {
         Ok(resp) => resp,
         Err(err) => {
-            let _ = backend
-                .put_blob_atomic(
-                    &blob_addr,
-                    BlobStream::from_bytes(previous_blob_bytes),
-                    WriteCondition::IfMatch(replaced_meta.version),
-                )
-                .await;
+            let _ = backend.delete_blob(&new_blob_addr, None).await;
             return Err(err);
         }
     };
 
+    // Step 3: Update WorkspaceManifest (with IfMatch retry) to reference new_blob_name and
+    // surviving collaborators.
+    if let Some(mctx) = manifest_ctx {
+        let now = ctx.now();
+        let _ = update_workspace_manifest_with_retry(
+            &backend,
+            &ctx.registry,
+            crypto_ws_id,
+            &mctx,
+            now,
+            |manifest| {
+                manifest.record_entry(&doc_virtual_path, new_blob_name.clone())?;
+                manifest.custom_attributes.insert(
+                    manifest_resource_attr_key(&doc_virtual_path),
+                    resource_id.as_str().to_owned(),
+                );
+                set_manifest_shares(manifest, resource_id.as_str(), &surviving_collaborators);
+                Ok(())
+            },
+        )
+        .await?;
+        mctx.wkek_handle.purge_now();
+    }
+
+    // Step 4: Only AFTER server commit + manifest update succeed, delete the superseded old blob.
+    let _ = backend
+        .delete_blob(&old_blob_addr, Some(&previous_blob_meta.version))
+        .await;
+
     let output = UpdateOutput {
         workspace_id: rotate_resp.workspace_id,
         resource_id: rotate_resp.resource_id,
+        previous_opaque_blob_id: old_blob_name.as_str().to_owned(),
         opaque_blob_id: rotate_resp.current_blob_id,
         previous_key_version: current_key_version,
         new_key_version: rotate_resp.current_key_version,
@@ -1178,7 +1201,7 @@ async fn update_inner(
         resource_id = %output.resource_id,
         previous_key_version = output.previous_key_version,
         new_key_version = output.new_key_version,
-        "rotated DEK and atomically replaced encrypted blob"
+        "rotated DEK and committed crash-safe new opaque blob"
     );
 
     if ctx.json {
@@ -1187,7 +1210,11 @@ async fn update_inner(
         writeln!(ctx.stdout, "Updated document with key/nonce rotation:")?;
         writeln!(ctx.stdout, "  workspace_id:    {}", output.workspace_id)?;
         writeln!(ctx.stdout, "  resource_id:     {}", output.resource_id)?;
-        writeln!(ctx.stdout, "  opaque_blob_id:  {}", output.opaque_blob_id)?;
+        writeln!(
+            ctx.stdout,
+            "  opaque_blob_id:  {} -> {}",
+            output.previous_opaque_blob_id, output.opaque_blob_id
+        )?;
         writeln!(
             ctx.stdout,
             "  key_version:     {} -> {}",
@@ -1215,7 +1242,8 @@ async fn update_inner(
 /// unwraps the current DEK (or WKEK) in memory on the client, re-wraps it client-side for
 /// each active recipient device via [`veil_crypto::FileKeyEnvelope::wrap`] /
 /// [`veil_crypto::WorkspaceKeyEnvelope::wrap`], publishes the wrapped envelopes to
-/// `veil-server`, and purges all unwrapped key material before exit.
+/// `veil-server`, records the collaborator in `WorkspaceManifest` so future key rotations
+/// preserve their access, and purges all unwrapped key material before exit.
 pub async fn share(
     ctx: &mut CommandContext<'_>,
     args: &ShareArgs,
@@ -1230,6 +1258,7 @@ pub async fn share(
         ctx,
         &mut session,
         args,
+        &crypto_ws_id,
         &core_ws_id,
         &resource_id,
         &recipient_user_id,
@@ -1245,6 +1274,7 @@ async fn share_inner(
     ctx: &mut CommandContext<'_>,
     session: &mut crate::session::LocalSession,
     args: &ShareArgs,
+    crypto_ws_id: &veil_crypto::WorkspaceId,
     core_ws_id: &WorkspaceId,
     resource_id: &ResourceId,
     recipient_user_id: &UserId,
@@ -1280,7 +1310,7 @@ async fn share_inner(
         )));
     }
 
-    // Retrieve caller's current wrapped envelope and verify Ed25519 capability claim.
+    // Retrieve caller's current wrapped envelope and verify pinned Ed25519 capability claim.
     let retrieved =
         ephemeral_retrieve_verified(ctx, session, core_ws_id, resource_id, &device_id, None)
             .await?;
@@ -1300,6 +1330,7 @@ async fn share_inner(
                 kp.secret_key(),
                 core_ws_id.as_str(),
                 device_id.as_str(),
+                current_key_version,
                 MemoryLockPolicy::BestEffort,
             )
         } else {
@@ -1309,6 +1340,7 @@ async fn share_inner(
                 core_ws_id.as_str(),
                 resource_id.as_str(),
                 device_id.as_str(),
+                current_key_version,
                 MemoryLockPolicy::BestEffort,
             )
         }
@@ -1364,15 +1396,17 @@ async fn share_inner(
         )
         .await?;
 
-    // When sharing a document resource, also share the workspace manifest WKEK envelope so the
-    // recipient can run `veil list --workspace-id <WS_ID>` (ignoring 409 if already shared).
+    // When sharing a document resource, also share the workspace manifest WKEK envelope and
+    // record the recipient in `WorkspaceManifest` so future `veil update` rotations preserve them.
     let manifest_shared = if is_manifest {
         true
     } else {
-        share_workspace_manifest_best_effort(
+        share_and_record_in_manifest_best_effort(
             ctx,
             session,
+            crypto_ws_id,
             core_ws_id,
+            resource_id,
             &device_id,
             recipient_user_id,
             &recipient_devices,
@@ -1428,14 +1462,17 @@ async fn share_inner(
     Ok(output)
 }
 
-async fn share_workspace_manifest_best_effort(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn share_and_record_in_manifest_best_effort(
     ctx: &CommandContext<'_>,
     session: &crate::session::LocalSession,
+    crypto_ws_id: &veil_crypto::WorkspaceId,
     core_ws_id: &WorkspaceId,
+    resource_id: &ResourceId,
     caller_device_id: &DeviceId,
     recipient_user_id: &UserId,
     recipient_devices: &[(String, veil_crypto::X25519PublicKey)],
-    keypair_handle: &veil_crypto::SharedSecretHandle<veil_crypto::ClientKeyPair>,
+    keypair_handle: &SharedSecretHandle<veil_crypto::ClientKeyPair>,
 ) -> bool {
     let Ok(manifest_res_id) = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID) else {
         return false;
@@ -1467,11 +1504,17 @@ async fn share_workspace_manifest_best_effort(
             kp.secret_key(),
             core_ws_id.as_str(),
             caller_device_id.as_str(),
+            retrieved.current_key_version,
             MemoryLockPolicy::BestEffort,
         )
     }) else {
         return false;
     };
+    let wkek_for_manifest = wkek
+        .try_clone()
+        .ok()
+        .and_then(|buf| PayloadKey::from_secret_buffer(buf).ok())
+        .map(|key| ctx.registry.register_secret(key));
     let wkek_handle = ctx.registry.register_secret(wkek);
     let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
 
@@ -1490,27 +1533,62 @@ async fn share_workspace_manifest_best_effort(
             )
         }) else {
             wkek_handle.purge_now();
+            if let Some(h) = wkek_for_manifest {
+                h.purge_now();
+            }
             return false;
         };
         wrapped_batch.push(wrapped);
     }
     wkek_handle.purge_now();
 
-    match ctx
-        .api
-        .share_resource_envelopes(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            core_ws_id,
-            &manifest_res_id,
-            caller_device_id,
-            &wrapped_batch,
-        )
-        .await
-    {
-        Ok(_) | Err(CliError::Server { status: 409, .. }) => true,
-        Err(_) => false,
+    let shared_ok = matches!(
+        ctx.api
+            .share_resource_envelopes(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                core_ws_id,
+                &manifest_res_id,
+                caller_device_id,
+                &wrapped_batch,
+            )
+            .await,
+        Ok(_) | Err(CliError::Server { status: 409, .. })
+    );
+
+    // Record recipient_user_id under `shares:<resource_id>` inside the encrypted WorkspaceManifest
+    // (when sync_root is configured) so future `veil update` rotations automatically preserve access.
+    if let Some(manifest_key_handle) = wkek_for_manifest {
+        if let Ok(backend) = open_mounted_nextcloud(ctx, core_ws_id).await
+            && let Ok(storage_ws_id) = core_ws_id.to_storage_id()
+            && let Ok(manifest_blob_id) = BlobId::new(&retrieved.current_blob_id)
+        {
+            let mctx = UnlockedManifestContext {
+                wkek_handle: manifest_key_handle,
+                manifest_addr: BlobAddress::new(storage_ws_id, manifest_blob_id),
+                manifest_cipher: cipher_suite,
+            };
+            let _ = update_workspace_manifest_with_retry(
+                &backend,
+                &ctx.registry,
+                crypto_ws_id,
+                &mctx,
+                ctx.now(),
+                |manifest| {
+                    let mut shares = parse_manifest_shares(manifest, resource_id.as_str());
+                    shares.insert(recipient_user_id.as_str().to_owned());
+                    set_manifest_shares(manifest, resource_id.as_str(), &shares);
+                    Ok(())
+                },
+            )
+            .await;
+            mctx.wkek_handle.purge_now();
+        } else {
+            manifest_key_handle.purge_now();
+        }
     }
+
+    shared_ok
 }
 
 // ---------------------------------------------------------------------------
@@ -1521,6 +1599,197 @@ fn manifest_resource_attr_key(virtual_path: &str) -> String {
     format!("res:{virtual_path}")
 }
 
+fn manifest_shares_attr_key(resource_id: &str) -> String {
+    format!("shares:{resource_id}")
+}
+
+fn parse_manifest_shares(manifest: &WorkspaceManifest, resource_id: &str) -> BTreeSet<String> {
+    manifest
+        .custom_attributes
+        .get(&manifest_shares_attr_key(resource_id))
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn set_manifest_shares(
+    manifest: &mut WorkspaceManifest,
+    resource_id: &str,
+    collaborators: &BTreeSet<String>,
+) {
+    let key = manifest_shares_attr_key(resource_id);
+    if collaborators.is_empty() {
+        manifest.custom_attributes.remove(&key);
+    } else {
+        let encoded = collaborators
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        manifest.custom_attributes.insert(key, encoded);
+    }
+}
+
+async fn unlock_manifest_for_mutation(
+    ctx: &CommandContext<'_>,
+    session: &crate::session::LocalSession,
+    core_ws_id: &WorkspaceId,
+    storage_ws_id: &veil_storage::WorkspaceId,
+    device_id: &DeviceId,
+    keypair_handle: &SharedSecretHandle<veil_crypto::ClientKeyPair>,
+    require_editable: bool,
+) -> Result<Option<UnlockedManifestContext>, CliError> {
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let requested_mode = if require_editable {
+        Some(CapabilityAccessMode::Editable)
+    } else {
+        None
+    };
+
+    match ephemeral_retrieve_verified(
+        ctx,
+        session,
+        core_ws_id,
+        &manifest_res_id,
+        device_id,
+        requested_mode,
+    )
+    .await
+    {
+        Ok(resp) => {
+            if require_editable
+                && resp.capability_claim.claims.access_mode != CapabilityAccessMode::Editable
+            {
+                return Err(CliError::CapabilityDenied(
+                    "workspace capability claim is view_only; mutation is not permitted".to_owned(),
+                ));
+            }
+            let manifest_env = find_active_device_envelope(
+                &resp.envelopes,
+                device_id.as_str(),
+                resp.current_key_version,
+            )?;
+            let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
+                unwrap_workspace_key_from_server(
+                    manifest_env,
+                    kp.secret_key(),
+                    core_ws_id.as_str(),
+                    device_id.as_str(),
+                    resp.current_key_version,
+                    MemoryLockPolicy::BestEffort,
+                )
+            })?;
+            let wkek_key = PayloadKey::from_secret_buffer(wkek_buf)?;
+            let wkek_handle = ctx.registry.register_secret(wkek_key);
+            let manifest_blob_id = BlobId::new(&resp.current_blob_id)?;
+            Ok(Some(UnlockedManifestContext {
+                wkek_handle,
+                manifest_addr: BlobAddress::new(storage_ws_id.clone(), manifest_blob_id),
+                manifest_cipher,
+            }))
+        }
+        Err(CliError::Server { status: 404, .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+async fn read_tracked_collaborators(
+    backend: &NextcloudSyncBackend,
+    registry: &veil_crypto::PurgeRegistry,
+    crypto_ws_id: &veil_crypto::WorkspaceId,
+    mctx: &UnlockedManifestContext,
+    resource_id: &str,
+) -> Result<BTreeSet<String>, CliError> {
+    let (manifest_bytes, _) = backend
+        .get_blob(&mctx.manifest_addr)
+        .await?
+        .into_bytes()
+        .await?;
+    let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
+    let manifest = mctx
+        .wkek_handle
+        .with_lock(|key| encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))?;
+    let manifest_handle = registry.register_secret(manifest);
+    let shares = manifest_handle.with_lock(|m| parse_manifest_shares(m, resource_id));
+    manifest_handle.purge_now();
+    Ok(shares)
+}
+
+/// Optimistic-concurrency read-modify-write helper for [`EncryptedWorkspaceManifest`].
+///
+/// Retries up to [`MAX_MANIFEST_UPDATE_RETRIES`] times on [`veil_storage::StorageError::Conflict`]
+/// so concurrent `veil encrypt` / `veil update` / `veil share` commands never leave blobs orphaned.
+async fn update_workspace_manifest_with_retry<F>(
+    backend: &NextcloudSyncBackend,
+    registry: &veil_crypto::PurgeRegistry,
+    crypto_ws_id: &veil_crypto::WorkspaceId,
+    mctx: &UnlockedManifestContext,
+    now: DateTime<Utc>,
+    mut mutate: F,
+) -> Result<u64, CliError>
+where
+    F: FnMut(&mut WorkspaceManifest) -> Result<(), CliError>,
+{
+    for attempt in 0..MAX_MANIFEST_UPDATE_RETRIES {
+        let (manifest_bytes, manifest_meta) = backend
+            .get_blob(&mctx.manifest_addr)
+            .await?
+            .into_bytes()
+            .await?;
+        let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
+        let manifest = mctx
+            .wkek_handle
+            .with_lock(|key| encrypted.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT))?;
+        let manifest_handle = registry.register_secret(manifest);
+
+        let seal_res = manifest_handle.with_lock(|m| {
+            mutate(m)?;
+            let effective_ts = now.max(m.created_at);
+            m.bump_revision(effective_ts)?;
+            let rev = m.revision;
+            let wire = mctx.wkek_handle.with_lock(|key| {
+                let enc = EncryptedWorkspaceManifest::seal(
+                    crypto_ws_id,
+                    m,
+                    mctx.manifest_cipher,
+                    key,
+                    WORKSPACE_MANIFEST_AAD_CONTEXT,
+                )?;
+                enc.to_bytes()
+            })?;
+            Ok::<(u64, Vec<u8>), CliError>((rev, wire))
+        });
+        manifest_handle.purge_now();
+        let (new_rev, updated_wire) = seal_res?;
+
+        match backend
+            .put_blob_atomic(
+                &mctx.manifest_addr,
+                BlobStream::from_bytes(updated_wire),
+                WriteCondition::IfMatch(manifest_meta.version),
+            )
+            .await
+        {
+            Ok(_) => return Ok(new_rev),
+            Err(err) if err.is_conflict() && attempt + 1 < MAX_MANIFEST_UPDATE_RETRIES => {}
+            Err(err) => return Err(CliError::Storage(err)),
+        }
+    }
+
+    Err(CliError::Config(
+        "exceeded optimistic-concurrency retries while updating workspace manifest".to_owned(),
+    ))
+}
+
+/// Selects the active wrapped envelope for `device_id` strictly matching `expected_key_version`.
+///
+/// Fails closed if no active envelope matches `expected_key_version` (never falls back to
+/// a stale or mismatched key version).
 fn find_active_device_envelope<'a>(
     envelopes: &'a [WrappedKeyEnvelopeDto],
     device_id: &str,
@@ -1533,28 +1802,37 @@ fn find_active_device_envelope<'a>(
                 && env.status == "active"
                 && env.key_version == expected_key_version
         })
-        .or_else(|| {
-            envelopes
-                .iter()
-                .find(|env| env.recipient_device_id == device_id && env.status == "active")
-        })
         .ok_or_else(|| {
             CliError::CapabilityDenied(format!(
-                "no active wrapped key envelope found for device `{device_id}`"
+                "no active wrapped key envelope matching key_version {expected_key_version} found for device `{device_id}`"
             ))
         })
 }
 
+/// Collects active X25519 device public keys for:
+/// - All active devices of the authenticated caller (`GET /v1/devices`)
+/// - Every explicitly passed `--recipient-user` (fails closed if user is not authorized or has no active devices)
+/// - Every previously tracked collaborator from `WorkspaceManifest` (pruning revoked/inactive users cleanly)
+///
+/// Returns `(recipient_device_entries, surviving_collaborator_user_ids)`.
 async fn collect_target_device_pubkeys(
     ctx: &CommandContext<'_>,
     session: &crate::session::LocalSession,
     core_ws_id: &WorkspaceId,
     resource_id: Option<&ResourceId>,
     caller_device_id: &DeviceId,
-    extra_recipient_users: &[String],
-) -> Result<Vec<(String, String, veil_crypto::X25519PublicKey)>, CliError> {
+    explicit_recipient_users: &[String],
+    tracked_collaborators: &BTreeSet<String>,
+) -> Result<
+    (
+        Vec<(String, String, veil_crypto::X25519PublicKey)>,
+        BTreeSet<String>,
+    ),
+    CliError,
+> {
     let mut seen_devices = BTreeSet::new();
     let mut recipients = Vec::new();
+    let mut surviving_collaborators = BTreeSet::new();
 
     // Always include all active devices of the authenticated caller.
     let own_devices = ctx.api.list_devices(&session.access_token).await?;
@@ -1565,7 +1843,14 @@ async fn collect_target_device_pubkeys(
         }
     }
 
-    for raw_user_id in extra_recipient_users {
+    let explicit_set: BTreeSet<String> = explicit_recipient_users
+        .iter()
+        .filter(|u| u.as_str() != session.user_id.as_str())
+        .cloned()
+        .collect();
+
+    // Explicit --recipient-user entries fail closed if unauthorized or missing active devices.
+    for raw_user_id in &explicit_set {
         let user_id = UserId::new(raw_user_id)?;
         let resp = ctx
             .api
@@ -1578,11 +1863,62 @@ async fn collect_target_device_pubkeys(
                 caller_device_id,
             )
             .await?;
+        let mut added = 0usize;
         for dev in &resp.devices {
             if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
                 let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
                 recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+                added += 1;
             }
+        }
+        if added == 0 {
+            return Err(CliError::InvalidInput(format!(
+                "recipient user `{user_id}` has no active enrolled X25519 devices"
+            )));
+        }
+        surviving_collaborators.insert(user_id.as_str().to_owned());
+    }
+
+    // Previously tracked collaborators are preserved when still active in the workspace,
+    // and automatically pruned if revoked (404 / empty active device list).
+    for raw_user_id in tracked_collaborators {
+        if raw_user_id == &session.user_id || explicit_set.contains(raw_user_id) {
+            continue;
+        }
+        let Ok(user_id) = UserId::new(raw_user_id) else {
+            continue;
+        };
+        match ctx
+            .api
+            .get_user_device_public_keys(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                &user_id,
+                core_ws_id,
+                resource_id,
+                caller_device_id,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let mut added = 0usize;
+                for dev in &resp.devices {
+                    if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
+                        let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                        recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    surviving_collaborators.insert(user_id.as_str().to_owned());
+                }
+            }
+            Err(CliError::Server {
+                status: 403 | 404, ..
+            }) => {
+                // Collaborator no longer holds active workspace membership; prune on rotation.
+            }
+            Err(err) => return Err(err),
         }
     }
 
@@ -1592,22 +1928,16 @@ async fn collect_target_device_pubkeys(
         ));
     }
 
-    Ok(recipients)
+    Ok((recipients, surviving_collaborators))
 }
 
+/// Ensures `output_path` cannot resolve inside `sync_root`, walking existing ancestors
+/// and following symlinks (including symlinks followed by non-existent subdirectories
+/// and dangling symlinks pointing into `sync_root`).
 fn ensure_path_outside_sync_root(output_path: &Path, sync_root: &Path) -> Result<(), CliError> {
-    let norm_out = normalize_lexical(output_path);
-    let norm_sync = normalize_lexical(sync_root);
-    if norm_out == norm_sync || norm_out.starts_with(&norm_sync) {
-        return Err(CliError::InvalidInput(
-            "refusing to write plaintext --output inside the Nextcloud sync directory".to_owned(),
-        ));
-    }
-    if let Ok(canon_sync) = fs::canonicalize(sync_root)
-        && let Some(parent) = output_path.parent()
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-        && (canon_parent == canon_sync || canon_parent.starts_with(&canon_sync))
-    {
+    let resolved_out = resolve_path_with_symlinks(output_path, 0)?;
+    let resolved_sync = resolve_path_with_symlinks(sync_root, 0)?;
+    if resolved_out == resolved_sync || resolved_out.starts_with(&resolved_sync) {
         return Err(CliError::InvalidInput(
             "refusing to write plaintext --output inside the Nextcloud sync directory".to_owned(),
         ));
@@ -1615,23 +1945,52 @@ fn ensure_path_outside_sync_root(output_path: &Path, sync_root: &Path) -> Result
     Ok(())
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+fn resolve_path_with_symlinks(path: &Path, depth: usize) -> Result<PathBuf, CliError> {
+    if depth > MAX_SYMLINK_HOPS {
+        return Err(CliError::InvalidInput(
+            "too many levels of symbolic links while validating --output path".to_owned(),
+        ));
+    }
+
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        std::env::current_dir()?.join(path)
     };
-    let mut out = PathBuf::new();
+
+    let mut cur = PathBuf::new();
     for comp in abs.components() {
         match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                let _ = out.pop();
+                if cur.exists() {
+                    cur = fs::canonicalize(&cur)?;
+                }
+                let _ = cur.pop();
             }
-            other => out.push(other.as_os_str()),
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if let Ok(canon) = fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else if meta.file_type().is_symlink() {
+                        // Dangling symlink: resolve its target relative to the symlink's parent.
+                        let target = fs::read_link(&cur)?;
+                        let resolved_target = if target.is_absolute() {
+                            target
+                        } else {
+                            cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                        };
+                        cur = resolve_path_with_symlinks(&resolved_target, depth + 1)?;
+                    }
+                }
+            }
         }
     }
-    out
+
+    Ok(cur)
 }
 
 fn guess_mime_hint(virtual_path: &str, input_path: &Path) -> String {
@@ -1655,4 +2014,201 @@ fn guess_mime_hint(virtual_path: &str, input_path: &Path) -> String {
         _ => "application/octet-stream",
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+    use veil_crypto::PurgeRegistry;
+    use veil_storage::NextcloudSyncConfig;
+
+    use super::*;
+
+    #[test]
+    fn find_active_device_envelope_fails_closed_on_key_version_mismatch() {
+        let stale_env = WrappedKeyEnvelopeDto {
+            envelope_id: Uuid::new_v4(),
+            workspace_id: "ws_test".to_owned(),
+            resource_id: "res_doc".to_owned(),
+            recipient_user_id: "usr_alice".to_owned(),
+            recipient_device_id: "dev_alice_01".to_owned(),
+            key_version: 1,
+            wrap_algorithm: "x25519-hkdf-sha256-aes-256-gcm".to_owned(),
+            payload_cipher_suite: "aes-256-gcm".to_owned(),
+            ephemeral_public_key_b64: String::new(),
+            nonce_b64: String::new(),
+            wrapped_key_ciphertext_b64: String::new(),
+            integrity_tag_b64: String::new(),
+            aad_context_b64: String::new(),
+            status: "active".to_owned(),
+            created_at: Utc::now(),
+            revoked_at: None,
+        };
+
+        assert!(
+            find_active_device_envelope(std::slice::from_ref(&stale_env), "dev_alice_01", 1)
+                .is_ok()
+        );
+        assert!(matches!(
+            find_active_device_envelope(&[stale_env], "dev_alice_01", 2),
+            Err(CliError::CapabilityDenied(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_path_outside_sync_root_blocks_symlink_with_nonexistent_subdir_and_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let sync_root = tmp.path().join("sync");
+        fs::create_dir_all(&sync_root).unwrap();
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        // Symlink pointing to sync_root, followed by non-existent nested subdirectory.
+        let link_to_sync = outside.join("link_to_sync");
+        symlink(&sync_root, &link_to_sync).unwrap();
+        let nested_via_symlink = link_to_sync.join("new_sub").join("deep").join("leak.txt");
+        assert!(matches!(
+            ensure_path_outside_sync_root(&nested_via_symlink, &sync_root),
+            Err(CliError::InvalidInput(_))
+        ));
+
+        // Dangling symlink pointing directly into a non-existent subdir of sync_root.
+        let dangling_link = outside.join("dangling_to_sync");
+        symlink(sync_root.join("new_sub").join("leak.txt"), &dangling_link).unwrap();
+        assert!(matches!(
+            ensure_path_outside_sync_root(&dangling_link, &sync_root),
+            Err(CliError::InvalidInput(_))
+        ));
+
+        // Legitimate path outside sync_root (even under a non-existent subdir) is allowed.
+        let safe_out = outside.join("exports").join("safe.txt");
+        assert!(ensure_path_outside_sync_root(&safe_out, &sync_root).is_ok());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn manifest_update_retries_cleanly_on_concurrent_if_match_conflict() {
+        let tmp = tempdir().unwrap();
+        let backend =
+            NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(tmp.path()))
+                .unwrap();
+
+        let crypto_ws = veil_crypto::WorkspaceId::random();
+        let storage_ws = veil_storage::WorkspaceId::new(crypto_ws.as_str()).unwrap();
+        backend.mount_workspace(&storage_ws).await.unwrap();
+
+        let wkek = PayloadKey::generate().unwrap();
+        let registry = PurgeRegistry::new();
+        let wkek_handle = registry.register_secret(wkek);
+        let now = Utc::now();
+
+        let initial_manifest =
+            WorkspaceManifest::new(crypto_ws.clone(), "Concurrent_WS", 1, now, now).unwrap();
+        let initial_wire = wkek_handle
+            .with_lock(|key| {
+                EncryptedWorkspaceManifest::seal(
+                    &crypto_ws,
+                    &initial_manifest,
+                    CipherSuite::Aes256Gcm,
+                    key,
+                    WORKSPACE_MANIFEST_AAD_CONTEXT,
+                )
+                .unwrap()
+                .to_bytes()
+            })
+            .unwrap();
+
+        let manifest_blob = OpaqueBlobName::random();
+        let manifest_addr = BlobAddress::new(
+            storage_ws.clone(),
+            BlobId::new(manifest_blob.as_str()).unwrap(),
+        );
+        backend
+            .put_blob_atomic(
+                &manifest_addr,
+                BlobStream::from_bytes(initial_wire),
+                WriteCondition::IfNotExists,
+            )
+            .await
+            .unwrap();
+
+        let mctx = UnlockedManifestContext {
+            wkek_handle,
+            manifest_addr: manifest_addr.clone(),
+            manifest_cipher: CipherSuite::Aes256Gcm,
+        };
+
+        let concurrent_blob = OpaqueBlobName::random();
+        let retried_blob = OpaqueBlobName::random();
+
+        // Simulate a concurrent writer modifying the manifest on disk during the first attempt's
+        // closure so the first IfMatch fails with StorageError::Conflict and triggers retry.
+        let mut injected_conflict = false;
+        let rev = update_workspace_manifest_with_retry(
+            &backend,
+            &registry,
+            &crypto_ws,
+            &mctx,
+            now,
+            |manifest| {
+                if !injected_conflict {
+                    injected_conflict = true;
+                    // Write a newer concurrent revision directly to the manifest file on disk.
+                    let mut concurrent = manifest.clone();
+                    concurrent
+                        .record_entry("/Docs/concurrent_a.txt", concurrent_blob.clone())
+                        .unwrap();
+                    concurrent.bump_revision(now).unwrap();
+                    let wire = mctx
+                        .wkek_handle
+                        .with_lock(|key| {
+                            EncryptedWorkspaceManifest::seal(
+                                &crypto_ws,
+                                &concurrent,
+                                CipherSuite::Aes256Gcm,
+                                key,
+                                WORKSPACE_MANIFEST_AAD_CONTEXT,
+                            )
+                            .unwrap()
+                            .to_bytes()
+                        })
+                        .unwrap();
+                    let disk_path = backend.blob_path(&manifest_addr).unwrap();
+                    // Write different-length payload so version fingerprint advances deterministically.
+                    fs::write(&disk_path, &wire).unwrap();
+                }
+                manifest.record_entry("/Docs/retry_b.txt", retried_blob.clone())?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rev, 3);
+        let (final_bytes, _) = backend
+            .get_blob(&manifest_addr)
+            .await
+            .unwrap()
+            .into_bytes()
+            .await
+            .unwrap();
+        let final_enc = EncryptedWorkspaceManifest::from_bytes(&final_bytes).unwrap();
+        let final_manifest = mctx
+            .wkek_handle
+            .with_lock(|key| final_enc.open(&crypto_ws, key, WORKSPACE_MANIFEST_AAD_CONTEXT))
+            .unwrap();
+        // Both the concurrent writer's entry AND the retried entry are preserved!
+        assert_eq!(
+            final_manifest.entries.get("/Docs/concurrent_a.txt"),
+            Some(&concurrent_blob)
+        );
+        assert_eq!(
+            final_manifest.entries.get("/Docs/retry_b.txt"),
+            Some(&retried_blob)
+        );
+    }
 }

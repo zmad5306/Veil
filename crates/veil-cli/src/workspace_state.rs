@@ -40,11 +40,11 @@ pub struct LocalWorkspaceState {
     pub manifest_blob_id: Option<String>,
     /// UTC timestamp when this workspace was locally mounted.
     pub mounted_at: DateTime<Utc>,
-    /// Optional X25519-wrapped WKEK envelope awaiting server publication once an
-    /// administrator assigns the creator's workspace role. Strictly wrapped ciphertext;
-    /// cleared immediately once published to `veil-server`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_wkek_envelope: Option<WrappedEnvelopeInputDto>,
+    /// Optional batch of X25519-wrapped WKEK envelopes (across all active enrolled devices)
+    /// awaiting server publication once an administrator assigns the creator's workspace role.
+    /// Strictly wrapped ciphertext; cleared immediately once published to `veil-server`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_wkek_envelopes: Vec<WrappedEnvelopeInputDto>,
 }
 
 impl fmt::Debug for LocalWorkspaceState {
@@ -56,8 +56,11 @@ impl fmt::Debug for LocalWorkspaceState {
             .field("manifest_blob_id", &self.manifest_blob_id)
             .field("mounted_at", &self.mounted_at)
             .field(
-                "pending_wkek_envelope",
-                &self.pending_wkek_envelope.as_ref().map(|_| "[REDACTED]"),
+                "pending_wkek_envelopes",
+                &format!(
+                    "[REDACTED; {} envelope(s)]",
+                    self.pending_wkek_envelopes.len()
+                ),
             )
             .finish()
     }

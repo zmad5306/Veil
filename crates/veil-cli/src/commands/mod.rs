@@ -17,7 +17,7 @@ use veil_core::{DeviceId, ResourceId, WorkspaceId};
 use veil_crypto::{ClientKeyPair, KdfParams, PurgeRegistry, SharedSecretHandle};
 use veil_storage::{NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend as _};
 
-use crate::capability::{CapabilityAccessMode, ExpectedCapabilityContext};
+use crate::capability::{CapabilityAccessMode, CapabilityPinStore, ExpectedCapabilityContext};
 use crate::client::{KeyEnvelopeAccessResponseDto, VeilApiClient};
 use crate::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID;
 use crate::error::CliError;
@@ -40,6 +40,8 @@ pub struct CommandContext<'a> {
     pub store: SessionStore,
     /// Configured Nextcloud sync root (`--sync-root` / `VEIL_SYNC_ROOT`).
     pub sync_root: Option<PathBuf>,
+    /// Optional explicit SHA-256 fingerprint pin for the server's Ed25519 capability verifying key.
+    pub pinned_capability_key_fingerprint: Option<String>,
     /// When `true`, emit machine-readable JSON to `stdout`.
     pub json: bool,
     /// Argon2id parameters used to seal newly generated local device keystores.
@@ -62,6 +64,10 @@ impl fmt::Debug for CommandContext<'_> {
             .field("api", &self.api)
             .field("store", &self.store)
             .field("sync_root", &self.sync_root)
+            .field(
+                "pinned_capability_key_fingerprint",
+                &self.pinned_capability_key_fingerprint,
+            )
             .field("json", &self.json)
             .field("kdf_params", &self.kdf_params)
             .field("input", &self.input)
@@ -238,6 +244,13 @@ pub(crate) async fn ephemeral_retrieve_verified(
     access_mode: Option<CapabilityAccessMode>,
 ) -> Result<KeyEnvelopeAccessResponseDto, CliError> {
     let server_key = ctx.api.capability_public_key().await?;
+    let pin_store = CapabilityPinStore::from_session_store(&ctx.store);
+    pin_store.verify_and_pin(
+        ctx.api.base_url(),
+        &server_key,
+        ctx.pinned_capability_key_fingerprint.as_deref(),
+        ctx.now(),
+    )?;
 
     let mut exchange = ctx
         .api
@@ -290,7 +303,7 @@ pub(crate) async fn ephemeral_retrieve_verified(
     Ok(response)
 }
 
-/// Publishes any pending locally-wrapped WKEK envelope for `workspace_id` to `veil-server`
+/// Publishes any pending locally-wrapped WKEK envelopes for `workspace_id` to `veil-server`
 /// once the workspace creator has been granted a role on `workspace_id`.
 pub(crate) async fn sync_pending_workspace_manifest_envelope(
     ctx: &CommandContext<'_>,
@@ -302,10 +315,10 @@ pub(crate) async fn sync_pending_workspace_manifest_envelope(
     let Some(mut state) = ws_store.load_optional(workspace_id)? else {
         return Ok(false);
     };
-    let (Some(pending_env), Some(manifest_blob_id)) = (
-        state.pending_wkek_envelope.clone(),
-        state.manifest_blob_id.clone(),
-    ) else {
+    if state.pending_wkek_envelopes.is_empty() {
+        return Ok(false);
+    }
+    let Some(manifest_blob_id) = state.manifest_blob_id.clone() else {
         return Ok(false);
     };
 
@@ -321,13 +334,13 @@ pub(crate) async fn sync_pending_workspace_manifest_envelope(
             1,
             &[],
             device_id,
-            &[pending_env],
+            &state.pending_wkek_envelopes,
         )
         .await;
 
     match create_res {
         Ok(_) | Err(CliError::Server { status: 409, .. }) => {
-            state.pending_wkek_envelope = None;
+            state.pending_wkek_envelopes.clear();
             ws_store.save(workspace_id, &state)?;
             Ok(true)
         }

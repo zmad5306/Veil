@@ -4,6 +4,10 @@
 //! `b"veil-v1-capability-claim\n" || canonical_json_bytes(&claims)`.
 
 use core::fmt;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -14,6 +18,13 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::error::CliError;
+use crate::session::{SessionStore, ensure_secure_dir, write_secure_file_atomic};
+
+/// Filename storing pinned server Ed25519 capability verifying keys inside `<config-dir>`.
+pub const CAPABILITY_PINS_FILENAME: &str = "capability_pins.json";
+
+/// Current schema version for `<config-dir>/capability_pins.json`.
+pub const CAPABILITY_PINS_SCHEMA_VERSION: u16 = 1;
 
 /// Domain separation prefix bound into every Ed25519 capability claim signature.
 pub const CAPABILITY_CLAIM_SIGNING_DOMAIN: &[u8] = b"veil-v1-capability-claim\n";
@@ -97,6 +108,14 @@ impl CapabilityPublicKeyDto {
         if computed_fp != self.fingerprint_sha256 {
             return Err(CliError::CapabilityDenied(
                 "server capability public key fingerprint mismatch".to_owned(),
+            ));
+        }
+
+        let expected_key_id = format!("cap_ed25519_{}", &computed_fp[..16]);
+        if self.server_key_id != expected_key_id {
+            return Err(CliError::CapabilityDenied(
+                "server capability server_key_id does not match verifying key fingerprint"
+                    .to_owned(),
             ));
         }
 
@@ -335,10 +354,172 @@ fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) {
     }
 }
 
+/// Pinned Orchestration Server Ed25519 capability verifying key entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityKeyPin {
+    /// Pinned server Ed25519 key identifier (`cap_ed25519_<16-hex>`).
+    pub server_key_id: String,
+    /// Pinned standard Base64-encoded 32-byte Ed25519 verifying key.
+    pub public_key_b64: String,
+    /// Pinned lowercase hex SHA-256 fingerprint of the 32-byte verifying key.
+    pub fingerprint_sha256: String,
+    /// UTC timestamp when this verifying key was pinned.
+    pub pinned_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CapabilityPinsFile {
+    version: u16,
+    pins: BTreeMap<String, CapabilityKeyPin>,
+}
+
+/// Persists TOFU and explicitly verified server Ed25519 capability verifying key pins
+/// under `<config-dir>/capability_pins.json` with owner-only `0o600` permissions.
+#[derive(Debug, Clone)]
+pub struct CapabilityPinStore {
+    path: PathBuf,
+}
+
+impl CapabilityPinStore {
+    /// Creates a [`CapabilityPinStore`] rooted inside `session_store.config_dir()`.
+    #[must_use]
+    pub fn from_session_store(session_store: &SessionStore) -> Self {
+        Self {
+            path: session_store.config_dir().join(CAPABILITY_PINS_FILENAME),
+        }
+    }
+
+    /// Returns the filesystem path of the pins file.
+    #[must_use]
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Validates `server_key` self-consistency and enforces either an explicit configured
+    /// SHA-256 fingerprint pin or Trust-On-First-Use (TOFU) pinning for `server_url`.
+    ///
+    /// Fails closed with [`CliError::CapabilityDenied`] if the server's verifying key
+    /// fingerprint does not match the explicit pin or differs from an existing local TOFU pin.
+    pub fn verify_and_pin(
+        &self,
+        server_url: &str,
+        server_key: &CapabilityPublicKeyDto,
+        explicit_fingerprint: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CliError> {
+        let _ = server_key.verifying_key_bytes()?;
+
+        let normalized_url = server_url.trim().trim_end_matches('/').to_owned();
+        let mut pins_file = self.load_or_default()?;
+
+        if let Some(raw_expected_fp) = explicit_fingerprint {
+            let expected_fp = normalize_sha256_hex(raw_expected_fp)?;
+            if !constant_time_eq_bytes(
+                server_key.fingerprint_sha256.as_bytes(),
+                expected_fp.as_bytes(),
+            ) {
+                return Err(CliError::CapabilityDenied(
+                    "server capability verifying key fingerprint does not match configured pin"
+                        .to_owned(),
+                ));
+            }
+            pins_file.pins.insert(
+                normalized_url,
+                CapabilityKeyPin {
+                    server_key_id: server_key.server_key_id.clone(),
+                    public_key_b64: server_key.public_key_b64.clone(),
+                    fingerprint_sha256: server_key.fingerprint_sha256.clone(),
+                    pinned_at: now,
+                },
+            );
+            return self.save(&pins_file);
+        }
+
+        if let Some(existing) = pins_file.pins.get(&normalized_url) {
+            if !constant_time_eq_bytes(
+                existing.fingerprint_sha256.as_bytes(),
+                server_key.fingerprint_sha256.as_bytes(),
+            ) || !constant_time_eq_bytes(
+                existing.public_key_b64.as_bytes(),
+                server_key.public_key_b64.as_bytes(),
+            ) || existing.server_key_id != server_key.server_key_id
+            {
+                return Err(CliError::CapabilityDenied(format!(
+                    "server capability verifying key for `{normalized_url}` changed unexpectedly \
+                     (pinned `{}`, received `{}`); pass --server-capability-key-fingerprint to \
+                     explicitly authorize a key rotation",
+                    existing.server_key_id, server_key.server_key_id
+                )));
+            }
+            return Ok(());
+        }
+
+        pins_file.pins.insert(
+            normalized_url,
+            CapabilityKeyPin {
+                server_key_id: server_key.server_key_id.clone(),
+                public_key_b64: server_key.public_key_b64.clone(),
+                fingerprint_sha256: server_key.fingerprint_sha256.clone(),
+                pinned_at: now,
+            },
+        );
+        self.save(&pins_file)
+    }
+
+    fn load_or_default(&self) -> Result<CapabilityPinsFile, CliError> {
+        let raw = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(CapabilityPinsFile {
+                    version: CAPABILITY_PINS_SCHEMA_VERSION,
+                    pins: BTreeMap::new(),
+                });
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        };
+
+        let parsed: CapabilityPinsFile = serde_json::from_slice(&raw)
+            .map_err(|_| CliError::Config("pinned capability keys file is malformed".to_owned()))?;
+        if parsed.version != CAPABILITY_PINS_SCHEMA_VERSION {
+            return Err(CliError::Config(format!(
+                "unsupported capability pins schema version {}",
+                parsed.version
+            )));
+        }
+        Ok(parsed)
+    }
+
+    fn save(&self, file: &CapabilityPinsFile) -> Result<(), CliError> {
+        if let Some(parent) = self.path.parent() {
+            ensure_secure_dir(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(file).map_err(|_| {
+            CliError::Serialization("failed to serialize capability key pins".to_owned())
+        })?;
+        write_secure_file_atomic(&self.path, &bytes)
+    }
+}
+
+fn normalize_sha256_hex(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() != 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(CliError::Config(
+            "server capability key fingerprint must be a 64-character hex SHA-256 digest"
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
     use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use tempfile::tempdir;
 
     use super::*;
 
@@ -388,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn verifies_valid_claim_and_rejects_tampering_expiry_and_nonce_mismatch() {
+    fn verifies_valid_claim_and_rejects_tampering_expiry_key_id_and_nonce_mismatch() {
         let issued = Utc.timestamp_opt(1_750_000_000, 0).single().unwrap();
         let expires = issued + TimeDelta::seconds(300);
         let (pubkey, signed) =
@@ -409,6 +590,14 @@ mod tests {
                 .verify_strict(&pubkey, &expected, issued + TimeDelta::seconds(10))
                 .is_ok()
         );
+
+        // Tampered server_key_id must fail closed in verifying_key_bytes.
+        let mut tampered_key_id = pubkey.clone();
+        tampered_key_id.server_key_id = "cap_ed25519_0000000000000000".to_owned();
+        assert!(matches!(
+            tampered_key_id.verifying_key_bytes(),
+            Err(CliError::CapabilityDenied(_))
+        ));
 
         // Expired claim fails closed.
         let expired_err = signed
@@ -441,5 +630,67 @@ mod tests {
             signed.verify_strict(&other_pubkey, &expected, issued),
             Err(CliError::CapabilityDenied(_))
         ));
+    }
+
+    #[test]
+    fn capability_pin_store_enforces_tofu_and_explicit_fingerprint_pinning() {
+        let tmp = tempdir().unwrap();
+        let store = SessionStore::new(tmp.path().join("cfg"));
+        let pin_store = CapabilityPinStore::from_session_store(&store);
+
+        let now = Utc.timestamp_opt(1_750_000_000, 0).single().unwrap();
+        let (key_a, _) = build_signed_claim(
+            [0x33; 32],
+            now,
+            now + TimeDelta::seconds(300),
+            CapabilityAccessMode::Editable,
+        );
+        let (key_b, _) = build_signed_claim(
+            [0x44; 32],
+            now,
+            now + TimeDelta::seconds(300),
+            CapabilityAccessMode::Editable,
+        );
+
+        // First contact pins key_a via TOFU.
+        pin_store
+            .verify_and_pin("http://127.0.0.1:8443", &key_a, None, now)
+            .unwrap();
+        assert!(pin_store.path().exists());
+
+        // Subsequent contact with same key succeeds.
+        pin_store
+            .verify_and_pin("http://127.0.0.1:8443/", &key_a, None, now)
+            .unwrap();
+
+        // Unexpected server verifying-key substitution fails closed.
+        let sub_err = pin_store
+            .verify_and_pin("http://127.0.0.1:8443", &key_b, None, now)
+            .unwrap_err();
+        assert!(matches!(sub_err, CliError::CapabilityDenied(_)));
+
+        // Explicit fingerprint mismatch fails closed.
+        let mismatch_err = pin_store
+            .verify_and_pin(
+                "http://127.0.0.1:8443",
+                &key_b,
+                Some(&key_a.fingerprint_sha256),
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(mismatch_err, CliError::CapabilityDenied(_)));
+
+        // Explicit authorization of rotated key_b updates the pin cleanly.
+        pin_store
+            .verify_and_pin(
+                "http://127.0.0.1:8443",
+                &key_b,
+                Some(&key_b.fingerprint_sha256),
+                now,
+            )
+            .unwrap();
+        pin_store
+            .verify_and_pin("http://127.0.0.1:8443", &key_b, None, now)
+            .unwrap();
     }
 }
