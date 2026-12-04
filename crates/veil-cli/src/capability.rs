@@ -16,9 +16,11 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+use veil_core::{DeviceId, ResourceId, WorkspaceId};
 
+use crate::client::{KeyEnvelopeAccessResponseDto, VeilApiClient};
 use crate::error::CliError;
-use crate::session::{SessionStore, ensure_secure_dir, write_secure_file_atomic};
+use crate::session::{LocalSession, SessionStore, ensure_secure_dir, write_secure_file_atomic};
 
 /// Filename storing pinned server Ed25519 capability verifying keys inside `<config-dir>`.
 pub const CAPABILITY_PINS_FILENAME: &str = "capability_pins.json";
@@ -513,6 +515,80 @@ fn normalize_sha256_hex(raw: &str) -> Result<String, CliError> {
         ));
     }
     Ok(trimmed)
+}
+
+/// Executes the full ephemeral key-retrieval handshake against `veil-server` and
+/// offline-verifies the returned Ed25519 [`SignedCapabilityClaimDto`] signature,
+/// pinned server verifying key, validity window, resource/version bindings, and
+/// single-use anti-replay nonce.
+#[allow(clippy::too_many_arguments)]
+pub async fn ephemeral_retrieve_verified(
+    api: &VeilApiClient,
+    store: &SessionStore,
+    session: &LocalSession,
+    pinned_capability_key_fingerprint: Option<&str>,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    device_id: &DeviceId,
+    access_mode: Option<CapabilityAccessMode>,
+    now: DateTime<Utc>,
+) -> Result<KeyEnvelopeAccessResponseDto, CliError> {
+    let server_key = api.capability_public_key().await?;
+    let pin_store = CapabilityPinStore::from_session_store(store);
+    pin_store.verify_and_pin(
+        api.base_url(),
+        &server_key,
+        pinned_capability_key_fingerprint,
+        now,
+    )?;
+
+    let mut exchange = api
+        .create_exchange_session(
+            &session.access_token,
+            session.step_up_token.as_ref(),
+            workspace_id,
+            resource_id,
+            device_id,
+            access_mode,
+        )
+        .await?;
+
+    let retrieve_res = api
+        .retrieve_key_envelopes(
+            &session.access_token,
+            session.step_up_token.as_ref(),
+            workspace_id,
+            resource_id,
+            device_id,
+            exchange.exchange_session_id,
+            &exchange.retrieval_nonce,
+            access_mode,
+        )
+        .await;
+
+    let response = match retrieve_res {
+        Ok(resp) => resp,
+        Err(err) => {
+            exchange.retrieval_nonce.purge();
+            return Err(err);
+        }
+    };
+
+    let expected = ExpectedCapabilityContext {
+        user_id: &session.user_id,
+        device_id: device_id.as_str(),
+        workspace_id: workspace_id.as_str(),
+        resource_id: resource_id.as_str(),
+        key_version: response.current_key_version,
+        retrieval_nonce: exchange.retrieval_nonce.expose_secret(),
+    };
+    let verify_res = response
+        .capability_claim
+        .verify_strict(&server_key, &expected, now);
+    exchange.retrieval_nonce.purge();
+    verify_res?;
+
+    Ok(response)
 }
 
 #[cfg(test)]

@@ -35,7 +35,7 @@ pub use crate::capability::{
     CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_PINS_FILENAME, CAPABILITY_PINS_SCHEMA_VERSION,
     CAPABILITY_SIGNATURE_ALGORITHM, CapabilityAccessMode, CapabilityClaimsDto, CapabilityKeyPin,
     CapabilityPinStore, CapabilityPublicKeyDto, ExpectedCapabilityContext,
-    SignedCapabilityClaimDto,
+    SignedCapabilityClaimDto, ephemeral_retrieve_verified,
 };
 pub use crate::client::{
     AccountSummaryDto, CreateExchangeSessionResponseDto, CreateResourceEnvelopesResponseDto,
@@ -45,7 +45,10 @@ pub use crate::client::{
     VeilApiClient, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
 };
 pub use crate::commands::{CliClock, CommandContext};
-pub use crate::envelope_codec::{WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID};
+pub use crate::envelope_codec::{
+    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, find_active_device_envelope,
+    manifest_resource_attr_key,
+};
 pub use crate::error::CliError;
 pub use crate::keystore::{
     EncryptedDeviceKeystore, KEYSTORE_FORMAT_VERSION, KEYSTORE_SALT_LEN, KeystoreKdfMetadata,

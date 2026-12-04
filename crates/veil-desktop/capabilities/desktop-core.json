@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "desktop-core",
+  "description": "Minimized Veil desktop WebView capability: permits only local main-window event subscription for Rust lifecycle notifications; zero ambient filesystem, shell, HTTP, clipboard, dialog, or OS plugin access.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
