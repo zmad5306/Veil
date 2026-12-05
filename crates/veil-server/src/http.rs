@@ -890,6 +890,10 @@ struct SessionProfileResponse {
     totp_enrolled: bool,
     totp_verified: bool,
     expires_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_client_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_time_utc: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1295,6 +1299,7 @@ async fn refresh_handler(
 async fn me_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    ObservedClientIp(observed_ip): ObservedClientIp,
 ) -> Result<Json<SessionProfileResponse>, ServerError> {
     let totp_enrolled = state
         .store
@@ -1310,6 +1315,8 @@ async fn me_handler(
         totp_enrolled,
         totp_verified: claims.totp_verified,
         expires_at: claims.expires_at,
+        observed_client_ip: observed_ip.map(|ip| ip.to_string()),
+        server_time_utc: Some(state.clock.now()),
     }))
 }
 

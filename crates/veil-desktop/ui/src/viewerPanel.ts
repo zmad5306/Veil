@@ -271,6 +271,8 @@ export interface SecureViewerCallbacks {
   onStatusNotice?: (message: string) => void;
   onError?: (message: string) => void;
   onDocumentClosed?: (result: CloseViewOnlyDocumentResponseDto | null) => void;
+  onViewportOpen?: (documentSessionId: string) => void;
+  onViewportPurged?: () => void;
 }
 
 function clampZoom(value: number): number {
@@ -355,12 +357,14 @@ export class SecureViewerController {
   private readonly pageInputEl: HTMLInputElement;
   private readonly pageTotalEl: HTMLElement;
   private readonly dlpAlertEl: HTMLElement;
+  private readonly stageFrameEl: HTMLElement;
   private readonly stageEl: HTMLElement;
   private readonly loadingEl: HTMLElement;
   private readonly pdfCanvasEl: HTMLCanvasElement;
   private imageCanvasEl: HTMLCanvasElement;
 
   private activeDescriptor: ViewOnlyDocumentDescriptorDto | null = null;
+  private loadingDocumentSessionId: string | null = null;
   private dlpGuard: ViewerDlpGuardHandle | null = null;
   private pdfDoc: PDFDocumentProxy | null = null;
   private activeLoadingTask: PDFDocumentLoadingTask | null = null;
@@ -478,6 +482,9 @@ export class SecureViewerController {
     this.dlpAlertEl = createEl("div", "viewer-dlp-alert viewer-dlp-alert-hidden");
     this.cardEl.appendChild(this.dlpAlertEl);
 
+    this.stageFrameEl = createEl("div", "viewer-stage-frame");
+    this.stageFrameEl.setAttribute("data-veil-watermark-host", "view-only");
+
     this.stageEl = createEl("div", "viewer-stage");
     this.stageEl.setAttribute("data-veil-viewport", "view-only");
     this.stageEl.setAttribute("tabindex", "0");
@@ -496,7 +503,8 @@ export class SecureViewerController {
     this.stageEl.appendChild(this.loadingEl);
     this.stageEl.appendChild(this.pdfCanvasEl);
     this.stageEl.appendChild(this.imageCanvasEl);
-    this.cardEl.appendChild(this.stageEl);
+    this.stageFrameEl.appendChild(this.stageEl);
+    this.cardEl.appendChild(this.stageFrameEl);
 
     this.wireStageNavigation();
 
@@ -504,6 +512,7 @@ export class SecureViewerController {
       this.loadSequence += 1;
       this.pdfRenderSequence += 1;
       this.activeDescriptor = null;
+      this.loadingDocumentSessionId = null;
       this.pdfDoc = null;
       this.activeLoadingTask = null;
       this.activeRenderTask = null;
@@ -518,6 +527,7 @@ export class SecureViewerController {
       this.unregisterPdfWorkerObserver = null;
       this.dlpGuard?.detach();
       this.dlpGuard = null;
+      this.callbacks.onViewportPurged?.();
     };
     window.addEventListener("beforeunload", this.onUnloadBound);
     window.addEventListener("pagehide", this.onUnloadBound);
@@ -529,15 +539,36 @@ export class SecureViewerController {
   }
 
   /**
-   * Returns the relative-positioned view-only viewport container element
-   * (`[data-veil-viewport="view-only"]`) for dynamic watermark overlays (#44).
+   * Returns the view-only scrollable viewport stage element
+   * (`[data-veil-viewport="view-only"]`) containing the PDF and image canvases.
    */
   getViewportElement(): HTMLElement {
     return this.stageEl;
   }
 
+  /**
+   * Returns the non-scrolling, relative-positioned outer viewport frame
+   * (`[data-veil-watermark-host="view-only"]`) wrapping `.viewer-stage` so
+   * dynamic watermark overlays (#44) remain pinned over the visible viewport
+   * across PDF scrolling, zooming, page switches, and canvas swaps.
+   */
+  getWatermarkHostElement(): HTMLElement {
+    return this.stageFrameEl;
+  }
+
   getActiveDocumentSessionId(): string | null {
     return this.activeDescriptor?.document_session_id ?? null;
+  }
+
+  /**
+   * Returns the document session ID currently displayed or loading in the viewer
+   * card so watermark overlays stay attached across incidental UI re-renders.
+   */
+  getDisplayedDocumentSessionId(): string | null {
+    return (
+      this.activeDescriptor?.document_session_id ??
+      this.loadingDocumentSessionId
+    );
   }
 
   /**
@@ -572,12 +603,14 @@ export class SecureViewerController {
 
     const sessionScrubber = this.scrubber;
 
+    this.loadingDocumentSessionId = documentSessionId;
     this.cardEl.classList.remove("viewer-card-hidden");
     this.loadingEl.textContent = "Verifying format & loading raw binary buffer from Rust...";
     this.loadingEl.classList.remove("viewer-loading-hidden");
     this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
     this.imageCanvasEl.classList.add("viewer-canvas-hidden");
     this.dlpAlertEl.classList.add("viewer-dlp-alert-hidden");
+    this.callbacks.onViewportOpen?.(documentSessionId);
 
     let rawBytes: Uint8Array | null = null;
     try {
@@ -590,6 +623,7 @@ export class SecureViewerController {
       }
 
       this.activeDescriptor = descriptor;
+      this.loadingDocumentSessionId = null;
       this.zoom = 1.0;
       this.panX = 0;
       this.panY = 0;
@@ -705,6 +739,7 @@ export class SecureViewerController {
     // same-tick `openDocument()` tracks its resources in isolation and can never be
     // clobbered when `previousScrubber.purgeAll()` finishes asynchronously.
     this.activeDescriptor = null;
+    this.loadingDocumentSessionId = null;
     this.pdfDoc = null;
     this.activeLoadingTask = null;
     this.activeRenderTask = null;
@@ -736,6 +771,7 @@ export class SecureViewerController {
     this.dlpAlertEl.classList.add("viewer-dlp-alert-hidden");
     this.stageEl.classList.remove("viewer-stage-image", "viewer-stage-panning");
     this.cardEl.classList.add("viewer-card-hidden");
+    this.callbacks.onViewportPurged?.();
 
     try {
       const report = await purgePromise;
@@ -761,7 +797,16 @@ export class SecureViewerController {
     } else if (typeof oldCanvas.replaceWith === "function") {
       oldCanvas.replaceWith(freshCanvas);
     } else {
-      this.stageEl.appendChild(freshCanvas);
+      const overlayChild = Array.from(this.stageEl.children).find(
+        (child) =>
+          child.classList.contains("veil-watermark-layer") ||
+          child.classList.contains("veil-watermark-fail-closed-banner"),
+      );
+      if (overlayChild && typeof this.stageEl.insertBefore === "function") {
+        this.stageEl.insertBefore(freshCanvas, overlayChild);
+      } else {
+        this.stageEl.appendChild(freshCanvas);
+      }
     }
     this.imageCanvasEl = freshCanvas;
     return freshCanvas;
@@ -786,6 +831,7 @@ export class SecureViewerController {
         this.loadSequence += 1;
         this.pdfRenderSequence += 1;
         this.activeDescriptor = null;
+        this.loadingDocumentSessionId = null;
         this.pdfDoc = null;
         this.activeLoadingTask = null;
         this.activeRenderTask = null;
@@ -806,6 +852,8 @@ export class SecureViewerController {
           "viewer-stage-image",
           "viewer-stage-panning",
         );
+        this.cardEl.classList.add("viewer-card-hidden");
+        this.callbacks.onViewportPurged?.();
         this.callbacks.onStatusNotice?.(
           "Print blocked by view-only DLP: viewer memory and canvases were scrubbed.",
         );

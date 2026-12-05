@@ -36,7 +36,7 @@ use veil_cli::envelope_codec::{
 };
 use veil_cli::{
     CliClock, EncryptedDeviceKeystore, LocalSession, SESSION_SCHEMA_VERSION, SecretText,
-    SessionStore, VeilApiClient, ephemeral_retrieve_verified,
+    SessionProfileDto, SessionStore, VeilApiClient, ephemeral_retrieve_verified,
 };
 use veil_core::{ClientEnvironmentConfig, DeviceId, ResourceId, WorkspaceId};
 use veil_crypto::{
@@ -1463,6 +1463,124 @@ impl DesktopAppState {
         })?;
 
         Ok((active_session_id, result))
+    }
+
+    // -----------------------------------------------------------------------
+    // Watermark (#44) Helpers
+    // -----------------------------------------------------------------------
+
+    /// Fetches an authoritative [`SessionProfileDto`] from `GET /v1/auth/me` using the
+    /// active RAM-only session token while enforcing `expected_session_id` continuity
+    /// across the `.await` boundary and verifying server-returned identity matches the
+    /// active Rust session.
+    pub async fn fetch_server_session_profile(
+        &self,
+    ) -> Result<(Uuid, SessionProfileDto), DesktopError> {
+        let op_registry = PurgeRegistry::new();
+        let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
+
+        let (session_handle, expected_session_id) =
+            self.clone_authenticated_session(&op_registry)?;
+        let (expected_user_id, expected_username, token_handle) =
+            session_handle.with_lock(|session| {
+                (
+                    session.user_id.clone(),
+                    session.username.clone(),
+                    op_registry.register_secret(session.access_token.clone()),
+                )
+            });
+
+        let tok = token_handle.with_lock(|v| v.clone());
+        let profile_res = self.api.me(&tok).await;
+        drop(tok);
+        token_handle.purge_now();
+        session_handle.purge_now();
+
+        if !self.is_authenticated_session(expected_session_id) {
+            return Err(DesktopError::SessionLocked(
+                "session changed, locked, or logged out while verifying watermark profile"
+                    .to_owned(),
+            ));
+        }
+
+        let profile = profile_res?;
+
+        if profile.session_id != expected_session_id
+            || profile.user_id != expected_user_id
+            || profile.username != expected_username
+        {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "server session profile identity does not match active desktop session".to_owned(),
+            ));
+        }
+
+        Ok((expected_session_id, profile))
+    }
+
+    /// Returns the active authenticated `session_id` and non-secret [`OpenDocumentSessionDto`]
+    /// summary for `doc_id`, acquiring locks strictly in canonical order
+    /// (`session` -> `active_documents`).
+    pub fn document_session_summary(
+        &self,
+        doc_id: Uuid,
+    ) -> Result<(Uuid, OpenDocumentSessionDto), DesktopError> {
+        let slot = lock_unpoisoned(&self.session);
+        let session_id = match &*slot {
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "no active desktop session; log in first".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "complete TOTP verification before accessing document watermark metadata"
+                        .to_owned(),
+                ));
+            }
+            SessionSlot::Locked { .. } => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session is locked; re-authenticate to continue".to_owned(),
+                ));
+            }
+            SessionSlot::Authenticated { session_id, .. } => *session_id,
+        };
+
+        let docs = lock_unpoisoned(&self.active_documents);
+        let summary = docs
+            .get(&doc_id)
+            .map(|doc| doc.summary.clone())
+            .ok_or(DesktopError::DocumentSessionNotFound(doc_id))?;
+        Ok((session_id, summary))
+    }
+
+    /// Returns `(user_id, username)` for the active authenticated session if and only if
+    /// its `session_id` matches `expected_session_id`.
+    pub(crate) fn authenticated_session_identity(
+        &self,
+        expected_session_id: Uuid,
+    ) -> Result<(String, String), DesktopError> {
+        let slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Authenticated {
+                session_id,
+                user_id,
+                username,
+                ..
+            } if *session_id == expected_session_id => Ok((user_id.clone(), username.clone())),
+            SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
+                "no active desktop session; log in first".to_owned(),
+            )),
+            SessionSlot::PendingTotp { .. } => Err(DesktopError::TotpRequired(
+                "complete TOTP verification before accessing document watermark metadata"
+                    .to_owned(),
+            )),
+            SessionSlot::Locked { .. } | SessionSlot::Authenticated { .. } => {
+                Err(DesktopError::SessionLocked(
+                    "session changed, locked, or logged out during watermark verification"
+                        .to_owned(),
+                ))
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
