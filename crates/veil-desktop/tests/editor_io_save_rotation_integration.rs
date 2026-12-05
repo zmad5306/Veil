@@ -3528,3 +3528,494 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
         .unwrap();
     assert_eq!(skewed_save.document_version, 2);
 }
+
+// ---------------------------------------------------------------------------
+// Scenario 12 [HIGH-1]: Resource-Revoked Collaborator Is NEVER Resurrected on
+// Key Rotation & Is Pruned From WorkspaceManifest `shares:<resource_id>`
+// ---------------------------------------------------------------------------
+
+async fn read_manifest_shares_for_resource(
+    harness: &EditorIoHarness,
+    config_dir: &Path,
+    ws_id: &str,
+    device_id_str: &str,
+    passphrase: &str,
+    totp_secret: &str,
+    resource_id: &str,
+) -> BTreeSet<String> {
+    let store = SessionStore::new(config_dir.to_path_buf());
+    let mut session = store.load_required().unwrap();
+    harness.advance_totp_window();
+    let totp_code = harness.generate_totp_code(totp_secret);
+    let step_up_resp: Value = harness
+        .http
+        .post(harness.url("/v1/auth/totp/verify"))
+        .bearer_auth(session.access_token.expose_secret())
+        .json(&json!({ "code": totp_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    session.step_up_token = Some(SecretText::new(
+        step_up_resp["step_up_token"].as_str().unwrap(),
+    ));
+    let api = veil_cli::VeilApiClient::new(&harness.server_url).unwrap();
+    let core_ws = veil_core::WorkspaceId::new(ws_id).unwrap();
+    let manifest_res =
+        veil_core::ResourceId::new(veil_cli::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID)
+            .unwrap();
+    let dev_id = veil_core::DeviceId::new(device_id_str).unwrap();
+
+    let retrieved = veil_cli::ephemeral_retrieve_verified(
+        &api,
+        &store,
+        &session,
+        None,
+        &core_ws,
+        &manifest_res,
+        &dev_id,
+        None,
+        harness.clock.now(),
+    )
+    .await
+    .unwrap();
+    let env = veil_cli::envelope_codec::find_active_device_envelope(
+        &retrieved.envelopes,
+        device_id_str,
+        retrieved.current_key_version,
+    )
+    .unwrap();
+
+    let registry = veil_crypto::PurgeRegistry::new();
+    let keystore =
+        veil_cli::EncryptedDeviceKeystore::load(&store.device_keystore_path(&dev_id)).unwrap();
+    let pass = SecretText::new(passphrase);
+    let keypair = keystore.unlock(&pass, &registry).unwrap();
+    let (wkek_buf, _cipher) = veil_cli::envelope_codec::unwrap_workspace_key_from_server(
+        env,
+        keypair.secret_key(),
+        ws_id,
+        device_id_str,
+        retrieved.current_key_version,
+        veil_crypto::MemoryLockPolicy::NoLock,
+    )
+    .unwrap();
+    let wkek = veil_crypto::PayloadKey::from_secret_buffer(wkek_buf).unwrap();
+
+    let backend = harness.nextcloud_backend();
+    let storage_ws = StorageWorkspaceId::new(ws_id).unwrap();
+    backend.mount_workspace(&storage_ws).await.unwrap();
+    let manifest_addr =
+        BlobAddress::new(storage_ws, BlobId::new(&retrieved.current_blob_id).unwrap());
+    let (manifest_bytes, _) = backend
+        .get_blob(&manifest_addr)
+        .await
+        .unwrap()
+        .into_bytes()
+        .await
+        .unwrap();
+    let crypto_ws = veil_crypto::WorkspaceId::parse(ws_id).unwrap();
+    let encrypted = veil_crypto::EncryptedWorkspaceManifest::from_bytes(&manifest_bytes).unwrap();
+    let manifest = encrypted
+        .open(
+            &crypto_ws,
+            &wkek,
+            veil_cli::envelope_codec::WORKSPACE_MANIFEST_AAD_CONTEXT,
+        )
+        .unwrap();
+
+    manifest
+        .custom_attributes
+        .get(&format!("shares:{resource_id}"))
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rotation() {
+    let harness = EditorIoHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_s12");
+    let bob_cfg = harness.work_dir.path().join("bob_s12");
+    let charlie_cfg = harness.work_dir.path().join("charlie_s12");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    fs::create_dir_all(&bob_cfg).unwrap();
+    fs::create_dir_all(&charlie_cfg).unwrap();
+
+    let alice_pass = "AliceS12Pass!42";
+    let bob_pass = "BobS12Pass!42";
+    let charlie_pass = "CharlieS12Pass!42";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s12@veil.test",
+            "AlicePass!99",
+            "dev_alice_s12",
+            alice_pass,
+        )
+        .await;
+    let (bob_id, bob_totp) = harness
+        .provision_user(
+            &bob_cfg,
+            "bob-s12@veil.test",
+            "BobStrongPass!99",
+            "dev_bob_s12",
+            bob_pass,
+        )
+        .await;
+    let (charlie_id, charlie_totp) = harness
+        .provision_user(
+            &charlie_cfg,
+            "charlie-s12@veil.test",
+            "CharliePass!99",
+            "dev_charlie_s12",
+            charlie_pass,
+        )
+        .await;
+
+    let ws_id = veil_crypto::WorkspaceId::random().as_str().to_owned();
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &bob_id, "admin")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &charlie_id, "viewer")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Revoke_Rotate_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    // 1. Owner Alice creates Secret.txt and shares manifest + Secret.txt with Bob & Charlie.
+    let (res_id, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "Secret.txt",
+            "/Confidential/Secret.txt",
+            b"Initial v1 confidential text shared with Bob and Charlie.",
+        )
+        .await;
+
+    for target_user in [&bob_id, &charlie_id] {
+        harness.advance_totp_window();
+        let sc1 = harness.generate_totp_code(&alice_totp);
+        let mut s1 = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc1]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "share",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    "res_workspace_manifest",
+                    "--recipient-user",
+                    target_user,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut s1,
+            )
+            .await;
+
+        harness.advance_totp_window();
+        let sc2 = harness.generate_totp_code(&alice_totp);
+        let mut s2 = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc2]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "share",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    &res_id,
+                    "--recipient-user",
+                    target_user,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut s2,
+            )
+            .await;
+    }
+
+    // Confirm WorkspaceManifest `shares:<res_id>` contains BOTH Bob and Charlie prior to revocation.
+    let shares_before = read_manifest_shares_for_resource(
+        &harness,
+        &alice_cfg,
+        &ws_id,
+        "dev_alice_s12",
+        alice_pass,
+        &alice_totp,
+        &res_id,
+    )
+    .await;
+    assert!(
+        shares_before.contains(&bob_id) && shares_before.contains(&charlie_id),
+        "expected manifest shares before revoke to contain Bob and Charlie, got: {shares_before:?}"
+    );
+
+    // 2. Alice revokes Charlie on Secret.txt via POST /v1/workspaces/{ws}/resources/{res}/revoke
+    //    (while Charlie retains his workspace Viewer role for other workspace files).
+    let alice_cli_session = SessionStore::new(alice_cfg.clone())
+        .load_required()
+        .unwrap();
+    harness.advance_totp_window();
+    let revoke_totp = harness.generate_totp_code(&alice_totp);
+    let step_up_resp: Value = harness
+        .http
+        .post(harness.url("/v1/auth/totp/verify"))
+        .bearer_auth(alice_cli_session.access_token.expose_secret())
+        .json(&json!({ "code": revoke_totp }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_step_up = step_up_resp["step_up_token"].as_str().unwrap();
+
+    let revoke_resp = harness
+        .http
+        .post(harness.url(&format!("/v1/workspaces/{ws_id}/resources/{res_id}/revoke")))
+        .bearer_auth(alice_cli_session.access_token.expose_secret())
+        .header(STEP_UP_HEADER, alice_step_up)
+        .json(&json!({
+            "recipient_user_id": charlie_id,
+            "device_id": "dev_alice_s12"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    let revoke_body: Value = revoke_resp.json().await.unwrap();
+    assert_eq!(revoke_body["revoked_envelopes"], 1);
+
+    // Login desktop states for Alice, Bob, and Charlie.
+    let alice_state = harness.desktop_state(&alice_cfg);
+    let alice_sess = harness
+        .login_desktop(
+            &alice_state,
+            "alice-s12@veil.test",
+            "AlicePass!99",
+            &alice_totp,
+        )
+        .await;
+    let alice_editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ah1 = alice_editor.attach_to_desktop_state(&alice_state);
+    let alice_io = Arc::new(EditorIoService::new());
+    let _ah2 = alice_io.attach_to_desktop_state(&alice_state);
+
+    let bob_state = harness.desktop_state(&bob_cfg);
+    let bob_sess = harness
+        .login_desktop(
+            &bob_state,
+            "bob-s12@veil.test",
+            "BobStrongPass!99",
+            &bob_totp,
+        )
+        .await;
+    let bob_editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _bh1 = bob_editor.attach_to_desktop_state(&bob_state);
+    let bob_io = Arc::new(EditorIoService::new());
+    let _bh2 = bob_io.attach_to_desktop_state(&bob_state);
+
+    let charlie_state = harness.desktop_state(&charlie_cfg);
+    let _charlie_sess = harness
+        .login_desktop(
+            &charlie_state,
+            "charlie-s12@veil.test",
+            "CharliePass!99",
+            &charlie_totp,
+        )
+        .await;
+
+    // Confirm Charlie still has his workspace role (can list manifest entries),
+    // yet is denied (`CapabilityDenied`) when attempting to open Secret.txt on key_v1.
+    let charlie_listing = charlie_state
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            device_id: Some("dev_charlie_s12".to_owned()),
+            passphrase: SecretText::new(charlie_pass),
+        })
+        .await
+        .unwrap();
+    assert_eq!(charlie_listing.entries.len(), 1);
+
+    let charlie_v1_err = charlie_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_id.clone(),
+            device_id: Some("dev_charlie_s12".to_owned()),
+            passphrase: SecretText::new(charlie_pass),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(charlie_v1_err, DesktopError::CapabilityDenied(_)),
+        "expected Charlie to be denied on key_v1 after revocation, got: {charlie_v1_err:?}"
+    );
+
+    // 3. Admin Bob edits Secret.txt with sensitive post-revocation text and rotates keys (v1 -> v2).
+    let bob_open = bob_io
+        .open_editable_document(
+            &bob_state,
+            &bob_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_bob_s12".to_owned()),
+                passphrase: SecretText::new(bob_pass),
+                expected_session_id: Some(bob_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = bob_editor
+        .apply_edit(
+            &bob_state,
+            EditorApplyEditRequest {
+                document_session_id: bob_open.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "POST-REVOCATION v2 SECRET: CHARLIE MUST NEVER DECRYPT THIS.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    let bob_rot = bob_io
+        .save_document(
+            &bob_state,
+            &bob_editor,
+            EditorSaveDocumentRequest {
+                document_session_id: bob_open.document.document_session_id,
+                passphrase: SecretText::new(bob_pass),
+                device_id: Some("dev_bob_s12".to_owned()),
+                expected_session_id: Some(bob_sess),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(bob_rot.rotated);
+    assert_eq!(bob_rot.key_version, 2);
+    assert_eq!(
+        bob_rot.stored_new_envelopes, 2,
+        "key_v2 rotation MUST wrap envelopes ONLY for active recipients (Alice + Bob), NEVER resurrected revoked Charlie"
+    );
+
+    // 4. Assert Charlie STILL fails with CapabilityDenied on key_v2!
+    let charlie_v2_err = charlie_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_id.clone(),
+            device_id: Some("dev_charlie_s12".to_owned()),
+            passphrase: SecretText::new(charlie_pass),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(charlie_v2_err, DesktopError::CapabilityDenied(_)),
+        "revoked Charlie MUST remain denied on rotated key_v2, got: {charlie_v2_err:?}"
+    );
+
+    // 5. Assert Owner Alice and Admin Bob both open & decrypt key_v2 cleanly.
+    let alice_v2 = alice_io
+        .open_editable_document(
+            &alice_state,
+            &alice_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_alice_s12".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(alice_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_v2.document.key_version, 2);
+    assert_eq!(
+        alice_v2.buffer.content,
+        EditableDocumentContent::Txt {
+            text: "POST-REVOCATION v2 SECRET: CHARLIE MUST NEVER DECRYPT THIS.".to_owned(),
+        }
+    );
+
+    let bob_v2 = bob_io
+        .open_editable_document(
+            &bob_state,
+            &bob_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_bob_s12".to_owned()),
+                passphrase: SecretText::new(bob_pass),
+                expected_session_id: Some(bob_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_v2.document.key_version, 2);
+    assert_eq!(
+        bob_v2.buffer.content,
+        EditableDocumentContent::Txt {
+            text: "POST-REVOCATION v2 SECRET: CHARLIE MUST NEVER DECRYPT THIS.".to_owned(),
+        }
+    );
+
+    // 6. Assert WorkspaceManifest `shares:<res_id>` pruned revoked Charlie and retains Alice & Bob.
+    let shares_after = read_manifest_shares_for_resource(
+        &harness,
+        &alice_cfg,
+        &ws_id,
+        "dev_alice_s12",
+        alice_pass,
+        &alice_totp,
+        &res_id,
+    )
+    .await;
+    assert!(
+        !shares_after.contains(&charlie_id),
+        "WorkspaceManifest shares:<res_id> MUST prune revoked Charlie after rotation, got: {shares_after:?}"
+    );
+    assert!(
+        shares_after.contains(&alice_id) && shares_after.contains(&bob_id),
+        "WorkspaceManifest shares:<res_id> MUST retain active recipients Alice and Bob, got: {shares_after:?}"
+    );
+}

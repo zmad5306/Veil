@@ -735,3 +735,53 @@ test("[LOW-2] Double-save and double-close re-entrancy guards drop concurrent in
     assert.equal(isEditorSaveBusy(), false);
   });
 });
+
+test("[MEDIUM-1] main.ts handleOpenDocument does not blindly destroy watermarks of non-editor view-only sessions", () => {
+  const mainSrc = fs
+    .readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+
+  const startIdx = mainSrc.indexOf("async function handleOpenDocument(");
+  assert.notEqual(startIdx, -1, "handleOpenDocument must exist in main.ts");
+  const viewOnlyFallbackIdx = mainSrc.indexOf("await openDocumentSession(", startIdx);
+  assert.notEqual(
+    viewOnlyFallbackIdx,
+    -1,
+    "handleOpenDocument must preserve openDocumentSession view-only path",
+  );
+  const editableBranchBody = mainSrc.slice(startIdx, viewOnlyFallbackIdx);
+
+  // Editable path must route through openEditableDocumentViaMemoryPipe
+  assert.ok(
+    editableBranchBody.includes("openEditableDocumentViaMemoryPipe("),
+    "handleOpenDocument must route editable documents through openEditableDocumentViaMemoryPipe",
+  );
+
+  // Regression guard: editable open path must NEVER iterate state.session.open_document_sessions
+  // to destroy watermarks (which would strip #44 overlays and clear watermarkTamperLocked
+  // on still-open #40+#41 view-only viewer documents).
+  assert.equal(
+    /open_document_sessions/.test(editableBranchBody),
+    false,
+    "editable branch of handleOpenDocument must NOT iterate open_document_sessions to destroy non-editor watermarks",
+  );
+
+  // Must scope prior watermark cleanup strictly to the previous editor document ID
+  // and delegate authoritative Rust-closed session cleanup to refreshSnapshot.
+  assert.ok(
+    editableBranchBody.includes("getActiveEditorDocumentId()") &&
+      editableBranchBody.includes("getBlockedEditorDocumentId()") &&
+      editableBranchBody.includes("getPendingEditorDocumentId()"),
+    "handleOpenDocument must capture only the previously open editor document ID",
+  );
+  assert.ok(
+    editableBranchBody.includes("destroyWatermarkForDocument(prevEditorDocId)"),
+    "handleOpenDocument must only destroy watermark for prevEditorDocId",
+  );
+  assert.ok(
+    editableBranchBody.includes("refreshSnapshot(new Set([docId]))"),
+    "handleOpenDocument must call refreshSnapshot(new Set([docId])) to reconcile closed sessions",
+  );
+});
+

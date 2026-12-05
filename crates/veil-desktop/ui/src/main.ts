@@ -1302,9 +1302,15 @@ async function handleOpenDocument(
       hint?.effectivePermission === "edit" &&
       isEditableDocumentFilename(hint.filename)
     ) {
-      const prevOpenIds = (state.session?.open_document_sessions ?? []).map(
-        (d) => d.document_session_id,
-      );
+      // Capture ONLY the previously open editor document (never still-open #40+#41
+      // view-only viewer sessions, which Rust `editor_io_open_document` leaves open).
+      // Any other session that Rust actually closed is deterministically torn down by
+      // `refreshSnapshot(new Set([docId]))` without stripping live view-only watermarks
+      // or clearing `watermarkTamperLocked` state.
+      const prevEditorDocId =
+        getActiveEditorDocumentId() ??
+        getBlockedEditorDocumentId() ??
+        getPendingEditorDocumentId();
       const opened = await openEditableDocumentViaMemoryPipe(
         {
           workspace_id: workspaceId,
@@ -1335,10 +1341,8 @@ async function handleOpenDocument(
       }
       const doc = opened.document;
       const docId = doc.document_session_id;
-      for (const prevId of prevOpenIds) {
-        if (prevId !== docId) {
-          destroyWatermarkForDocument(prevId);
-        }
+      if (prevEditorDocId && prevEditorDocId !== docId) {
+        destroyWatermarkForDocument(prevEditorDocId);
       }
       await refreshSnapshot(new Set([docId]));
       if (getActiveEditorDocumentId() === docId) {

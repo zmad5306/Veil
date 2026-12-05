@@ -1241,28 +1241,37 @@ impl EditorIoService {
                 initial_switch_epoch,
             )?;
 
-            let mut tracked_collaborators = if let Some(mctx) = &manifest_ctx {
-                read_tracked_collaborators(
-                    backend.as_ref(),
-                    &op_registry,
-                    &crypto_ws_id,
-                    mctx,
-                    resource_id.as_str(),
-                )
-                .await?
-            } else {
-                BTreeSet::new()
-            };
-
-            state.verify_save_session_continuity(
-                expected_session_id,
-                doc_id,
-                initial_switch_epoch,
-            )?;
-
-            // Merge server-authoritative active envelope recipients (including document owner
-            // and all active collaborators) so rotating keys can never lock out any authorized user.
-            tracked_collaborators.extend(retrieved.active_recipient_user_ids.iter().cloned());
+            // Treat server-authoritative `active_recipient_user_ids` as the exclusive source
+            // of active collaborators whenever present so collaborators revoked on this resource
+            // (whose stale IDs may still remain in `WorkspaceManifest` `shares:<resource_id>`)
+            // are never resurrected with a fresh rotated DEK envelope. Only fall back to reading
+            // `WorkspaceManifest` `shares:<resource_id>` when `active_recipient_user_ids` is empty
+            // (e.g., backwards compatibility with a legacy server that omits the field).
+            let tracked_collaborators: BTreeSet<String> =
+                if !retrieved.active_recipient_user_ids.is_empty() {
+                    retrieved
+                        .active_recipient_user_ids
+                        .iter()
+                        .cloned()
+                        .collect()
+                } else if let Some(mctx) = &manifest_ctx {
+                    let from_manifest = read_tracked_collaborators(
+                        backend.as_ref(),
+                        &op_registry,
+                        &crypto_ws_id,
+                        mctx,
+                        resource_id.as_str(),
+                    )
+                    .await?;
+                    state.verify_save_session_continuity(
+                        expected_session_id,
+                        doc_id,
+                        initial_switch_epoch,
+                    )?;
+                    from_manifest
+                } else {
+                    BTreeSet::new()
+                };
 
             let (target_recipients, surviving_collaborators) = collect_target_device_pubkeys(
                 state,

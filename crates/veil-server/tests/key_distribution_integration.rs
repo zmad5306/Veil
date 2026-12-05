@@ -2164,3 +2164,256 @@ async fn security_review_hardening_xff_spoofing_device_binding_cross_workspace_a
         exch1["retrieval_nonce"]
     );
 }
+
+#[tokio::test]
+async fn active_recipient_user_ids_authorization_matrix_excludes_unauthorized_and_revoked_users() {
+    async fn post_retrieve(
+        srv: &KeyDistTestServer,
+        actor: &Actor,
+        ws_id: &str,
+        res_id: &str,
+        device_id: &str,
+        access_mode: Option<&str>,
+    ) -> Value {
+        let mut exch_req = json!({
+            "workspace_id": ws_id,
+            "resource_id": res_id,
+            "device_id": device_id,
+        });
+        if let Some(mode) = access_mode {
+            exch_req["access_mode"] = json!(mode);
+        }
+        let exch_resp = srv
+            .client
+            .post(srv.url("/v1/keys/exchange/session"))
+            .bearer_auth(&actor.access_token)
+            .header(STEP_UP_HEADER, &actor.step_up_token)
+            .json(&exch_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exch_resp.status(), StatusCode::CREATED);
+        let exch_body: Value = exch_resp.json().await.unwrap();
+
+        let mut ret_req = json!({
+            "workspace_id": ws_id,
+            "resource_id": res_id,
+            "device_id": device_id,
+            "exchange_session_id": exch_body["exchange_session_id"],
+            "retrieval_nonce": exch_body["retrieval_nonce"],
+        });
+        if let Some(mode) = access_mode {
+            ret_req["access_mode"] = json!(mode);
+        }
+        let ret_resp = srv
+            .client
+            .post(srv.url("/v1/keys/envelopes/retrieve"))
+            .bearer_auth(&actor.access_token)
+            .header(STEP_UP_HEADER, &actor.step_up_token)
+            .json(&ret_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ret_resp.status(), StatusCode::OK);
+        ret_resp.json().await.unwrap()
+    }
+
+    let srv = KeyDistTestServer::spawn(false).await;
+    let admin = srv
+        .provision_actor("admin_recip@veil.test", "AdminRecipPass!2026", true)
+        .await;
+    let owner = srv
+        .provision_actor("owner_recip@veil.test", "OwnerRecipPass!2026", false)
+        .await;
+    let ws_admin = srv
+        .provision_actor("wsadmin_recip@veil.test", "WsAdminRecipPass!2026", false)
+        .await;
+    let editor = srv
+        .provision_actor("editor_recip@veil.test", "EditorRecipPass!2026", false)
+        .await;
+    let viewer = srv
+        .provision_actor("viewer_recip@veil.test", "ViewerRecipPass!2026", false)
+        .await;
+    let revoked_viewer = srv
+        .provision_actor("revoked_recip@veil.test", "RevokedRecipPass!2026", false)
+        .await;
+
+    let owner_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let ws_admin_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let editor_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let viewer_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    let revoked_kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+
+    srv.enroll_device(&owner, "dev_owner_r1", &owner_kp).await;
+    srv.enroll_device(&ws_admin, "dev_wsadmin_r1", &ws_admin_kp)
+        .await;
+    srv.enroll_device(&editor, "dev_editor_r1", &editor_kp)
+        .await;
+    srv.enroll_device(&viewer, "dev_viewer_r1", &viewer_kp)
+        .await;
+    srv.enroll_device(&revoked_viewer, "dev_revoked_r1", &revoked_kp)
+        .await;
+
+    let ws_id = "ws_recip_authz";
+    let res_id = "res_recip_01";
+    srv.assign_role(&admin, ws_id, &owner.user_id, "owner")
+        .await;
+    srv.assign_role(&admin, ws_id, &ws_admin.user_id, "admin")
+        .await;
+    srv.assign_role(&admin, ws_id, &editor.user_id, "editor")
+        .await;
+    srv.assign_role(&admin, ws_id, &viewer.user_id, "viewer")
+        .await;
+    srv.assign_role(&admin, ws_id, &revoked_viewer.user_id, "viewer")
+        .await;
+
+    // Owner creates resource with envelopes for all 5 users at key_version 1.
+    let dek = SecretBuffer::with_policy([0x4Cu8; 32], MemoryLockPolicy::NoLock).unwrap();
+    let envelopes: Vec<Value> = [
+        (&owner.user_id, "dev_owner_r1", owner_kp.public_key()),
+        (
+            &ws_admin.user_id,
+            "dev_wsadmin_r1",
+            ws_admin_kp.public_key(),
+        ),
+        (&editor.user_id, "dev_editor_r1", editor_kp.public_key()),
+        (&viewer.user_id, "dev_viewer_r1", viewer_kp.public_key()),
+        (
+            &revoked_viewer.user_id,
+            "dev_revoked_r1",
+            revoked_kp.public_key(),
+        ),
+    ]
+    .into_iter()
+    .map(|(uid, did, pk)| {
+        let aad = format!("{ws_id}:{res_id}:{did}:v1");
+        build_real_wrapped_envelope_json(uid, did, pk, &dek, 1, aad.as_bytes()).0
+    })
+    .collect();
+
+    let create_resp = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{res_id}/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_recip_v1",
+            "key_version": 1,
+            "device_id": "dev_owner_r1",
+            "envelopes": envelopes
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+    // Owner revokes `revoked_viewer` on this resource while keeping their workspace role.
+    let revoke_resp = srv
+        .client
+        .post(srv.url(&format!("/v1/workspaces/{ws_id}/resources/{res_id}/revoke")))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "recipient_user_id": revoked_viewer.user_id,
+            "device_id": "dev_owner_r1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    assert_eq!(
+        revoke_resp.json::<Value>().await.unwrap()["revoked_envelopes"],
+        1
+    );
+
+    // 1. Negative case: ViewOnly (`Viewer`) caller MUST NOT receive `active_recipient_user_ids`.
+    let viewer_body = post_retrieve(&srv, &viewer, ws_id, res_id, "dev_viewer_r1", None).await;
+    assert_eq!(
+        viewer_body["capability_claim"]["claims"]["access_mode"],
+        "view_only"
+    );
+    assert!(
+        viewer_body.get("active_recipient_user_ids").is_none(),
+        "Viewer (ViewOnly) must receive empty/omitted active_recipient_user_ids, got: {viewer_body}"
+    );
+
+    // 2. Negative case: Editable caller without PolicyAction::KeyRotate (`Editor`) MUST NOT receive it.
+    let editor_body = post_retrieve(
+        &srv,
+        &editor,
+        ws_id,
+        res_id,
+        "dev_editor_r1",
+        Some("editable"),
+    )
+    .await;
+    assert_eq!(
+        editor_body["capability_claim"]["claims"]["access_mode"],
+        "editable"
+    );
+    assert!(
+        editor_body.get("active_recipient_user_ids").is_none(),
+        "Editor (Editable without KeyRotate) must receive empty/omitted active_recipient_user_ids, got: {editor_body}"
+    );
+
+    // 3. Positive case: Authorized Owner & Admin with Editable + KeyRotate receive exact active
+    //    recipient user IDs, strictly excluding the revoked user.
+    let expected_active: BTreeSet<String> = [
+        owner.user_id.clone(),
+        ws_admin.user_id.clone(),
+        editor.user_id.clone(),
+        viewer.user_id.clone(),
+    ]
+    .into_iter()
+    .collect();
+
+    for (actor, dev_id) in [(&owner, "dev_owner_r1"), (&ws_admin, "dev_wsadmin_r1")] {
+        let body = post_retrieve(&srv, actor, ws_id, res_id, dev_id, Some("editable")).await;
+        let actual: BTreeSet<String> = body["active_recipient_user_ids"]
+            .as_array()
+            .expect("authorized Owner/Admin with Editable+KeyRotate must receive active_recipient_user_ids")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(actual, expected_active);
+        assert!(
+            !actual.contains(&revoked_viewer.user_id),
+            "revoked user must be excluded from active_recipient_user_ids"
+        );
+    }
+
+    // 4. Negative case: Admin & Owner whose KeyRotate action is denied by an ABAC policy rule
+    //    MUST still retrieve in Editable mode while receiving empty/omitted `active_recipient_user_ids`.
+    let deny_rotate_rule = srv
+        .client
+        .post(srv.url(&format!("/v1/policies/{ws_id}/rules")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({
+            "effect": "deny",
+            "priority": 10,
+            "condition": {
+                "type": "action_in",
+                "actions": ["key_rotate"]
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny_rotate_rule.status(), StatusCode::CREATED);
+
+    for (actor, dev_id) in [(&owner, "dev_owner_r1"), (&ws_admin, "dev_wsadmin_r1")] {
+        let denied_body = post_retrieve(&srv, actor, ws_id, res_id, dev_id, Some("editable")).await;
+        assert_eq!(
+            denied_body["capability_claim"]["claims"]["access_mode"],
+            "editable"
+        );
+        assert!(
+            denied_body.get("active_recipient_user_ids").is_none(),
+            "Owner/Admin with ABAC-denied KeyRotate must receive empty/omitted active_recipient_user_ids, got: {denied_body}"
+        );
+    }
+}
