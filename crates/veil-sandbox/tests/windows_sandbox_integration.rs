@@ -1519,8 +1519,19 @@ mod windows_live_tests {
 
     #[derive(Debug, Serialize, Deserialize)]
     enum ChildProbeResponse {
+        Stage(String),
         Report(ChildProbeReport),
         ProbeError(String),
+    }
+
+    fn send_child_response(writer: &mut File, msg: &ChildProbeResponse) -> Result<(), String> {
+        let json_bytes =
+            serde_json::to_vec(msg).map_err(|err| format!("serialize probe response: {err}"))?;
+        write_frame_to_writer(writer, &IpcFrame::new(0, json_bytes), 65_536)
+            .map_err(|err| format!("write probe response frame: {err}"))?;
+        writer
+            .flush()
+            .map_err(|err| format!("flush probe response frame: {err}"))
     }
 
     fn is_socket_denied(err: &io::Error) -> bool {
@@ -1532,7 +1543,9 @@ mod windows_live_tests {
             || err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32)
     }
 
-    fn run_child_probes(reader: &mut File) -> Result<ChildProbeReport, String> {
+    fn run_child_probes(reader: &mut File, writer: &mut File) -> Result<ChildProbeReport, String> {
+        send_child_response(writer, &ChildProbeResponse::Stage("entered".to_owned()))?;
+
         let start = read_frame_from_reader(reader, 65_536)
             .map_err(|err| format!("read START frame failed: {err}"))?;
         if start.payload() != b"START_PROBES" {
@@ -1541,6 +1554,7 @@ mod windows_live_tests {
                 String::from_utf8_lossy(start.payload())
             ));
         }
+        send_child_response(writer, &ChildProbeResponse::Stage("got_start".to_owned()))?;
 
         let token = query_current_process_appcontainer_status()
             .map_err(|err| format!("query_current_process_appcontainer_status failed: {err}"))?;
@@ -1549,19 +1563,25 @@ mod windows_live_tests {
             && std::env::var_os("PATH").is_none()
             && std::env::var_os("USERNAME").is_none()
             && std::env::var_os("SystemRoot").is_some();
+        send_child_response(writer, &ChildProbeResponse::Stage("token_ok".to_owned()))?;
 
         let port: u16 = std::env::var(ENV_LOOPBACK_PORT)
             .map_err(|err| format!("missing {ENV_LOOPBACK_PORT}: {err}"))?
             .parse()
             .map_err(|err| format!("parse {ENV_LOOPBACK_PORT}: {err}"))?;
+        let loopback_addr = SocketAddr::from(([127, 0, 0, 1], port));
         let (loopback_socket_denied, loopback_error_detail) =
-            match TcpStream::connect(("127.0.0.1", port)) {
+            match TcpStream::connect_timeout(&loopback_addr, Duration::from_secs(2)) {
                 Ok(_) => (false, "unexpectedly connected to loopback".to_owned()),
                 Err(err) => (
                     is_socket_denied(&err),
                     format!("{err} (raw={:?})", err.raw_os_error()),
                 ),
             };
+        send_child_response(
+            writer,
+            &ChildProbeResponse::Stage("loopback_done".to_owned()),
+        )?;
 
         let ext_addr: SocketAddr = "192.0.2.1:443"
             .parse()
@@ -1574,8 +1594,16 @@ mod windows_live_tests {
                     format!("{err} (raw={:?})", err.raw_os_error()),
                 ),
             };
+        send_child_response(
+            writer,
+            &ChildProbeResponse::Stage("external_done".to_owned()),
+        )?;
 
         let (clipboard_denied, clipboard_error_detail) = probe_clipboard_denial();
+        send_child_response(
+            writer,
+            &ChildProbeResponse::Stage("clipboard_done".to_owned()),
+        )?;
 
         let host_secret = PathBuf::from(
             std::env::var(ENV_HOST_SECRET_FILE)
@@ -1603,6 +1631,7 @@ mod windows_live_tests {
                     format!("{err} (raw={:?})", err.raw_os_error()),
                 ),
             };
+        send_child_response(writer, &ChildProbeResponse::Stage("fs_done".to_owned()))?;
 
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
         let whoami_path = PathBuf::from(sys_root).join("System32").join("whoami.exe");
@@ -1611,6 +1640,7 @@ mod windows_live_tests {
                 Ok(status) => (false, format!("unexpectedly spawned child: {status}")),
                 Err(err) => (true, format!("{err} (raw={:?})", err.raw_os_error())),
             };
+        send_child_response(writer, &ChildProbeResponse::Stage("spawn_done".to_owned()))?;
 
         Ok(ChildProbeReport {
             is_appcontainer: token.is_appcontainer,
@@ -1649,7 +1679,7 @@ mod windows_live_tests {
         let mut writer = owned_file_from_handle_addr(write_addr);
 
         let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_child_probes(&mut reader)
+            run_child_probes(&mut reader, &mut writer)
         })) {
             Ok(Ok(report)) => ChildProbeResponse::Report(report),
             Ok(Err(err)) => ChildProbeResponse::ProbeError(err),
@@ -1663,10 +1693,7 @@ mod windows_live_tests {
             }
         };
 
-        let json_bytes = serde_json::to_vec(&response).expect("serialize probe response");
-        write_frame_to_writer(&mut writer, &IpcFrame::new(0, json_bytes), 65_536)
-            .expect("write probe response frame");
-        writer.flush().expect("flush probe response frame");
+        send_child_response(&mut writer, &response).expect("send final probe response");
     }
 
     fn format_exit_status_hex(
@@ -1748,31 +1775,39 @@ mod windows_live_tests {
             panic!("send START_PROBES failed: {err}; child exit={exit:?} (code={exit_hex})");
         }
 
-        let reply = match proc.channel().recv_frame() {
-            Ok(frame) => frame,
-            Err(err) => {
-                let exit = proc.terminate_and_reap();
-                let exit_hex = format_exit_status_hex(&exit);
-                panic!("recv probe report failed: {err}; child exit={exit:?} (code={exit_hex})");
-            }
-        };
-        let response: ChildProbeResponse =
-            serde_json::from_slice(reply.payload()).unwrap_or_else(|err| {
-                let raw = String::from_utf8_lossy(reply.payload());
-                let exit = proc.terminate_and_reap();
-                let exit_hex = format_exit_status_hex(&exit);
-                panic!(
-                    "deserialize probe response failed: {err}; raw={raw:?}; child exit={exit:?} (code={exit_hex})"
-                );
-            });
-        let report = match response {
-            ChildProbeResponse::Report(report) => report,
-            ChildProbeResponse::ProbeError(err) => {
-                let exit = proc.terminate_and_reap();
-                let exit_hex = format_exit_status_hex(&exit);
-                panic!(
-                    "AppContainer child probe reported error: {err}; child exit={exit:?} (code={exit_hex})"
-                );
+        let mut last_stage = "none".to_owned();
+        let report = loop {
+            let reply = match proc.channel().recv_frame() {
+                Ok(frame) => frame,
+                Err(err) => {
+                    let exit = proc.terminate_and_reap();
+                    let exit_hex = format_exit_status_hex(&exit);
+                    panic!(
+                        "recv probe report failed (last_stage={last_stage}): {err}; child exit={exit:?} (code={exit_hex})"
+                    );
+                }
+            };
+            let response: ChildProbeResponse = serde_json::from_slice(reply.payload())
+                .unwrap_or_else(|err| {
+                    let raw = String::from_utf8_lossy(reply.payload());
+                    let exit = proc.terminate_and_reap();
+                    let exit_hex = format_exit_status_hex(&exit);
+                    panic!(
+                        "deserialize probe response failed (last_stage={last_stage}): {err}; raw={raw:?}; child exit={exit:?} (code={exit_hex})"
+                    );
+                });
+            match response {
+                ChildProbeResponse::Stage(stage) => {
+                    last_stage = stage;
+                }
+                ChildProbeResponse::Report(report) => break report,
+                ChildProbeResponse::ProbeError(err) => {
+                    let exit = proc.terminate_and_reap();
+                    let exit_hex = format_exit_status_hex(&exit);
+                    panic!(
+                        "AppContainer child probe reported error (last_stage={last_stage}): {err}; child exit={exit:?} (code={exit_hex})"
+                    );
+                }
             }
         };
 
