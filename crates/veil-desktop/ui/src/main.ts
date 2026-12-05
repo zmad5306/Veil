@@ -21,6 +21,7 @@ import "./watermarkOverlay.css";
 import { isEditableDocumentFilename } from "./editorIpc";
 import {
   getActiveEditorDocumentId,
+  getPendingEditorDocumentId,
   openInEmbeddedEditor,
   renderEditorViewportCard,
   wipeEditorViewportForPurge,
@@ -1200,7 +1201,10 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
     const wasActiveInViewer =
       viewerController.getDisplayedDocumentSessionId() === documentSessionId;
     destroyWatermarkForDocument(documentSessionId);
-    if (getActiveEditorDocumentId() === documentSessionId) {
+    if (
+      getActiveEditorDocumentId() === documentSessionId ||
+      getPendingEditorDocumentId() === documentSessionId
+    ) {
       wipeEditorViewportForPurge("document_closed");
     }
     if (state.session) {

@@ -1718,10 +1718,7 @@ impl EditorRuntimeManager {
         lock_unpoisoned(&self.inner).sessions.len()
     }
 
-    /// Probes backend liveness without triggering automatic crash recovery.
-    /// Useful for deterministic health inspection and crash-detection assertions.
-    #[must_use]
-    pub fn probe_health(&self) -> EditorHealthDto {
+    fn probe_health_with_epoch(&self) -> (EditorHealthDto, u64) {
         let start_epoch = lock_unpoisoned(&self.inner).teardown_epoch;
         let backend_status = self.backend.health_check();
         let mut guard = lock_unpoisoned(&self.inner);
@@ -1731,7 +1728,14 @@ impl EditorRuntimeManager {
             guard.backend_pid = backend_status.pid;
             guard.detail = backend_status.detail;
         }
-        self.build_health_dto_locked(&guard)
+        (self.build_health_dto_locked(&guard), start_epoch)
+    }
+
+    /// Probes backend liveness without triggering automatic crash recovery.
+    /// Useful for deterministic health inspection and crash-detection assertions.
+    #[must_use]
+    pub fn probe_health(&self) -> EditorHealthDto {
+        self.probe_health_with_epoch().0
     }
 
     /// Ensures the editor runtime is running and healthy, performing bounded automatic
@@ -1993,10 +1997,10 @@ impl EditorRuntimeManager {
     /// Probes runtime health and executes bounded crash recovery if the runtime was
     /// started and subsequently crashed (`editor_health`).
     pub fn health_status(&self) -> Result<EditorHealthDto, DesktopError> {
-        let probed = self.probe_health();
+        let (probed, start_epoch) = self.probe_health_with_epoch();
         match probed.health {
             EditorRuntimeHealth::Degraded | EditorRuntimeHealth::Recovering => {
-                match self.ensure_healthy() {
+                match self.ensure_healthy_internal(start_epoch, None) {
                     Ok(healthy) => Ok(healthy),
                     Err(_) => Ok(self.current_health_dto()),
                 }

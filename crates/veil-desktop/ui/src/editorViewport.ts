@@ -16,6 +16,7 @@ import {
 
 interface EditorUiState {
   activeBuffer: EditorBufferDto | null;
+  pendingOpenDocumentId: string | null;
   health: EditorHealthDto | null;
   activeSheetIndex: number;
   activeSlideIndex: number;
@@ -26,6 +27,7 @@ interface EditorUiState {
 
 const editorState: EditorUiState = {
   activeBuffer: null,
+  pendingOpenDocumentId: null,
   health: null,
   activeSheetIndex: 0,
   activeSlideIndex: 0,
@@ -113,6 +115,7 @@ export function wipeEditorViewportForPurge(reason?: string): void {
   purgeGeneration += 1;
   wipeTrackedDomControls();
   editorState.activeBuffer = null;
+  editorState.pendingOpenDocumentId = null;
   editorState.activeSheetIndex = 0;
   editorState.activeSlideIndex = 0;
   editorState.busy = false;
@@ -137,6 +140,13 @@ export function wipeEditorViewportForPurge(reason?: string): void {
  */
 export function getActiveEditorDocumentId(): string | null {
   return editorState.activeBuffer?.document_session_id ?? null;
+}
+
+/**
+ * Returns the document session ID currently awaiting `editor_open_session`, if any.
+ */
+export function getPendingEditorDocumentId(): string | null {
+  return editorState.pendingOpenDocumentId;
 }
 
 /**
@@ -175,6 +185,7 @@ export async function openInEmbeddedEditor(
   onRender: () => void,
 ): Promise<void> {
   const generation = purgeGeneration;
+  editorState.pendingOpenDocumentId = documentSessionId;
   editorState.busy = true;
   editorState.error = null;
   editorState.notice = null;
@@ -184,7 +195,10 @@ export async function openInEmbeddedEditor(
       document_session_id: documentSessionId,
       expected_session_id: expectedSessionId,
     });
-    if (generation !== purgeGeneration) {
+    if (
+      generation !== purgeGeneration ||
+      editorState.pendingOpenDocumentId !== documentSessionId
+    ) {
       return;
     }
     editorState.activeBuffer = buffer;
@@ -193,12 +207,19 @@ export async function openInEmbeddedEditor(
     editorState.activeSlideIndex = 0;
     editorState.notice = `Loaded "${buffer.original_filename}" (.${buffer.format.toUpperCase()}) in isolated Rust editor runtime.`;
   } catch (err) {
-    if (generation !== purgeGeneration) {
+    if (
+      generation !== purgeGeneration ||
+      editorState.pendingOpenDocumentId !== documentSessionId
+    ) {
       return;
     }
     editorState.error = formatIpcError(err);
   } finally {
-    if (generation === purgeGeneration) {
+    if (
+      generation === purgeGeneration &&
+      editorState.pendingOpenDocumentId === documentSessionId
+    ) {
+      editorState.pendingOpenDocumentId = null;
       editorState.busy = false;
       onRender();
     }

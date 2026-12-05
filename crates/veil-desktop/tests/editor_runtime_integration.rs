@@ -25,8 +25,8 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -1894,4 +1894,312 @@ async fn direct_login_account_switch_purges_and_stops_prior_user_editor_backend(
         editor_mgr.get_buffer(&shared_state, alice_doc.document_session_id),
         Err(DesktopError::DocumentSessionNotFound(_))
     ));
+}
+
+struct HealthProbeTeardownBackend {
+    running: AtomicBool,
+    degraded_once: AtomicBool,
+    start_calls: AtomicUsize,
+    stop_calls: AtomicUsize,
+    on_degraded_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for HealthProbeTeardownBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HealthProbeTeardownBackend")
+            .field("running", &self.running.load(Ordering::SeqCst))
+            .field("start_calls", &self.start_calls.load(Ordering::SeqCst))
+            .field("stop_calls", &self.stop_calls.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl HealthProbeTeardownBackend {
+    fn new(on_degraded_probe: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            degraded_once: AtomicBool::new(true),
+            start_calls: AtomicUsize::new(0),
+            stop_calls: AtomicUsize::new(0),
+            on_degraded_probe: Mutex::new(Some(Box::new(on_degraded_probe))),
+        }
+    }
+}
+
+impl EditorRuntimeBackend for HealthProbeTeardownBackend {
+    fn backend_kind(&self) -> &'static str {
+        "health_probe_teardown_test_backend"
+    }
+
+    fn start(&self, config: &EditorRuntimeConfig) -> Result<EditorBackendStatus, DesktopError> {
+        config.validate()?;
+        self.start_calls.fetch_add(1, Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
+        Ok(EditorBackendStatus {
+            backend_kind: self.backend_kind().to_owned(),
+            health: EditorRuntimeHealth::Healthy,
+            bound_endpoint: Some("127.0.0.1:41998".to_owned()),
+            pid: None,
+            external_network_disabled: true,
+            detail: "started".to_owned(),
+        })
+    }
+
+    fn health_check(&self) -> EditorBackendStatus {
+        if self.degraded_once.swap(false, Ordering::SeqCst) {
+            if let Some(cb) = self.on_degraded_probe.lock().unwrap().take() {
+                cb();
+            }
+            return EditorBackendStatus {
+                backend_kind: self.backend_kind().to_owned(),
+                health: EditorRuntimeHealth::Degraded,
+                bound_endpoint: Some("127.0.0.1:41998".to_owned()),
+                pid: None,
+                external_network_disabled: true,
+                detail: "simulated degraded probe during teardown".to_owned(),
+            };
+        }
+        let running = self.running.load(Ordering::SeqCst);
+        EditorBackendStatus {
+            backend_kind: self.backend_kind().to_owned(),
+            health: if running {
+                EditorRuntimeHealth::Healthy
+            } else {
+                EditorRuntimeHealth::Stopped
+            },
+            bound_endpoint: running.then(|| "127.0.0.1:41998".to_owned()),
+            pid: None,
+            external_network_disabled: true,
+            detail: if running { "running" } else { "stopped" }.to_owned(),
+        }
+    }
+
+    fn stop(&self, _reason: &str) -> Result<(), DesktopError> {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct LifecycleGateBackend {
+    running: AtomicBool,
+    probe_seq: AtomicUsize,
+    start_calls: AtomicUsize,
+    stop_calls: AtomicUsize,
+    t1_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+    t1_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    t2_probed_tx: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl EditorRuntimeBackend for LifecycleGateBackend {
+    fn backend_kind(&self) -> &'static str {
+        "lifecycle_gate_teardown_backend"
+    }
+
+    fn start(&self, config: &EditorRuntimeConfig) -> Result<EditorBackendStatus, DesktopError> {
+        config.validate()?;
+        self.start_calls.fetch_add(1, Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
+        Ok(EditorBackendStatus {
+            backend_kind: self.backend_kind().to_owned(),
+            health: EditorRuntimeHealth::Healthy,
+            bound_endpoint: Some("127.0.0.1:41997".to_owned()),
+            pid: None,
+            external_network_disabled: true,
+            detail: "started".to_owned(),
+        })
+    }
+
+    fn health_check(&self) -> EditorBackendStatus {
+        let seq = self.probe_seq.fetch_add(1, Ordering::SeqCst);
+        if seq == 0 {
+            if let Some(tx) = self.t1_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.t1_release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            return EditorBackendStatus {
+                backend_kind: self.backend_kind().to_owned(),
+                health: EditorRuntimeHealth::Degraded,
+                bound_endpoint: None,
+                pid: None,
+                external_network_disabled: true,
+                detail: "degraded probe #1".to_owned(),
+            };
+        }
+        if seq == 1 {
+            if let Some(tx) = self.t2_probed_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            return EditorBackendStatus {
+                backend_kind: self.backend_kind().to_owned(),
+                health: EditorRuntimeHealth::Degraded,
+                bound_endpoint: None,
+                pid: None,
+                external_network_disabled: true,
+                detail: "degraded probe #2".to_owned(),
+            };
+        }
+        let running = self.running.load(Ordering::SeqCst);
+        EditorBackendStatus {
+            backend_kind: self.backend_kind().to_owned(),
+            health: if running {
+                EditorRuntimeHealth::Healthy
+            } else {
+                EditorRuntimeHealth::Stopped
+            },
+            bound_endpoint: running.then(|| "127.0.0.1:41997".to_owned()),
+            pid: None,
+            external_network_disabled: true,
+            detail: if running { "running" } else { "stopped" }.to_owned(),
+        }
+    }
+
+    fn stop(&self, _reason: &str) -> Result<(), DesktopError> {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn health_status_teardown_race_does_not_resurrect_stopped_worker() {
+    // Case A: `shutdown_all_for_purge()` fires synchronously inside `health_check()` right
+    // before the probe returns `Degraded`. `health_status()` must not start/resurrect a worker.
+    let manager_slot: Arc<Mutex<Option<Arc<EditorRuntimeManager>>>> = Arc::new(Mutex::new(None));
+    let slot_for_cb = Arc::clone(&manager_slot);
+    let backend_a = Arc::new(HealthProbeTeardownBackend::new(move || {
+        let mgr = slot_for_cb.lock().unwrap().clone().unwrap();
+        let _ = mgr.shutdown_all_for_purge("teardown_during_health_probe");
+    }));
+    let mgr_a = Arc::new(
+        EditorRuntimeManager::new(
+            EditorRuntimeConfig {
+                restart_backoff_ms: 1,
+                ..EditorRuntimeConfig::default()
+            },
+            Arc::clone(&backend_a) as _,
+        )
+        .unwrap(),
+    );
+    *manager_slot.lock().unwrap() = Some(Arc::clone(&mgr_a));
+
+    let health_a = mgr_a.health_status().unwrap();
+    assert_eq!(health_a.health, EditorRuntimeHealth::Stopped);
+    assert_eq!(
+        health_a.last_teardown_reason.as_deref(),
+        Some("teardown_during_health_probe")
+    );
+    assert_eq!(
+        backend_a.start_calls.load(Ordering::SeqCst),
+        0,
+        "health_status() must not resurrect a worker after teardown during probe"
+    );
+    assert!(backend_a.stop_calls.load(Ordering::SeqCst) >= 1);
+    assert!(!backend_a.running.load(Ordering::SeqCst));
+    assert_eq!(mgr_a.probe_health().health, EditorRuntimeHealth::Stopped);
+    *manager_slot.lock().unwrap() = None;
+
+    // Case B: `probe_health_with_epoch()` observes `Degraded` (capturing pre-teardown epoch)
+    // and enters `ensure_healthy_internal(start_epoch, None)` while `shutdown_all_for_purge()`
+    // fires before recovery executes. Neither caller may start/resurrect a worker.
+    let (t1_entered_tx, t1_entered_rx) = mpsc::channel();
+    let (t1_release_tx, t1_release_rx) = mpsc::channel();
+    let (t2_probed_tx, t2_probed_rx) = mpsc::channel();
+    let backend_b = Arc::new(LifecycleGateBackend {
+        running: AtomicBool::new(false),
+        probe_seq: AtomicUsize::new(0),
+        start_calls: AtomicUsize::new(0),
+        stop_calls: AtomicUsize::new(0),
+        t1_entered_tx: Mutex::new(Some(t1_entered_tx)),
+        t1_release_rx: Mutex::new(Some(t1_release_rx)),
+        t2_probed_tx: Mutex::new(Some(t2_probed_tx)),
+    });
+    let mgr_b = Arc::new(
+        EditorRuntimeManager::new(
+            EditorRuntimeConfig {
+                restart_backoff_ms: 1,
+                ..EditorRuntimeConfig::default()
+            },
+            Arc::clone(&backend_b) as _,
+        )
+        .unwrap(),
+    );
+
+    let mgr_b_t1 = Arc::clone(&mgr_b);
+    let t1 = std::thread::spawn(move || mgr_b_t1.ensure_healthy());
+    t1_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("thread 1 should enter ensure_healthy lifecycle section");
+
+    let mgr_b_t2 = Arc::clone(&mgr_b);
+    let t2 = std::thread::spawn(move || mgr_b_t2.health_status());
+    t2_probed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("thread 2 should observe Degraded in probe_health_with_epoch");
+
+    // Allow thread 2 to finish updating `inner` to Degraded and park on `lifecycle_lock`
+    // inside `ensure_healthy_internal(start_epoch, None)`.
+    std::thread::sleep(Duration::from_millis(15));
+
+    let teardown_b = mgr_b.shutdown_all_for_purge("teardown_before_health_recovery");
+    assert_eq!(teardown_b.reason, "teardown_before_health_recovery");
+    let _ = t1_release_tx.send(());
+
+    let t1_res = t1.join().unwrap();
+    let t2_res = t2.join().unwrap().unwrap();
+
+    assert!(
+        matches!(t1_res, Err(DesktopError::SessionLocked(_))),
+        "expected ensure_healthy() to abort on teardown, got {t1_res:?}"
+    );
+    assert_eq!(t2_res.health, EditorRuntimeHealth::Stopped);
+    assert_eq!(
+        t2_res.last_teardown_reason.as_deref(),
+        Some("teardown_before_health_recovery")
+    );
+    assert_eq!(
+        backend_b.start_calls.load(Ordering::SeqCst),
+        0,
+        "health_status() must pass pre-probe start_epoch and never resurrect a stopped worker"
+    );
+    assert!(!backend_b.running.load(Ordering::SeqCst));
+    assert_eq!(mgr_b.probe_health().health, EditorRuntimeHealth::Stopped);
+
+    // Case C: Tight concurrent race between `health_status()` observing `Degraded` and a
+    // peer thread invoking `shutdown_all_for_purge()` right as `health_check()` returns.
+    for _ in 0..32 {
+        let barrier = Arc::new(Barrier::new(2));
+        let bar_probe = Arc::clone(&barrier);
+        let backend_c = Arc::new(HealthProbeTeardownBackend::new(move || {
+            bar_probe.wait();
+        }));
+        let mgr_c = Arc::new(
+            EditorRuntimeManager::new(
+                EditorRuntimeConfig {
+                    restart_backoff_ms: 1,
+                    ..EditorRuntimeConfig::default()
+                },
+                Arc::clone(&backend_c) as _,
+            )
+            .unwrap(),
+        );
+        let mgr_c_bg = Arc::clone(&mgr_c);
+        let bar_purge = Arc::clone(&barrier);
+        let purge_thread = std::thread::spawn(move || {
+            bar_purge.wait();
+            mgr_c_bg.shutdown_all_for_purge("concurrent_health_teardown")
+        });
+
+        let _ = mgr_c.health_status().unwrap();
+        let _ = purge_thread.join().unwrap();
+
+        assert_eq!(mgr_c.probe_health().health, EditorRuntimeHealth::Stopped);
+        assert!(
+            !backend_c.running.load(Ordering::SeqCst),
+            "concurrent health_status() vs shutdown_all_for_purge() left a resurrected worker running"
+        );
+    }
 }
