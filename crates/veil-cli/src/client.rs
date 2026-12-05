@@ -184,6 +184,10 @@ impl fmt::Debug for StepUpAssertionDto {
     }
 }
 
+fn default_hardware_isolation_posture() -> String {
+    "software_only".to_owned()
+}
+
 /// Registered device public key summary returned by `POST /v1/devices/enroll` and `GET /v1/devices`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceKeyDto {
@@ -197,6 +201,9 @@ pub struct DeviceKeyDto {
     pub algorithm: String,
     /// Device trust posture (`untrusted`, `trusted`, `managed`).
     pub trust_posture: String,
+    /// Server-controlled hardware isolation posture (`software_only` by default).
+    #[serde(default = "default_hardware_isolation_posture")]
+    pub hardware_isolation_posture: String,
     /// Optional human-readable device label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -470,6 +477,9 @@ pub struct UserDevicePublicKeyDto {
     pub algorithm: String,
     /// Device trust posture.
     pub trust_posture: String,
+    /// Server-controlled hardware isolation posture (`software_only` by default).
+    #[serde(default = "default_hardware_isolation_posture")]
+    pub hardware_isolation_posture: String,
     /// Device status (`active`).
     pub status: String,
     /// Enrollment timestamp.
@@ -1284,5 +1294,67 @@ mod tests {
         let cred_err =
             validate_server_url("https://user:super_secret_pw@api.veil.example.com").unwrap_err();
         assert!(!cred_err.to_string().contains("super_secret_pw"));
+    }
+
+    #[test]
+    fn device_dtos_deserialize_explicit_and_default_hardware_isolation_posture() {
+        let explicit_device_json = serde_json::json!({
+            "device_id": "dev_01",
+            "user_id": "usr_01",
+            "public_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "algorithm": "x25519",
+            "trust_posture": "managed",
+            "hardware_isolation_posture": "windows_vbs_enclave",
+            "label": "Workstation",
+            "status": "active",
+            "enrolled_at": "2026-12-05T00:00:00Z"
+        });
+        let explicit_device: DeviceKeyDto = serde_json::from_value(explicit_device_json).unwrap();
+        assert_eq!(
+            explicit_device.hardware_isolation_posture,
+            "windows_vbs_enclave"
+        );
+
+        let legacy_device_json = serde_json::json!({
+            "device_id": "dev_legacy",
+            "user_id": "usr_01",
+            "public_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "algorithm": "x25519",
+            "trust_posture": "trusted",
+            "status": "active",
+            "enrolled_at": "2026-12-05T00:00:00Z"
+        });
+        let legacy_device: DeviceKeyDto = serde_json::from_value(legacy_device_json).unwrap();
+        assert_eq!(legacy_device.hardware_isolation_posture, "software_only");
+
+        let explicit_pubkey_json = serde_json::json!({
+            "device_id": "dev_02",
+            "user_id": "usr_02",
+            "public_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "algorithm": "x25519",
+            "trust_posture": "managed",
+            "hardware_isolation_posture": "apple_secure_enclave",
+            "status": "active",
+            "enrolled_at": "2026-12-05T00:00:00Z"
+        });
+        let explicit_pubkey: UserDevicePublicKeyDto =
+            serde_json::from_value(explicit_pubkey_json).unwrap();
+        assert_eq!(
+            explicit_pubkey.hardware_isolation_posture,
+            "apple_secure_enclave"
+        );
+
+        let legacy_pubkey_json = serde_json::json!({
+            "device_id": "dev_legacy_pk",
+            "user_id": "usr_02",
+            "public_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "algorithm": "x25519",
+            "trust_posture": "trusted",
+            "status": "active",
+            "enrolled_at": "2026-12-05T00:00:00Z"
+        });
+        let legacy_pubkey: UserDevicePublicKeyDto =
+            serde_json::from_value(legacy_pubkey_json).unwrap();
+        assert_eq!(legacy_pubkey.hardware_isolation_posture, "software_only");
     }
 }

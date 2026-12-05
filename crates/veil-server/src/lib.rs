@@ -40,8 +40,8 @@ pub use health::HealthStatus;
 pub use http::{API_ROUTES, AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router};
 pub use keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
-    DeviceTrustPosture, KeyRotationResult, OpaqueResourceRecord, RegisteredDeviceKey,
-    UserKeyRevocationResult, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
+    DeviceTrustPosture, HardwareIsolationPosture, KeyRotationResult, OpaqueResourceRecord,
+    RegisteredDeviceKey, UserKeyRevocationResult, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
     decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_wrap_algorithm_input,
     public_key_fingerprint_hex, validate_classification_tags, validate_device_record,
     validate_wrapped_envelope, validate_x25519_public_key,

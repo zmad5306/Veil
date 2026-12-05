@@ -42,10 +42,10 @@ use crate::error::ServerError;
 use crate::health::HealthStatus;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
-    OpaqueResourceRecord, WRAP_NONCE_LEN, WRAP_TAG_LEN, WrappedEnvelopeStatus,
-    WrappedKeyEnvelopeRecord, decode_and_validate_x25519_b64, parse_cipher_suite_input,
-    parse_wrap_algorithm_input, validate_classification_tags, validate_device_label,
-    validate_wrapped_envelope,
+    HardwareIsolationPosture, OpaqueResourceRecord, WRAP_NONCE_LEN, WRAP_TAG_LEN,
+    WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, decode_and_validate_x25519_b64,
+    parse_cipher_suite_input, parse_wrap_algorithm_input, validate_classification_tags,
+    validate_device_label, validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
@@ -113,6 +113,7 @@ pub const API_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/admin/accounts/{user_id}/revoke"),
     ("POST", "/v1/admin/accounts/{user_id}/activate"),
     ("PUT", "/v1/admin/devices/{device_id}/posture"),
+    ("PUT", "/v1/admin/devices/{device_id}/hardware-posture"),
     ("GET", "/v1/admin/audit-log"),
     // Admin RBAC/ABAC policy management
     ("GET", "/v1/policies/{workspace_id}"),
@@ -377,6 +378,13 @@ struct UpdateDevicePostureRequest {
     trust_posture: DeviceTrustPosture,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateDeviceHardwarePostureRequest {
+    hardware_isolation_posture: HardwareIsolationPosture,
+    #[serde(default)]
+    attestation_reference: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct DeviceKeyResponse {
     device_id: String,
@@ -384,6 +392,7 @@ struct DeviceKeyResponse {
     public_key_b64: String,
     algorithm: DevicePublicKeyAlgorithm,
     trust_posture: DeviceTrustPosture,
+    hardware_isolation_posture: HardwareIsolationPosture,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     status: DeviceKeyStatus,
@@ -400,6 +409,7 @@ impl From<&DevicePublicKeyRecord> for DeviceKeyResponse {
             public_key_b64: rec.public_key_b64(),
             algorithm: rec.algorithm,
             trust_posture: rec.trust_posture,
+            hardware_isolation_posture: rec.hardware_isolation_posture,
             label: rec.label.clone(),
             status: rec.status,
             enrolled_at: rec.enrolled_at,
@@ -693,6 +703,7 @@ struct UserDevicePublicKeyItem {
     public_key_b64: String,
     algorithm: DevicePublicKeyAlgorithm,
     trust_posture: DeviceTrustPosture,
+    hardware_isolation_posture: HardwareIsolationPosture,
     status: DeviceKeyStatus,
     enrolled_at: DateTime<Utc>,
 }
@@ -705,6 +716,7 @@ impl From<&DevicePublicKeyRecord> for UserDevicePublicKeyItem {
             public_key_b64: rec.public_key_b64(),
             algorithm: rec.algorithm,
             trust_posture: rec.trust_posture,
+            hardware_isolation_posture: rec.hardware_isolation_posture,
             status: rec.status,
             enrolled_at: rec.enrolled_at,
         }
@@ -1016,6 +1028,10 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/v1/admin/devices/{device_id}/posture",
             put(admin_update_device_posture_handler),
+        )
+        .route(
+            "/v1/admin/devices/{device_id}/hardware-posture",
+            put(admin_update_device_hardware_posture_handler),
         )
         .route("/v1/admin/audit-log", get(admin_list_audit_log_handler))
         .route_layer(middleware::from_fn_with_state(
@@ -1551,6 +1567,42 @@ async fn admin_update_device_posture_handler(
     Ok(Json(DeviceKeyResponse::from(&updated)))
 }
 
+async fn admin_update_device_hardware_posture_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<SessionClaims>,
+    Path(raw_device_id): Path<String>,
+    Json(payload): Json<UpdateDeviceHardwarePostureRequest>,
+) -> Result<Json<DeviceKeyResponse>, ServerError> {
+    let device_id = DeviceId::new(raw_device_id)?;
+    let attestation_reference = validate_device_label(payload.attestation_reference)?;
+    let now = state.clock.now();
+    let updated = state
+        .key_vault
+        .update_device_hardware_isolation_posture(&device_id, payload.hardware_isolation_posture)
+        .await?;
+
+    state
+        .audit_store
+        .append_audit_event(
+            NewAuditEvent::new(
+                now,
+                actor.user_id,
+                "device_hardware_posture_update",
+                "allow",
+                "UPDATED",
+                json!({
+                    "target_user_id": updated.user_id.as_str(),
+                    "hardware_isolation_posture": updated.hardware_isolation_posture.as_db_str(),
+                    "attestation_reference": attestation_reference,
+                }),
+            )
+            .with_device(Some(device_id)),
+        )
+        .await?;
+
+    Ok(Json(DeviceKeyResponse::from(&updated)))
+}
+
 // ---------------------------------------------------------------------------
 // Client Device Public-Key Registry Handlers (Story #21)
 // ---------------------------------------------------------------------------
@@ -1565,15 +1617,19 @@ async fn enroll_device_handler(
     let label = validate_device_label(payload.label)?;
     let now = state.clock.now();
 
-    // Server-controlled posture: self-service enrollment always starts as `Trusted`
-    // and can never self-assert `Managed`; elevating to `Managed` requires the
-    // admin-only / attested `PUT /v1/admin/devices/{device_id}/posture` endpoint.
+    // Server-controlled postures: self-service enrollment always starts as
+    // `trust_posture = Trusted` and `hardware_isolation_posture = SoftwareOnly`
+    // and can never self-assert `Managed` or hardware-enclave postures.
+    // Elevating requires the admin-only / attested
+    // `PUT /v1/admin/devices/{device_id}/posture` or
+    // `PUT /v1/admin/devices/{device_id}/hardware-posture` endpoints.
     let record = DevicePublicKeyRecord {
         device_id: device_id.clone(),
         user_id: claims.user_id.clone(),
         public_key_x25519,
         algorithm: DevicePublicKeyAlgorithm::X25519,
         trust_posture: DeviceTrustPosture::Trusted,
+        hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
         label,
         status: DeviceKeyStatus::Active,
         enrolled_at: now,
@@ -1593,6 +1649,7 @@ async fn enroll_device_handler(
                 json!({
                     "algorithm": persisted.algorithm.as_db_str(),
                     "trust_posture": persisted.trust_posture.as_db_str(),
+                    "hardware_isolation_posture": persisted.hardware_isolation_posture.as_db_str(),
                     "public_key_sha256": persisted.fingerprint_hex(),
                 }),
             )
@@ -2287,6 +2344,7 @@ async fn evaluate_request_policy(
         device_id: device.map(|d| d.device_id.clone()),
         device_status: device.map(|d| d.status),
         device_posture: device.map(|d| d.trust_posture),
+        device_hardware_isolation: device.map(|d| d.hardware_isolation_posture),
         mfa_verified_at: Some(step_up.verified_at),
         resource_tags,
     };

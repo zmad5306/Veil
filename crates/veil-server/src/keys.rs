@@ -9,6 +9,9 @@
 //!   ephemeral X25519 public key, nonce, wrapped DEK ciphertext, AEAD integrity
 //!   tag, and AAD context bytes (never raw symmetric document keys).
 
+use core::fmt;
+use core::str::FromStr;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
@@ -157,6 +160,77 @@ impl DeviceTrustPosture {
     }
 }
 
+/// Hardware / kernel isolation posture evaluated by ABAC policies
+/// (Phase 3 Story #50; shared by #54 Windows VBS and #57 Apple Secure Enclave).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareIsolationPosture {
+    /// Baseline software-only key handling (default for self-enrolled devices).
+    #[default]
+    SoftwareOnly,
+    /// Windows Virtualization-Based Security (VBS) enclave-backed key isolation.
+    WindowsVbsEnclave,
+    /// Apple Secure Enclave non-exportable hardware key binding.
+    AppleSecureEnclave,
+    /// Linux kernel-hardened isolation (namespaces, cgroups v2, seccomp-bpf, MAC).
+    LinuxKernelHardened,
+}
+
+impl HardwareIsolationPosture {
+    /// Returns the canonical wire / database `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SoftwareOnly => "software_only",
+            Self::WindowsVbsEnclave => "windows_vbs_enclave",
+            Self::AppleSecureEnclave => "apple_secure_enclave",
+            Self::LinuxKernelHardened => "linux_kernel_hardened",
+        }
+    }
+
+    /// Serializes the posture to its canonical database text value.
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Parses a database posture string into [`HardwareIsolationPosture`].
+    pub fn from_db_str(raw: &str) -> Result<Self, ServerError> {
+        match raw {
+            "software_only" => Ok(Self::SoftwareOnly),
+            "windows_vbs_enclave" => Ok(Self::WindowsVbsEnclave),
+            "apple_secure_enclave" => Ok(Self::AppleSecureEnclave),
+            "linux_kernel_hardened" => Ok(Self::LinuxKernelHardened),
+            other => Err(ServerError::Internal(format!(
+                "unknown device hardware isolation posture in database: `{other}`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for HardwareIsolationPosture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HardwareIsolationPosture {
+    type Err = ServerError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "software_only" => Ok(Self::SoftwareOnly),
+            "windows_vbs_enclave" => Ok(Self::WindowsVbsEnclave),
+            "apple_secure_enclave" => Ok(Self::AppleSecureEnclave),
+            "linux_kernel_hardened" => Ok(Self::LinuxKernelHardened),
+            other => Err(ServerError::BadRequest {
+                code: "INVALID_HARDWARE_POSTURE",
+                message: format!("unknown hardware isolation posture: `{other}`"),
+            }),
+        }
+    }
+}
+
 /// Asymmetric public-key algorithm supported for device key registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,6 +314,8 @@ pub struct DevicePublicKeyRecord {
     pub algorithm: DevicePublicKeyAlgorithm,
     /// Device trust posture used by ABAC policies.
     pub trust_posture: DeviceTrustPosture,
+    /// Server-controlled hardware isolation posture used by ABAC policies.
+    pub hardware_isolation_posture: HardwareIsolationPosture,
     /// Optional non-secret human label for the device (never document metadata).
     pub label: Option<String>,
     /// Current trust status (`active` or `revoked`).

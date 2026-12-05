@@ -35,12 +35,12 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_server::{
     AbacCondition, AbacEffect, AccessMode, AccountRole, AccountStatus, AppState, Argon2Config,
     AuditChainViolation, AuditStore as _, BOOTSTRAP_TOKEN_HEADER, CapabilityConstraints,
-    Clock as _, DeviceKeyStatus, DeviceTrustPosture, EvaluationContext, InMemoryAuditStore,
-    InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore as _,
-    OpaqueResourceRecord, PolicyAction, PolicyDecision, PolicyPrincipal, PolicyScope,
-    PolicyStore as _, STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, ServerError,
-    TestClock, WorkspaceRole, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, build_router,
-    evaluate_policy, verify_audit_chain,
+    Clock as _, DeviceKeyStatus, DeviceTrustPosture, EvaluationContext, HardwareIsolationPosture,
+    InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore,
+    KeyVaultStore as _, OpaqueResourceRecord, PolicyAction, PolicyDecision, PolicyPrincipal,
+    PolicyScope, PolicyStore as _, STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig,
+    ServerError, TestClock, WorkspaceRole, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
+    build_router, evaluate_policy, verify_audit_chain,
 };
 use x25519_dalek::{PublicKey as DalekPublicKey, StaticSecret};
 
@@ -794,6 +794,7 @@ async fn policy_admin_crud_cascade_revocation_and_tamper_evident_audit_chain() {
             device_id: Some(DeviceId::new("dev_ed_01").unwrap()),
             device_status: Some(DeviceKeyStatus::Active),
             device_posture: Some(DeviceTrustPosture::Managed),
+            device_hardware_isolation: Some(HardwareIsolationPosture::SoftwareOnly),
             mfa_verified_at: Some(srv.clock.now()),
             resource_tags: vec!["tier:restricted".to_owned()],
         },
@@ -989,4 +990,572 @@ async fn policy_admin_crud_cascade_revocation_and_tamper_evident_audit_chain() {
         AbacEffect::Deny
     );
     let _ = AbacCondition::Always;
+}
+
+#[tokio::test]
+async fn hardware_isolation_posture_enforces_no_self_escalation_and_abac_gating() {
+    let srv = PolicyVaultTestServer::spawn().await;
+    let (_admin_uid, admin_access, admin_step_up) = srv
+        .provision_actor_with_step_up("hw_admin@veil.test", "HwAdminPass!2026", true)
+        .await;
+    let (alice_uid, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("hw_alice@veil.test", "HwAlicePass!2026", false)
+        .await;
+
+    let alice_pk_b64 = valid_x25519_b64(41);
+
+    // 1. Self-enrollment MUST ignore any client-injected `hardware_isolation_posture`
+    //    and ALWAYS initialize to `software_only`.
+    let enroll_resp = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "device_id": "dev_alice_hw_01",
+            "public_key_b64": alice_pk_b64,
+            "label": "Alice Hardware Test Device",
+            "trust_posture": "managed",
+            "hardware_isolation_posture": "windows_vbs_enclave"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enroll_resp.status(), StatusCode::OK);
+    let enroll_body: Value = enroll_resp.json().await.unwrap();
+    assert_eq!(enroll_body["trust_posture"], "trusted");
+    assert_eq!(enroll_body["hardware_isolation_posture"], "software_only");
+
+    // 2. Non-admin user MUST NOT be able to elevate hardware isolation posture.
+    let non_admin_attempt = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_alice_hw_01/hardware-posture"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "hardware_isolation_posture": "apple_secure_enclave",
+            "attestation_reference": "forged-client-claim"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_admin_attempt.status(), StatusCode::FORBIDDEN);
+
+    // 3. Configure workspace role + ABAC policy requiring Windows VBS or Apple Secure Enclave.
+    let role_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_hw_strict/roles"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "user_id": alice_uid,
+            "role": "editor"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(role_resp.status(), StatusCode::CREATED);
+
+    let abac_rule_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_hw_strict/rules"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 100,
+            "condition": {
+                "type": "hardware_isolation_in",
+                "postures": ["windows_vbs_enclave", "apple_secure_enclave"]
+            },
+            "capabilities": {
+                "access_mode": "editable",
+                "watermark_required": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(abac_rule_resp.status(), StatusCode::CREATED);
+
+    // Verify empty postures list is rejected with 400 Bad Request.
+    let invalid_rule_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_hw_strict/rules"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 50,
+            "condition": {
+                "type": "hardware_isolation_in",
+                "postures": []
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_rule_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Evaluate ABAC while device is still `software_only` -> MUST DENY.
+    let ws = WorkspaceId::new("ws_hw_strict").unwrap();
+    let res = ResourceId::new("res_hw_secret").unwrap();
+    let uid = UserId::new(&alice_uid).unwrap();
+    let role_bindings = srv
+        .policy_store
+        .list_user_role_assignments(&ws, &uid)
+        .await
+        .unwrap();
+    let abac_rules = srv.policy_store.list_abac_rules(&ws, false).await.unwrap();
+    let principal = PolicyPrincipal {
+        user_id: uid.clone(),
+        account_role: AccountRole::User,
+        account_status: AccountStatus::Active,
+    };
+
+    let dev_before = srv
+        .key_vault
+        .find_device_key(&DeviceId::new("dev_alice_hw_01").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dev_before.hardware_isolation_posture,
+        HardwareIsolationPosture::SoftwareOnly
+    );
+
+    let denied_software = evaluate_policy(
+        &principal,
+        &EvaluationContext {
+            now: srv.clock.now(),
+            client_ip: Some("10.10.1.5".parse().unwrap()),
+            device_id: Some(dev_before.device_id.clone()),
+            device_status: Some(dev_before.status),
+            device_posture: Some(dev_before.trust_posture),
+            device_hardware_isolation: Some(dev_before.hardware_isolation_posture),
+            mfa_verified_at: Some(srv.clock.now()),
+            resource_tags: vec![],
+        },
+        PolicyAction::KeyUnwrapRead,
+        &PolicyScope::Resource {
+            workspace_id: ws.clone(),
+            resource_id: res.clone(),
+        },
+        &role_bindings,
+        &abac_rules,
+    );
+    assert!(matches!(denied_software, PolicyDecision::Deny { .. }));
+
+    // Absent hardware posture (`None`) MUST also fail closed.
+    let denied_none = evaluate_policy(
+        &principal,
+        &EvaluationContext {
+            now: srv.clock.now(),
+            client_ip: Some("10.10.1.5".parse().unwrap()),
+            device_id: Some(dev_before.device_id.clone()),
+            device_status: Some(dev_before.status),
+            device_posture: Some(dev_before.trust_posture),
+            device_hardware_isolation: None,
+            mfa_verified_at: Some(srv.clock.now()),
+            resource_tags: vec![],
+        },
+        PolicyAction::KeyUnwrapRead,
+        &PolicyScope::Resource {
+            workspace_id: ws.clone(),
+            resource_id: res.clone(),
+        },
+        &role_bindings,
+        &abac_rules,
+    );
+    assert!(matches!(denied_none, PolicyDecision::Deny { .. }));
+
+    // 5. Admin updates hardware isolation posture -> succeeds, persists, and emits audit event.
+    let elevate_resp = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_alice_hw_01/hardware-posture"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "hardware_isolation_posture": "windows_vbs_enclave",
+            "attestation_reference": "vbs-quote-sha256-test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(elevate_resp.status(), StatusCode::OK);
+    let elevated_body: Value = elevate_resp.json().await.unwrap();
+    assert_eq!(
+        elevated_body["hardware_isolation_posture"],
+        "windows_vbs_enclave"
+    );
+
+    // 6. Verify store persistence + GET /v1/devices + ABAC ALLOW on matching hardware posture.
+    let dev_after = srv
+        .key_vault
+        .find_device_key(&DeviceId::new("dev_alice_hw_01").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dev_after.hardware_isolation_posture,
+        HardwareIsolationPosture::WindowsVbsEnclave
+    );
+
+    let allowed = evaluate_policy(
+        &principal,
+        &EvaluationContext {
+            now: srv.clock.now(),
+            client_ip: Some("10.10.1.5".parse().unwrap()),
+            device_id: Some(dev_after.device_id.clone()),
+            device_status: Some(dev_after.status),
+            device_posture: Some(dev_after.trust_posture),
+            device_hardware_isolation: Some(dev_after.hardware_isolation_posture),
+            mfa_verified_at: Some(srv.clock.now()),
+            resource_tags: vec![],
+        },
+        PolicyAction::KeyUnwrapRead,
+        &PolicyScope::Resource {
+            workspace_id: ws.clone(),
+            resource_id: res.clone(),
+        },
+        &role_bindings,
+        &abac_rules,
+    );
+    assert!(matches!(allowed, PolicyDecision::Allow { .. }));
+
+    // Non-matching posture (`linux_kernel_hardened`) MUST still be denied by this rule.
+    let denied_non_matching = evaluate_policy(
+        &principal,
+        &EvaluationContext {
+            now: srv.clock.now(),
+            client_ip: Some("10.10.1.5".parse().unwrap()),
+            device_id: Some(dev_after.device_id.clone()),
+            device_status: Some(dev_after.status),
+            device_posture: Some(dev_after.trust_posture),
+            device_hardware_isolation: Some(HardwareIsolationPosture::LinuxKernelHardened),
+            mfa_verified_at: Some(srv.clock.now()),
+            resource_tags: vec![],
+        },
+        PolicyAction::KeyUnwrapRead,
+        &PolicyScope::Resource {
+            workspace_id: ws,
+            resource_id: res,
+        },
+        &role_bindings,
+        &abac_rules,
+    );
+    assert!(matches!(denied_non_matching, PolicyDecision::Deny { .. }));
+
+    // 7. Verify tamper-evident audit log captured `device_hardware_posture_update`.
+    let entries = srv.audit_store.list_audit_entries(None).await.unwrap();
+    assert_eq!(verify_audit_chain(&entries), Ok(()));
+    assert!(entries.iter().any(|entry| {
+        entry.action == "device_hardware_posture_update"
+            && entry.metadata_json["hardware_isolation_posture"] == "windows_vbs_enclave"
+            && entry.metadata_json["attestation_reference"] == "vbs-quote-sha256-test"
+    }));
+}
+
+#[tokio::test]
+async fn live_http_envelope_retrieve_gated_by_hardware_isolation_posture_and_negative_checks() {
+    let srv = PolicyVaultTestServer::spawn().await;
+    let (_admin_uid, admin_access, admin_step_up) = srv
+        .provision_actor_with_step_up("hw_live_admin@veil.test", "HwLiveAdmin!2026", true)
+        .await;
+    let (alice_uid, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("hw_live_alice@veil.test", "HwLiveAlice!2026", false)
+        .await;
+
+    let alice_pk_b64 = valid_x25519_b64(51);
+    let alice_revoked_pk_b64 = valid_x25519_b64(52);
+
+    // Enroll active device + second device to revoke later.
+    for (dev_id, pk_b64) in [
+        ("dev_alice_live_01", &alice_pk_b64),
+        ("dev_alice_live_revoked", &alice_revoked_pk_b64),
+    ] {
+        let resp = srv
+            .client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(&alice_access)
+            .header(STEP_UP_HEADER, &alice_step_up)
+            .json(&json!({
+                "device_id": dev_id,
+                "public_key_b64": pk_b64,
+                "label": dev_id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Revoke the second device so we can test 409 DEVICE_KEY_REVOKED on hardware-posture update.
+    let revoke_resp = srv
+        .client
+        .post(srv.url("/v1/devices/dev_alice_live_revoked/revoke"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+    // Assign Alice Owner role on ws_hw_live so she can create a wrapped resource envelope before
+    // we add the strict HardwareIsolationIn rule.
+    let role_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_hw_live/roles"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "user_id": alice_uid,
+            "role": "owner"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(role_resp.status(), StatusCode::CREATED);
+
+    // Create an opaque resource + wrapped envelope for Alice's active device.
+    let create_resp = srv
+        .client
+        .post(srv.url("/v1/workspaces/ws_hw_live/resources/res_hw_live_01/envelopes"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "current_blob_id": "blob_hw_live_v1",
+            "key_version": 1,
+            "classification_tags": ["tier:enclave-only"],
+            "device_id": "dev_alice_live_01",
+            "envelopes": [{
+                "recipient_user_id": alice_uid,
+                "recipient_device_id": "dev_alice_live_01",
+                "key_version": 1,
+                "wrap_algorithm": KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm.as_str(),
+                "payload_cipher_suite": CipherSuite::Aes256Gcm.as_str(),
+                "ephemeral_public_key_b64": valid_x25519_b64(61),
+                "nonce_b64": BASE64_STANDARD.encode([0xA5u8; 12]),
+                "wrapped_key_ciphertext_b64": BASE64_STANDARD.encode([0x7Eu8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x33u8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"ws_hw_live:res_hw_live_01:v1")
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+    // Add ABAC allow rule requiring `windows_vbs_enclave`.
+    let abac_rule_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_hw_live/rules"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 100,
+            "condition": {
+                "type": "hardware_isolation_in",
+                "postures": ["windows_vbs_enclave"]
+            },
+            "capabilities": {
+                "access_mode": "editable",
+                "watermark_required": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(abac_rule_resp.status(), StatusCode::CREATED);
+
+    // While device is `software_only`, both exchange session negotiation and direct
+    // POST /v1/keys/envelopes/retrieve MUST fail closed with 403 Forbidden.
+    let denied_exch = srv
+        .client
+        .post(srv.url("/v1/keys/exchange/session"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "workspace_id": "ws_hw_live",
+            "resource_id": "res_hw_live_01",
+            "device_id": "dev_alice_live_01",
+            "access_mode": "editable"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_exch.status(), StatusCode::FORBIDDEN);
+
+    let denied_retrieve = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "workspace_id": "ws_hw_live",
+            "resource_id": "res_hw_live_01",
+            "device_id": "dev_alice_live_01",
+            "exchange_session_id": Uuid::new_v4(),
+            "retrieval_nonce": "placeholder-nonce",
+            "access_mode": "editable"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_retrieve.status(), StatusCode::FORBIDDEN);
+
+    // Negative tests on PUT /v1/admin/devices/{device_id}/hardware-posture:
+    // 1) Non-admin -> 403
+    let non_admin_resp = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_alice_live_01/hardware-posture"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "hardware_isolation_posture": "windows_vbs_enclave"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_admin_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2) Admin missing TOTP step-up header -> 403
+    let missing_step_up_resp = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_alice_live_01/hardware-posture"))
+        .bearer_auth(&admin_access)
+        .json(&json!({
+            "hardware_isolation_posture": "windows_vbs_enclave"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_step_up_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3) Unknown device -> 404
+    let unknown_dev_resp = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_does_not_exist/hardware-posture"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "hardware_isolation_posture": "windows_vbs_enclave"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_dev_resp.status(), StatusCode::NOT_FOUND);
+
+    // 4) Revoked device -> 409 DEVICE_KEY_REVOKED
+    let revoked_dev_resp = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_alice_live_revoked/hardware-posture"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "hardware_isolation_posture": "windows_vbs_enclave"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_dev_resp.status(), StatusCode::CONFLICT);
+    let revoked_body: Value = revoked_dev_resp.json().await.unwrap();
+    assert_eq!(revoked_body["error"]["code"], "DEVICE_KEY_REVOKED");
+
+    // Elevate active device posture to `windows_vbs_enclave` as admin with TOTP step-up.
+    let elevate_resp = srv
+        .client
+        .put(srv.url("/v1/admin/devices/dev_alice_live_01/hardware-posture"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "hardware_isolation_posture": "windows_vbs_enclave",
+            "attestation_reference": "vbs-live-quote-01"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(elevate_resp.status(), StatusCode::OK);
+
+    // Verify GET /v1/devices reflects updated `hardware_isolation_posture`.
+    let devices_resp = srv
+        .client
+        .get(srv.url("/v1/devices"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(devices_resp.status(), StatusCode::OK);
+    let devices_body: Value = devices_resp.json().await.unwrap();
+    let active_device = devices_body["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == "dev_alice_live_01")
+        .expect("dev_alice_live_01 in GET /v1/devices");
+    assert_eq!(
+        active_device["hardware_isolation_posture"],
+        "windows_vbs_enclave"
+    );
+
+    // Verify GET /v1/users/{user_id}/devices/public-keys reflects updated `hardware_isolation_posture`.
+    let pubkeys_resp = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{alice_uid}/devices/public-keys?device_id=dev_alice_live_01&workspace_id=ws_hw_live"
+        )))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pubkeys_resp.status(), StatusCode::OK);
+    let pubkeys_body: Value = pubkeys_resp.json().await.unwrap();
+    let pk_item = pubkeys_body["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == "dev_alice_live_01")
+        .expect("dev_alice_live_01 in public-keys");
+    assert_eq!(pk_item["hardware_isolation_posture"], "windows_vbs_enclave");
+
+    // Now negotiate ephemeral exchange session and retrieve wrapped envelope via live HTTP -> 200 OK!
+    let exch_resp = srv
+        .client
+        .post(srv.url("/v1/keys/exchange/session"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "workspace_id": "ws_hw_live",
+            "resource_id": "res_hw_live_01",
+            "device_id": "dev_alice_live_01",
+            "access_mode": "editable"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exch_resp.status(), StatusCode::CREATED);
+    let exch_body: Value = exch_resp.json().await.unwrap();
+
+    let retrieve_resp = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "workspace_id": "ws_hw_live",
+            "resource_id": "res_hw_live_01",
+            "device_id": "dev_alice_live_01",
+            "exchange_session_id": exch_body["exchange_session_id"],
+            "retrieval_nonce": exch_body["retrieval_nonce"],
+            "access_mode": "editable"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retrieve_resp.status(), StatusCode::OK);
+    let retrieve_body: Value = retrieve_resp.json().await.unwrap();
+    assert_eq!(retrieve_body["current_key_version"], 1);
+    assert_eq!(retrieve_body["envelopes"].as_array().unwrap().len(), 1);
 }

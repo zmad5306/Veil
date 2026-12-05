@@ -24,7 +24,9 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 
 use crate::auth::{AccountRole, AccountStatus};
 use crate::error::ServerError;
-use crate::keys::{DeviceKeyStatus, DeviceTrustPosture, validate_classification_tags};
+use crate::keys::{
+    DeviceKeyStatus, DeviceTrustPosture, HardwareIsolationPosture, validate_classification_tags,
+};
 
 /// Maximum recursion depth allowed for nested `All` / `Any` / `Not` ABAC conditions.
 pub const MAX_CONDITION_DEPTH: usize = 16;
@@ -644,6 +646,11 @@ pub enum AbacCondition {
         /// Minimum required trust posture (`Untrusted < Trusted < Managed`).
         min_posture: DeviceTrustPosture,
     },
+    /// Matches when `context.device_hardware_isolation` is present and in `postures`.
+    HardwareIsolationIn {
+        /// Allowed hardware/kernel isolation postures.
+        postures: Vec<HardwareIsolationPosture>,
+    },
     /// Matches when `context.client_ip` is present and inside at least one CIDR in `cidrs`.
     IpInCidrs {
         /// Network CIDR allowlist / match list.
@@ -734,6 +741,16 @@ impl AbacCondition {
                 }
                 Ok(())
             }
+            Self::HardwareIsolationIn { postures } => {
+                if postures.is_empty() {
+                    return Err(ServerError::BadRequest {
+                        code: "INVALID_POLICY_CONDITION",
+                        message: "HardwareIsolationIn condition must list at least one posture"
+                            .to_owned(),
+                    });
+                }
+                Ok(())
+            }
             Self::IpInCidrs { cidrs } | Self::IpNotInCidrs { cidrs } => {
                 if cidrs.is_empty() {
                     return Err(ServerError::BadRequest {
@@ -790,6 +807,9 @@ impl AbacCondition {
             Self::MinDevicePosture { min_posture } => context
                 .device_posture
                 .is_some_and(|posture| posture >= *min_posture),
+            Self::HardwareIsolationIn { postures } => context
+                .device_hardware_isolation
+                .is_some_and(|posture| postures.contains(&posture)),
             Self::IpInCidrs { cidrs } => context
                 .client_ip
                 .is_some_and(|ip| cidrs.iter().any(|cidr| cidr.contains(ip))),
@@ -910,6 +930,8 @@ pub struct EvaluationContext {
     pub device_status: Option<DeviceKeyStatus>,
     /// Optional trust posture for the calling device.
     pub device_posture: Option<DeviceTrustPosture>,
+    /// Optional server-controlled hardware isolation posture for the calling device.
+    pub device_hardware_isolation: Option<HardwareIsolationPosture>,
     /// Optional timestamp of the most recent verified TOTP step-up assertion.
     pub mfa_verified_at: Option<DateTime<Utc>>,
     /// Opaque classification tags attached to the target resource.
@@ -1110,6 +1132,7 @@ mod tests {
             device_id: Some(DeviceId::new("dev_laptop_01").unwrap()),
             device_status: Some(DeviceKeyStatus::Active),
             device_posture: Some(DeviceTrustPosture::Managed),
+            device_hardware_isolation: Some(HardwareIsolationPosture::SoftwareOnly),
             mfa_verified_at: Some(now),
             resource_tags: vec!["tier:confidential".to_owned(), "dept:finance".to_owned()],
         }

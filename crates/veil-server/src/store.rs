@@ -29,9 +29,10 @@ use crate::capability::{EphemeralExchangeSession, ExchangeSessionBinding, Exchan
 use crate::error::ServerError;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
-    DeviceTrustPosture, KeyRotationResult, OpaqueResourceRecord, UserKeyRevocationResult,
-    WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, parse_cipher_suite, parse_wrap_algorithm,
-    validate_classification_tags, validate_device_record, validate_wrapped_envelope,
+    DeviceTrustPosture, HardwareIsolationPosture, KeyRotationResult, OpaqueResourceRecord,
+    UserKeyRevocationResult, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, parse_cipher_suite,
+    parse_wrap_algorithm, validate_classification_tags, validate_device_record,
+    validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
@@ -817,11 +818,13 @@ fn apply_rate_limit_failure(
 const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_identity_and_totp.sql");
 const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_policy_and_key_vault.sql");
 const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_ephemeral_exchange_sessions.sql");
+const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_device_hardware_isolation.sql");
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
     (2, "0002_policy_and_key_vault", MIGRATION_0002_SQL),
     (3, "0003_ephemeral_exchange_sessions", MIGRATION_0003_SQL),
+    (4, "0004_device_hardware_isolation", MIGRATION_0004_SQL),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -1788,6 +1791,14 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         trust_posture: DeviceTrustPosture,
     ) -> Result<DevicePublicKeyRecord, ServerError>;
 
+    /// Updates a registered device's server-controlled [`HardwareIsolationPosture`]
+    /// (admin-only / attested endpoint).
+    async fn update_device_hardware_isolation_posture(
+        &self,
+        device_id: &DeviceId,
+        hardware_isolation_posture: HardwareIsolationPosture,
+    ) -> Result<DevicePublicKeyRecord, ServerError>;
+
     /// Atomically revokes `device_id` AND cascade-revokes all active wrapped key
     /// envelopes targeting that `device_id`.
     async fn revoke_device_key(
@@ -2316,6 +2327,26 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             });
         }
         device.trust_posture = trust_posture;
+        Ok(device.clone())
+    }
+
+    async fn update_device_hardware_isolation_posture(
+        &self,
+        device_id: &DeviceId,
+        hardware_isolation_posture: HardwareIsolationPosture,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        let mut guard = self.state.write().await;
+        let device = guard
+            .devices
+            .get_mut(device_id.as_str())
+            .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
+        if device.status != DeviceKeyStatus::Active {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_KEY_REVOKED",
+                message: "cannot update hardware isolation posture of a revoked device".to_owned(),
+            });
+        }
+        device.hardware_isolation_posture = hardware_isolation_posture;
         Ok(device.clone())
     }
 
@@ -3002,6 +3033,9 @@ fn parse_device_key_row(row: &sqlx::postgres::PgRow) -> Result<DevicePublicKeyRe
     let raw_posture: String = row
         .try_get("trust_posture")
         .map_err(|e| map_sqlx_err("read device_public_keys.trust_posture", &e))?;
+    let raw_hw_posture: String = row
+        .try_get("hardware_isolation_posture")
+        .map_err(|e| map_sqlx_err("read device_public_keys.hardware_isolation_posture", &e))?;
     let raw_status: String = row
         .try_get("status")
         .map_err(|e| map_sqlx_err("read device_public_keys.status", &e))?;
@@ -3012,6 +3046,7 @@ fn parse_device_key_row(row: &sqlx::postgres::PgRow) -> Result<DevicePublicKeyRe
         public_key_x25519: bytes_to_array(&pk_vec, "public_key_x25519")?,
         algorithm: DevicePublicKeyAlgorithm::from_db_str(&raw_algo)?,
         trust_posture: DeviceTrustPosture::from_db_str(&raw_posture)?,
+        hardware_isolation_posture: HardwareIsolationPosture::from_db_str(&raw_hw_posture)?,
         label: row
             .try_get("label")
             .map_err(|e| map_sqlx_err("read device_public_keys.label", &e))?,
@@ -3596,16 +3631,17 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         validate_device_record(&record)?;
         let inserted = sqlx::query(
             "INSERT INTO device_public_keys \
-             (device_id, user_id, public_key_x25519, algorithm, trust_posture, label, status, enrolled_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             (device_id, user_id, public_key_x25519, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (device_id) DO NOTHING \
-             RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, label, status, enrolled_at, revoked_at",
+             RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(record.device_id.as_str())
         .bind(record.user_id.as_str())
         .bind(record.public_key_x25519.as_slice())
         .bind(record.algorithm.as_db_str())
         .bind(record.trust_posture.as_db_str())
+        .bind(record.hardware_isolation_posture.as_db_str())
         .bind(record.label.as_deref())
         .bind(record.status.as_db_str())
         .bind(record.enrolled_at)
@@ -3652,7 +3688,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
     ) -> Result<Option<DevicePublicKeyRecord>, ServerError> {
         let row = sqlx::query(
             "SELECT device_id, user_id, public_key_x25519, algorithm, trust_posture, \
-                    label, status, enrolled_at, revoked_at \
+                    hardware_isolation_posture, label, status, enrolled_at, revoked_at \
              FROM device_public_keys WHERE device_id = $1",
         )
         .bind(device_id.as_str())
@@ -3669,7 +3705,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
     ) -> Result<Vec<DevicePublicKeyRecord>, ServerError> {
         let rows = sqlx::query(
             "SELECT device_id, user_id, public_key_x25519, algorithm, trust_posture, \
-                    label, status, enrolled_at, revoked_at \
+                    hardware_isolation_posture, label, status, enrolled_at, revoked_at \
              FROM device_public_keys WHERE user_id = $1 \
              ORDER BY enrolled_at ASC, device_id ASC",
         )
@@ -3714,7 +3750,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             "UPDATE device_public_keys SET trust_posture = $2 \
              WHERE device_id = $1 \
              RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, \
-                       label, status, enrolled_at, revoked_at",
+                       hardware_isolation_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(device_id.as_str())
         .bind(trust_posture.as_db_str())
@@ -3725,6 +3761,53 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         tx.commit()
             .await
             .map_err(|e| map_sqlx_err("commit update_device_trust_posture tx", &e))?;
+
+        parse_device_key_row(&row)
+    }
+
+    async fn update_device_hardware_isolation_posture(
+        &self,
+        device_id: &DeviceId,
+        hardware_isolation_posture: HardwareIsolationPosture,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                map_sqlx_err("begin update_device_hardware_isolation_posture tx", &e)
+            })?;
+
+        let existing =
+            sqlx::query("SELECT status FROM device_public_keys WHERE device_id = $1 FOR UPDATE")
+                .bind(device_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("lock device for hardware posture update", &e))?
+                .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
+
+        let raw_status: String = existing
+            .try_get("status")
+            .map_err(|e| map_sqlx_err("read device status", &e))?;
+        if DeviceKeyStatus::from_db_str(&raw_status)? != DeviceKeyStatus::Active {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_KEY_REVOKED",
+                message: "cannot update hardware isolation posture of a revoked device".to_owned(),
+            });
+        }
+
+        let row = sqlx::query(
+            "UPDATE device_public_keys SET hardware_isolation_posture = $2 \
+             WHERE device_id = $1 \
+             RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, \
+                       hardware_isolation_posture, label, status, enrolled_at, revoked_at",
+        )
+        .bind(device_id.as_str())
+        .bind(hardware_isolation_posture.as_db_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("update device hardware_isolation_posture", &e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit update_device_hardware_isolation_posture tx", &e))?;
 
         parse_device_key_row(&row)
     }
@@ -4792,5 +4875,54 @@ mod tests {
         let lower = MIGRATION_0003_SQL.to_ascii_lowercase();
         assert!(lower.contains("retrieval_nonce_hash bytea not null"));
         assert!(!lower.contains("retrieval_nonce text"));
+    }
+
+    #[test]
+    fn migration_0004_adds_hardware_isolation_posture_with_zero_plaintext_columns() {
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 4);
+        assert_eq!(EMBEDDED_MIGRATIONS[3].0, 4);
+        assert_eq!(EMBEDDED_MIGRATIONS[3].1, "0004_device_hardware_isolation");
+
+        let statements = split_sql_statements(MIGRATION_0004_SQL);
+        assert_eq!(statements.len(), 1);
+        assert!(statements[0].starts_with("ALTER TABLE device_public_keys"));
+
+        let sql_without_comments: String = MIGRATION_0004_SQL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+
+        assert!(
+            sql_without_comments.contains("add column if not exists hardware_isolation_posture")
+        );
+        assert!(sql_without_comments.contains("default 'software_only'"));
+        for posture in [
+            "'software_only'",
+            "'windows_vbs_enclave'",
+            "'apple_secure_enclave'",
+            "'linux_kernel_hardened'",
+        ] {
+            assert!(
+                sql_without_comments.contains(posture),
+                "migration 0004 missing CHECK constraint posture {posture}"
+            );
+        }
+
+        for forbidden_col in [
+            "filename",
+            "file_name",
+            "document_content",
+            "plaintext",
+            "raw_key",
+            "unwrapped_key",
+            "symmetric_key",
+        ] {
+            assert!(
+                !sql_without_comments.contains(forbidden_col),
+                "migration 0004 must never contain column `{forbidden_col}`"
+            );
+        }
     }
 }
