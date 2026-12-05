@@ -15,8 +15,7 @@
  *   tampering persists or restoration fails.
  */
 
-import "./watermarkOverlay.css";
-import type { WatermarkSpecDto } from "./watermarkIpc";
+import type { WatermarkSpecDto } from "./watermarkIpc.ts";
 
 const CLASS_HOST = "veil-watermark-host";
 const CLASS_LAYER = "veil-watermark-layer";
@@ -41,6 +40,7 @@ const DEFAULT_FAIL_CLOSED_TITLE =
 export interface AttachWatermarkOptions {
   initialFailClosedReason?: string;
   initialFailClosedTitle?: string;
+  onFailClosed?: (reason: string) => void;
 }
 
 export interface WatermarkController {
@@ -598,6 +598,7 @@ export function attachWatermarkOverlay(
     if (destroyed) {
       return;
     }
+    const wasFailClosed = failClosed;
     failClosed = true;
     failClosedReason = reason;
     withSelfMutation(() => {
@@ -607,6 +608,9 @@ export function attachWatermarkOverlay(
       }
     });
     ensureFailClosedBanner();
+    if (!wasFailClosed) {
+      options?.onFailClosed?.(failClosedReason);
+    }
   }
 
   function checkDomStyleAndGeometryIntact(): boolean {
@@ -818,24 +822,31 @@ export function attachWatermarkOverlay(
       return;
     }
 
-    const onlyViewportClassMutations =
+    const benignLayoutResizeMutation =
       records.length > 0 &&
       records.every(
         (record) =>
-          record.type === "attributes" &&
-          record.target === viewportEl &&
-          record.attributeName === "class",
+          (record.type === "attributes" &&
+            record.target === viewportEl &&
+            record.attributeName === "class") ||
+          (record.type === "attributes" &&
+            record.target !== viewportEl &&
+            record.target !== layerEl &&
+            record.target !== canvasEl) ||
+          (record.type === "childList" &&
+            record.target !== layerEl &&
+            record.target !== canvasEl),
       );
 
     if (
-      onlyViewportClassMutations &&
+      benignLayoutResizeMutation &&
       viewportEl.classList.contains(CLASS_HOST) &&
       !hasForbiddenTamperAttributes(viewportEl) &&
       checkDomStyleAndGeometryIntact() &&
       !checkCanvasBackingStoreIntact()
     ) {
-      // A legitimate class-driven layout resize on viewportEl fired MutationObserver
-      // before ResizeObserver could resize the canvas backing store. Sync first.
+      // A legitimate class- or descendant-driven layout resize on viewportEl fired
+      // MutationObserver before ResizeObserver could resize the canvas backing store.
       withSelfMutation(() => {
         drawWatermark();
       });

@@ -3,7 +3,7 @@
  *
  * Strict CSP compliance (`style-src 'self'`):
  * - Zero inline styles, zero `<style>` tags, zero `element.style.*` mutations.
- * - Imported directly by `watermarkOverlay.ts` so Vite bundles it into the single
+ * - Imported directly by `main.ts` so Vite bundles it into the single
  *   static stylesheet without modifying `styles.css`.
  */
 

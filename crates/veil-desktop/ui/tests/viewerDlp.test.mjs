@@ -25,6 +25,10 @@ import {
   registerPdfWorkerBufferObserver,
   SecureViewerController,
 } from "../src/viewerPanel.ts";
+import {
+  attachFailClosedGuard,
+  attachWatermarkOverlay,
+} from "../src/watermarkOverlay.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_ROOT = path.resolve(__dirname, "..");
@@ -63,33 +67,129 @@ class MockEventTarget {
   }
 }
 
+const activeMutationObservers = new Set();
+
+function notifyMockMutation(target, record) {
+  for (const obs of activeMutationObservers) {
+    obs._enqueue(target, record);
+  }
+}
+
+class MockMutationObserver {
+  constructor(callback) {
+    this._callback = callback;
+    this._target = null;
+    this._options = null;
+    this._records = [];
+    this._scheduled = false;
+  }
+
+  observe(target, options = {}) {
+    this._target = target;
+    this._options = options;
+    activeMutationObservers.add(this);
+  }
+
+  disconnect() {
+    activeMutationObservers.delete(this);
+    this._records.length = 0;
+    this._target = null;
+  }
+
+  takeRecords() {
+    return this._records.splice(0, this._records.length);
+  }
+
+  _enqueue(target, record) {
+    if (!this._target || !this._options) return;
+    const isTargetMatch =
+      target === this._target ||
+      (this._options.subtree &&
+        typeof this._target.contains === "function" &&
+        this._target.contains(target));
+    if (!isTargetMatch) return;
+    if (record.type === "childList" && !this._options.childList) return;
+    if (record.type === "attributes") {
+      if (!this._options.attributes) return;
+      if (
+        Array.isArray(this._options.attributeFilter) &&
+        !this._options.attributeFilter.includes(record.attributeName)
+      ) {
+        return;
+      }
+    }
+    this._records.push({ target, ...record });
+    if (!this._scheduled) {
+      this._scheduled = true;
+      queueMicrotask(() => {
+        this._scheduled = false;
+        if (!activeMutationObservers.has(this) || this._records.length === 0) {
+          return;
+        }
+        const batch = this._records.splice(0, this._records.length);
+        this._callback(batch, this);
+      });
+    }
+  }
+}
+
 class MockClassList {
-  constructor(initial = "") {
+  constructor(initial = "", owner = null) {
     this._set = new Set(initial.split(/\s+/).filter(Boolean));
+    this._owner = owner;
+  }
+
+  _emit() {
+    if (this._owner) {
+      notifyMockMutation(this._owner, {
+        type: "attributes",
+        attributeName: "class",
+      });
+    }
   }
 
   add(...names) {
-    for (const n of names) this._set.add(n);
+    let changed = false;
+    for (const n of names) {
+      if (!this._set.has(n)) {
+        this._set.add(n);
+        changed = true;
+      }
+    }
+    if (changed) this._emit();
   }
 
   remove(...names) {
-    for (const n of names) this._set.delete(n);
+    let changed = false;
+    for (const n of names) {
+      if (this._set.delete(n)) {
+        changed = true;
+      }
+    }
+    if (changed) this._emit();
   }
 
   toggle(name, force) {
     if (force === undefined) {
       if (this._set.has(name)) {
         this._set.delete(name);
+        this._emit();
         return false;
       }
       this._set.add(name);
+      this._emit();
       return true;
     }
     if (force) {
-      this._set.add(name);
+      if (!this._set.has(name)) {
+        this._set.add(name);
+        this._emit();
+      }
       return true;
     }
-    this._set.delete(name);
+    if (this._set.delete(name)) {
+      this._emit();
+    }
     return false;
   }
 
@@ -110,7 +210,28 @@ class MockElement extends MockEventTarget {
     this.disabled = false;
     this.scrollLeft = 0;
     this.scrollTop = 0;
-    this.classList = new MockClassList();
+    this.clientLeft = 1;
+    this.clientTop = 1;
+    this.clientWidth = 798;
+    this.clientHeight = 478;
+    this._connected = true;
+    this.classList = new MockClassList("", this);
+  }
+
+  get parentElement() {
+    return this.parentNode;
+  }
+
+  get firstElementChild() {
+    return this.children[0] ?? null;
+  }
+
+  get lastElementChild() {
+    return this.children[this.children.length - 1] ?? null;
+  }
+
+  get isConnected() {
+    return this._connected;
   }
 
   get className() {
@@ -118,20 +239,70 @@ class MockElement extends MockEventTarget {
   }
 
   set className(val) {
-    this.classList = new MockClassList(String(val ?? ""));
+    this.classList = new MockClassList(String(val ?? ""), this);
+    notifyMockMutation(this, { type: "attributes", attributeName: "class" });
   }
 
   setAttribute(name, value) {
     this.attributes.set(name, String(value));
+    notifyMockMutation(this, { type: "attributes", attributeName: name });
   }
 
   getAttribute(name) {
     return this.attributes.get(name) ?? null;
   }
 
+  hasAttribute(name) {
+    return this.attributes.has(name);
+  }
+
+  removeAttribute(name) {
+    if (this.attributes.delete(name)) {
+      notifyMockMutation(this, { type: "attributes", attributeName: name });
+    }
+  }
+
   appendChild(child) {
+    if (child.parentNode && child.parentNode !== this) {
+      child.parentNode.removeChild(child);
+    } else if (child.parentNode === this) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+    }
     child.parentNode = this;
+    child._connected = this._connected;
     this.children.push(child);
+    notifyMockMutation(this, { type: "childList" });
+    return child;
+  }
+
+  insertBefore(newChild, refChild) {
+    if (!refChild) {
+      return this.appendChild(newChild);
+    }
+    const idx = this.children.indexOf(refChild);
+    if (idx === -1) {
+      return this.appendChild(newChild);
+    }
+    if (newChild.parentNode) {
+      newChild.parentNode.removeChild(newChild);
+    }
+    newChild.parentNode = this;
+    newChild._connected = this._connected;
+    this.children.splice(idx, 0, newChild);
+    notifyMockMutation(this, { type: "childList" });
+    return newChild;
+  }
+
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx === -1) {
+      throw new Error("child not found");
+    }
+    this.children.splice(idx, 1);
+    child.parentNode = null;
+    child._connected = false;
+    notifyMockMutation(this, { type: "childList" });
     return child;
   }
 
@@ -141,15 +312,22 @@ class MockElement extends MockEventTarget {
       throw new Error("oldChild not found");
     }
     oldChild.parentNode = null;
+    oldChild._connected = false;
     newChild.parentNode = this;
+    newChild._connected = this._connected;
     this.children[idx] = newChild;
+    notifyMockMutation(this, { type: "childList" });
     return oldChild;
   }
 
   replaceChildren(...nodes) {
-    for (const c of this.children) c.parentNode = null;
+    for (const c of this.children) {
+      c.parentNode = null;
+      c._connected = false;
+    }
     this.children = [];
     for (const n of nodes) this.appendChild(n);
+    notifyMockMutation(this, { type: "childList" });
   }
 
   contains(target) {
@@ -163,6 +341,12 @@ class MockElement extends MockEventTarget {
   }
 
   getBoundingClientRect() {
+    if (
+      this.classList.contains("veil-watermark-layer") ||
+      this.classList.contains("veil-watermark-canvas")
+    ) {
+      return { width: 798, height: 478, top: 1, left: 1, right: 799, bottom: 479 };
+    }
     return { width: 800, height: 480, top: 0, left: 0, right: 800, bottom: 480 };
   }
 
@@ -526,13 +710,51 @@ function installMockDomEnvironment(options = {}) {
   mockWindow.print = () => {};
   mockWindow.requestAnimationFrame = (cb) => setTimeout(() => cb(Date.now()), 0);
   mockWindow.cancelAnimationFrame = (id) => clearTimeout(id);
+  const activeIntervals = new Set();
+  mockWindow.setInterval = (cb, ms) => {
+    const id = setInterval(cb, ms);
+    activeIntervals.add(id);
+    return id;
+  };
+  mockWindow.clearInterval = (id) => {
+    activeIntervals.delete(id);
+    clearInterval(id);
+  };
+  mockWindow.getComputedStyle = (el) => {
+    const isLayer = el?.classList?.contains("veil-watermark-layer");
+    const isCanvas = el?.classList?.contains("veil-watermark-canvas");
+    return {
+      position: isLayer || isCanvas ? "absolute" : "relative",
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+      pointerEvents: isLayer || isCanvas ? "none" : "auto",
+      filter: "none",
+      clipPath: "none",
+      transform: "none",
+      zIndex: isLayer ? "2147483647" : "auto",
+      getPropertyValue(prop) {
+        if (prop === "object-fit") return "fill";
+        if (prop === "object-position") return "50% 50%";
+        if (prop === "clip") return "auto";
+        if (prop === "rotate" || prop === "scale" || prop === "translate") return "none";
+        if (prop === "backface-visibility") return "visible";
+        if (prop === "content-visibility") return "visible";
+        if (prop === "mask-image" || prop === "-webkit-mask-image") return "none";
+        if (prop.startsWith("padding-") || prop.startsWith("border-")) return "0px";
+        return "";
+      },
+    };
+  };
 
   const prevDocument = globalThis.document;
   const prevWindow = globalThis.window;
   const prevCreateImageBitmap = globalThis.createImageBitmap;
+  const prevMutationObserver = globalThis.MutationObserver;
 
   globalThis.document = mockDocument;
   globalThis.window = mockWindow;
+  globalThis.MutationObserver = MockMutationObserver;
   globalThis.createImageBitmap = async () => ({
     width: 128,
     height: 96,
@@ -548,9 +770,15 @@ function installMockDomEnvironment(options = {}) {
     createdCanvases,
     createdStyleTags,
     restore() {
+      for (const id of activeIntervals) {
+        clearInterval(id);
+      }
+      activeIntervals.clear();
+      activeMutationObservers.clear();
       globalThis.document = prevDocument;
       globalThis.window = prevWindow;
       globalThis.createImageBitmap = prevCreateImageBitmap;
+      globalThis.MutationObserver = prevMutationObserver;
     },
   };
 }
@@ -1529,13 +1757,15 @@ test("isSupportedViewOnlyDocument enforces exact extension-to-MIME pairing and r
   assert.equal(isSupportedViewOnlyDocument("/Vault/.png", "image/png"), false);
 });
 
-test("built UI bundle and TypeScript sources comply strictly with Veil CSP (zero CDN, zero createObjectURL, zero inline styles, bundled offline Standard-14 fonts, @media print present)", () => {
+test("built UI bundle and TypeScript sources comply strictly with Veil CSP (zero CDN, zero createObjectURL, zero inline styles, zero Date.now in watermark, bundled offline Standard-14 fonts, @media print present)", () => {
   const srcDir = path.join(UI_ROOT, "src");
   for (const name of [
     "viewerIpc.ts",
     "viewerDlp.ts",
     "viewerPanel.ts",
     "pdfStandardFontsData.ts",
+    "watermarkIpc.ts",
+    "watermarkOverlay.ts",
     "main.ts",
   ]) {
     const content = fs.readFileSync(path.join(srcDir, name), "utf8");
@@ -1547,10 +1777,19 @@ test("built UI bundle and TypeScript sources comply strictly with Veil CSP (zero
     assert.equal(/\bnew\s+Function\b|\beval\s*\(/.test(codeOnly), false, `${name} must never invoke eval or new Function`);
     assert.equal(/https?:\/\//i.test(codeOnly), false, `${name} must never embed external http(s) URLs`);
     assert.equal(
-      codeOnly.includes('setAttribute("style"') || codeOnly.includes('createElement("style"'),
+      codeOnly.includes('setAttribute("style"') ||
+        codeOnly.includes('createElement("style"') ||
+        /\.style\s*\./.test(codeOnly),
       false,
-      `${name} must never inject inline style attributes or <style> tags`,
+      `${name} must never inject inline style attributes, .style mutations, or <style> tags`,
     );
+    if (name === "watermarkIpc.ts" || name === "watermarkOverlay.ts") {
+      assert.equal(
+        /\bDate\.now\s*\(/.test(codeOnly),
+        false,
+        `${name} must never read local wall-clock Date.now()`,
+      );
+    }
   }
 
   const distDir = path.join(UI_ROOT, "dist");
@@ -1570,6 +1809,14 @@ test("built UI bundle and TypeScript sources comply strictly with Veil CSP (zero
   const cssBundle = fs.readFileSync(path.join(assetsDir, cssFile), "utf8");
   assert.ok(cssBundle.includes("@media print"), "CSS bundle must include @media print blanking");
   assert.ok(cssBundle.includes(".viewer-stage"), "CSS bundle must include .viewer-stage styles");
+  assert.ok(
+    cssBundle.includes(".viewer-stage-frame"),
+    "CSS bundle must include .viewer-stage-frame non-scrolling watermark host styles",
+  );
+  assert.ok(
+    cssBundle.includes(".veil-watermark-layer"),
+    "CSS bundle must include .veil-watermark-layer styles",
+  );
 
   const jsBundle = fs.readFileSync(path.join(assetsDir, jsFile), "utf8");
   assert.equal(
@@ -1582,4 +1829,193 @@ test("built UI bundle and TypeScript sources comply strictly with Veil CSP (zero
     jsBundle.includes("LiberationSans-Regular.ttf") && jsBundle.includes("FoxitSerif.pfb"),
     "JS bundle must inline offline PDF Standard-14 font assets",
   );
+});
+
+test("[#44 + #40/#41] SecureViewerController view-only viewport hosts dynamic watermark overlay with zero exposure window, zero false-positive lockouts across PDF page/zoom/pan and WebGL2 fallback, and fail-closed tamper defense", async () => {
+  const env = installMockDomEnvironment({
+    canvasOptions: (idx) => (idx === 5 ? { failShaderCompile: true } : {}),
+  });
+
+  try {
+    const spec = {
+      document_session_id: "doc-wm-1",
+      workspace_id: "ws-1",
+      resource_id: "res-1",
+      claim_id: "claim-1",
+      access_mode: "view_only",
+      watermark_required: true,
+      watermark_label: "CONFIDENTIAL · BOARD",
+      user_id: "usr-42",
+      username: "alice@example.com",
+      session_id: "sess-1",
+      client_ip: "203.0.113.42",
+      server_time_utc: "2026-12-05T00:00:00Z",
+      server_time_utc_ms: Date.parse("2026-12-05T00:00:00Z"),
+      opened_at: "2026-12-05T00:00:00Z",
+      claim_expires_at: "2026-12-05T01:00:00Z",
+      server_verified: true,
+    };
+
+    const events = [];
+    let wmController = null;
+    const failClosedReasons = [];
+
+    const pdfBytes = buildHelveticaTwoPagePdf(
+      "Page One Confidential",
+      "Page Two Confidential",
+    );
+
+    const viewer = new SecureViewerController(
+      {
+        onViewportOpen(docId) {
+          events.push(`viewport_open:${docId}`);
+          wmController?.destroy();
+          wmController = attachWatermarkOverlay(
+            viewer.getWatermarkHostElement(),
+            spec,
+            {
+              onFailClosed(reason) {
+                failClosedReasons.push(reason);
+              },
+            },
+          );
+        },
+        onViewportPurged() {
+          events.push("viewport_purged");
+          wmController?.destroy();
+          wmController = null;
+        },
+      },
+      {
+        openViewOnlyDescriptor: async (req) => {
+          events.push(`ipc_descriptor:${req.document_session_id}`);
+          // Watermark MUST already be mounted before IPC even completes (zero exposure window).
+          const hostEl = viewer.getWatermarkHostElement();
+          assert.ok(
+            hostEl.lastElementChild?.classList.contains("veil-watermark-layer"),
+            "watermark layer must already cover view-only host before descriptor/payload IPC",
+          );
+          if (req.document_session_id === "doc-wm-img") {
+            return makeDescriptor({
+              document_session_id: "doc-wm-img",
+              display_name: "photo.png",
+              virtual_path: "/Vault/photo.png",
+              mime_type: "image/png",
+              format: "png",
+              renderer_kind: "webgl_canvas",
+              watermark_required: true,
+            });
+          }
+          return makeDescriptor({
+            document_session_id: req.document_session_id,
+            watermark_required: true,
+          });
+        },
+        fetchViewOnlyPayload: async (req) => {
+          events.push(`ipc_payload:${req.document_session_id}`);
+          if (req.document_session_id === "doc-wm-img") {
+            return new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+          }
+          return new Uint8Array(pdfBytes);
+        },
+        closeViewOnlyDocument: async (req) => ({
+          document_session_id: req.document_session_id,
+          closed: true,
+          purged_targets: 2,
+          remaining_open_sessions: 0,
+        }),
+      },
+    );
+
+    // 1. Open multi-page PDF -> watermark attaches before payload fetch & stays intact
+    await viewer.openDocument("doc-wm-1", "sess-1");
+    assert.equal(events[0], "viewport_open:doc-wm-1");
+    assert.equal(events[1], "ipc_descriptor:doc-wm-1");
+    assert.equal(events[2], "ipc_payload:doc-wm-1");
+    assert.ok(wmController);
+    assert.equal(wmController.isFailClosed(), false);
+    assert.equal(wmController.verifyIntegrity(), true);
+
+    const hostEl = viewer.getWatermarkHostElement();
+    const stageEl = viewer.getViewportElement();
+    assert.equal(stageEl.parentElement, hostEl);
+    assert.ok(
+      hostEl.lastElementChild.classList.contains("veil-watermark-layer"),
+      "watermark layer must stay lastElementChild of viewer-stage-frame",
+    );
+
+    // 2. Exercise PDF page navigation, zoom, reset, and pointer pan -> ZERO false-positive tamper lockouts!
+    await viewer.goToPage(2);
+    viewer.adjustZoom(0.5);
+    viewer.adjustZoom(-0.25);
+    stageEl.dispatch(
+      "pointerdown",
+      makeEvent({ button: 0, clientX: 100, clientY: 100, pointerId: 1 }),
+      false,
+    );
+    stageEl.dispatch(
+      "pointermove",
+      makeEvent({ clientX: 60, clientY: 40, pointerId: 1 }),
+      false,
+    );
+    stageEl.dispatch("pointerup", makeEvent({ pointerId: 1 }), false);
+    viewer.resetViewport();
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(wmController.isFailClosed(), false, "PDF page/zoom/pan must not trigger false-positive lockout");
+    assert.equal(wmController.verifyIntegrity(), true);
+    assert.equal(failClosedReasons.length, 0);
+
+    // 3. Switch to image document -> triggers purgeLocalResources + image canvas render -> ZERO false-positive lockout
+    await viewer.openDocument("doc-wm-img", "sess-1");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.ok(wmController);
+    assert.equal(wmController.isFailClosed(), false, "switching to image document must preserve active watermark");
+    assert.equal(wmController.verifyIntegrity(), true);
+
+    // 4. Simulate persistent tamper against the view-only watermark layer -> fail-closed lockdown engages!
+    for (let i = 0; i < 3; i += 1) {
+      const layer = hostEl.lastElementChild;
+      if (layer && layer.classList.contains("veil-watermark-layer")) {
+        hostEl.removeChild(layer);
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    assert.equal(wmController.isFailClosed(), true, "repeated watermark removal must lock view-only host fail-closed");
+    assert.equal(hostEl.classList.contains("veil-watermark-tamper-locked"), true);
+    assert.ok(
+      hostEl.lastElementChild.classList.contains("veil-watermark-fail-closed-banner"),
+      "fail-closed banner must cover view-only host",
+    );
+    assert.equal(failClosedReasons.length, 1);
+
+    // 5. Close/purge detaches watermark cleanly with zero leftover layer/banner/classes
+    await viewer.closeActiveDocument({ notifyRust: true, reason: "user_close" });
+    assert.equal(wmController, null);
+    assert.equal(hostEl.classList.contains("veil-watermark-host"), false);
+    assert.equal(hostEl.classList.contains("veil-watermark-tamper-locked"), false);
+    assert.equal(hostEl.children.length, 1, "only .viewer-stage should remain inside .viewer-stage-frame after purge");
+
+    // 6. Verify attachFailClosedGuard blocks view-only viewport fail-closed while pending spec
+    const pendingGuard = attachFailClosedGuard(
+      hostEl,
+      "Policy mandates server-verified watermark before display.",
+      "Verifying Server Watermark Specification…",
+    );
+    assert.equal(pendingGuard.isFailClosed(), true);
+    assert.equal(hostEl.classList.contains("veil-watermark-tamper-locked"), true);
+    assert.ok(hostEl.lastElementChild.classList.contains("veil-watermark-fail-closed-banner"));
+    // Attempting to strip tamper-locked class is immediately healed by MutationObserver
+    hostEl.classList.remove("veil-watermark-tamper-locked");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(
+      hostEl.classList.contains("veil-watermark-tamper-locked"),
+      true,
+      "fail-closed guard on view-only viewport must self-heal against class removal",
+    );
+    pendingGuard.destroy();
+    assert.equal(env.createdStyleTags.length, 0, "zero <style> tags may be created");
+  } finally {
+    env.restore();
+  }
 });
