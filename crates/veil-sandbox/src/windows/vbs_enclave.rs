@@ -6,18 +6,20 @@
 //!   Windows hosts and returns `supported: false` on non-Windows hosts.
 //! - `vertdll.dll` (`CallEnclave`, `TerminateEnclave`) and `kernelbase.dll` /
 //!   `api-ms-win-core-enclave-l1-1-1.dll` (`LoadEnclaveImageW`, `DeleteEnclave`) are resolved
-//!   dynamically via `LoadLibraryW` / `GetProcAddress` so binaries NEVER fail to load with
+//!   dynamically via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` / `GetProcAddress` so
+//!   binaries NEVER suffer DLL search-order hijacking or fail to load with
 //!   `STATUS_DLL_NOT_FOUND` (`0xC0000135`) on stripped Windows hosts.
 //! - [`VbsEnclaveKeyProvider::system_default`] ALWAYS uses the real OS [`Win32VbsEnclaveBackend`].
 //!   [`SimulatedVbsEnclaveBackend`] is strictly a software test double that ALWAYS reports
-//!   `HardwareAttestationReport.verified == false` and `is_hardware_backed() == false`.
+//!   `HardwareAttestationReport.verified == false`, `is_hardware_backed() == false`, and
+//!   `HardwareIsolationPosture::SoftwareOnly`.
 //! - Hardware posture updates targeting `veil-server` (`PUT /v1/admin/devices/{device_id}/hardware-posture`)
 //!   obey the server's no-self-escalation invariant and schema validation (`attestation_reference <= 64`
 //!   bytes, zero control characters).
 
 use core::fmt;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -164,13 +166,7 @@ impl VbsEnclaveConfig {
             ));
         }
         if let Some(path) = &self.enclave_image_path {
-            let lossy = path.to_string_lossy();
-            if lossy.trim().is_empty() || lossy.contains('\0') {
-                return Err(SandboxError::InvalidPolicy(
-                    "VBS enclave_image_path must be non-empty and free of NUL characters"
-                        .to_owned(),
-                ));
-            }
+            validate_safe_enclave_image_path(path)?;
         }
         Ok(())
     }
@@ -251,25 +247,124 @@ fn validate_attestation_reference(raw: Option<String>) -> Result<Option<String>,
     Ok(Some(trimmed))
 }
 
-/// Pure helper mapping a [`VbsCapabilityProbe`] and hardware-verification status into a
-/// canonical [`HardwareAttestationReport`].
+fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn is_windows_drive_absolute(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn validate_safe_enclave_image_path(path: &Path) -> Result<(), SandboxError> {
+    let raw = path.to_str().ok_or_else(|| {
+        SandboxError::InvalidPolicy("VBS enclave_image_path must be valid UTF-8".to_owned())
+    })?;
+    if raw.trim().is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || is_bidi_format_char(ch))
+    {
+        return Err(SandboxError::InvalidPolicy(
+            "VBS enclave_image_path must be non-empty and free of control or bidi characters"
+                .to_owned(),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        return Err(SandboxError::InvalidPolicy(
+            "VBS enclave_image_path must not be a UNC or device namespace path".to_owned(),
+        ));
+    }
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'\\' | b'/'))
+    {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "VBS enclave_image_path must not be a drive-relative path, got `{raw}`"
+        )));
+    }
+    let has_extra_colon = if is_windows_drive_absolute(raw) {
+        raw[2..].contains(':')
+    } else {
+        raw.contains(':')
+    };
+    if has_extra_colon {
+        return Err(SandboxError::InvalidPolicy(
+            "VBS enclave_image_path must not contain NTFS alternate data stream colons".to_owned(),
+        ));
+    }
+    if !path.is_absolute() && !is_windows_drive_absolute(raw) {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "VBS enclave_image_path must be an absolute local path, got `{raw}`"
+        )));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+        || raw.split(['\\', '/']).any(|segment| {
+            !segment.is_empty()
+                && (segment == ".." || segment.trim() == ".." || segment.ends_with([' ', '.']))
+        })
+    {
+        return Err(SandboxError::InvalidPolicy(
+            "VBS enclave_image_path must not contain parent traversal or trailing dot/space segments"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Pure helper mapping a [`VbsCapabilityProbe`], enclave initialization status, and
+/// non-debug production flag into a canonical [`HardwareAttestationReport`].
+///
+/// Strictly reports `posture = HardwareIsolationPosture::WindowsVbsEnclave` and
+/// `verified = true` ONLY when `probe.supported && enclave_initialized && production_non_debug`.
+/// Otherwise fails closed to `HardwareIsolationPosture::SoftwareOnly` with `verified = false`
+/// and a clear diagnostic `details` message.
 #[must_use]
 pub fn posture_report_from_probe(
     probe: &VbsCapabilityProbe,
-    hardware_verified: bool,
-    details_override: Option<String>,
+    enclave_initialized: bool,
+    production_non_debug: bool,
 ) -> HardwareAttestationReport {
-    let posture = if probe.supported {
+    let verified = probe.supported && enclave_initialized && production_non_debug;
+    let posture = if verified {
         HardwareIsolationPosture::WindowsVbsEnclave
     } else {
         HardwareIsolationPosture::SoftwareOnly
     };
+    let details = if verified || !probe.supported {
+        probe.details.clone()
+    } else if !production_non_debug {
+        format!(
+            "{} (downgraded to SoftwareOnly: debug enclave mode is not eligible for production hardware posture)",
+            probe.details
+        )
+    } else {
+        format!(
+            "{} (downgraded to SoftwareOnly: hardware VBS enclave is not initialized/verified)",
+            probe.details
+        )
+    };
     HardwareAttestationReport {
         posture,
-        verified: probe.supported && hardware_verified,
+        verified,
         platform: "windows".to_owned(),
         key_algorithm: "x25519-vbs-enclave".to_owned(),
-        details: details_override.unwrap_or_else(|| probe.details.clone()),
+        details,
     }
 }
 
@@ -428,7 +523,7 @@ impl VbsEnclaveBackend for Win32VbsEnclaveBackend {
     }
 
     fn is_hardware_verified(&self) -> bool {
-        self.is_vbs_supported() && self.is_enclave_loaded()
+        self.is_vbs_supported() && self.is_enclave_loaded() && !self.config.allow_debug
     }
 
     fn backend_name(&self) -> &'static str {
@@ -439,6 +534,10 @@ impl VbsEnclaveBackend for Win32VbsEnclaveBackend {
         let probe = probe_vbs_enclave_support();
         if !probe.supported {
             return probe.details;
+        }
+        if self.config.allow_debug {
+            return "Windows VBS supported by host, but allow_debug = true is prohibited for production hardware posture"
+                .to_owned();
         }
         if self.is_enclave_loaded() {
             "Windows VBS enclave active and initialized via Win32 enclave APIs".to_owned()
@@ -806,6 +905,10 @@ impl VbsEnclaveKeyProvider {
 
     /// Builds a validated [`ServerHardwarePostureUpdatePayload`] matching `veil-server`'s
     /// `PUT /v1/admin/devices/{device_id}/hardware-posture` contract.
+    ///
+    /// Strictly emits `HardwareIsolationPosture::WindowsVbsEnclave` ONLY when
+    /// [`HardwareKeyProvider::is_hardware_backed`] is `true`; otherwise fails closed to
+    /// `HardwareIsolationPosture::SoftwareOnly`.
     pub fn server_posture_update_payload(
         &self,
         attestation_reference: Option<String>,
@@ -816,7 +919,7 @@ impl VbsEnclaveKeyProvider {
 
 impl HardwareKeyProvider for VbsEnclaveKeyProvider {
     fn detect_capability(&self) -> HardwareIsolationPosture {
-        if self.backend.is_vbs_supported() {
+        if self.is_hardware_backed() {
             HardwareIsolationPosture::WindowsVbsEnclave
         } else {
             HardwareIsolationPosture::SoftwareOnly
@@ -829,7 +932,7 @@ impl HardwareKeyProvider for VbsEnclaveKeyProvider {
             enclave_type: ENCLAVE_TYPE_VBS_ID,
             details: self.backend.status_details(),
         };
-        posture_report_from_probe(&probe, self.backend.is_hardware_verified(), None)
+        posture_report_from_probe(&probe, self.backend.is_hardware_verified(), true)
     }
 
     fn generate_device_key(&self, key_id: &str) -> Result<HardwareKeyHandle, SandboxError> {
@@ -893,12 +996,18 @@ mod win32_vbs {
     type CallEnclaveFn =
         unsafe extern "system" fn(*const c_void, *const c_void, BOOL, *mut *mut c_void) -> BOOL;
 
-    // SAFETY: `LoadLibraryW`, `GetProcAddress`, and `FreeLibrary` are core Win32 `kernel32.dll`
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    // SAFETY: `LoadLibraryExW`, `GetProcAddress`, and `FreeLibrary` are core Win32 `kernel32.dll`
     // exports with the stable C ABI signatures declared below.
     #[allow(unsafe_code)]
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> BOOL;
     }
@@ -930,7 +1039,7 @@ mod win32_vbs {
             if !self.module.is_null() {
                 let module = self.module;
                 self.module = ptr::null_mut();
-                // SAFETY: `module` was returned by `LoadLibraryW` and has not yet been freed.
+                // SAFETY: `module` was returned by `LoadLibraryExW` and has not yet been freed.
                 let _ = unsafe { FreeLibrary(module) };
             }
         }
@@ -947,9 +1056,9 @@ mod win32_vbs {
 
     impl VbsDynamicApi {
         fn resolve() -> Result<Self, SandboxError> {
-            let enclave_lib = load_library_wide("kernelbase.dll")
-                .or_else(|_| load_library_wide("api-ms-win-core-enclave-l1-1-1.dll"))?;
-            let vertdll_lib = load_library_wide("vertdll.dll")?;
+            let enclave_lib = load_library_system32("kernelbase.dll")
+                .or_else(|_| load_library_system32("api-ms-win-core-enclave-l1-1-1.dll"))?;
+            let vertdll_lib = load_library_system32("vertdll.dll")?;
 
             let load_sym = get_proc_address_checked(enclave_lib.module, b"LoadEnclaveImageW\0")?;
             let delete_sym = get_proc_address_checked(enclave_lib.module, b"DeleteEnclave\0")?;
@@ -969,10 +1078,12 @@ mod win32_vbs {
 
     /// RAII handle owning a created and initialized Windows VBS enclave.
     ///
-    /// Calls `TerminateEnclave(base, 1)` followed by `DeleteEnclave(base)` on [`Drop`].
+    /// Calls `TerminateEnclave(base, 1)` (only when initialized) followed by `DeleteEnclave(base)`
+    /// on [`Drop`].
     pub struct Win32VbsEnclaveHandle {
         base_address: *mut c_void,
         api: VbsDynamicApi,
+        initialized: bool,
     }
 
     // SAFETY: The VBS enclave base address and loaded DLL handles belong to the current process
@@ -984,6 +1095,7 @@ mod win32_vbs {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("Win32VbsEnclaveHandle")
                 .field("allocated", &(!self.base_address.is_null()))
+                .field("initialized", &self.initialized)
                 .finish_non_exhaustive()
         }
     }
@@ -1016,26 +1128,48 @@ mod win32_vbs {
                 &create_info,
             )?;
 
-            let handle = Self { base_address, api };
+            let mut handle = Self {
+                base_address,
+                api,
+                initialized: false,
+            };
             handle.load_image(image_path)?;
             let init_info = config.to_init_info();
             os_initialize_vbs_enclave(current_process, handle.base_address, &init_info)?;
+            handle.initialized = true;
             Ok(handle)
         }
 
         /// Loads raw page data into the enclave via `LoadEnclaveData`.
-        pub fn load_data(
+        ///
+        /// # Safety
+        /// - `target_address` MUST be a valid, properly aligned address within this enclave's
+        ///   reserved virtual address range (`[base_address, base_address + enclave_size_bytes)`)
+        ///   with at least `data.len()` writable bytes remaining.
+        /// - `page_protection` MUST be a valid Win32 enclave page protection constant accepted by
+        ///   `LoadEnclaveData`.
+        #[allow(unsafe_code)]
+        pub unsafe fn load_data(
             &self,
             target_address: *const c_void,
             data: &[u8],
             page_protection: u32,
         ) -> Result<usize, SandboxError> {
             let current_process = os_get_current_process();
-            os_load_enclave_data(current_process, target_address, data, page_protection)
+            // SAFETY: Caller upholds the `# Safety` contract for `target_address` and `page_protection`.
+            unsafe { os_load_enclave_data(current_process, target_address, data, page_protection) }
         }
 
         /// Invokes an enclave routine via dynamically resolved `CallEnclave`.
-        pub fn call_routine(
+        ///
+        /// # Safety
+        /// - This enclave handle MUST be initialized and live for the duration of the call.
+        /// - `routine` MUST be a valid exported entry-point address inside this initialized VBS
+        ///   enclave image.
+        /// - `parameter` MUST satisfy the ABI, alignment, and lifetime requirements expected by
+        ///   `routine`.
+        #[allow(unsafe_code)]
+        pub unsafe fn call_routine(
             &self,
             routine: *const c_void,
             parameter: *const c_void,
@@ -1046,7 +1180,8 @@ mod win32_vbs {
                     "VBS enclave routine pointer must not be null".to_owned(),
                 ));
             }
-            os_call_enclave(self.api.call_enclave, routine, parameter, wait_for_thread)
+            // SAFETY: Caller upholds the `# Safety` contract for `routine` and `parameter`.
+            unsafe { os_call_enclave(self.api.call_enclave, routine, parameter, wait_for_thread) }
         }
 
         fn load_image(&self, path: &Path) -> Result<(), SandboxError> {
@@ -1063,8 +1198,12 @@ mod win32_vbs {
         fn drop(&mut self) {
             if !self.base_address.is_null() {
                 let base = self.base_address;
+                let was_initialized = self.initialized;
                 self.base_address = ptr::null_mut();
-                os_terminate_enclave(self.api.terminate_enclave, base);
+                self.initialized = false;
+                if was_initialized {
+                    os_terminate_enclave(self.api.terminate_enclave, base);
+                }
                 os_delete_enclave(self.api.delete_enclave, base);
             }
         }
@@ -1083,13 +1222,16 @@ mod win32_vbs {
     }
 
     #[allow(unsafe_code)]
-    fn load_library_wide(dll_name: &str) -> Result<DynamicLibraryGuard, SandboxError> {
+    fn load_library_system32(dll_name: &str) -> Result<DynamicLibraryGuard, SandboxError> {
         let wide: Vec<u16> = dll_name.encode_utf16().chain(core::iter::once(0)).collect();
-        // SAFETY: `wide` is a valid NUL-terminated UTF-16 DLL name.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 DLL name, `h_file` is null, and
+        // `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts lookup strictly to `%SystemRoot%\System32`
+        // to prevent DLL search-order hijacking.
+        let module =
+            unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() {
             return Err(SandboxError::HardwareKeyUnavailable(format!(
-                "failed to dynamically load `{dll_name}`: {}",
+                "failed to dynamically load `{dll_name}` from System32: {}",
                 io::Error::last_os_error()
             )));
         }
@@ -1188,7 +1330,7 @@ mod win32_vbs {
     }
 
     #[allow(unsafe_code)]
-    fn os_load_enclave_data(
+    unsafe fn os_load_enclave_data(
         process: HANDLE,
         target_address: *const c_void,
         data: &[u8],
@@ -1196,7 +1338,8 @@ mod win32_vbs {
     ) -> Result<usize, SandboxError> {
         let mut written: usize = 0;
         let mut enclave_error: u32 = 0;
-        // SAFETY: `data` is a valid readable slice of length `data.len()` and out-pointers live on stack.
+        // SAFETY: Caller guarantees `target_address` is valid inside this enclave; `data` is a
+        // valid readable slice of length `data.len()` and out-pointers live on stack.
         let ok = unsafe {
             LoadEnclaveData(
                 process,
@@ -1247,14 +1390,15 @@ mod win32_vbs {
     }
 
     #[allow(unsafe_code)]
-    fn os_call_enclave(
+    unsafe fn os_call_enclave(
         func: CallEnclaveFn,
         routine: *const c_void,
         parameter: *const c_void,
         wait_for_thread: bool,
     ) -> Result<*mut c_void, SandboxError> {
         let mut return_value: *mut c_void = ptr::null_mut();
-        // SAFETY: `routine` is a non-null enclave entry point inside an initialized VBS enclave.
+        // SAFETY: Caller guarantees `routine` is a valid entry point inside an initialized VBS
+        // enclave and `parameter` satisfies its ABI contract.
         let ok = unsafe {
             func(
                 routine,

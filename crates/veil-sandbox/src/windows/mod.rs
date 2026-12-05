@@ -9,14 +9,14 @@ pub mod wsb;
 pub use appcontainer::AppContainerProcess;
 pub use appcontainer::{
     AppContainerIpcBinding, AppContainerSandboxExecutor, AppContainerTokenInfo,
-    MAX_APPCONTAINER_PROFILE_NAME_LEN, MITIGATION_BLOCK_NON_MS_BINARIES_ALWAYS_ON,
-    MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON, MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON,
-    MITIGATION_HEAP_TERMINATE_ALWAYS_ON, MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON,
-    MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON, MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON,
-    MITIGATION_STRICT_HANDLE_CHECKS_ALWAYS_ON, MITIGATION_WIN32K_SYSCALL_DISABLE_ALWAYS_ON,
-    build_unicode_environment_block, build_windows_command_line, compute_mitigation_flags,
-    generate_appcontainer_profile_name, grant_all_app_packages_read_execute,
-    query_current_process_appcontainer_status,
+    MAX_APPCONTAINER_PROFILE_NAME_LEN, MAX_WINDOWS_COMMAND_LINE_UTF16,
+    MITIGATION_BLOCK_NON_MS_BINARIES_ALWAYS_ON, MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON,
+    MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON, MITIGATION_HEAP_TERMINATE_ALWAYS_ON,
+    MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON, MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON,
+    MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON, MITIGATION_STRICT_HANDLE_CHECKS_ALWAYS_ON,
+    MITIGATION_WIN32K_SYSCALL_DISABLE_ALWAYS_ON, build_unicode_environment_block,
+    build_windows_command_line, compute_mitigation_flags, generate_appcontainer_profile_name,
+    grant_all_app_packages_read_execute, query_current_process_appcontainer_status,
 };
 #[cfg(target_os = "windows")]
 pub use vbs_enclave::Win32VbsEnclaveHandle;

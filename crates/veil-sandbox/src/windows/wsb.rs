@@ -33,8 +33,8 @@ use crate::executor::{
     SandboxPlatform, SandboxProcess,
 };
 use crate::ipc::{
-    IPC_FLAG_CONTROL, IpcFrame, MemoryPipeChannel, MemoryPipeConfig, MemoryPipePair,
-    SharedMemoryRegion,
+    BackpressureCloseHandle, IPC_FLAG_CONTROL, IpcFrame, MemoryPipeChannel, MemoryPipeConfig,
+    MemoryPipePair, SharedMemoryRegion,
 };
 use crate::policy::{SandboxFallbackPolicy, SandboxPolicy, SandboxSpawnSpec};
 use crate::windows::appcontainer::AppContainerSandboxExecutor;
@@ -90,23 +90,50 @@ impl OsWsbHostProbe {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win32_wsb_probe {
+    use std::path::PathBuf;
+
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    #[allow(unsafe_code)]
+    pub(super) fn os_system32_dir() -> Option<PathBuf> {
+        let mut buf = vec![0u16; 260];
+        let cap = u32::try_from(buf.len()).unwrap_or(260);
+        // SAFETY: `buf` is a writable UTF-16 buffer of `cap` code units for `GetSystemDirectoryW`.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), cap) };
+        if len == 0 {
+            return None;
+        }
+        let len_usize = usize::try_from(len).ok()?;
+        if len_usize < buf.len() {
+            let resolved = String::from_utf16_lossy(&buf[..len_usize]);
+            return (!resolved.trim().is_empty()).then(|| PathBuf::from(resolved));
+        }
+        let mut large = vec![0u16; len_usize.saturating_add(1)];
+        let large_cap = u32::try_from(large.len()).unwrap_or(u32::MAX);
+        // SAFETY: `large` is a writable UTF-16 buffer of `large_cap` code units.
+        let len2 = unsafe { GetSystemDirectoryW(large.as_mut_ptr(), large_cap) };
+        let len2_usize = usize::try_from(len2).ok()?;
+        if len2_usize == 0 || len2_usize >= large.len() {
+            return None;
+        }
+        let resolved = String::from_utf16_lossy(&large[..len2_usize]);
+        (!resolved.trim().is_empty()).then(|| PathBuf::from(resolved))
+    }
+}
+
 impl WsbHostProbe for OsWsbHostProbe {
     fn probe(&self) -> WsbAvailability {
         #[cfg(target_os = "windows")]
         {
-            if let Some(override_path) = std::env::var_os("WINDOWS_SANDBOX_EXE") {
-                let candidate = PathBuf::from(override_path);
-                if candidate.is_absolute() && candidate.is_file() {
-                    return WsbAvailability::Available {
-                        executable_path: candidate,
-                    };
-                }
-            }
-
-            let system_root = std::env::var_os("SystemRoot")
-                .filter(|v| !v.is_empty())
-                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-            let exe_path = system_root.join("System32").join("WindowsSandbox.exe");
+            let Some(system32_dir) = win32_wsb_probe::os_system32_dir() else {
+                return WsbAvailability::Unavailable {
+                    reason: "failed to resolve Windows System32 directory via GetSystemDirectoryW"
+                        .to_owned(),
+                };
+            };
+            let exe_path = system32_dir.join("WindowsSandbox.exe");
             if exe_path.is_file() {
                 WsbAvailability::Available {
                     executable_path: exe_path,
@@ -286,16 +313,7 @@ impl WsbConfig {
             folder.validate()?;
         }
         if let Some(cmd) = &self.logon_command {
-            if cmd.trim().is_empty() {
-                return Err(SandboxError::InvalidSpawnSpec(
-                    "WSB logon_command must not be blank when specified".to_owned(),
-                ));
-            }
-            if cmd.chars().any(char::is_control) {
-                return Err(SandboxError::InvalidSpawnSpec(
-                    "WSB logon_command must not contain control characters".to_owned(),
-                ));
-            }
+            validate_logon_command(cmd, true)?;
         }
         Ok(())
     }
@@ -359,70 +377,194 @@ impl WsbConfig {
     }
 }
 
-/// Validates an arbitrary `.wsb` XML manifest against Veil's fail-closed hardening contract.
+/// Validates an arbitrary `.wsb` XML manifest against Veil's fail-closed hardening contract
+/// using a strict zero-dependency XML tokenizer and schema validator.
 ///
-/// Rejects manifests that omit or weaken `VGpu`, `Networking`, `AudioInput`, `VideoInput`,
-/// `ProtectedClient`, `PrinterRedirection`, or `ClipboardRedirection`, specify out-of-range
-/// `MemoryInMB`, duplicate security tags, or mount any `<MappedFolder>` without explicit
-/// `<ReadOnly>true</ReadOnly>`.
+/// Rejects XML comments, CDATA sections, `<!DOCTYPE>`/`<!ENTITY>` declarations, processing
+/// instructions, tag attributes, unexpected whitespace inside tag brackets, case-variant or
+/// unknown elements, numeric/unknown character entities, multiple root elements, out-of-range
+/// or non-digit `MemoryInMB`, weakened or duplicate security toggles, unsafe `<HostFolder>` /
+/// `<SandboxFolder>` paths, and any `<MappedFolder>` without explicit `<ReadOnly>true</ReadOnly>`.
 pub fn validate_hardened_wsb_xml(xml: &str) -> Result<(), SandboxError> {
-    let trimmed = xml.trim();
-    if trimmed.is_empty() {
+    if xml.trim().is_empty() {
         return Err(SandboxError::InvalidPolicy(
             "WSB manifest XML must not be empty".to_owned(),
         ));
     }
-    if trimmed
+    if xml
         .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        .any(|ch| (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) || is_bidi_format_char(ch))
     {
         return Err(SandboxError::InvalidPolicy(
-            "WSB manifest XML contains disallowed control characters".to_owned(),
+            "WSB manifest XML contains disallowed control or bidi characters".to_owned(),
         ));
     }
-    if !trimmed.starts_with("<Configuration>") || !trimmed.ends_with("</Configuration>") {
+
+    let tokens = tokenize_strict_wsb_xml(xml)?;
+    let mut cursor = 0usize;
+
+    skip_whitespace_text(&tokens, &mut cursor, "before <Configuration>")?;
+    match tokens.get(cursor) {
+        Some(XmlToken::StartTag("Configuration")) => {
+            cursor += 1;
+        }
+        _ => {
+            return Err(SandboxError::InvalidPolicy(
+                "WSB manifest XML must start with a single <Configuration> root element".to_owned(),
+            ));
+        }
+    }
+
+    let mut root_state = WsbRootValidationState::default();
+    loop {
+        skip_whitespace_text(&tokens, &mut cursor, "inside <Configuration>")?;
+        match tokens.get(cursor) {
+            Some(XmlToken::EndTag("Configuration")) => {
+                cursor += 1;
+                break;
+            }
+            Some(XmlToken::StartTag(tag)) => {
+                cursor += 1;
+                root_state.parse_child_tag(tag, &tokens, &mut cursor)?;
+            }
+            Some(XmlToken::EndTag(other)) => {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "mismatched closing tag </{other}> inside <Configuration>"
+                )));
+            }
+            Some(XmlToken::Text(_)) | None => {
+                return Err(SandboxError::InvalidPolicy(
+                    "unclosed <Configuration> root element in WSB manifest".to_owned(),
+                ));
+            }
+        }
+    }
+
+    skip_whitespace_text(&tokens, &mut cursor, "after </Configuration>")?;
+    if cursor != tokens.len() {
         return Err(SandboxError::InvalidPolicy(
-            "WSB manifest XML must be rooted at <Configuration>...</Configuration>".to_owned(),
+            "WSB manifest XML must not contain content or extra elements after </Configuration>"
+                .to_owned(),
         ));
     }
 
-    let required_toggles = [
-        ("VGpu", "Disable"),
-        ("Networking", "Disable"),
-        ("AudioInput", "Disable"),
-        ("VideoInput", "Disable"),
-        ("ProtectedClient", "Enable"),
-        ("PrinterRedirection", "Disable"),
-        ("ClipboardRedirection", "Disable"),
-    ];
+    root_state.verify_all_required_present()
+}
 
-    for (tag, expected_value) in required_toggles {
-        let values = extract_xml_tag_values(trimmed, tag)?;
-        if values.len() != 1 {
+#[derive(Default)]
+struct WsbRootValidationState {
+    seen_mask: u16,
+}
+
+const BIT_VGPU: u16 = 1 << 0;
+const BIT_NETWORKING: u16 = 1 << 1;
+const BIT_AUDIO_INPUT: u16 = 1 << 2;
+const BIT_VIDEO_INPUT: u16 = 1 << 3;
+const BIT_PROTECTED_CLIENT: u16 = 1 << 4;
+const BIT_PRINTER_REDIRECTION: u16 = 1 << 5;
+const BIT_CLIPBOARD_REDIRECTION: u16 = 1 << 6;
+const BIT_MEMORY_IN_MB: u16 = 1 << 7;
+const BIT_MAPPED_FOLDERS: u16 = 1 << 8;
+const BIT_LOGON_COMMAND: u16 = 1 << 9;
+
+impl WsbRootValidationState {
+    fn mark_once(&mut self, bit: u16, tag: &str) -> Result<(), SandboxError> {
+        if (self.seen_mask & bit) != 0 {
             return Err(SandboxError::InvalidPolicy(format!(
-                "WSB manifest must contain exactly one <{tag}> element, found {}",
-                values.len()
+                "WSB manifest must not contain duplicate <{tag}> elements"
             )));
         }
-        if values[0].trim() != expected_value {
-            return Err(SandboxError::InvalidPolicy(format!(
-                "WSB manifest <{tag}> must be `{expected_value}`, found `{}`",
-                values[0].trim()
-            )));
+        self.seen_mask |= bit;
+        Ok(())
+    }
+
+    fn parse_child_tag(
+        &mut self,
+        tag: &str,
+        tokens: &[XmlToken<'_>],
+        cursor: &mut usize,
+    ) -> Result<(), SandboxError> {
+        match tag {
+            "VGpu" => {
+                self.mark_once(BIT_VGPU, "VGpu")?;
+                validate_toggle_value(tokens, cursor, "VGpu", "Disable")
+            }
+            "Networking" => {
+                self.mark_once(BIT_NETWORKING, "Networking")?;
+                validate_toggle_value(tokens, cursor, "Networking", "Disable")
+            }
+            "AudioInput" => {
+                self.mark_once(BIT_AUDIO_INPUT, "AudioInput")?;
+                validate_toggle_value(tokens, cursor, "AudioInput", "Disable")
+            }
+            "VideoInput" => {
+                self.mark_once(BIT_VIDEO_INPUT, "VideoInput")?;
+                validate_toggle_value(tokens, cursor, "VideoInput", "Disable")
+            }
+            "ProtectedClient" => {
+                self.mark_once(BIT_PROTECTED_CLIENT, "ProtectedClient")?;
+                validate_toggle_value(tokens, cursor, "ProtectedClient", "Enable")
+            }
+            "PrinterRedirection" => {
+                self.mark_once(BIT_PRINTER_REDIRECTION, "PrinterRedirection")?;
+                validate_toggle_value(tokens, cursor, "PrinterRedirection", "Disable")
+            }
+            "ClipboardRedirection" => {
+                self.mark_once(BIT_CLIPBOARD_REDIRECTION, "ClipboardRedirection")?;
+                validate_toggle_value(tokens, cursor, "ClipboardRedirection", "Disable")
+            }
+            "MemoryInMB" => {
+                self.mark_once(BIT_MEMORY_IN_MB, "MemoryInMB")?;
+                parse_memory_in_mb_value(tokens, cursor)
+            }
+            "MappedFolders" => {
+                self.mark_once(BIT_MAPPED_FOLDERS, "MappedFolders")?;
+                parse_mapped_folders_block(tokens, cursor)
+            }
+            "LogonCommand" => {
+                self.mark_once(BIT_LOGON_COMMAND, "LogonCommand")?;
+                parse_logon_command_block(tokens, cursor)
+            }
+            other => Err(SandboxError::InvalidPolicy(format!(
+                "unexpected or non-canonical WSB XML element <{other}>"
+            ))),
         }
     }
 
-    let memory_values = extract_xml_tag_values(trimmed, "MemoryInMB")?;
-    if memory_values.len() != 1 {
+    fn verify_all_required_present(&self) -> Result<(), SandboxError> {
+        for (tag, bit) in [
+            ("VGpu", BIT_VGPU),
+            ("Networking", BIT_NETWORKING),
+            ("AudioInput", BIT_AUDIO_INPUT),
+            ("VideoInput", BIT_VIDEO_INPUT),
+            ("ProtectedClient", BIT_PROTECTED_CLIENT),
+            ("PrinterRedirection", BIT_PRINTER_REDIRECTION),
+            ("ClipboardRedirection", BIT_CLIPBOARD_REDIRECTION),
+            ("MemoryInMB", BIT_MEMORY_IN_MB),
+        ] {
+            if (self.seen_mask & bit) == 0 {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "WSB manifest is missing required hardened element <{tag}>"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_memory_in_mb_value(
+    tokens: &[XmlToken<'_>],
+    cursor: &mut usize,
+) -> Result<(), SandboxError> {
+    let raw_mem = read_leaf_text(tokens, cursor, "MemoryInMB")?;
+    if raw_mem.is_empty() || !raw_mem.bytes().all(|b| b.is_ascii_digit()) {
         return Err(SandboxError::InvalidPolicy(format!(
-            "WSB manifest must contain exactly one <MemoryInMB> element, found {}",
-            memory_values.len()
+            "WSB manifest <MemoryInMB> must contain strictly ASCII digits, found `{raw_mem}`"
         )));
     }
-    let parsed_mem: u32 = memory_values[0].trim().parse().map_err(|_| {
+    let parsed_mem: u32 = raw_mem.parse().map_err(|_| {
         SandboxError::InvalidPolicy(format!(
-            "WSB manifest <MemoryInMB> must be a valid integer, found `{}`",
-            memory_values[0].trim()
+            "WSB manifest <MemoryInMB> integer overflow: `{raw_mem}`"
         ))
     })?;
     if !(MIN_VALID_WSB_MEMORY_MB..=MAX_VALID_WSB_MEMORY_MB).contains(&parsed_mem) {
@@ -430,51 +572,356 @@ pub fn validate_hardened_wsb_xml(xml: &str) -> Result<(), SandboxError> {
             "WSB manifest <MemoryInMB> out of bounds ({MIN_VALID_WSB_MEMORY_MB}..={MAX_VALID_WSB_MEMORY_MB}): {parsed_mem}"
         )));
     }
-
-    let mapped_blocks = extract_xml_tag_values(trimmed, "MappedFolder")?;
-    for block in mapped_blocks {
-        let ro_values = extract_xml_tag_values(block, "ReadOnly")?;
-        if ro_values.len() != 1 || ro_values[0].trim() != "true" {
-            return Err(SandboxError::InvalidPolicy(
-                "every WSB <MappedFolder> must explicitly declare <ReadOnly>true</ReadOnly>"
-                    .to_owned(),
-            ));
-        }
-        let host_values = extract_xml_tag_values(block, "HostFolder")?;
-        if host_values.len() != 1 || host_values[0].trim().is_empty() {
-            return Err(SandboxError::InvalidPolicy(
-                "every WSB <MappedFolder> must declare a non-empty <HostFolder>".to_owned(),
-            ));
-        }
-    }
-
     Ok(())
 }
 
-fn extract_xml_tag_values<'a>(xml: &'a str, tag: &str) -> Result<Vec<&'a str>, SandboxError> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut results = Vec::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmlToken<'a> {
+    StartTag(&'a str),
+    EndTag(&'a str),
+    Text(&'a str),
+}
+
+fn tokenize_strict_wsb_xml(xml: &str) -> Result<Vec<XmlToken<'_>>, SandboxError> {
+    let mut tokens = Vec::new();
     let mut rest = xml;
 
-    while let Some(start_idx) = rest.find(&open) {
-        let after_open = &rest[start_idx + open.len()..];
-        let Some(end_idx) = after_open.find(&close) else {
-            return Err(SandboxError::InvalidPolicy(format!(
-                "unclosed <{tag}> element in WSB manifest"
-            )));
-        };
-        results.push(&after_open[..end_idx]);
-        rest = &after_open[end_idx + close.len()..];
+    while !rest.is_empty() {
+        if let Some(lt_idx) = rest.find('<') {
+            if lt_idx > 0 {
+                let text = &rest[..lt_idx];
+                if text.contains('>') {
+                    return Err(SandboxError::InvalidPolicy(
+                        "WSB manifest XML contains unescaped '>' in text content".to_owned(),
+                    ));
+                }
+                tokens.push(XmlToken::Text(text));
+            }
+            let after_lt = &rest[lt_idx + 1..];
+            if after_lt.starts_with('!') {
+                return Err(SandboxError::InvalidPolicy(
+                    "WSB manifest XML forbids comments, CDATA, DOCTYPE, and ENTITY declarations"
+                        .to_owned(),
+                ));
+            }
+            if after_lt.starts_with('?') {
+                return Err(SandboxError::InvalidPolicy(
+                    "WSB manifest XML forbids processing instructions".to_owned(),
+                ));
+            }
+            let Some(gt_idx) = after_lt.find('>') else {
+                return Err(SandboxError::InvalidPolicy(
+                    "WSB manifest XML contains unclosed '<' tag".to_owned(),
+                ));
+            };
+            let raw_tag = &after_lt[..gt_idx];
+            if raw_tag.is_empty() || raw_tag.contains('<') {
+                return Err(SandboxError::InvalidPolicy(
+                    "WSB manifest XML contains malformed tag brackets".to_owned(),
+                ));
+            }
+            if let Some(end_name) = raw_tag.strip_prefix('/') {
+                if end_name.is_empty() || !end_name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "WSB manifest XML contains invalid closing tag </{end_name}>"
+                    )));
+                }
+                tokens.push(XmlToken::EndTag(end_name));
+            } else {
+                // Rejects attributes, whitespace inside brackets, and self-closing `<Tag/>`.
+                if !raw_tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "WSB manifest XML forbids tag attributes, tag whitespace, and self-closing tags: <{raw_tag}>"
+                    )));
+                }
+                tokens.push(XmlToken::StartTag(raw_tag));
+            }
+            rest = &after_lt[gt_idx + 1..];
+        } else {
+            if rest.contains('>') {
+                return Err(SandboxError::InvalidPolicy(
+                    "WSB manifest XML contains unescaped '>' in text content".to_owned(),
+                ));
+            }
+            tokens.push(XmlToken::Text(rest));
+            break;
+        }
     }
 
-    Ok(results)
+    Ok(tokens)
+}
+
+fn skip_whitespace_text(
+    tokens: &[XmlToken<'_>],
+    cursor: &mut usize,
+    context: &str,
+) -> Result<(), SandboxError> {
+    while let Some(XmlToken::Text(text)) = tokens.get(*cursor) {
+        if !text.trim().is_empty() {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "WSB manifest XML contains unexpected text {context}"
+            )));
+        }
+        *cursor += 1;
+    }
+    Ok(())
+}
+
+fn read_leaf_text<'a>(
+    tokens: &[XmlToken<'a>],
+    cursor: &mut usize,
+    tag: &str,
+) -> Result<&'a str, SandboxError> {
+    let text = match tokens.get(*cursor) {
+        Some(XmlToken::Text(content)) => {
+            *cursor += 1;
+            *content
+        }
+        Some(XmlToken::EndTag(end)) if *end == tag => "",
+        Some(XmlToken::StartTag(nested)) => {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "WSB manifest <{tag}> must not contain nested element <{nested}>"
+            )));
+        }
+        _ => {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "unclosed or malformed <{tag}> element in WSB manifest"
+            )));
+        }
+    };
+
+    match tokens.get(*cursor) {
+        Some(XmlToken::EndTag(end)) if *end == tag => {
+            *cursor += 1;
+            Ok(text)
+        }
+        _ => Err(SandboxError::InvalidPolicy(format!(
+            "missing matching </{tag}> closing tag in WSB manifest"
+        ))),
+    }
+}
+
+fn validate_toggle_value(
+    tokens: &[XmlToken<'_>],
+    cursor: &mut usize,
+    tag: &str,
+    expected_value: &str,
+) -> Result<(), SandboxError> {
+    let raw = read_leaf_text(tokens, cursor, tag)?;
+    if raw.contains('&') {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "WSB manifest <{tag}> must not contain XML entities"
+        )));
+    }
+    if raw != expected_value {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "WSB manifest <{tag}> must be `{expected_value}`, found `{raw}`"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_mapped_folders_block(
+    tokens: &[XmlToken<'_>],
+    cursor: &mut usize,
+) -> Result<(), SandboxError> {
+    loop {
+        skip_whitespace_text(tokens, cursor, "inside <MappedFolders>")?;
+        match tokens.get(*cursor) {
+            Some(XmlToken::EndTag("MappedFolders")) => {
+                *cursor += 1;
+                return Ok(());
+            }
+            Some(XmlToken::StartTag("MappedFolder")) => {
+                *cursor += 1;
+                parse_single_mapped_folder(tokens, cursor)?;
+            }
+            Some(XmlToken::StartTag(other)) => {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "unexpected element <{other}> inside <MappedFolders>"
+                )));
+            }
+            _ => {
+                return Err(SandboxError::InvalidPolicy(
+                    "unclosed or malformed <MappedFolders> element in WSB manifest".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn parse_single_mapped_folder(
+    tokens: &[XmlToken<'_>],
+    cursor: &mut usize,
+) -> Result<(), SandboxError> {
+    let mut host_seen = false;
+    let mut sandbox_seen = false;
+    let mut read_only_seen = false;
+
+    loop {
+        skip_whitespace_text(tokens, cursor, "inside <MappedFolder>")?;
+        match tokens.get(*cursor) {
+            Some(XmlToken::EndTag("MappedFolder")) => {
+                *cursor += 1;
+                break;
+            }
+            Some(XmlToken::StartTag("HostFolder")) => {
+                if host_seen {
+                    return Err(SandboxError::InvalidPolicy(
+                        "WSB <MappedFolder> must contain exactly one <HostFolder>".to_owned(),
+                    ));
+                }
+                *cursor += 1;
+                let raw = read_leaf_text(tokens, cursor, "HostFolder")?;
+                let unescaped = unescape_xml_text_strict(raw)?;
+                validate_safe_host_folder_path(&unescaped, Path::new(&unescaped))?;
+                host_seen = true;
+            }
+            Some(XmlToken::StartTag("SandboxFolder")) => {
+                if sandbox_seen {
+                    return Err(SandboxError::InvalidPolicy(
+                        "WSB <MappedFolder> must contain at most one <SandboxFolder>".to_owned(),
+                    ));
+                }
+                *cursor += 1;
+                let raw = read_leaf_text(tokens, cursor, "SandboxFolder")?;
+                let unescaped = unescape_xml_text_strict(raw)?;
+                validate_safe_sandbox_folder_path(&unescaped)?;
+                sandbox_seen = true;
+            }
+            Some(XmlToken::StartTag("ReadOnly")) => {
+                if read_only_seen {
+                    return Err(SandboxError::InvalidPolicy(
+                        "WSB <MappedFolder> must contain exactly one <ReadOnly>".to_owned(),
+                    ));
+                }
+                *cursor += 1;
+                let raw = read_leaf_text(tokens, cursor, "ReadOnly")?;
+                if raw.contains('&') || raw != "true" {
+                    return Err(SandboxError::InvalidPolicy(
+                        "every WSB <MappedFolder> must explicitly declare <ReadOnly>true</ReadOnly>"
+                            .to_owned(),
+                    ));
+                }
+                read_only_seen = true;
+            }
+            Some(XmlToken::StartTag(other)) => {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "unexpected element <{other}> inside <MappedFolder>"
+                )));
+            }
+            _ => {
+                return Err(SandboxError::InvalidPolicy(
+                    "unclosed or malformed <MappedFolder> element in WSB manifest".to_owned(),
+                ));
+            }
+        }
+    }
+
+    if !host_seen {
+        return Err(SandboxError::InvalidPolicy(
+            "every WSB <MappedFolder> must declare a non-empty <HostFolder>".to_owned(),
+        ));
+    }
+    if !read_only_seen {
+        return Err(SandboxError::InvalidPolicy(
+            "every WSB <MappedFolder> must explicitly declare <ReadOnly>true</ReadOnly>".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_logon_command_block(
+    tokens: &[XmlToken<'_>],
+    cursor: &mut usize,
+) -> Result<(), SandboxError> {
+    let mut command_seen = false;
+    loop {
+        skip_whitespace_text(tokens, cursor, "inside <LogonCommand>")?;
+        match tokens.get(*cursor) {
+            Some(XmlToken::EndTag("LogonCommand")) => {
+                *cursor += 1;
+                break;
+            }
+            Some(XmlToken::StartTag("Command")) => {
+                if command_seen {
+                    return Err(SandboxError::InvalidPolicy(
+                        "WSB <LogonCommand> must contain exactly one <Command> element".to_owned(),
+                    ));
+                }
+                *cursor += 1;
+                let raw = read_leaf_text(tokens, cursor, "Command")?;
+                let unescaped = unescape_xml_text_strict(raw)?;
+                validate_logon_command(&unescaped, false)?;
+                command_seen = true;
+            }
+            Some(XmlToken::StartTag(other)) => {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "unexpected element <{other}> inside <LogonCommand>"
+                )));
+            }
+            _ => {
+                return Err(SandboxError::InvalidPolicy(
+                    "unclosed or malformed <LogonCommand> element in WSB manifest".to_owned(),
+                ));
+            }
+        }
+    }
+
+    if !command_seen {
+        return Err(SandboxError::InvalidPolicy(
+            "WSB <LogonCommand> must contain a <Command> child element".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn unescape_xml_text_strict(raw: &str) -> Result<String, SandboxError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+        let Some(semi_idx) = after_amp.find(';') else {
+            return Err(SandboxError::InvalidPolicy(
+                "WSB XML text contains unescaped '&' without entity terminator".to_owned(),
+            ));
+        };
+        let entity = &after_amp[..=semi_idx];
+        let decoded = match entity {
+            "&amp;" => '&',
+            "&lt;" => '<',
+            "&gt;" => '>',
+            "&quot;" => '"',
+            "&apos;" => '\'',
+            _ => {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "WSB XML text forbids numeric or non-standard entity `{entity}`"
+                )));
+            }
+        };
+        out.push(decoded);
+        rest = &after_amp[semi_idx + 1..];
+    }
+    out.push_str(rest);
+    if out
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_format_char(ch))
+    {
+        return Err(SandboxError::InvalidPolicy(
+            "WSB XML text contains disallowed control or bidi characters".to_owned(),
+        ));
+    }
+    Ok(out)
 }
 
 fn escape_xml_text(input: &str) -> Result<String, SandboxError> {
-    if input.chars().any(char::is_control) {
+    if input
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_format_char(ch))
+    {
         return Err(SandboxError::InvalidPolicy(
-            "WSB XML text values must not contain control characters".to_owned(),
+            "WSB XML text values must not contain control or bidi characters".to_owned(),
         ));
     }
 
@@ -492,6 +939,42 @@ fn escape_xml_text(input: &str) -> Result<String, SandboxError> {
     Ok(escaped)
 }
 
+fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn validate_logon_command(cmd: &str, as_spawn_spec_err: bool) -> Result<(), SandboxError> {
+    let make_err = |msg: &str| {
+        if as_spawn_spec_err {
+            SandboxError::InvalidSpawnSpec(msg.to_owned())
+        } else {
+            SandboxError::InvalidPolicy(msg.to_owned())
+        }
+    };
+    if cmd.trim().is_empty() {
+        return Err(make_err(
+            "WSB logon_command must not be blank when specified",
+        ));
+    }
+    if cmd
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_format_char(ch))
+    {
+        return Err(make_err(
+            "WSB logon_command must not contain control or bidi characters",
+        ));
+    }
+    Ok(())
+}
+
 fn is_windows_drive_absolute(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() >= 3
@@ -500,25 +983,63 @@ fn is_windows_drive_absolute(raw: &str) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-fn has_parent_dir_segment(raw: &str, path: &Path) -> bool {
+fn is_windows_drive_relative(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'\\' | b'/'))
+}
+
+fn has_unc_or_device_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
+}
+
+fn has_extra_colon(raw: &str) -> bool {
+    if is_windows_drive_absolute(raw) {
+        raw[2..].contains(':')
+    } else {
+        raw.contains(':')
+    }
+}
+
+fn has_unsafe_path_segment(raw: &str, path: &Path) -> bool {
     if path
         .components()
         .any(|component| matches!(component, Component::ParentDir))
     {
         return true;
     }
-    raw.split(['\\', '/']).any(|segment| segment == "..")
+    raw.split(['\\', '/']).any(|segment| {
+        !segment.is_empty()
+            && (segment == ".." || segment.trim() == ".." || segment.ends_with([' ', '.']))
+    })
 }
 
 fn validate_safe_host_folder_path(raw: &str, path: &Path) -> Result<(), SandboxError> {
-    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+    if raw.trim().is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || is_bidi_format_char(ch))
+    {
         return Err(SandboxError::InvalidPolicy(
-            "WSB host_folder must be non-empty and free of control characters".to_owned(),
+            "WSB host_folder must be non-empty and free of control or bidi characters".to_owned(),
         ));
     }
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
+    if has_unc_or_device_prefix(raw) {
         return Err(SandboxError::InvalidPolicy(
-            "WSB host_folder must not be a UNC network path".to_owned(),
+            "WSB host_folder must not be a UNC or device namespace path".to_owned(),
+        ));
+    }
+    if is_windows_drive_relative(raw) {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "WSB host_folder must not be a drive-relative path, got `{raw}`"
+        )));
+    }
+    if has_extra_colon(raw) {
+        return Err(SandboxError::InvalidPolicy(
+            "WSB host_folder must not contain NTFS alternate data stream colons".to_owned(),
         ));
     }
     if !path.is_absolute() && !is_windows_drive_absolute(raw) {
@@ -526,33 +1047,50 @@ fn validate_safe_host_folder_path(raw: &str, path: &Path) -> Result<(), SandboxE
             "WSB host_folder must be an absolute local path, got `{raw}`"
         )));
     }
-    if has_parent_dir_segment(raw, path) {
+    if has_unsafe_path_segment(raw, path) {
         return Err(SandboxError::InvalidPolicy(
-            "WSB host_folder must not contain parent directory traversal (`..`)".to_owned(),
+            "WSB host_folder must not contain parent traversal or trailing dot/space segments"
+                .to_owned(),
         ));
     }
     Ok(())
 }
 
 fn validate_safe_sandbox_folder_path(raw: &str) -> Result<(), SandboxError> {
-    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+    if raw.trim().is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || is_bidi_format_char(ch))
+    {
         return Err(SandboxError::InvalidPolicy(
-            "WSB sandbox_folder must be non-empty and free of control characters".to_owned(),
+            "WSB sandbox_folder must be non-empty and free of control or bidi characters"
+                .to_owned(),
         ));
     }
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
+    if has_unc_or_device_prefix(raw) {
         return Err(SandboxError::InvalidPolicy(
-            "WSB sandbox_folder must not be a UNC network path".to_owned(),
+            "WSB sandbox_folder must not be a UNC or device namespace path".to_owned(),
         ));
+    }
+    if is_windows_drive_relative(raw) {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "WSB sandbox_folder must not be a drive-relative path, got `{raw}`"
+        )));
     }
     if !is_windows_drive_absolute(raw) {
         return Err(SandboxError::InvalidPolicy(format!(
             "WSB sandbox_folder must be an absolute Windows guest path (e.g. `C:\\Users\\WDAGUtilityAccount\\Desktop\\...`), got `{raw}`"
         )));
     }
-    if has_parent_dir_segment(raw, Path::new(raw)) {
+    if has_extra_colon(raw) {
         return Err(SandboxError::InvalidPolicy(
-            "WSB sandbox_folder must not contain parent directory traversal (`..`)".to_owned(),
+            "WSB sandbox_folder must not contain NTFS alternate data stream colons".to_owned(),
+        ));
+    }
+    if has_unsafe_path_segment(raw, Path::new(raw)) {
+        return Err(SandboxError::InvalidPolicy(
+            "WSB sandbox_folder must not contain parent traversal or trailing dot/space segments"
+                .to_owned(),
         ));
     }
     Ok(())
@@ -620,7 +1158,7 @@ mod os_wsb_launcher_impl {
 
     use crate::error::SandboxError;
     use crate::executor::SandboxExitStatus;
-    use crate::ipc::MemoryPipePair;
+    use crate::ipc::{MemoryPipeChannel, MemoryPipePair};
 
     use super::{WsbInstanceController, WsbLaunchRequest, WsbLaunchedInstance};
 
@@ -629,6 +1167,7 @@ mod os_wsb_launcher_impl {
     #[derive(Debug)]
     struct OsWsbController {
         child: Option<Child>,
+        peer_channel: Option<MemoryPipeChannel>,
         pid: u32,
         exit_status: Option<SandboxExitStatus>,
     }
@@ -654,6 +1193,9 @@ mod os_wsb_launcher_impl {
                         reaped: true,
                     });
                     self.child = None;
+                    if let Some(mut peer) = self.peer_channel.take() {
+                        peer.close();
+                    }
                     Ok(false)
                 }
                 Ok(None) => Ok(true),
@@ -665,6 +1207,9 @@ mod os_wsb_launcher_impl {
         }
 
         fn terminate_and_reap(&mut self) -> Result<SandboxExitStatus, SandboxError> {
+            if let Some(mut peer) = self.peer_channel.take() {
+                peer.close();
+            }
             if let Some(existing) = self.exit_status {
                 return Ok(existing);
             }
@@ -703,8 +1248,10 @@ mod os_wsb_launcher_impl {
     pub(super) fn launch_os_wsb(
         request: WsbLaunchRequest,
     ) -> Result<WsbLaunchedInstance, SandboxError> {
-        let pair = MemoryPipePair::new_os_pair(request.pipe_config)?;
-        let parent_channel = pair.parent;
+        let MemoryPipePair {
+            parent: parent_channel,
+            child: peer_channel,
+        } = MemoryPipePair::new_os_pair(request.pipe_config)?;
 
         let mut cmd = Command::new(&request.executable_path);
         cmd.arg(&request.manifest_path)
@@ -725,6 +1272,7 @@ mod os_wsb_launcher_impl {
         Ok(WsbLaunchedInstance {
             controller: Box::new(OsWsbController {
                 child: Some(child),
+                peer_channel: Some(peer_channel),
                 pid,
                 exit_status: None,
             }),
@@ -796,10 +1344,13 @@ impl MockWsbLauncher {
     }
 }
 
+const MOCK_WSB_POLL_SLICE: Duration = Duration::from_millis(20);
+
 #[derive(Debug)]
 struct MockWsbController {
     pid: u32,
     running: Arc<AtomicBool>,
+    peer_close_handle: BackpressureCloseHandle,
     active_instances: Arc<AtomicUsize>,
     worker_thread: Option<JoinHandle<()>>,
     exit_status: Option<SandboxExitStatus>,
@@ -819,6 +1370,7 @@ impl WsbInstanceController for MockWsbController {
             return Ok(existing);
         }
         let was_running = self.running.swap(false, Ordering::SeqCst);
+        self.peer_close_handle.close();
         if let Some(handle) = self.worker_thread.take() {
             let _ = handle.join();
         }
@@ -857,6 +1409,8 @@ impl WsbLauncher for MockWsbLauncher {
             parent: parent_channel,
             child: mut peer_channel,
         } = pair;
+        let peer_close_handle = peer_channel.backpressure_close_handle();
+        let poll_slice = request.pipe_config.io_timeout.min(MOCK_WSB_POLL_SLICE);
 
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = Arc::clone(&running);
@@ -867,7 +1421,7 @@ impl WsbLauncher for MockWsbLauncher {
             .name("veil-mock-wsb-ctl".to_owned())
             .spawn(move || {
                 while thread_running.load(Ordering::SeqCst) {
-                    match peer_channel.recv_frame() {
+                    match peer_channel.recv_frame_poll(poll_slice) {
                         Ok(frame) => {
                             if (frame.flags() & IPC_FLAG_CONTROL) != 0
                                 && frame.payload() == b"TEARDOWN"
@@ -898,6 +1452,7 @@ impl WsbLauncher for MockWsbLauncher {
             controller: Box::new(MockWsbController {
                 pid,
                 running,
+                peer_close_handle,
                 active_instances,
                 worker_thread: Some(worker_thread),
                 exit_status: None,
@@ -1085,8 +1640,9 @@ impl SandboxExecutor for WindowsSandboxExecutor {
                     )));
                 }
                 SandboxFallbackPolicy::DegradeToAppContainer => {
+                    let process = self.fallback_executor.spawn(spec, policy, purge_registry)?;
                     self.fallback_invocations.fetch_add(1, Ordering::SeqCst);
-                    return self.fallback_executor.spawn(spec, policy, purge_registry);
+                    return Ok(process);
                 }
             },
         };
@@ -1144,9 +1700,11 @@ impl SandboxExecutor for WindowsSandboxExecutor {
             exit_status: None,
         }));
 
+        let parent_close_handle = launched.channel.backpressure_close_handle();
         let weak_state = Arc::downgrade(&state);
         let hook_shm = shared_memory.clone();
         let hook_id = purge_registry.register_hook(move |_reason| {
+            parent_close_handle.close();
             if let Some(state_arc) = weak_state.upgrade() {
                 let mut guard = match state_arc.lock() {
                     Ok(g) => g,
@@ -1262,7 +1820,19 @@ impl SandboxProcess for WsbSandboxProcess {
         let Some(controller) = guard.controller.as_mut() else {
             return Ok(false);
         };
-        controller.is_alive()
+        let alive = controller.is_alive()?;
+        if alive {
+            return Ok(true);
+        }
+        let _ = teardown_wsb_state_locked(&mut guard);
+        drop(guard);
+
+        self.channel.close();
+        self.shared_memory.with_lock(SharedMemoryRegion::scrub);
+        if let Some(hook_id) = self.purge_hook_id.take() {
+            self.purge_registry.unregister_hook(hook_id);
+        }
+        Ok(false)
     }
 
     fn terminate_and_reap(&mut self) -> Result<SandboxExitStatus, SandboxError> {
