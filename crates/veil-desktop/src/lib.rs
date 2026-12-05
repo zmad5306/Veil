@@ -33,7 +33,7 @@ pub mod workspace_browser;
 use std::sync::Arc;
 
 use tauri::webview::NewWindowResponse;
-use tauri::{Emitter as _, RunEvent, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter as _, Manager as _, RunEvent, WebviewWindowBuilder, WindowEvent};
 
 pub use crate::display_protection::{
     DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT, DisplayProtectionConfig, DisplayProtectionEnforcement,
@@ -216,14 +216,35 @@ pub fn build_app_with_display_protection(
             | WindowEvent::Moved(_)
             | WindowEvent::Resized(_)
             | WindowEvent::ScaleFactorChanged { .. } => {
-                let trigger = match event {
-                    WindowEvent::Focused(true) => "window_focused",
-                    WindowEvent::Moved(_) => "window_moved",
-                    WindowEvent::Resized(_) => "window_resized",
-                    WindowEvent::ScaleFactorChanged { .. } => "scale_factor_changed",
-                    _ => "window_lifecycle",
+                let (trigger, verification_res) = match event {
+                    WindowEvent::Focused(true) => (
+                        "window_focused",
+                        event_display_protection.protect_window(window, "window_focused"),
+                    ),
+                    WindowEvent::Moved(_) => (
+                        "window_moved",
+                        event_display_protection
+                            .reverify_window_on_geometry_event(window, "window_moved"),
+                    ),
+                    WindowEvent::Resized(_) => (
+                        "window_resized",
+                        event_display_protection
+                            .reverify_window_on_geometry_event(window, "window_resized"),
+                    ),
+                    WindowEvent::ScaleFactorChanged { .. } => (
+                        "scale_factor_changed",
+                        event_display_protection.protect_window(window, "scale_factor_changed"),
+                    ),
+                    _ => (
+                        "window_lifecycle",
+                        event_display_protection.protect_window(window, "window_lifecycle"),
+                    ),
                 };
-                if let Err(err) = event_display_protection.protect_window(window, trigger) {
+                if let Err(err) = verification_res
+                    && event_display_protection
+                        .ensure_sensitive_document_access_allowed()
+                        .is_err()
+                {
                     tracing::error!(
                         window_label = window.label(),
                         trigger,
@@ -231,8 +252,8 @@ pub fn build_app_with_display_protection(
                         "OS display-capture re-verification failed; purging active document sessions"
                     );
                     let summary = window_state.purge_documents_for_display_protection_loss();
-                    if summary.purged_document_sessions > 0 {
-                        let _ = window.emit(
+                    if summary.purged_document_sessions > 0 || summary.purged_secret_targets > 0 {
+                        let _ = window.app_handle().emit(
                             EVENT_SESSION_PURGED,
                             SessionPurgeEventDto {
                                 reason: "display_protection_failed".to_owned(),

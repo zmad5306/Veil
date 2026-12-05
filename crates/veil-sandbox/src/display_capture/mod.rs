@@ -24,7 +24,7 @@ use core::fmt;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use raw_window_handle::RawWindowHandle;
+use raw_window_handle::{RawWindowHandle, WindowHandle};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SandboxError;
@@ -83,16 +83,54 @@ pub enum DisplayCaptureStatus {
 }
 
 /// Trait abstracting OS display-capture protection for deterministic testing and DI.
+///
+/// Safe [`Self::apply`] and [`Self::query`] methods accept a lifetime-bound
+/// [`raw_window_handle::WindowHandle<'_>`] obtained from a live window owner (such as
+/// `tauri::Window::window_handle()` or `tauri::WebviewWindow::window_handle()`), ensuring
+/// OS FFI backends (especially macOS `AppKit`) never dereference dangling pointers from
+/// safe Rust.
 pub trait DisplayCaptureProtector: Send + Sync + fmt::Debug {
-    /// Applies `mode` to the window identified by `raw_handle` and verifies readback where supported.
+    /// Applies `mode` to the live window identified by `window_handle` and verifies
+    /// readback where supported.
     fn apply(
         &self,
-        raw_handle: RawWindowHandle,
+        window_handle: WindowHandle<'_>,
         mode: DisplayCaptureMode,
     ) -> Result<DisplayCaptureStatus, SandboxError>;
 
-    /// Queries the current display-capture protection status of `raw_handle`.
-    fn query(&self, raw_handle: RawWindowHandle) -> Result<DisplayCaptureStatus, SandboxError>;
+    /// Queries the current display-capture protection status of the live window
+    /// identified by `window_handle`.
+    fn query(&self, window_handle: WindowHandle<'_>) -> Result<DisplayCaptureStatus, SandboxError>;
+
+    /// Applies `mode` against a synthetic (non-OS) handle-kind label for deterministic
+    /// `#![forbid(unsafe_code)]` tests.
+    ///
+    /// The default implementation fails closed so production native protectors
+    /// ([`NativeDisplayCaptureProtector`]) strictly reject synthetic handles; only
+    /// [`MockDisplayCaptureProtector`] and [`StubDisplayCaptureProtector`] override this.
+    fn apply_synthetic(
+        &self,
+        _handle_kind: &'static str,
+        _mode: DisplayCaptureMode,
+    ) -> Result<DisplayCaptureStatus, SandboxError> {
+        Err(SandboxError::DisplayCaptureProtectionFailed(
+            "synthetic handle rejected by native protector".to_owned(),
+        ))
+    }
+
+    /// Queries a synthetic (non-OS) handle-kind label for deterministic
+    /// `#![forbid(unsafe_code)]` tests.
+    ///
+    /// The default implementation fails closed so production native protectors
+    /// ([`NativeDisplayCaptureProtector`]) strictly reject synthetic handles.
+    fn query_synthetic(
+        &self,
+        _handle_kind: &'static str,
+    ) -> Result<DisplayCaptureStatus, SandboxError> {
+        Err(SandboxError::DisplayCaptureProtectionFailed(
+            "synthetic handle rejected by native protector".to_owned(),
+        ))
+    }
 }
 
 /// Maps a [`DisplayCaptureMode`] to the corresponding Win32 `WINDOW_DISPLAY_AFFINITY` bits.
@@ -169,6 +207,14 @@ pub fn macos_sharing_type_raw_to_status(
             })
         }
         MACOS_WINDOW_SHARING_READ_ONLY | MACOS_WINDOW_SHARING_READ_WRITE => {
+            if matches!(
+                applied_mode,
+                Some(DisplayCaptureMode::MonitorOnly | DisplayCaptureMode::ExcludeFromCapture)
+            ) {
+                return Err(SandboxError::DisplayCaptureProtectionFailed(format!(
+                    "macOS NSWindow.sharingType mismatch: observed unprotected sharingType {raw} while capture protection was requested"
+                )));
+            }
             Ok(DisplayCaptureStatus::Unprotected)
         }
         other => Err(SandboxError::DisplayCaptureProtectionFailed(format!(
@@ -201,12 +247,80 @@ pub const fn raw_window_handle_kind(raw_handle: RawWindowHandle) -> &'static str
     }
 }
 
-/// Applies OS-level display-capture protection to `raw_handle` and verifies readback
-/// on supported native platforms (Windows `Win32` and macOS `AppKit`).
+/// Applies OS-level display-capture protection to the live `window_handle` and
+/// verifies readback on supported native platforms (Windows `Win32` and macOS `AppKit`).
+///
+/// Accepting a lifetime-bound [`WindowHandle<'_>`] guarantees at the type level that
+/// platform handles (including macOS `AppKit` `NSView` pointers) refer to live window
+/// objects owned by the caller for the duration of the call.
 ///
 /// On platforms without a universal OS capture-affinity API (e.g., Linux), returns
 /// [`DisplayCaptureStatus::UnsupportedOnPlatform`].
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
 pub fn apply_display_capture_protection(
+    window_handle: WindowHandle<'_>,
+    mode: DisplayCaptureMode,
+) -> Result<DisplayCaptureStatus, SandboxError> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply(window_handle.as_raw(), mode)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `WindowHandle<'_>` guarantees by construction that any
+        // `RawWindowHandle::AppKit` pointer refers to a live Objective-C object owned
+        // by the window for the duration of this borrow.
+        unsafe { macos::apply(window_handle.as_raw(), mode) }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        StubDisplayCaptureProtector::current_platform().apply(window_handle, mode)
+    }
+}
+
+/// Queries the current OS-level display-capture protection state of the live `window_handle`.
+///
+/// Accepting a lifetime-bound [`WindowHandle<'_>`] guarantees at the type level that
+/// platform handles refer to live window objects owned by the caller for the duration
+/// of the call.
+///
+/// On platforms without a universal OS capture-affinity API (e.g., Linux), returns
+/// [`DisplayCaptureStatus::UnsupportedOnPlatform`].
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
+pub fn query_display_capture_protection(
+    window_handle: WindowHandle<'_>,
+) -> Result<DisplayCaptureStatus, SandboxError> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::query(window_handle.as_raw())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `WindowHandle<'_>` guarantees by construction that any
+        // `RawWindowHandle::AppKit` pointer refers to a live Objective-C object owned
+        // by the window for the duration of this borrow.
+        unsafe { macos::query(window_handle.as_raw()) }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        StubDisplayCaptureProtector::current_platform().query(window_handle)
+    }
+}
+
+/// Applies OS-level display-capture protection to an unchecked [`RawWindowHandle`].
+///
+/// Prefer the safe [`apply_display_capture_protection`] entrypoint with a borrowed
+/// [`WindowHandle<'_>`] in application code.
+///
+/// # Safety
+/// - If `raw_handle` is `RawWindowHandle::AppKit(handle)` on macOS and this function is
+///   called on the `AppKit` main thread, `handle.ns_view` must either be a live,
+///   properly aligned Objective-C object pointer valid for the duration of this call or
+///   be misaligned so the alignment guard rejects it before `objc_retain`.
+/// - Passing a dangling or freed pointer that happens to be pointer-aligned on the macOS
+///   main thread is undefined behavior.
+#[allow(unsafe_code)]
+pub unsafe fn apply_display_capture_protection_raw(
     raw_handle: RawWindowHandle,
     mode: DisplayCaptureMode,
 ) -> Result<DisplayCaptureStatus, SandboxError> {
@@ -216,19 +330,31 @@ pub fn apply_display_capture_protection(
     }
     #[cfg(target_os = "macos")]
     {
-        macos::apply(raw_handle, mode)
+        // SAFETY: Caller upholds the `# Safety` contract of `apply_display_capture_protection_raw`.
+        unsafe { macos::apply(raw_handle, mode) }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        StubDisplayCaptureProtector::current_platform().apply(raw_handle, mode)
+        StubDisplayCaptureProtector::current_platform()
+            .apply_synthetic(raw_window_handle_kind(raw_handle), mode)
     }
 }
 
-/// Queries the current OS-level display-capture protection state of `raw_handle`.
+/// Queries the current OS-level display-capture protection state of an unchecked
+/// [`RawWindowHandle`].
 ///
-/// On platforms without a universal OS capture-affinity API (e.g., Linux), returns
-/// [`DisplayCaptureStatus::UnsupportedOnPlatform`].
-pub fn query_display_capture_protection(
+/// Prefer the safe [`query_display_capture_protection`] entrypoint with a borrowed
+/// [`WindowHandle<'_>`] in application code.
+///
+/// # Safety
+/// - If `raw_handle` is `RawWindowHandle::AppKit(handle)` on macOS and this function is
+///   called on the `AppKit` main thread, `handle.ns_view` must either be a live,
+///   properly aligned Objective-C object pointer valid for the duration of this call or
+///   be misaligned so the alignment guard rejects it before `objc_retain`.
+/// - Passing a dangling or freed pointer that happens to be pointer-aligned on the macOS
+///   main thread is undefined behavior.
+#[allow(unsafe_code)]
+pub unsafe fn query_display_capture_protection_raw(
     raw_handle: RawWindowHandle,
 ) -> Result<DisplayCaptureStatus, SandboxError> {
     #[cfg(target_os = "windows")]
@@ -237,30 +363,35 @@ pub fn query_display_capture_protection(
     }
     #[cfg(target_os = "macos")]
     {
-        macos::query(raw_handle)
+        // SAFETY: Caller upholds the `# Safety` contract of `query_display_capture_protection_raw`.
+        unsafe { macos::query(raw_handle) }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        StubDisplayCaptureProtector::current_platform().query(raw_handle)
+        StubDisplayCaptureProtector::current_platform()
+            .query_synthetic(raw_window_handle_kind(raw_handle))
     }
 }
 
 /// Production [`DisplayCaptureProtector`] delegating directly to the native OS
 /// backend ([`apply_display_capture_protection`] and [`query_display_capture_protection`]).
+///
+/// Inherits the fail-closed default `apply_synthetic` / `query_synthetic` methods so
+/// synthetic test handles are always rejected in production.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NativeDisplayCaptureProtector;
 
 impl DisplayCaptureProtector for NativeDisplayCaptureProtector {
     fn apply(
         &self,
-        raw_handle: RawWindowHandle,
+        window_handle: WindowHandle<'_>,
         mode: DisplayCaptureMode,
     ) -> Result<DisplayCaptureStatus, SandboxError> {
-        apply_display_capture_protection(raw_handle, mode)
+        apply_display_capture_protection(window_handle, mode)
     }
 
-    fn query(&self, raw_handle: RawWindowHandle) -> Result<DisplayCaptureStatus, SandboxError> {
-        query_display_capture_protection(raw_handle)
+    fn query(&self, window_handle: WindowHandle<'_>) -> Result<DisplayCaptureStatus, SandboxError> {
+        query_display_capture_protection(window_handle)
     }
 }
 
@@ -421,13 +552,25 @@ impl MockDisplayCaptureProtector {
 impl DisplayCaptureProtector for MockDisplayCaptureProtector {
     fn apply(
         &self,
-        raw_handle: RawWindowHandle,
+        window_handle: WindowHandle<'_>,
+        mode: DisplayCaptureMode,
+    ) -> Result<DisplayCaptureStatus, SandboxError> {
+        self.apply_synthetic(raw_window_handle_kind(window_handle.as_raw()), mode)
+    }
+
+    fn query(&self, window_handle: WindowHandle<'_>) -> Result<DisplayCaptureStatus, SandboxError> {
+        self.query_synthetic(raw_window_handle_kind(window_handle.as_raw()))
+    }
+
+    fn apply_synthetic(
+        &self,
+        handle_kind: &'static str,
         mode: DisplayCaptureMode,
     ) -> Result<DisplayCaptureStatus, SandboxError> {
         let mut guard = lock_unpoisoned(&self.state);
         guard.calls.push(MockDisplayCaptureCall {
             operation: "apply",
-            handle_kind: raw_window_handle_kind(raw_handle),
+            handle_kind,
             requested_mode: Some(mode),
         });
 
@@ -466,11 +609,14 @@ impl DisplayCaptureProtector for MockDisplayCaptureProtector {
         outcome
     }
 
-    fn query(&self, raw_handle: RawWindowHandle) -> Result<DisplayCaptureStatus, SandboxError> {
+    fn query_synthetic(
+        &self,
+        handle_kind: &'static str,
+    ) -> Result<DisplayCaptureStatus, SandboxError> {
         let mut guard = lock_unpoisoned(&self.state);
         guard.calls.push(MockDisplayCaptureCall {
             operation: "query",
-            handle_kind: raw_window_handle_kind(raw_handle),
+            handle_kind,
             requested_mode: None,
         });
 

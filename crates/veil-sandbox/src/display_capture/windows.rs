@@ -43,7 +43,7 @@ fn extract_hwnd(raw_handle: RawWindowHandle) -> Result<HWND, SandboxError> {
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     if hwnd.is_invalid() {
         return Err(SandboxError::DisplayCaptureProtectionFailed(
-            "Win32 HWND handle is invalid (null)".to_owned(),
+            "Win32 HWND handle is invalid".to_owned(),
         ));
     }
     Ok(hwnd)

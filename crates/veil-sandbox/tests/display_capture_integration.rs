@@ -23,16 +23,19 @@
 use std::num::NonZeroIsize;
 use std::ptr::NonNull;
 
-use raw_window_handle::{AppKitWindowHandle, RawWindowHandle, Win32WindowHandle, XlibWindowHandle};
+use raw_window_handle::{
+    AppKitWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle, XlibWindowHandle,
+};
 use veil_sandbox::SandboxError;
 use veil_sandbox::display_capture::{
     DisplayCaptureMode, DisplayCaptureProtector, DisplayCaptureStatus, MACOS_WINDOW_SHARING_NONE,
     MACOS_WINDOW_SHARING_READ_ONLY, MACOS_WINDOW_SHARING_READ_WRITE, MockDisplayCaptureBehavior,
     MockDisplayCaptureCall, MockDisplayCaptureProtector, NativeDisplayCaptureProtector,
     StubDisplayCaptureProtector, WIN32_WDA_EXCLUDEFROMCAPTURE, WIN32_WDA_MONITOR, WIN32_WDA_NONE,
-    apply_display_capture_protection, macos_sharing_type_raw_to_status,
-    mode_to_macos_sharing_type_raw, mode_to_win32_affinity_bits, query_display_capture_protection,
-    raw_window_handle_kind, win32_affinity_bits_to_status,
+    apply_display_capture_protection, apply_display_capture_protection_raw,
+    macos_sharing_type_raw_to_status, mode_to_macos_sharing_type_raw, mode_to_win32_affinity_bits,
+    query_display_capture_protection, query_display_capture_protection_raw, raw_window_handle_kind,
+    win32_affinity_bits_to_status,
 };
 
 fn synthetic_win32_handle() -> RawWindowHandle {
@@ -47,6 +50,39 @@ fn synthetic_appkit_handle() -> RawWindowHandle {
 
 fn synthetic_xlib_handle() -> RawWindowHandle {
     RawWindowHandle::Xlib(XlibWindowHandle::new(42))
+}
+
+/// Borrows a synthetic non-native [`RawWindowHandle`] as a [`WindowHandle`] ONLY for
+/// mock/stub protectors or platform-safe negative tests (never for a native `AppKit`
+/// live-pointer call on the macOS main thread).
+#[allow(unsafe_code)]
+fn borrow_synthetic_handle_for_non_dereferencing_test(
+    raw: RawWindowHandle,
+) -> WindowHandle<'static> {
+    // SAFETY: Callers pass this borrowed handle only to `MockDisplayCaptureProtector`,
+    // `StubDisplayCaptureProtector`, or native negative paths that validate handle variant
+    // / Win32 kernel handle tables / macOS off-main-thread or alignment checks without
+    // dereferencing invalid Objective-C pointers.
+    unsafe { WindowHandle::borrow_raw(raw) }
+}
+
+#[allow(unsafe_code)]
+fn apply_raw_for_test(
+    raw: RawWindowHandle,
+    mode: DisplayCaptureMode,
+) -> Result<DisplayCaptureStatus, SandboxError> {
+    // SAFETY: Test callers invoke this only with non-`AppKit` handles, off the macOS
+    // main thread, with misaligned pointers rejected before `objc_retain`, or with a
+    // live OS handle in ignored desktop tests.
+    unsafe { apply_display_capture_protection_raw(raw, mode) }
+}
+
+#[allow(unsafe_code)]
+fn query_raw_for_test(raw: RawWindowHandle) -> Result<DisplayCaptureStatus, SandboxError> {
+    // SAFETY: Test callers invoke this only with non-`AppKit` handles, off the macOS
+    // main thread, with misaligned pointers rejected before `objc_retain`, or with a
+    // live OS handle in ignored desktop tests.
+    unsafe { query_display_capture_protection_raw(raw) }
 }
 
 #[test]
@@ -100,7 +136,7 @@ fn win32_affinity_bits_round_trip_and_invalid_flag_rejection() {
 }
 
 #[test]
-fn macos_sharing_type_round_trip_and_mismatch_rejection() {
+fn macos_sharing_type_round_trip_and_symmetric_mismatch_rejection() {
     assert_eq!(MACOS_WINDOW_SHARING_NONE, 0);
     assert_eq!(MACOS_WINDOW_SHARING_READ_ONLY, 1);
     assert_eq!(MACOS_WINDOW_SHARING_READ_WRITE, 2);
@@ -163,10 +199,37 @@ fn macos_sharing_type_round_trip_and_mismatch_rejection() {
         SandboxError::DisplayCaptureProtectionFailed(_)
     ));
 
-    // ReadOnly and legacy ReadWrite map to Unprotected.
+    // Symmetric mismatch: requested protected mode (MonitorOnly / ExcludeFromCapture)
+    // but observed ReadOnly or ReadWrite MUST fail closed with DisplayCaptureProtectionFailed.
+    for raw in [
+        MACOS_WINDOW_SHARING_READ_ONLY,
+        MACOS_WINDOW_SHARING_READ_WRITE,
+    ] {
+        for mode in [
+            DisplayCaptureMode::MonitorOnly,
+            DisplayCaptureMode::ExcludeFromCapture,
+        ] {
+            let err = macos_sharing_type_raw_to_status(raw, Some(mode))
+                .expect_err("protected apply observing unprotected sharingType must fail closed");
+            assert!(matches!(
+                err,
+                SandboxError::DisplayCaptureProtectionFailed(_)
+            ));
+        }
+    }
+
+    // ReadOnly and legacy ReadWrite map to Unprotected on query (`None`) or `AllowCapture`.
     assert_eq!(
         macos_sharing_type_raw_to_status(MACOS_WINDOW_SHARING_READ_ONLY, None)
             .expect("ReadOnly maps to Unprotected"),
+        DisplayCaptureStatus::Unprotected
+    );
+    assert_eq!(
+        macos_sharing_type_raw_to_status(
+            MACOS_WINDOW_SHARING_READ_ONLY,
+            Some(DisplayCaptureMode::AllowCapture),
+        )
+        .expect("ReadOnly with AllowCapture maps to Unprotected"),
         DisplayCaptureStatus::Unprotected
     );
     assert_eq!(
@@ -189,13 +252,17 @@ fn macos_sharing_type_round_trip_and_mismatch_rejection() {
 #[test]
 fn mock_protector_apply_query_history_and_scripted_faults() {
     let mock = MockDisplayCaptureProtector::new_verified();
-    let win_handle = synthetic_win32_handle();
-    let mac_handle = synthetic_appkit_handle();
-    let xlib_handle = synthetic_xlib_handle();
+    let win_raw = synthetic_win32_handle();
+    let mac_raw = synthetic_appkit_handle();
+    let xlib_raw = synthetic_xlib_handle();
 
-    assert_eq!(raw_window_handle_kind(win_handle), "win32");
-    assert_eq!(raw_window_handle_kind(mac_handle), "appkit");
-    assert_eq!(raw_window_handle_kind(xlib_handle), "xlib");
+    assert_eq!(raw_window_handle_kind(win_raw), "win32");
+    assert_eq!(raw_window_handle_kind(mac_raw), "appkit");
+    assert_eq!(raw_window_handle_kind(xlib_raw), "xlib");
+
+    let win_handle = borrow_synthetic_handle_for_non_dereferencing_test(win_raw);
+    let mac_handle = borrow_synthetic_handle_for_non_dereferencing_test(mac_raw);
+    let xlib_handle = borrow_synthetic_handle_for_non_dereferencing_test(xlib_raw);
 
     // Before any apply, query reports Unprotected.
     assert_eq!(
@@ -216,7 +283,7 @@ fn mock_protector_apply_query_history_and_scripted_faults() {
     );
     assert_eq!(mock.query(win_handle).expect("post-apply query"), applied);
 
-    // One-shot scripted failure injection on apply & query.
+    // One-shot scripted failure injection on apply & query (including synthetic dispatch).
     mock.queue_apply_result(Err("simulated SetWindowDisplayAffinity failure".to_owned()));
     let apply_err = mock
         .apply(mac_handle, DisplayCaptureMode::ExcludeFromCapture)
@@ -231,7 +298,8 @@ fn mock_protector_apply_query_history_and_scripted_faults() {
         verified_readback: false,
     }));
     assert_eq!(
-        mock.query(mac_handle).expect("scripted unverified query"),
+        mock.query_synthetic("appkit")
+            .expect("scripted unverified query"),
         DisplayCaptureStatus::Protected {
             mode: DisplayCaptureMode::MonitorOnly,
             verified_readback: false,
@@ -298,18 +366,18 @@ fn mock_protector_apply_query_history_and_scripted_faults() {
     // Failing & unsupported constructors.
     let failing = MockDisplayCaptureProtector::new_failing("injected fault");
     assert!(matches!(
-        failing.apply(win_handle, DisplayCaptureMode::MonitorOnly),
+        failing.apply_synthetic("win32", DisplayCaptureMode::MonitorOnly),
         Err(SandboxError::DisplayCaptureProtectionFailed(_))
     ));
     assert!(matches!(
-        failing.query(win_handle),
+        failing.query_synthetic("win32"),
         Err(SandboxError::DisplayCaptureProtectionFailed(_))
     ));
 
     let unsupported = MockDisplayCaptureProtector::new_unsupported("linux");
     assert_eq!(
         unsupported
-            .apply(xlib_handle, DisplayCaptureMode::MonitorOnly)
+            .apply_synthetic("xlib", DisplayCaptureMode::MonitorOnly)
             .expect("unsupported apply"),
         DisplayCaptureStatus::UnsupportedOnPlatform {
             platform: "linux".to_owned(),
@@ -322,7 +390,7 @@ fn stub_protector_reports_unsupported_on_platform() {
     let stub = StubDisplayCaptureProtector::for_platform("linux");
     assert_eq!(stub.platform(), "linux");
 
-    let handle = synthetic_xlib_handle();
+    let handle = borrow_synthetic_handle_for_non_dereferencing_test(synthetic_xlib_handle());
     assert_eq!(
         stub.apply(handle, DisplayCaptureMode::MonitorOnly)
             .expect("stub apply"),
@@ -336,9 +404,44 @@ fn stub_protector_reports_unsupported_on_platform() {
             platform: "linux".to_owned(),
         }
     );
+    assert_eq!(
+        stub.apply_synthetic("xlib", DisplayCaptureMode::MonitorOnly)
+            .expect("stub synthetic apply"),
+        DisplayCaptureStatus::UnsupportedOnPlatform {
+            platform: "linux".to_owned(),
+        }
+    );
+    assert_eq!(
+        stub.query_synthetic("xlib").expect("stub synthetic query"),
+        DisplayCaptureStatus::UnsupportedOnPlatform {
+            platform: "linux".to_owned(),
+        }
+    );
 
     let default_stub = StubDisplayCaptureProtector::default();
     assert_eq!(default_stub.platform(), std::env::consts::OS);
+}
+
+#[test]
+fn native_protector_rejects_synthetic_targets_fail_closed() {
+    let native = NativeDisplayCaptureProtector;
+    for kind in ["win32", "appkit", "xlib", "wayland"] {
+        let apply_err = native
+            .apply_synthetic(kind, DisplayCaptureMode::MonitorOnly)
+            .expect_err("NativeDisplayCaptureProtector must reject synthetic apply fail-closed");
+        assert!(matches!(
+            apply_err,
+            SandboxError::DisplayCaptureProtectionFailed(ref msg) if msg.contains("synthetic")
+        ));
+
+        let query_err = native
+            .query_synthetic(kind)
+            .expect_err("NativeDisplayCaptureProtector must reject synthetic query fail-closed");
+        assert!(matches!(
+            query_err,
+            SandboxError::DisplayCaptureProtectionFailed(ref msg) if msg.contains("synthetic")
+        ));
+    }
 }
 
 #[test]
@@ -381,12 +484,16 @@ fn display_capture_status_and_mode_serde_round_trip() {
 #[test]
 fn native_protector_handles_synthetic_and_mismatched_handles_per_platform() {
     let native = NativeDisplayCaptureProtector;
-    let win_handle = synthetic_win32_handle();
-    let xlib_handle = synthetic_xlib_handle();
+    let win_raw = synthetic_win32_handle();
+    let xlib_raw = synthetic_xlib_handle();
 
     #[cfg(target_os = "windows")]
     {
-        let mac_handle = synthetic_appkit_handle();
+        let mac_raw = synthetic_appkit_handle();
+        let win_handle = borrow_synthetic_handle_for_non_dereferencing_test(win_raw);
+        let mac_handle = borrow_synthetic_handle_for_non_dereferencing_test(mac_raw);
+        let xlib_handle = borrow_synthetic_handle_for_non_dereferencing_test(xlib_raw);
+
         // Mismatched handles must fail closed before calling Win32 APIs.
         let appkit_err = native
             .apply(mac_handle, DisplayCaptureMode::MonitorOnly)
@@ -403,12 +510,26 @@ fn native_protector_handles_synthetic_and_mismatched_handles_per_platform() {
             SandboxError::DisplayCaptureProtectionFailed(msg) if msg.contains("Win32")
         ));
 
+        let xlib_raw_err =
+            query_raw_for_test(xlib_raw).expect_err("raw Xlib handle must be rejected on Windows");
+        assert!(matches!(
+            xlib_raw_err,
+            SandboxError::DisplayCaptureProtectionFailed(msg) if msg.contains("Win32")
+        ));
+
         // Synthetic invalid HWND(1) fails closed with a Win32 error from user32.
         let invalid_apply =
             apply_display_capture_protection(win_handle, DisplayCaptureMode::MonitorOnly)
                 .expect_err("synthetic HWND(1) must fail SetWindowDisplayAffinity");
         assert!(matches!(
             invalid_apply,
+            SandboxError::DisplayCaptureProtectionFailed(_)
+        ));
+
+        let invalid_raw_apply = apply_raw_for_test(win_raw, DisplayCaptureMode::MonitorOnly)
+            .expect_err("raw synthetic HWND(1) must fail SetWindowDisplayAffinity");
+        assert!(matches!(
+            invalid_raw_apply,
             SandboxError::DisplayCaptureProtectionFailed(_)
         ));
 
@@ -423,12 +544,23 @@ fn native_protector_handles_synthetic_and_mismatched_handles_per_platform() {
 
     #[cfg(target_os = "macos")]
     {
+        let win_handle = borrow_synthetic_handle_for_non_dereferencing_test(win_raw);
+        let xlib_handle = borrow_synthetic_handle_for_non_dereferencing_test(xlib_raw);
+
         // Mismatched handles must fail closed before touching AppKit.
         let win_err = native
             .apply(win_handle, DisplayCaptureMode::MonitorOnly)
             .expect_err("Win32 handle must be rejected on macOS");
         assert!(matches!(
             win_err,
+            SandboxError::DisplayCaptureProtectionFailed(msg) if msg.contains("AppKit")
+        ));
+
+        let win_free_err =
+            apply_display_capture_protection(win_handle, DisplayCaptureMode::MonitorOnly)
+                .expect_err("Win32 handle must be rejected on macOS free fn");
+        assert!(matches!(
+            win_free_err,
             SandboxError::DisplayCaptureProtectionFailed(msg) if msg.contains("AppKit")
         ));
 
@@ -443,10 +575,9 @@ fn native_protector_handles_synthetic_and_mismatched_handles_per_platform() {
         // attempting to retain the raw `NSView` pointer. Construct the handle inside
         // the worker thread because `RawWindowHandle` is intentionally `!Send`.
         let thread_result = std::thread::spawn(|| {
-            let mac_handle = synthetic_appkit_handle();
-            let apply_res =
-                apply_display_capture_protection(mac_handle, DisplayCaptureMode::MonitorOnly);
-            let query_res = query_display_capture_protection(mac_handle);
+            let mac_raw = synthetic_appkit_handle();
+            let apply_res = apply_raw_for_test(mac_raw, DisplayCaptureMode::MonitorOnly);
+            let query_res = query_raw_for_test(mac_raw);
             (apply_res, query_res)
         })
         .join()
@@ -464,26 +595,32 @@ fn native_protector_handles_synthetic_and_mismatched_handles_per_platform() {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let mac_handle = synthetic_appkit_handle();
+        let mac_raw = synthetic_appkit_handle();
         let expected = DisplayCaptureStatus::UnsupportedOnPlatform {
             platform: std::env::consts::OS.to_owned(),
         };
-        for handle in [win_handle, mac_handle, xlib_handle] {
+        for raw in [win_raw, mac_raw, xlib_raw] {
+            let borrowed = borrow_synthetic_handle_for_non_dereferencing_test(raw);
             assert_eq!(
                 native
-                    .apply(handle, DisplayCaptureMode::MonitorOnly)
+                    .apply(borrowed, DisplayCaptureMode::MonitorOnly)
                     .expect("stub apply"),
                 expected
             );
             assert_eq!(
-                apply_display_capture_protection(handle, DisplayCaptureMode::ExcludeFromCapture)
+                apply_display_capture_protection(borrowed, DisplayCaptureMode::ExcludeFromCapture)
                     .expect("free fn apply"),
                 expected
             );
             assert_eq!(
-                query_display_capture_protection(handle).expect("free fn query"),
+                query_display_capture_protection(borrowed).expect("free fn query"),
                 expected
             );
+            assert_eq!(
+                apply_raw_for_test(raw, DisplayCaptureMode::MonitorOnly).expect("raw apply"),
+                expected
+            );
+            assert_eq!(query_raw_for_test(raw).expect("raw query"), expected);
         }
     }
 }
@@ -509,11 +646,10 @@ fn windows_live_set_window_display_affinity_and_capture_verification() {
             .parse()
             .expect("VEIL_TEST_HWND must be a signed integer");
         let nz = NonZeroIsize::new(parsed).expect("VEIL_TEST_HWND must be non-zero");
-        let handle = RawWindowHandle::Win32(Win32WindowHandle::new(nz));
+        let raw_handle = RawWindowHandle::Win32(Win32WindowHandle::new(nz));
 
-        let monitor_status =
-            apply_display_capture_protection(handle, DisplayCaptureMode::MonitorOnly)
-                .expect("SetWindowDisplayAffinity(WDA_MONITOR) must succeed on live HWND");
+        let monitor_status = apply_raw_for_test(raw_handle, DisplayCaptureMode::MonitorOnly)
+            .expect("SetWindowDisplayAffinity(WDA_MONITOR) must succeed on live HWND");
         assert_eq!(
             monitor_status,
             DisplayCaptureStatus::Protected {
@@ -522,13 +658,12 @@ fn windows_live_set_window_display_affinity_and_capture_verification() {
             }
         );
         assert_eq!(
-            query_display_capture_protection(handle).expect("GetWindowDisplayAffinity readback"),
+            query_raw_for_test(raw_handle).expect("GetWindowDisplayAffinity readback"),
             monitor_status
         );
 
-        let exclude_status =
-            apply_display_capture_protection(handle, DisplayCaptureMode::ExcludeFromCapture)
-                .expect("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) must succeed");
+        let exclude_status = apply_raw_for_test(raw_handle, DisplayCaptureMode::ExcludeFromCapture)
+            .expect("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) must succeed");
         assert_eq!(
             exclude_status,
             DisplayCaptureStatus::Protected {
