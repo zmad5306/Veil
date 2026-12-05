@@ -320,6 +320,7 @@ impl WatermarkState {
 
         let Some(server_time_utc) = profile.server_time_utc else {
             if post_doc_summary.watermark_required {
+                self.purge();
                 return Err(DesktopError::SecurityPolicyViolation(
                     "server did not provide authoritative server_time_utc for required watermark"
                         .to_owned(),

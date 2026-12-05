@@ -35,12 +35,20 @@ const DIAGONAL_RADIANS = (-30 * Math.PI) / 180;
 const FALLBACK_IP_LABEL = "ip-unavailable";
 
 const FORBIDDEN_TAMPER_ATTRS = ["style", "hidden", "inert"] as const;
+const DEFAULT_FAIL_CLOSED_TITLE =
+  "Document Viewport Locked — Watermark Integrity Enforcement";
+
+export interface AttachWatermarkOptions {
+  initialFailClosedReason?: string;
+  initialFailClosedTitle?: string;
+}
 
 export interface WatermarkController {
   updateSpec(spec: WatermarkSpecDto): void;
   refresh(): void;
   verifyIntegrity(): boolean;
   isFailClosed(): boolean;
+  getFailClosedReason(): string | null;
   destroy(): void;
 }
 
@@ -117,14 +125,17 @@ export function buildWatermarkLines(
   return [line1, line2];
 }
 
-function createFailClosedBanner(reason: string): HTMLDivElement {
+function createFailClosedBanner(
+  reason: string,
+  titleText = DEFAULT_FAIL_CLOSED_TITLE,
+): HTMLDivElement {
   const banner = document.createElement("div");
   banner.className = CLASS_FAIL_CLOSED_BANNER;
   banner.setAttribute("role", "alert");
 
   const title = document.createElement("p");
   title.className = CLASS_FAIL_CLOSED_TITLE;
-  title.textContent = "Document Viewport Locked — Watermark Integrity Enforcement";
+  title.textContent = titleText;
 
   const detail = document.createElement("p");
   detail.className = CLASS_FAIL_CLOSED_DETAIL;
@@ -246,6 +257,62 @@ function checkComputedStylesIntact(
     if (webkitMaskImage !== "" && webkitMaskImage !== "none") {
       return false;
     }
+
+    const clip = readCssProperty(cs, "clip", "clip");
+    if (clip !== "" && clip !== "auto") {
+      return false;
+    }
+
+    const rotate = readCssProperty(cs, "rotate", "rotate");
+    if (
+      rotate !== "" &&
+      rotate !== "none" &&
+      rotate !== "0deg" &&
+      rotate !== "0rad" &&
+      rotate !== "0turn"
+    ) {
+      return false;
+    }
+
+    const backfaceVisibility = readCssProperty(
+      cs,
+      "backfaceVisibility",
+      "backface-visibility",
+    );
+    if (backfaceVisibility === "hidden") {
+      return false;
+    }
+
+    for (const [camel, kebab] of [
+      ["paddingTop", "padding-top"],
+      ["paddingRight", "padding-right"],
+      ["paddingBottom", "padding-bottom"],
+      ["paddingLeft", "padding-left"],
+      ["borderTopWidth", "border-top-width"],
+      ["borderRightWidth", "border-right-width"],
+      ["borderBottomWidth", "border-bottom-width"],
+      ["borderLeftWidth", "border-left-width"],
+    ] as const) {
+      const boxVal = readCssProperty(cs, camel, kebab);
+      if (boxVal !== "" && boxVal !== "0px") {
+        return false;
+      }
+    }
+  }
+
+  const objectFit = readCssProperty(canvasStyle, "objectFit", "object-fit");
+  if (objectFit !== "" && objectFit !== "fill") {
+    return false;
+  }
+
+  const objectPosition = readCssProperty(canvasStyle, "objectPosition", "object-position");
+  if (
+    objectPosition !== "" &&
+    objectPosition !== "50% 50%" &&
+    objectPosition !== "0% 0%" &&
+    objectPosition !== "0px 0px"
+  ) {
+    return false;
   }
 
   if (layerStyle.position !== "" && layerStyle.position !== "absolute") {
@@ -289,12 +356,15 @@ function clearAndZeroCanvas(canvas: HTMLCanvasElement): void {
 export function attachWatermarkOverlay(
   viewportEl: HTMLElement,
   initialSpec: WatermarkSpecDto,
+  options?: AttachWatermarkOptions,
 ): WatermarkController {
   let currentSpec: WatermarkSpecDto = { ...initialSpec };
   let anchorPerfNow = performance.now();
   let destroyed = false;
   let failClosed = false;
   let failClosedReason = "";
+  const failClosedTitle =
+    options?.initialFailClosedTitle?.trim() || DEFAULT_FAIL_CLOSED_TITLE;
   let selfMutating = false;
   const tamperTimestamps: number[] = [];
 
@@ -324,10 +394,10 @@ export function attachWatermarkOverlay(
   }
 
   function currentDimensions(): { width: number; height: number } {
-    const rect = viewportEl.getBoundingClientRect();
-    const width = Math.max(viewportEl.clientWidth, Math.round(rect.width));
-    const height = Math.max(viewportEl.clientHeight, Math.round(rect.height));
-    return { width, height };
+    return {
+      width: viewportEl.clientWidth,
+      height: viewportEl.clientHeight,
+    };
   }
 
   function getSpecViolation(spec: WatermarkSpecDto, nowUtcMs: number): string | null {
@@ -338,6 +408,9 @@ export function attachWatermarkOverlay(
       return "Mandatory watermark specification has an invalid server UTC baseline. Document display blocked fail-closed.";
     }
     const claimExpiresMs = Date.parse(spec.claim_expires_at);
+    if (spec.watermark_required && !Number.isFinite(claimExpiresMs)) {
+      return "Mandatory watermark specification has a malformed capability claim expiration. Document display blocked fail-closed.";
+    }
     if (Number.isFinite(nowUtcMs) && Number.isFinite(claimExpiresMs) && nowUtcMs >= claimExpiresMs) {
       return "Document capability claim has expired — reopen document to re-verify access.";
     }
@@ -472,7 +545,8 @@ export function attachWatermarkOverlay(
     }
     if (
       failClosedBannerEl.className !== CLASS_FAIL_CLOSED_BANNER ||
-      failClosedBannerEl.getAttribute("role") !== "alert"
+      failClosedBannerEl.getAttribute("role") !== "alert" ||
+      failClosedBannerEl.children.length !== 2
     ) {
       return false;
     }
@@ -494,10 +568,14 @@ export function attachWatermarkOverlay(
       if (layerEl.parentElement === viewportEl) {
         viewportEl.removeChild(layerEl);
       }
-      if (!failClosedBannerEl) {
+      if (!failClosedBannerEl || failClosedBannerEl.children.length !== 2) {
+        if (failClosedBannerEl && failClosedBannerEl.parentElement === viewportEl) {
+          viewportEl.removeChild(failClosedBannerEl);
+        }
         failClosedBannerEl = createFailClosedBanner(
           failClosedReason ||
             "Persistent watermark overlay tampering detected. Document rendering has been blocked fail-closed.",
+          failClosedTitle,
         );
       }
       stripForbiddenTamperAttributes(failClosedBannerEl);
@@ -531,7 +609,7 @@ export function attachWatermarkOverlay(
     ensureFailClosedBanner();
   }
 
-  function checkIntegrityInternal(): boolean {
+  function checkDomStyleAndGeometryIntact(): boolean {
     if (destroyed) {
       return false;
     }
@@ -573,16 +651,23 @@ export function attachWatermarkOverlay(
     }
 
     if (viewportEl.isConnected) {
+      // `position: absolute; inset: 0;` anchors the overlay to viewportEl's padding box.
       const vpRect = viewportEl.getBoundingClientRect();
-      if (vpRect.width > 0 && vpRect.height > 0) {
+      const padLeft = vpRect.left + viewportEl.clientLeft;
+      const padTop = vpRect.top + viewportEl.clientTop;
+      const padWidth = viewportEl.clientWidth;
+      const padHeight = viewportEl.clientHeight;
+      if (padWidth > 0 && padHeight > 0) {
         const layerRect = layerEl.getBoundingClientRect();
         const canvasRect = canvasEl.getBoundingClientRect();
         for (const rect of [layerRect, canvasRect]) {
           if (
-            Math.abs(rect.left - vpRect.left) > 2 ||
-            Math.abs(rect.top - vpRect.top) > 2 ||
-            rect.width < vpRect.width * 0.9 - 2 ||
-            rect.height < vpRect.height * 0.9 - 2
+            Math.abs(rect.left - padLeft) > 2 ||
+            Math.abs(rect.top - padTop) > 2 ||
+            rect.width < padWidth * 0.9 - 2 ||
+            rect.width > padWidth + 2 ||
+            rect.height < padHeight * 0.9 - 2 ||
+            rect.height > padHeight + 2
           ) {
             return false;
           }
@@ -590,6 +675,10 @@ export function attachWatermarkOverlay(
       }
     }
 
+    return true;
+  }
+
+  function checkCanvasBackingStoreIntact(): boolean {
     const { width: cssWidth, height: cssHeight } = currentDimensions();
     if (cssWidth > 0 && cssHeight > 0) {
       if (
@@ -601,6 +690,10 @@ export function attachWatermarkOverlay(
     }
 
     return true;
+  }
+
+  function checkIntegrityInternal(): boolean {
+    return checkDomStyleAndGeometryIntact() && checkCanvasBackingStoreIntact();
   }
 
   function restoreOverlay(): boolean {
@@ -682,9 +775,12 @@ export function attachWatermarkOverlay(
     }
   }
 
-  // Initial mount: fail closed immediately if policy requires a verified watermark,
-  // server UTC baseline is non-finite, or the capability claim has already expired.
-  if (enforceSpecValidityOrFailClosed()) {
+  // Initial mount: immediately engage fail-closed guard if requested, or validate spec
+  // (mandatory server verification, finite UTC baseline, and valid/unexpired claim).
+  const initialFailClosedReason = options?.initialFailClosedReason?.trim();
+  if (initialFailClosedReason) {
+    enterFailClosed(initialFailClosedReason);
+  } else if (enforceSpecValidityOrFailClosed()) {
     const mounted = restoreOverlay();
     if (!mounted && !failClosed) {
       enterFailClosed(
@@ -719,6 +815,33 @@ export function attachWatermarkOverlay(
     );
     if (overlayChildListTamper) {
       handleTamper("overlay_childlist_tamper");
+      return;
+    }
+
+    const onlyViewportClassMutations =
+      records.length > 0 &&
+      records.every(
+        (record) =>
+          record.type === "attributes" &&
+          record.target === viewportEl &&
+          record.attributeName === "class",
+      );
+
+    if (
+      onlyViewportClassMutations &&
+      viewportEl.classList.contains(CLASS_HOST) &&
+      !hasForbiddenTamperAttributes(viewportEl) &&
+      checkDomStyleAndGeometryIntact() &&
+      !checkCanvasBackingStoreIntact()
+    ) {
+      // A legitimate class-driven layout resize on viewportEl fired MutationObserver
+      // before ResizeObserver could resize the canvas backing store. Sync first.
+      withSelfMutation(() => {
+        drawWatermark();
+      });
+      if (!failClosed && !checkIntegrityInternal()) {
+        handleTamper("dom_mutation");
+      }
       return;
     }
 
@@ -782,6 +905,12 @@ export function attachWatermarkOverlay(
       if (destroyed) {
         return;
       }
+      if (failClosed) {
+        if (!isFailClosedStateIntact()) {
+          ensureFailClosedBanner();
+        }
+        return;
+      }
       currentSpec = { ...nextSpec };
       anchorPerfNow = performance.now();
       if (!enforceSpecValidityOrFailClosed()) {
@@ -834,6 +963,10 @@ export function attachWatermarkOverlay(
       return failClosed;
     },
 
+    getFailClosedReason(): string | null {
+      return failClosed ? failClosedReason : null;
+    },
+
     destroy(): void {
       if (destroyed) {
         return;
@@ -859,4 +992,40 @@ export function attachWatermarkOverlay(
       });
     },
   };
+}
+
+/**
+ * Mounts an actively guarded fail-closed overlay controller onto `viewportEl`
+ * when no verified `WatermarkSpecDto` is available yet (or a tamper lock must
+ * survive incidental UI re-renders), ensuring `MutationObserver` and periodic
+ * checks continuously defend `.veil-watermark-tamper-locked` and its banner.
+ */
+export function attachFailClosedGuard(
+  viewportEl: HTMLElement,
+  reason: string,
+  title?: string,
+): WatermarkController {
+  const placeholderSpec: WatermarkSpecDto = {
+    document_session_id: "",
+    workspace_id: "",
+    resource_id: "",
+    claim_id: "",
+    access_mode: "view_only",
+    watermark_required: true,
+    user_id: "",
+    username: "",
+    session_id: "",
+    client_ip: FALLBACK_IP_LABEL,
+    server_time_utc: "",
+    server_time_utc_ms: Number.NaN,
+    opened_at: "",
+    claim_expires_at: "",
+    server_verified: false,
+  };
+  return attachWatermarkOverlay(viewportEl, placeholderSpec, {
+    initialFailClosedReason:
+      reason.trim() ||
+      "Document display has been blocked fail-closed pending watermark integrity verification.",
+    initialFailClosedTitle: title,
+  });
 }
