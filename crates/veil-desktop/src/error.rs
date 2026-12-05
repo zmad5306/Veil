@@ -80,6 +80,10 @@ pub enum DesktopError {
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
 
+    /// Optimistic concurrency conflict while committing an encrypted blob or workspace manifest.
+    #[error("storage conflict: {0}")]
+    Conflict(String),
+
     /// Core domain identifier or configuration validation failure.
     #[error("validation error: {0}")]
     Core(#[from] CoreError),
@@ -134,6 +138,15 @@ pub struct IpcErrorDto {
 }
 
 impl DesktopError {
+    /// Returns `true` if this error represents an optimistic concurrency storage conflict.
+    #[must_use]
+    pub const fn is_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Conflict(_) | Self::Storage(StorageError::Conflict { .. })
+        )
+    }
+
     /// Returns a stable machine-readable error code for IPC consumers.
     #[must_use]
     pub fn ipc_code(&self) -> &str {
@@ -151,6 +164,7 @@ impl DesktopError {
             Self::Io(_) => "io_error",
             Self::Serialization(_) => "serialization_error",
             Self::Crypto(_) => "crypto_error",
+            Self::Conflict(_) | Self::Storage(StorageError::Conflict { .. }) => "storage_conflict",
             Self::Storage(_) => "storage_error",
             Self::Core(_) => "validation_error",
             Self::Runtime(_) => "runtime_error",

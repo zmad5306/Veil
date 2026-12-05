@@ -1,0 +1,125 @@
+/* Embedded Editor Atomic Save / Key Rotation / Close Controls (#37, #38)
+ * Imported in main.ts so Vite bundles into single CSS
+ * with zero inline style attributes (strict `style-src 'self'` CSP).
+ */
+
+.editor-save-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.editor-save-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.editor-save-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.editor-save-pill-dirty {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.editor-save-pill-clean {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.editor-save-pill-rotated {
+  border-color: #6366f1;
+  color: #a5b4fc;
+}
+
+.editor-save-passphrase-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 220px;
+  min-width: 190px;
+}
+
+.editor-save-passphrase-label {
+  font-size: 0.76rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.editor-save-passphrase-input {
+  flex: 1 1 auto;
+  min-width: 140px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 0.8rem;
+}
+
+.editor-save-passphrase-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.editor-save-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.editor-save-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.76rem;
+  color: var(--muted);
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid #1f2937;
+}
+
+.editor-save-banner {
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  border: 1px solid var(--border);
+}
+
+.editor-save-banner-notice {
+  background: #0f293a;
+  border-color: var(--accent-strong);
+  color: #e0f2fe;
+}
+
+.editor-save-banner-conflict {
+  background: #3a2608;
+  border-color: var(--warn);
+  color: #fef3c7;
+}
+
+.editor-save-banner-error {
+  background: #3b1116;
+  border-color: var(--danger);
+  color: #fee2e2;
+}

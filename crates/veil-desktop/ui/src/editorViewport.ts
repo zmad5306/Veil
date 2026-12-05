@@ -25,9 +25,39 @@ import {
   attachWatermarkOverlay,
   type WatermarkController,
 } from "./watermarkOverlay.ts";
+import {
+  editorIoCloseDocument,
+  editorIoOpenDocument,
+  isEditorSaveBusy,
+  renderEditorSaveControlsBar,
+  syncSaveControlsDocument,
+  wipeEditorSaveControlsState,
+  type EditorIoCloseRequest,
+  type EditorIoCloseResponseDto,
+  type EditorIoOpenRequest,
+  type EditorIoOpenResponseDto,
+  type EditorSaveControlsIpcDeps,
+  type EditorSaveDocumentResponseDto,
+} from "./editorSaveControls.ts";
+
+export interface EditorViewportSaveOptions {
+  expectedSessionId?: string;
+  onDocumentSaved?: (response: EditorSaveDocumentResponseDto) => void;
+  onDocumentClosed?: (
+    documentSessionId: string,
+    response?: EditorIoCloseResponseDto,
+  ) => void;
+  saveIpc?: Partial<EditorSaveControlsIpcDeps>;
+}
 
 export interface EditorViewportIpcDeps {
   editorOpenSession: (request: EditorOpenSessionRequest) => Promise<EditorBufferDto>;
+  editorIoOpenDocument: (
+    request: EditorIoOpenRequest,
+  ) => Promise<EditorIoOpenResponseDto>;
+  editorIoCloseDocument: (
+    request: EditorIoCloseRequest,
+  ) => Promise<EditorIoCloseResponseDto>;
   editorHealth: () => Promise<EditorHealthDto>;
   editorApplyEdit: (request: EditorApplyEditRequest) => Promise<EditorBufferDto>;
   editorCloseSession: (
@@ -40,6 +70,8 @@ export interface EditorViewportIpcDeps {
 
 const DEFAULT_EDITOR_IPC: EditorViewportIpcDeps = {
   editorOpenSession,
+  editorIoOpenDocument,
+  editorIoCloseDocument,
   editorHealth,
   editorApplyEdit,
   editorCloseSession,
@@ -209,6 +241,7 @@ function handleRuntimeEditorWatermarkFailClosed(
   }
   // Immediately overwrite all live input/textarea controls and strip plaintext DOM nodes
   // while leaving any active fail-closed banner mounted over `.editor-viewport-surface`.
+  wipeEditorSaveControlsState();
   scrubEditorSurfacePreservingFailClosedBanner();
   if (!wasAlreadyLocked) {
     editorState.onWatermarkFailClosed?.(documentSessionId, reason);
@@ -292,6 +325,7 @@ function formatHealthLabel(health: EditorHealthDto["health"]): string {
  */
 export function wipeEditorViewportForPurge(reason?: string): void {
   purgeGeneration += 1;
+  wipeEditorSaveControlsState();
   destroyEditorViewportWatermark(true);
   wipeTrackedDomControls();
   editorState.activeBuffer = null;
@@ -421,6 +455,7 @@ export function syncEditorWatermarkError(
   editorState.activeBuffer = null;
   editorState.error = errorMessage;
   destroyEditorViewportWatermark(false);
+  wipeEditorSaveControlsState();
   scrubEditorSurfacePreservingFailClosedBanner();
 }
 
@@ -580,6 +615,7 @@ export async function openInEmbeddedEditor(
     ...options?.ipc,
   };
 
+  wipeEditorSaveControlsState();
   destroyEditorViewportWatermark(true);
   wipeTrackedDomControls();
   editorState.activeBuffer = null;
@@ -689,6 +725,7 @@ export async function openInEmbeddedEditor(
     editorState.watermarkBlockedDocId = null;
     editorState.hasOpenRustEditorSession = true;
     editorState.activeBuffer = buffer;
+    syncSaveControlsDocument(buffer.document_session_id);
     editorState.health = buffer.runtime;
     editorState.activeSheetIndex = 0;
     editorState.activeSlideIndex = 0;
@@ -707,6 +744,146 @@ export async function openInEmbeddedEditor(
       generation === purgeGeneration &&
       editorState.pendingOpenDocumentId === documentSessionId
     ) {
+      editorState.pendingOpenDocumentId = null;
+      editorState.busy = false;
+      onRender();
+    }
+  }
+}
+
+/**
+ * Opens an editable document directly through Rust `#37` `editor_io_open_document`
+ * (authenticated in-memory duplex pipe with deterministic previous-session purge on
+ * document switch), then fetches and verifies `#44`'s server-anchored `WatermarkSpecDto`
+ * fail-closed BEFORE rendering any plaintext buffer into the WebView DOM.
+ */
+export async function openEditableDocumentViaMemoryPipe(
+  request: EditorIoOpenRequest,
+  onRender: () => void,
+  options?: OpenInEmbeddedEditorOptions,
+): Promise<EditorIoOpenResponseDto | null> {
+  purgeGeneration += 1;
+  const generation = purgeGeneration;
+  const ipc: EditorViewportIpcDeps = {
+    ...DEFAULT_EDITOR_IPC,
+    ...options?.ipc,
+  };
+
+  // Synchronously scrub any previous document's plaintext, controls, and watermark on switch.
+  wipeEditorSaveControlsState();
+  destroyEditorViewportWatermark(true);
+  wipeTrackedDomControls();
+  editorState.activeBuffer = null;
+  editorState.pendingOpenDocumentId = null;
+  editorState.hasOpenRustEditorSession = false;
+  editorState.ipc = ipc;
+  editorState.watermarkRequired = options?.watermarkRequired ?? true;
+  editorState.onWatermarkFailClosed = options?.onWatermarkFailClosed ?? null;
+  editorState.error = null;
+  editorState.notice = null;
+  editorState.busy = true;
+  onRender();
+
+  try {
+    const opened = await ipc.editorIoOpenDocument({
+      ...request,
+      close_previous_editor_sessions:
+        request.close_previous_editor_sessions ?? true,
+    });
+    if (generation !== purgeGeneration) {
+      return null;
+    }
+
+    const docId = opened.document.document_session_id;
+    editorState.pendingOpenDocumentId = docId;
+    editorState.hasOpenRustEditorSession = true;
+    editorState.watermarkRequired = opened.document.watermark_required;
+
+    if (opened.buffer.document_session_id !== docId) {
+      const mismatchReason =
+        "Editor I/O buffer document_session_id mismatch. Editor viewport blocked fail-closed.";
+      editorState.watermarkSpec = null;
+      editorState.watermarkError = mismatchReason;
+      editorState.watermarkBlockedDocId = docId;
+      editorState.error = mismatchReason;
+      options?.onWatermarkError?.(docId, mismatchReason);
+      return opened;
+    }
+
+    // Fetch and verify server-anchored #44 watermark specification BEFORE exposing
+    // plaintext into `editorState.activeBuffer` or the DOM.
+    let spec: WatermarkSpecDto;
+    try {
+      spec = await ipc.getDocumentWatermarkSpec({
+        document_session_id: docId,
+        force_refresh: false,
+      });
+    } catch (wmErr) {
+      if (
+        generation !== purgeGeneration ||
+        editorState.pendingOpenDocumentId !== docId
+      ) {
+        return null;
+      }
+      const message = formatIpcError(wmErr);
+      editorState.watermarkSpec = null;
+      editorState.watermarkError = message;
+      editorState.watermarkBlockedDocId = docId;
+      editorState.error = `Watermark verification failed (fail-closed): ${message}`;
+      options?.onWatermarkError?.(docId, message);
+      return opened;
+    }
+
+    if (
+      generation !== purgeGeneration ||
+      editorState.pendingOpenDocumentId !== docId
+    ) {
+      return null;
+    }
+
+    if (spec.document_session_id !== docId) {
+      const mismatchReason =
+        "Watermark specification document_session_id mismatch. Editor viewport blocked fail-closed.";
+      editorState.watermarkSpec = null;
+      editorState.watermarkError = mismatchReason;
+      editorState.watermarkBlockedDocId = docId;
+      editorState.error = mismatchReason;
+      options?.onWatermarkError?.(docId, mismatchReason);
+      return opened;
+    }
+
+    const specViolation = validateWatermarkSpecForEditor(spec, docId);
+    if (specViolation) {
+      editorState.watermarkSpec = spec;
+      editorState.watermarkRequired = spec.watermark_required;
+      editorState.watermarkTamperLocked = true;
+      editorState.watermarkTamperReason = specViolation;
+      editorState.watermarkBlockedDocId = docId;
+      editorState.error = specViolation;
+      options?.onWatermarkFailClosed?.(docId, specViolation);
+      return opened;
+    }
+
+    editorState.watermarkSpec = spec;
+    editorState.watermarkRequired = spec.watermark_required;
+    editorState.watermarkError = null;
+    editorState.watermarkBlockedDocId = null;
+    editorState.activeBuffer = opened.buffer;
+    syncSaveControlsDocument(opened.buffer.document_session_id);
+    editorState.health = opened.buffer.runtime;
+    editorState.activeSheetIndex = 0;
+    editorState.activeSlideIndex = 0;
+    editorState.notice = `Loaded "${opened.buffer.original_filename}" (.${opened.buffer.format.toUpperCase()}) via in-memory pipe (${opened.transport_kind}, ${opened.bytes_streamed} B).`;
+    options?.onWatermarkSpecLoaded?.(spec);
+    return opened;
+  } catch (err) {
+    if (generation !== purgeGeneration) {
+      return null;
+    }
+    editorState.error = formatIpcError(err);
+    throw err;
+  } finally {
+    if (generation === purgeGeneration) {
       editorState.pendingOpenDocumentId = null;
       editorState.busy = false;
       onRender();
@@ -1143,13 +1320,14 @@ function renderPptxSurface(
 export function renderEditorViewportCard(
   parentBusy: boolean,
   onRender: () => void,
+  saveOptions?: EditorViewportSaveOptions,
 ): HTMLElement {
   // Deterministically tear down any active watermark controller and scrub previously
   // mounted DOM input/textarea values on every re-render.
   destroyEditorViewportWatermark(false);
   wipeTrackedDomControls();
 
-  const disabled = parentBusy || editorState.busy;
+  const disabled = parentBusy || editorState.busy || isEditorSaveBusy();
   const card = createEl("section", "card editor-card");
 
   const headerRow = createEl("div", "editor-header-row");
@@ -1309,6 +1487,41 @@ export function renderEditorViewportCard(
         "editor-meta-strip mono",
         `${buffer.virtual_path} · ${buffer.plaintext_bytes} B · sha256: ${buffer.plaintext_sha256.slice(0, 24)}… · Disk Persistence: Disabled`,
       ),
+    );
+    card.appendChild(
+      renderEditorSaveControlsBar(buffer, disabled, {
+        expectedSessionId: saveOptions?.expectedSessionId,
+        onRender,
+        ipc: saveOptions?.saveIpc,
+        onSaved: (res) => {
+          if (
+            editorState.activeBuffer &&
+            editorState.activeBuffer.document_session_id ===
+              res.document_session_id
+          ) {
+            editorState.activeBuffer = {
+              ...editorState.activeBuffer,
+              dirty: false,
+              modified_at: res.modified_at,
+              plaintext_bytes: res.plaintext_bytes,
+              plaintext_sha256: res.plaintext_sha256,
+            };
+          }
+          saveOptions?.onDocumentSaved?.(res);
+        },
+        onBeforeClose: () => {
+          wipeEditorViewportForPurge("editor_io_close");
+        },
+        onClosed: (docId, res) => {
+          if (
+            editorState.activeBuffer?.document_session_id === docId ||
+            editorState.watermarkBlockedDocId === docId
+          ) {
+            wipeEditorViewportForPurge("editor_io_close");
+          }
+          saveOptions?.onDocumentClosed?.(docId, res);
+        },
+      }),
     );
   }
 

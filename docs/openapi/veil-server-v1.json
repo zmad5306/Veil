@@ -340,7 +340,11 @@
             "type": "array",
             "items": { "$ref": "#/components/schemas/WrappedKeyEnvelopeResponse" }
           },
-          "capability_claim": { "$ref": "#/components/schemas/SignedCapabilityClaim" }
+          "capability_claim": { "$ref": "#/components/schemas/SignedCapabilityClaim" },
+          "active_recipient_user_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
         }
       },
       "ShareResourceEnvelopesRequest": {

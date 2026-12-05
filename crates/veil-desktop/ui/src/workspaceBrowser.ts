@@ -198,6 +198,10 @@ export interface WorkspaceBrowserHostCallbacks {
     resourceId: string,
     deviceId: string | undefined,
     passphrase: string,
+    hint?: {
+      effectivePermission: EffectivePermission;
+      filename: string;
+    },
   ) => Promise<void>;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
   requestRender: () => void;
@@ -1020,6 +1024,10 @@ export class WorkspaceBrowserController {
           resourceId,
           deviceId || undefined,
           pass,
+          {
+            effectivePermission: node.effective_permission,
+            filename: node.name,
+          },
         );
       });
       actions.appendChild(openBtn);

@@ -185,6 +185,112 @@ fn validate_ipc_channel_name(name: &str) -> Result<(), DesktopError> {
     Ok(())
 }
 
+/// Explicit fail-closed persistence hardening policy disabling editor auto-save,
+/// backup files, lockfiles (`.~lock.*`), crash-recovery disk dumps, and recent-files
+/// disk persistence (Issue #37; HLR §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct EditorPersistenceHardening {
+    /// Disable editor auto-save / timed document snapshots to disk.
+    pub disable_autosave: bool,
+    /// Disable backup copy creation (`.bak` / `AlwaysCreateBackupCopy=false`).
+    pub disable_backups: bool,
+    /// Disable filesystem lockfiles (`.~lock.*` / `--nolockcheck`).
+    pub disable_lockfiles: bool,
+    /// Disable crash-recovery disk dumps (`--norestore` / `SAL_DISABLE_RECOVERY=1`).
+    pub disable_crash_recovery_dumps: bool,
+    /// Disable recent-files / MRU history persistence on disk (`PickListSize=0`).
+    pub disable_recent_files: bool,
+}
+
+impl EditorPersistenceHardening {
+    /// Returns the mandatory hardened configuration disabling every disk-persistence vector.
+    #[must_use]
+    pub const fn hardened() -> Self {
+        Self {
+            disable_autosave: true,
+            disable_backups: true,
+            disable_lockfiles: true,
+            disable_crash_recovery_dumps: true,
+            disable_recent_files: true,
+        }
+    }
+
+    /// Validates fail-closed that all five persistence-hardening controls are enabled.
+    pub fn validate(&self) -> Result<(), DesktopError> {
+        if !self.disable_autosave {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "editor persistence hardening requires `disable_autosave = true`".to_owned(),
+            ));
+        }
+        if !self.disable_backups {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "editor persistence hardening requires `disable_backups = true`".to_owned(),
+            ));
+        }
+        if !self.disable_lockfiles {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "editor persistence hardening requires `disable_lockfiles = true`".to_owned(),
+            ));
+        }
+        if !self.disable_crash_recovery_dumps {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "editor persistence hardening requires `disable_crash_recovery_dumps = true`"
+                    .to_owned(),
+            ));
+        }
+        if !self.disable_recent_files {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "editor persistence hardening requires `disable_recent_files = true`".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns explicit sanitized environment variables disabling disk persistence
+    /// for local headless editor worker subprocesses after `Command::env_clear()`.
+    #[must_use]
+    pub fn env_vars(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("VEIL_EDITOR_DISK_PERSISTENCE", "0"),
+            (
+                "VEIL_EDITOR_AUTOSAVE_DISABLED",
+                if self.disable_autosave { "1" } else { "0" },
+            ),
+            (
+                "VEIL_EDITOR_BACKUPS_DISABLED",
+                if self.disable_backups { "1" } else { "0" },
+            ),
+            (
+                "VEIL_EDITOR_LOCKFILES_DISABLED",
+                if self.disable_lockfiles { "1" } else { "0" },
+            ),
+            (
+                "VEIL_EDITOR_CRASH_RECOVERY_DISABLED",
+                if self.disable_crash_recovery_dumps {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
+            (
+                "VEIL_EDITOR_RECENT_FILES_DISABLED",
+                if self.disable_recent_files { "1" } else { "0" },
+            ),
+            ("SAL_DISABLE_RECOVERY", "1"),
+            ("OOO_DISABLE_RECOVERY", "1"),
+            ("SAL_ENABLE_FILE_LOCKING", "0"),
+            ("VEIL_EDITOR_EPHEMERAL_MEMORY_ONLY", "1"),
+        ]
+    }
+}
+
+impl Default for EditorPersistenceHardening {
+    fn default() -> Self {
+        Self::hardened()
+    }
+}
+
 /// Runtime supervision and security policy configuration for [`EditorRuntimeManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorRuntimeConfig {
@@ -198,6 +304,8 @@ pub struct EditorRuntimeConfig {
     pub max_document_bytes: usize,
     /// Must be `true`; disables editor auto-save, backups, lockfiles, and recent files.
     pub disable_disk_persistence: bool,
+    /// Explicit per-vector persistence hardening flags enforced fail-closed on all backends.
+    pub persistence_hardening: EditorPersistenceHardening,
 }
 
 impl Default for EditorRuntimeConfig {
@@ -208,6 +316,7 @@ impl Default for EditorRuntimeConfig {
             restart_backoff_ms: DEFAULT_RESTART_BACKOFF_MS,
             max_document_bytes: DEFAULT_MAX_EDITOR_DOCUMENT_BYTES,
             disable_disk_persistence: true,
+            persistence_hardening: EditorPersistenceHardening::hardened(),
         }
     }
 }
@@ -221,6 +330,7 @@ impl EditorRuntimeConfig {
                 "editor runtime requires `disable_disk_persistence = true`".to_owned(),
             ));
         }
+        self.persistence_hardening.validate()?;
         if self.max_document_bytes == 0 {
             return Err(DesktopError::InvalidInput(
                 "editor `max_document_bytes` must be greater than zero".to_owned(),
@@ -991,13 +1101,27 @@ impl LocalHeadlessEditorBackend {
         };
         vec![
             "--headless".to_owned(),
+            "--invisible".to_owned(),
             "--norestore".to_owned(),
             "--nolockcheck".to_owned(),
             "--nodefault".to_owned(),
             "--nofirststartwizard".to_owned(),
             "--nologo".to_owned(),
+            "-env:SAL_ENABLE_FILE_LOCKING=0".to_owned(),
+            "-env:SAL_DISABLE_RECOVERY=1".to_owned(),
             accept,
         ]
+    }
+
+    /// Validates `hardening` fail-closed and builds hardened `LibreOffice` CLI arguments
+    /// that disable auto-save, lockfiles, crash-recovery dumps, backups, and recent files.
+    pub fn build_libreoffice_hardening_args(
+        endpoint: &EditorBindEndpoint,
+        resolved_port: u16,
+        hardening: &EditorPersistenceHardening,
+    ) -> Result<Vec<String>, DesktopError> {
+        hardening.validate()?;
+        Ok(Self::build_libreoffice_args(endpoint, resolved_port))
     }
 }
 
@@ -1078,7 +1202,9 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
             // Strip all ambient environment variables (proxies, tokens, cloud creds).
             cmd.env_clear();
             cmd.env("VEIL_EDITOR_NETWORK_DISABLED", "1");
-            cmd.env("VEIL_EDITOR_DISK_PERSISTENCE", "0");
+            for (k, v) in config.persistence_hardening.env_vars() {
+                cmd.env(k, v);
+            }
             cmd.env("VEIL_EDITOR_ENDPOINT", &bound_endpoint);
             #[cfg(windows)]
             {
@@ -1087,10 +1213,12 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
                 }
             }
             if self.cfg.use_libreoffice_flags {
-                cmd.args(Self::build_libreoffice_args(
+                let lo_args = Self::build_libreoffice_hardening_args(
                     &config.bind.endpoint,
                     resolved_port,
-                ));
+                    &config.persistence_hardening,
+                )?;
+                cmd.args(lo_args);
             }
             if !self.cfg.extra_args.is_empty() {
                 cmd.args(&self.cfg.extra_args);
@@ -1253,6 +1381,7 @@ struct SimulatedBackendState {
     stop_count: u32,
     fail_next_starts: u32,
     last_stop_reason: Option<String>,
+    last_persistence_hardening: Option<EditorPersistenceHardening>,
     detail: String,
 }
 
@@ -1296,6 +1425,7 @@ impl SimulatedEditorBackend {
                 stop_count: 0,
                 fail_next_starts: 0,
                 last_stop_reason: None,
+                last_persistence_hardening: None,
                 detail: "simulated runtime initialized".to_owned(),
             }),
         }
@@ -1324,6 +1454,14 @@ impl SimulatedEditorBackend {
             running: guard.health == EditorRuntimeHealth::Healthy,
             last_stop_reason: guard.last_stop_reason.clone(),
         }
+    }
+
+    /// Returns the most recent validated [`EditorPersistenceHardening`] applied on `start()`.
+    #[must_use]
+    pub fn last_persistence_hardening(&self) -> Option<EditorPersistenceHardening> {
+        lock_unpoisoned(&self.state)
+            .last_persistence_hardening
+            .clone()
     }
 }
 
@@ -1364,6 +1502,7 @@ impl EditorRuntimeBackend for SimulatedEditorBackend {
         guard.bound_endpoint = Some(bound_endpoint.clone());
         guard.health = EditorRuntimeHealth::Healthy;
         guard.start_count = guard.start_count.saturating_add(1);
+        guard.last_persistence_hardening = Some(config.persistence_hardening.clone());
         guard.detail = format!("simulated editor active on {bound_endpoint} (network disabled)");
 
         Ok(EditorBackendStatus {
@@ -1460,6 +1599,9 @@ pub struct EditorHealthDto {
     pub external_network_disabled: bool,
     /// Always `true` — editor auto-save/backup/lockfile disk persistence is disabled.
     pub disk_persistence_disabled: bool,
+    /// Active per-vector persistence hardening flags enforced by the runtime.
+    #[serde(default)]
+    pub persistence_hardening: EditorPersistenceHardening,
     /// Number of automatic crash restarts performed since last start/teardown.
     pub restart_count: u32,
     /// Maximum automatic crash restarts permitted before failing closed.
@@ -2275,6 +2417,128 @@ impl EditorRuntimeManager {
         Ok(dto)
     }
 
+    /// Opens an editable document session from plaintext bytes delivered strictly through
+    /// an in-memory pipe (`#37`), enforcing `CapabilityAccessMode::Editable`, format allowlist,
+    /// `expected_session_id` continuity, and `teardown_epoch` checks before committing.
+    #[allow(clippy::too_many_lines)]
+    pub fn open_session_from_streamed_bytes(
+        self: &Arc<Self>,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        streamed_plaintext: Zeroizing<Vec<u8>>,
+    ) -> Result<EditorBufferDto, DesktopError> {
+        let start_epoch = lock_unpoisoned(&self.inner).teardown_epoch;
+
+        let (summary, owner_session_id, doc_registry, format) = state
+            .with_editable_document_plaintext(
+                document_session_id,
+                expected_session_id,
+                |summary, _| {
+                    let format = EditableDocumentFormat::detect(
+                        &summary.original_filename,
+                        &summary.mime_hint,
+                    )?;
+                    if streamed_plaintext.len() > self.config.max_document_bytes {
+                        return Err(DesktopError::InvalidInput(format!(
+                            "document exceeds maximum editable size of {} bytes",
+                            self.config.max_document_bytes
+                        )));
+                    }
+                    Ok(format)
+                },
+            )?;
+
+        let (content, canonical_bytes) = parse_and_canonicalize_with_limit(
+            format,
+            &streamed_plaintext,
+            self.config.max_document_bytes,
+        )?;
+        drop(streamed_plaintext);
+
+        if canonical_bytes.len() > self.config.max_document_bytes {
+            return Err(DesktopError::InvalidInput(format!(
+                "canonicalized document exceeds maximum editable size of {} bytes",
+                self.config.max_document_bytes
+            )));
+        }
+
+        let runtime_health = self.ensure_healthy_internal(start_epoch, Some(owner_session_id))?;
+
+        let doc_purge_registry = PurgeRegistry::new();
+        let secret_buf = SecretBuffer::with_policy(&canonical_bytes, MemoryLockPolicy::BestEffort)?;
+        let plaintext_bytes = canonical_bytes.len();
+        let plaintext_sha256 = hex::encode(Sha256::digest(&canonical_bytes));
+        let plaintext_handle = doc_purge_registry.register_secret(secret_buf);
+        let now = Utc::now();
+
+        let mut editor_session = ActiveEditorSession {
+            document_session_id: summary.document_session_id,
+            owner_session_id,
+            workspace_id: summary.workspace_id,
+            resource_id: summary.resource_id,
+            original_filename: summary.original_filename,
+            virtual_path: summary.virtual_path,
+            format,
+            revision: 1,
+            dirty: false,
+            opened_at: now,
+            modified_at: now,
+            plaintext_bytes,
+            plaintext_sha256,
+            doc_purge_registry,
+            plaintext_handle,
+            content,
+        };
+
+        let doc_hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_flag = Arc::clone(&doc_hook_fired);
+        let weak_mgr = Arc::downgrade(self);
+        let doc_id = summary.document_session_id;
+        doc_registry.register_hook(move |_reason| {
+            hook_fired_flag.store(true, Ordering::SeqCst);
+            if let Some(mgr) = weak_mgr.upgrade() {
+                let _ = mgr.close_session(doc_id);
+            }
+        });
+
+        if let Err(err) =
+            state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
+        {
+            let _ = editor_session.purge_and_zeroize();
+            return Err(err);
+        }
+
+        let dto = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if guard.teardown_epoch != start_epoch {
+                drop(guard);
+                let _ = editor_session.purge_and_zeroize();
+                return Err(DesktopError::SessionLocked(
+                    "editor runtime was torn down before streamed session could be committed"
+                        .to_owned(),
+                ));
+            }
+            if doc_hook_fired.load(Ordering::SeqCst) {
+                drop(guard);
+                let _ = editor_session.purge_and_zeroize();
+                return Err(DesktopError::DocumentSessionNotFound(doc_id));
+            }
+            if let Some(mut existing) = guard.sessions.insert(doc_id, editor_session) {
+                let _ = existing.purge_and_zeroize();
+            }
+            let mut updated_health = runtime_health;
+            updated_health.active_editor_sessions = guard.sessions.len();
+            guard
+                .sessions
+                .get(&doc_id)
+                .map(|s| s.to_dto(updated_health))
+                .ok_or(DesktopError::DocumentSessionNotFound(doc_id))?
+        };
+
+        Ok(dto)
+    }
+
     /// Snapshots the current serialized plaintext bytes (`.txt` UTF-8 or valid OOXML ZIP)
     /// into a `Zeroizing<Vec<u8>>` for Wave 3 (`#38`) atomic in-memory re-encryption & save.
     pub fn snapshot_plaintext_bytes(
@@ -2282,6 +2546,19 @@ impl EditorRuntimeManager {
         state: &DesktopAppState,
         document_session_id: Uuid,
     ) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+        let (bytes, _, _) =
+            self.snapshot_plaintext_bytes_with_revision(state, document_session_id, None)?;
+        Ok(bytes)
+    }
+
+    /// Snapshots serialized plaintext bytes, current editor revision, and owning server
+    /// `session_id` while enforcing optional `expected_session_id` continuity.
+    pub fn snapshot_plaintext_bytes_with_revision(
+        &self,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+    ) -> Result<(Zeroizing<Vec<u8>>, u64, Uuid), DesktopError> {
         let owner_session_id = {
             let guard = lock_unpoisoned(&self.inner);
             let Some(session) = guard.sessions.get(&document_session_id) else {
@@ -2290,6 +2567,14 @@ impl EditorRuntimeManager {
             session.owner_session_id
         };
 
+        if let Some(expected) = expected_session_id
+            && expected != owner_session_id
+        {
+            return Err(DesktopError::SessionLocked(
+                "editor session ownership does not match expected_session_id".to_owned(),
+            ));
+        }
+
         state
             .verify_authenticated_session_continuity(owner_session_id, Some(document_session_id))?;
 
@@ -2297,11 +2582,62 @@ impl EditorRuntimeManager {
         let Some(session) = guard.sessions.get(&document_session_id) else {
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
+        if session.owner_session_id != owner_session_id {
+            return Err(DesktopError::SessionLocked(
+                "editor session ownership changed before snapshot".to_owned(),
+            ));
+        }
+        let revision = session.revision;
         let bytes = session.plaintext_handle.with_lock(|buf| {
             let slice = buf.try_as_slice().map_err(DesktopError::from)?;
             Ok::<Zeroizing<Vec<u8>>, DesktopError>(Zeroizing::new(slice.to_vec()))
         })?;
-        Ok(bytes)
+        Ok((bytes, revision, owner_session_id))
+    }
+
+    /// Marks an open editor session clean (`dirty = false`) after atomic save commit if and
+    /// only if its in-memory revision still matches `saved_revision` and owner matches
+    /// `expected_owner_session_id`.
+    pub fn mark_session_saved(
+        &self,
+        document_session_id: Uuid,
+        expected_owner_session_id: Uuid,
+        saved_revision: u64,
+        modified_at: DateTime<Utc>,
+    ) -> Result<Option<EditorBufferDto>, DesktopError> {
+        let runtime = self.probe_health();
+        let mut guard = lock_unpoisoned(&self.inner);
+        let Some(session) = guard.sessions.get_mut(&document_session_id) else {
+            return Ok(None);
+        };
+        if session.owner_session_id != expected_owner_session_id {
+            return Err(DesktopError::SessionLocked(
+                "editor session ownership changed during save".to_owned(),
+            ));
+        }
+        if session.revision == saved_revision {
+            session.dirty = false;
+            session.modified_at = modified_at;
+        }
+        Ok(Some(session.to_dto(runtime)))
+    }
+
+    /// Returns `true` if `document_session_id` currently has an open editor session.
+    #[must_use]
+    pub fn is_session_open(&self, document_session_id: Uuid) -> bool {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .contains_key(&document_session_id)
+    }
+
+    /// Returns all currently open editor session identifiers.
+    #[must_use]
+    pub fn active_session_ids(&self) -> Vec<Uuid> {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .keys()
+            .copied()
+            .collect()
     }
 
     /// Closes a single in-memory editor session and immediately zeroizes its `SecretBuffer`
@@ -2404,6 +2740,7 @@ impl EditorRuntimeManager {
             pid: guard.backend_pid,
             external_network_disabled: self.config.bind.external_network_disabled,
             disk_persistence_disabled: self.config.disable_disk_persistence,
+            persistence_hardening: self.config.persistence_hardening.clone(),
             restart_count: guard.restart_count,
             max_restarts: self.config.max_restarts,
             active_editor_sessions: guard.sessions.len(),
@@ -4435,6 +4772,7 @@ mod tests {
                 pid: None,
                 external_network_disabled: true,
                 disk_persistence_disabled: true,
+                persistence_hardening: EditorPersistenceHardening::hardened(),
                 restart_count: 0,
                 max_restarts: 3,
                 active_editor_sessions: 1,
