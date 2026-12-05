@@ -27,14 +27,14 @@ use std::time::{Duration, Instant};
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
 use veil_crypto::{PurgeReason, PurgeRegistry};
 use veil_sandbox::{
-    ABSOLUTE_MAX_IPC_FRAME_BYTES, ABSOLUTE_MAX_IPC_QUEUE_DEPTH, DisplayCaptureMode,
-    DisplayCaptureStatus, HardwareIsolationPosture, HardwareKeyProvider, IPC_FLAG_CONTROL,
-    IPC_FLAG_END_OF_STREAM, IPC_FLAG_SENSITIVE_PAYLOAD, IPC_FRAME_HEADER_LEN, IPC_FRAME_MAGIC,
-    IPC_PROTOCOL_VERSION, IpcFrame, MemoryPipeConfig, MemoryPipePair, MockHardwareKeyProvider,
-    MockSandboxExecutor, OsPipeSandboxExecutor, SandboxError, SandboxExecutor,
-    SandboxFallbackPolicy, SandboxPlatform, SandboxPolicy, SandboxSpawnSpec, SharedMemoryBacking,
-    SharedMemoryRegion, apply_display_capture_protection, decode_frame_header, encode_frame_header,
-    read_frame_from_reader, write_frame_to_writer,
+    ABSOLUTE_MAX_INHERITED_FDS, ABSOLUTE_MAX_IPC_FRAME_BYTES, ABSOLUTE_MAX_IPC_QUEUE_DEPTH,
+    ABSOLUTE_MAX_IPC_TIMEOUT, DisplayCaptureMode, DisplayCaptureStatus, HardwareIsolationPosture,
+    HardwareKeyProvider, IPC_FLAG_CONTROL, IPC_FLAG_END_OF_STREAM, IPC_FLAG_SENSITIVE_PAYLOAD,
+    IPC_FRAME_HEADER_LEN, IPC_FRAME_MAGIC, IPC_PROTOCOL_VERSION, IpcFrame, MemoryPipeConfig,
+    MemoryPipePair, MockHardwareKeyProvider, MockSandboxExecutor, OsPipeSandboxExecutor,
+    SandboxError, SandboxExecutor, SandboxFallbackPolicy, SandboxPlatform, SandboxPolicy,
+    SandboxSpawnSpec, SharedMemoryBacking, SharedMemoryRegion, apply_display_capture_protection,
+    decode_frame_header, encode_frame_header, read_frame_from_reader, write_frame_to_writer,
 };
 
 #[test]
@@ -117,20 +117,52 @@ fn sandbox_policy_hardened_validation_and_bounds() {
         ));
     }
 
-    // Empty and NUL-containing readonly_mounts MUST be rejected.
-    let mut empty_mount = default_policy.clone();
-    empty_mount.readonly_mounts.push(PathBuf::new());
-    assert!(matches!(
-        empty_mount.validate_hardened(),
-        Err(SandboxError::InvalidPolicy(_))
-    ));
+    // allowed_inherited_fds bounds: 0, > ABSOLUTE_MAX_INHERITED_FDS, usize::MAX rejected;
+    // 1 and ABSOLUTE_MAX_INHERITED_FDS accepted by policy validation.
+    for bad_fds in [0, ABSOLUTE_MAX_INHERITED_FDS + 1, usize::MAX] {
+        let mut p = default_policy.clone();
+        p.allowed_inherited_fds = bad_fds;
+        assert!(matches!(
+            p.validate_hardened(),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+    }
+    for ok_fds in [1, 2, ABSOLUTE_MAX_INHERITED_FDS] {
+        let mut p = default_policy.clone();
+        p.allowed_inherited_fds = ok_fds;
+        assert!(p.validate_hardened().is_ok());
+    }
 
-    let mut nul_mount = default_policy;
-    nul_mount.readonly_mounts.push(PathBuf::from("/opt/\0bad"));
-    assert!(matches!(
-        nul_mount.validate_hardened(),
-        Err(SandboxError::InvalidPolicy(_))
-    ));
+    // Empty, whitespace-only, NUL-containing, relative, and parent-traversing readonly_mounts MUST be rejected.
+    #[cfg(unix)]
+    let abs_traversal = PathBuf::from("/opt/veil/../../etc/shadow");
+    #[cfg(windows)]
+    let abs_traversal = PathBuf::from(r"C:\veil\..\..\Windows\System32");
+
+    for bad_mount in [
+        PathBuf::new(),
+        PathBuf::from("   "),
+        PathBuf::from("/opt/\0bad"),
+        PathBuf::from("relative/path"),
+        PathBuf::from("../../etc/shadow"),
+        abs_traversal,
+    ] {
+        let mut p = default_policy.clone();
+        p.readonly_mounts.push(bad_mount);
+        assert!(matches!(
+            p.validate_hardened(),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+    }
+
+    // Clean absolute readonly_mounts path passes validation.
+    #[cfg(unix)]
+    let clean_abs = PathBuf::from("/opt/veil/runtime");
+    #[cfg(windows)]
+    let clean_abs = PathBuf::from(r"C:\veil\runtime");
+    let mut good_mount = default_policy;
+    good_mount.readonly_mounts.push(clean_abs);
+    assert!(good_mount.validate_hardened().is_ok());
 }
 
 #[test]
@@ -380,9 +412,95 @@ fn memory_pipe_pair_bidirectional_backpressure_timeout_close_and_zero_disk_files
 }
 
 #[test]
+fn memory_pipe_config_rejects_excessive_and_max_io_timeout_without_panic() {
+    let valid_at_max = MemoryPipeConfig {
+        max_frame_bytes: 4096,
+        queue_depth: 4,
+        io_timeout: ABSOLUTE_MAX_IPC_TIMEOUT,
+    };
+    assert!(valid_at_max.validate().is_ok());
+
+    for bad_timeout in [
+        Duration::ZERO,
+        ABSOLUTE_MAX_IPC_TIMEOUT + Duration::from_millis(1),
+        Duration::MAX,
+    ] {
+        let cfg = MemoryPipeConfig {
+            max_frame_bytes: 4096,
+            queue_depth: 4,
+            io_timeout: bad_timeout,
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+        assert!(matches!(
+            MemoryPipePair::new_os_pair(cfg),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+
+        let policy = SandboxPolicy::hardened_default();
+        let spec = SandboxSpawnSpec::new("/nonexistent/worker", "bad-timeout-worker");
+        let reg = PurgeRegistry::new();
+        let mock_exec = MockSandboxExecutor::new_echo().with_io_timeout(bad_timeout);
+        assert!(matches!(
+            mock_exec.spawn(spec.clone(), &policy, &reg),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+        let os_exec = OsPipeSandboxExecutor::new().with_io_timeout(bad_timeout);
+        assert!(matches!(
+            os_exec.spawn(spec, &policy, &reg),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+    }
+}
+
+#[test]
+fn memory_pipe_pair_large_frame_write_timeout_against_non_reading_peer() {
+    // 1 MiB exceeds the Win32 64 KiB overlapped named-pipe buffer, macOS socketpair buffer,
+    // and Linux AF_UNIX socketpair buffer in a single write.
+    let cfg = MemoryPipeConfig {
+        max_frame_bytes: 2 * 1024 * 1024,
+        queue_depth: 2,
+        io_timeout: Duration::from_millis(150),
+    };
+    let mut pair = MemoryPipePair::new_os_pair(cfg).expect("allocate OS pair for write timeout");
+
+    let large_frame = IpcFrame::sensitive_data(vec![0xCDu8; 1024 * 1024]);
+    let start = Instant::now();
+    let err = pair
+        .parent
+        .send_frame(&large_frame)
+        .expect_err("large write to non-reading peer MUST time out cleanly");
+    assert!(
+        matches!(err, SandboxError::IpcBackpressureTimeout { .. }),
+        "expected IpcBackpressureTimeout, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "write timeout must bound parent send promptly"
+    );
+    assert!(
+        pair.parent.is_closed(),
+        "partial write timeout MUST poison/close the channel fail-closed"
+    );
+}
+
+#[test]
 fn shared_memory_region_rw_bounds_purge_redaction_and_linux_backing() {
     assert!(matches!(
         SharedMemoryRegion::allocate(0),
+        Err(SandboxError::SharedMemoryAllocationFailed(_))
+    ));
+    assert!(matches!(
+        SharedMemoryRegion::allocate(usize::MAX),
+        Err(SandboxError::SharedMemoryAllocationFailed(_))
+    ));
+    let over_isize_max = usize::try_from(isize::MAX)
+        .expect("isize::MAX fits in usize")
+        .saturating_add(1);
+    assert!(matches!(
+        SharedMemoryRegion::allocate(over_isize_max),
         Err(SandboxError::SharedMemoryAllocationFailed(_))
     ));
 
@@ -509,14 +627,15 @@ fn mock_sandbox_executor_echo_crash_scrub_reap_and_purge() {
 
     let exit1 = proc_handle.terminate_and_reap().expect("terminate 1");
     assert!(exit1.reaped);
+    assert!(exit1.forced_termination);
     assert!(!proc_handle.is_alive().expect("dead after reap"));
     assert_eq!(exec.reap_count(), 1);
     assert!(shm.with_lock(|r| r.is_all_zero()));
     assert!(shm.with_lock(|r| r.is_purged()));
 
-    // Idempotent second terminate_and_reap does not double-count reap_count.
+    // Idempotent second terminate_and_reap returns the exact cached status and does not double-count.
     let exit2 = proc_handle.terminate_and_reap().expect("terminate 2");
-    assert!(exit2.reaped);
+    assert_eq!(exit1, exit2);
     assert_eq!(exec.reap_count(), 1);
     drop(proc_handle);
     assert_eq!(exec.reap_count(), 1);
@@ -594,6 +713,46 @@ fn mock_sandbox_executor_echo_crash_scrub_reap_and_purge() {
         trigger_start.elapsed() < Duration::from_secs(2),
         "purge worker teardown should not block for the full 5s default io_timeout"
     );
+
+    // 6. PurgeRegistry::trigger() immediately wakes a mock worker blocked in `send_frame()`
+    // on a saturated backpressure gate without waiting for the long `io_timeout`.
+    let mut blocked_policy = policy;
+    blocked_policy.ipc_queue_depth = 1;
+    let blocked_exec = MockSandboxExecutor::new_echo()
+        .with_shared_memory_bytes(4096)
+        .with_io_timeout(Duration::from_secs(3));
+    let blocked_reg = PurgeRegistry::new();
+    let blocked_spec = SandboxSpawnSpec::new("mock-worker", "mock-blocked-send-purge");
+    let mut blocked_proc = blocked_exec
+        .spawn(blocked_spec, &blocked_policy, &blocked_reg)
+        .expect("spawn blocked-send mock");
+    // Send two frames without reading replies: reply #1 fills the single child->parent slot,
+    // and reply #2 blocks the mock worker inside `child_channel.send_frame(&reply)`.
+    blocked_proc
+        .channel()
+        .send_frame(&IpcFrame::control(b"fill-slot-1".to_vec()))
+        .expect("send frame 1");
+    std::thread::sleep(Duration::from_millis(40));
+    blocked_proc
+        .channel()
+        .send_frame(&IpcFrame::control(b"block-worker-2".to_vec()))
+        .expect("send frame 2");
+    std::thread::sleep(Duration::from_millis(40));
+
+    let wake_start = Instant::now();
+    blocked_reg.trigger(PurgeReason::AppTermination);
+    let wake_deadline = Instant::now() + Duration::from_secs(1);
+    while blocked_proc.is_alive().expect("poll blocked alive") && Instant::now() < wake_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !blocked_proc.is_alive().expect("blocked worker stopped"),
+        "PurgeRegistry::trigger() MUST wake QueueBackpressureGate immediately"
+    );
+    assert!(
+        wake_start.elapsed() < Duration::from_secs(1),
+        "blocked mock worker should wake well before 3s io_timeout"
+    );
 }
 
 #[test]
@@ -607,7 +766,16 @@ fn os_pipe_sandbox_executor_rejects_invalid_policy_and_spec() {
     bad_policy.allow_network = true;
     let spec = SandboxSpawnSpec::new("/nonexistent/binary", "bad-policy-test");
     assert!(matches!(
-        exec.spawn(spec, &bad_policy, &reg),
+        exec.spawn(spec.clone(), &bad_policy, &reg),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // OsPipeSandboxExecutor requires at least 2 inherited stdio pipe FDs (`stdin`/`stdout`).
+    let mut single_fd_policy = SandboxPolicy::hardened_default();
+    single_fd_policy.allowed_inherited_fds = 1;
+    assert!(single_fd_policy.validate_hardened().is_ok());
+    assert!(matches!(
+        exec.spawn(spec, &single_fd_policy, &reg),
         Err(SandboxError::InvalidPolicy(_))
     ));
 

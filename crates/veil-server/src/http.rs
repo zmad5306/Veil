@@ -2298,6 +2298,7 @@ async fn verify_caller_active_device(
                     "DEVICE_REVOKED",
                     json!({
                         "device_posture": device.trust_posture.as_db_str(),
+                        "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
                         "client_ip": client_ip.map(|ip| ip.to_string()),
                     }),
                 )
@@ -2393,6 +2394,7 @@ async fn audit_policy_denial(
                 json!({
                     "matched_rule_ids": matched_rule_ids,
                     "device_posture": device.map(|d| d.trust_posture.as_db_str()),
+                    "device_hardware_isolation": device.map(|d| d.hardware_isolation_posture.as_db_str()),
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
@@ -2513,25 +2515,28 @@ async fn execute_envelope_retrieval(
     };
 
     // Validate & atomically consume ephemeral retrieval session if supplied (anti-replay).
-    let (exchange_session_id_for_audit, retrieval_nonce) =
-        if let Some((exchange_session_id, expected_nonce)) = params.ephemeral_exchange {
-            match state
-                .exchange_sessions
-                .consume_session(&ExchangeSessionBinding {
-                    exchange_session_id,
-                    expected_nonce: &expected_nonce,
-                    user_id: &claims.user_id,
-                    session_id: claims.session_id,
-                    device_id: &params.device_id,
-                    workspace_id: &params.workspace_id,
-                    resource_id: &params.resource_id,
-                    now,
-                })
-                .await?
-            {
-                Ok(nonce) => (Some(exchange_session_id), nonce),
-                Err(code) => {
-                    state
+    let (exchange_session_id_for_audit, retrieval_nonce) = if let Some((
+        exchange_session_id,
+        expected_nonce,
+    )) = params.ephemeral_exchange
+    {
+        match state
+            .exchange_sessions
+            .consume_session(&ExchangeSessionBinding {
+                exchange_session_id,
+                expected_nonce: &expected_nonce,
+                user_id: &claims.user_id,
+                session_id: claims.session_id,
+                device_id: &params.device_id,
+                workspace_id: &params.workspace_id,
+                resource_id: &params.resource_id,
+                now,
+            })
+            .await?
+        {
+            Ok(nonce) => (Some(exchange_session_id), nonce),
+            Err(code) => {
+                state
                         .audit_store
                         .append_audit_event(
                             NewAuditEvent::new(
@@ -2543,6 +2548,7 @@ async fn execute_envelope_retrieval(
                                 json!({
                                     "exchange_session_id": exchange_session_id,
                                     "device_posture": device.trust_posture.as_db_str(),
+                                    "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
                                     "client_ip": client_ip.map(|ip| ip.to_string()),
                                 }),
                             )
@@ -2551,15 +2557,15 @@ async fn execute_envelope_retrieval(
                             .with_resource(Some(params.resource_id.clone())),
                         )
                         .await?;
-                    return Err(ServerError::PolicyDenied {
-                        code,
-                        message: format!("ephemeral key exchange session rejected: {code}"),
-                    });
-                }
+                return Err(ServerError::PolicyDenied {
+                    code,
+                    message: format!("ephemeral key exchange session rejected: {code}"),
+                });
             }
-        } else {
-            (None, generate_opaque_token().expose_secret().to_owned())
-        };
+        }
+    } else {
+        (None, generate_opaque_token().expose_secret().to_owned())
+    };
 
     let Some(resource) = maybe_resource else {
         state
@@ -2608,6 +2614,7 @@ async fn execute_envelope_retrieval(
                     "matched_rule_ids": matched_rule_ids,
                     "exchange_session_id": exchange_session_id_for_audit,
                     "device_posture": device.trust_posture.as_db_str(),
+                    "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )
@@ -2854,6 +2861,7 @@ async fn create_exchange_session_handler(
                 json!({
                     "exchange_session_id": session.exchange_session_id,
                     "device_posture": device.trust_posture.as_db_str(),
+                    "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
                     "client_ip": client_ip.map(|ip| ip.to_string()),
                 }),
             )

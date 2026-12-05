@@ -9,9 +9,13 @@
 //!   dropping the process handle deterministically closes IPC channels, terminates and
 //!   waits on (`reaps`) the child process (zero zombie processes), and zeroes the
 //!   associated [`SharedMemoryRegion`].
+//! - On Unix (Linux and macOS), [`OsPipeSandboxExecutor`] sets `RLIMIT_CORE = 0` in
+//!   `pre_exec` when `disable_core_dumps` is enabled (persisting across `execve(2)`).
 //! - On Linux, [`OsPipeSandboxExecutor`] additionally sets `PR_SET_PDEATHSIG(SIGKILL)`
 //!   (with parent-PID race detection) so an unrecoverable parent crash immediately
-//!   terminates isolated child workers at the kernel level.
+//!   terminates isolated child workers at the kernel level. Note: Linux delivers
+//!   `PR_SET_PDEATHSIG` when the *spawning OS thread* exits, so callers must invoke
+//!   `spawn()` from a thread that outlives the worker rather than a short-lived thread-pool thread.
 
 use core::fmt;
 use std::io;
@@ -171,10 +175,20 @@ pub trait SandboxProcess: Send + fmt::Debug {
 // Real Cross-Platform OS Anonymous Pipe Executor (`OsPipeSandboxExecutor`)
 // ---------------------------------------------------------------------------
 
-/// Cross-platform sandbox process launcher exercising real OS anonymous pipes
+/// Cross-platform sandbox process launcher exercising real OS anonymous/private pipes
 /// (`stdin`/`stdout`), strict environment clearing (`env_clear` + `env_allowlist`),
-/// Linux `PR_SET_PDEATHSIG(SIGKILL)` / `PR_SET_NO_NEW_PRIVS` / `PR_SET_DUMPABLE=0`,
-/// anonymous [`SharedMemoryRegion`] allocation, and deterministic RAII reaping.
+/// Unix `RLIMIT_CORE=0` (persisting across `execve(2)`), Linux `PR_SET_PDEATHSIG(SIGKILL)` /
+/// `PR_SET_NO_NEW_PRIVS` / `PR_SET_DUMPABLE=0`, Windows Job Object `KILL_ON_JOB_CLOSE` +
+/// overlapped `stdin` pipes, anonymous [`SharedMemoryRegion`] allocation, and deterministic
+/// RAII reaping.
+///
+/// # Linux `PR_SET_PDEATHSIG` Thread-Lifetime Warning
+/// On Linux, [`OsPipeSandboxExecutor::spawn`] configures `PR_SET_PDEATHSIG(SIGKILL)` in
+/// the child's `pre_exec` hook. The Linux kernel delivers `PDEATHSIG` when the **spawning
+/// OS thread** terminates — not only when the entire parent process exits. Callers (such as
+/// `veil-desktop` or async runtimes) MUST NOT call `spawn()` from ephemeral worker threads
+/// (for example `tokio::task::spawn_blocking`) that exit while the isolated worker should
+/// remain running.
 ///
 /// Serves both as the Wave 1 cross-platform OS pipe execution engine and as the
 /// reusable process/pipe foundation for Wave 2 OS-specific sandbox backends.
@@ -237,6 +251,13 @@ impl SandboxExecutor for OsPipeSandboxExecutor {
         }
     }
 
+    /// Spawns a real OS child process with hardened environment clearing, framed IPC pipes,
+    /// `RLIMIT_CORE=0` on Unix (`disable_core_dumps`), and RAII + [`PurgeRegistry`] reaping.
+    ///
+    /// # Linux Parent-Thread Exit Semantics
+    /// On Linux, `PR_SET_PDEATHSIG(SIGKILL)` fires when the OS thread that invoked `spawn()`
+    /// exits, even if other parent threads remain alive. Spawn long-lived workers from a
+    /// dedicated persistent thread rather than an ephemeral blocking-pool thread.
     fn spawn(
         &self,
         spec: SandboxSpawnSpec,
@@ -244,6 +265,12 @@ impl SandboxExecutor for OsPipeSandboxExecutor {
         purge_registry: &PurgeRegistry,
     ) -> Result<Box<dyn SandboxProcess>, SandboxError> {
         policy.validate_hardened()?;
+        if policy.allowed_inherited_fds < 2 {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "OsPipeSandboxExecutor requires at least 2 inherited stdio pipe FDs, got {}",
+                policy.allowed_inherited_fds
+            )));
+        }
         spec.validate()?;
 
         let mut pipe_config = MemoryPipeConfig::from_policy(policy)?;
@@ -255,84 +282,21 @@ impl SandboxExecutor for OsPipeSandboxExecutor {
         let shm = SharedMemoryRegion::allocate(self.shared_memory_bytes)?;
         let shared_memory = shm.register_with_purge_registry(purge_registry);
 
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .env_clear()
-            .envs(
-                spec.env_allowlist
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        if let Some(dir) = &spec.working_dir {
-            cmd.current_dir(dir);
-        }
-
-        configure_os_child_hardening(&mut cmd, policy);
-
-        let mut child = cmd.spawn().map_err(|err| {
+        let spawned = spawn_os_child_and_channel(&spec, policy, pipe_config).inspect_err(|_| {
             shared_memory.with_lock(SharedMemoryRegion::scrub);
-            SandboxError::SpawnFailed(format!("failed to spawn `{}`: {err}", spec.label))
         })?;
 
-        let pid = child.id();
-
-        #[cfg(windows)]
-        let job_object = match windows_job::attach_child_to_kill_on_close_job(&child) {
-            Ok(job) => Some(job),
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                shared_memory.with_lock(SharedMemoryRegion::scrub);
-                return Err(err);
-            }
-        };
-
-        let Some(stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            #[cfg(windows)]
-            drop(job_object);
-            shared_memory.with_lock(SharedMemoryRegion::scrub);
-            return Err(SandboxError::SpawnFailed(
-                "child stdin pipe unavailable".to_owned(),
-            ));
-        };
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            #[cfg(windows)]
-            drop(job_object);
-            shared_memory.with_lock(SharedMemoryRegion::scrub);
-            return Err(SandboxError::SpawnFailed(
-                "child stdout pipe unavailable".to_owned(),
-            ));
-        };
-
-        let channel = match MemoryPipeChannel::from_child_stdio(stdin, stdout, pipe_config) {
-            Ok(ch) => ch,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                #[cfg(windows)]
-                drop(job_object);
-                shared_memory.with_lock(SharedMemoryRegion::scrub);
-                return Err(err);
-            }
-        };
-
+        let pid = spawned.child.id();
         let child_state = Arc::new(Mutex::new(OsChildState {
-            child: Some(child),
+            child: Some(spawned.child),
             #[cfg(windows)]
-            job_object,
+            job_object: spawned.job_object,
             pid,
             exit_status: None,
         }));
 
         let weak_child = Arc::downgrade(&child_state);
+        let hook_shm = shared_memory.clone();
         let hook_id = purge_registry.register_hook(move |_reason| {
             if let Some(state_arc) = weak_child.upgrade() {
                 let mut guard = match state_arc.lock() {
@@ -341,18 +305,146 @@ impl SandboxExecutor for OsPipeSandboxExecutor {
                 };
                 let _ = reap_os_child_locked(&mut guard, true);
             }
+            // Re-scrub shared memory strictly AFTER `reap_os_child_locked` finishes so a
+            // running child cannot dirty shared pages between `Purgeable::purge()` and `kill()`.
+            hook_shm.with_lock(SharedMemoryRegion::scrub);
         });
 
         Ok(Box::new(OsPipeProcess {
             label: spec.label,
             pid,
-            channel,
+            channel: spawned.channel,
             shared_memory,
             child_state,
             purge_registry: purge_registry.clone(),
             purge_hook_id: Some(hook_id),
         }))
     }
+}
+
+struct SpawnedOsChild {
+    child: Child,
+    channel: MemoryPipeChannel,
+    #[cfg(windows)]
+    job_object: Option<windows_job::WindowsKillOnCloseJob>,
+}
+
+#[cfg(windows)]
+fn spawn_os_child_and_channel(
+    spec: &SandboxSpawnSpec,
+    policy: &SandboxPolicy,
+    pipe_config: MemoryPipeConfig,
+) -> Result<SpawnedOsChild, SandboxError> {
+    use std::os::windows::io::OwnedHandle;
+
+    let (parent_write_overlapped, child_stdin_inheritable) =
+        crate::ipc::create_windows_child_stdin_pipe(pipe_config.max_frame_bytes)?;
+
+    let mut cmd = build_hardened_child_command(spec, policy);
+    cmd.stdin(Stdio::from(child_stdin_inheritable));
+
+    let mut child = cmd.spawn().map_err(|err| {
+        SandboxError::SpawnFailed(format!("failed to spawn `{}`: {err}", spec.label))
+    })?;
+    // Drop `cmd` immediately so the parent's duplicate of `child_stdin_inheritable` closes right away.
+    drop(cmd);
+
+    let job_object = match windows_job::attach_child_to_kill_on_close_job(&child) {
+        Ok(job) => Some(job),
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(job_object);
+        return Err(SandboxError::SpawnFailed(
+            "child stdout pipe unavailable".to_owned(),
+        ));
+    };
+
+    let stdout_handle: OwnedHandle = stdout.into();
+    let channel = match MemoryPipeChannel::from_windows_overlapped_child_pipes(
+        stdout_handle,
+        parent_write_overlapped,
+        pipe_config,
+    ) {
+        Ok(ch) => ch,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job_object);
+            return Err(err);
+        }
+    };
+
+    Ok(SpawnedOsChild {
+        child,
+        channel,
+        job_object,
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_os_child_and_channel(
+    spec: &SandboxSpawnSpec,
+    policy: &SandboxPolicy,
+    pipe_config: MemoryPipeConfig,
+) -> Result<SpawnedOsChild, SandboxError> {
+    let mut cmd = build_hardened_child_command(spec, policy);
+    cmd.stdin(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|err| {
+        SandboxError::SpawnFailed(format!("failed to spawn `{}`: {err}", spec.label))
+    })?;
+
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SandboxError::SpawnFailed(
+            "child stdin pipe unavailable".to_owned(),
+        ));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SandboxError::SpawnFailed(
+            "child stdout pipe unavailable".to_owned(),
+        ));
+    };
+
+    let channel = match MemoryPipeChannel::from_child_stdio(stdin, stdout, pipe_config) {
+        Ok(ch) => ch,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+
+    Ok(SpawnedOsChild { child, channel })
+}
+
+fn build_hardened_child_command(spec: &SandboxSpawnSpec, policy: &SandboxPolicy) -> Command {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .env_clear()
+        .envs(
+            spec.env_allowlist
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(dir) = &spec.working_dir {
+        cmd.current_dir(dir);
+    }
+    configure_os_child_hardening(&mut cmd, policy);
+    cmd
 }
 
 #[derive(Debug)]
@@ -492,17 +584,36 @@ fn reap_os_child_locked(
 
     let mut forced = false;
     if force_kill {
-        forced = true;
-        if let Err(err) = child.kill()
-            && err.kind() != io::ErrorKind::InvalidInput
-        {
-            let _ = child.wait();
-            #[cfg(windows)]
-            drop(state.job_object.take());
-            return Err(SandboxError::ProcessTerminationFailed(format!(
-                "kill failed for pid {}: {err}",
-                state.pid
-            )));
+        match child.kill() {
+            Ok(()) => {
+                forced = true;
+            }
+            Err(err) => {
+                if let Ok(Some(exited)) = child.try_wait() {
+                    #[cfg(windows)]
+                    drop(state.job_object.take());
+                    let status = SandboxExitStatus::from_os_status(exited, false);
+                    state.exit_status = Some(status);
+                    return Ok(status);
+                }
+                if err.kind() == io::ErrorKind::InvalidInput
+                    || err.kind() == io::ErrorKind::PermissionDenied
+                {
+                    // Child may have exited concurrently between `try_wait()` and `kill()`
+                    // (Windows `TerminateProcess` returns `ERROR_ACCESS_DENIED` / `PermissionDenied`
+                    // and Unix `kill` returns `InvalidInput` on an already-exited child).
+                    // Proceed to `child.wait()` so the exit status is reaped and cached.
+                    forced = false;
+                } else {
+                    let _ = child.wait();
+                    #[cfg(windows)]
+                    drop(state.job_object.take());
+                    return Err(SandboxError::ProcessTerminationFailed(format!(
+                        "kill failed for pid {}: {err}",
+                        state.pid
+                    )));
+                }
+            }
         }
     }
 
@@ -518,21 +629,46 @@ fn reap_os_child_locked(
     Ok(status)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn configure_os_child_hardening(cmd: &mut Command, policy: &SandboxPolicy) {
     use std::os::unix::process::CommandExt;
 
+    #[cfg(target_os = "linux")]
     let parent_pid = os_current_pid();
+    #[cfg(target_os = "linux")]
     let no_new_privs = policy.mitigations.no_new_privileges;
     let disable_core_dumps = policy.mitigations.disable_core_dumps;
 
     // SAFETY: The closure runs in the forked child before `exec` and invokes strictly
-    // async-signal-safe syscalls (`prctl`, `getppid`, `_exit`) with zero heap allocations
-    // or Rust mutexes.
+    // async-signal-safe syscalls (`setrlimit`, and on Linux `prctl`, `getppid`, `_exit`)
+    // with zero heap allocations or Rust mutexes.
     unsafe {
-        cmd.pre_exec(move || linux_child_pre_exec(parent_pid, no_new_privs, disable_core_dumps));
+        cmd.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            linux_child_pre_exec(parent_pid, no_new_privs, disable_core_dumps)?;
+            if disable_core_dumps {
+                unix_disable_core_dumps_rlimit()?;
+            }
+            Ok(())
+        });
     }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn unix_disable_core_dumps_rlimit() -> io::Result<()> {
+    let zero_limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let limit_ptr = &raw const zero_limit;
+    // SAFETY: `setrlimit(RLIMIT_CORE, &zero_limit)` is async-signal-safe, reads a valid
+    // stack-allocated `libc::rlimit`, and persists across `execve(2)` on Linux and macOS.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, limit_ptr) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -566,7 +702,8 @@ fn linux_child_pre_exec(
         }
     }
     if disable_core_dumps {
-        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is async-signal-safe.
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is async-signal-safe and protects
+        // the fork-to-exec window alongside `setrlimit(RLIMIT_CORE, {0, 0})`.
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -574,7 +711,7 @@ fn linux_child_pre_exec(
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn configure_os_child_hardening(_cmd: &mut Command, _policy: &SandboxPolicy) {}
 
 #[cfg(windows)]
@@ -825,6 +962,7 @@ impl SandboxExecutor for MockSandboxExecutor {
         let worker_stop = Arc::clone(&stop_flag);
         let worker_shm = shared_memory.clone();
         let handler = Arc::clone(&self.handler);
+        let child_gate_close = pair.child.backpressure_close_handle();
         let mut child_channel = pair.child;
         let poll_slice = pipe_config.io_timeout.min(Duration::from_millis(25));
 
@@ -862,6 +1000,7 @@ impl SandboxExecutor for MockSandboxExecutor {
         let hook_stop = Arc::clone(&stop_flag);
         let hook_id = purge_registry.register_hook(move |_reason| {
             hook_stop.store(true, Ordering::SeqCst);
+            child_gate_close.close();
         });
 
         Ok(Box::new(MockSandboxProcess {
@@ -873,6 +1012,7 @@ impl SandboxExecutor for MockSandboxExecutor {
             stop_flag,
             reaped,
             reap_count: Arc::clone(&self.reap_count),
+            exit_status: None,
             worker_thread: Some(thread_handle),
             purge_registry: purge_registry.clone(),
             purge_hook_id: Some(hook_id),
@@ -890,6 +1030,7 @@ pub struct MockSandboxProcess {
     stop_flag: Arc<AtomicBool>,
     reaped: Arc<AtomicBool>,
     reap_count: Arc<AtomicUsize>,
+    exit_status: Option<SandboxExitStatus>,
     worker_thread: Option<JoinHandle<()>>,
     purge_registry: PurgeRegistry,
     purge_hook_id: Option<u64>,
@@ -924,6 +1065,9 @@ impl SandboxProcess for MockSandboxProcess {
     }
 
     fn terminate_and_reap(&mut self) -> Result<SandboxExitStatus, SandboxError> {
+        if let Some(existing) = self.exit_status {
+            return Ok(existing);
+        }
         let was_alive = self.alive.load(Ordering::SeqCst);
         self.stop_flag.store(true, Ordering::SeqCst);
         self.channel.close();
@@ -942,12 +1086,14 @@ impl SandboxProcess for MockSandboxProcess {
             self.reap_count.fetch_add(1, Ordering::SeqCst);
         }
 
-        Ok(SandboxExitStatus {
+        let status = SandboxExitStatus {
             code: Some(0),
             terminated_by_signal: None,
             forced_termination: was_alive,
             reaped: true,
-        })
+        };
+        self.exit_status = Some(status);
+        Ok(status)
     }
 }
 

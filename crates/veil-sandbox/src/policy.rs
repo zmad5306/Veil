@@ -19,6 +19,9 @@ pub const DEFAULT_MAX_PIDS: u32 = 32;
 /// Default maximum count of explicitly inherited IPC file descriptors / handles.
 pub const DEFAULT_ALLOWED_INHERITED_FDS: usize = 4;
 
+/// Hard upper bound on explicitly inherited IPC file descriptors / OS handles.
+pub const ABSOLUTE_MAX_INHERITED_FDS: usize = 64;
+
 /// Default maximum IPC frame payload size (4 MiB).
 pub const DEFAULT_IPC_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
@@ -143,10 +146,11 @@ impl SandboxPolicy {
     /// Rejects:
     /// - `allow_network == true`
     /// - `allow_clipboard == true`
-    /// - zero `memory_limit_bytes`, `max_pids`, `ipc_max_frame_bytes`, or `ipc_queue_depth`
+    /// - zero `memory_limit_bytes`, `max_pids`, `allowed_inherited_fds`, `ipc_max_frame_bytes`, or `ipc_queue_depth`
+    /// - `allowed_inherited_fds > ABSOLUTE_MAX_INHERITED_FDS`
     /// - invalid `cpu_quota_percent` (`Some(0)` or `Some(v)` where `v > 100`)
     /// - `ipc_max_frame_bytes > ABSOLUTE_MAX_IPC_FRAME_BYTES` or `ipc_queue_depth > ABSOLUTE_MAX_IPC_QUEUE_DEPTH`
-    /// - empty or NUL-containing `readonly_mounts` entries
+    /// - empty, whitespace-only, NUL-containing, relative, or parent-traversing (`..`) `readonly_mounts` entries
     pub fn validate_hardened(&self) -> Result<(), SandboxError> {
         if self.allow_network {
             return Err(SandboxError::InvalidPolicy(
@@ -170,6 +174,14 @@ impl SandboxPolicy {
                 "max_pids must be greater than zero".to_owned(),
             ));
         }
+        if self.allowed_inherited_fds == 0
+            || self.allowed_inherited_fds > ABSOLUTE_MAX_INHERITED_FDS
+        {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "allowed_inherited_fds must be in 1..={ABSOLUTE_MAX_INHERITED_FDS}, got {}",
+                self.allowed_inherited_fds
+            )));
+        }
         if let Some(quota) = self.cpu_quota_percent
             && (quota == 0 || quota > 100)
         {
@@ -192,9 +204,24 @@ impl SandboxPolicy {
         }
         for mount in &self.readonly_mounts {
             let as_str = mount.to_string_lossy();
-            if as_str.is_empty() || as_str.contains('\0') {
+            if as_str.trim().is_empty() || as_str.contains('\0') {
                 return Err(SandboxError::InvalidPolicy(
-                    "readonly_mounts entries must be non-empty and free of NUL bytes".to_owned(),
+                    "readonly_mounts entries must be non-empty, non-whitespace, and free of NUL bytes"
+                        .to_owned(),
+                ));
+            }
+            if !mount.is_absolute() {
+                return Err(SandboxError::InvalidPolicy(
+                    "readonly_mounts entries must be absolute paths".to_owned(),
+                ));
+            }
+            if mount
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err(SandboxError::InvalidPolicy(
+                    "readonly_mounts entries must not contain parent directory traversal (`..`)"
+                        .to_owned(),
                 ));
             }
         }

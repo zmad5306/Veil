@@ -4,7 +4,8 @@
 //! - Framed wire protocol: `[magic: 4B][version: 2B][flags: 2B][len: 4B][payload: len B]`
 //!   with strict `max_frame_bytes` validation before allocating payload buffers.
 //! - Backed by OS-native anonymous pipes / Unix `AF_UNIX` `socketpair` / Windows
-//!   `CreatePipe` anonymous pipes — **zero** temporary files or disk buffering.
+//!   private overlapped named pipes (`PIPE_REJECT_REMOTE_CLIENTS`) — **zero**
+//!   temporary files or disk buffering.
 //! - Bounded backpressure via queue depth gating + timeout-bounded I/O prevents
 //!   parent/worker deadlocks.
 //! - [`SharedMemoryRegion`] allocates anonymous memory (`memfd_create` / anonymous
@@ -54,8 +55,17 @@ pub const IPC_FLAG_SENSITIVE_PAYLOAD: u16 = 0x0002;
 /// Signals graceful end-of-stream from sender to receiver.
 pub const IPC_FLAG_END_OF_STREAM: u16 = 0x0004;
 
+/// Hard upper bound on configurable IPC I/O and backpressure timeout (5 minutes).
+pub const ABSOLUTE_MAX_IPC_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Fallback OS page size (4 KiB) when OS query returns an unexpected value.
 const FALLBACK_PAGE_SIZE: usize = 4096;
+
+fn checked_deadline(timeout: Duration) -> Result<Instant, SandboxError> {
+    Instant::now().checked_add(timeout).ok_or_else(|| {
+        SandboxError::InvalidPolicy("IPC io_timeout overflows monotonic clock deadline".to_owned())
+    })
+}
 
 /// Framed payload exchanged over a [`MemoryPipeChannel`].
 ///
@@ -301,11 +311,13 @@ impl MemoryPipeConfig {
                 self.queue_depth
             )));
         }
-        if self.io_timeout.is_zero() {
-            return Err(SandboxError::InvalidPolicy(
-                "io_timeout must be non-zero".to_owned(),
-            ));
+        if self.io_timeout.is_zero() || self.io_timeout > ABSOLUTE_MAX_IPC_TIMEOUT {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "io_timeout must be non-zero and at most {ABSOLUTE_MAX_IPC_TIMEOUT:?}, got {:?}",
+                self.io_timeout
+            )));
         }
+        let _ = checked_deadline(self.io_timeout)?;
         Ok(())
     }
 
@@ -341,7 +353,7 @@ impl QueueBackpressureGate {
     }
 
     fn acquire_send_slot(&self, timeout: Duration) -> Result<(), SandboxError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = checked_deadline(timeout)?;
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -390,13 +402,33 @@ impl QueueBackpressureGate {
         self.changed.notify_all();
     }
 
-    fn mark_closed(&self) {
+    /// Marks this gate closed and wakes all threads blocked in [`Self::acquire_send_slot`].
+    fn close(&self) {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.closed = true;
         self.changed.notify_all();
+    }
+}
+
+/// Thread-safe handle allowing lifecycle cleanup hooks (such as [`PurgeRegistry`] hooks)
+/// to close a channel's backpressure gates and wake any thread blocked in `send_frame()`.
+#[derive(Clone, Debug)]
+pub(crate) struct BackpressureCloseHandle {
+    send_gate: Option<Arc<QueueBackpressureGate>>,
+    recv_gate: Option<Arc<QueueBackpressureGate>>,
+}
+
+impl BackpressureCloseHandle {
+    pub(crate) fn close(&self) {
+        if let Some(gate) = &self.send_gate {
+            gate.close();
+        }
+        if let Some(gate) = &self.recv_gate {
+            gate.close();
+        }
     }
 }
 
@@ -526,7 +558,7 @@ mod unix_pipe {
 
     use crate::error::SandboxError;
 
-    use super::{RawPipeTransport, TransportIoError};
+    use super::{RawPipeTransport, TransportIoError, checked_deadline};
 
     /// Non-blocking, `poll()`-bounded Unix anonymous pipe or `AF_UNIX` `socketpair` transport.
     pub(super) struct UnixFdTransport {
@@ -592,7 +624,10 @@ mod unix_pipe {
                 error: SandboxError::IpcClosed,
                 partial: false,
             })?;
-            let deadline = Instant::now() + timeout;
+            let deadline = checked_deadline(timeout).map_err(|error| TransportIoError {
+                error,
+                partial: false,
+            })?;
             let mut offset = 0usize;
             while offset < buf.len() {
                 let n = os_write_fd(fd, &buf[offset..], self.duplex.is_some());
@@ -644,7 +679,10 @@ mod unix_pipe {
                 error: SandboxError::IpcClosed,
                 partial: false,
             })?;
-            let deadline = Instant::now() + timeout;
+            let deadline = checked_deadline(timeout).map_err(|error| TransportIoError {
+                error,
+                partial: false,
+            })?;
             let mut offset = 0usize;
             while offset < buf.len() {
                 let n = os_read_fd(fd, &mut buf[offset..]);
@@ -836,6 +874,12 @@ mod unix_pipe {
                 if (pfd.revents & libc::POLLNVAL) != 0 {
                     return Err(SandboxError::IpcClosed);
                 }
+                if (events & libc::POLLIN) != 0 && (pfd.revents & libc::POLLHUP) != 0 {
+                    // Let the subsequent `os_read_fd` drain any buffered bytes or observe EOF (`0`)
+                    // so `read_exact_bounded` classifies byte-0 EOF (`IpcClosed`) vs mid-frame
+                    // truncation (`IpcProtocolViolation`) consistently.
+                    return Ok(());
+                }
                 if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
                     && (pfd.revents & events) == 0
                 {
@@ -859,50 +903,93 @@ mod unix_pipe {
 
 #[cfg(windows)]
 mod windows_pipe {
-    use core::fmt;
+    use core::fmt::{self, Write as _};
+    use core::mem::{MaybeUninit, size_of};
+    use core::sync::atomic::{AtomicU64, Ordering};
     use std::fs::File;
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
-    use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, GENERIC_READ,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+        OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, WriteFile,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, NAMED_PIPE_MODE, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
+        SetNamedPipeHandleState,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcessId, ResetEvent, WaitForSingleObject,
+    };
 
     use crate::error::SandboxError;
 
-    use super::{RawPipeTransport, TransportIoError, map_io_err};
+    use super::{RawPipeTransport, TransportIoError, checked_deadline, map_io_err};
 
-    /// `PeekNamedPipe`-bounded Win32 anonymous pipe transport so idle or hung child/peer
-    /// reads enforce `io_timeout` deterministically without deadlocking.
+    /// Maximum single overlapped `WriteFile` chunk size (64 KiB) so large frames yield
+    /// cleanly on full Win32 pipe buffers and honor `io_timeout`.
+    const OVERLAPPED_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+    enum WindowsWriter {
+        /// Overlapped private named-pipe server handle (`FILE_FLAG_OVERLAPPED`).
+        Overlapped(OwnedHandle),
+        /// External non-overlapped pipe handle switched to `PIPE_NOWAIT` for deadline-bounded writes.
+        NonBlocking(OwnedHandle),
+    }
+
+    /// Deadline-bounded Win32 pipe transport using overlapped `WriteFile` + `WaitForSingleObject`
+    /// + `CancelIoEx` (or `PIPE_NOWAIT` for externally supplied `ChildStdin` handles) and
+    /// `PeekNamedPipe`-bounded reads so neither reads nor writes can deadlock on hung peers.
     pub(super) struct WindowsPipeTransport {
-        writer: Option<File>,
+        writer: Option<WindowsWriter>,
         reader: Option<File>,
     }
 
     impl fmt::Debug for WindowsPipeTransport {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let writer_mode = match &self.writer {
+                Some(WindowsWriter::Overlapped(_)) => "overlapped",
+                Some(WindowsWriter::NonBlocking(_)) => "nonblocking",
+                None => "closed",
+            };
             f.debug_struct("WindowsPipeTransport")
-                .field("writer_open", &self.writer.is_some())
+                .field("writer_mode", &writer_mode)
                 .field("reader_open", &self.reader.is_some())
                 .finish()
         }
     }
 
     impl WindowsPipeTransport {
-        pub(super) const fn from_files(reader: File, writer: File) -> Self {
+        pub(super) fn from_overlapped_writer(
+            read_handle: OwnedHandle,
+            overlapped_write_handle: OwnedHandle,
+        ) -> Self {
             Self {
-                writer: Some(writer),
-                reader: Some(reader),
+                writer: Some(WindowsWriter::Overlapped(overlapped_write_handle)),
+                reader: Some(File::from(read_handle)),
             }
         }
 
-        pub(super) fn from_owned_handles(
+        pub(super) fn from_child_handles(
             read_handle: OwnedHandle,
             write_handle: OwnedHandle,
-        ) -> Self {
-            Self::from_files(File::from(read_handle), File::from(write_handle))
+        ) -> Result<Self, SandboxError> {
+            let raw_write: HANDLE = write_handle.as_raw_handle().cast();
+            os_set_pipe_nowait(raw_write)?;
+            Ok(Self {
+                writer: Some(WindowsWriter::NonBlocking(write_handle)),
+                reader: Some(File::from(read_handle)),
+            })
         }
     }
 
@@ -910,46 +997,28 @@ mod windows_pipe {
         fn write_all_bounded(
             &mut self,
             buf: &[u8],
-            _timeout: Duration,
+            timeout: Duration,
         ) -> Result<(), TransportIoError> {
-            let writer = self.writer.as_mut().ok_or(TransportIoError {
+            let writer = self.writer.as_ref().ok_or(TransportIoError {
                 error: SandboxError::IpcClosed,
                 partial: false,
             })?;
-            let mut total = 0usize;
-            while total < buf.len() {
-                match writer.write(&buf[total..]) {
-                    Ok(0) => {
-                        return Err(TransportIoError {
-                            error: SandboxError::IpcClosed,
-                            partial: total > 0,
-                        });
-                    }
-                    Ok(n) => total += n,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) if is_broken_pipe(&err) => {
-                        return Err(TransportIoError {
-                            error: SandboxError::IpcClosed,
-                            partial: total > 0,
-                        });
-                    }
-                    Err(err) => {
-                        return Err(TransportIoError {
-                            error: map_io_err(&err),
-                            partial: total > 0,
-                        });
-                    }
+            let deadline = checked_deadline(timeout).map_err(|error| TransportIoError {
+                error,
+                partial: false,
+            })?;
+            let timeout_ms_total = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+
+            match writer {
+                WindowsWriter::Overlapped(handle) => {
+                    let raw: HANDLE = handle.as_raw_handle().cast();
+                    write_overlapped_bounded(raw, buf, deadline, timeout_ms_total)
+                }
+                WindowsWriter::NonBlocking(handle) => {
+                    let raw: HANDLE = handle.as_raw_handle().cast();
+                    write_nonblocking_bounded(raw, buf, deadline, timeout_ms_total)
                 }
             }
-            writer.flush().map_err(|err| TransportIoError {
-                error: if is_broken_pipe(&err) {
-                    SandboxError::IpcClosed
-                } else {
-                    map_io_err(&err)
-                },
-                partial: !buf.is_empty(),
-            })?;
-            Ok(())
         }
 
         fn read_exact_bounded(
@@ -962,7 +1031,10 @@ mod windows_pipe {
                 error: SandboxError::IpcClosed,
                 partial: false,
             })?;
-            let deadline = Instant::now() + timeout;
+            let deadline = checked_deadline(timeout).map_err(|error| TransportIoError {
+                error,
+                partial: false,
+            })?;
             let timeout_ms_total = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
             let mut total = 0usize;
 
@@ -1001,6 +1073,180 @@ mod windows_pipe {
             self.writer = None;
             self.reader = None;
         }
+    }
+
+    fn write_overlapped_bounded(
+        handle: HANDLE,
+        buf: &[u8],
+        deadline: Instant,
+        timeout_ms_total: u64,
+    ) -> Result<(), TransportIoError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let event_handle = create_manual_reset_event().map_err(|error| TransportIoError {
+            error,
+            partial: false,
+        })?;
+        let event_raw: HANDLE = event_handle.as_raw_handle().cast();
+        let mut total = 0usize;
+
+        while total < buf.len() {
+            if deadline.checked_duration_since(Instant::now()).is_none() {
+                return Err(TransportIoError {
+                    error: SandboxError::IpcBackpressureTimeout {
+                        timeout_ms: timeout_ms_total,
+                    },
+                    partial: total > 0,
+                });
+            }
+            os_reset_event(event_raw);
+            let end = (total + OVERLAPPED_WRITE_CHUNK_BYTES).min(buf.len());
+            let chunk = &buf[total..end];
+            let mut overlapped = zeroed_overlapped(event_raw);
+
+            match os_write_file_overlapped(handle, chunk, &mut overlapped) {
+                Ok(true) => {
+                    total += finish_overlapped_transfer(handle, &overlapped, total)?;
+                }
+                Ok(false) => {
+                    total += await_or_cancel_overlapped_write(
+                        handle,
+                        event_raw,
+                        &overlapped,
+                        deadline,
+                        timeout_ms_total,
+                        total,
+                    )?;
+                }
+                Err(err) if is_pipe_write_closed(&err) => {
+                    return Err(TransportIoError {
+                        error: SandboxError::IpcClosed,
+                        partial: total > 0,
+                    });
+                }
+                Err(err) => {
+                    return Err(TransportIoError {
+                        error: map_io_err(&err),
+                        partial: total > 0,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn await_or_cancel_overlapped_write(
+        handle: HANDLE,
+        event_raw: HANDLE,
+        overlapped: &OVERLAPPED,
+        deadline: Instant,
+        timeout_ms_total: u64,
+        total_so_far: usize,
+    ) -> Result<usize, TransportIoError> {
+        let wait_ms = deadline
+            .checked_duration_since(Instant::now())
+            .map_or(0u32, |d| {
+                u32::try_from(d.as_millis()).unwrap_or(u32::MAX - 1)
+            });
+        let wait_res = os_wait_for_single_object(event_raw, wait_ms);
+        if wait_res == WAIT_OBJECT_0 {
+            return finish_overlapped_transfer(handle, overlapped, total_so_far);
+        }
+
+        // Cancel the pending IRP and ALWAYS wait for `GetOverlappedResult(..., TRUE)`
+        // before returning so the kernel never accesses `overlapped` or `chunk`
+        // after the caller's stack frame exits.
+        let _ = os_cancel_io_ex(handle, overlapped);
+        match os_get_overlapped_result_wait(handle, overlapped) {
+            Ok(n) if n > 0 => Ok(usize::try_from(n).unwrap_or(0)),
+            Ok(_) => Err(TransportIoError {
+                error: SandboxError::IpcClosed,
+                partial: true,
+            }),
+            Err(err) if is_operation_aborted(&err) || wait_res == WAIT_TIMEOUT => {
+                Err(TransportIoError {
+                    error: SandboxError::IpcBackpressureTimeout {
+                        timeout_ms: timeout_ms_total,
+                    },
+                    partial: true,
+                })
+            }
+            Err(err) if is_pipe_write_closed(&err) => Err(TransportIoError {
+                error: SandboxError::IpcClosed,
+                partial: true,
+            }),
+            Err(err) => Err(TransportIoError {
+                error: map_io_err(&err),
+                partial: true,
+            }),
+        }
+    }
+
+    fn finish_overlapped_transfer(
+        handle: HANDLE,
+        overlapped: &OVERLAPPED,
+        total_so_far: usize,
+    ) -> Result<usize, TransportIoError> {
+        match os_get_overlapped_result_wait(handle, overlapped) {
+            Ok(0) => Err(TransportIoError {
+                error: SandboxError::IpcClosed,
+                partial: total_so_far > 0,
+            }),
+            Ok(n) => Ok(usize::try_from(n).unwrap_or(0)),
+            Err(err) if is_pipe_write_closed(&err) => Err(TransportIoError {
+                error: SandboxError::IpcClosed,
+                partial: total_so_far > 0,
+            }),
+            Err(err) => Err(TransportIoError {
+                error: map_io_err(&err),
+                partial: total_so_far > 0,
+            }),
+        }
+    }
+
+    fn write_nonblocking_bounded(
+        handle: HANDLE,
+        buf: &[u8],
+        deadline: Instant,
+        timeout_ms_total: u64,
+    ) -> Result<(), TransportIoError> {
+        let mut total = 0usize;
+        while total < buf.len() {
+            let end = (total + OVERLAPPED_WRITE_CHUNK_BYTES).min(buf.len());
+            let chunk = &buf[total..end];
+            match os_write_file_sync(handle, chunk) {
+                Ok(n) if n > 0 => {
+                    total += usize::try_from(n).unwrap_or(0);
+                }
+                Ok(_) => {
+                    // On a `PIPE_NOWAIT` pipe, `WriteFile` succeeding with 0 bytes written
+                    // indicates the kernel pipe buffer is currently full.
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(TransportIoError {
+                            error: SandboxError::IpcBackpressureTimeout {
+                                timeout_ms: timeout_ms_total,
+                            },
+                            partial: total > 0,
+                        });
+                    };
+                    thread::sleep(remaining.min(Duration::from_millis(2)));
+                }
+                Err(err) if is_pipe_write_closed(&err) => {
+                    return Err(TransportIoError {
+                        error: SandboxError::IpcClosed,
+                        partial: total > 0,
+                    });
+                }
+                Err(err) => {
+                    return Err(TransportIoError {
+                        error: map_io_err(&err),
+                        partial: total > 0,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn pipe_eof_error(
@@ -1066,12 +1312,250 @@ mod windows_pipe {
                 == Some(ERROR_BROKEN_PIPE)
     }
 
+    fn is_pipe_write_closed(err: &io::Error) -> bool {
+        is_broken_pipe(err)
+            || err.raw_os_error().and_then(|code| u32::try_from(code).ok()) == Some(ERROR_NO_DATA)
+    }
+
+    fn is_io_pending(err: &io::Error) -> bool {
+        err.raw_os_error().and_then(|code| u32::try_from(code).ok()) == Some(ERROR_IO_PENDING)
+    }
+
+    fn is_operation_aborted(err: &io::Error) -> bool {
+        err.raw_os_error().and_then(|code| u32::try_from(code).ok())
+            == Some(ERROR_OPERATION_ABORTED)
+    }
+
+    /// Creates a private, unique, local-only Win32 named pipe pair returning
+    /// `(overlapped_write_handle, sync_read_handle)`.
+    ///
+    /// - The server write handle is opened with `PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED |
+    ///   FILE_FLAG_FIRST_PIPE_INSTANCE`, `nMaxInstances = 1`, `PIPE_REJECT_REMOTE_CLIENTS`,
+    ///   and non-inheritable default security attributes.
+    /// - The client read handle is opened with synchronous `GENERIC_READ` (`FILE_SHARE_NONE`),
+    ///   inheritable iff `client_inheritable == true` (for child process `stdin`).
+    pub(super) fn create_overlapped_write_pipe(
+        buffer_size: u32,
+        client_inheritable: bool,
+    ) -> Result<(OwnedHandle, OwnedHandle), SandboxError> {
+        let pipe_name = generate_unique_pipe_name_utf16();
+        let server_raw = os_create_named_pipe_outbound_overlapped(&pipe_name, buffer_size)?;
+        let server_handle = wrap_owned_handle(server_raw);
+        let client_raw = os_open_named_pipe_read_client(&pipe_name, client_inheritable)?;
+        let client_handle = wrap_owned_handle(client_raw);
+        Ok((server_handle, client_handle))
+    }
+
+    fn generate_unique_pipe_name_utf16() -> Vec<u16> {
+        static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = os_current_process_id();
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rand_a = veil_crypto::generate_nonce();
+        let rand_b = veil_crypto::generate_nonce();
+        let mut name = format!(r"\\.\pipe\veil-sandbox-ipc-{pid}-{seq}-");
+        for byte in rand_a.iter().chain(rand_b.iter().take(4)) {
+            let _ = write!(&mut name, "{byte:02x}");
+        }
+        name.encode_utf16().chain(core::iter::once(0)).collect()
+    }
+
+    #[allow(unsafe_code)]
+    fn os_current_process_id() -> u32 {
+        // SAFETY: `GetCurrentProcessId()` takes no pointers and is always safe to call.
+        unsafe { GetCurrentProcessId() }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_create_named_pipe_outbound_overlapped(
+        name_utf16: &[u16],
+        buffer_size: u32,
+    ) -> Result<HANDLE, SandboxError> {
+        let open_mode = PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
+        let pipe_mode =
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        let name_ptr = name_utf16.as_ptr();
+        // SAFETY: `name_ptr` points to a NUL-terminated UTF-16 pipe name; null security attributes
+        // create a non-inheritable single-instance local-only named pipe server handle.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name_ptr,
+                open_mode,
+                pipe_mode,
+                1,
+                buffer_size,
+                0,
+                0,
+                ptr::null(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            let err = io::Error::last_os_error();
+            return Err(SandboxError::IpcIo(format!(
+                "CreateNamedPipeW failed: {err}"
+            )));
+        }
+        Ok(handle)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_open_named_pipe_read_client(
+        name_utf16: &[u16],
+        inheritable: bool,
+    ) -> Result<HANDLE, SandboxError> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(24),
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: i32::from(inheritable),
+        };
+        let sa_ptr = if inheritable {
+            ptr::from_ref(&sa)
+        } else {
+            ptr::null()
+        };
+        let name_ptr = name_utf16.as_ptr();
+        // SAFETY: `name_ptr` points to a NUL-terminated UTF-16 pipe name and `sa_ptr` is either
+        // null or points to a valid initialized `SECURITY_ATTRIBUTES` struct.
+        let handle = unsafe {
+            CreateFileW(
+                name_ptr,
+                GENERIC_READ,
+                FILE_SHARE_NONE,
+                sa_ptr,
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            let err = io::Error::last_os_error();
+            return Err(SandboxError::IpcIo(format!(
+                "CreateFileW(named pipe read client) failed: {err}"
+            )));
+        }
+        Ok(handle)
+    }
+
+    #[allow(unsafe_code)]
+    fn create_manual_reset_event() -> Result<OwnedHandle, SandboxError> {
+        // SAFETY: Null security attributes and null name create a private unnamed manual-reset
+        // unsignaled event handle owned exclusively by the caller.
+        let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if raw.is_null() {
+            let err = io::Error::last_os_error();
+            return Err(SandboxError::IpcIo(format!("CreateEventW failed: {err}")));
+        }
+        Ok(wrap_owned_handle(raw))
+    }
+
+    #[allow(unsafe_code)]
+    fn os_reset_event(event: HANDLE) {
+        // SAFETY: `event` is a live owned Win32 manual-reset event handle.
+        let _ = unsafe { ResetEvent(event) };
+    }
+
+    #[allow(unsafe_code)]
+    fn zeroed_overlapped(event: HANDLE) -> OVERLAPPED {
+        let ov = MaybeUninit::<OVERLAPPED>::zeroed();
+        // SAFETY: `OVERLAPPED` is a C POD struct for which an all-zero representation is valid.
+        let mut initialized = unsafe { ov.assume_init() };
+        initialized.hEvent = event;
+        initialized
+    }
+
+    #[allow(unsafe_code)]
+    fn os_write_file_overlapped(
+        handle: HANDLE,
+        chunk: &[u8],
+        overlapped: &mut OVERLAPPED,
+    ) -> Result<bool, io::Error> {
+        let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+        let buf_ptr = chunk.as_ptr();
+        let ov_ptr = ptr::from_mut(overlapped);
+        // SAFETY: `handle` is a live overlapped pipe handle, `buf_ptr` is valid for `len`
+        // readable bytes until overlapped completion/cancellation is awaited via
+        // `GetOverlappedResult(..., TRUE)`, and `ov_ptr` points to a valid `OVERLAPPED`.
+        let ok = unsafe { WriteFile(handle, buf_ptr, len, ptr::null_mut(), ov_ptr) };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if is_io_pending(&err) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_wait_for_single_object(event: HANDLE, timeout_ms: u32) -> u32 {
+        // SAFETY: `event` is a live owned Win32 event handle.
+        unsafe { WaitForSingleObject(event, timeout_ms) }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_cancel_io_ex(handle: HANDLE, overlapped: &OVERLAPPED) -> bool {
+        let ov_ptr = ptr::from_ref(overlapped);
+        // SAFETY: `handle` is a live owned pipe handle and `ov_ptr` points to the pending
+        // `OVERLAPPED` structure registered with `WriteFile`.
+        unsafe { CancelIoEx(handle, ov_ptr) != 0 }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_get_overlapped_result_wait(
+        handle: HANDLE,
+        overlapped: &OVERLAPPED,
+    ) -> Result<u32, io::Error> {
+        let mut transferred: u32 = 0;
+        let ov_ptr = ptr::from_ref(overlapped);
+        let transferred_ptr = &raw mut transferred;
+        // SAFETY: `handle` is a live owned pipe handle, `ov_ptr` points to the live `OVERLAPPED`,
+        // `transferred_ptr` is writable, and `bWait = 1` blocks until the kernel finishes or aborts.
+        let ok = unsafe { GetOverlappedResult(handle, ov_ptr, transferred_ptr, 1) };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(transferred)
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_set_pipe_nowait(handle: HANDLE) -> Result<(), SandboxError> {
+        let mode: NAMED_PIPE_MODE = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+        let mode_ptr = &raw const mode;
+        // SAFETY: `handle` is a live owned Win32 pipe handle and `mode_ptr` points to a valid
+        // `NAMED_PIPE_MODE` value.
+        let ok = unsafe { SetNamedPipeHandleState(handle, mode_ptr, ptr::null(), ptr::null()) };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            return Err(SandboxError::IpcIo(format!(
+                "SetNamedPipeHandleState(PIPE_NOWAIT) failed: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_write_file_sync(handle: HANDLE, chunk: &[u8]) -> Result<u32, io::Error> {
+        let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+        let buf_ptr = chunk.as_ptr();
+        let mut written: u32 = 0;
+        let written_ptr = &raw mut written;
+        // SAFETY: `handle` is a live non-overlapped pipe handle, `buf_ptr` is valid for `len`
+        // readable bytes, and `written_ptr` points to a valid writable `u32`.
+        let ok = unsafe { WriteFile(handle, buf_ptr, len, written_ptr, ptr::null_mut()) };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(written)
+        }
+    }
+
     #[allow(unsafe_code)]
     fn os_peek_named_pipe(handle: HANDLE) -> Result<u32, io::Error> {
         let mut total_bytes_avail: u32 = 0;
         let avail_ptr = &raw mut total_bytes_avail;
-        // SAFETY: `handle` is a live owned Win32 anonymous pipe read handle; `avail_ptr`
-        // points to a valid writable `u32` and all other optional out-pointers are null.
+        // SAFETY: `handle` is a live owned Win32 pipe read handle; `avail_ptr` points to a
+        // valid writable `u32` and all other optional out-pointers are null.
         let ok = unsafe {
             PeekNamedPipe(
                 handle,
@@ -1089,35 +1573,32 @@ mod windows_pipe {
         }
     }
 
-    /// Creates a pair of Win32 anonymous pipes (`(read_file, write_file)`) with zero disk backing.
-    pub(super) fn create_anonymous_pipe(buffer_size: u32) -> Result<(File, File), SandboxError> {
-        let (read_raw, write_raw) = os_create_pipe(buffer_size)?;
-        let read_file = wrap_raw_file(read_raw);
-        let write_file = wrap_raw_file(write_raw);
-        Ok((read_file, write_file))
-    }
-
     #[allow(unsafe_code)]
-    fn os_create_pipe(buffer_size: u32) -> Result<(HANDLE, HANDLE), SandboxError> {
-        let mut read_handle: HANDLE = ptr::null_mut();
-        let mut write_handle: HANDLE = ptr::null_mut();
-        let read_ptr = &raw mut read_handle;
-        let write_ptr = &raw mut write_handle;
-        // SAFETY: `read_ptr` and `write_ptr` point to valid writable `HANDLE` slots;
-        // passing null `SECURITY_ATTRIBUTES` creates non-inheritable anonymous pipes.
-        let ok = unsafe { CreatePipe(read_ptr, write_ptr, ptr::null(), buffer_size) };
-        if ok == 0 {
-            let err = io::Error::last_os_error();
-            return Err(SandboxError::IpcIo(format!("CreatePipe failed: {err}")));
-        }
-        Ok((read_handle, write_handle))
+    fn wrap_owned_handle(handle: HANDLE) -> OwnedHandle {
+        // SAFETY: `handle` is a freshly created, non-null, exclusively owned Win32 handle.
+        unsafe { OwnedHandle::from_raw_handle(handle.cast()) }
     }
+}
 
-    #[allow(unsafe_code)]
-    fn wrap_raw_file(handle: HANDLE) -> File {
-        // SAFETY: `handle` is a freshly created, exclusively owned Win32 pipe handle from `CreatePipe`.
-        unsafe { File::from_raw_handle(handle.cast()) }
-    }
+/// Creates a private overlapped Win32 named pipe pair `(parent_write_overlapped, child_stdin_inheritable)`
+/// for [`crate::executor::OsPipeSandboxExecutor`] child `stdin` so parent writes enforce `io_timeout`.
+#[cfg(windows)]
+pub(crate) fn create_windows_child_stdin_pipe(
+    max_frame_bytes: usize,
+) -> Result<
+    (
+        std::os::windows::io::OwnedHandle,
+        std::os::windows::io::OwnedHandle,
+    ),
+    SandboxError,
+> {
+    let pipe_buf = u32::try_from(
+        max_frame_bytes
+            .saturating_add(IPC_FRAME_HEADER_LEN)
+            .min(64 * 1024),
+    )
+    .unwrap_or(64 * 1024);
+    windows_pipe::create_overlapped_write_pipe(pipe_buf, true)
 }
 
 /// Framed, backpressured, zero-disk IPC channel connecting the Tauri core to an
@@ -1173,7 +1654,7 @@ impl MemoryPipeChannel {
             let write_handle: OwnedHandle = stdin.into();
             let read_handle: OwnedHandle = stdout.into();
             let transport =
-                windows_pipe::WindowsPipeTransport::from_owned_handles(read_handle, write_handle);
+                windows_pipe::WindowsPipeTransport::from_child_handles(read_handle, write_handle)?;
             Ok(Self {
                 config,
                 transport: Box::new(transport),
@@ -1194,6 +1675,35 @@ impl MemoryPipeChannel {
                 recv_gate: None,
                 closed: false,
             })
+        }
+    }
+
+    /// Creates a [`MemoryPipeChannel`] on Windows from a child `stdout` read handle and an
+    /// overlapped named-pipe `stdin` write handle so parent writes enforce `io_timeout`.
+    #[cfg(windows)]
+    pub(crate) fn from_windows_overlapped_child_pipes(
+        read_handle: std::os::windows::io::OwnedHandle,
+        overlapped_write_handle: std::os::windows::io::OwnedHandle,
+        config: MemoryPipeConfig,
+    ) -> Result<Self, SandboxError> {
+        config.validate()?;
+        let transport = windows_pipe::WindowsPipeTransport::from_overlapped_writer(
+            read_handle,
+            overlapped_write_handle,
+        );
+        Ok(Self {
+            config,
+            transport: Box::new(transport),
+            send_gate: None,
+            recv_gate: None,
+            closed: false,
+        })
+    }
+
+    pub(crate) fn backpressure_close_handle(&self) -> BackpressureCloseHandle {
+        BackpressureCloseHandle {
+            send_gate: self.send_gate.clone(),
+            recv_gate: self.recv_gate.clone(),
         }
     }
 
@@ -1239,7 +1749,7 @@ impl MemoryPipeChannel {
             self.config.max_frame_bytes,
         )?;
 
-        let deadline = Instant::now() + self.config.io_timeout;
+        let deadline = checked_deadline(self.config.io_timeout)?;
         let configured_timeout_ms = self.config.timeout_ms();
 
         if let Some(gate) = &self.send_gate {
@@ -1299,7 +1809,7 @@ impl MemoryPipeChannel {
 
     /// Receives and validates the next framed message within `io_timeout`.
     pub fn recv_frame(&mut self) -> Result<IpcFrame, SandboxError> {
-        let deadline = Instant::now() + self.config.io_timeout;
+        let deadline = checked_deadline(self.config.io_timeout)?;
         self.recv_frame_inner(self.config.io_timeout, Some(deadline))
     }
 
@@ -1378,10 +1888,10 @@ impl MemoryPipeChannel {
             self.closed = true;
             self.transport.close();
             if let Some(gate) = &self.send_gate {
-                gate.mark_closed();
+                gate.close();
             }
             if let Some(gate) = &self.recv_gate {
-                gate.mark_closed();
+                gate.close();
             }
         }
     }
@@ -1457,25 +1967,31 @@ impl MemoryPipePair {
                     .min(64 * 1024),
             )
             .unwrap_or(64 * 1024);
-            let (child_read, parent_write) = windows_pipe::create_anonymous_pipe(pipe_buf)?;
-            let (parent_read, child_write) = windows_pipe::create_anonymous_pipe(pipe_buf)?;
+            let (parent_write, child_read) =
+                windows_pipe::create_overlapped_write_pipe(pipe_buf, false)?;
+            let (child_write, parent_read) =
+                windows_pipe::create_overlapped_write_pipe(pipe_buf, false)?;
             Ok(Self {
                 parent: MemoryPipeChannel {
                     config,
-                    transport: Box::new(windows_pipe::WindowsPipeTransport::from_files(
-                        parent_read,
-                        parent_write,
-                    )),
+                    transport: Box::new(
+                        windows_pipe::WindowsPipeTransport::from_overlapped_writer(
+                            parent_read,
+                            parent_write,
+                        ),
+                    ),
                     send_gate: Some(Arc::clone(&parent_to_child_gate)),
                     recv_gate: Some(Arc::clone(&child_to_parent_gate)),
                     closed: false,
                 },
                 child: MemoryPipeChannel {
                     config,
-                    transport: Box::new(windows_pipe::WindowsPipeTransport::from_files(
-                        child_read,
-                        child_write,
-                    )),
+                    transport: Box::new(
+                        windows_pipe::WindowsPipeTransport::from_overlapped_writer(
+                            child_read,
+                            child_write,
+                        ),
+                    ),
                     send_gate: Some(child_to_parent_gate),
                     recv_gate: Some(parent_to_child_gate),
                     closed: false,
@@ -1595,6 +2111,13 @@ impl SharedMemoryRegion {
     }
 
     /// On Linux, returns the raw `memfd` descriptor if backed by `memfd_create`.
+    ///
+    /// # Cross-Process Aliasing Synchronization Invariant
+    /// If a platform sandbox backend maps this `MAP_SHARED` `memfd` into a child process,
+    /// the caller MUST enforce strict external synchronization (for example, turn-taking
+    /// over the framed [`MemoryPipeChannel`]) so that the child process never mutates the
+    /// shared mapping concurrently while any Rust slice borrow ([`Self::as_slice`],
+    /// [`Self::as_mut_slice`], [`Self::read_at`], or [`Self::write_at`]) is live.
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn memfd_raw_fd(&self) -> Option<std::os::fd::RawFd> {
@@ -1651,6 +2174,11 @@ impl SharedMemoryRegion {
     }
 
     /// Returns an immutable view of the logical region bytes while not purged.
+    ///
+    /// # Cross-Process Aliasing Invariant
+    /// When the underlying mapping is shared with a child process (for example via
+    /// Linux `memfd` inheritance), callers must externally synchronize access so the
+    /// child cannot concurrently write to the mapping while the returned `&[u8]` is live.
     pub fn as_slice(&self) -> Result<&[u8], SandboxError> {
         if self.purged {
             return Err(SandboxError::SharedMemoryPurged);
@@ -1659,6 +2187,11 @@ impl SharedMemoryRegion {
     }
 
     /// Returns a mutable view of the logical region bytes while not purged.
+    ///
+    /// # Cross-Process Aliasing Invariant
+    /// When the underlying mapping is shared with a child process (for example via
+    /// Linux `memfd` inheritance), callers must externally synchronize access so the
+    /// child cannot concurrently read or write the mapping while the returned `&mut [u8]` is live.
     pub fn as_mut_slice(&mut self) -> Result<&mut [u8], SandboxError> {
         if self.purged {
             return Err(SandboxError::SharedMemoryPurged);
@@ -1687,7 +2220,7 @@ impl SharedMemoryRegion {
         let ptr = self.ptr.as_ptr();
         let len = self.mapped_len;
         // SAFETY: `self.ptr` points to a valid live OS mapping of `self.mapped_len` bytes
-        // owned exclusively by `self` until `Drop`.
+        // (`<= isize::MAX as usize`, enforced by `round_up_to_page`) owned by `self` until `Drop`.
         unsafe { core::slice::from_raw_parts(ptr, len) }
     }
 
@@ -1696,7 +2229,7 @@ impl SharedMemoryRegion {
         let ptr = self.ptr.as_ptr();
         let len = self.mapped_len;
         // SAFETY: `self.ptr` points to a valid live writable OS mapping of `self.mapped_len` bytes
-        // owned exclusively by `&mut self` until `Drop`.
+        // (`<= isize::MAX as usize`, enforced by `round_up_to_page`) owned by `&mut self` until `Drop`.
         unsafe { core::slice::from_raw_parts_mut(ptr, len) }
     }
 
@@ -1768,13 +2301,20 @@ fn os_page_size() -> usize {
 
 fn round_up_to_page(size: usize, page_size: usize) -> Result<usize, SandboxError> {
     let rem = size % page_size;
-    if rem == 0 {
-        Ok(size)
+    let rounded = if rem == 0 {
+        size
     } else {
         size.checked_add(page_size - rem).ok_or_else(|| {
             SandboxError::SharedMemoryAllocationFailed("requested capacity overflows usize".into())
-        })
+        })?
+    };
+    let max_slice_len = usize::try_from(isize::MAX).unwrap_or(usize::MAX / 2);
+    if rounded > max_slice_len {
+        return Err(SandboxError::SharedMemoryAllocationFailed(
+            "requested mapped capacity exceeds isize::MAX".into(),
+        ));
     }
+    Ok(rounded)
 }
 
 #[cfg(unix)]

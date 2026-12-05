@@ -1558,4 +1558,23 @@ async fn live_http_envelope_retrieve_gated_by_hardware_isolation_posture_and_neg
     let retrieve_body: Value = retrieve_resp.json().await.unwrap();
     assert_eq!(retrieve_body["current_key_version"], 1);
     assert_eq!(retrieve_body["envelopes"].as_array().unwrap().len(), 1);
+
+    // Verify policy-evaluation audit log entries include `device_hardware_isolation` metadata
+    // alongside `device_posture` for both deny and allow decisions.
+    let audit_events = srv.audit_store.list_audit_entries(None).await.unwrap();
+    assert_eq!(verify_audit_chain(&audit_events), Ok(()));
+    assert!(
+        audit_events.iter().any(|e| {
+            e.decision == "deny" && e.metadata_json["device_hardware_isolation"] == "software_only"
+        }),
+        "expected policy denial audit entry with device_hardware_isolation=software_only"
+    );
+    assert!(
+        audit_events.iter().any(|e| {
+            e.decision == "allow"
+                && e.reason_code == "POLICY_ALLOW"
+                && e.metadata_json["device_hardware_isolation"] == "windows_vbs_enclave"
+        }),
+        "expected policy allow audit entry with device_hardware_isolation=windows_vbs_enclave"
+    );
 }
