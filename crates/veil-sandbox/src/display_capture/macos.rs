@@ -59,8 +59,14 @@ unsafe fn retain_ns_view_on_main_thread(
 /// Resolves the attached `NSWindow` for a raw `AppKit` window handle.
 ///
 /// # Safety
-/// - If `raw_handle` is `RawWindowHandle::AppKit(handle)`, `handle.ns_view` must
-///   point to a live Objective-C object instance for the duration of this call.
+/// - If `raw_handle` is `RawWindowHandle::AppKit(handle)` and this function is called
+///   on the `AppKit` main thread, `handle.ns_view` must either point to a live, properly
+///   aligned Objective-C object instance valid for the duration of this call or be
+///   misaligned so the pointer alignment check rejects it before
+///   `retain_ns_view_on_main_thread` (`objc_retain`). Off-main-thread calls are rejected
+///   by `MainThreadMarker::new()` before inspecting or retaining `handle.ns_view`.
+/// - Passing a dangling or freed pointer that happens to be pointer-aligned on the macOS
+///   main thread is undefined behavior.
 #[allow(unsafe_code)]
 unsafe fn resolve_ns_window(
     raw_handle: RawWindowHandle,
@@ -113,8 +119,14 @@ unsafe fn resolve_ns_window(
 /// Applies `mode` to the macOS `NSWindow` identified by `raw_handle` and verifies readback.
 ///
 /// # Safety
-/// - If `raw_handle` is `RawWindowHandle::AppKit(handle)`, `handle.ns_view` must
-///   point to a live Objective-C object instance for the duration of this call.
+/// - If `raw_handle` is `RawWindowHandle::AppKit(handle)` and this function is called
+///   on the `AppKit` main thread, `handle.ns_view` must either point to a live, properly
+///   aligned Objective-C object instance valid for the duration of this call or be
+///   misaligned so the pointer alignment check rejects it before
+///   `retain_ns_view_on_main_thread` (`objc_retain`). Off-main-thread calls are rejected
+///   by `MainThreadMarker::new()` before inspecting or retaining `handle.ns_view`.
+/// - Passing a dangling or freed pointer that happens to be pointer-aligned on the macOS
+///   main thread is undefined behavior.
 #[allow(unsafe_code)]
 pub(super) unsafe fn apply(
     raw_handle: RawWindowHandle,
@@ -140,8 +152,14 @@ pub(super) unsafe fn apply(
 /// Queries the current macOS `NSWindow::sharingType` for `raw_handle`.
 ///
 /// # Safety
-/// - If `raw_handle` is `RawWindowHandle::AppKit(handle)`, `handle.ns_view` must
-///   point to a live Objective-C object instance for the duration of this call.
+/// - If `raw_handle` is `RawWindowHandle::AppKit(handle)` and this function is called
+///   on the `AppKit` main thread, `handle.ns_view` must either point to a live, properly
+///   aligned Objective-C object instance valid for the duration of this call or be
+///   misaligned so the pointer alignment check rejects it before
+///   `retain_ns_view_on_main_thread` (`objc_retain`). Off-main-thread calls are rejected
+///   by `MainThreadMarker::new()` before inspecting or retaining `handle.ns_view`.
+/// - Passing a dangling or freed pointer that happens to be pointer-aligned on the macOS
+///   main thread is undefined behavior.
 #[allow(unsafe_code)]
 pub(super) unsafe fn query(
     raw_handle: RawWindowHandle,

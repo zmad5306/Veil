@@ -49,13 +49,14 @@ use veil_cli::{
 };
 use veil_crypto::KdfParams;
 use veil_desktop::{
-    DesktopAppState, DesktopError, DesktopRuntimeConfig, DisplayProtectionConfig,
-    DisplayProtectionEnforcement, DisplayProtectionManager, DisplayProtectionSnapshotDto,
-    EditorApplyEditRequest, EditorEditOperation, EditorIoOpenRequest, EditorIoService,
-    EditorOpenSessionRequest, EditorRuntimeManager, EditorSaveDocumentRequest,
-    GetDocumentWatermarkSpecRequest, ListWorkspaceEntriesRequest, LoginRequest,
-    OpenDocumentSessionRequest, VerifyTotpRequest, ViewOnlyDocumentRequest, ViewerState,
-    WatermarkState, attach_viewer_purge_hook, fetch_view_only_payload_inner,
+    BrowseWorkspaceRequest, ChannelSyncEventSink, DesktopAppState, DesktopError,
+    DesktopRuntimeConfig, DisplayProtectionConfig, DisplayProtectionEnforcement,
+    DisplayProtectionManager, DisplayProtectionSnapshotDto, EditorApplyEditRequest,
+    EditorEditOperation, EditorIoOpenRequest, EditorIoService, EditorOpenSessionRequest,
+    EditorRuntimeManager, EditorSaveDocumentRequest, GetDocumentWatermarkSpecRequest,
+    ListWorkspaceEntriesRequest, LoginRequest, OpenDocumentSessionRequest, VerifyTotpRequest,
+    ViewOnlyDocumentRequest, ViewerState, WatermarkState, WorkspaceSyncEventSink,
+    WorkspaceSyncManager, attach_viewer_purge_hook, fetch_view_only_payload_inner,
     open_view_only_descriptor_inner, validate_embedded_security_configs,
 };
 use veil_sandbox::display_capture::{
@@ -424,28 +425,42 @@ impl DisplayProtectionHarness {
     }
 }
 
-/// Deterministic `StorageBackend` wrapper that pauses `get_blob()` at an async
-/// rendezvous gate so tests can deterministically inject mid-`.await` display-protection
-/// failures and purges during `open_document_session`.
+/// Deterministic `StorageBackend` wrapper that pauses `get_blob()` or
+/// `watch_sync_state()` at an async rendezvous gate so tests can deterministically
+/// inject mid-`.await` display-protection failures and purges.
 type PauseGate = (Arc<Notify>, Arc<Notify>);
+type WatchSyncGate = (PauseGate, Option<StorageError>);
 
 struct PausingStorageBackend {
     inner: Arc<dyn StorageBackend>,
-    gate: Arc<AsyncMutex<Option<PauseGate>>>,
+    get_blob_gate: Arc<AsyncMutex<Option<PauseGate>>>,
+    watch_sync_gate: Arc<AsyncMutex<Option<WatchSyncGate>>>,
 }
 
 impl PausingStorageBackend {
     fn new(inner: Arc<dyn StorageBackend>) -> Self {
         Self {
             inner,
-            gate: Arc::new(AsyncMutex::new(None)),
+            get_blob_gate: Arc::new(AsyncMutex::new(None)),
+            watch_sync_gate: Arc::new(AsyncMutex::new(None)),
         }
     }
 
     async fn arm_next_get_blob(&self) -> (Arc<Notify>, Arc<Notify>) {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        *self.gate.lock().await = Some((Arc::clone(&entered), Arc::clone(&release)));
+        *self.get_blob_gate.lock().await = Some((Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
+    }
+
+    async fn arm_next_watch_sync_state(
+        &self,
+        injected_error: Option<StorageError>,
+    ) -> (Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *self.watch_sync_gate.lock().await =
+            Some(((Arc::clone(&entered), Arc::clone(&release)), injected_error));
         (entered, release)
     }
 }
@@ -481,7 +496,7 @@ impl StorageBackend for PausingStorageBackend {
         address: &'a BlobAddress,
     ) -> BoxFuture<'a, Result<BlobObject, StorageError>> {
         Box::pin(async move {
-            let pending = self.gate.lock().await.take();
+            let pending = self.get_blob_gate.lock().await.take();
             if let Some((entered, release)) = pending {
                 entered.notify_one();
                 release.notified().await;
@@ -518,7 +533,17 @@ impl StorageBackend for PausingStorageBackend {
         &'a self,
         workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Result<SyncEventStream, StorageError>> {
-        self.inner.watch_sync_state(workspace_id)
+        Box::pin(async move {
+            let pending = self.watch_sync_gate.lock().await.take();
+            if let Some(((entered, release), injected_err)) = pending {
+                entered.notify_one();
+                release.notified().await;
+                if let Some(err) = injected_err {
+                    return Err(err);
+                }
+            }
+            self.inner.watch_sync_state(workspace_id).await
+        })
     }
 }
 
@@ -888,6 +913,42 @@ fn windows_mode_drift_detection_and_geometry_query_first_non_thrashing() {
     assert!(mac_rec.compliant);
     assert!(!mac_transitioned);
     assert_eq!(mac_mock.apply_count(), 1);
+    assert_eq!(
+        mac_rec.status,
+        Some(DisplayCaptureStatus::Protected {
+            mode: DisplayCaptureMode::MonitorOnly,
+            verified_readback: true,
+        }),
+        "macOS geometry query must preserve MonitorOnly status across NSWindowSharingNone equivalence"
+    );
+
+    // On Linux PlatformAdaptive, geometry query accurately reflects status transitions
+    // (e.g., Protected -> UnsupportedOnPlatform) without triggering spurious apply.
+    let linux_mock = Arc::new(MockDisplayCaptureProtector::new_verified());
+    let linux_mgr = DisplayProtectionManager::with_protector(
+        DisplayProtectionConfig {
+            mode: DisplayCaptureMode::MonitorOnly,
+            enforcement: DisplayProtectionEnforcement::PlatformAdaptive,
+            host_platform: "linux".to_owned(),
+        },
+        linux_mock.clone(),
+    )
+    .unwrap();
+    linux_mgr
+        .protect_synthetic("main", "wayland", "window_created", Ok(()))
+        .expect("Linux initial apply");
+    linux_mock.queue_query_result(Ok(DisplayCaptureStatus::UnsupportedOnPlatform {
+        platform: "linux".to_owned(),
+    }));
+    let (linux_rec, linux_transitioned) = linux_mgr
+        .reverify_synthetic_on_geometry_event("main", "wayland", "window_moved", Ok(()))
+        .expect("Linux PlatformAdaptive geometry query remains compliant");
+    assert!(linux_rec.compliant);
+    assert!(!linux_transitioned);
+    assert!(matches!(
+        linux_rec.status,
+        Some(DisplayCaptureStatus::UnsupportedOnPlatform { .. })
+    ));
 }
 
 #[test]
@@ -1612,4 +1673,294 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
         0,
         "no decrypted document may be committed after mid-.await display-protection purge"
     );
+}
+
+#[tokio::test]
+async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await() {
+    let harness = DisplayProtectionHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cli_cfg = tempfile::tempdir().unwrap();
+    let alice_email = "browse-toctou@veil.test";
+    let alice_password = "BrowseToctouPassword!2026";
+    let alice_device = "dev-alice-browse-toctou";
+    let alice_passphrase = "browse-toctou-keystore-passphrase";
+
+    let (alice_uid, alice_totp) = harness
+        .provision_user(
+            alice_cli_cfg.path(),
+            alice_email,
+            alice_password,
+            alice_device,
+            alice_passphrase,
+        )
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let ws_out = harness
+        .run_cli(
+            alice_cli_cfg.path(),
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Browse TOCTOU Vault",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+
+    harness
+        .assign_role(&mut admin, &workspace_id, &alice_uid, "editor")
+        .await;
+
+    let _ = harness
+        .encrypt_fixture(
+            alice_cli_cfg.path(),
+            &alice_totp,
+            alice_passphrase,
+            &workspace_id,
+            "board.txt",
+            "/Confidential/BoardPlan.txt",
+            Some("text/plain"),
+            SAMPLE_TXT_BYTES,
+        )
+        .await;
+
+    let nextcloud = Arc::new(
+        NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+            harness.sync_root.path().to_path_buf(),
+        ))
+        .unwrap(),
+    );
+    let pausing_backend = Arc::new(PausingStorageBackend::new(
+        nextcloud as Arc<dyn StorageBackend>,
+    ));
+
+    let desktop_cfg = DesktopRuntimeConfig {
+        server_url: harness.server_url.clone(),
+        nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+        config_dir: alice_cli_cfg.path().to_path_buf(),
+        sync_root: Some(harness.sync_root.path().to_path_buf()),
+        pinned_capability_key_fingerprint: None,
+        kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+    };
+    let state = Arc::new(
+        DesktopAppState::with_clock(desktop_cfg, harness.cli_clock())
+            .unwrap()
+            .with_storage_backend(Arc::clone(&pausing_backend) as Arc<dyn StorageBackend>),
+    );
+    let sync_mgr = Arc::new(WorkspaceSyncManager::new());
+    let _sync_hook = sync_mgr.attach_purge_hook(&state);
+
+    let mock_protector = Arc::new(MockDisplayCaptureProtector::new_verified());
+    let display_protection = Arc::new(
+        DisplayProtectionManager::with_protector(
+            DisplayProtectionConfig {
+                mode: DisplayCaptureMode::MonitorOnly,
+                enforcement: DisplayProtectionEnforcement::PlatformAdaptive,
+                host_platform: "windows".to_owned(),
+            },
+            mock_protector.clone(),
+        )
+        .unwrap(),
+    );
+    state.attach_display_protection(Arc::clone(&display_protection));
+
+    state
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password.to_owned()),
+            totp_code: None,
+        })
+        .await
+        .expect("login");
+    harness.advance_totp_window();
+    let totp_code = harness.generate_totp_code(&alice_totp);
+    let _ = state
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(totp_code),
+        })
+        .await
+        .expect("totp verify");
+
+    // Before protection is applied, browse_workspace_tree MUST fail closed immediately.
+    let (sink_pre, _rx_pre) = ChannelSyncEventSink::channel();
+    let pre_err = sync_mgr
+        .browse_workspace_tree(
+            &state,
+            BrowseWorkspaceRequest {
+                workspace_id: workspace_id.clone(),
+                device_id: Some(alice_device.to_owned()),
+                passphrase: SecretText::new(alice_passphrase.to_owned()),
+            },
+            sink_pre as Arc<dyn WorkspaceSyncEventSink>,
+        )
+        .await
+        .expect_err("browse_workspace_tree must fail closed before window protection");
+    assert!(matches!(pre_err, DesktopError::SecurityPolicyViolation(_)));
+    assert!(!sync_mgr.is_watching());
+
+    display_protection
+        .protect_synthetic("main", "win32", "window_created", Ok(()))
+        .expect("initial protection succeeds");
+
+    // Case A: Degrade display protection while `watch_sync_state().await` is paused ->
+    // MUST fail closed with SecurityPolicyViolation and stop the sync watcher immediately.
+    let (entered_a, release_a) = pausing_backend.arm_next_watch_sync_state(None).await;
+    let sync_a = Arc::clone(&sync_mgr);
+    let state_a = Arc::clone(&state);
+    let ws_a = workspace_id.clone();
+    let (sink_a, _rx_a) = ChannelSyncEventSink::channel();
+    let browse_task_a = tokio::spawn(async move {
+        sync_a
+            .browse_workspace_tree(
+                &state_a,
+                BrowseWorkspaceRequest {
+                    workspace_id: ws_a,
+                    device_id: Some(alice_device.to_owned()),
+                    passphrase: SecretText::new(alice_passphrase.to_owned()),
+                },
+                sink_a as Arc<dyn WorkspaceSyncEventSink>,
+            )
+            .await
+    });
+
+    entered_a.notified().await;
+    mock_protector.queue_query_result(Ok(DisplayCaptureStatus::Unprotected));
+    assert!(
+        display_protection
+            .verify_synthetic_query("main", "win32", "periodic_audit")
+            .is_err()
+    );
+    release_a.notify_one();
+
+    let outcome_a = browse_task_a.await.expect("task A must not panic");
+    assert!(
+        matches!(outcome_a, Err(DesktopError::SecurityPolicyViolation(_))),
+        "Case A: mid-watch_sync_state display protection failure must fail closed, got: {outcome_a:?}"
+    );
+    assert!(
+        !sync_mgr.is_watching(),
+        "Case A: sync watcher must be stopped immediately on display protection degradation"
+    );
+
+    // Restore protection before Case B.
+    display_protection
+        .protect_synthetic("main", "win32", "ipc_verify", Ok(()))
+        .expect("restore protection before Case B");
+
+    // Case B: Transient display-protection failure + immediate recovery while
+    // `watch_sync_state().await` is paused (`failure_epoch` bumped!) -> MUST STILL fail closed!
+    let (entered_b, release_b) = pausing_backend.arm_next_watch_sync_state(None).await;
+    let sync_b = Arc::clone(&sync_mgr);
+    let state_b = Arc::clone(&state);
+    let ws_b = workspace_id.clone();
+    let (sink_b, _rx_b) = ChannelSyncEventSink::channel();
+    let browse_task_b = tokio::spawn(async move {
+        sync_b
+            .browse_workspace_tree(
+                &state_b,
+                BrowseWorkspaceRequest {
+                    workspace_id: ws_b,
+                    device_id: Some(alice_device.to_owned()),
+                    passphrase: SecretText::new(alice_passphrase.to_owned()),
+                },
+                sink_b as Arc<dyn WorkspaceSyncEventSink>,
+            )
+            .await
+    });
+
+    entered_b.notified().await;
+    let epoch_before_b = display_protection.failure_epoch();
+    mock_protector.queue_apply_result(Err("transient DWM affinity glitch".to_owned()));
+    assert!(
+        display_protection
+            .protect_synthetic("main", "win32", "window_focused", Ok(()))
+            .is_err()
+    );
+    // Recover immediately so protection is healthy again before `watch_sync_state().await` resumes.
+    display_protection
+        .protect_synthetic("main", "win32", "ipc_verify", Ok(()))
+        .expect("protection recovered during pause");
+    assert!(
+        display_protection.failure_epoch() > epoch_before_b,
+        "transient failure must have bumped failure_epoch"
+    );
+    release_b.notify_one();
+
+    let outcome_b = browse_task_b.await.expect("task B must not panic");
+    assert!(
+        matches!(outcome_b, Err(DesktopError::SecurityPolicyViolation(_))),
+        "Case B: transient mid-watch_sync_state failure + recovery must fail closed via failure_epoch, got: {outcome_b:?}"
+    );
+    assert!(
+        !sync_mgr.is_watching(),
+        "Case B: sync watcher must be stopped immediately when failure_epoch changed"
+    );
+
+    // Case C: Degraded Offline fallback path on `watch_sync_state().await` MUST ALSO fail closed
+    // when display protection degrades mid-`.await` (never returning a degraded WorkspaceTreeDto!).
+    let (entered_c, release_c) = pausing_backend
+        .arm_next_watch_sync_state(Some(StorageError::Offline("simulated offline".to_owned())))
+        .await;
+    let sync_c = Arc::clone(&sync_mgr);
+    let state_c = Arc::clone(&state);
+    let ws_c = workspace_id.clone();
+    let (sink_c, _rx_c) = ChannelSyncEventSink::channel();
+    let browse_task_c = tokio::spawn(async move {
+        sync_c
+            .browse_workspace_tree(
+                &state_c,
+                BrowseWorkspaceRequest {
+                    workspace_id: ws_c,
+                    device_id: Some(alice_device.to_owned()),
+                    passphrase: SecretText::new(alice_passphrase.to_owned()),
+                },
+                sink_c as Arc<dyn WorkspaceSyncEventSink>,
+            )
+            .await
+    });
+
+    entered_c.notified().await;
+    mock_protector.queue_query_result(Ok(DisplayCaptureStatus::Unprotected));
+    assert!(
+        display_protection
+            .verify_synthetic_query("main", "win32", "periodic_audit")
+            .is_err()
+    );
+    release_c.notify_one();
+
+    let outcome_c = browse_task_c.await.expect("task C must not panic");
+    assert!(
+        matches!(outcome_c, Err(DesktopError::SecurityPolicyViolation(_))),
+        "Case C: Offline fallback path must not return WorkspaceTreeDto after display protection loss, got: {outcome_c:?}"
+    );
+    assert!(!sync_mgr.is_watching());
+
+    // After restoring verified protection, a fresh browse succeeds cleanly and starts watching.
+    display_protection
+        .protect_synthetic("main", "win32", "ipc_verify", Ok(()))
+        .expect("restore protection for clean browse");
+    let (sink_ok, _rx_ok) = ChannelSyncEventSink::channel();
+    let tree = sync_mgr
+        .browse_workspace_tree(
+            &state,
+            BrowseWorkspaceRequest {
+                workspace_id,
+                device_id: Some(alice_device.to_owned()),
+                passphrase: SecretText::new(alice_passphrase.to_owned()),
+            },
+            sink_ok as Arc<dyn WorkspaceSyncEventSink>,
+        )
+        .await
+        .expect("clean browse succeeds when display protection remains verified");
+    assert_eq!(tree.display_name, "Browse TOCTOU Vault");
+    assert_eq!(tree.total_files, 1);
+    assert!(sync_mgr.is_watching());
+    let _ = sync_mgr.stop_and_purge();
 }

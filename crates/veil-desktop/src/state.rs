@@ -2637,7 +2637,7 @@ impl DesktopAppState {
         lock_unpoisoned(&self.document_loss_hooks).push(Arc::new(hook));
     }
 
-    fn current_display_protection_manager_and_epoch(
+    pub(crate) fn current_display_protection_manager_and_epoch(
         &self,
     ) -> Result<Option<(Arc<DisplayProtectionManager>, u64)>, DesktopError> {
         let manager = match self.display_protection.lock() {

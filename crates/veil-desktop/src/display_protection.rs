@@ -640,10 +640,15 @@ impl DisplayProtectionManager {
     /// its label in the destroyed set so late lifecycle/IPC failures cannot resurrect
     /// it as a ghost entry, and increments [`Self::failure_epoch`].
     pub fn unregister_window(&self, window_label: &str) {
-        self.bump_failure_epoch();
-        if let Ok(mut guard) = self.windows.lock() {
-            guard.windows.remove(window_label);
-            guard.destroyed_windows.insert(window_label.to_owned());
+        match self.windows.lock() {
+            Ok(mut guard) => {
+                guard.windows.remove(window_label);
+                guard.destroyed_windows.insert(window_label.to_owned());
+                self.bump_failure_epoch();
+            }
+            Err(_poisoned) => {
+                self.bump_failure_epoch();
+            }
         }
     }
 
@@ -1081,10 +1086,17 @@ impl DisplayProtectionManager {
             });
         }
 
-        // Preserve existing compliant status on non-Windows hosts where `MonitorOnly`
+        // Preserve existing compliant `Protected` status on macOS where `MonitorOnly`
         // and `ExcludeFromCapture` map to the same OS flag (`NSWindowSharingNone`) so
-        // geometry queries do not emit spurious status transitions.
-        if self.config.host_platform == "windows" {
+        // geometry queries do not emit spurious status transitions, while accurately
+        // reflecting status updates on Windows and Linux.
+        let preserve_macos_protected = self.config.host_platform == "macos"
+            && matches!(
+                existing.dto.status,
+                Some(DisplayCaptureStatus::Protected { .. })
+            )
+            && matches!(observed_status, DisplayCaptureStatus::Protected { .. });
+        if !preserve_macos_protected {
             existing.dto.status = Some(observed_status);
         }
         trigger.clone_into(&mut existing.dto.last_trigger);
