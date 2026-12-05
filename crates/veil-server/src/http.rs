@@ -919,6 +919,8 @@ struct KeyEnvelopeAccessResponse {
     totp_verified_at: DateTime<Utc>,
     envelopes: Vec<WrappedKeyEnvelopeResponse>,
     capability_claim: SignedCapabilityClaim,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    active_recipient_user_ids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2573,6 +2575,45 @@ async fn execute_envelope_retrieval(
         .map(WrappedKeyEnvelopeResponse::from)
         .collect();
 
+    // When the caller holds Editable + KeyRotate authorization, include the distinct opaque
+    // user IDs holding active, non-revoked envelopes at `current_key_version` so key rotation
+    // preserves the document owner and all existing authorized collaborators without exposing
+    // any other user's ciphertext envelopes or keys.
+    let active_recipient_user_ids = if capabilities.access_mode == AccessMode::Editable {
+        let can_rotate = matches!(
+            evaluate_request_policy(
+                state,
+                claims,
+                step_up,
+                client_ip,
+                Some(&device),
+                PolicyAction::KeyRotate,
+                &scope,
+                resource.classification_tags.clone(),
+                now,
+            )
+            .await?,
+            PolicyDecision::Allow { .. }
+        );
+        if can_rotate {
+            let mut distinct_users = std::collections::BTreeSet::new();
+            let all_active = state
+                .key_vault
+                .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, true)
+                .await?;
+            for env in &all_active {
+                if env.key_version == resource.current_key_version {
+                    distinct_users.insert(env.recipient_user_id.as_str().to_owned());
+                }
+            }
+            distinct_users.into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let capability_claim = state.capability_signer.issue_signed_claim(
         CapabilityClaimInput {
             claim_id,
@@ -2599,6 +2640,7 @@ async fn execute_envelope_retrieval(
         totp_verified_at: step_up.verified_at,
         envelopes,
         capability_claim,
+        active_recipient_user_ids,
     }))
 }
 

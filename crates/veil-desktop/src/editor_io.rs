@@ -36,9 +36,10 @@ use std::io::Cursor;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest as _, Sha256};
 use tauri::State;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -80,6 +81,9 @@ const MEMORY_PIPE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Maximum optimistic-concurrency retries when updating `EncryptedWorkspaceManifest`.
 const MAX_MANIFEST_UPDATE_RETRIES: usize = 4;
+
+/// Default bounded execution timeout for external anonymous-pipe helper processes.
+pub const DEFAULT_ANONYMOUS_PIPE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // RAII Purge Scope Guard
@@ -229,13 +233,36 @@ pub async fn stream_bytes_via_memory_duplex(
 /// Streams `plaintext` strictly through OS anonymous pipes (`Stdio::piped()`) into a
 /// sanitized, persistence-hardened external helper executable (`Command::env_clear()`)
 /// and captures its stdout strictly into a bounded [`Zeroizing<Vec<u8>>`] buffer with
-/// zero temporary files on disk and deterministic child reaping on error.
+/// zero temporary files on disk, `kill_on_drop(true)`, bounded timeout, and deterministic
+/// child reaping on error or timeout.
 pub async fn stream_through_anonymous_stdio_pipe(
     executable: &Path,
     args: &[String],
     hardening: &EditorPersistenceHardening,
     plaintext: &[u8],
     max_output_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+    stream_through_anonymous_stdio_pipe_with_timeout(
+        executable,
+        args,
+        hardening,
+        plaintext,
+        max_output_bytes,
+        DEFAULT_ANONYMOUS_PIPE_TIMEOUT,
+    )
+    .await
+}
+
+/// Streams `plaintext` strictly through OS anonymous pipes (`Stdio::piped()`) with an
+/// explicit bounded execution timeout and unconditional `kill_on_drop(true)` reaping.
+#[allow(clippy::too_many_lines)]
+pub async fn stream_through_anonymous_stdio_pipe_with_timeout(
+    executable: &Path,
+    args: &[String],
+    hardening: &EditorPersistenceHardening,
+    plaintext: &[u8],
+    max_output_bytes: usize,
+    timeout: Duration,
 ) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
     hardening.validate()?;
     if !executable.is_absolute() {
@@ -260,7 +287,8 @@ pub async fn stream_through_anonymous_stdio_pipe(
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|err| {
         DesktopError::Runtime(format!(
@@ -313,28 +341,38 @@ pub async fn stream_through_anonymous_stdio_pipe(
         Ok::<Zeroizing<Vec<u8>>, DesktopError>(out)
     };
 
-    let io_res = tokio::try_join!(write_fut, read_fut);
-    let output = match io_res {
-        Ok(((), buf)) => buf,
-        Err(err) => {
+    let timed = tokio::time::timeout(timeout, async {
+        let ((), output) = tokio::try_join!(write_fut, read_fut)?;
+        let status = child.wait().await.map_err(|err| {
+            DesktopError::Runtime(format!(
+                "failed while waiting for anonymous-pipe editor helper: {err}"
+            ))
+        })?;
+        if !status.success() {
+            return Err(DesktopError::Runtime(format!(
+                "anonymous-pipe editor helper exited with non-zero status `{status}`"
+            )));
+        }
+        Ok::<Zeroizing<Vec<u8>>, DesktopError>(output)
+    })
+    .await;
+
+    match timed {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Err(err);
+            Err(err)
         }
-    };
-
-    let status = child.wait().await.map_err(|err| {
-        DesktopError::Runtime(format!(
-            "failed while waiting for anonymous-pipe editor helper: {err}"
-        ))
-    })?;
-    if !status.success() {
-        return Err(DesktopError::Runtime(format!(
-            "anonymous-pipe editor helper exited with non-zero status `{status}`"
-        )));
+        Err(_elapsed) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(DesktopError::Runtime(format!(
+                "anonymous-pipe editor helper timed out after {} ms",
+                timeout.as_millis()
+            )))
+        }
     }
-
-    Ok(output)
 }
 
 // ---------------------------------------------------------------------------
@@ -442,7 +480,9 @@ pub struct EditorSaveDocumentRequest {
     #[serde(default)]
     pub rotate_key: bool,
     /// Optional explicit AEAD cipher suite override when rotating (defaults to existing suite).
-    #[serde(default)]
+    /// Accepts both kebab-case (`"aes-256-gcm"`, `"chacha20-poly1305"`) and `PascalCase`
+    /// (`"Aes256Gcm"`, `"ChaCha20Poly1305"`) wire encodings.
+    #[serde(default, deserialize_with = "deserialize_optional_cipher_suite")]
     pub cipher_suite: Option<CipherSuite>,
     /// Optional additional authorized recipient user IDs to include when rotating keys.
     #[serde(default)]
@@ -547,20 +587,19 @@ pub struct EditorIoCloseResponseDto {
 }
 
 /// Secret-free observer handle allowing integration tests to verify that a closed
-/// channel's authentication token and staging [`SecretBuffer`] were deterministically
-/// scrubbed (`is_purged() == true`) without ever exposing raw bytes.
+/// channel's authentication token [`SecretBuffer`] was deterministically scrubbed
+/// (`is_purged() == true`) without retaining any plaintext copies or exposing raw bytes.
 #[derive(Clone)]
 pub struct ChannelPurgeObserver {
     auth_token: SharedSecretHandle<SecretBuffer>,
-    staging_buffer: SharedSecretHandle<SecretBuffer>,
 }
 
 impl ChannelPurgeObserver {
-    /// Returns `true` when both the per-channel CSPRNG auth token and staging buffer
-    /// have been scrubbed and unmapped via [`PurgeRegistry::on_file_close()`].
+    /// Returns `true` when the per-channel CSPRNG authentication token has been
+    /// scrubbed and unmapped via [`PurgeRegistry::on_file_close()`].
     #[must_use]
     pub fn is_fully_purged(&self) -> bool {
-        self.auth_token.is_purged() && self.staging_buffer.is_purged()
+        self.auth_token.is_purged()
     }
 }
 
@@ -568,7 +607,6 @@ impl fmt::Debug for ChannelPurgeObserver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChannelPurgeObserver")
             .field("auth_token_purged", &self.auth_token.is_purged())
-            .field("staging_buffer_purged", &self.staging_buffer.is_purged())
             .finish()
     }
 }
@@ -583,7 +621,6 @@ struct ActiveIoChannel {
     transport_kind: MemoryTransportKind,
     channel_registry: PurgeRegistry,
     auth_token_handle: SharedSecretHandle<SecretBuffer>,
-    staging_buffer_handle: SharedSecretHandle<SecretBuffer>,
     bytes_streamed_in: u64,
     bytes_streamed_out: u64,
 }
@@ -596,7 +633,6 @@ impl ActiveIoChannel {
     fn observer(&self) -> ChannelPurgeObserver {
         ChannelPurgeObserver {
             auth_token: self.auth_token_handle.clone(),
-            staging_buffer: self.staging_buffer_handle.clone(),
         }
     }
 }
@@ -782,24 +818,11 @@ impl EditorIoService {
             ));
         }
 
-        // Optionally close & zeroize previous editor sessions/channels when switching documents.
-        let mut purged_previous_sessions = 0usize;
-        if request.close_previous_editor_sessions {
-            let mut prev_ids: BTreeSet<Uuid> =
-                lock_unpoisoned(&self.channels).keys().copied().collect();
-            prev_ids.extend(editor.active_session_ids());
-            for prev_id in prev_ids {
-                let _ = self.close_channel(prev_id);
-                if editor.close_session(prev_id).is_ok() {
-                    purged_previous_sessions = purged_previous_sessions.saturating_add(1);
-                }
-                let _ = state.close_document_session(prev_id);
-            }
-        }
-
         // Step 1: Request Editable capability from veil-server, offline-verify Ed25519 claim,
         // unwrap DEK in pinned memory, fetch encrypted blob from StorageBackend, verify AEAD tag,
         // and decrypt strictly into swap-pinned ZeroizingPlaintext in DesktopAppState.
+        // Note: Previous editor sessions are closed AFTER this new open validates so failed opens
+        // (e.g., wrong passphrase, ViewOnly, or .pdf) never destroy unsaved edits in an open doc.
         let open_req = OpenDocumentSessionRequest {
             workspace_id: request.workspace_id,
             resource_id: request.resource_id,
@@ -881,28 +904,20 @@ impl EditorIoService {
         };
 
         let bytes_streamed = u64::try_from(delivered_plaintext.len()).unwrap_or(u64::MAX);
-        let staging_secret =
-            match SecretBuffer::with_policy(&delivered_plaintext, MemoryLockPolicy::NoLock) {
-                Ok(buf) => buf,
-                Err(err) => {
-                    let _ = channel_registry.on_file_close();
-                    let _ = state.close_document_session(doc_id);
-                    return Err(err.into());
-                }
-            };
-        let staging_buffer_handle = channel_registry.register_secret(staging_secret);
 
         // Re-verify session continuity after async duplex streaming.
         if let Err(err) =
             state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
         {
+            drop(delivered_plaintext);
             let _ = channel_registry.on_file_close();
             let _ = state.close_document_session(doc_id);
             return Err(err);
         }
 
-        // Step 3: Deliver pipe-transferred plaintext bytes directly into EditorRuntimeManager.
-        let buffer = match editor.open_session_from_streamed_bytes(
+        // Step 3: Deliver pipe-transferred plaintext bytes directly into EditorRuntimeManager
+        // (consuming and zeroizing `delivered_plaintext` without retaining a stale duplicate copy).
+        let mut buffer = match editor.open_session_from_streamed_bytes(
             state,
             doc_id,
             Some(owner_session_id),
@@ -916,8 +931,26 @@ impl EditorIoService {
             }
         };
 
-        // Step 4: Register active I/O channel and attach per-document purge hook so document
-        // close or workspace switch immediately zeroizes channel tokens and staging buffers.
+        // Step 3b: Now that the new editable document is validated and loaded, close & zeroize
+        // any prior editor sessions, channels, and document sessions on document switch.
+        let mut purged_previous_sessions = 0usize;
+        if request.close_previous_editor_sessions {
+            let mut prev_ids: BTreeSet<Uuid> =
+                lock_unpoisoned(&self.channels).keys().copied().collect();
+            prev_ids.extend(editor.active_session_ids());
+            prev_ids.remove(&doc_id);
+            for prev_id in prev_ids {
+                let _ = self.close_channel(prev_id);
+                if editor.close_session(prev_id).is_ok() {
+                    purged_previous_sessions = purged_previous_sessions.saturating_add(1);
+                }
+                let _ = state.close_document_session(prev_id);
+            }
+            buffer.runtime.active_editor_sessions = editor.active_session_count();
+        }
+
+        // Step 4: Register active I/O channel (tracking only channel metadata + 32-byte auth
+        // token in `PurgeRegistry`, zero duplicate plaintext copies) and attach per-document hook.
         let channel_id = Uuid::new_v4();
         let active_channel = ActiveIoChannel {
             channel_id,
@@ -925,7 +958,6 @@ impl EditorIoService {
             transport_kind: MemoryTransportKind::TokioDuplexPipe,
             channel_registry,
             auth_token_handle,
-            staging_buffer_handle,
             bytes_streamed_in: bytes_streamed,
             bytes_streamed_out: 0,
         };
@@ -1120,11 +1152,12 @@ impl EditorIoService {
         let current_dek_key = PayloadKey::from_secret_buffer(current_dek_buf)?;
         let current_dek_handle = op_registry.register_secret(current_dek_key);
 
-        // Step 4: Increment DocumentMetadata revision in memory.
+        // Step 4: Increment DocumentMetadata revision in memory (clamping against clock skew).
         let save_ts = state.now();
         let (updated_doc_version, updated_modified_at, doc_virtual_path) =
             save_ctx.metadata_handle.with_lock(|meta| {
-                meta.record_revision(save_ts, Some(plaintext_len_u64))?;
+                let effective_save_ts = save_ts.max(meta.created_at);
+                meta.record_revision(effective_save_ts, Some(plaintext_len_u64))?;
                 Ok::<(u64, DateTime<Utc>, String), DesktopError>((
                     meta.version,
                     meta.modified_at,
@@ -1208,7 +1241,7 @@ impl EditorIoService {
                 initial_switch_epoch,
             )?;
 
-            let tracked_collaborators = if let Some(mctx) = &manifest_ctx {
+            let mut tracked_collaborators = if let Some(mctx) = &manifest_ctx {
                 read_tracked_collaborators(
                     backend.as_ref(),
                     &op_registry,
@@ -1221,9 +1254,22 @@ impl EditorIoService {
                 BTreeSet::new()
             };
 
+            state.verify_save_session_continuity(
+                expected_session_id,
+                doc_id,
+                initial_switch_epoch,
+            )?;
+
+            // Merge server-authoritative active envelope recipients (including document owner
+            // and all active collaborators) so rotating keys can never lock out any authorized user.
+            tracked_collaborators.extend(retrieved.active_recipient_user_ids.iter().cloned());
+
             let (target_recipients, surviving_collaborators) = collect_target_device_pubkeys(
                 state,
                 &save_ctx.session_handle,
+                expected_session_id,
+                doc_id,
+                initial_switch_epoch,
                 &core_ws_id,
                 &resource_id,
                 &device_id,
@@ -1306,6 +1352,73 @@ impl EditorIoService {
                 )
                 .await?;
 
+            // Re-verify session continuity IMMEDIATELY after Step A1 and BEFORE Step A2 (`rotate_keys`).
+            // On lock/logout/workspace switch, roll back and delete the uncommitted new blob.
+            if let Err(err) = state.verify_save_session_continuity(
+                expected_session_id,
+                doc_id,
+                initial_switch_epoch,
+            ) {
+                rollback_uncommitted_blob(
+                    backend.as_ref(),
+                    &new_blob_addr,
+                    &committed_meta.version,
+                    manifest_ctx.as_ref(),
+                )
+                .await;
+                return Err(err);
+            }
+
+            // Re-verify `old_blob_addr`'s VersionToken right before calling `POST /v1/keys/rotate`
+            // so any concurrent standard save landing mid-rotation triggers rollback + Conflict
+            // instead of silent clobber.
+            let pre_rotate_blobs = match backend.list_blobs(&storage_ws_id).await {
+                Ok(b) => b,
+                Err(err) => {
+                    rollback_uncommitted_blob(
+                        backend.as_ref(),
+                        &new_blob_addr,
+                        &committed_meta.version,
+                        manifest_ctx.as_ref(),
+                    )
+                    .await;
+                    return Err(DesktopError::Storage(err));
+                }
+            };
+            if let Err(err) = state.verify_save_session_continuity(
+                expected_session_id,
+                doc_id,
+                initial_switch_epoch,
+            ) {
+                rollback_uncommitted_blob(
+                    backend.as_ref(),
+                    &new_blob_addr,
+                    &committed_meta.version,
+                    manifest_ctx.as_ref(),
+                )
+                .await;
+                return Err(err);
+            }
+            let pre_rotate_remote_version = pre_rotate_blobs
+                .iter()
+                .find(|m| m.id.as_str() == old_blob_name.as_str())
+                .map(|m| m.version.clone());
+            if pre_rotate_remote_version.as_ref() != Some(&save_ctx.expected_blob_version) {
+                rollback_uncommitted_blob(
+                    backend.as_ref(),
+                    &new_blob_addr,
+                    &committed_meta.version,
+                    manifest_ctx.as_ref(),
+                )
+                .await;
+                return Err(DesktopError::Storage(StorageError::Conflict {
+                    workspace_id: storage_ws_id.as_str().to_owned(),
+                    blob_id: old_blob_name.as_str().to_owned(),
+                    expected: Some(save_ctx.expected_blob_version.as_str().to_owned()),
+                    actual: pre_rotate_remote_version.map(|v| v.as_str().to_owned()),
+                }));
+            }
+
             // Step A2: Submit rotated wrapped envelopes to veil-server; on ANY failure,
             // immediately roll back and delete the uncommitted new blob!
             let rotate_res = {
@@ -1330,24 +1443,24 @@ impl EditorIoService {
             let rotate_resp = match rotate_res {
                 Ok(resp) => resp,
                 Err(err) => {
-                    // Roll back uncommitted new blob cleanly while preserving original blob + key.
-                    if backend
-                        .delete_blob(&new_blob_addr, Some(&committed_meta.version))
-                        .await
-                        .is_err()
-                    {
-                        let _ = backend.delete_blob(&new_blob_addr, None).await;
-                    }
-                    if let Some(mctx) = manifest_ctx {
-                        mctx.wkek_handle.purge_now();
-                    }
+                    rollback_uncommitted_blob(
+                        backend.as_ref(),
+                        &new_blob_addr,
+                        &committed_meta.version,
+                        manifest_ctx.as_ref(),
+                    )
+                    .await;
                     return Err(err.into());
                 }
             };
 
             // Step A3: Update WorkspaceManifest with optimistic-concurrency retry.
+            // Because `POST /v1/keys/rotate` has already committed on `veil-server`, if manifest
+            // update fails we MUST still synchronize local `DesktopAppState` & `EditorRuntimeManager`
+            // (or close/purge if `close_after_save`) before returning the manifest error so the
+            // active editor session is never wedged in permanent `Conflict`.
             let updated_manifest_rev = if let Some(mctx) = manifest_ctx {
-                let rev = update_workspace_manifest_with_retry(
+                let rev_res = update_workspace_manifest_with_retry(
                     backend.as_ref(),
                     &op_registry,
                     &crypto_ws_id,
@@ -1367,17 +1480,70 @@ impl EditorIoService {
                         Ok(())
                     },
                 )
-                .await?;
+                .await;
                 mctx.wkek_handle.purge_now();
-                Some(rev)
+                match rev_res {
+                    Ok(rev) => Some(rev),
+                    Err(manifest_err) => {
+                        if request.close_after_save {
+                            let _ = editor.close_session(doc_id);
+                            let _ = self.close_channel(doc_id);
+                            let _ = state.close_document_session(doc_id);
+                        } else if let Ok(next_plaintext) =
+                            plaintext_handle.with_lock(|pt| pt.try_clone())
+                        {
+                            let next_meta = save_ctx.metadata_handle.with_lock(|m| m.clone());
+                            let _ = state.commit_saved_document_state(
+                                expected_session_id,
+                                doc_id,
+                                initial_switch_epoch,
+                                SavedDocumentCommit {
+                                    opaque_blob_id: new_blob_name.as_str().to_owned(),
+                                    blob_version: committed_meta.version.clone(),
+                                    key_version: rotate_resp.current_key_version,
+                                    cipher_suite: new_cipher.as_str().to_owned(),
+                                    metadata: next_meta,
+                                    plaintext: next_plaintext,
+                                    plaintext_bytes: plaintext_len_u64,
+                                    plaintext_sha256: plaintext_sha256.clone(),
+                                    claim_expires_at: retrieved.capability_claim.claims.expires_at,
+                                },
+                            );
+                            let _ = editor.mark_session_saved(
+                                doc_id,
+                                expected_session_id,
+                                saved_editor_revision,
+                                updated_modified_at,
+                            );
+                        }
+                        tracing::warn!(
+                            workspace_id = %core_ws_id,
+                            resource_id = %resource_id,
+                            new_blob_id = %new_blob_name,
+                            key_version = rotate_resp.current_key_version,
+                            error = %manifest_err,
+                            "workspace manifest update failed after server key rotation commit; local editor session synchronized to rotated state"
+                        );
+                        return Err(manifest_err);
+                    }
+                }
             } else {
                 None
             };
 
             // Step A4: Only AFTER server commit + manifest update succeed, delete old blob.
-            let _ = backend
+            if let Err(del_err) = backend
                 .delete_blob(&old_blob_addr, Some(&save_ctx.expected_blob_version))
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %resource_id,
+                    old_blob_id = %old_blob_name,
+                    error = %del_err,
+                    "superseded old blob deletion failed after key rotation commit"
+                );
+            }
 
             (
                 new_blob_name,
@@ -1447,6 +1613,11 @@ impl EditorIoService {
         // Step 5: Synchronize Rust-side DesktopAppState & EditorRuntimeManager or close & zeroize.
         let mut purged_targets = 0usize;
         if request.close_after_save {
+            let continuity_res = state.verify_save_session_continuity(
+                expected_session_id,
+                doc_id,
+                initial_switch_epoch,
+            );
             if let Ok(ed_close) = editor.close_session(doc_id) {
                 purged_targets = purged_targets.saturating_add(ed_close.purged_targets);
             }
@@ -1455,6 +1626,7 @@ impl EditorIoService {
             if let Ok(doc_close) = state.close_document_session(doc_id) {
                 purged_targets = purged_targets.saturating_add(doc_close.purged_targets);
             }
+            continuity_res?;
         } else {
             let next_meta = save_ctx.metadata_handle.with_lock(|m| m.clone());
             let next_plaintext = plaintext_handle.with_lock(|pt| pt.try_clone())?;
@@ -1779,10 +1951,31 @@ where
     ))
 }
 
-#[allow(clippy::too_many_lines)]
+async fn rollback_uncommitted_blob(
+    backend: &dyn StorageBackend,
+    new_blob_addr: &BlobAddress,
+    committed_version: &veil_storage::VersionToken,
+    manifest_ctx: Option<&UnlockedManifestContext>,
+) {
+    if backend
+        .delete_blob(new_blob_addr, Some(committed_version))
+        .await
+        .is_err()
+    {
+        let _ = backend.delete_blob(new_blob_addr, None).await;
+    }
+    if let Some(mctx) = manifest_ctx {
+        mctx.wkek_handle.purge_now();
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn collect_target_device_pubkeys(
     state: &DesktopAppState,
     session_handle: &SharedSecretHandle<LocalSession>,
+    expected_session_id: Uuid,
+    doc_id: Uuid,
+    initial_switch_epoch: u64,
     core_ws_id: &WorkspaceId,
     resource_id: &ResourceId,
     caller_device_id: &DeviceId,
@@ -1795,6 +1988,7 @@ async fn collect_target_device_pubkeys(
 
     let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
 
+    state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
     let own_devices = {
         let session_snapshot = session_handle.with_lock(|s| s.clone());
         let res = state
@@ -1804,11 +1998,18 @@ async fn collect_target_device_pubkeys(
         drop(session_snapshot);
         res?
     };
+    let mut own_added = 0usize;
     for dev in &own_devices.devices {
         if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
             let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
             recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+            own_added += 1;
         }
+    }
+    // Always preserve the rotating caller in `shares:<resource_id>` so alternating rotations
+    // by peers never drop the previous rotator.
+    if own_added > 0 {
+        surviving_collaborators.insert(caller_user_id.clone());
     }
 
     let explicit_set: BTreeSet<String> = explicit_recipient_users
@@ -1818,6 +2019,7 @@ async fn collect_target_device_pubkeys(
         .collect();
 
     for raw_user_id in &explicit_set {
+        state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
         let user_id = UserId::new(raw_user_id)?;
         let resp = {
             let session_snapshot = session_handle.with_lock(|s| s.clone());
@@ -1858,6 +2060,7 @@ async fn collect_target_device_pubkeys(
         let Ok(user_id) = UserId::new(raw_user_id) else {
             continue;
         };
+        state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
         let lookup_res = {
             let session_snapshot = session_handle.with_lock(|s| s.clone());
             let res = state
@@ -1906,12 +2109,26 @@ async fn collect_target_device_pubkeys(
     Ok((recipients, surviving_collaborators))
 }
 
-/// Parses an optional cipher suite string (e.g., from IPC) using `veil-cli`'s canonical parser.
+/// Parses an optional cipher suite string (e.g., from IPC), accepting both canonical
+/// kebab-case (`"aes-256-gcm"`, `"chacha20-poly1305"`) and serde `PascalCase`
+/// (`"Aes256Gcm"`, `"ChaCha20Poly1305"`) variants.
 pub fn parse_optional_cipher_suite(raw: Option<&str>) -> Result<Option<CipherSuite>, DesktopError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("Aes256Gcm") => Ok(Some(CipherSuite::Aes256Gcm)),
+        Some("ChaCha20Poly1305") => Ok(Some(CipherSuite::ChaCha20Poly1305)),
         Some(val) => Ok(Some(parse_cipher_suite_str(val)?)),
         None => Ok(None),
     }
+}
+
+fn deserialize_optional_cipher_suite<'de, D>(
+    deserializer: D,
+) -> Result<Option<CipherSuite>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    parse_optional_cipher_suite(raw.as_deref()).map_err(serde::de::Error::custom)
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2036,5 +2253,149 @@ mod tests {
         assert!(periodic.should_rotate(false, 3));
         assert!(!periodic.should_rotate(false, 4));
         assert!(periodic.should_rotate(false, 6));
+    }
+
+    #[test]
+    fn save_request_deserializes_kebab_and_pascal_case_cipher_suites() {
+        let doc_id = Uuid::new_v4();
+        let cases = [
+            (r#""aes-256-gcm""#, Some(CipherSuite::Aes256Gcm)),
+            (
+                r#""chacha20-poly1305""#,
+                Some(CipherSuite::ChaCha20Poly1305),
+            ),
+            (r#""Aes256Gcm""#, Some(CipherSuite::Aes256Gcm)),
+            (r#""ChaCha20Poly1305""#, Some(CipherSuite::ChaCha20Poly1305)),
+            ("null", None),
+        ];
+        for (raw_cs, expected) in cases {
+            let json = format!(
+                r#"{{"document_session_id":"{doc_id}","passphrase":"secret","rotate_key":true,"cipher_suite":{raw_cs}}}"#
+            );
+            let req: EditorSaveDocumentRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(req.cipher_suite, expected);
+        }
+
+        let omitted = format!(r#"{{"document_session_id":"{doc_id}","passphrase":"secret"}}"#);
+        let req_omitted: EditorSaveDocumentRequest = serde_json::from_str(&omitted).unwrap();
+        assert_eq!(req_omitted.cipher_suite, None);
+
+        let invalid = format!(
+            r#"{{"document_session_id":"{doc_id}","passphrase":"secret","cipher_suite":"rc4-invalid"}}"#
+        );
+        assert!(serde_json::from_str::<EditorSaveDocumentRequest>(&invalid).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn anonymous_stdio_pipe_timeout_and_drop_kill_spawned_child_process() {
+        let sh_path = if Path::new("/bin/sh").exists() {
+            Path::new("/bin/sh")
+        } else {
+            Path::new("/usr/bin/sh")
+        };
+        if !sh_path.exists() {
+            return;
+        }
+        let pid_dir = tempfile::tempdir().unwrap();
+
+        // 1. Timeout must abort and reap the hanging helper child process.
+        let timeout_pid_file = pid_dir.path().join("timeout.pid");
+        let timeout_script = format!(
+            "echo $$ > \"{}\"; exec sleep 30",
+            timeout_pid_file.display()
+        );
+        let timeout_err = stream_through_anonymous_stdio_pipe_with_timeout(
+            sh_path,
+            &["-c".to_owned(), timeout_script],
+            &EditorPersistenceHardening::hardened(),
+            b"secret-payload",
+            1024,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(timeout_err, DesktopError::Runtime(ref msg) if msg.contains("timed out")),
+            "expected timeout runtime error, got: {timeout_err:?}"
+        );
+        if let Ok(pid_str) = std::fs::read_to_string(&timeout_pid_file) {
+            let pid = pid_str.trim();
+            if !pid.is_empty() {
+                let mut alive = true;
+                for _ in 0..30 {
+                    let status = std::process::Command::new(sh_path)
+                        .args(["-c", &format!("kill -0 {pid}")])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    if status.is_ok_and(|s| !s.success()) {
+                        alive = false;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(!alive, "timed-out child PID {pid} must be terminated");
+            }
+        }
+
+        // 2. Dropping/cancelling the future mid-flight must kill the child via `kill_on_drop(true)`.
+        let cancel_pid_file = pid_dir.path().join("cancel.pid");
+        let cancel_script = format!("echo $$ > \"{}\"; exec sleep 30", cancel_pid_file.display());
+        let cancel_args = ["-c".to_owned(), cancel_script];
+        let hardened = EditorPersistenceHardening::hardened();
+        let mut fut = Box::pin(stream_through_anonymous_stdio_pipe_with_timeout(
+            sh_path,
+            &cancel_args,
+            &hardened,
+            b"secret-payload",
+            1024,
+            Duration::from_secs(30),
+        ));
+
+        let mut spawned_pid = None;
+        for _ in 0..40 {
+            let poll_wait = tokio::time::timeout(Duration::from_millis(25), &mut fut).await;
+            assert!(
+                poll_wait.is_err(),
+                "hanging helper should not exit before cancellation"
+            );
+            if let Ok(pid_str) = std::fs::read_to_string(&cancel_pid_file) {
+                let trimmed = pid_str.trim().to_owned();
+                if !trimmed.is_empty() {
+                    spawned_pid = Some(trimmed);
+                    break;
+                }
+            }
+        }
+        assert!(
+            spawned_pid.is_some(),
+            "helper script must have spawned and written its PID before cancellation"
+        );
+        // Drop the boxed in-flight future to trigger `Child::drop` -> `kill_on_drop(true)`.
+        drop(fut);
+
+        if let Some(pid) = spawned_pid {
+            let mut alive = true;
+            for _ in 0..40 {
+                // Using `tokio::process::Command` also pumps Tokio's process orphan reaper
+                // so a child already killed by `kill_on_drop(true)` is reaped out of zombie state.
+                let status = tokio::process::Command::new(sh_path)
+                    .args(["-c", &format!("kill -0 {pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                if status.is_ok_and(|s| !s.success()) {
+                    alive = false;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                !alive,
+                "cancelled/dropped anonymous-pipe child PID {pid} must be terminated by kill_on_drop(true)"
+            );
+        }
     }
 }

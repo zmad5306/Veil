@@ -35,11 +35,11 @@ use tauri::webview::NewWindowResponse;
 use tauri::{Emitter as _, RunEvent, WebviewWindowBuilder, WindowEvent};
 
 pub use crate::editor_io::{
-    ChannelPurgeObserver, EditorIoChannelMetricsDto, EditorIoCloseRequest,
-    EditorIoCloseResponseDto, EditorIoOpenRequest, EditorIoOpenResponseDto, EditorIoService,
-    EditorSaveDocumentRequest, EditorSaveDocumentResponseDto, EditorSavePolicy,
+    ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
+    EditorIoCloseRequest, EditorIoCloseResponseDto, EditorIoOpenRequest, EditorIoOpenResponseDto,
+    EditorIoService, EditorSaveDocumentRequest, EditorSaveDocumentResponseDto, EditorSavePolicy,
     MemoryTransportKind, parse_optional_cipher_suite, stream_bytes_via_memory_duplex,
-    stream_through_anonymous_stdio_pipe,
+    stream_through_anonymous_stdio_pipe, stream_through_anonymous_stdio_pipe_with_timeout,
 };
 pub use crate::editor_runtime::{
     DocxDocument, EditableDocumentContent, EditableDocumentFormat, EditorApplyEditRequest,

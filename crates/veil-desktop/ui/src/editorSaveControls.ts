@@ -133,12 +133,14 @@ export interface EditorSaveControlsCallbacks {
   expectedSessionId?: string;
   onRender: () => void;
   onSaved?: (response: EditorSaveDocumentResponseDto) => void;
+  onBeforeClose?: (documentSessionId: string) => void;
   onClosed?: (documentSessionId: string, response?: EditorIoCloseResponseDto) => void;
   ipc?: Partial<EditorSaveControlsIpcDeps>;
 }
 
 interface SaveControlsState {
   activeDocumentId: string | null;
+  closingDocumentId: string | null;
   busy: boolean;
   lastSave: EditorSaveDocumentResponseDto | null;
   notice: string | null;
@@ -148,6 +150,7 @@ interface SaveControlsState {
 
 const saveState: SaveControlsState = {
   activeDocumentId: null,
+  closingDocumentId: null,
   busy: false,
   lastSave: null,
   notice: null,
@@ -197,6 +200,7 @@ export function wipeEditorSaveControlsState(): void {
   saveGeneration += 1;
   scrubPassphraseInput();
   saveState.activeDocumentId = null;
+  saveState.closingDocumentId = null;
   saveState.busy = false;
   saveState.lastSave = null;
   saveState.notice = null;
@@ -206,16 +210,24 @@ export function wipeEditorSaveControlsState(): void {
 
 /**
  * Resets save status cleanly when switching to a different active editable document.
+ * Does NOT invalidate an in-flight `executeEditorIoClose` for the same document.
  */
 export function syncSaveControlsDocument(documentSessionId: string | null): void {
   if (documentSessionId === null) {
     wipeEditorSaveControlsState();
     return;
   }
+  if (
+    saveState.closingDocumentId !== null &&
+    saveState.closingDocumentId === documentSessionId
+  ) {
+    return;
+  }
   if (saveState.activeDocumentId !== documentSessionId) {
     saveGeneration += 1;
     scrubPassphraseInput();
     saveState.activeDocumentId = documentSessionId;
+    saveState.closingDocumentId = null;
     saveState.busy = false;
     saveState.lastSave = null;
     saveState.notice = null;
@@ -247,6 +259,9 @@ export async function executeEditorSave(
   rotateKey: boolean,
   callbacks: EditorSaveControlsCallbacks,
 ): Promise<EditorSaveDocumentResponseDto | null> {
+  if (saveState.busy) {
+    return null;
+  }
   syncSaveControlsDocument(documentSessionId);
   const trimmedPassphrase = passphrase;
   if (!trimmedPassphrase) {
@@ -328,13 +343,19 @@ export async function executeEditorIoClose(
   documentSessionId: string,
   callbacks: EditorSaveControlsCallbacks,
 ): Promise<EditorIoCloseResponseDto | null> {
+  if (saveState.busy) {
+    return null;
+  }
   const ipc: EditorSaveControlsIpcDeps = {
     ...DEFAULT_SAVE_IPC,
     ...callbacks.ipc,
   };
+  // Synchronously scrub editor viewport plaintext & controls BEFORE awaiting Rust IPC.
+  callbacks.onBeforeClose?.(documentSessionId);
   wipeEditorSaveControlsState();
   const generation = saveGeneration;
   saveState.busy = true;
+  saveState.closingDocumentId = documentSessionId;
   callbacks.onRender();
 
   try {
@@ -345,6 +366,7 @@ export async function executeEditorIoClose(
     if (generation !== saveGeneration) {
       return null;
     }
+    saveState.closingDocumentId = null;
     saveState.notice = `Closed and zeroized ${response.purged_targets} Rust buffer/pipe target(s).`;
     callbacks.onClosed?.(documentSessionId, response);
     return response;
@@ -352,12 +374,14 @@ export async function executeEditorIoClose(
     if (generation !== saveGeneration) {
       return null;
     }
+    saveState.closingDocumentId = null;
     saveState.error = formatIpcError(err);
     callbacks.onClosed?.(documentSessionId, undefined);
     return null;
   } finally {
     if (generation === saveGeneration) {
       saveState.busy = false;
+      saveState.closingDocumentId = null;
       callbacks.onRender();
     }
   }

@@ -19,6 +19,7 @@ import "./editorViewport.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
 import { isEditableDocumentFilename } from "./editorIpc";
+import { editorIoCloseDocument } from "./editorSaveControls";
 import {
   destroyEditorViewportWatermark,
   getActiveEditorDocumentId,
@@ -26,6 +27,7 @@ import {
   getPendingEditorDocumentId,
   lockEditorViewportFailClosed,
   mountEditorViewportWatermark,
+  openEditableDocumentViaMemoryPipe,
   openInEmbeddedEditor,
   renderEditorViewportCard,
   syncEditorWatermarkError,
@@ -43,6 +45,7 @@ import {
 import {
   stopWorkspaceSyncWatch,
   WorkspaceBrowserController,
+  type EffectivePermission,
 } from "./workspaceBrowser";
 
 interface UiState {
@@ -817,10 +820,20 @@ function renderAuthCard(): HTMLElement {
   return card;
 }
 
-function openDocumentInEditor(doc: OpenDocumentSessionDto): Promise<void> {
+async function openDocumentInEditor(doc: OpenDocumentSessionDto): Promise<void> {
   const docId = doc.document_session_id;
+  const prevEditorDocId =
+    getActiveEditorDocumentId() ?? getBlockedEditorDocumentId();
+  if (prevEditorDocId && prevEditorDocId !== docId) {
+    destroyWatermarkForDocument(prevEditorDocId);
+    await editorIoCloseDocument({
+      document_session_id: prevEditorDocId,
+      close_document_session: true,
+    }).catch(() => undefined);
+    await refreshSnapshot(new Set([docId]));
+  }
   const isTamperLocked = watermarkTamperLocked.has(docId);
-  return openInEmbeddedEditor(docId, state.session?.session_id, render, {
+  await openInEmbeddedEditor(docId, state.session?.session_id, render, {
     watermarkRequired: doc.watermark_required,
     isTamperLocked,
     tamperReason: watermarkTamperLockedReasons.get(docId),
@@ -1279,8 +1292,69 @@ async function handleOpenDocument(
   resourceId: string,
   deviceId: string | undefined,
   passphrase: string,
+  hint?: { effectivePermission: EffectivePermission; filename: string },
 ): Promise<void> {
   await runAction(async () => {
+    // Route editable documents directly through #37 `editor_io_open_document`
+    // (authenticated in-memory duplex pipe + deterministic previous-session purge),
+    // while keeping view-only .pdf/image documents routed through #40+#41 untouched.
+    if (
+      hint?.effectivePermission === "edit" &&
+      isEditableDocumentFilename(hint.filename)
+    ) {
+      const prevOpenIds = (state.session?.open_document_sessions ?? []).map(
+        (d) => d.document_session_id,
+      );
+      const opened = await openEditableDocumentViaMemoryPipe(
+        {
+          workspace_id: workspaceId,
+          resource_id: resourceId,
+          device_id: deviceId,
+          passphrase,
+          expected_session_id: state.session?.session_id,
+          close_previous_editor_sessions: true,
+        },
+        render,
+        {
+          watermarkRequired: true,
+          onWatermarkSpecLoaded: (loadedSpec) => {
+            watermarkSpecs.set(loadedSpec.document_session_id, loadedSpec);
+            watermarkErrors.delete(loadedSpec.document_session_id);
+          },
+          onWatermarkError: (failedDocId, errorMessage) => {
+            watermarkSpecs.delete(failedDocId);
+            watermarkErrors.set(failedDocId, errorMessage);
+          },
+          onWatermarkFailClosed: (lockedDocId, reason) => {
+            recordRuntimeFailClosed(lockedDocId, reason);
+          },
+        },
+      );
+      if (!opened) {
+        return;
+      }
+      const doc = opened.document;
+      const docId = doc.document_session_id;
+      for (const prevId of prevOpenIds) {
+        if (prevId !== docId) {
+          destroyWatermarkForDocument(prevId);
+        }
+      }
+      await refreshSnapshot(new Set([docId]));
+      if (getActiveEditorDocumentId() === docId) {
+        setBanner(
+          `Opened "${doc.virtual_path}" via in-memory pipe (${opened.transport_kind}, ${opened.bytes_streamed} B; purged ${opened.purged_previous_sessions} prior session(s)).`,
+          null,
+        );
+      } else if (getBlockedEditorDocumentId() === docId) {
+        setBanner(
+          null,
+          `Opened "${doc.virtual_path}" in Rust memory, but embedded editor is blocked fail-closed pending watermark verification.`,
+        );
+      }
+      return;
+    }
+
     const doc = await openDocumentSession({
       workspace_id: workspaceId,
       resource_id: resourceId,
@@ -1381,12 +1455,12 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
   await runAction(async () => {
     const wasActiveInViewer =
       viewerController.getDisplayedDocumentSessionId() === documentSessionId;
-    destroyWatermarkForDocument(documentSessionId);
-    if (
+    const wasActiveInEditor =
       getActiveEditorDocumentId() === documentSessionId ||
       getPendingEditorDocumentId() === documentSessionId ||
-      getBlockedEditorDocumentId() === documentSessionId
-    ) {
+      getBlockedEditorDocumentId() === documentSessionId;
+    destroyWatermarkForDocument(documentSessionId);
+    if (wasActiveInEditor) {
       wipeEditorViewportForPurge("document_closed");
     }
     if (state.session) {
@@ -1407,6 +1481,18 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
       return;
     }
     render();
+    if (wasActiveInEditor) {
+      const res = await editorIoCloseDocument({
+        document_session_id: documentSessionId,
+        close_document_session: true,
+      });
+      await refreshSnapshot();
+      setBanner(
+        `Closed editor & document session and scrubbed ${res.purged_targets} Rust buffer/pipe target(s).`,
+        null,
+      );
+      return;
+    }
     const res = await closeDocumentSession({
       document_session_id: documentSessionId,
     });

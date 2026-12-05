@@ -417,6 +417,10 @@ pub struct KeyEnvelopeAccessResponseDto {
     pub envelopes: Vec<WrappedKeyEnvelopeDto>,
     /// Server Ed25519-signed capability claim.
     pub capability_claim: SignedCapabilityClaimDto,
+    /// Distinct opaque user IDs holding active, non-revoked envelopes at `current_key_version`
+    /// (populated by `veil-server` only when the caller holds `Editable` + `KeyRotate` capability).
+    #[serde(default)]
+    pub active_recipient_user_ids: Vec<String>,
 }
 
 /// Response returned by `POST /v1/keys/rotate`.

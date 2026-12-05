@@ -36,7 +36,7 @@
     clippy::similar_names
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -79,8 +79,9 @@ use veil_server::{
     SecretBytes32, SecretString, ServerConfig, TestClock, build_router,
 };
 use veil_storage::{
-    BlobAddress, BlobId, BlobStream, NextcloudSyncBackend, NextcloudSyncConfig,
-    StorageBackend as _, WorkspaceId as StorageWorkspaceId, WriteCondition,
+    BlobAddress, BlobId, BlobMetadata, BlobObject, BlobStream, BoxFuture, NextcloudSyncBackend,
+    NextcloudSyncConfig, StorageBackend, StorageError, SyncEventStream, VersionToken,
+    WorkspaceId as StorageWorkspaceId, WriteCondition,
 };
 
 const BOOTSTRAP_SECRET: &str = "veil-editor-io-it-bootstrap-secret-2026";
@@ -611,46 +612,37 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
         )
         .await;
 
-    let initial_sentinel = b"SENTINEL_INITIAL_SECRET_ALPHA_9911";
-    let edited_sentinel = b"SENTINEL_MODIFIED_SECRET_BETA_7744";
+    let run_nonce = Uuid::new_v4().simple().to_string();
+    let initial_sentinel_str = format!("SENTINEL_INITIAL_SECRET_ALPHA_{run_nonce}");
+    let edited_sentinel_str = format!("SENTINEL_MODIFIED_SECRET_BETA_{run_nonce}");
+    let initial_sentinel = initial_sentinel_str.as_bytes();
+    let edited_sentinel = edited_sentinel_str.as_bytes();
+    let unique_doc_name = format!("Confidential_Report_{run_nonce}.txt");
+    let unique_vpath = format!("/Board/{unique_doc_name}");
     let (res_id, _blob_id) = harness
         .upload_encrypted_document(
             &alice_cfg,
             &ws_id,
             alice_pass,
             &alice_totp,
-            "Confidential_Report.txt",
-            "/Board/Confidential_Report.txt",
+            &unique_doc_name,
+            &unique_vpath,
             initial_sentinel,
         )
         .await;
 
-    // Isolated monitored directories representing temp, home, and app data.
-    let monitored_temp = tempfile::tempdir().unwrap();
-    let monitored_home = tempfile::tempdir().unwrap();
-    let monitored_appdata = tempfile::tempdir().unwrap();
-    let monitored_dirs = [
-        monitored_temp.path(),
-        monitored_home.path(),
-        monitored_appdata.path(),
-    ];
-    let all_scan_dirs = [
-        monitored_temp.path(),
-        monitored_home.path(),
-        monitored_appdata.path(),
-        harness.sync_root.path(),
-        alice_cfg.as_path(),
-    ];
+    // Genuine disk monitoring targets: real `std::env::temp_dir()`, `alice_cfg`, and `harness.sync_root`.
+    let real_sys_temp = std::env::temp_dir();
+    let sys_temp_before = snapshot_top_level_entries(&real_sys_temp);
+    let alice_cfg_before = snapshot_directory_tree(&alice_cfg);
+
+    let all_scan_dirs = [harness.sync_root.path(), alice_cfg.as_path()];
     let sentinels: [&[u8]; 4] = [
         initial_sentinel,
         edited_sentinel,
-        b"Confidential_Report.txt",
+        unique_doc_name.as_bytes(),
         b"Zero_Disk_Workspace",
     ];
-
-    let snap_before_temp = snapshot_directory_tree(monitored_temp.path());
-    let snap_before_home = snapshot_directory_tree(monitored_home.path());
-    let snap_before_appdata = snapshot_directory_tree(monitored_appdata.path());
     assert_zero_plaintext_fragments_on_disk(&all_scan_dirs, &sentinels);
 
     let state = harness.desktop_state(&alice_cfg);
@@ -692,7 +684,7 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
     assert_eq!(
         opened.buffer.content,
         EditableDocumentContent::Txt {
-            text: String::from_utf8(initial_sentinel.to_vec()).unwrap(),
+            text: initial_sentinel_str.clone(),
         }
     );
     let metrics = editor_io
@@ -700,20 +692,16 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
         .unwrap();
     assert_eq!(metrics.bytes_streamed_in, opened.bytes_streamed);
 
-    // Verify ZERO files appeared in temp/home/appdata and ZERO plaintext fragments anywhere on disk
-    assert_eq!(
-        snapshot_directory_tree(monitored_temp.path()),
-        snap_before_temp
-    );
-    assert_eq!(
-        snapshot_directory_tree(monitored_home.path()),
-        snap_before_home
-    );
-    assert_eq!(
-        snapshot_directory_tree(monitored_appdata.path()),
-        snap_before_appdata
-    );
+    // Verify ZERO new/modified files in alice_cfg, ZERO plaintext fragments in sync_root/alice_cfg,
+    // and ZERO plaintext/lockfile artifacts among any new entries in real `std::env::temp_dir()`.
+    assert_eq!(snapshot_directory_tree(&alice_cfg), alice_cfg_before);
     assert_zero_plaintext_fragments_on_disk(&all_scan_dirs, &sentinels);
+    assert_no_new_temp_dir_leaks(
+        &real_sys_temp,
+        &sys_temp_before,
+        &sentinels[..3],
+        &unique_doc_name,
+    );
 
     // 1b. Apply in-memory edit
     let edited = editor
@@ -722,13 +710,20 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
             EditorApplyEditRequest {
                 document_session_id: opened.document.document_session_id,
                 operation: EditorEditOperation::ReplaceText {
-                    text: String::from_utf8(edited_sentinel.to_vec()).unwrap(),
+                    text: edited_sentinel_str.clone(),
                 },
             },
         )
         .unwrap();
     assert!(edited.dirty);
+    assert_eq!(snapshot_directory_tree(&alice_cfg), alice_cfg_before);
     assert_zero_plaintext_fragments_on_disk(&all_scan_dirs, &sentinels);
+    assert_no_new_temp_dir_leaks(
+        &real_sys_temp,
+        &sys_temp_before,
+        &sentinels[..3],
+        &unique_doc_name,
+    );
 
     // 1c. Atomic Save strictly via memory pipe
     let saved = editor_io
@@ -750,10 +745,14 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
         .unwrap();
     assert!(saved.nonce_refreshed);
     assert_eq!(saved.document_version, 2);
+    assert_eq!(snapshot_directory_tree(&alice_cfg), alice_cfg_before);
     assert_zero_plaintext_fragments_on_disk(&all_scan_dirs, &sentinels);
-    for dir in monitored_dirs {
-        assert!(snapshot_directory_tree(dir).is_empty());
-    }
+    assert_no_new_temp_dir_leaks(
+        &real_sys_temp,
+        &sys_temp_before,
+        &sentinels[..3],
+        &unique_doc_name,
+    );
 
     // 1d. Close & verify complete purge
     let observer = editor_io
@@ -776,20 +775,39 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
     assert_eq!(editor_io.active_channel_count(), 0);
     assert_eq!(editor.active_session_count(), 0);
     assert_eq!(state.open_document_session_count(), 0);
+    assert_eq!(snapshot_directory_tree(&alice_cfg), alice_cfg_before);
     assert_zero_plaintext_fragments_on_disk(&all_scan_dirs, &sentinels);
+    assert_no_new_temp_dir_leaks(
+        &real_sys_temp,
+        &sys_temp_before,
+        &sentinels[..3],
+        &unique_doc_name,
+    );
 
-    // 1e. Verify real OS anonymous stdio pipe (`Stdio::piped()`) streaming with zero disk files
+    // 1e. Verify real OS anonymous stdio pipe (`Stdio::piped()`) strips ambient env vars (`env_clear()`),
+    // enforces all persistence hardening vars, and leaves explicit monitored temp/home/appdata dirs empty.
     #[cfg(unix)]
     {
-        let cat_path = if Path::new("/bin/cat").exists() {
-            PathBuf::from("/bin/cat")
+        let sh_path = if Path::new("/bin/sh").exists() {
+            PathBuf::from("/bin/sh")
         } else {
-            PathBuf::from("/usr/bin/cat")
+            PathBuf::from("/usr/bin/sh")
         };
-        if cat_path.exists() {
+        if sh_path.exists() {
+            let monitored_temp = tempfile::tempdir().unwrap();
+            let monitored_home = tempfile::tempdir().unwrap();
+            let monitored_appdata = tempfile::tempdir().unwrap();
+            let probe_script = "test -z \"$TMPDIR\" && test -z \"$HOME\" && test -z \"$XDG_CONFIG_HOME\" && test -z \"$XDG_CACHE_HOME\" && test \"$VEIL_EDITOR_DISK_PERSISTENCE\" = \"0\" && test \"$SAL_DISABLE_RECOVERY\" = \"1\" && test \"$SAL_ENABLE_FILE_LOCKING\" = \"0\" && cat";
             let pipe_out = stream_through_anonymous_stdio_pipe(
-                &cat_path,
-                &[],
+                &sh_path,
+                &[
+                    "-c".to_owned(),
+                    probe_script.to_owned(),
+                    "veil-probe".to_owned(),
+                    monitored_temp.path().display().to_string(),
+                    monitored_home.path().display().to_string(),
+                    monitored_appdata.path().display().to_string(),
+                ],
                 &EditorPersistenceHardening::hardened(),
                 edited_sentinel,
                 4096,
@@ -797,7 +815,16 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
             .await
             .unwrap();
             assert_eq!(pipe_out.as_slice(), edited_sentinel);
+            assert!(snapshot_directory_tree(monitored_temp.path()).is_empty());
+            assert!(snapshot_directory_tree(monitored_home.path()).is_empty());
+            assert!(snapshot_directory_tree(monitored_appdata.path()).is_empty());
             assert_zero_plaintext_fragments_on_disk(&all_scan_dirs, &sentinels);
+            assert_no_new_temp_dir_leaks(
+                &real_sys_temp,
+                &sys_temp_before,
+                &sentinels[..3],
+                &unique_doc_name,
+            );
         }
     }
 }
@@ -2188,4 +2215,1316 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
     assert_eq!(alice_io.active_channel_count(), 0);
     assert_eq!(alice_editor.active_session_count(), 0);
     assert_eq!(alice_state.open_document_session_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for Genuine Temp Monitoring & HookedStorageBackend Fault Injection
+// ---------------------------------------------------------------------------
+
+fn snapshot_top_level_entries(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        out.insert(entry.path());
+    }
+    out
+}
+
+fn assert_no_new_temp_dir_leaks(
+    sys_temp: &Path,
+    before: &BTreeSet<PathBuf>,
+    sentinels: &[&[u8]],
+    doc_name: &str,
+) {
+    let after = snapshot_top_level_entries(sys_temp);
+    for path in after.difference(before) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            assert!(
+                !name.contains(doc_name) && !name.starts_with(".~lock."),
+                "unexpected editor/document artifact in system temp dir: {}",
+                path.display()
+            );
+        }
+        if path.is_file()
+            && let Ok(meta) = fs::metadata(path)
+            && meta.len() <= 8 * 1024 * 1024
+            && let Ok(bytes) = fs::read(path)
+        {
+            for needle in sentinels {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == *needle),
+                    "plaintext sentinel `{}` leaked into system temp file `{}`",
+                    String::from_utf8_lossy(needle),
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+type PutHookFn = dyn Fn(&BlobAddress, &WriteCondition) -> Result<(), StorageError> + Send + Sync;
+
+struct HookedStorageBackend {
+    inner: Arc<NextcloudSyncBackend>,
+    before_put: Option<Arc<PutHookFn>>,
+    after_put: Option<Arc<PutHookFn>>,
+}
+
+impl StorageBackend for HookedStorageBackend {
+    fn mount_workspace<'a>(
+        &'a self,
+        workspace_id: &'a StorageWorkspaceId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.inner.mount_workspace(workspace_id)
+    }
+
+    fn unmount_workspace<'a>(
+        &'a self,
+        workspace_id: &'a StorageWorkspaceId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.inner.unmount_workspace(workspace_id)
+    }
+
+    fn mounted_workspaces(&self) -> BoxFuture<'_, Result<Vec<StorageWorkspaceId>, StorageError>> {
+        self.inner.mounted_workspaces()
+    }
+
+    fn is_workspace_mounted<'a>(
+        &'a self,
+        workspace_id: &'a StorageWorkspaceId,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        self.inner.is_workspace_mounted(workspace_id)
+    }
+
+    fn get_blob<'a>(
+        &'a self,
+        address: &'a BlobAddress,
+    ) -> BoxFuture<'a, Result<BlobObject, StorageError>> {
+        self.inner.get_blob(address)
+    }
+
+    fn put_blob_atomic<'a>(
+        &'a self,
+        address: &'a BlobAddress,
+        stream: BlobStream,
+        condition: WriteCondition,
+    ) -> BoxFuture<'a, Result<BlobMetadata, StorageError>> {
+        Box::pin(async move {
+            if let Some(before) = &self.before_put {
+                before(address, &condition)?;
+            }
+            let cond_copy = condition.clone();
+            let meta = self
+                .inner
+                .put_blob_atomic(address, stream, condition)
+                .await?;
+            if let Some(after) = &self.after_put {
+                after(address, &cond_copy)?;
+            }
+            Ok(meta)
+        })
+    }
+
+    fn delete_blob<'a>(
+        &'a self,
+        address: &'a BlobAddress,
+        expected_version: Option<&'a VersionToken>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.inner.delete_blob(address, expected_version)
+    }
+
+    fn list_blobs<'a>(
+        &'a self,
+        workspace_id: &'a StorageWorkspaceId,
+    ) -> BoxFuture<'a, Result<Vec<BlobMetadata>, StorageError>> {
+        self.inner.list_blobs(workspace_id)
+    }
+
+    fn watch_sync_state<'a>(
+        &'a self,
+        workspace_id: &'a StorageWorkspaceId,
+    ) -> BoxFuture<'a, Result<SyncEventStream, StorageError>> {
+        self.inner.watch_sync_state(workspace_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 7 [HIGH-2]: Multi-User Key Rotation Preserves Owner & Collaborators
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_collaborators() {
+    let harness = EditorIoHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_s7");
+    let bob_cfg = harness.work_dir.path().join("bob_s7");
+    let charlie_cfg = harness.work_dir.path().join("charlie_s7");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    fs::create_dir_all(&bob_cfg).unwrap();
+    fs::create_dir_all(&charlie_cfg).unwrap();
+
+    let alice_pass = "AliceS7Pass!42";
+    let bob_pass = "BobS7Pass!42";
+    let charlie_pass = "CharlieS7Pass!42";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s7@veil.test",
+            "AlicePass!99",
+            "dev_alice_s7",
+            alice_pass,
+        )
+        .await;
+    let (bob_id, bob_totp) = harness
+        .provision_user(
+            &bob_cfg,
+            "bob-s7@veil.test",
+            "BobStrongPass!99",
+            "dev_bob_s7",
+            bob_pass,
+        )
+        .await;
+    let (charlie_id, charlie_totp) = harness
+        .provision_user(
+            &charlie_cfg,
+            "charlie-s7@veil.test",
+            "CharliePass!99",
+            "dev_charlie_s7",
+            charlie_pass,
+        )
+        .await;
+
+    let ws_id = veil_crypto::WorkspaceId::random().as_str().to_owned();
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &bob_id, "admin")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &charlie_id, "viewer")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "MultiUser_Rotate_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    // Owner Alice uploads document (notice Owner is NOT added to shares:<res_id> by CLI encrypt)
+    let (res_id, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "SharedBoard.txt",
+            "/Board/SharedBoard.txt",
+            b"Initial owner Alice v1 text.",
+        )
+        .await;
+
+    // Share workspace manifest + document with Admin Bob and Viewer Charlie
+    for target_user in [&bob_id, &charlie_id] {
+        harness.advance_totp_window();
+        let sc1 = harness.generate_totp_code(&alice_totp);
+        let mut s1 = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc1]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "share",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    "res_workspace_manifest",
+                    "--recipient-user",
+                    target_user,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut s1,
+            )
+            .await;
+
+        harness.advance_totp_window();
+        let sc2 = harness.generate_totp_code(&alice_totp);
+        let mut s2 = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc2]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "share",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    &res_id,
+                    "--recipient-user",
+                    target_user,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut s2,
+            )
+            .await;
+    }
+
+    let alice_state = harness.desktop_state(&alice_cfg);
+    let alice_sess = harness
+        .login_desktop(
+            &alice_state,
+            "alice-s7@veil.test",
+            "AlicePass!99",
+            &alice_totp,
+        )
+        .await;
+    let alice_editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ah1 = alice_editor.attach_to_desktop_state(&alice_state);
+    let alice_io = Arc::new(EditorIoService::new());
+    let _ah2 = alice_io.attach_to_desktop_state(&alice_state);
+
+    let bob_state = harness.desktop_state(&bob_cfg);
+    let bob_sess = harness
+        .login_desktop(
+            &bob_state,
+            "bob-s7@veil.test",
+            "BobStrongPass!99",
+            &bob_totp,
+        )
+        .await;
+    let bob_editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _bh1 = bob_editor.attach_to_desktop_state(&bob_state);
+    let bob_io = Arc::new(EditorIoService::new());
+    let _bh2 = bob_io.attach_to_desktop_state(&bob_state);
+
+    let charlie_state = harness.desktop_state(&charlie_cfg);
+    let _charlie_sess = harness
+        .login_desktop(
+            &charlie_state,
+            "charlie-s7@veil.test",
+            "CharliePass!99",
+            &charlie_totp,
+        )
+        .await;
+
+    // 1. Admin Bob opens & rotates keys (v1 -> v2) WITHOUT passing additional_recipient_users!
+    let bob_open_1 = bob_io
+        .open_editable_document(
+            &bob_state,
+            &bob_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_bob_s7".to_owned()),
+                passphrase: SecretText::new(bob_pass),
+                expected_session_id: Some(bob_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = bob_editor
+        .apply_edit(
+            &bob_state,
+            EditorApplyEditRequest {
+                document_session_id: bob_open_1.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Bob Admin rotated v2 text.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    let bob_rot_1 = bob_io
+        .save_document(
+            &bob_state,
+            &bob_editor,
+            EditorSaveDocumentRequest {
+                document_session_id: bob_open_1.document.document_session_id,
+                passphrase: SecretText::new(bob_pass),
+                device_id: Some("dev_bob_s7".to_owned()),
+                expected_session_id: Some(bob_sess),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_rot_1.key_version, 2);
+    assert_eq!(
+        bob_rot_1.stored_new_envelopes, 3,
+        "Bob's rotation must preserve Owner Alice, Admin Bob, and Viewer Charlie"
+    );
+
+    // 2. Owner Alice MUST still open & decrypt v2, then edit & rotate (v2 -> v3)!
+    let alice_open_2 = alice_io
+        .open_editable_document(
+            &alice_state,
+            &alice_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_alice_s7".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(alice_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_open_2.document.key_version, 2);
+    assert_eq!(
+        alice_open_2.buffer.content,
+        EditableDocumentContent::Txt {
+            text: "Bob Admin rotated v2 text.".to_owned(),
+        }
+    );
+
+    let _ = alice_editor
+        .apply_edit(
+            &alice_state,
+            EditorApplyEditRequest {
+                document_session_id: alice_open_2.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Alice Owner rotated v3 text.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    let alice_rot_2 = alice_io
+        .save_document(
+            &alice_state,
+            &alice_editor,
+            EditorSaveDocumentRequest {
+                document_session_id: alice_open_2.document.document_session_id,
+                passphrase: SecretText::new(alice_pass),
+                device_id: Some("dev_alice_s7".to_owned()),
+                expected_session_id: Some(alice_sess),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_rot_2.key_version, 3);
+    assert_eq!(alice_rot_2.stored_new_envelopes, 3);
+
+    // 3. Admin Bob MUST still open & decrypt v3 (Bob was NOT dropped from shares by his own rotation)!
+    let bob_open_3 = bob_io
+        .open_editable_document(
+            &bob_state,
+            &bob_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_bob_s7".to_owned()),
+                passphrase: SecretText::new(bob_pass),
+                expected_session_id: Some(bob_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_open_3.document.key_version, 3);
+    assert_eq!(
+        bob_open_3.buffer.content,
+        EditableDocumentContent::Txt {
+            text: "Alice Owner rotated v3 text.".to_owned(),
+        }
+    );
+
+    // 4. Viewer Charlie MUST also still open v3 in view-only mode!
+    let charlie_view = charlie_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_id,
+            device_id: Some("dev_charlie_s7".to_owned()),
+            passphrase: SecretText::new(charlie_pass),
+        })
+        .await
+        .unwrap();
+    assert_eq!(charlie_view.key_version, 3);
+    assert_eq!(charlie_view.access_mode, CapabilityAccessMode::ViewOnly);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 8 [HIGH-3]: Lock Session Right After put_blob_atomic(IfNotExists)
+// Rolls Back Uncommitted Blob Without Calling POST /v1/keys/rotate
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_without_rotating_server()
+ {
+    let harness = EditorIoHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let fail_rotate = Arc::new(AtomicBool::new(false));
+    let rotate_attempts = Arc::new(AtomicUsize::new(0));
+    let proxy_state = FaultProxyState {
+        upstream_url: harness.server_url.clone(),
+        http: Client::new(),
+        fail_rotate: Arc::clone(&fail_rotate),
+        rotate_attempts: Arc::clone(&rotate_attempts),
+    };
+    let proxy_router = Router::new()
+        .fallback(any(proxy_handler))
+        .with_state(proxy_state);
+    let proxy_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let _proxy_task = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_router).await;
+    });
+
+    let alice_cfg = harness.work_dir.path().join("alice_s8");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let alice_pass = "AliceS8Pass!42";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s8@veil.test",
+            "AlicePass!99",
+            "dev_alice_s8",
+            alice_pass,
+        )
+        .await;
+
+    let ws_id = veil_crypto::WorkspaceId::random().as_str().to_owned();
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "LockRace_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    let (res_id, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "LockRace.txt",
+            "/Docs/LockRace.txt",
+            b"Original v1 before lock race.",
+        )
+        .await;
+
+    let state = harness.desktop_state_with_server_url(&alice_cfg, &proxy_url);
+    let session_id = harness
+        .login_desktop(&state, "alice-s8@veil.test", "AlicePass!99", &alice_totp)
+        .await;
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&state);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+
+    let opened = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_alice_s8".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(session_id),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_id = opened.document.document_session_id;
+
+    let _ = editor
+        .apply_edit(
+            &state,
+            EditorApplyEditRequest {
+                document_session_id: doc_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Should NEVER commit after lock_session!".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    let inner_backend = Arc::new(harness.nextcloud_backend());
+    let storage_ws = StorageWorkspaceId::new(&ws_id).unwrap();
+    inner_backend.mount_workspace(&storage_ws).await.unwrap();
+    let blobs_before: Vec<String> = inner_backend
+        .list_blobs(&storage_ws)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id.as_str().to_owned())
+        .collect();
+
+    // Inject hook: the exact moment `put_blob_atomic(IfNotExists)` commits the new rotated blob,
+    // lock the desktop session!
+    let state_for_hook = Arc::clone(&state);
+    let triggered = Arc::new(AtomicBool::new(false));
+    let triggered_clone = Arc::clone(&triggered);
+    let hooked = Arc::new(HookedStorageBackend {
+        inner: Arc::clone(&inner_backend),
+        before_put: None,
+        after_put: Some(Arc::new(move |_addr, cond| {
+            if matches!(cond, WriteCondition::IfNotExists)
+                && !triggered_clone.swap(true, Ordering::SeqCst)
+            {
+                let _ = state_for_hook.lock_session();
+            }
+            Ok(())
+        })),
+    });
+    state.set_storage_backend(Some(hooked));
+
+    let save_err = editor_io
+        .save_document(
+            &state,
+            &editor,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_id,
+                passphrase: SecretText::new(alice_pass),
+                device_id: Some("dev_alice_s8".to_owned()),
+                expected_session_id: Some(session_id),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: true,
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(triggered.load(Ordering::SeqCst), "hook must have fired");
+    assert!(
+        matches!(save_err, DesktopError::SessionLocked(_)),
+        "expected SessionLocked after mid-rotation lock_session, got: {save_err:?}"
+    );
+    assert_eq!(
+        rotate_attempts.load(Ordering::SeqCst),
+        0,
+        "POST /v1/keys/rotate MUST NOT be called after session locked"
+    );
+
+    // Uncommitted new blob MUST be rolled back/deleted!
+    let blobs_after: Vec<String> = inner_backend
+        .list_blobs(&storage_ws)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id.as_str().to_owned())
+        .collect();
+    assert_eq!(blobs_after, blobs_before);
+
+    // Re-authenticate and confirm original v1 document is untouched
+    state.set_storage_backend(None);
+    let session_2 = harness
+        .login_desktop(&state, "alice-s8@veil.test", "AlicePass!99", &alice_totp)
+        .await;
+    let reopened = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id,
+                resource_id: res_id,
+                device_id: Some("dev_alice_s8".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(session_2),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.document.key_version, 1);
+    assert_eq!(
+        reopened.buffer.content,
+        EditableDocumentContent::Txt {
+            text: "Original v1 before lock race.".to_owned(),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 9 [MEDIUM-1]: Post-Rotation Manifest Update Failure Syncs Local State
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scenario_9_post_rotation_manifest_update_failure_syncs_local_editor_session() {
+    let harness = EditorIoHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_s9");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let alice_pass = "AliceS9Pass!42";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s9@veil.test",
+            "AlicePass!99",
+            "dev_alice_s9",
+            alice_pass,
+        )
+        .await;
+
+    let ws_id = veil_crypto::WorkspaceId::random().as_str().to_owned();
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "ManifestFail_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    let (res_id, initial_blob_id) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "ManifestSync.txt",
+            "/Docs/ManifestSync.txt",
+            b"Initial v1 content.",
+        )
+        .await;
+
+    let state = harness.desktop_state(&alice_cfg);
+    let session_id = harness
+        .login_desktop(&state, "alice-s9@veil.test", "AlicePass!99", &alice_totp)
+        .await;
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&state);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+
+    let opened = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_alice_s9".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(session_id),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_id = opened.document.document_session_id;
+
+    let _ = editor
+        .apply_edit(
+            &state,
+            EditorApplyEditRequest {
+                document_session_id: doc_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Rotated v2 despite manifest failure.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    // Inject failure on manifest `put_blob_atomic(IfMatch)` while allowing `IfNotExists` (new doc blob)!
+    let inner_backend = Arc::new(harness.nextcloud_backend());
+    let fail_manifest = Arc::new(AtomicBool::new(true));
+    let fail_manifest_clone = Arc::clone(&fail_manifest);
+    let hooked = Arc::new(HookedStorageBackend {
+        inner: Arc::clone(&inner_backend),
+        before_put: Some(Arc::new(move |_addr, cond| {
+            if matches!(cond, WriteCondition::IfMatch(_))
+                && fail_manifest_clone.load(Ordering::SeqCst)
+            {
+                return Err(StorageError::BackendUnavailable(
+                    "simulated transient manifest storage outage".to_owned(),
+                ));
+            }
+            Ok(())
+        })),
+        after_put: None,
+    });
+    state.set_storage_backend(Some(hooked));
+
+    let manifest_err = editor_io
+        .save_document(
+            &state,
+            &editor,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_id,
+                passphrase: SecretText::new(alice_pass),
+                device_id: Some("dev_alice_s9".to_owned()),
+                expected_session_id: Some(session_id),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(manifest_err, DesktopError::Storage(_)),
+        "expected Storage error on manifest update, got: {manifest_err:?}"
+    );
+
+    // Local DesktopAppState MUST ALREADY be synced to key_version 2 & new rotated opaque_blob_id!
+    let snap = state.session_state();
+    let local_doc = snap
+        .open_document_sessions
+        .iter()
+        .find(|d| d.document_session_id == doc_id)
+        .unwrap();
+    assert_eq!(local_doc.key_version, 2);
+    assert_ne!(local_doc.opaque_blob_id, initial_blob_id);
+
+    // Clear fault injection: subsequent save from the SAME open session MUST succeed cleanly
+    // (proving the session was NOT wedged in permanent Conflict) and reconcile the manifest!
+    fail_manifest.store(false, Ordering::SeqCst);
+    let _ = editor
+        .apply_edit(
+            &state,
+            EditorApplyEditRequest {
+                document_session_id: doc_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Follow-up v3 save reconciles manifest cleanly.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    let recovered = editor_io
+        .save_document(
+            &state,
+            &editor,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_id,
+                passphrase: SecretText::new(alice_pass),
+                device_id: Some("dev_alice_s9".to_owned()),
+                expected_session_id: Some(session_id),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.key_version, 3);
+    assert!(recovered.manifest_revision.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 10 [MEDIUM-2]: Concurrent Standard Save Mid-Rotation Rolls Back
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scenario_10_concurrent_standard_save_mid_rotation_rolls_back_and_surfaces_conflict() {
+    let harness = EditorIoHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let fail_rotate = Arc::new(AtomicBool::new(false));
+    let rotate_attempts = Arc::new(AtomicUsize::new(0));
+    let proxy_state = FaultProxyState {
+        upstream_url: harness.server_url.clone(),
+        http: Client::new(),
+        fail_rotate: Arc::clone(&fail_rotate),
+        rotate_attempts: Arc::clone(&rotate_attempts),
+    };
+    let proxy_router = Router::new()
+        .fallback(any(proxy_handler))
+        .with_state(proxy_state);
+    let proxy_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let _proxy_task = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_router).await;
+    });
+
+    let alice_cfg = harness.work_dir.path().join("alice_s10");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let alice_pass = "AliceS10Pass!42";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s10@veil.test",
+            "AlicePass!99",
+            "dev_alice_s10",
+            alice_pass,
+        )
+        .await;
+
+    let ws_id = veil_crypto::WorkspaceId::random().as_str().to_owned();
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "ConcurrentRotate_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    let (res_id, old_blob_id) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "RaceDoc.txt",
+            "/Docs/RaceDoc.txt",
+            b"Base v1 text.",
+        )
+        .await;
+
+    let state = harness.desktop_state_with_server_url(&alice_cfg, &proxy_url);
+    let session_id = harness
+        .login_desktop(&state, "alice-s10@veil.test", "AlicePass!99", &alice_totp)
+        .await;
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&state);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+
+    let opened = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id,
+                device_id: Some("dev_alice_s10".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(session_id),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_id = opened.document.document_session_id;
+
+    let _ = editor
+        .apply_edit(
+            &state,
+            EditorApplyEditRequest {
+                document_session_id: doc_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Rotating save that must yield to concurrent standard save.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    let inner_backend = Arc::new(harness.nextcloud_backend());
+    let storage_ws = StorageWorkspaceId::new(&ws_id).unwrap();
+    inner_backend.mount_workspace(&storage_ws).await.unwrap();
+    let old_blob_addr = BlobAddress::new(storage_ws.clone(), BlobId::new(&old_blob_id).unwrap());
+    let blobs_before: Vec<String> = inner_backend
+        .list_blobs(&storage_ws)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id.as_str().to_owned())
+        .collect();
+
+    // Locate the physical blob path inside sync_root so the hook can simulate a concurrent
+    // standard save advancing `old_blob_addr`'s version token while rotating `put_blob_atomic` runs.
+    let (mut concurrent_bytes, _) = inner_backend
+        .get_blob(&old_blob_addr)
+        .await
+        .unwrap()
+        .into_bytes()
+        .await
+        .unwrap();
+    concurrent_bytes.extend_from_slice(b"CONCURRENT_STANDARD_SAVE_BYTES_V2");
+    let concurrent_bytes_expected = concurrent_bytes.clone();
+
+    let old_blob_disk_path = inner_backend.blob_path(&old_blob_addr).unwrap();
+    assert!(old_blob_disk_path.exists());
+
+    let race_injected = Arc::new(AtomicBool::new(false));
+    let race_injected_clone = Arc::clone(&race_injected);
+    let hooked = Arc::new(HookedStorageBackend {
+        inner: Arc::clone(&inner_backend),
+        before_put: None,
+        after_put: Some(Arc::new(move |_addr, cond| {
+            if matches!(cond, WriteCondition::IfNotExists)
+                && !race_injected_clone.swap(true, Ordering::SeqCst)
+            {
+                // Concurrent standard save lands right after Step A1 and BEFORE Step A2!
+                fs::write(&old_blob_disk_path, &concurrent_bytes).unwrap();
+            }
+            Ok(())
+        })),
+    });
+    state.set_storage_backend(Some(hooked));
+
+    let err = editor_io
+        .save_document(
+            &state,
+            &editor,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_id,
+                passphrase: SecretText::new(alice_pass),
+                device_id: Some("dev_alice_s10".to_owned()),
+                expected_session_id: Some(session_id),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(race_injected.load(Ordering::SeqCst));
+    assert!(err.is_conflict(), "expected storage_conflict, got: {err:?}");
+    assert_eq!(err.ipc_code(), "storage_conflict");
+    assert_eq!(
+        rotate_attempts.load(Ordering::SeqCst),
+        0,
+        "POST /v1/keys/rotate MUST NOT be called when old blob changed concurrently"
+    );
+
+    // Uncommitted new rotated blob MUST be rolled back/deleted!
+    let blobs_after: Vec<String> = inner_backend
+        .list_blobs(&storage_ws)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id.as_str().to_owned())
+        .collect();
+    assert_eq!(blobs_after, blobs_before);
+
+    // Concurrent standard save on `old_blob_addr` MUST be preserved untouched!
+    let (preserved_bytes, _) = inner_backend
+        .get_blob(&old_blob_addr)
+        .await
+        .unwrap()
+        .into_bytes()
+        .await
+        .unwrap();
+    assert_eq!(preserved_bytes, concurrent_bytes_expected);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 11 [LOW-3 + LOW-5]: Failed Open Preserves Unsaved Edits &
+// Clock-Skew Save Clamping
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew_save_succeeds() {
+    let harness = EditorIoHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_s11");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let alice_pass = "AliceS11Pass!42";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s11@veil.test",
+            "AlicePass!99",
+            "dev_alice_s11",
+            alice_pass,
+        )
+        .await;
+
+    let ws_id = veil_crypto::WorkspaceId::random().as_str().to_owned();
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "EdgeCases_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    let (doc_a_res, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "DraftA.txt",
+            "/Docs/DraftA.txt",
+            b"Initial draft A.",
+        )
+        .await;
+    let (doc_b_res, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "DraftB.txt",
+            "/Docs/DraftB.txt",
+            b"Initial draft B.",
+        )
+        .await;
+    let (pdf_res, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "ReadOnly.pdf",
+            "/Docs/ReadOnly.pdf",
+            b"%PDF-1.4\n%%EOF\n",
+        )
+        .await;
+
+    let state = harness.desktop_state(&alice_cfg);
+    let session_id = harness
+        .login_desktop(&state, "alice-s11@veil.test", "AlicePass!99", &alice_totp)
+        .await;
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&state);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+
+    let opened_a = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: doc_a_res.clone(),
+                device_id: Some("dev_alice_s11".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(session_id),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_a_id = opened_a.document.document_session_id;
+    let _ = editor
+        .apply_edit(
+            &state,
+            EditorApplyEditRequest {
+                document_session_id: doc_a_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "CRITICAL UNSAVED EDITS IN DRAFT A".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    // Failed open #1: .pdf with close_previous_editor_sessions = true MUST NOT destroy DraftA!
+    let pdf_err = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: pdf_res,
+                device_id: Some("dev_alice_s11".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(session_id),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(pdf_err, DesktopError::CapabilityDenied(_)));
+    assert!(editor.is_session_open(doc_a_id));
+    assert_eq!(editor_io.active_channel_count(), 1);
+
+    // Failed open #2: wrong passphrase with close_previous_editor_sessions = true MUST NOT destroy DraftA!
+    let bad_pass_err = editor_io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id,
+                resource_id: doc_b_res,
+                device_id: Some("dev_alice_s11".to_owned()),
+                passphrase: SecretText::new("WrongPassphrase!00"),
+                expected_session_id: Some(session_id),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_pass_err,
+        DesktopError::Crypto(_) | DesktopError::Config(_)
+    ));
+    let still_open = editor.get_buffer(&state, doc_a_id).unwrap();
+    assert!(still_open.dirty);
+    assert_eq!(
+        still_open.content,
+        EditableDocumentContent::Txt {
+            text: "CRITICAL UNSAVED EDITS IN DRAFT A".to_owned(),
+        }
+    );
+
+    // [LOW-3] Simulate local desktop clock lagging 15s behind document `created_at`
+    // (within capability claim 30s skew tolerance, yet strictly before `meta.created_at`):
+    // save MUST clamp `effective_save_ts = save_ts.max(meta.created_at)` and succeed cleanly!
+    let harness_clk_for_skew = Arc::clone(&harness.clock);
+    let skewed_state = Arc::new(
+        DesktopAppState::with_clock(
+            DesktopRuntimeConfig {
+                server_url: harness.server_url.clone(),
+                nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+                config_dir: alice_cfg.clone(),
+                sync_root: Some(harness.sync_root.path().to_path_buf()),
+                pinned_capability_key_fingerprint: None,
+                kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            },
+            Arc::new(move || harness_clk_for_skew.now() - chrono::Duration::seconds(15)),
+        )
+        .unwrap(),
+    );
+    let skewed_sess = harness
+        .login_desktop(
+            &skewed_state,
+            "alice-s11@veil.test",
+            "AlicePass!99",
+            &alice_totp,
+        )
+        .await;
+    // Upload a fresh document at the current `harness.clock.now()` so its `created_at` is
+    // strictly 15 seconds ahead of `skewed_state`'s local clock!
+    let (skew_res_id, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &opened_a.document.workspace_id,
+            alice_pass,
+            &alice_totp,
+            "ClockSkewDoc.txt",
+            "/Docs/ClockSkewDoc.txt",
+            b"Created at T, saved at T-15s.",
+        )
+        .await;
+
+    let skewed_editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _sh1 = skewed_editor.attach_to_desktop_state(&skewed_state);
+    let skewed_io = Arc::new(EditorIoService::new());
+    let _sh2 = skewed_io.attach_to_desktop_state(&skewed_state);
+
+    let skewed_open = skewed_io
+        .open_editable_document(
+            &skewed_state,
+            &skewed_editor,
+            EditorIoOpenRequest {
+                workspace_id: opened_a.document.workspace_id,
+                resource_id: skew_res_id,
+                device_id: Some("dev_alice_s11".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(skewed_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = skewed_editor
+        .apply_edit(
+            &skewed_state,
+            EditorApplyEditRequest {
+                document_session_id: skewed_open.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Saved cleanly despite -15s local clock skew.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    let skewed_save = skewed_io
+        .save_document(
+            &skewed_state,
+            &skewed_editor,
+            EditorSaveDocumentRequest {
+                document_session_id: skewed_open.document.document_session_id,
+                passphrase: SecretText::new(alice_pass),
+                device_id: Some("dev_alice_s11".to_owned()),
+                expected_session_id: Some(skewed_sess),
+                rotate_key: false,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(skewed_save.document_version, 2);
 }
