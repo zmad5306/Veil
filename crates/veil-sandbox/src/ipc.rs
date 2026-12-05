@@ -903,6 +903,8 @@ mod unix_pipe {
 
 #[cfg(windows)]
 mod windows_pipe {
+    use core::cell::UnsafeCell;
+    use core::ffi::c_void;
     use core::fmt::{self, Write as _};
     use core::mem::{MaybeUninit, size_of};
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -914,13 +916,21 @@ mod windows_pipe {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, GENERIC_READ,
-        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA,
+        ERROR_OPERATION_ABORTED, GENERIC_READ, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
-        OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, WriteFile,
+        OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
@@ -929,16 +939,58 @@ mod windows_pipe {
         SetNamedPipeHandleState,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcessId, ResetEvent, WaitForSingleObject,
+        CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, ResetEvent,
+        WaitForSingleObject,
     };
+    use windows_sys::core::PWSTR;
 
     use crate::error::SandboxError;
 
-    use super::{RawPipeTransport, TransportIoError, checked_deadline, map_io_err};
+    use super::{
+        RawPipeTransport, TransportIoError, build_owner_only_pipe_sddl_utf16, checked_deadline,
+        map_io_err,
+    };
 
     /// Maximum single overlapped `WriteFile` chunk size (64 KiB) so large frames yield
     /// cleanly on full Win32 pipe buffers and honor `io_timeout`.
     const OVERLAPPED_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+    /// Sanity upper bound on `GetTokenInformation(TokenUser)` buffer size (a typical
+    /// `TOKEN_USER` + Windows SID is well under 128 bytes).
+    const MAX_TOKEN_USER_BYTES: usize = 64 * 1024;
+
+    /// Maximum UTF-16 code units expected from `ConvertSidToStringSidW`.
+    const MAX_SID_STRING_UNITS: usize = 512;
+
+    /// RAII guard for Win32 `LocalAlloc`-backed buffers (`ConvertSidToStringSidW`,
+    /// `ConvertStringSecurityDescriptorToSecurityDescriptorW`) released via `LocalFree`.
+    struct LocalAllocGuard {
+        ptr: HLOCAL,
+    }
+
+    impl LocalAllocGuard {
+        const fn new(ptr: HLOCAL) -> Self {
+            Self { ptr }
+        }
+
+        const fn as_mut_ptr(&self) -> *mut c_void {
+            self.ptr
+        }
+    }
+
+    impl Drop for LocalAllocGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                let hmem = self.ptr;
+                self.ptr = ptr::null_mut();
+                // SAFETY: `hmem` is a non-null `LocalAlloc`-backed pointer returned by
+                // `ConvertSidToStringSidW` or `ConvertStringSecurityDescriptorToSecurityDescriptorW`
+                // and owned exclusively by this guard; it is freed at most once.
+                let _ = unsafe { LocalFree(hmem) };
+            }
+        }
+    }
 
     enum WindowsWriter {
         /// Overlapped private named-pipe server handle (`FILE_FLAG_OVERLAPPED`).
@@ -1103,17 +1155,21 @@ mod windows_pipe {
             os_reset_event(event_raw);
             let end = (total + OVERLAPPED_WRITE_CHUNK_BYTES).min(buf.len());
             let chunk = &buf[total..end];
-            let mut overlapped = zeroed_overlapped(event_raw);
+            // Store `OVERLAPPED` inside `UnsafeCell` so Rust/LLVM never assumes
+            // `Freeze`/`readonly` aliasing while the Windows kernel I/O Manager
+            // asynchronously updates `Internal`/`InternalHigh` during an in-flight IRP.
+            let overlapped = UnsafeCell::new(zeroed_overlapped(event_raw));
+            let ov_ptr: *mut OVERLAPPED = overlapped.get();
 
-            match os_write_file_overlapped(handle, chunk, &mut overlapped) {
+            match os_write_file_overlapped(handle, chunk, ov_ptr) {
                 Ok(true) => {
-                    total += finish_overlapped_transfer(handle, &overlapped, total)?;
+                    total += finish_overlapped_transfer(handle, ov_ptr, total)?;
                 }
                 Ok(false) => {
                     total += await_or_cancel_overlapped_write(
                         handle,
                         event_raw,
-                        &overlapped,
+                        ov_ptr,
                         deadline,
                         timeout_ms_total,
                         total,
@@ -1139,7 +1195,7 @@ mod windows_pipe {
     fn await_or_cancel_overlapped_write(
         handle: HANDLE,
         event_raw: HANDLE,
-        overlapped: &OVERLAPPED,
+        ov_ptr: *mut OVERLAPPED,
         deadline: Instant,
         timeout_ms_total: u64,
         total_so_far: usize,
@@ -1147,18 +1203,20 @@ mod windows_pipe {
         let wait_ms = deadline
             .checked_duration_since(Instant::now())
             .map_or(0u32, |d| {
-                u32::try_from(d.as_millis()).unwrap_or(u32::MAX - 1)
+                u32::try_from(d.as_millis().max(1))
+                    .unwrap_or(u32::MAX - 1)
+                    .min(u32::MAX - 1)
             });
         let wait_res = os_wait_for_single_object(event_raw, wait_ms);
         if wait_res == WAIT_OBJECT_0 {
-            return finish_overlapped_transfer(handle, overlapped, total_so_far);
+            return finish_overlapped_transfer(handle, ov_ptr, total_so_far);
         }
 
         // Cancel the pending IRP and ALWAYS wait for `GetOverlappedResult(..., TRUE)`
         // before returning so the kernel never accesses `overlapped` or `chunk`
         // after the caller's stack frame exits.
-        let _ = os_cancel_io_ex(handle, overlapped);
-        match os_get_overlapped_result_wait(handle, overlapped) {
+        let _ = os_cancel_io_ex(handle, ov_ptr);
+        match os_get_overlapped_result_wait(handle, ov_ptr) {
             Ok(n) if n > 0 => Ok(usize::try_from(n).unwrap_or(0)),
             Ok(_) => Err(TransportIoError {
                 error: SandboxError::IpcClosed,
@@ -1185,10 +1243,10 @@ mod windows_pipe {
 
     fn finish_overlapped_transfer(
         handle: HANDLE,
-        overlapped: &OVERLAPPED,
+        ov_ptr: *mut OVERLAPPED,
         total_so_far: usize,
     ) -> Result<usize, TransportIoError> {
-        match os_get_overlapped_result_wait(handle, overlapped) {
+        match os_get_overlapped_result_wait(handle, ov_ptr) {
             Ok(0) => Err(TransportIoError {
                 error: SandboxError::IpcClosed,
                 partial: total_so_far > 0,
@@ -1213,6 +1271,14 @@ mod windows_pipe {
     ) -> Result<(), TransportIoError> {
         let mut total = 0usize;
         while total < buf.len() {
+            if deadline.checked_duration_since(Instant::now()).is_none() {
+                return Err(TransportIoError {
+                    error: SandboxError::IpcBackpressureTimeout {
+                        timeout_ms: timeout_ms_total,
+                    },
+                    partial: total > 0,
+                });
+            }
             let end = (total + OVERLAPPED_WRITE_CHUNK_BYTES).min(buf.len());
             let chunk = &buf[total..end];
             match os_write_file_sync(handle, chunk) {
@@ -1326,14 +1392,21 @@ mod windows_pipe {
             == Some(ERROR_OPERATION_ABORTED)
     }
 
-    /// Creates a private, unique, local-only Win32 named pipe pair returning
+    fn is_insufficient_buffer(err: &io::Error) -> bool {
+        err.raw_os_error().and_then(|code| u32::try_from(code).ok())
+            == Some(ERROR_INSUFFICIENT_BUFFER)
+    }
+
+    /// Creates a private, unique, owner-only, local-only Win32 named pipe pair returning
     /// `(overlapped_write_handle, sync_read_handle)`.
     ///
     /// - The server write handle is opened with `PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED |
     ///   FILE_FLAG_FIRST_PIPE_INSTANCE`, `nMaxInstances = 1`, `PIPE_REJECT_REMOTE_CLIENTS`,
-    ///   and non-inheritable default security attributes.
+    ///   `bInheritHandle = 0`, and an explicit protected owner-only security descriptor
+    ///   (`D:P(A;;GA;;;<current_user_sid>)`) excluding `Everyone` and `ANONYMOUS LOGON`.
     /// - The client read handle is opened with synchronous `GENERIC_READ` (`FILE_SHARE_NONE`),
-    ///   inheritable iff `client_inheritable == true` (for child process `stdin`).
+    ///   `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`, and is inheritable iff
+    ///   `client_inheritable == true` (for child process `stdin`).
     pub(super) fn create_overlapped_write_pipe(
         buffer_size: u32,
         client_inheritable: bool,
@@ -1366,34 +1439,220 @@ mod windows_pipe {
     }
 
     #[allow(unsafe_code)]
+    fn os_current_process_pseudo_handle() -> HANDLE {
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle (`-1`)
+        // taking no pointers; callers never close this pseudo-handle.
+        unsafe { GetCurrentProcess() }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_open_current_process_token_query() -> Result<OwnedHandle, SandboxError> {
+        let process = os_current_process_pseudo_handle();
+        let mut token_raw: HANDLE = ptr::null_mut();
+        let token_ptr = &raw mut token_raw;
+        // SAFETY: `process` is the current process pseudo-handle from `GetCurrentProcess()`,
+        // `TOKEN_QUERY` requests read-only token queries, and `token_ptr` points to writable
+        // `HANDLE` storage.
+        let ok = unsafe { OpenProcessToken(process, TOKEN_QUERY, token_ptr) };
+        if ok == 0 || token_raw.is_null() || token_raw == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            return Err(SandboxError::IpcIo(format!(
+                "OpenProcessToken(TOKEN_QUERY) failed: {err}"
+            )));
+        }
+        Ok(wrap_owned_handle(token_raw))
+    }
+
+    #[allow(unsafe_code)]
+    fn os_token_user_required_len(token_raw: HANDLE) -> Result<usize, SandboxError> {
+        let mut required_len: u32 = 0;
+        let required_ptr = &raw mut required_len;
+        // SAFETY: `token_raw` is a live `TOKEN_QUERY` handle, passing null buffer with length 0
+        // is the documented Win32 sizing query for `GetTokenInformation`, and `required_ptr`
+        // points to writable `u32` storage.
+        let ok =
+            unsafe { GetTokenInformation(token_raw, TokenUser, ptr::null_mut(), 0, required_ptr) };
+        if ok != 0 {
+            return Err(SandboxError::IpcIo(
+                "GetTokenInformation(TokenUser) sizing query unexpectedly succeeded".to_owned(),
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if !is_insufficient_buffer(&err) {
+            return Err(SandboxError::IpcIo(format!(
+                "GetTokenInformation(TokenUser) sizing query failed: {err}"
+            )));
+        }
+        let required_usize = usize::try_from(required_len).map_err(|_| {
+            SandboxError::IpcIo(
+                "GetTokenInformation(TokenUser) returned invalid buffer length".to_owned(),
+            )
+        })?;
+        if required_usize < size_of::<TOKEN_USER>() || required_usize > MAX_TOKEN_USER_BYTES {
+            return Err(SandboxError::IpcIo(format!(
+                "GetTokenInformation(TokenUser) returned out-of-range size: {required_usize}"
+            )));
+        }
+        Ok(required_usize)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_query_token_user_sid_utf16(token: &OwnedHandle) -> Result<Vec<u16>, SandboxError> {
+        let token_raw: HANDLE = token.as_raw_handle().cast();
+        let required_usize = os_token_user_required_len(token_raw)?;
+        let elem_size = size_of::<TOKEN_USER>();
+        let elem_count = required_usize.div_ceil(elem_size);
+        let mut buf: Vec<MaybeUninit<TOKEN_USER>> = vec![MaybeUninit::zeroed(); elem_count];
+        let buf_bytes = elem_count.saturating_mul(elem_size);
+        let buf_bytes_u32 = u32::try_from(buf_bytes)
+            .map_err(|_| SandboxError::IpcIo("TokenUser buffer size exceeds u32".to_owned()))?;
+
+        let mut written_len: u32 = 0;
+        let written_ptr = &raw mut written_len;
+        let buf_ptr = buf.as_mut_ptr().cast::<c_void>();
+        // SAFETY: `token_raw` is a live `TOKEN_QUERY` handle, `buf_ptr` points to `buf_bytes_u32`
+        // writable bytes properly aligned for `TOKEN_USER`, and `written_ptr` points to writable
+        // `u32` storage.
+        let ok = unsafe {
+            GetTokenInformation(token_raw, TokenUser, buf_ptr, buf_bytes_u32, written_ptr)
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            return Err(SandboxError::IpcIo(format!(
+                "GetTokenInformation(TokenUser) failed: {err}"
+            )));
+        }
+        let written_usize = usize::try_from(written_len).unwrap_or(0);
+        if written_usize < elem_size || written_usize > buf_bytes {
+            return Err(SandboxError::IpcIo(format!(
+                "GetTokenInformation(TokenUser) wrote unexpected size: {written_usize}"
+            )));
+        }
+        let Some(&first) = buf.first() else {
+            return Err(SandboxError::IpcIo(
+                "TokenUser buffer was unexpectedly empty".to_owned(),
+            ));
+        };
+        // SAFETY: `GetTokenInformation(TokenUser)` succeeded and wrote at least
+        // `size_of::<TOKEN_USER>()` bytes into `buf`, initializing `buf[0]`.
+        let token_user = unsafe { first.assume_init() };
+        let user_sid: PSID = token_user.User.Sid;
+        if user_sid.is_null() {
+            return Err(SandboxError::IpcIo(
+                "GetTokenInformation(TokenUser) returned null user SID".to_owned(),
+            ));
+        }
+        // `user_sid` points into `buf`; convert to an owned UTF-16 string before dropping `buf`.
+        let sid_utf16 = os_convert_sid_to_string_utf16(user_sid)?;
+        drop(buf);
+        Ok(sid_utf16)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_convert_sid_to_string_utf16(user_sid: PSID) -> Result<Vec<u16>, SandboxError> {
+        let mut sid_wstr: PWSTR = ptr::null_mut();
+        let sid_wstr_ptr = &raw mut sid_wstr;
+        // SAFETY: `user_sid` points to a valid `SID` inside the caller's live `TOKEN_USER` buffer,
+        // and `sid_wstr_ptr` points to writable `PWSTR` storage.
+        let ok = unsafe { ConvertSidToStringSidW(user_sid, sid_wstr_ptr) };
+        if ok == 0 || sid_wstr.is_null() {
+            let err = io::Error::last_os_error();
+            return Err(SandboxError::IpcIo(format!(
+                "ConvertSidToStringSidW failed: {err}"
+            )));
+        }
+        let guard = LocalAllocGuard::new(sid_wstr.cast::<c_void>());
+        let result = read_nul_terminated_utf16(sid_wstr.cast_const(), MAX_SID_STRING_UNITS);
+        drop(guard);
+        result
+    }
+
+    #[allow(unsafe_code)]
+    fn read_nul_terminated_utf16(
+        ptr: *const u16,
+        max_units: usize,
+    ) -> Result<Vec<u16>, SandboxError> {
+        let mut out = Vec::new();
+        for offset in 0..max_units {
+            let elem_ptr = ptr.wrapping_add(offset);
+            // SAFETY: `ptr` points to a live, aligned, NUL-terminated UTF-16 buffer returned by
+            // `ConvertSidToStringSidW`; prior iterations verified no NUL occurred before `offset`.
+            let unit = unsafe { *elem_ptr };
+            if unit == 0 {
+                return Ok(out);
+            }
+            out.push(unit);
+        }
+        Err(SandboxError::IpcIo(
+            "ConvertSidToStringSidW string exceeded maximum length without NUL terminator"
+                .to_owned(),
+        ))
+    }
+
+    #[allow(unsafe_code)]
+    fn os_convert_sddl_to_security_descriptor(
+        sddl_utf16: &[u16],
+    ) -> Result<LocalAllocGuard, SandboxError> {
+        let mut sd_raw: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let sd_ptr = &raw mut sd_raw;
+        let sddl_ptr = sddl_utf16.as_ptr();
+        // SAFETY: `sddl_ptr` points to a NUL-terminated UTF-16 SDDL string, `SDDL_REVISION_1`
+        // is the documented revision, `sd_ptr` points to writable `PSECURITY_DESCRIPTOR` storage,
+        // and the optional byte-length out-pointer is null.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_ptr,
+                SDDL_REVISION_1,
+                sd_ptr,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd_raw.is_null() {
+            let err = io::Error::last_os_error();
+            return Err(SandboxError::IpcIo(format!(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {err}"
+            )));
+        }
+        Ok(LocalAllocGuard::new(sd_raw))
+    }
+
+    fn build_owner_only_pipe_security_descriptor() -> Result<LocalAllocGuard, SandboxError> {
+        let token = os_open_current_process_token_query()?;
+        let sid_utf16 = os_query_token_user_sid_utf16(&token)?;
+        let sddl_utf16 = build_owner_only_pipe_sddl_utf16(&sid_utf16)?;
+        os_convert_sddl_to_security_descriptor(&sddl_utf16)
+    }
+
+    #[allow(unsafe_code)]
     fn os_create_named_pipe_outbound_overlapped(
         name_utf16: &[u16],
         buffer_size: u32,
     ) -> Result<HANDLE, SandboxError> {
+        let sd = build_owner_only_pipe_security_descriptor()?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(24),
+            lpSecurityDescriptor: sd.as_mut_ptr(),
+            bInheritHandle: 0,
+        };
+        let sa_ptr = ptr::from_ref(&sa);
         let open_mode = PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
         let pipe_mode =
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
         let name_ptr = name_utf16.as_ptr();
-        // SAFETY: `name_ptr` points to a NUL-terminated UTF-16 pipe name; null security attributes
-        // create a non-inheritable single-instance local-only named pipe server handle.
+        // SAFETY: `name_ptr` points to a NUL-terminated UTF-16 pipe name, and `sa_ptr` points to
+        // a valid `SECURITY_ATTRIBUTES` referencing the live protected owner-only security
+        // descriptor `sd` (kept alive until after `CreateNamedPipeW` returns).
         let handle = unsafe {
-            CreateNamedPipeW(
-                name_ptr,
-                open_mode,
-                pipe_mode,
-                1,
-                buffer_size,
-                0,
-                0,
-                ptr::null(),
-            )
+            CreateNamedPipeW(name_ptr, open_mode, pipe_mode, 1, buffer_size, 0, 0, sa_ptr)
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             let err = io::Error::last_os_error();
+            drop(sd);
             return Err(SandboxError::IpcIo(format!(
                 "CreateNamedPipeW failed: {err}"
             )));
         }
+        drop(sd);
         Ok(handle)
     }
 
@@ -1413,8 +1672,10 @@ mod windows_pipe {
             ptr::null()
         };
         let name_ptr = name_utf16.as_ptr();
-        // SAFETY: `name_ptr` points to a NUL-terminated UTF-16 pipe name and `sa_ptr` is either
-        // null or points to a valid initialized `SECURITY_ATTRIBUTES` struct.
+        let flags_and_attributes = SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
+        // SAFETY: `name_ptr` points to a NUL-terminated UTF-16 pipe name, `sa_ptr` is either
+        // null or points to a valid initialized `SECURITY_ATTRIBUTES` struct, and
+        // `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` prevents named-pipe impersonation.
         let handle = unsafe {
             CreateFileW(
                 name_ptr,
@@ -1422,7 +1683,7 @@ mod windows_pipe {
                 FILE_SHARE_NONE,
                 sa_ptr,
                 OPEN_EXISTING,
-                0,
+                flags_and_attributes,
                 ptr::null_mut(),
             )
         };
@@ -1466,14 +1727,16 @@ mod windows_pipe {
     fn os_write_file_overlapped(
         handle: HANDLE,
         chunk: &[u8],
-        overlapped: &mut OVERLAPPED,
+        ov_ptr: *mut OVERLAPPED,
     ) -> Result<bool, io::Error> {
         let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
         let buf_ptr = chunk.as_ptr();
-        let ov_ptr = ptr::from_mut(overlapped);
         // SAFETY: `handle` is a live overlapped pipe handle, `buf_ptr` is valid for `len`
         // readable bytes until overlapped completion/cancellation is awaited via
-        // `GetOverlappedResult(..., TRUE)`, and `ov_ptr` points to a valid `OVERLAPPED`.
+        // `GetOverlappedResult(..., 1)`, and `ov_ptr` is derived from a live stack
+        // `UnsafeCell<OVERLAPPED>` (preventing Rust/LLVM `Freeze`/`readonly` aliasing
+        // assumptions while the kernel asynchronously updates `Internal`/`InternalHigh`)
+        // that remains alive until `GetOverlappedResult(..., 1)` confirms IRP completion/abort.
         let ok = unsafe { WriteFile(handle, buf_ptr, len, ptr::null_mut(), ov_ptr) };
         if ok != 0 {
             return Ok(true);
@@ -1493,24 +1756,29 @@ mod windows_pipe {
     }
 
     #[allow(unsafe_code)]
-    fn os_cancel_io_ex(handle: HANDLE, overlapped: &OVERLAPPED) -> bool {
-        let ov_ptr = ptr::from_ref(overlapped);
-        // SAFETY: `handle` is a live owned pipe handle and `ov_ptr` points to the pending
-        // `OVERLAPPED` structure registered with `WriteFile`.
-        unsafe { CancelIoEx(handle, ov_ptr) != 0 }
+    fn os_cancel_io_ex(handle: HANDLE, ov_ptr: *mut OVERLAPPED) -> bool {
+        let ov_const = ov_ptr.cast_const();
+        // SAFETY: `handle` is a live owned pipe handle and `ov_const` is derived from the live
+        // `UnsafeCell<OVERLAPPED>` registered with `WriteFile` (preventing `&OVERLAPPED`
+        // `Freeze`/`readonly` aliasing UB while the kernel updates `Internal`/`InternalHigh`).
+        // The caller always follows cancellation with `GetOverlappedResult(..., 1)` before
+        // `overlapped` is dropped.
+        unsafe { CancelIoEx(handle, ov_const) != 0 }
     }
 
     #[allow(unsafe_code)]
     fn os_get_overlapped_result_wait(
         handle: HANDLE,
-        overlapped: &OVERLAPPED,
+        ov_ptr: *mut OVERLAPPED,
     ) -> Result<u32, io::Error> {
         let mut transferred: u32 = 0;
-        let ov_ptr = ptr::from_ref(overlapped);
+        let ov_const = ov_ptr.cast_const();
         let transferred_ptr = &raw mut transferred;
-        // SAFETY: `handle` is a live owned pipe handle, `ov_ptr` points to the live `OVERLAPPED`,
-        // `transferred_ptr` is writable, and `bWait = 1` blocks until the kernel finishes or aborts.
-        let ok = unsafe { GetOverlappedResult(handle, ov_ptr, transferred_ptr, 1) };
+        // SAFETY: `handle` is a live owned pipe handle, `ov_const` is derived from the live
+        // `UnsafeCell<OVERLAPPED>` (preventing `&OVERLAPPED` `Freeze`/`readonly` aliasing UB
+        // while the kernel updates `Internal`/`InternalHigh`), `transferred_ptr` is writable,
+        // and `bWait = 1` guarantees IRP completion/abort before `overlapped` is dropped.
+        let ok = unsafe { GetOverlappedResult(handle, ov_const, transferred_ptr, 1) };
         if ok == 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -1578,6 +1846,66 @@ mod windows_pipe {
         // SAFETY: `handle` is a freshly created, non-null, exclusively owned Win32 handle.
         unsafe { OwnedHandle::from_raw_handle(handle.cast()) }
     }
+}
+
+/// Validates a Windows string SID (for example `S-1-5-21-...`) and formats a protected,
+/// owner-only SDDL string (`D:P(A;;GA;;;<sid>)`) encoded as NUL-terminated UTF-16.
+///
+/// The protected DACL (`D:P`) blocks inheritance and grants `GENERIC_ALL` (`GA`) strictly to
+/// the current process's user SID, explicitly excluding `Everyone` (`S-1-1-0`) and
+/// `ANONYMOUS LOGON` (`S-1-5-7`) on `\Device\NamedPipe\`.
+#[cfg(any(windows, test))]
+fn build_owner_only_pipe_sddl_utf16(sid_utf16: &[u16]) -> Result<Vec<u16>, SandboxError> {
+    if sid_utf16.is_empty() {
+        return Err(SandboxError::IpcIo(
+            "current user SID string is empty".to_owned(),
+        ));
+    }
+    let sid_str = String::from_utf16(sid_utf16).map_err(|_| {
+        SandboxError::IpcIo("current user SID string contains invalid UTF-16".to_owned())
+    })?;
+    if !is_valid_windows_string_sid(&sid_str) {
+        return Err(SandboxError::IpcIo(
+            "current user SID string has invalid syntax".to_owned(),
+        ));
+    }
+    let mut sddl = String::with_capacity("D:P(A;;GA;;;)".len() + sid_str.len());
+    sddl.push_str("D:P(A;;GA;;;");
+    sddl.push_str(&sid_str);
+    sddl.push(')');
+    Ok(sddl.encode_utf16().chain(core::iter::once(0)).collect())
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_windows_string_sid(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(rev) = parts.next() else {
+        return false;
+    };
+    let Some(auth) = parts.next() else {
+        return false;
+    };
+    if !is_ascii_digits_nonempty(rev) || !is_valid_sid_authority(auth) {
+        return false;
+    }
+    parts.all(is_ascii_digits_nonempty)
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_sid_authority(part: &str) -> bool {
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        !hex.is_empty() && hex.len() <= 12 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        is_ascii_digits_nonempty(part)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_ascii_digits_nonempty(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Creates a private overlapped Win32 named pipe pair `(parent_write_overlapped, child_stdin_inheritable)`
@@ -1925,10 +2253,12 @@ pub struct MemoryPipePair {
 }
 
 impl MemoryPipePair {
-    /// Allocates a connected bidirectional OS-native anonymous pipe/socket pair.
+    /// Allocates a connected bidirectional OS-native private pipe/socket pair.
     ///
     /// - Unix (Linux & macOS): anonymous `AF_UNIX` `SOCK_STREAM` `socketpair` with `FD_CLOEXEC`.
-    /// - Windows: dual Win32 `CreatePipe` anonymous pipes.
+    /// - Windows: dual private, owner-only, local-only overlapped Win32 named pipes
+    ///   (`CreateNamedPipeW` with `FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE |
+    ///   PIPE_REJECT_REMOTE_CLIENTS` and a protected owner-only DACL).
     /// - Enforces bounded `config.queue_depth` backpressure in both directions.
     pub fn new_os_pair(config: MemoryPipeConfig) -> Result<Self, SandboxError> {
         config.validate()?;
@@ -2621,3 +2951,67 @@ fn os_unmap_shared_memory(ptr: NonNull<u8>, _len: usize) {
 
 #[cfg(not(any(unix, windows)))]
 fn os_unmap_shared_memory(_ptr: NonNull<u8>, _len: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{SandboxError, build_owner_only_pipe_sddl_utf16};
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn owner_only_pipe_sddl_formats_valid_user_sids() -> Result<(), SandboxError> {
+        let cases = [
+            "S-1-5-21-3623811015-3361044348-30300820-1013",
+            "S-1-5-18",
+            "S-1-15-2-1-2-3-4-5-6-7",
+            "S-1-0x123456789abc-1",
+        ];
+        for sid in cases {
+            let sddl_utf16 = build_owner_only_pipe_sddl_utf16(&utf16(sid))?;
+            let Some((&0, body)) = sddl_utf16.split_last() else {
+                return Err(SandboxError::IpcIo(
+                    "SDDL UTF-16 output missing NUL terminator".to_owned(),
+                ));
+            };
+            let decoded = String::from_utf16(body)
+                .map_err(|_| SandboxError::IpcIo("invalid UTF-16 output".to_owned()))?;
+            assert_eq!(decoded, format!("D:P(A;;GA;;;{sid})"));
+            assert!(!decoded.contains("WD"));
+            assert!(!decoded.contains("AN"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owner_only_pipe_sddl_rejects_empty_and_invalid_sids() {
+        assert!(build_owner_only_pipe_sddl_utf16(&[]).is_err());
+        assert!(build_owner_only_pipe_sddl_utf16(&[0xD800]).is_err());
+
+        let invalid = [
+            "",
+            "WD",
+            "AU",
+            "SY",
+            "S-1",
+            "S-1-",
+            "S-1-5-",
+            "S-1-5--18",
+            "S--5-18",
+            " S-1-5-18",
+            "S-1-5-18 ",
+            "S-1-5-18\0",
+            "S-1-5-18)(A;;GA;;;WD",
+            "S-1-5-18;WD",
+            "S-1-0x-1",
+            "S-1-0x123456789abcdef-1",
+        ];
+        for bad in invalid {
+            assert!(
+                build_owner_only_pipe_sddl_utf16(&utf16(bad)).is_err(),
+                "expected invalid SID {bad:?} to be rejected"
+            );
+        }
+    }
+}
