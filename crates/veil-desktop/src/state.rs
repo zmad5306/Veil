@@ -23,7 +23,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
@@ -36,7 +36,8 @@ use veil_cli::envelope_codec::{
 };
 use veil_cli::{
     CliClock, EncryptedDeviceKeystore, LocalSession, SESSION_SCHEMA_VERSION, SecretText,
-    SessionProfileDto, SessionStore, VeilApiClient, ephemeral_retrieve_verified,
+    SessionProfileDto, SessionStore, VeilApiClient, WorkspaceStateStore,
+    ephemeral_retrieve_verified,
 };
 use veil_core::{ClientEnvironmentConfig, DeviceId, ResourceId, WorkspaceId};
 use veil_crypto::{
@@ -46,8 +47,8 @@ use veil_crypto::{
     ZeroizingPlaintext,
 };
 use veil_storage::{
-    BlobAddress, BlobHydrationState, BlobId, BlobMetadata, NextcloudSyncBackend,
-    NextcloudSyncConfig, StorageBackend,
+    BlobAddress, BlobHydrationState, BlobId, BlobMetadata, NEXTCLOUD_VEIL_ROOT_DIR,
+    NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend,
 };
 
 use crate::error::DesktopError;
@@ -80,6 +81,19 @@ pub struct PurgeSummary {
     pub purged_document_sessions: usize,
     /// Total number of [`veil_crypto::Purgeable`] targets scrubbed across registries.
     pub purged_secret_targets: usize,
+}
+
+/// Non-secret local opaque workspace discovery record (never stores plaintext names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalDiscoveredWorkspace {
+    /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    pub workspace_id: String,
+    /// Discovery origin (`workspace_state`, `sync_root`, or `workspace_state+sync_root`).
+    pub source: String,
+    /// Optional opaque manifest blob identifier recorded in local workspace state.
+    pub manifest_blob_id: Option<String>,
+    /// Optional UTC mount timestamp recorded in local workspace state.
+    pub mounted_at: Option<DateTime<Utc>>,
 }
 
 /// Runtime configuration for [`DesktopAppState`].
@@ -278,6 +292,16 @@ impl fmt::Debug for SessionSlot {
     }
 }
 
+/// Active decrypted document sessions plus monotonic workspace-switch epoch and
+/// active workspace scope protected by `DesktopAppState::active_documents` (always
+/// acquired AFTER `DesktopAppState::session` in canonical lock order).
+#[derive(Default)]
+struct ActiveDocumentsState {
+    docs: BTreeMap<Uuid, ActiveDocumentSession>,
+    workspace_switch_epoch: u64,
+    active_workspace_scope: Option<String>,
+}
+
 /// Shared Rust-side application state managed by Tauri (`Arc<DesktopAppState>`).
 ///
 /// Owns all cryptographic key lifetimes, RAM-only session tokens, capability pinning,
@@ -291,14 +315,15 @@ pub struct DesktopAppState {
     session_registry: PurgeRegistry,
     _termination_guard: TerminationPurgeGuard,
     session: Mutex<SessionSlot>,
-    active_documents: Mutex<BTreeMap<Uuid, ActiveDocumentSession>>,
-    storage_override: Option<Arc<dyn StorageBackend>>,
+    active_documents: Mutex<ActiveDocumentsState>,
+    custom_storage_backend: Mutex<Option<Arc<dyn StorageBackend>>>,
+    default_nextcloud_backend: Mutex<Option<Arc<NextcloudSyncBackend>>>,
 }
 
 impl fmt::Debug for DesktopAppState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let session_dbg = format!("{:?}", *lock_unpoisoned(&self.session));
-        let doc_count = lock_unpoisoned(&self.active_documents).len();
+        let doc_count = lock_unpoisoned(&self.active_documents).docs.len();
         f.debug_struct("DesktopAppState")
             .field("server_url", &self.config.server_url)
             .field("csp_enforced", &self.csp_enforced)
@@ -333,8 +358,9 @@ impl DesktopAppState {
             session_registry,
             _termination_guard: termination_guard,
             session: Mutex::new(SessionSlot::Unauthenticated),
-            active_documents: Mutex::new(BTreeMap::new()),
-            storage_override: None,
+            active_documents: Mutex::new(ActiveDocumentsState::default()),
+            custom_storage_backend: Mutex::new(None),
+            default_nextcloud_backend: Mutex::new(None),
         })
     }
 
@@ -354,7 +380,7 @@ impl DesktopAppState {
     /// Returns the current count of open Rust-side in-memory document sessions.
     #[must_use]
     pub fn open_document_session_count(&self) -> usize {
-        lock_unpoisoned(&self.active_documents).len()
+        lock_unpoisoned(&self.active_documents).docs.len()
     }
 
     /// Returns non-secret desktop runtime and security posture metadata (`app_status`).
@@ -385,6 +411,7 @@ impl DesktopAppState {
         let slot = lock_unpoisoned(&self.session);
         let open_document_sessions: Vec<OpenDocumentSessionDto> =
             lock_unpoisoned(&self.active_documents)
+                .docs
                 .values()
                 .map(|doc| doc.summary.clone())
                 .collect();
@@ -573,7 +600,6 @@ impl DesktopAppState {
                 let totp_enrolled = local_session.totp_enrolled;
                 let access_expires_at = local_session.access_expires_at;
                 let active_device_id = local_session.active_device_id.clone();
-
                 self.commit_login_session_slot(local_session, |handle| SessionSlot::PendingTotp {
                     handle,
                     user_id: user_id.clone(),
@@ -605,7 +631,6 @@ impl DesktopAppState {
         let access_expires_at = local_session.access_expires_at;
         let step_up_expires_at = local_session.step_up_expires_at;
         let active_device_id = local_session.active_device_id.clone();
-
         self.commit_login_session_slot(local_session, |handle| SessionSlot::Authenticated {
             handle,
             user_id: user_id.clone(),
@@ -780,6 +805,10 @@ impl DesktopAppState {
         };
 
         let doc_purge = purge_drained_documents(drained_docs);
+        // Immediately purge all registered session-scoped secrets and trigger subsystem
+        // teardown hooks (including active sync watchers) BEFORE awaiting remote HTTP I/O.
+        // `token_for_revoke` is tracked in `op_registry`, so remote revocation still runs.
+        let session_report = self.session_registry.on_file_close();
 
         let session_revoked = if let Some(tok_handle) = token_for_revoke {
             let tok = tok_handle.with_lock(|v| v.clone());
@@ -790,15 +819,12 @@ impl DesktopAppState {
                 Ok(()) => true,
                 Err(veil_cli::CliError::Server { status: 401, .. }) => false,
                 Err(err) => {
-                    let _ = self.session_registry.on_file_close();
                     return Err(err.into());
                 }
             }
         } else {
             false
         };
-
-        let session_report = self.session_registry.on_file_close();
 
         tracing::info!(
             session_revoked = session_revoked,
@@ -967,10 +993,11 @@ impl DesktopAppState {
         let wkek_key = PayloadKey::from_secret_buffer(wkek_buf)?;
         let wkek_handle = op_registry.register_secret(wkek_key);
 
-        let backend = self.open_mounted_nextcloud(&core_ws_id).await?;
+        let (backend, conflicts) = self
+            .resolve_mounted_backend_for_listing(&core_ws_id)
+            .await?;
         let storage_ws_id = core_ws_id.to_storage_id()?;
         let blobs = backend.list_blobs(&storage_ws_id).await?;
-        let conflicts = backend.list_conflicts(&storage_ws_id)?;
 
         let blob_map: BTreeMap<String, BlobMetadata> = blobs
             .into_iter()
@@ -1101,8 +1128,8 @@ impl DesktopAppState {
             )));
         }
 
-        let (session_handle, expected_session_id) =
-            self.clone_authenticated_session(&op_registry)?;
+        let (session_handle, expected_session_id, initial_switch_epoch) =
+            self.clone_authenticated_session_with_switch_epoch(&op_registry)?;
         let device_id = session_handle
             .with_lock(|session| resolve_device_id(session, request.device_id.as_deref()))?;
         let keypair_handle = self.unlock_device_keypair(
@@ -1152,18 +1179,13 @@ impl DesktopAppState {
         let dek_key = PayloadKey::from_secret_buffer(dek_buf)?;
         let dek_handle = op_registry.register_secret(dek_key);
 
+        let backend = self.resolve_mounted_storage_backend(&core_ws_id).await?;
         let storage_ws_id = core_ws_id.to_storage_id()?;
         let blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
         let blob_id = BlobId::new(blob_name.as_str())?;
-        let blob_addr = BlobAddress::new(storage_ws_id.clone(), blob_id);
+        let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
 
-        let (ciphertext_bytes, _) = if let Some(backend) = &self.storage_override {
-            backend.mount_workspace(&storage_ws_id).await?;
-            backend.get_blob(&blob_addr).await?.into_bytes().await?
-        } else {
-            let backend = self.open_mounted_nextcloud(&core_ws_id).await?;
-            backend.get_blob(&blob_addr).await?.into_bytes().await?
-        };
+        let (ciphertext_bytes, _) = backend.get_blob(&blob_addr).await?.into_bytes().await?;
         let sealed = SealedBlob {
             workspace_id: crypto_ws_id,
             blob_name,
@@ -1222,28 +1244,40 @@ impl DesktopAppState {
         };
 
         // Atomically verify exact session continuity (`session_id == expected_session_id`)
-        // and insert `active_doc` in canonical lock order (`session` -> `active_documents`).
-        let inserted = {
+        // AND workspace-switch epoch/scope validity, then insert `active_doc` in canonical
+        // lock order (`session` -> `active_documents`).
+        let rejection: Option<(ActiveDocumentSession, &'static str)> = {
             let slot = lock_unpoisoned(&self.session);
             let matches_expected = matches!(
                 *slot,
                 SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
             );
             if matches_expected {
-                lock_unpoisoned(&self.active_documents).insert(document_session_id, active_doc);
-                None
+                let mut docs_state = lock_unpoisoned(&self.active_documents);
+                let workspace_still_valid = docs_state.workspace_switch_epoch
+                    == initial_switch_epoch
+                    || docs_state.active_workspace_scope.as_deref() == Some(core_ws_id.as_str());
+                if workspace_still_valid {
+                    docs_state.docs.insert(document_session_id, active_doc);
+                    None
+                } else {
+                    Some((
+                        active_doc,
+                        "workspace switched or purged while opening document; buffers purged",
+                    ))
+                }
             } else {
-                Some(active_doc)
+                Some((
+                    active_doc,
+                    "session changed, locked, or logged out while opening document; buffers purged",
+                ))
             }
         };
 
-        if let Some(rejected_doc) = inserted {
+        if let Some((rejected_doc, msg)) = rejection {
             let _ = rejected_doc.purge_and_close();
             drop(rejected_doc);
-            return Err(DesktopError::SessionLocked(
-                "session changed, locked, or logged out while opening document; buffers purged"
-                    .to_owned(),
-            ));
+            return Err(DesktopError::SessionLocked(msg.to_owned()));
         }
 
         tracing::info!(
@@ -1264,8 +1298,8 @@ impl DesktopAppState {
     ) -> Result<CloseDocumentSessionResponseDto, DesktopError> {
         let (removed, remaining_open_sessions) = {
             let mut docs = lock_unpoisoned(&self.active_documents);
-            let removed = docs.remove(&document_session_id);
-            (removed, docs.len())
+            let removed = docs.docs.remove(&document_session_id);
+            (removed, docs.docs.len())
         };
 
         let Some(doc_session) = removed else {
@@ -1335,14 +1369,6 @@ impl DesktopAppState {
     // -----------------------------------------------------------------------
     // View-Only Renderer Helpers (#40 / #41)
     // -----------------------------------------------------------------------
-
-    /// Attaches a custom [`StorageBackend`] (e.g., an instrumenting spy or
-    /// non-Nextcloud backend) used when opening encrypted document blobs.
-    #[must_use]
-    pub fn with_storage_backend(mut self, backend: Arc<dyn StorageBackend>) -> Self {
-        self.storage_override = Some(backend);
-        self
-    }
 
     /// Returns the active authenticated session identifier, failing closed if the
     /// desktop session is unauthenticated, pending TOTP, locked, or expired.
@@ -1430,7 +1456,7 @@ impl DesktopAppState {
         };
 
         let docs = lock_unpoisoned(&self.active_documents);
-        let Some(doc) = docs.get(&document_session_id) else {
+        let Some(doc) = docs.docs.get(&document_session_id) else {
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
         if now >= doc.summary.claim_expires_at {
@@ -1529,6 +1555,7 @@ impl DesktopAppState {
 
         let docs = lock_unpoisoned(&self.active_documents);
         let summary = docs
+            .docs
             .get(&doc_id)
             .map(|doc| doc.summary.clone())
             .ok_or(DesktopError::DocumentSessionNotFound(doc_id))?;
@@ -1623,7 +1650,7 @@ impl DesktopAppState {
 
         if let Some(doc_id) = document_session_id {
             let docs = lock_unpoisoned(&self.active_documents);
-            let Some(doc) = docs.get(&doc_id) else {
+            let Some(doc) = docs.docs.get(&doc_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(doc_id));
             };
             if doc.summary.access_mode != veil_cli::CapabilityAccessMode::Editable {
@@ -1684,7 +1711,7 @@ impl DesktopAppState {
         };
 
         let docs = lock_unpoisoned(&self.active_documents);
-        let Some(doc) = docs.get(&document_session_id) else {
+        let Some(doc) = docs.docs.get(&document_session_id) else {
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
 
@@ -1706,8 +1733,280 @@ impl DesktopAppState {
     }
 
     // -----------------------------------------------------------------------
+    // Workspace Browser Helpers (#34)
+    // -----------------------------------------------------------------------
+
+    /// Returns the configured local Nextcloud sync root directory, if set.
+    #[must_use]
+    pub fn sync_root(&self) -> Option<&Path> {
+        self.config.sync_root.as_deref()
+    }
+
+    /// Registers or clears a pluggable [`StorageBackend`] (`NextcloudSyncBackend`,
+    /// `S3StorageBackend`, `OneDriveStorageBackend`, `GoogleDriveStorageBackend`, or
+    /// `InMemoryBlobStore` in deterministic tests).
+    pub fn set_storage_backend(&self, backend: Option<Arc<dyn StorageBackend>>) {
+        *lock_unpoisoned(&self.custom_storage_backend) = backend;
+    }
+
+    /// Builder-style helper attaching an explicit pluggable [`StorageBackend`].
+    #[must_use]
+    pub fn with_storage_backend(self, backend: Arc<dyn StorageBackend>) -> Self {
+        self.set_storage_backend(Some(backend));
+        self
+    }
+
+    /// Returns the currently registered custom [`StorageBackend`], or the cached
+    /// default [`NextcloudSyncBackend`] if already initialized.
+    #[must_use]
+    pub fn storage_backend(&self) -> Option<Arc<dyn StorageBackend>> {
+        if let Some(custom) = lock_unpoisoned(&self.custom_storage_backend).clone() {
+            return Some(custom);
+        }
+        lock_unpoisoned(&self.default_nextcloud_backend)
+            .clone()
+            .map(|nc| nc as Arc<dyn StorageBackend>)
+    }
+
+    /// Resolves the active [`StorageBackend`] (registered pluggable driver or cached
+    /// [`NextcloudSyncBackend`] for `config.sync_root`) and ensures `workspace_id` is mounted.
+    pub async fn resolve_mounted_storage_backend(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Arc<dyn StorageBackend>, DesktopError> {
+        let storage_ws = workspace_id.to_storage_id()?;
+        let custom_backend = lock_unpoisoned(&self.custom_storage_backend).clone();
+        if let Some(custom) = custom_backend {
+            custom.mount_workspace(&storage_ws).await?;
+            return Ok(custom);
+        }
+        let nextcloud = self.get_or_init_nextcloud_backend()?;
+        nextcloud.mount_workspace(&storage_ws).await?;
+        Ok(nextcloud as Arc<dyn StorageBackend>)
+    }
+
+    /// Returns the active authenticated server session identifier, or a typed
+    /// authentication/MFA/lock error when the session is not in `Authenticated` state.
+    pub fn authenticated_session_id(&self) -> Result<Uuid, DesktopError> {
+        let slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
+                "no active desktop session; log in first".to_owned(),
+            )),
+            SessionSlot::PendingTotp { .. } => Err(DesktopError::TotpRequired(
+                "complete TOTP verification before accessing workspaces or documents".to_owned(),
+            )),
+            SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
+                "desktop session is locked; re-authenticate to continue".to_owned(),
+            )),
+            SessionSlot::Authenticated { session_id, .. } => Ok(*session_id),
+        }
+    }
+
+    /// Returns `true` if the session is currently `Authenticated` with `expected_session_id`.
+    #[must_use]
+    pub fn is_authenticated_session_active(&self, expected_session_id: Uuid) -> bool {
+        self.is_authenticated_session(expected_session_id)
+    }
+
+    /// Immediately closes and zeroizes all active decrypted Rust-side document sessions
+    /// (`PurgeRegistry::on_file_close()`) upon workspace switch without locking the session,
+    /// bumping the workspace-switch epoch and clearing the active workspace scope.
+    #[must_use]
+    pub fn purge_documents_for_workspace_switch(&self) -> PurgeSummary {
+        let drained = {
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_active_documents_locked(&mut docs)
+        };
+        let summary = purge_drained_documents(drained);
+        tracing::info!(
+            purged_document_sessions = summary.purged_document_sessions,
+            purged_secret_targets = summary.purged_secret_targets,
+            "purged active decrypted document sessions on workspace switch"
+        );
+        summary
+    }
+
+    /// Session-scoped variant of [`Self::purge_documents_for_workspace_switch`]: acquires
+    /// `session` -> `active_documents` in canonical lock order and no-ops if the current
+    /// authenticated session no longer matches `expected_session_id`.
+    #[must_use]
+    pub fn purge_documents_for_workspace_switch_for_session(
+        &self,
+        expected_session_id: Uuid,
+    ) -> PurgeSummary {
+        let drained = {
+            let slot = lock_unpoisoned(&self.session);
+            let matches_expected = matches!(
+                *slot,
+                SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
+            );
+            if !matches_expected {
+                return PurgeSummary {
+                    purged_document_sessions: 0,
+                    purged_secret_targets: 0,
+                };
+            }
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_active_documents_locked(&mut docs)
+        };
+        let summary = purge_drained_documents(drained);
+        tracing::info!(
+            purged_document_sessions = summary.purged_document_sessions,
+            purged_secret_targets = summary.purged_secret_targets,
+            "purged active decrypted document sessions on session-scoped workspace switch"
+        );
+        summary
+    }
+
+    /// Immediately closes and zeroizes every active decrypted Rust-side document session
+    /// whose `workspace_id` does not match `workspace_id` without locking the session,
+    /// bumping the workspace-switch epoch and setting `active_workspace_scope`.
+    #[must_use]
+    pub fn purge_documents_not_in_workspace(&self, workspace_id: &str) -> PurgeSummary {
+        let drained = {
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_foreign_workspace_documents_locked(&mut docs, workspace_id)
+        };
+        let summary = purge_drained_documents(drained);
+        if summary.purged_document_sessions > 0 {
+            tracing::info!(
+                active_workspace_id = %workspace_id,
+                purged_document_sessions = summary.purged_document_sessions,
+                purged_secret_targets = summary.purged_secret_targets,
+                "purged foreign-workspace decrypted document sessions"
+            );
+        }
+        summary
+    }
+
+    /// Session-scoped variant of [`Self::purge_documents_not_in_workspace`]: acquires
+    /// `session` -> `active_documents` in canonical lock order and no-ops if the current
+    /// authenticated session no longer matches `expected_session_id`.
+    #[must_use]
+    pub fn purge_documents_not_in_workspace_for_session(
+        &self,
+        expected_session_id: Uuid,
+        target_ws_id: &str,
+    ) -> PurgeSummary {
+        let drained = {
+            let slot = lock_unpoisoned(&self.session);
+            let matches_expected = matches!(
+                *slot,
+                SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
+            );
+            if !matches_expected {
+                return PurgeSummary {
+                    purged_document_sessions: 0,
+                    purged_secret_targets: 0,
+                };
+            }
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_foreign_workspace_documents_locked(&mut docs, target_ws_id)
+        };
+        let summary = purge_drained_documents(drained);
+        if summary.purged_document_sessions > 0 {
+            tracing::info!(
+                active_workspace_id = %target_ws_id,
+                purged_document_sessions = summary.purged_document_sessions,
+                purged_secret_targets = summary.purged_secret_targets,
+                "purged foreign-workspace decrypted document sessions for active session"
+            );
+        }
+        summary
+    }
+
+    /// Discovers strictly opaque local workspace identifiers from `<config_dir>/workspaces/*.json`
+    /// and `<sync_root>/Veil/<workspace-id>` without exposing any plaintext metadata or following
+    /// symlinks.
+    #[must_use]
+    pub fn discover_local_workspaces(&self) -> Vec<LocalDiscoveredWorkspace> {
+        let mut by_id: BTreeMap<String, LocalDiscoveredWorkspace> = BTreeMap::new();
+
+        let ws_store = WorkspaceStateStore::from_session_store(&self.store);
+        if let Ok(entries) = fs::read_dir(ws_store.dir()) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(stem) = file_name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                    continue;
+                };
+                let Ok(strict_ws) = veil_crypto::WorkspaceId::parse(stem) else {
+                    continue;
+                };
+                let Ok(ws_id) = WorkspaceId::new(strict_ws.as_str()) else {
+                    continue;
+                };
+                let Ok(Some(record)) = ws_store.load_optional(&ws_id) else {
+                    continue;
+                };
+                by_id.insert(
+                    strict_ws.as_str().to_owned(),
+                    LocalDiscoveredWorkspace {
+                        workspace_id: strict_ws.as_str().to_owned(),
+                        source: "workspace_state".to_owned(),
+                        manifest_blob_id: record.manifest_blob_id,
+                        mounted_at: Some(record.mounted_at),
+                    },
+                );
+            }
+        }
+
+        if let Some(sync_root) = self.config.sync_root.as_deref() {
+            let veil_dir = sync_root.join(NEXTCLOUD_VEIL_ROOT_DIR);
+            if let Ok(entries) = fs::read_dir(veil_dir) {
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() || !ft.is_dir() {
+                        continue;
+                    }
+                    let dir_name = entry.file_name();
+                    let Some(name) = dir_name.to_str() else {
+                        continue;
+                    };
+                    let Ok(strict_ws) = veil_crypto::WorkspaceId::parse(name) else {
+                        continue;
+                    };
+                    by_id
+                        .entry(strict_ws.as_str().to_owned())
+                        .and_modify(|existing| {
+                            "workspace_state+sync_root".clone_into(&mut existing.source);
+                        })
+                        .or_insert_with(|| LocalDiscoveredWorkspace {
+                            workspace_id: strict_ws.as_str().to_owned(),
+                            source: "sync_root".to_owned(),
+                            manifest_blob_id: None,
+                            mounted_at: None,
+                        });
+                }
+            }
+        }
+
+        by_id.into_values().collect()
+    }
+
+    // -----------------------------------------------------------------------
     // Internal Helpers
     // -----------------------------------------------------------------------
+
+    fn purge_prior_session_before_login(&self) {
+        let drained = {
+            let mut slot = lock_unpoisoned(&self.session);
+            slot.purge_handle_if_present();
+            *slot = SessionSlot::Unauthenticated;
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_active_documents_locked(&mut docs)
+        };
+        let _ = purge_drained_documents(drained);
+        let _ = self.session_registry.on_file_close();
+    }
 
     fn is_authenticated_session(&self, expected_session_id: Uuid) -> bool {
         matches!(
@@ -1717,25 +2016,15 @@ impl DesktopAppState {
     }
 
     /// Atomically clears any prior session/documents and triggers session purge hooks
-    /// (stopping prior-user subsystems such as the embedded editor backend) BEFORE
-    /// registering the replacement `local_session` handle in `session_registry`.
+    /// (stopping prior-user subsystems such as active sync watchers, viewer state,
+    /// watermark cache, and the embedded editor backend) BEFORE registering the
+    /// replacement `local_session` handle in `session_registry`.
     fn commit_login_session_slot(
         &self,
         local_session: LocalSession,
         build_slot: impl FnOnce(SharedSecretHandle<LocalSession>) -> SessionSlot,
     ) {
-        let (had_prior_session, prior_docs) = {
-            let mut slot = lock_unpoisoned(&self.session);
-            let had_prior = !matches!(*slot, SessionSlot::Unauthenticated);
-            slot.purge_handle_if_present();
-            *slot = SessionSlot::Unauthenticated;
-            let mut docs = lock_unpoisoned(&self.active_documents);
-            (had_prior, drain_active_documents_locked(&mut docs))
-        };
-        let _ = purge_drained_documents(prior_docs);
-        if had_prior_session {
-            let _ = self.session_registry.on_file_close();
-        }
+        self.purge_prior_session_before_login();
 
         let handle = self.session_registry.register_secret(local_session);
         let racing_docs = {
@@ -1819,6 +2108,37 @@ impl DesktopAppState {
         }
     }
 
+    fn clone_authenticated_session_with_switch_epoch(
+        &self,
+        op_registry: &PurgeRegistry,
+    ) -> Result<(SharedSecretHandle<LocalSession>, Uuid, u64), DesktopError> {
+        // Canonical lock order: `session` -> `active_documents`.
+        let slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
+                "no active desktop session; log in first".to_owned(),
+            )),
+            SessionSlot::PendingTotp { .. } => Err(DesktopError::TotpRequired(
+                "complete TOTP verification before accessing workspaces or documents".to_owned(),
+            )),
+            SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
+                "desktop session is locked; re-authenticate to continue".to_owned(),
+            )),
+            SessionSlot::Authenticated {
+                handle, session_id, ..
+            } => {
+                let initial_switch_epoch =
+                    lock_unpoisoned(&self.active_documents).workspace_switch_epoch;
+                let copy = handle.with_lock(|v| v.clone());
+                Ok((
+                    op_registry.register_secret(copy),
+                    *session_id,
+                    initial_switch_epoch,
+                ))
+            }
+        }
+    }
+
     fn unlock_device_keypair(
         &self,
         session_handle: &SharedSecretHandle<LocalSession>,
@@ -1852,10 +2172,11 @@ impl DesktopAppState {
         Ok(op_registry.register_secret(keypair))
     }
 
-    async fn open_mounted_nextcloud(
-        &self,
-        workspace_id: &WorkspaceId,
-    ) -> Result<NextcloudSyncBackend, DesktopError> {
+    fn get_or_init_nextcloud_backend(&self) -> Result<Arc<NextcloudSyncBackend>, DesktopError> {
+        let mut slot = lock_unpoisoned(&self.default_nextcloud_backend);
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
         let sync_root = self.config.sync_root.clone().ok_or_else(|| {
             DesktopError::Config(
                 "Nextcloud sync root not configured; set VEIL_SYNC_ROOT or VEIL_NEXTCLOUD_SYNC_DIR"
@@ -1863,10 +2184,25 @@ impl DesktopAppState {
             )
         })?;
         let config = NextcloudSyncConfig::from_nextcloud_root(sync_root);
-        let backend = NextcloudSyncBackend::new(config)?;
-        let storage_ws = workspace_id.to_storage_id()?;
-        backend.mount_workspace(&storage_ws).await?;
+        let backend = Arc::new(NextcloudSyncBackend::new(config)?);
+        *slot = Some(Arc::clone(&backend));
         Ok(backend)
+    }
+
+    async fn resolve_mounted_backend_for_listing(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<(Arc<dyn StorageBackend>, Vec<(BlobId, BlobMetadata)>), DesktopError> {
+        let storage_ws = workspace_id.to_storage_id()?;
+        let custom_backend = lock_unpoisoned(&self.custom_storage_backend).clone();
+        if let Some(custom) = custom_backend {
+            custom.mount_workspace(&storage_ws).await?;
+            return Ok((custom, Vec::new()));
+        }
+        let nextcloud = self.get_or_init_nextcloud_backend()?;
+        nextcloud.mount_workspace(&storage_ws).await?;
+        let conflicts = nextcloud.list_conflicts(&storage_ws)?;
+        Ok((nextcloud as Arc<dyn StorageBackend>, conflicts))
     }
 
     #[cfg(test)]
@@ -1920,18 +2256,41 @@ impl DesktopAppState {
             _metadata_handle: meta_handle.clone(),
             _plaintext_handle: pt_handle.clone(),
         };
-        lock_unpoisoned(&self.active_documents).insert(doc_id, active);
+        lock_unpoisoned(&self.active_documents)
+            .docs
+            .insert(doc_id, active);
         (doc_id, meta_handle, pt_handle)
     }
 }
 
-fn drain_active_documents_locked(
-    docs: &mut BTreeMap<Uuid, ActiveDocumentSession>,
-) -> Vec<ActiveDocumentSession> {
-    let keys: Vec<Uuid> = docs.keys().copied().collect();
+fn drain_active_documents_locked(state: &mut ActiveDocumentsState) -> Vec<ActiveDocumentSession> {
+    state.workspace_switch_epoch = state.workspace_switch_epoch.wrapping_add(1);
+    state.active_workspace_scope = None;
+    let keys: Vec<Uuid> = state.docs.keys().copied().collect();
     let mut removed = Vec::with_capacity(keys.len());
     for id in keys {
-        if let Some(doc) = docs.remove(&id) {
+        if let Some(doc) = state.docs.remove(&id) {
+            removed.push(doc);
+        }
+    }
+    removed
+}
+
+fn drain_foreign_workspace_documents_locked(
+    state: &mut ActiveDocumentsState,
+    target_ws_id: &str,
+) -> Vec<ActiveDocumentSession> {
+    state.workspace_switch_epoch = state.workspace_switch_epoch.wrapping_add(1);
+    state.active_workspace_scope = Some(target_ws_id.to_owned());
+    let foreign_keys: Vec<Uuid> = state
+        .docs
+        .iter()
+        .filter(|(_, doc)| doc.summary.workspace_id != target_ws_id)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut removed = Vec::with_capacity(foreign_keys.len());
+    for id in foreign_keys {
+        if let Some(doc) = state.docs.remove(&id) {
             removed.push(doc);
         }
     }
@@ -2090,5 +2449,104 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(open_err, DesktopError::NotAuthenticated(_)));
+    }
+
+    #[test]
+    fn purge_documents_not_in_workspace_only_scrubs_foreign_workspace_docs() {
+        let tmp = tempdir().unwrap();
+        let state = test_state(&tmp);
+
+        let (_doc_a, _meta_a, pt_a) = state.insert_test_document_session(b"WS_A_SECRET");
+        let (doc_b, _meta_b, pt_b) = state.insert_test_document_session(b"WS_B_SECRET");
+        {
+            let mut docs = lock_unpoisoned(&state.active_documents);
+            if let Some(entry) = docs.docs.get_mut(&doc_b) {
+                "ws_target".clone_into(&mut entry.summary.workspace_id);
+            }
+        }
+
+        // Session-scoped purge MUST no-op when no matching authenticated session exists.
+        let stale_summary =
+            state.purge_documents_not_in_workspace_for_session(Uuid::new_v4(), "ws_other");
+        assert_eq!(stale_summary.purged_document_sessions, 0);
+        assert_eq!(state.open_document_session_count(), 2);
+        let stale_switch = state.purge_documents_for_workspace_switch_for_session(Uuid::new_v4());
+        assert_eq!(stale_switch.purged_document_sessions, 0);
+        assert_eq!(state.open_document_session_count(), 2);
+
+        let summary = state.purge_documents_not_in_workspace("ws_target");
+        assert_eq!(summary.purged_document_sessions, 1);
+        assert!(summary.purged_secret_targets >= 2);
+        assert!(pt_a.is_purged());
+        assert!(!pt_b.is_purged());
+        assert_eq!(state.open_document_session_count(), 1);
+    }
+
+    #[test]
+    fn discover_local_workspaces_enforces_strict_opaque_ids_and_rejects_symlinks() {
+        let tmp = tempdir().unwrap();
+        let state = test_state(&tmp);
+
+        let valid_sync_ws = veil_crypto::WorkspaceId::random().as_str().to_owned();
+        let valid_state_ws = veil_crypto::WorkspaceId::random().as_str().to_owned();
+        let ws_dir = tmp.path().join("cfg").join("workspaces");
+        let veil_dir = tmp.path().join("sync").join(NEXTCLOUD_VEIL_ROOT_DIR);
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&veil_dir).unwrap();
+
+        // Valid opaque workspace directory under sync_root/Veil/
+        fs::create_dir_all(veil_dir.join(&valid_sync_ws)).unwrap();
+        // Plaintext directory name that MUST be rejected
+        fs::create_dir_all(veil_dir.join("Payroll_2026_Confidential")).unwrap();
+
+        // Valid opaque workspace state JSON under config_dir/workspaces/
+        let ws_store = WorkspaceStateStore::from_session_store(&state.store);
+        let state_ws_core = WorkspaceId::new(&valid_state_ws).unwrap();
+        let valid_record = veil_cli::LocalWorkspaceState {
+            version: 1,
+            workspace_id: valid_state_ws.clone(),
+            manifest_resource_id: "res_manifest_valid".to_owned(),
+            manifest_blob_id: Some("blob_manifest_valid".to_owned()),
+            mounted_at: Utc::now(),
+            pending_wkek_envelopes: Vec::new(),
+        };
+        ws_store.save(&state_ws_core, &valid_record).unwrap();
+
+        // Plaintext state JSON that MUST be rejected
+        let plain_json = serde_json::to_vec(&valid_record).unwrap();
+        fs::write(ws_dir.join("Plaintext_State_Name.json"), &plain_json).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_dir = tmp.path().join("outside_dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            let symlink_ws = veil_crypto::WorkspaceId::random().as_str().to_owned();
+            symlink(&outside_dir, veil_dir.join(&symlink_ws)).unwrap();
+            symlink(&outside_dir, veil_dir.join("etc_symlink_leak")).unwrap();
+
+            let outside_state = tmp.path().join("outside_ws.json");
+            let symlink_state_ws = veil_crypto::WorkspaceId::random().as_str().to_owned();
+            let outside_record = veil_cli::LocalWorkspaceState {
+                version: 1,
+                workspace_id: symlink_state_ws.clone(),
+                manifest_resource_id: "res_manifest_symlink".to_owned(),
+                manifest_blob_id: Some("blob_symlink_leak".to_owned()),
+                mounted_at: Utc::now(),
+                pending_wkek_envelopes: Vec::new(),
+            };
+            fs::write(&outside_state, serde_json::to_vec(&outside_record).unwrap()).unwrap();
+            symlink(
+                &outside_state,
+                ws_dir.join(format!("{symlink_state_ws}.json")),
+            )
+            .unwrap();
+        }
+
+        let discovered = state.discover_local_workspaces();
+        let ids: Vec<&str> = discovered.iter().map(|d| d.workspace_id.as_str()).collect();
+        let mut expected = vec![valid_sync_ws.as_str(), valid_state_ws.as_str()];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
     }
 }

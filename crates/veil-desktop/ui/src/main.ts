@@ -2,7 +2,6 @@ import {
   appStatus,
   closeDocumentSession,
   formatIpcError,
-  listWorkspaceEntries,
   lockSession,
   login,
   logout,
@@ -14,7 +13,6 @@ import {
   type AppStatusDto,
   type OpenDocumentSessionDto,
   type SessionStateDto,
-  type WorkspaceEntriesDto,
 } from "./ipc";
 import "./editorViewport.css";
 import "./viewerPanel.css";
@@ -41,13 +39,14 @@ import {
   attachWatermarkOverlay,
   type WatermarkController,
 } from "./watermarkOverlay";
+import {
+  stopWorkspaceSyncWatch,
+  WorkspaceBrowserController,
+} from "./workspaceBrowser";
 
 interface UiState {
   status: AppStatusDto | null;
   session: SessionStateDto | null;
-  workspaceListing: WorkspaceEntriesDto | null;
-  lastWorkspaceId: string;
-  lastDeviceId: string;
   notice: string | null;
   error: string | null;
   busy: boolean;
@@ -56,13 +55,13 @@ interface UiState {
 const state: UiState = {
   status: null,
   session: null,
-  workspaceListing: null,
-  lastWorkspaceId: "",
-  lastDeviceId: "",
   notice: null,
   error: null,
   busy: false,
 };
+
+let activePasswordInput: HTMLInputElement | null = null;
+let activeTotpInput: HTMLInputElement | null = null;
 
 const viewerController = new SecureViewerController({
   onStatusNotice: (message) => {
@@ -85,6 +84,18 @@ const viewerController = new SecureViewerController({
   },
 });
 
+const workspaceBrowser = new WorkspaceBrowserController({
+  getSession: () => state.session,
+  isBusy: () => state.busy,
+  runAction,
+  setBanner,
+  refreshSnapshot,
+  onWorkspacePurge: handleWorkspacePurge,
+  onOpenDocument: handleOpenDocument,
+  onCloseDocument: handleCloseDocument,
+  requestRender: render,
+});
+
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className?: string,
@@ -98,6 +109,15 @@ function el<K extends keyof HTMLElementTagNameMap>(
     node.textContent = text;
   }
   return node;
+}
+
+function clearAuthSecretInputs(): void {
+  if (activePasswordInput) {
+    activePasswordInput.value = "";
+  }
+  if (activeTotpInput) {
+    activeTotpInput.value = "";
+  }
 }
 
 function setBanner(notice: string | null, error: string | null): void {
@@ -321,9 +341,10 @@ function destroyWatermarkForDocument(documentSessionId: string): void {
   watermarkTamperLockedReasons.delete(documentSessionId);
 }
 
-function clearLocalActiveSessionState(nextStatus: "locked" | "unauthenticated"): void {
+function clearLocalActiveSessionState(
+  nextStatus: "locked" | "unauthenticated",
+): void {
   destroyAllWatermarks(true);
-  state.workspaceListing = null;
   if (state.session) {
     state.session = {
       ...state.session,
@@ -331,6 +352,79 @@ function clearLocalActiveSessionState(nextStatus: "locked" | "unauthenticated"):
       open_document_sessions: [],
     };
   }
+}
+
+async function handleWorkspacePurge(
+  reason: string,
+  preserveWorkspaceId?: string,
+): Promise<void> {
+  if (preserveWorkspaceId === undefined) {
+    destroyAllWatermarks(true);
+    wipeEditorViewportForPurge(reason);
+    if (state.session) {
+      state.session = {
+        ...state.session,
+        open_document_sessions: [],
+      };
+    }
+    const viewerPurgePromise = viewerController.purgeLocalOnly(reason);
+    render();
+    await viewerPurgePromise;
+    return;
+  }
+
+  const currentDocs = state.session?.open_document_sessions ?? [];
+  const preservedDocIds = new Set(
+    currentDocs
+      .filter((doc) => doc.workspace_id === preserveWorkspaceId)
+      .map((doc) => doc.document_session_id),
+  );
+
+  if (state.session) {
+    state.session = {
+      ...state.session,
+      open_document_sessions: currentDocs.filter(
+        (doc) => doc.workspace_id === preserveWorkspaceId,
+      ),
+    };
+  }
+
+  const trackedIds = new Set<string>([
+    ...watermarkSpecs.keys(),
+    ...watermarkErrors.keys(),
+    ...watermarkTamperLocked.keys(),
+    ...watermarkTamperLockedReasons.keys(),
+    ...watermarkControllers.keys(),
+  ]);
+  for (const id of trackedIds) {
+    if (!preservedDocIds.has(id)) {
+      destroyWatermarkForDocument(id);
+    }
+  }
+  if (viewerWatermark && !preservedDocIds.has(viewerWatermark.docId)) {
+    destroyViewerWatermark(true);
+  }
+
+  const activeEditorDocId = getActiveEditorDocumentId();
+  const pendingEditorDocId = getPendingEditorDocumentId();
+  const blockedEditorDocId = getBlockedEditorDocumentId();
+  if (
+    (activeEditorDocId && !preservedDocIds.has(activeEditorDocId)) ||
+    (pendingEditorDocId && !preservedDocIds.has(pendingEditorDocId)) ||
+    (blockedEditorDocId && !preservedDocIds.has(blockedEditorDocId))
+  ) {
+    wipeEditorViewportForPurge(reason);
+  }
+
+  const displayedViewerDocId = viewerController.getDisplayedDocumentSessionId();
+  if (displayedViewerDocId && !preservedDocIds.has(displayedViewerDocId)) {
+    const viewerPurgePromise = viewerController.purgeLocalOnly(reason);
+    render();
+    await viewerPurgePromise;
+    return;
+  }
+
+  render();
 }
 
 async function syncWatermarkForDocument(
@@ -363,7 +457,9 @@ async function syncWatermarkForDocument(
     const stillActive =
       state.session?.status === "authenticated" &&
       state.session.session_id === expectedSessionId &&
-      state.session.open_document_sessions.some((d) => d.document_session_id === docId);
+      state.session.open_document_sessions.some(
+        (d) => d.document_session_id === docId,
+      );
     if (!stillActive) {
       return;
     }
@@ -380,7 +476,9 @@ async function syncWatermarkForDocument(
     const stillActive =
       state.session?.status === "authenticated" &&
       state.session.session_id === expectedSessionId &&
-      state.session.open_document_sessions.some((d) => d.document_session_id === docId);
+      state.session.open_document_sessions.some(
+        (d) => d.document_session_id === docId,
+      );
     if (!stillActive) {
       return;
     }
@@ -399,18 +497,23 @@ async function syncWatermarkForDocument(
   }
 }
 
-async function refreshSnapshot(skipAutoWatermarkSync?: Set<string>): Promise<void> {
+async function refreshSnapshot(
+  skipAutoWatermarkSync?: Set<string>,
+): Promise<void> {
   const [status, session] = await Promise.all([appStatus(), sessionState()]);
   state.status = status;
   state.session = session;
   if (session.status !== "authenticated") {
-    state.workspaceListing = null;
+    workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
     void viewerController.purgeLocalOnly("session_inactive");
     wipeEditorViewportForPurge("session_inactive");
   } else {
-    const activeIds = new Set(session.open_document_sessions.map((d) => d.document_session_id));
-    const displayedViewerDocId = viewerController.getDisplayedDocumentSessionId();
+    const activeIds = new Set(
+      session.open_document_sessions.map((d) => d.document_session_id),
+    );
+    const displayedViewerDocId =
+      viewerController.getDisplayedDocumentSessionId();
     if (displayedViewerDocId && !activeIds.has(displayedViewerDocId)) {
       void viewerController.purgeLocalOnly("document_closed");
     }
@@ -481,7 +584,7 @@ function renderTopBar(): HTMLElement {
     el(
       "p",
       "brand-subtitle",
-      "Zero-Knowledge Desktop Shell · Hardened Rust-to-WebView IPC",
+      "Zero-Knowledge Desktop Client · Hardened Rust-to-WebView IPC",
     ),
   );
   brand.appendChild(titles);
@@ -533,12 +636,21 @@ function renderStatusCard(): HTMLElement {
   const grid = el("dl", "meta-grid");
   const rows: Array<[string, string]> = state.status
     ? [
-        ["Desktop / Core", `v${state.status.desktop_version} / v${state.status.core_version}`],
+        [
+          "Desktop / Core",
+          `v${state.status.desktop_version} / v${state.status.core_version}`,
+        ],
         ["Platform", state.status.platform],
         ["Orchestration Server", state.status.server_url],
         ["Cipher Suites", state.status.cipher_suites.join(", ")],
-        ["Sync Root", state.status.sync_root_configured ? "Configured" : "Not configured"],
-        ["Open Rust Doc Sessions", String(state.status.open_document_sessions)],
+        [
+          "Sync Root",
+          state.status.sync_root_configured ? "Configured" : "Not configured",
+        ],
+        [
+          "Open Rust Doc Sessions",
+          String(state.status.open_document_sessions),
+        ],
       ]
     : [["Runtime", "Connecting to Tauri Rust core..."]];
 
@@ -555,6 +667,7 @@ function renderStatusCard(): HTMLElement {
 
 function renderAuthCard(): HTMLElement {
   const card = el("section", "card");
+  card.id = "veil-auth-panel";
   const sess = state.session;
 
   if (!sess || sess.status === "unauthenticated" || sess.status === "locked") {
@@ -567,6 +680,16 @@ function renderAuthCard(): HTMLElement {
           : "Authenticate to Orchestration Server",
       ),
     );
+
+    if (sess?.status === "locked") {
+      card.appendChild(
+        el(
+          "div",
+          "wb-locked-callout",
+          "All RAM session tokens, workspace metadata, live sync watchers, and decrypted document buffers were purged. Re-authenticate to unlock.",
+        ),
+      );
+    }
 
     const form = el("form", "form-stack");
     const emailField = createField(
@@ -588,6 +711,11 @@ function renderAuthCard(): HTMLElement {
       "totp_code",
       "6-digit authenticator code",
     );
+    totpField.input.inputMode = "numeric";
+    totpField.input.maxLength = 8;
+
+    activePasswordInput = passwordField.input;
+    activeTotpInput = totpField.input;
 
     form.appendChild(emailField.wrapper);
     form.appendChild(passwordField.wrapper);
@@ -613,21 +741,40 @@ function renderAuthCard(): HTMLElement {
     return card;
   }
 
+  activePasswordInput = null;
+
   card.appendChild(
     el(
       "h2",
       "card-title",
       sess.status === "pending_totp"
-        ? "TOTP Verification Required"
-        : "Authenticated Session (Tokens Held Strictly in Rust)",
+        ? "Mandatory TOTP MFA Challenge"
+        : "Authenticated Session (RAM-Only Tokens)",
     ),
   );
+
+  if (sess.status === "pending_totp") {
+    card.appendChild(
+      el(
+        "div",
+        "wb-mfa-callout",
+        "Password verified. Enter your current 6-digit RFC 6238 authenticator code to complete login and unlock workspace decryption.",
+      ),
+    );
+  }
 
   const info = el("dl", "meta-grid");
   const details: Array<[string, string]> = [
     ["User", `${sess.username ?? "-"} (${sess.user_id ?? "-"})`],
     ["Role", sess.role ?? "-"],
-    ["TOTP MFA", sess.totp_enrolled ? (sess.totp_verified ? "Verified" : "Pending") : "Not enrolled"],
+    [
+      "TOTP MFA",
+      sess.totp_enrolled
+        ? sess.totp_verified
+          ? "Verified"
+          : "Pending Challenge"
+        : "Not enrolled",
+    ],
     ["Step-Up Assertion", sess.step_up_valid ? "Valid" : "Refresh required"],
     ["Active Device", sess.active_device_id ?? "<specify per request>"],
   ];
@@ -648,6 +795,10 @@ function renderAuthCard(): HTMLElement {
     "code",
     "123456",
   );
+  codeField.input.inputMode = "numeric";
+  codeField.input.maxLength = 8;
+  activeTotpInput = codeField.input;
+
   totpForm.appendChild(codeField.wrapper);
   const verifyBtn = el("button", "btn btn-primary", "Verify TOTP");
   verifyBtn.type = "submit";
@@ -665,126 +816,38 @@ function renderAuthCard(): HTMLElement {
   return card;
 }
 
-function renderWorkspaceCard(): HTMLElement {
-  const card = el("section", "card");
-  card.appendChild(el("h2", "card-title", "Zero-Knowledge Workspace Explorer"));
-
-  const form = el("form", "form-grid");
-  const wsField = createField(
-    "Opaque Workspace ID",
-    "text",
-    "workspace_id",
-    "ws_<uuid>",
-    state.lastWorkspaceId,
-  );
-  const devField = createField(
-    "Device ID (optional)",
-    "text",
-    "device_id",
-    state.session?.active_device_id ?? "dev_laptop_01",
-    state.lastDeviceId,
-  );
-  const passField = createField(
-    "Device Keystore Passphrase",
-    "password",
-    "passphrase",
-    "Used strictly inside Rust; never cached",
-  );
-  form.appendChild(wsField.wrapper);
-  form.appendChild(devField.wrapper);
-  form.appendChild(passField.wrapper);
-
-  const listBtn = el("button", "btn btn-primary", "List Entries (Manifest-Only)");
-  listBtn.type = "submit";
-  listBtn.disabled = state.busy || state.session?.status !== "authenticated";
-  form.appendChild(listBtn);
-
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const workspaceId = wsField.input.value.trim();
-    const deviceId = devField.input.value.trim();
-    const passphrase = passField.input.value;
-    passField.input.value = "";
-    state.lastWorkspaceId = workspaceId;
-    state.lastDeviceId = deviceId;
-    void handleListWorkspace(workspaceId, deviceId || undefined, passphrase);
+function openDocumentInEditor(doc: OpenDocumentSessionDto): Promise<void> {
+  const docId = doc.document_session_id;
+  const isTamperLocked = watermarkTamperLocked.has(docId);
+  return openInEmbeddedEditor(docId, state.session?.session_id, render, {
+    watermarkRequired: doc.watermark_required,
+    isTamperLocked,
+    tamperReason: watermarkTamperLockedReasons.get(docId),
+    onWatermarkSpecLoaded: (loadedSpec) => {
+      watermarkSpecs.set(docId, loadedSpec);
+      watermarkErrors.delete(docId);
+    },
+    onWatermarkError: (failedDocId, errorMessage) => {
+      watermarkSpecs.delete(failedDocId);
+      watermarkErrors.set(failedDocId, errorMessage);
+    },
+    onWatermarkFailClosed: (lockedDocId, reason) => {
+      recordRuntimeFailClosed(lockedDocId, reason);
+    },
   });
-
-  card.appendChild(form);
-
-  if (state.session?.status === "authenticated" && state.workspaceListing) {
-    const listing = state.workspaceListing;
-    const header = el(
-      "p",
-      "section-meta",
-      `Workspace "${listing.display_name}" · rev ${listing.manifest_revision} · mode: ${listing.access_mode}`,
-    );
-    card.appendChild(header);
-
-    if (listing.entries.length === 0) {
-      card.appendChild(el("p", "empty-state", "No encrypted documents indexed in manifest."));
-    } else {
-      const table = el("table", "data-table");
-      const thead = el("thead");
-      const headRow = el("tr");
-      for (const h of ["Virtual Path", "Resource ID", "Size", "Hydration", "Sync", "Action"]) {
-        headRow.appendChild(el("th", undefined, h));
-      }
-      thead.appendChild(headRow);
-      table.appendChild(thead);
-
-      const tbody = el("tbody");
-      for (const entry of listing.entries) {
-        const tr = el("tr");
-        tr.appendChild(el("td", "mono", entry.virtual_path));
-        tr.appendChild(el("td", "mono", entry.resource_id ?? "-"));
-        tr.appendChild(el("td", undefined, `${entry.size_bytes} B`));
-        tr.appendChild(el("td", undefined, entry.hydration));
-        tr.appendChild(el("td", undefined, entry.sync_status));
-
-        const actionTd = el("td");
-        if (entry.resource_id) {
-          const openBtn = el("button", "btn btn-secondary btn-sm", "Open In-Memory");
-          openBtn.type = "button";
-          openBtn.disabled = state.busy;
-          const resId = entry.resource_id;
-          openBtn.addEventListener("click", () => {
-            const pass = passField.input.value;
-            passField.input.value = "";
-            if (!pass) {
-              setBanner(
-                null,
-                "Enter your device keystore passphrase above before opening a document session.",
-              );
-              render();
-              return;
-            }
-            const currentDeviceId = devField.input.value.trim();
-            state.lastDeviceId = currentDeviceId;
-            void handleOpenDocument(
-              listing.workspace_id,
-              resId,
-              currentDeviceId || state.lastDeviceId || undefined,
-              pass,
-            );
-          });
-          actionTd.appendChild(openBtn);
-        }
-        tr.appendChild(actionTd);
-        tbody.appendChild(tr);
-      }
-      table.appendChild(tbody);
-      card.appendChild(table);
-    }
-  }
-
-  return card;
 }
 
-function renderActiveDocumentsCard(pendingMounts: PendingWatermarkMount[]): HTMLElement {
+function renderActiveDocumentsCard(
+  pendingMounts: PendingWatermarkMount[],
+): HTMLElement {
   const card = el("section", "card");
+  card.id = "veil-active-documents-panel";
   card.appendChild(
-    el("h2", "card-title", "Active Rust-Resident Document Sessions (Zeroized on Close)"),
+    el(
+      "h2",
+      "card-title",
+      "Active Rust-Resident Document Sessions (Zeroized on Close)",
+    ),
   );
 
   const docs = state.session?.open_document_sessions ?? [];
@@ -862,9 +925,14 @@ function renderActiveDocumentsCard(pendingMounts: PendingWatermarkMount[]): HTML
       );
     }
 
-    const refreshWmBtn = el("button", "btn btn-secondary btn-sm", "Verify Watermark");
+    const refreshWmBtn = el(
+      "button",
+      "btn btn-secondary btn-sm",
+      "Verify Watermark",
+    );
     refreshWmBtn.type = "button";
-    refreshWmBtn.disabled = state.busy || watermarkPending.has(docId) || isTamperLocked;
+    refreshWmBtn.disabled =
+      state.busy || watermarkPending.has(docId) || isTamperLocked;
     refreshWmBtn.addEventListener("click", () => {
       void syncWatermarkForDocument(doc, true);
     });
@@ -874,14 +942,14 @@ function renderActiveDocumentsCard(pendingMounts: PendingWatermarkMount[]): HTML
       const viewBtn = el(
         "button",
         "btn btn-primary btn-sm",
-        viewerController.getActiveDocumentSessionId() === doc.document_session_id
+        viewerController.getActiveDocumentSessionId() === docId
           ? "Viewing (DLP Active)"
           : "Open in Secure Viewer",
       );
       viewBtn.type = "button";
       viewBtn.disabled = state.busy || isTamperLocked;
       viewBtn.addEventListener("click", () => {
-        void handleOpenInSecureViewer(doc.document_session_id);
+        void handleOpenInSecureViewer(docId);
       });
       actions.appendChild(viewBtn);
     }
@@ -894,32 +962,16 @@ function renderActiveDocumentsCard(pendingMounts: PendingWatermarkMount[]): HTML
       editBtn.type = "button";
       editBtn.disabled = state.busy || isTamperLocked;
       editBtn.addEventListener("click", () => {
-        void openInEmbeddedEditor(
-          doc.document_session_id,
-          state.session?.session_id,
-          render,
-          {
-            watermarkRequired: doc.watermark_required,
-            isTamperLocked,
-            tamperReason: watermarkTamperLockedReasons.get(docId),
-            onWatermarkSpecLoaded: (loadedSpec) => {
-              watermarkSpecs.set(docId, loadedSpec);
-              watermarkErrors.delete(docId);
-            },
-            onWatermarkError: (failedDocId, errorMessage) => {
-              watermarkSpecs.delete(failedDocId);
-              watermarkErrors.set(failedDocId, errorMessage);
-            },
-            onWatermarkFailClosed: (lockedDocId, reason) => {
-              recordRuntimeFailClosed(lockedDocId, reason);
-            },
-          },
-        );
+        void openDocumentInEditor(doc);
       });
       actions.appendChild(editBtn);
     }
 
-    const closeBtn = el("button", "btn btn-danger btn-sm", "Close & Purge Memory");
+    const closeBtn = el(
+      "button",
+      "btn btn-danger btn-sm",
+      "Close & Purge Memory",
+    );
     closeBtn.type = "button";
     closeBtn.disabled = state.busy;
     closeBtn.addEventListener("click", () => {
@@ -999,6 +1051,31 @@ function renderActiveDocumentsCard(pendingMounts: PendingWatermarkMount[]): HTML
   return card;
 }
 
+/**
+ * Dedicated viewport mount host containers hosting the integrated Phase 2 document viewports:
+ * - `#veil-viewer-viewport-slot` (Story #40+#41 view-only PDF/image canvas renderer)
+ * - `#veil-editor-viewport-slot` (Story #36 isolated embedded document editor)
+ * Both slots host `#44`'s tamper-resistant dynamic watermark overlay without DOM collisions.
+ */
+function renderDocumentViewportHost(): HTMLElement {
+  const host = el("section", "wb-viewport-host");
+  host.id = "veil-document-viewport-host";
+
+  const viewerSlot = el("div", "wb-viewport-slot");
+  viewerSlot.id = "veil-viewer-viewport-slot";
+  viewerSlot.appendChild(viewerController.getElement());
+  host.appendChild(viewerSlot);
+
+  const editorSlot = el("div", "wb-viewport-slot");
+  editorSlot.id = "veil-editor-viewport-slot";
+  if (state.session?.status === "authenticated") {
+    editorSlot.appendChild(renderEditorViewportCard(state.busy, render));
+  }
+  host.appendChild(editorSlot);
+
+  return host;
+}
+
 function render(): void {
   const root = document.getElementById("app");
   if (!root) {
@@ -1022,12 +1099,9 @@ function render(): void {
     const main = el("main", "content-grid");
     main.appendChild(renderStatusCard());
     main.appendChild(renderAuthCard());
-    main.appendChild(renderWorkspaceCard());
+    main.appendChild(workspaceBrowser.renderCard());
     main.appendChild(renderActiveDocumentsCard(pendingMounts));
-    main.appendChild(viewerController.getElement());
-    if (state.session?.status === "authenticated") {
-      main.appendChild(renderEditorViewportCard(state.busy, render));
-    }
+    main.appendChild(renderDocumentViewportHost());
     root.appendChild(main);
 
     // Mount overlays AFTER appending `main` so initial canvas draw executes synchronously
@@ -1101,17 +1175,24 @@ async function handleLogin(
   totpCode?: string,
 ): Promise<void> {
   await runAction(async () => {
+    clearAuthSecretInputs();
+    workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
     wipeEditorViewportForPurge("login");
     const viewerPurgePromise = viewerController.purgeLocalOnly("login");
     render();
     await viewerPurgePromise;
+    await stopWorkspaceSyncWatch().catch(() => false);
+
     const sess = await login({ email, password, totp_code: totpCode });
     state.session = sess;
     state.status = await appStatus();
+    if (sess.status === "authenticated") {
+      await workspaceBrowser.refreshDiscoveredWorkspaces();
+    }
     setBanner(
       sess.status === "pending_totp"
-        ? "Password accepted. Enter your 6-digit TOTP code to unlock workspace access."
+        ? "Password accepted. Enter your 6-digit TOTP code to complete mandatory MFA."
         : `Authenticated as ${sess.username ?? email}.`,
       null,
     );
@@ -1120,14 +1201,23 @@ async function handleLogin(
 
 async function handleVerifyTotp(code: string): Promise<void> {
   await runAction(async () => {
+    clearAuthSecretInputs();
     const sess = await verifyTotp({ code });
     state.session = sess;
-    setBanner("TOTP step-up verification succeeded.", null);
+    if (sess.status === "authenticated") {
+      await workspaceBrowser.refreshDiscoveredWorkspaces();
+    }
+    setBanner(
+      "TOTP MFA verification succeeded. Workspace browser unlocked.",
+      null,
+    );
   });
 }
 
 async function handleLock(): Promise<void> {
   await runAction(async () => {
+    clearAuthSecretInputs();
+    workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("locked");
     wipeEditorViewportForPurge("lock_session");
     const viewerPurgePromise = viewerController.purgeLocalOnly("lock_session");
@@ -1144,10 +1234,10 @@ async function handleLock(): Promise<void> {
 
 async function handleLogout(): Promise<void> {
   await runAction(async () => {
+    clearAuthSecretInputs();
+    workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
     wipeEditorViewportForPurge("logout");
-    state.lastWorkspaceId = "";
-    state.lastDeviceId = "";
     const viewerPurgePromise = viewerController.purgeLocalOnly("logout");
     render();
     await viewerPurgePromise;
@@ -1155,39 +1245,6 @@ async function handleLogout(): Promise<void> {
     await refreshSnapshot();
     setBanner(
       `Logged out (revoked=${String(res.session_revoked)}). Purged ${res.purged_document_sessions} document session(s).`,
-      null,
-    );
-  });
-}
-
-async function handleListWorkspace(
-  workspaceId: string,
-  deviceId: string | undefined,
-  passphrase: string,
-): Promise<void> {
-  await runAction(async () => {
-    if (
-      state.workspaceListing &&
-      state.workspaceListing.workspace_id !== workspaceId
-    ) {
-      await viewerController.purgeLocalOnly("workspace_switch");
-    }
-    const expectedSessionId = state.session?.session_id;
-    const listing = await listWorkspaceEntries({
-      workspace_id: workspaceId,
-      device_id: deviceId,
-      passphrase,
-    });
-    if (
-      state.session?.status !== "authenticated" ||
-      state.session.session_id !== expectedSessionId
-    ) {
-      state.workspaceListing = null;
-      return;
-    }
-    state.workspaceListing = listing;
-    setBanner(
-      `Loaded ${listing.entries.length} encrypted workspace entry(s) via verified manifest.`,
       null,
     );
   });
@@ -1208,6 +1265,59 @@ async function handleOpenDocument(
     });
     await refreshSnapshot(new Set([doc.document_session_id]));
     await syncWatermarkForDocument(doc);
+
+    const stillActive =
+      state.session?.status === "authenticated" &&
+      state.session.open_document_sessions.some(
+        (d) => d.document_session_id === doc.document_session_id,
+      );
+    if (!stillActive) {
+      return;
+    }
+
+    const docId = doc.document_session_id;
+    const isTamperLocked = watermarkTamperLocked.has(docId);
+
+    if (
+      doc.access_mode === "editable" &&
+      isEditableDocumentFilename(doc.original_filename)
+    ) {
+      await openDocumentInEditor(doc);
+      if (getActiveEditorDocumentId() === docId) {
+        setBanner(
+          `Opened "${doc.virtual_path}" in isolated Rust embedded editor (${doc.access_mode}).`,
+          null,
+        );
+      } else if (getBlockedEditorDocumentId() === docId) {
+        setBanner(
+          null,
+          `Opened "${doc.virtual_path}" in Rust memory, but embedded editor is blocked fail-closed pending watermark verification.`,
+        );
+      }
+      return;
+    }
+
+    if (isSupportedViewOnlyDocument(doc.original_filename, doc.mime_hint)) {
+      if (isTamperLocked) {
+        setBanner(
+          null,
+          "Document is tamper-locked fail-closed. Close and reopen the document to re-verify access.",
+        );
+        return;
+      }
+      const descriptor = await viewerController.openDocument(
+        docId,
+        state.session?.session_id,
+      );
+      if (descriptor) {
+        setBanner(
+          `Opened "${doc.virtual_path}" in view-only DLP canvas viewer (${doc.access_mode}).`,
+          null,
+        );
+      }
+      return;
+    }
+
     setBanner(
       `Opened "${doc.virtual_path}" strictly in Rust memory (${doc.access_mode}).`,
       null,
@@ -1215,7 +1325,9 @@ async function handleOpenDocument(
   });
 }
 
-async function handleOpenInSecureViewer(documentSessionId: string): Promise<void> {
+async function handleOpenInSecureViewer(
+  documentSessionId: string,
+): Promise<void> {
   await runAction(async () => {
     if (watermarkTamperLocked.has(documentSessionId)) {
       setBanner(
@@ -1286,6 +1398,8 @@ async function bootstrap(): Promise<void> {
   render();
   try {
     await onSessionLocked((evt) => {
+      clearAuthSecretInputs();
+      workspaceBrowser.purgeUiState(true);
       clearLocalActiveSessionState("locked");
       void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
       wipeEditorViewportForPurge(evt.reason);
@@ -1297,10 +1411,10 @@ async function bootstrap(): Promise<void> {
       void refreshSnapshot();
     });
     await onSessionPurged((evt) => {
+      clearAuthSecretInputs();
+      workspaceBrowser.purgeUiState(true);
       clearLocalActiveSessionState("unauthenticated");
       void viewerController.purgeLocalOnly(`session_purged:${evt.reason}`);
-      state.lastWorkspaceId = "";
-      state.lastDeviceId = "";
       wipeEditorViewportForPurge(evt.reason);
       setBanner(
         `Memory purge complete (${evt.reason}): scrubbed ${evt.purged_secret_targets} target(s).`,
@@ -1309,7 +1423,12 @@ async function bootstrap(): Promise<void> {
       render();
       void refreshSnapshot();
     });
+    await workspaceBrowser.attachSyncEventListener();
     await refreshSnapshot();
+    if (state.session?.status === "authenticated") {
+      await workspaceBrowser.refreshDiscoveredWorkspaces();
+      render();
+    }
   } catch (err) {
     setBanner(null, formatIpcError(err));
     render();

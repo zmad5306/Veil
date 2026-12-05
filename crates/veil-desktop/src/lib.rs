@@ -26,6 +26,7 @@ pub mod security;
 pub mod state;
 pub mod viewer;
 pub mod watermark;
+pub mod workspace_browser;
 
 use std::sync::Arc;
 
@@ -56,7 +57,8 @@ pub use crate::security::{
     validate_csp_policy, validate_embedded_security_configs, validate_tauri_security_config,
 };
 pub use crate::state::{
-    DesktopAppState, DesktopRuntimeConfig, PurgeSummary, SessionLifecycleStatus,
+    DesktopAppState, DesktopRuntimeConfig, LocalDiscoveredWorkspace, PurgeSummary,
+    SessionLifecycleStatus,
 };
 pub use crate::viewer::{
     ActiveViewerSession, CloseViewOnlyDocumentResponseDto, ViewOnlyDlpPolicyDto,
@@ -68,6 +70,14 @@ pub use crate::watermark::{
     DEFAULT_WATERMARK_CACHE_TTL, GetDocumentWatermarkSpecRequest, UNAVAILABLE_CLIENT_IP_LABEL,
     WatermarkSpecDto, WatermarkState,
 };
+pub use crate::workspace_browser::{
+    BrowseWorkspaceRequest, ChannelSyncEventSink, ConflictDetailDto, DiscoveredWorkspaceDto,
+    DiscoveredWorkspacesDto, EVENT_WORKSPACE_SYNC, EffectivePermission, FileClassification,
+    MAX_TREE_DEPTH, PermissionReason, SwitchWorkspaceRequest, SyncStatusKind, TauriSyncEventSink,
+    WorkspaceBrowserEntryDto, WorkspaceSwitchPurgeDto, WorkspaceSyncEventDto,
+    WorkspaceSyncEventSink, WorkspaceSyncManager, WorkspaceSyncSnapshotDto, WorkspaceTreeDto,
+    WorkspaceTreeNodeDto, build_workspace_tree, classify_virtual_file,
+};
 
 /// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, the managed
 /// [`EditorRuntimeManager`], typed IPC handlers, top-level navigation + popup
@@ -77,6 +87,8 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
 
     let editor_manager = Arc::new(EditorRuntimeManager::new_default()?);
     let _editor_purge_hook_id = editor_manager.attach_to_desktop_state(&state);
+    let sync_manager = Arc::new(WorkspaceSyncManager::new());
+    let _sync_purge_hook_id = sync_manager.attach_purge_hook(&state);
     let window_state = Arc::clone(&state);
     let viewer_state = Arc::new(ViewerState::new());
     let _viewer_purge_hook = attach_viewer_purge_hook(&state, &viewer_state);
@@ -92,6 +104,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
         .plugin(nav_guard_plugin)
         .manage(state)
         .manage(editor_manager)
+        .manage(sync_manager)
         .manage(viewer_state)
         .manage(watermark_state)
         .setup(|app| {
@@ -118,7 +131,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            // Core IPC
+            // Core IPC (#33)
             ipc::app_status,
             ipc::session_state,
             ipc::login,
@@ -128,6 +141,12 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
             ipc::list_workspace_entries,
             ipc::open_document_session,
             ipc::close_document_session,
+            // Workspace browser (#34)
+            workspace_browser::discover_workspaces,
+            workspace_browser::browse_workspace_tree,
+            workspace_browser::switch_workspace,
+            workspace_browser::get_workspace_sync_state,
+            workspace_browser::stop_workspace_sync_watch,
             // Editor runtime (#36)
             editor_runtime::editor_open_session,
             editor_runtime::editor_health,
