@@ -25,7 +25,9 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use clap::Parser as _;
@@ -42,11 +44,12 @@ use veil_cli::{
 use veil_crypto::KdfParams;
 use veil_desktop::{
     DesktopAppState, DesktopError, DesktopRuntimeConfig, DocxDocument, EditableDocumentContent,
-    EditableDocumentFormat, EditorApplyEditRequest, EditorBindConfig, EditorBindEndpoint,
-    EditorEditOperation, EditorOpenSessionRequest, EditorRuntimeConfig, EditorRuntimeHealth,
-    EditorRuntimeManager, LocalHeadlessEditorBackend, LocalHeadlessEditorConfig, LoginRequest,
-    OpenDocumentSessionRequest, PptxDocument, PptxSlide, SimulatedEditorBackend, VerifyTotpRequest,
-    XlsxDocument, XlsxSheet, parse_document_bytes, serialize_document_content,
+    EditableDocumentFormat, EditorApplyEditRequest, EditorBackendStatus, EditorBindConfig,
+    EditorBindEndpoint, EditorEditOperation, EditorOpenSessionRequest, EditorRuntimeBackend,
+    EditorRuntimeConfig, EditorRuntimeHealth, EditorRuntimeManager, LocalHeadlessEditorBackend,
+    LocalHeadlessEditorConfig, LoginRequest, OpenDocumentSessionRequest, PptxDocument, PptxSlide,
+    SessionLifecycleStatus, SimulatedEditorBackend, VerifyTotpRequest, XlsxDocument, XlsxSheet,
+    parse_document_bytes, serialize_document_content,
 };
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
@@ -987,7 +990,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
         .snapshot_plaintext_bytes(&alice_state, xlsx_doc.document_session_id)
         .unwrap();
     let xlsx_parsed = parse_document_bytes(EditableDocumentFormat::Xlsx, &xlsx_bytes).unwrap();
-    match xlsx_parsed {
+    match &xlsx_parsed {
         EditableDocumentContent::Xlsx(wb) => {
             assert_eq!(wb.sheets.len(), 2);
             assert_eq!(wb.sheets[0].rows[1][1], xlsx_sentinel);
@@ -1023,7 +1026,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
         .snapshot_plaintext_bytes(&alice_state, pptx_doc.document_session_id)
         .unwrap();
     let pptx_parsed = parse_document_bytes(EditableDocumentFormat::Pptx, &pptx_bytes).unwrap();
-    match pptx_parsed {
+    match &pptx_parsed {
         EditableDocumentContent::Pptx(deck) => {
             assert_eq!(deck.slides.len(), 2);
             assert_eq!(deck.slides[1].body, pptx_sentinel);
@@ -1345,4 +1348,550 @@ fn local_headless_backend_binds_real_loopback_and_supervises_subprocess_lifecycl
             .iter()
             .any(|a| a == "--accept=pipe,name=veil_lo_pipe;urp;StarOffice.ServiceManager")
     );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Regression Tests for Concurrency, TOCTOU, Port Binding, & Account Switch
+// ---------------------------------------------------------------------------
+
+struct HookedStartBackend {
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    running: AtomicBool,
+}
+
+impl std::fmt::Debug for HookedStartBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookedStartBackend")
+            .field("running", &self.running.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl HookedStartBackend {
+    fn new(hook: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            hook: Mutex::new(Some(Box::new(hook))),
+            running: AtomicBool::new(false),
+        }
+    }
+}
+
+impl EditorRuntimeBackend for HookedStartBackend {
+    fn backend_kind(&self) -> &'static str {
+        "hooked_toctou_test_backend"
+    }
+
+    fn start(&self, config: &EditorRuntimeConfig) -> Result<EditorBackendStatus, DesktopError> {
+        config.validate()?;
+        self.running.store(true, Ordering::SeqCst);
+        let maybe_hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = maybe_hook {
+            hook();
+        }
+        Ok(EditorBackendStatus {
+            backend_kind: self.backend_kind().to_owned(),
+            health: EditorRuntimeHealth::Healthy,
+            bound_endpoint: Some("127.0.0.1:41999".to_owned()),
+            pid: None,
+            external_network_disabled: true,
+            detail: "hooked backend started".to_owned(),
+        })
+    }
+
+    fn health_check(&self) -> EditorBackendStatus {
+        let running = self.running.load(Ordering::SeqCst);
+        EditorBackendStatus {
+            backend_kind: self.backend_kind().to_owned(),
+            health: if running {
+                EditorRuntimeHealth::Healthy
+            } else {
+                EditorRuntimeHealth::Stopped
+            },
+            bound_endpoint: running.then(|| "127.0.0.1:41999".to_owned()),
+            pid: None,
+            external_network_disabled: true,
+            detail: if running { "running" } else { "stopped" }.to_owned(),
+        }
+    }
+
+    fn stop(&self, _reason: &str) -> Result<(), DesktopError> {
+        self.running.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn open_session_toctou_lock_and_close_races_fail_closed_with_zero_stranded_plaintext() {
+    let harness = EditorTestHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+    let alice_cfg = harness.work_dir.path().join("alice_toctou_cfg");
+    let alice_email = "alice.toctou@veil.test";
+    let alice_pw = "AliceToctouPassword!2026";
+    let alice_pass = "AliceToctouPassphrase!2026";
+    let alice_dev = "dev_alice_toctou_01";
+    let (alice_uid, alice_totp) = harness
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let ws = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "TOCTOU Workspace",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws["workspace_id"].as_str().unwrap().to_owned();
+    harness
+        .assign_role(&mut admin, &workspace_id, &alice_uid, "owner")
+        .await;
+
+    let res_id = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &workspace_id,
+            alice_pass,
+            &alice_totp,
+            "sensitive.txt",
+            "/sensitive.txt",
+            b"TOCTOU_SENSITIVE_PLAINTEXT_SENTINEL",
+        )
+        .await;
+
+    // Case A: `lock_session()` fires during Step 3 (`ensure_healthy` -> `backend.start()`).
+    let desktop_state = Arc::new(harness.desktop_state(&alice_cfg));
+    let state_for_lock = Arc::clone(&desktop_state);
+    let lock_backend = Arc::new(HookedStartBackend::new(move || {
+        let _ = state_for_lock.lock_session();
+    }));
+    let lock_mgr = Arc::new(
+        EditorRuntimeManager::new(
+            EditorRuntimeConfig::default(),
+            Arc::clone(&lock_backend) as _,
+        )
+        .unwrap(),
+    );
+    let _hook = lock_mgr.attach_to_desktop_state(&desktop_state);
+
+    harness.advance_totp_window();
+    let login_code = harness.generate_totp_code(&alice_totp);
+    let session = desktop_state
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw),
+            totp_code: Some(SecretText::new(login_code)),
+        })
+        .await
+        .unwrap();
+    let doc = desktop_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: res_id.clone(),
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+
+    let lock_race_res = lock_mgr.open_session(
+        &desktop_state,
+        EditorOpenSessionRequest {
+            document_session_id: doc.document_session_id,
+            expected_session_id: session.session_id,
+        },
+    );
+    assert!(
+        matches!(lock_race_res, Err(DesktopError::SessionLocked(_))),
+        "expected SessionLocked when lock_session raced inside open_session, got {lock_race_res:?}"
+    );
+    assert_eq!(lock_mgr.active_session_count(), 0);
+    assert_eq!(lock_mgr.probe_health().health, EditorRuntimeHealth::Stopped);
+    assert!(!lock_backend.running.load(Ordering::SeqCst));
+
+    // Case B: `close_document_session(doc_id)` fires during Step 3 (`backend.start()`).
+    let desktop_state_b = Arc::new(harness.desktop_state(&alice_cfg));
+    harness.advance_totp_window();
+    let login_code_b = harness.generate_totp_code(&alice_totp);
+    let session_b = desktop_state_b
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw),
+            totp_code: Some(SecretText::new(login_code_b)),
+        })
+        .await
+        .unwrap();
+    let doc_b = desktop_state_b
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id,
+            resource_id: res_id,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+
+    let state_for_close = Arc::clone(&desktop_state_b);
+    let doc_b_id = doc_b.document_session_id;
+    let close_backend = Arc::new(HookedStartBackend::new(move || {
+        let _ = state_for_close.close_document_session(doc_b_id);
+    }));
+    let close_mgr = Arc::new(
+        EditorRuntimeManager::new(
+            EditorRuntimeConfig::default(),
+            Arc::clone(&close_backend) as _,
+        )
+        .unwrap(),
+    );
+    let _hook_b = close_mgr.attach_to_desktop_state(&desktop_state_b);
+
+    let close_race_res = close_mgr.open_session(
+        &desktop_state_b,
+        EditorOpenSessionRequest {
+            document_session_id: doc_b_id,
+            expected_session_id: session_b.session_id,
+        },
+    );
+    assert!(
+        matches!(close_race_res, Err(DesktopError::DocumentSessionNotFound(id)) if id == doc_b_id),
+        "expected DocumentSessionNotFound when close_document_session raced inside open_session, got {close_race_res:?}"
+    );
+    assert_eq!(close_mgr.active_session_count(), 0);
+}
+
+fn find_benign_sleep_command() -> Option<(PathBuf, Vec<String>)> {
+    #[cfg(unix)]
+    {
+        ["/bin/sleep", "/usr/bin/sleep"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .map(|p| (p, vec!["30".to_owned()]))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("SYSTEMROOT")
+            .map(PathBuf::from)
+            .map(|root| root.join("System32").join("PING.EXE"))
+            .filter(|p| p.exists())
+            .map(|p| {
+                (
+                    p,
+                    vec!["-n".to_owned(), "30".to_owned(), "127.0.0.1".to_owned()],
+                )
+            })
+    }
+}
+
+#[test]
+fn concurrent_ensure_healthy_and_recovery_vs_purge_never_leak_or_resurrect_children() {
+    // Part A: 4 concurrent threads calling `ensure_healthy()` on `LocalHeadlessEditorBackend`
+    // with a real child process must spawn ONLY 1 child and leave ZERO live children after teardown.
+    if let Some((exe, args)) = find_benign_sleep_command() {
+        let backend = Arc::new(LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+            executable: Some(exe),
+            extra_args: args,
+            use_libreoffice_flags: false,
+        }));
+        let mgr = Arc::new(
+            EditorRuntimeManager::new(EditorRuntimeConfig::default(), Arc::clone(&backend) as _)
+                .unwrap(),
+        );
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let mgr_c = Arc::clone(&mgr);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar_c.wait();
+                mgr_c.ensure_healthy().unwrap()
+            }));
+        }
+        let pids: Vec<u32> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().pid.expect("expected child PID"))
+            .collect();
+        let first_pid = pids[0];
+        assert!(
+            pids.iter().all(|&pid| pid == first_pid),
+            "concurrent ensure_healthy() must serialize startup and share a single child PID, got {pids:?}"
+        );
+
+        let _ = mgr.shutdown_all_for_purge("concurrent_teardown");
+        assert_eq!(mgr.probe_health().health, EditorRuntimeHealth::Stopped);
+        assert_eq!(mgr.probe_health().pid, None);
+        drop(mgr);
+        drop(backend);
+
+        #[cfg(target_os = "linux")]
+        {
+            // Verify `/proc/<pid>` is gone (reaped, zero leaked process).
+            assert!(
+                !Path::new(&format!("/proc/{first_pid}")).exists(),
+                "child PID {first_pid} leaked after shutdown_all_for_purge + Drop"
+            );
+        }
+    }
+
+    // Part B: `shutdown_all_for_purge()` racing during crash recovery backoff aborts recovery
+    // immediately (via Condvar), leaves runtime `Stopped`, and prevents worker resurrection.
+    let sim_backend = Arc::new(SimulatedEditorBackend::new());
+    let mgr = Arc::new(
+        EditorRuntimeManager::new(
+            EditorRuntimeConfig {
+                max_restarts: 3,
+                restart_backoff_ms: 800,
+                ..EditorRuntimeConfig::default()
+            },
+            Arc::clone(&sim_backend) as _,
+        )
+        .unwrap(),
+    );
+    let _ = mgr.ensure_healthy().unwrap();
+    sim_backend.inject_crash("segfault_before_purge");
+    sim_backend.fail_next_starts(2);
+
+    let mgr_bg = Arc::clone(&mgr);
+    let recovery_thread = std::thread::spawn(move || mgr_bg.ensure_healthy());
+
+    // Wait briefly until crash recovery enters backoff (`Recovering`).
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while mgr.probe_health().health != EditorRuntimeHealth::Recovering
+        && Instant::now() < wait_deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let purge_started = Instant::now();
+    let _ = mgr.shutdown_all_for_purge("teardown_during_recovery");
+    let recovery_res = recovery_thread.join().unwrap();
+    let elapsed = purge_started.elapsed();
+
+    assert!(
+        matches!(recovery_res, Err(DesktopError::SessionLocked(_))),
+        "expected recovery to abort with SessionLocked on teardown, got {recovery_res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected Condvar to wake recovery immediately (<500ms), took {elapsed:?}"
+    );
+    assert_eq!(mgr.probe_health().health, EditorRuntimeHealth::Stopped);
+    assert!(!sim_backend.metrics().running);
+}
+
+#[test]
+fn local_headless_backend_releases_loopback_port_before_child_spawn_no_eaddrinuse() {
+    if let Some((exe, args)) = find_benign_sleep_command() {
+        // 1) `use_libreoffice_flags: false` external executable mode
+        let backend = Arc::new(LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+            executable: Some(exe.clone()),
+            extra_args: args,
+            use_libreoffice_flags: false,
+        }));
+        let mgr = Arc::new(
+            EditorRuntimeManager::new(EditorRuntimeConfig::default(), Arc::clone(&backend) as _)
+                .unwrap(),
+        );
+        let started = mgr.ensure_healthy().unwrap();
+        assert_eq!(started.health, EditorRuntimeHealth::Healthy);
+        let addr: SocketAddr = started.bound_endpoint.as_deref().unwrap().parse().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+
+        // Parent MUST have dropped its probe TcpListener before spawning so the child
+        // process can bind `addr` without EADDRINUSE.
+        let child_bind_check = std::net::TcpListener::bind(addr);
+        assert!(
+            child_bind_check.is_ok(),
+            "parent still holds loopback port {addr} open (EADDRINUSE): {child_bind_check:?}"
+        );
+        drop(child_bind_check);
+        let _ = mgr.shutdown_all_for_purge("port_check_done");
+
+        // 2) `use_libreoffice_flags: true` mode on Unix with a benign helper script that ignores
+        //    LibreOffice CLI flags and sleeps, proving `resolved_port` is free for `soffice --accept=...`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let tmp_dir = tempfile::tempdir().unwrap();
+            let script_path = tmp_dir.path().join("mock_soffice.sh");
+            fs::write(
+                &script_path,
+                format!("#!/bin/sh\nexec {} 30\n", exe.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let lo_backend = Arc::new(LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+                executable: Some(script_path),
+                extra_args: Vec::new(),
+                use_libreoffice_flags: true,
+            }));
+            let lo_mgr = EditorRuntimeManager::new(
+                EditorRuntimeConfig::default(),
+                Arc::clone(&lo_backend) as _,
+            )
+            .unwrap();
+            let lo_started = lo_mgr.ensure_healthy().unwrap();
+            assert_eq!(lo_started.health, EditorRuntimeHealth::Healthy);
+            let lo_addr: SocketAddr = lo_started
+                .bound_endpoint
+                .as_deref()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let lo_bind = std::net::TcpListener::bind(lo_addr);
+            assert!(
+                lo_bind.is_ok(),
+                "parent held loopback port {lo_addr} open in use_libreoffice_flags=true mode: {lo_bind:?}"
+            );
+            drop(lo_bind);
+            let _ = lo_mgr.shutdown_all_for_purge("lo_port_check_done");
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_login_account_switch_purges_and_stops_prior_user_editor_backend() {
+    let harness = EditorTestHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_switch_cfg");
+    let bob_cfg = harness.work_dir.path().join("bob_switch_cfg");
+    let alice_email = "alice.switch@veil.test";
+    let alice_pw = "AliceSwitchPassword!2026";
+    let alice_pass = "AliceSwitchPassphrase!2026";
+    let alice_dev = "dev_alice_switch_01";
+
+    let bob_email = "bob.switch@veil.test";
+    let bob_pw = "BobSwitchPassword!2026";
+    let bob_pass = "BobSwitchPassphrase!2026";
+    let bob_dev = "dev_bob_switch_01";
+
+    let (alice_uid, alice_totp) = harness
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+    let (_bob_uid, bob_totp) = harness
+        .provision_user(&bob_cfg, bob_email, bob_pw, bob_dev, bob_pass)
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let ws = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Switch Workspace",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws["workspace_id"].as_str().unwrap().to_owned();
+    harness
+        .assign_role(&mut admin, &workspace_id, &alice_uid, "owner")
+        .await;
+
+    let res_id = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &workspace_id,
+            alice_pass,
+            &alice_totp,
+            "alice_notes.txt",
+            "/alice_notes.txt",
+            b"ALICE_CONFIDENTIAL_NOTES_SWITCH_TEST",
+        )
+        .await;
+
+    // Shared DesktopAppState + EditorRuntimeManager attached via session_purge_registry.
+    let shared_state = Arc::new(harness.desktop_state(&alice_cfg));
+    let sim_backend = Arc::new(SimulatedEditorBackend::new());
+    let editor_mgr = Arc::new(
+        EditorRuntimeManager::new(
+            EditorRuntimeConfig::default(),
+            Arc::clone(&sim_backend) as _,
+        )
+        .unwrap(),
+    );
+    let _hook = editor_mgr.attach_to_desktop_state(&shared_state);
+
+    // 1) Alice logs in, opens editable `.txt` doc, and starts the editor backend.
+    harness.advance_totp_window();
+    let alice_code = harness.generate_totp_code(&alice_totp);
+    let alice_sess = shared_state
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw),
+            totp_code: Some(SecretText::new(alice_code)),
+        })
+        .await
+        .unwrap();
+    let alice_doc = shared_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id,
+            resource_id: res_id,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    let _ = editor_mgr
+        .open_session(
+            &shared_state,
+            EditorOpenSessionRequest {
+                document_session_id: alice_doc.document_session_id,
+                expected_session_id: alice_sess.session_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(editor_mgr.active_session_count(), 1);
+    assert_eq!(
+        editor_mgr.probe_health().health,
+        EditorRuntimeHealth::Healthy
+    );
+    assert!(sim_backend.metrics().running);
+
+    // 2) Bob calls `login()` DIRECTLY without an intervening `lock_session()` or `logout()`.
+    harness.advance_totp_window();
+    let bob_code = harness.generate_totp_code(&bob_totp);
+    let bob_sess = shared_state
+        .login(LoginRequest {
+            email: bob_email.to_owned(),
+            password: SecretText::new(bob_pw),
+            totp_code: Some(SecretText::new(bob_code)),
+        })
+        .await
+        .unwrap();
+
+    // Verify Alice's editor session is purged AND Alice's editor backend is immediately Stopped,
+    // while Bob's newly authenticated session remains live and unpurged.
+    assert_eq!(bob_sess.status, SessionLifecycleStatus::Authenticated);
+    assert_eq!(
+        shared_state.session_state().status,
+        SessionLifecycleStatus::Authenticated
+    );
+    assert_eq!(editor_mgr.active_session_count(), 0);
+    assert_eq!(
+        editor_mgr.probe_health().health,
+        EditorRuntimeHealth::Stopped
+    );
+    assert!(!sim_backend.metrics().running);
+    assert!(matches!(
+        editor_mgr.get_buffer(&shared_state, alice_doc.document_session_id),
+        Err(DesktopError::DocumentSessionNotFound(_))
+    ));
 }

@@ -983,10 +983,7 @@ function render(): void {
     main.appendChild(renderWorkspaceCard());
     main.appendChild(renderActiveDocumentsCard(pendingMounts));
     main.appendChild(viewerController.getElement());
-    if (
-      state.session?.status === "authenticated" ||
-      getActiveEditorDocumentId() !== null
-    ) {
+    if (state.session?.status === "authenticated") {
       main.appendChild(renderEditorViewportCard(state.busy, render));
     }
     root.appendChild(main);
@@ -1059,6 +1056,7 @@ async function handleLogin(
 ): Promise<void> {
   await runAction(async () => {
     clearLocalActiveSessionState("unauthenticated");
+    wipeEditorViewportForPurge("login");
     const viewerPurgePromise = viewerController.purgeLocalOnly("login");
     render();
     await viewerPurgePromise;

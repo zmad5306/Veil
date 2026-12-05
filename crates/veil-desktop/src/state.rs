@@ -573,26 +573,17 @@ impl DesktopAppState {
                 let totp_enrolled = local_session.totp_enrolled;
                 let access_expires_at = local_session.access_expires_at;
                 let active_device_id = local_session.active_device_id.clone();
-                let handle = self.session_registry.register_secret(local_session);
 
-                // Atomically transition `session` and drain any prior open documents.
-                let drained = {
-                    let mut slot = lock_unpoisoned(&self.session);
-                    slot.purge_handle_if_present();
-                    *slot = SessionSlot::PendingTotp {
-                        handle,
-                        user_id: user_id.clone(),
-                        username,
-                        session_id,
-                        role,
-                        totp_enrolled,
-                        access_expires_at,
-                        active_device_id,
-                    };
-                    let mut docs = lock_unpoisoned(&self.active_documents);
-                    drain_active_documents_locked(&mut docs)
-                };
-                let _ = purge_drained_documents(drained);
+                self.commit_login_session_slot(local_session, |handle| SessionSlot::PendingTotp {
+                    handle,
+                    user_id: user_id.clone(),
+                    username,
+                    session_id,
+                    role,
+                    totp_enrolled,
+                    access_expires_at,
+                    active_device_id,
+                });
 
                 tracing::info!(
                     user_id = %user_id,
@@ -614,28 +605,19 @@ impl DesktopAppState {
         let access_expires_at = local_session.access_expires_at;
         let step_up_expires_at = local_session.step_up_expires_at;
         let active_device_id = local_session.active_device_id.clone();
-        let handle = self.session_registry.register_secret(local_session);
 
-        // Atomically transition `session` and drain any prior open documents.
-        let drained = {
-            let mut slot = lock_unpoisoned(&self.session);
-            slot.purge_handle_if_present();
-            *slot = SessionSlot::Authenticated {
-                handle,
-                user_id: user_id.clone(),
-                username,
-                session_id,
-                role,
-                totp_enrolled,
-                totp_verified,
-                access_expires_at,
-                step_up_expires_at,
-                active_device_id,
-            };
-            let mut docs = lock_unpoisoned(&self.active_documents);
-            drain_active_documents_locked(&mut docs)
-        };
-        let _ = purge_drained_documents(drained);
+        self.commit_login_session_slot(local_session, |handle| SessionSlot::Authenticated {
+            handle,
+            user_id: user_id.clone(),
+            username,
+            session_id,
+            role,
+            totp_enrolled,
+            totp_verified,
+            access_expires_at,
+            step_up_expires_at,
+            active_device_id,
+        });
 
         tracing::info!(
             user_id = %user_id,
@@ -1732,6 +1714,38 @@ impl DesktopAppState {
             *lock_unpoisoned(&self.session),
             SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
         )
+    }
+
+    /// Atomically clears any prior session/documents and triggers session purge hooks
+    /// (stopping prior-user subsystems such as the embedded editor backend) BEFORE
+    /// registering the replacement `local_session` handle in `session_registry`.
+    fn commit_login_session_slot(
+        &self,
+        local_session: LocalSession,
+        build_slot: impl FnOnce(SharedSecretHandle<LocalSession>) -> SessionSlot,
+    ) {
+        let (had_prior_session, prior_docs) = {
+            let mut slot = lock_unpoisoned(&self.session);
+            let had_prior = !matches!(*slot, SessionSlot::Unauthenticated);
+            slot.purge_handle_if_present();
+            *slot = SessionSlot::Unauthenticated;
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            (had_prior, drain_active_documents_locked(&mut docs))
+        };
+        let _ = purge_drained_documents(prior_docs);
+        if had_prior_session {
+            let _ = self.session_registry.on_file_close();
+        }
+
+        let handle = self.session_registry.register_secret(local_session);
+        let racing_docs = {
+            let mut slot = lock_unpoisoned(&self.session);
+            slot.purge_handle_if_present();
+            *slot = build_slot(handle);
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_active_documents_locked(&mut docs)
+        };
+        let _ = purge_drained_documents(racing_docs);
     }
 
     /// Discovers a non-secret `active_device_id` hint for `user_id` without ever

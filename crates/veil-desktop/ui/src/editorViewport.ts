@@ -38,6 +38,9 @@ const editorState: EditorUiState = {
 // lock, or session purge immediately overwrites DOM text values before unmount.
 let liveInputElements: Array<HTMLInputElement | HTMLTextAreaElement> = [];
 let activeSurfaceEl: HTMLElement | null = null;
+// Monotonic generation bumped on every purge/wipe so late-resolving IPC promises
+// can never re-hydrate decrypted plaintext after lock, logout, or close.
+let purgeGeneration = 0;
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -107,6 +110,7 @@ function formatHealthLabel(health: EditorHealthDto["health"]): string {
  * state on close, session lock (`veil://session-locked`), or purge (`veil://session-purged`).
  */
 export function wipeEditorViewportForPurge(reason?: string): void {
+  purgeGeneration += 1;
   wipeTrackedDomControls();
   editorState.activeBuffer = null;
   editorState.activeSheetIndex = 0;
@@ -139,16 +143,26 @@ export function getActiveEditorDocumentId(): string | null {
  * Refreshes live runtime health from Rust `EditorRuntimeManager`.
  */
 export async function refreshEditorHealth(onRender: () => void): Promise<void> {
+  const generation = purgeGeneration;
   editorState.busy = true;
   onRender();
   try {
-    editorState.health = await editorHealth();
+    const health = await editorHealth();
+    if (generation !== purgeGeneration) {
+      return;
+    }
+    editorState.health = health;
     editorState.error = null;
   } catch (err) {
+    if (generation !== purgeGeneration) {
+      return;
+    }
     editorState.error = formatIpcError(err);
   } finally {
-    editorState.busy = false;
-    onRender();
+    if (generation === purgeGeneration) {
+      editorState.busy = false;
+      onRender();
+    }
   }
 }
 
@@ -160,6 +174,7 @@ export async function openInEmbeddedEditor(
   expectedSessionId: string | undefined,
   onRender: () => void,
 ): Promise<void> {
+  const generation = purgeGeneration;
   editorState.busy = true;
   editorState.error = null;
   editorState.notice = null;
@@ -169,16 +184,24 @@ export async function openInEmbeddedEditor(
       document_session_id: documentSessionId,
       expected_session_id: expectedSessionId,
     });
+    if (generation !== purgeGeneration) {
+      return;
+    }
     editorState.activeBuffer = buffer;
     editorState.health = buffer.runtime;
     editorState.activeSheetIndex = 0;
     editorState.activeSlideIndex = 0;
     editorState.notice = `Loaded "${buffer.original_filename}" (.${buffer.format.toUpperCase()}) in isolated Rust editor runtime.`;
   } catch (err) {
+    if (generation !== purgeGeneration) {
+      return;
+    }
     editorState.error = formatIpcError(err);
   } finally {
-    editorState.busy = false;
-    onRender();
+    if (generation === purgeGeneration) {
+      editorState.busy = false;
+      onRender();
+    }
   }
 }
 
@@ -187,6 +210,7 @@ async function dispatchEdit(
   operation: EditorEditOperation,
   onRender: () => void,
 ): Promise<void> {
+  const generation = purgeGeneration;
   editorState.busy = true;
   editorState.error = null;
   onRender();
@@ -195,14 +219,22 @@ async function dispatchEdit(
       document_session_id: documentSessionId,
       operation,
     });
+    if (generation !== purgeGeneration) {
+      return;
+    }
     editorState.activeBuffer = updated;
     editorState.health = updated.runtime;
     editorState.notice = `Applied in-memory edit (rev #${updated.revision}, ${updated.plaintext_bytes} B).`;
   } catch (err) {
+    if (generation !== purgeGeneration) {
+      return;
+    }
     editorState.error = formatIpcError(err);
   } finally {
-    editorState.busy = false;
-    onRender();
+    if (generation === purgeGeneration) {
+      editorState.busy = false;
+      onRender();
+    }
   }
 }
 
@@ -210,21 +242,36 @@ async function handleCloseEditorSession(
   documentSessionId: string,
   onRender: () => void,
 ): Promise<void> {
+  let activeGeneration = purgeGeneration;
   editorState.busy = true;
   onRender();
   try {
     const res = await editorCloseSession({
       document_session_id: documentSessionId,
     });
+    if (activeGeneration !== purgeGeneration) {
+      return;
+    }
     wipeEditorViewportForPurge("editor_close");
+    activeGeneration = purgeGeneration;
     editorState.notice = `Closed editor session and zeroized ${res.purged_targets} Rust buffer target(s).`;
-    editorState.health = await editorHealth();
+    const health = await editorHealth();
+    if (activeGeneration !== purgeGeneration) {
+      return;
+    }
+    editorState.health = health;
   } catch (err) {
+    if (activeGeneration !== purgeGeneration) {
+      return;
+    }
     wipeEditorViewportForPurge("editor_close_error");
+    activeGeneration = purgeGeneration;
     editorState.error = formatIpcError(err);
   } finally {
-    editorState.busy = false;
-    onRender();
+    if (activeGeneration === purgeGeneration) {
+      editorState.busy = false;
+      onRender();
+    }
   }
 }
 
@@ -554,9 +601,8 @@ export function renderEditorViewportCard(
   parentBusy: boolean,
   onRender: () => void,
 ): HTMLElement {
-  // Reset live control tracker before re-rendering DOM.
-  liveInputElements = [];
-  activeSurfaceEl = null;
+  // Deterministically scrub previously mounted DOM input/textarea values before re-render.
+  wipeTrackedDomControls();
 
   const disabled = parentBusy || editorState.busy;
   const card = createEl("section", "card editor-card");
