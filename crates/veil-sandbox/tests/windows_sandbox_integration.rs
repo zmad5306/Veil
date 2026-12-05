@@ -1307,23 +1307,46 @@ mod windows_live_tests {
     const ENV_RO_DIR: &str = "VEIL_AC_TEST_RO_DIR";
     const CF_UNICODETEXT: u32 = 13;
     const ERROR_ACCESS_DENIED_WIN32: i32 = 5;
+    const ERROR_DLL_INIT_FAILED_WIN32: i32 = 1114;
     const WSAEACCES_WIN32: i32 = 10_013;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
-    // SAFETY: `OpenClipboard`, `GetClipboardData`, and `CloseClipboard` are standard `user32.dll`
-    // exports with the stable Win32 C ABI signatures declared below.
-    #[allow(unsafe_code)]
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
-        fn GetClipboardData(u_format: u32) -> *mut c_void;
-        fn CloseClipboard() -> i32;
-    }
+    type OpenClipboardFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    type GetClipboardDataFn = unsafe extern "system" fn(u32) -> *mut c_void;
+    type CloseClipboardFn = unsafe extern "system" fn() -> i32;
 
-    // SAFETY: `SetLastError` is a standard `kernel32.dll` export with the C ABI declared below.
+    // SAFETY: `SetLastError`, `LoadLibraryExW`, `GetProcAddress`, and `FreeLibrary` are core
+    // Win32 `kernel32.dll` exports with the stable C ABI signatures declared below.
+    // Notably, `user32.dll` MUST NOT be statically linked because `MITIGATION_WIN32K_SYSCALL_DISABLE`
+    // and Job UI limits inside a zero-capability `AppContainer` intentionally block
+    // `user32!UserClientDllInitialize` during process startup (`STATUS_DLL_INIT_FAILED`).
     #[allow(unsafe_code)]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetLastError(dw_err_code: u32);
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    struct DynamicLibraryGuard {
+        module: *mut c_void,
+    }
+
+    impl Drop for DynamicLibraryGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.module.is_null() {
+                let module = self.module;
+                self.module = ptr::null_mut();
+                // SAFETY: `module` was returned by `LoadLibraryExW` and has not yet been freed.
+                let _ = unsafe { FreeLibrary(module) };
+            }
+        }
     }
 
     #[allow(unsafe_code)]
@@ -1342,21 +1365,136 @@ mod windows_live_tests {
     }
 
     #[allow(unsafe_code)]
-    fn os_open_clipboard_null() -> i32 {
-        // SAFETY: Passing NULL requests access to the current window station clipboard.
-        unsafe { OpenClipboard(ptr::null_mut()) }
+    fn os_load_library_system32(dll_name: &str) -> Result<DynamicLibraryGuard, io::Error> {
+        let wide: Vec<u16> = dll_name.encode_utf16().chain(core::iter::once(0)).collect();
+        os_clear_last_error();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 DLL name, `h_file` is null, and
+        // `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts lookup strictly to `%SystemRoot%\System32`.
+        let module =
+            unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(DynamicLibraryGuard { module })
     }
 
     #[allow(unsafe_code)]
-    fn os_get_clipboard_unicode() -> *mut c_void {
-        // SAFETY: Called only when `OpenClipboard` succeeded in this thread.
-        unsafe { GetClipboardData(CF_UNICODETEXT) }
+    fn os_get_proc_address(
+        module: *mut c_void,
+        symbol_nul: &[u8],
+    ) -> Result<*const c_void, String> {
+        // SAFETY: `module` is an active loaded DLL handle and `symbol_nul` is NUL-terminated ASCII.
+        let addr = unsafe { GetProcAddress(module, symbol_nul.as_ptr()) };
+        if addr.is_null() {
+            let name = String::from_utf8_lossy(symbol_nul);
+            return Err(format!(
+                "GetProcAddress({}) failed: {}",
+                name.trim_end_matches('\0'),
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(addr)
     }
 
     #[allow(unsafe_code)]
-    fn os_close_clipboard() {
-        // SAFETY: Called only when `OpenClipboard` succeeded in this thread.
-        let _ = unsafe { CloseClipboard() };
+    fn transmute_open_clipboard(sym: *const c_void) -> OpenClipboardFn {
+        // SAFETY: `sym` was resolved by `GetProcAddress` for `"OpenClipboard"` matching this exact ABI.
+        unsafe { core::mem::transmute::<*const c_void, OpenClipboardFn>(sym) }
+    }
+
+    #[allow(unsafe_code)]
+    fn transmute_get_clipboard_data(sym: *const c_void) -> GetClipboardDataFn {
+        // SAFETY: `sym` was resolved by `GetProcAddress` for `"GetClipboardData"` matching this exact ABI.
+        unsafe { core::mem::transmute::<*const c_void, GetClipboardDataFn>(sym) }
+    }
+
+    #[allow(unsafe_code)]
+    fn transmute_close_clipboard(sym: *const c_void) -> CloseClipboardFn {
+        // SAFETY: `sym` was resolved by `GetProcAddress` for `"CloseClipboard"` matching this exact ABI.
+        unsafe { core::mem::transmute::<*const c_void, CloseClipboardFn>(sym) }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_call_open_clipboard(open_clipboard: OpenClipboardFn) -> i32 {
+        // SAFETY: `open_clipboard` is the resolved `user32!OpenClipboard` entry point;
+        // passing NULL requests access to the current window station clipboard.
+        unsafe { open_clipboard(ptr::null_mut()) }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_call_get_clipboard_unicode(get_clipboard_data: GetClipboardDataFn) -> *mut c_void {
+        // SAFETY: `get_clipboard_data` is the resolved `user32!GetClipboardData` entry point;
+        // called only when `OpenClipboard` succeeded in this thread.
+        unsafe { get_clipboard_data(CF_UNICODETEXT) }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_call_close_clipboard(close_clipboard: CloseClipboardFn) {
+        // SAFETY: `close_clipboard` is the resolved `user32!CloseClipboard` entry point;
+        // called only when `OpenClipboard` succeeded in this thread.
+        let _ = unsafe { close_clipboard() };
+    }
+
+    fn probe_clipboard_denial() -> (bool, String) {
+        let user32 = match os_load_library_system32("user32.dll") {
+            Ok(guard) => guard,
+            Err(err) => {
+                let denied = matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_DLL_INIT_FAILED_WIN32 | ERROR_ACCESS_DENIED_WIN32)
+                );
+                let detail = if denied {
+                    format!(
+                        "LoadLibraryExW(user32.dll) blocked by AppContainer/Job UI limits: {err} (raw={:?})",
+                        err.raw_os_error()
+                    )
+                } else {
+                    format!(
+                        "LoadLibraryExW(user32.dll) failed unexpectedly: {err} (raw={:?})",
+                        err.raw_os_error()
+                    )
+                };
+                return (denied, detail);
+            }
+        };
+
+        let open_sym = match os_get_proc_address(user32.module, b"OpenClipboard\0") {
+            Ok(sym) => sym,
+            Err(err) => return (false, err),
+        };
+        let get_sym = match os_get_proc_address(user32.module, b"GetClipboardData\0") {
+            Ok(sym) => sym,
+            Err(err) => return (false, err),
+        };
+        let close_sym = match os_get_proc_address(user32.module, b"CloseClipboard\0") {
+            Ok(sym) => sym,
+            Err(err) => return (false, err),
+        };
+
+        let open_clipboard = transmute_open_clipboard(open_sym);
+        let get_clipboard_data = transmute_get_clipboard_data(get_sym);
+        let close_clipboard = transmute_close_clipboard(close_sym);
+
+        os_clear_last_error();
+        if os_call_open_clipboard(open_clipboard) == 0 {
+            let err = io::Error::last_os_error();
+            (
+                err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32),
+                format!("OpenClipboard denied: {err} (raw={:?})", err.raw_os_error()),
+            )
+        } else {
+            os_clear_last_error();
+            let data = os_call_get_clipboard_unicode(get_clipboard_data);
+            let err = io::Error::last_os_error();
+            os_call_close_clipboard(close_clipboard);
+            (
+                data.is_null() && err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32),
+                format!(
+                    "OpenClipboard succeeded, GetClipboardData={data:?}, err={err} (raw={:?})",
+                    err.raw_os_error()
+                ),
+            )
+        }
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -1379,6 +1517,12 @@ mod windows_live_tests {
         child_spawn_error_detail: String,
     }
 
+    #[derive(Debug, Serialize, Deserialize)]
+    enum ChildProbeResponse {
+        Report(ChildProbeReport),
+        ProbeError(String),
+    }
+
     fn is_socket_denied(err: &io::Error) -> bool {
         err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(WSAEACCES_WIN32)
     }
@@ -1388,26 +1532,18 @@ mod windows_live_tests {
             || err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32)
     }
 
-    /// Self-spawned `AppContainer` child test harness. Exits immediately when invoked
-    /// normally by `cargo test` without `VEIL_AC_IPC_READ_HANDLE` in its environment.
-    #[test]
-    fn appcontainer_child_probe() {
-        let Ok(read_raw_str) = std::env::var(ENV_READ_HANDLE) else {
-            return;
-        };
-        let Ok(write_raw_str) = std::env::var(ENV_WRITE_HANDLE) else {
-            return;
-        };
+    fn run_child_probes(reader: &mut File) -> Result<ChildProbeReport, String> {
+        let start = read_frame_from_reader(reader, 65_536)
+            .map_err(|err| format!("read START frame failed: {err}"))?;
+        if start.payload() != b"START_PROBES" {
+            return Err(format!(
+                "unexpected START frame payload: {:?}",
+                String::from_utf8_lossy(start.payload())
+            ));
+        }
 
-        let read_addr: usize = read_raw_str.parse().expect("parse read handle");
-        let write_addr: usize = write_raw_str.parse().expect("parse write handle");
-        let mut reader = owned_file_from_handle_addr(read_addr);
-        let mut writer = owned_file_from_handle_addr(write_addr);
-
-        let start = read_frame_from_reader(&mut reader, 65_536).expect("read START frame");
-        assert_eq!(start.payload(), b"START_PROBES");
-
-        let token = query_current_process_appcontainer_status().expect("query token");
+        let token = query_current_process_appcontainer_status()
+            .map_err(|err| format!("query_current_process_appcontainer_status failed: {err}"))?;
         let env_stripped = std::env::var_os("CARGO_MANIFEST_DIR").is_none()
             && std::env::var_os("VEIL_UNALLOWED_PARENT_SECRET").is_none()
             && std::env::var_os("PATH").is_none()
@@ -1415,9 +1551,9 @@ mod windows_live_tests {
             && std::env::var_os("SystemRoot").is_some();
 
         let port: u16 = std::env::var(ENV_LOOPBACK_PORT)
-            .expect("loopback port env")
+            .map_err(|err| format!("missing {ENV_LOOPBACK_PORT}: {err}"))?
             .parse()
-            .expect("parse port");
+            .map_err(|err| format!("parse {ENV_LOOPBACK_PORT}: {err}"))?;
         let (loopback_socket_denied, loopback_error_detail) =
             match TcpStream::connect(("127.0.0.1", port)) {
                 Ok(_) => (false, "unexpectedly connected to loopback".to_owned()),
@@ -1427,7 +1563,9 @@ mod windows_live_tests {
                 ),
             };
 
-        let ext_addr: SocketAddr = "192.0.2.1:443".parse().expect("parse external addr");
+        let ext_addr: SocketAddr = "192.0.2.1:443"
+            .parse()
+            .map_err(|err| format!("parse external addr: {err}"))?;
         let (external_socket_denied, external_error_detail) =
             match TcpStream::connect_timeout(&ext_addr, Duration::from_secs(2)) {
                 Ok(_) => (false, "unexpectedly connected to external IP".to_owned()),
@@ -1437,29 +1575,12 @@ mod windows_live_tests {
                 ),
             };
 
-        os_clear_last_error();
-        let (clipboard_denied, clipboard_error_detail) = if os_open_clipboard_null() == 0 {
-            let err = io::Error::last_os_error();
-            (
-                err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32),
-                format!("OpenClipboard denied: {err} (raw={:?})", err.raw_os_error()),
-            )
-        } else {
-            os_clear_last_error();
-            let data = os_get_clipboard_unicode();
-            let err = io::Error::last_os_error();
-            os_close_clipboard();
-            (
-                data.is_null() && err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32),
-                format!(
-                    "OpenClipboard succeeded, GetClipboardData={:?}, err={err} (raw={:?})",
-                    data,
-                    err.raw_os_error()
-                ),
-            )
-        };
+        let (clipboard_denied, clipboard_error_detail) = probe_clipboard_denial();
 
-        let host_secret = PathBuf::from(std::env::var(ENV_HOST_SECRET_FILE).expect("secret path"));
+        let host_secret = PathBuf::from(
+            std::env::var(ENV_HOST_SECRET_FILE)
+                .map_err(|err| format!("missing {ENV_HOST_SECRET_FILE}: {err}"))?,
+        );
         let (host_file_read_denied, host_file_error_detail) = match std::fs::read(&host_secret) {
             Ok(_) => (false, "unexpectedly read host secret file".to_owned()),
             Err(err) => (
@@ -1468,7 +1589,9 @@ mod windows_live_tests {
             ),
         };
 
-        let ro_dir = PathBuf::from(std::env::var(ENV_RO_DIR).expect("ro dir path"));
+        let ro_dir = PathBuf::from(
+            std::env::var(ENV_RO_DIR).map_err(|err| format!("missing {ENV_RO_DIR}: {err}"))?,
+        );
         let (readonly_dir_write_denied, readonly_dir_error_detail) =
             match std::fs::write(ro_dir.join("escape.txt"), b"escape") {
                 Ok(()) => (
@@ -1489,7 +1612,7 @@ mod windows_live_tests {
                 Err(err) => (true, format!("{err} (raw={:?})", err.raw_os_error())),
             };
 
-        let report = ChildProbeReport {
+        Ok(ChildProbeReport {
             is_appcontainer: token.is_appcontainer,
             capability_count: token.capability_count,
             has_appcontainer_sid: token.appcontainer_sid.is_some(),
@@ -1506,12 +1629,56 @@ mod windows_live_tests {
             readonly_dir_error_detail,
             child_spawn_denied,
             child_spawn_error_detail,
+        })
+    }
+
+    /// Self-spawned `AppContainer` child test harness. Exits immediately when invoked
+    /// normally by `cargo test` without `VEIL_AC_IPC_READ_HANDLE` in its environment.
+    #[test]
+    fn appcontainer_child_probe() {
+        let Ok(read_raw_str) = std::env::var(ENV_READ_HANDLE) else {
+            return;
+        };
+        let Ok(write_raw_str) = std::env::var(ENV_WRITE_HANDLE) else {
+            return;
         };
 
-        let json_bytes = serde_json::to_vec(&report).expect("serialize probe report");
+        let read_addr: usize = read_raw_str.parse().expect("parse read handle");
+        let write_addr: usize = write_raw_str.parse().expect("parse write handle");
+        let mut reader = owned_file_from_handle_addr(read_addr);
+        let mut writer = owned_file_from_handle_addr(write_addr);
+
+        let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_child_probes(&mut reader)
+        })) {
+            Ok(Ok(report)) => ChildProbeResponse::Report(report),
+            Ok(Err(err)) => ChildProbeResponse::ProbeError(err),
+            Err(panic_payload) => {
+                let panic_msg = panic_payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "non-string panic payload".to_owned());
+                ChildProbeResponse::ProbeError(format!("child probe panicked: {panic_msg}"))
+            }
+        };
+
+        let json_bytes = serde_json::to_vec(&response).expect("serialize probe response");
         write_frame_to_writer(&mut writer, &IpcFrame::new(0, json_bytes), 65_536)
-            .expect("write probe report frame");
-        writer.flush().expect("flush probe report frame");
+            .expect("write probe response frame");
+        writer.flush().expect("flush probe response frame");
+    }
+
+    fn format_exit_status_hex(
+        exit: &Result<veil_sandbox::SandboxExitStatus, SandboxError>,
+    ) -> String {
+        exit.as_ref()
+            .ok()
+            .and_then(|status| status.code)
+            .map_or_else(
+                || "None".to_owned(),
+                |code| format!("{code} (0x{:08X})", u32::from_ne_bytes(code.to_ne_bytes())),
+            )
     }
 
     #[test]
@@ -1572,12 +1739,42 @@ mod windows_live_tests {
         shm.with_lock(|region| region.write_at(0, b"PLAINTEXT_SENTINEL"))
             .expect("write sentinel");
 
-        proc.channel()
+        if let Err(err) = proc
+            .channel()
             .send_frame(&IpcFrame::new(0, b"START_PROBES".to_vec()))
-            .expect("send START_PROBES");
-        let reply = proc.channel().recv_frame().expect("recv probe report");
-        let report: ChildProbeReport =
-            serde_json::from_slice(reply.payload()).expect("deserialize probe report");
+        {
+            let exit = proc.terminate_and_reap();
+            let exit_hex = format_exit_status_hex(&exit);
+            panic!("send START_PROBES failed: {err}; child exit={exit:?} (code={exit_hex})");
+        }
+
+        let reply = match proc.channel().recv_frame() {
+            Ok(frame) => frame,
+            Err(err) => {
+                let exit = proc.terminate_and_reap();
+                let exit_hex = format_exit_status_hex(&exit);
+                panic!("recv probe report failed: {err}; child exit={exit:?} (code={exit_hex})");
+            }
+        };
+        let response: ChildProbeResponse =
+            serde_json::from_slice(reply.payload()).unwrap_or_else(|err| {
+                let raw = String::from_utf8_lossy(reply.payload());
+                let exit = proc.terminate_and_reap();
+                let exit_hex = format_exit_status_hex(&exit);
+                panic!(
+                    "deserialize probe response failed: {err}; raw={raw:?}; child exit={exit:?} (code={exit_hex})"
+                );
+            });
+        let report = match response {
+            ChildProbeResponse::Report(report) => report,
+            ChildProbeResponse::ProbeError(err) => {
+                let exit = proc.terminate_and_reap();
+                let exit_hex = format_exit_status_hex(&exit);
+                panic!(
+                    "AppContainer child probe reported error: {err}; child exit={exit:?} (code={exit_hex})"
+                );
+            }
+        };
 
         assert!(report.is_appcontainer, "child must run inside AppContainer");
         assert_eq!(report.capability_count, 0, "child must have 0 capabilities");

@@ -385,20 +385,23 @@ fn seed_appcontainer_baseline_env(env_entries: &mut Vec<(String, String)>, windo
     }
 }
 
-/// Parses the leading `GroupCount: u32` field from a 4-byte aligned `GetTokenInformation`
+/// Parses the leading `GroupCount: u32` field from a pointer-aligned `GetTokenInformation`
 /// (`TokenCapabilities`) buffer.
 ///
 /// On Windows, zero-capability `AppContainer` tokens return only `FIELD_OFFSET(TOKEN_GROUPS, Groups)`
 /// (4–8 bytes), which is smaller than `size_of::<TOKEN_GROUPS>()` (24 bytes on x64). Reading only
 /// the leading `u32` safely handles zero-capability tokens without over-reading `Groups[0]`.
 #[cfg(any(target_os = "windows", test))]
-fn parse_token_groups_count(buf: &[u32], byte_len: usize) -> Result<usize, SandboxError> {
+fn parse_token_groups_count(buf: &[usize], byte_len: usize) -> Result<usize, SandboxError> {
     if byte_len < core::mem::size_of::<u32>() || buf.is_empty() {
         return Err(SandboxError::SpawnFailed(
             "TokenCapabilities buffer smaller than TOKEN_GROUPS.GroupCount (4 bytes)".to_owned(),
         ));
     }
-    usize::try_from(buf[0])
+    let word_bytes = buf[0].to_ne_bytes();
+    let group_count =
+        u32::from_ne_bytes([word_bytes[0], word_bytes[1], word_bytes[2], word_bytes[3]]);
+    usize::try_from(group_count)
         .map_err(|_| SandboxError::SpawnFailed("TokenCapabilities GroupCount overflow".to_owned()))
 }
 
@@ -663,15 +666,15 @@ mod win32_appcontainer {
 
     const _: () = assert!(core::mem::offset_of!(STARTUPINFOEXW, StartupInfo) == 0);
     const _: () = assert!(core::mem::offset_of!(TOKEN_GROUPS, GroupCount) == 0);
+    const _: () = assert!(core::mem::align_of::<usize>() >= core::mem::align_of::<TOKEN_GROUPS>());
 
     /// Owned Win32 `PSID` allocated by `userenv.dll` and freed strictly via `FreeSid`.
     struct OwnedAppContainerSid {
         raw: PSID,
     }
 
-    // SAFETY: A Windows SID allocated by `CreateAppContainerProfile` or
-    // `DeriveAppContainerSidFromAppContainerName` is an immutable heap allocation
-    // that may be passed across threads and freed via `FreeSid` on any thread.
+    // SAFETY: A Windows SID allocated by `CreateAppContainerProfile` is an immutable heap
+    // allocation that may be passed across threads and freed via `FreeSid` on any thread.
     #[allow(unsafe_code)]
     unsafe impl Send for OwnedAppContainerSid {}
 
@@ -689,8 +692,8 @@ mod win32_appcontainer {
             if !self.raw.is_null() {
                 let sid = self.raw;
                 self.raw = ptr::null_mut();
-                // SAFETY: `sid` was allocated by `CreateAppContainerProfile` or
-                // `DeriveAppContainerSidFromAppContainerName` and has not been freed yet.
+                // SAFETY: `sid` was allocated by `CreateAppContainerProfile` and has not been
+                // freed yet.
                 let _ = unsafe { FreeSid(sid) };
             }
         }
@@ -1960,7 +1963,7 @@ mod win32_appcontainer {
     fn os_query_token_u32_buffer(
         token: HANDLE,
         info_class: i32,
-    ) -> Result<(Vec<u32>, usize), SandboxError> {
+    ) -> Result<(Vec<usize>, usize), SandboxError> {
         let mut needed: u32 = 0;
         // SAFETY: Querying required buffer size with a null buffer and length 0 is documented by Win32.
         let _ =
@@ -1978,10 +1981,11 @@ mod win32_appcontainer {
         }
 
         let needed_usize = usize::try_from(needed).unwrap_or(0);
-        let words = needed_usize.div_ceil(size_of::<u32>()).max(1);
-        let mut buffer = vec![0u32; words];
+        let words = needed_usize.div_ceil(size_of::<usize>()).max(1);
+        let mut buffer = vec![0usize; words];
         let mut actual: u32 = 0;
-        // SAFETY: `buffer` is 4-byte aligned with capacity >= `needed` bytes.
+        // SAFETY: `buffer` is pointer-aligned (`align_of::<usize>() >= align_of::<TOKEN_GROUPS>()`)
+        // with capacity >= `needed` bytes.
         let ok = unsafe {
             GetTokenInformation(
                 token,
@@ -2056,22 +2060,29 @@ mod tests {
 
     #[test]
     fn parse_token_groups_count_handles_zero_capability_short_buffers() {
+        fn word_with_leading_u32(val: u32) -> usize {
+            let mut bytes = [0u8; core::mem::size_of::<usize>()];
+            bytes[..4].copy_from_slice(&val.to_ne_bytes());
+            usize::from_ne_bytes(bytes)
+        }
+
         // Zero-capability AppContainer tokens return 4 bytes (x86) or 8 bytes (x64)
         // (`FIELD_OFFSET(TOKEN_GROUPS, Groups)`), both smaller than `size_of::<TOKEN_GROUPS>()`.
         assert_eq!(
-            parse_token_groups_count(&[0u32], 4).expect("4B zero caps"),
+            parse_token_groups_count(&[word_with_leading_u32(0)], 4).expect("4B zero caps"),
             0
         );
         assert_eq!(
-            parse_token_groups_count(&[0u32, 0u32], 8).expect("8B zero caps"),
+            parse_token_groups_count(&[word_with_leading_u32(0), 0usize], 8).expect("8B zero caps"),
             0
         );
         assert_eq!(
-            parse_token_groups_count(&[3u32, 0u32], 8).expect("non-zero caps"),
+            parse_token_groups_count(&[word_with_leading_u32(3), 0usize], 8)
+                .expect("non-zero caps"),
             3
         );
         assert!(parse_token_groups_count(&[], 0).is_err());
-        assert!(parse_token_groups_count(&[0u32], 3).is_err());
+        assert!(parse_token_groups_count(&[word_with_leading_u32(0)], 3).is_err());
     }
 
     #[test]
