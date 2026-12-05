@@ -405,6 +405,41 @@ fn cgroups_required_mode_fails_closed_on_missing_or_unwritable_parent() {
 }
 
 #[test]
+fn cgroups_required_mode_fails_closed_on_writable_non_cgroup2fs_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Seed fake controller files to confirm `statfs` `CGROUP2_SUPER_MAGIC` enforcement.
+    fs::write(dir.path().join("cgroup.controllers"), "memory cpu pids\n").expect("write");
+    fs::write(
+        dir.path().join("cgroup.subtree_control"),
+        "memory cpu pids\n",
+    )
+    .expect("write");
+
+    let cfg = LinuxNamespaceConfig::hardened_default()
+        .with_cgroup_mode(CgroupEnforcementMode::Required)
+        .with_cgroup_parent(Some(dir.path().to_path_buf()));
+    let exec = LinuxNamespaceSandboxExecutor::new(cfg);
+    let registry = PurgeRegistry::new();
+    let policy = SandboxPolicy::hardened_default();
+    let spec = SandboxSpawnSpec::new("/bin/sh", "cgroup-required-non-cgroup2fs");
+
+    let err = exec
+        .spawn(spec, &policy, &registry)
+        .expect_err("Required cgroup mode must reject writable non-cgroup2fs directory");
+
+    #[cfg(target_os = "linux")]
+    assert!(
+        matches!(err, SandboxError::SpawnFailed(_)),
+        "expected SpawnFailed on Linux for non-cgroup2fs dir, got {err:?}"
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        matches!(err, SandboxError::UnsupportedPlatform(_)),
+        "expected UnsupportedPlatform on non-Linux, got {err:?}"
+    );
+}
+
+#[test]
 fn mac_profiles_shipped_validate_and_reject_tampering() {
     validate_apparmor_profile(APPARMOR_VEIL_WORKER_PROFILE)
         .expect("shipped AppArmor profile validates");
@@ -516,7 +551,7 @@ mod linux_kernel_tests {
     };
     use veil_sandbox::linux::seccomp::{
         LINUX_EPERM, SeccompArch, SeccompDefaultAction, SeccompProfile, compile_seccomp_filter,
-        install_seccomp_filter,
+        install_seccomp_filter_raw,
     };
     use veil_sandbox::{
         IPC_FLAG_CONTROL, SandboxError, SandboxExecutor, SandboxPolicy, SandboxSpawnSpec,
@@ -633,7 +668,22 @@ if ! true > /usr/veil_usr_write_probe 2>/dev/null; then
   usr_ro="yes"
 fi
 
-emit_frame "pid=$$;proc_pids=$pids;home_exists=$home_exists;routes=$routes;net_devs=$devs;root_ro=$root_ro;usr_ro=$usr_ro"
+cap_eff="missing"
+cap_prm="missing"
+cap_inh="missing"
+cap_bnd="missing"
+cap_amb="missing"
+while IFS= read -r line; do
+  case "$line" in
+    CapEff:*) cap_eff=${{line#CapEff:}} ;;
+    CapPrm:*) cap_prm=${{line#CapPrm:}} ;;
+    CapInh:*) cap_inh=${{line#CapInh:}} ;;
+    CapBnd:*) cap_bnd=${{line#CapBnd:}} ;;
+    CapAmb:*) cap_amb=${{line#CapAmb:}} ;;
+  esac
+done < /proc/self/status
+
+emit_frame "pid=$$;proc_pids=$pids;home_exists=$home_exists;routes=$routes;net_devs=$devs;root_ro=$root_ro;usr_ro=$usr_ro;cap_eff=$cap_eff;cap_prm=$cap_prm;cap_inh=$cap_inh;cap_bnd=$cap_bnd;cap_amb=$cap_amb"
 "#
         );
 
@@ -691,6 +741,28 @@ emit_frame "pid=$$;proc_pids=$pids;home_exists=$home_exists;routes=$routes;net_d
         assert_eq!(kv.get("root_ro").map(String::as_str), Some("yes"));
         assert_eq!(kv.get("usr_ro").map(String::as_str), Some("yes"));
 
+        // 5. ALL user-namespace capabilities must be dropped to zero across `execve`.
+        assert_eq!(
+            kv.get("cap_eff").map(String::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            kv.get("cap_prm").map(String::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            kv.get("cap_inh").map(String::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            kv.get("cap_bnd").map(String::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            kv.get("cap_amb").map(String::as_str),
+            Some("0000000000000000")
+        );
+
         let exit_status = proc.terminate_and_reap().expect("reap worker");
         assert!(exit_status.reaped);
     }
@@ -720,10 +792,20 @@ emit_frame "pid=$$;proc_pids=$pids;home_exists=$home_exists;routes=$routes;net_d
             r#"{POSIX_EMIT_VSPC_FRAME_FN}
 seccomp_mode="missing"
 nnp_mode="missing"
+cap_eff="missing"
+cap_prm="missing"
+cap_inh="missing"
+cap_bnd="missing"
+cap_amb="missing"
 while IFS= read -r line; do
   case "$line" in
     Seccomp:*) seccomp_mode=${{line#Seccomp:}} ;;
     NoNewPrivs:*) nnp_mode=${{line#NoNewPrivs:}} ;;
+    CapEff:*) cap_eff=${{line#CapEff:}} ;;
+    CapPrm:*) cap_prm=${{line#CapPrm:}} ;;
+    CapInh:*) cap_inh=${{line#CapInh:}} ;;
+    CapBnd:*) cap_bnd=${{line#CapBnd:}} ;;
+    CapAmb:*) cap_amb=${{line#CapAmb:}} ;;
   esac
 done < /proc/self/status
 
@@ -740,7 +822,7 @@ if [ -d /home ]; then
   home_exists="yes"
 fi
 
-emit_frame "pid=$$;seccomp=$seccomp_mode;nnp=$nnp_mode;ro=$ro_content;tmp_write_blocked=$tmp_write_blocked;home_exists=$home_exists"
+emit_frame "pid=$$;seccomp=$seccomp_mode;nnp=$nnp_mode;ro=$ro_content;tmp_write_blocked=$tmp_write_blocked;home_exists=$home_exists;cap_eff=$cap_eff;cap_prm=$cap_prm;cap_inh=$cap_inh;cap_bnd=$cap_bnd;cap_amb=$cap_amb"
 "#
         );
 
@@ -770,9 +852,192 @@ emit_frame "pid=$$;seccomp=$seccomp_mode;nnp=$nnp_mode;ro=$ro_content;tmp_write_
         // `openat(O_WRONLY|O_CREAT|O_TRUNC)` with EPERM!
         assert_eq!(kv.get("tmp_write_blocked").map(String::as_str), Some("yes"));
         assert_eq!(kv.get("home_exists").map(String::as_str), Some("no"));
+        assert_eq!(
+            kv.get("cap_eff").map(String::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            kv.get("cap_prm").map(String::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            kv.get("cap_inh").map(String::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            kv.get("cap_bnd").map(String::as_str),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            kv.get("cap_amb").map(String::as_str),
+            Some("0000000000000000")
+        );
 
         let exit_status = proc.terminate_and_reap().expect("reap worker");
         assert!(exit_status.reaped);
+    }
+
+    #[test]
+    fn linux_namespace_executor_closes_non_cloexec_parent_fds_across_execve() {
+        struct RawFdGuard(c_int);
+        impl Drop for RawFdGuard {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    let _ = test_close(self.0);
+                }
+            }
+        }
+
+        let caps = probe_linux_namespace_capabilities();
+        if !caps.supported {
+            eprintln!(
+                "SKIPPED live FD-leak test on restricted runner: {}",
+                caps.detail
+            );
+            return;
+        }
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let host_file = temp_dir.path().join("host_secret.txt");
+        let dir_secret = temp_dir.path().join("dir_secret.txt");
+        fs::write(&host_file, "TOP-SECRET-HOST-FILE\n").expect("write host_file");
+        fs::write(&dir_secret, "TOP-SECRET-HOST-DIR\n").expect("write dir_secret");
+
+        let file_cstr = CString::new(host_file.to_string_lossy().as_bytes()).unwrap();
+        let dir_cstr = CString::new(temp_dir.path().to_string_lossy().as_bytes()).unwrap();
+
+        // Intentionally open BOTH host file and host directory WITHOUT `O_CLOEXEC`.
+        let file_fd = test_open_no_cloexec(&file_cstr, libc::O_RDONLY);
+        assert!(file_fd >= 3, "expected host file fd >= 3, got {file_fd}");
+        let file_guard = RawFdGuard(file_fd);
+
+        let dir_fd = test_open_no_cloexec(&dir_cstr, libc::O_RDONLY | libc::O_DIRECTORY);
+        assert!(dir_fd >= 3, "expected host dir fd >= 3, got {dir_fd}");
+        let dir_guard = RawFdGuard(dir_fd);
+
+        let executor =
+            LinuxNamespaceSandboxExecutor::default().with_io_timeout(Duration::from_secs(5));
+        let registry = PurgeRegistry::new();
+        let policy = SandboxPolicy::hardened_default();
+
+        let script = format!(
+            r#"{POSIX_EMIT_VSPC_FRAME_FN}
+file_fd_exists="no"
+if [ -e "/proc/self/fd/{file_fd}" ]; then
+  file_fd_exists="yes"
+fi
+
+dir_fd_exists="no"
+if [ -e "/proc/self/fd/{dir_fd}" ]; then
+  dir_fd_exists="yes"
+fi
+
+file_read="blocked"
+if IFS= read -r _line < "/proc/self/fd/{file_fd}" 2>/dev/null; then
+  file_read="leaked:$_line"
+fi
+
+dir_read="blocked"
+if IFS= read -r _line < "/proc/self/fd/{dir_fd}/dir_secret.txt" 2>/dev/null; then
+  dir_read="leaked:$_line"
+fi
+
+emit_frame "file_fd_exists=$file_fd_exists;dir_fd_exists=$dir_fd_exists;file_read=$file_read;dir_read=$dir_read"
+"#
+        );
+
+        let spec =
+            SandboxSpawnSpec::new("/bin/sh", "linux-ns-fd-leak-probe").with_args(["-c", &script]);
+        let mut proc = executor
+            .spawn(spec, &policy, &registry)
+            .expect("spawn worker with non-CLOEXEC parent FDs open");
+
+        // Close parent FDs immediately after spawn.
+        drop(dir_guard);
+        drop(file_guard);
+
+        let frame = proc
+            .channel()
+            .recv_frame()
+            .expect("must receive VSPC FD audit frame");
+        let payload = String::from_utf8(frame.payload().to_vec()).expect("valid utf8");
+        let kv = parse_kv_payload(&payload);
+        eprintln!("linux_namespace_fd_leak_probe payload: {payload}");
+
+        assert_eq!(kv.get("file_fd_exists").map(String::as_str), Some("no"));
+        assert_eq!(kv.get("dir_fd_exists").map(String::as_str), Some("no"));
+        assert_eq!(kv.get("file_read").map(String::as_str), Some("blocked"));
+        assert_eq!(kv.get("dir_read").map(String::as_str), Some("blocked"));
+
+        let exit_status = proc.terminate_and_reap().expect("reap worker");
+        assert!(exit_status.reaped);
+    }
+
+    #[test]
+    fn linux_namespace_executor_rejects_symlink_escape_special_files_and_reserved_readonly_mounts()
+    {
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sym_root = temp_dir.path().join("sym_to_root");
+        let sym_proc = temp_dir.path().join("sym_to_proc");
+        let sym_home = temp_dir.path().join("sym_to_home");
+        symlink("/", &sym_root).expect("symlink /");
+        symlink("/proc", &sym_proc).expect("symlink /proc");
+        symlink("/home", &sym_home).expect("symlink /home");
+
+        let fifo_path = temp_dir.path().join("host_fifo");
+        let fifo_cstr = CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(test_mkfifo(&fifo_cstr, 0o600), 0, "mkfifo must succeed");
+
+        let dup_file = temp_dir.path().join("dup_fixture.txt");
+        fs::write(&dup_file, "ok\n").expect("write dup_fixture");
+        let dup_file_dot = temp_dir.path().join(".").join("dup_fixture.txt");
+
+        let executor = LinuxNamespaceSandboxExecutor::default();
+        let registry = PurgeRegistry::new();
+
+        let forbidden_single_mounts: Vec<(&str, PathBuf)> = vec![
+            ("symlink_to_root", sym_root),
+            ("symlink_to_proc", sym_proc),
+            ("symlink_to_home", sym_home),
+            ("fifo_special_file", fifo_path),
+            ("exact_tmp_with_tmpfs", PathBuf::from("/tmp")),
+            ("veil_worker_subpath", PathBuf::from("/veil-worker/sub")),
+            ("dev_null", PathBuf::from("/dev/null")),
+            ("usr_bin_env", PathBuf::from("/usr/bin/env")),
+        ];
+
+        for (label, mount) in forbidden_single_mounts {
+            let mut policy = SandboxPolicy::hardened_default();
+            policy.readonly_mounts.push(mount);
+            let spec = SandboxSpawnSpec::new("/bin/sh", format!("reject-{label}"));
+            let err = executor
+                .spawn(spec, &policy, &registry)
+                .expect_err(&format!("readonly_mount `{label}` must be rejected"));
+            assert!(
+                matches!(err, SandboxError::InvalidPolicy(_)),
+                "expected InvalidPolicy for `{label}`, got {err:?}"
+            );
+        }
+
+        // Duplicate mount targets (exact and lexically-equivalent `/./`).
+        for (label, mounts) in [
+            ("exact_duplicate", vec![dup_file.clone(), dup_file.clone()]),
+            ("lexical_duplicate", vec![dup_file, dup_file_dot]),
+        ] {
+            let mut policy = SandboxPolicy::hardened_default();
+            policy.readonly_mounts.extend(mounts);
+            let spec = SandboxSpawnSpec::new("/bin/sh", format!("reject-{label}"));
+            let err = executor
+                .spawn(spec, &policy, &registry)
+                .expect_err(&format!("duplicate mount `{label}` must be rejected"));
+            assert!(
+                matches!(err, SandboxError::InvalidPolicy(_)),
+                "expected InvalidPolicy for `{label}`, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -858,7 +1123,7 @@ IFS= read -r _wait_forever
         assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
 
         if pid == 0 {
-            if install_seccomp_filter(&filter).is_err() {
+            if install_seccomp_filter_raw(&filter).is_err() {
                 test_exit(10);
             }
 
@@ -946,7 +1211,7 @@ IFS= read -r _wait_forever
         let pid_sock = test_fork();
         assert!(pid_sock >= 0);
         if pid_sock == 0 {
-            if install_seccomp_filter(&filter).is_err() {
+            if install_seccomp_filter_raw(&filter).is_err() {
                 test_exit(10);
             }
             let _ = test_socket_inet();
@@ -967,7 +1232,7 @@ IFS= read -r _wait_forever
         let pid_open = test_fork();
         assert!(pid_open >= 0);
         if pid_open == 0 {
-            if install_seccomp_filter(&filter).is_err() {
+            if install_seccomp_filter_raw(&filter).is_err() {
                 test_exit(10);
             }
             let _ = test_openat_with_errno(
@@ -1056,6 +1321,21 @@ IFS= read -r _wait_forever
         let rc = test_openat(path, flags, mode);
         let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
         (rc, err)
+    }
+
+    #[allow(unsafe_code)]
+    fn test_open_no_cloexec(path: &CString, flags: c_int) -> c_int {
+        let ptr = path.as_ptr();
+        // SAFETY: `ptr` is a valid NUL-terminated C string; intentionally omits `O_CLOEXEC`
+        // to test FD sanitization across `execve`.
+        unsafe { libc::open(ptr, flags) }
+    }
+
+    #[allow(unsafe_code)]
+    fn test_mkfifo(path: &CString, mode: libc::mode_t) -> c_int {
+        let ptr = path.as_ptr();
+        // SAFETY: `ptr` is a valid NUL-terminated C string.
+        unsafe { libc::mkfifo(ptr, mode) }
     }
 
     #[allow(unsafe_code)]
