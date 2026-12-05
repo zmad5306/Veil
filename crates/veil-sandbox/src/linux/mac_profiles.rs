@@ -217,7 +217,7 @@ fn validate_apparmor_top_level_include(
             "AppArmor profile line {line_no} forbids quoted or non-standard include `{normalized}`"
         )));
     };
-    let allowed_prefix = inner.starts_with("tunables/") || inner.starts_with("abstractions/");
+    let allowed_prefix = inner.starts_with("tunables/");
     let valid_segments = inner.split('/').all(|seg| {
         !seg.is_empty()
             && seg != "."
@@ -285,6 +285,7 @@ fn validate_apparmor_attachment_token(tok: &str, line_no: usize) -> Result<(), S
         if inner.is_empty()
             || !inner.starts_with('/')
             || inner.contains('"')
+            || inner.contains('\\')
             || inner.contains('{')
             || inner.contains('}')
         {
@@ -446,6 +447,11 @@ fn verify_apparmor_rule_line_no_nested_blocks(
     let mut chars = line.chars().peekable();
 
     while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "AppArmor profile line {line_no} contains forbidden backslash escape `{line}`"
+            )));
+        }
         if ch == '"' {
             let next_char = chars.peek().copied();
             if in_quotes {
@@ -942,9 +948,14 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
         ));
     }
 
-    // 1. Strip `#` comments across the entire `.te` input first.
+    // 1. Strip `#` comments across the entire `.te` input first and reject any m4 quotes.
     let comment_free = strip_selinux_comments_all(te_source);
-    // 2. Strip `require { ... }` blocks by balanced brace span without dropping trailing text after `}`.
+    if comment_free.contains('`') || comment_free.contains('\'') {
+        return Err(SandboxError::InvalidPolicy(
+            "SELinux .te policy forbids m4 quote characters (` or ')".to_owned(),
+        ));
+    }
+    // 2. Validate and strip `require { ... }` blocks by balanced brace span without dropping trailing text after `}`.
     let without_require = strip_selinux_require_blocks(&comment_free)?;
     // 3. Parse remaining `.te` source into complete multi-line `;`-terminated statements and `m4` macros.
     let statements = parse_selinux_statements(&without_require)?;
@@ -996,21 +1007,37 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
             )));
         }
 
-        if first_ident == "type" && lower.contains("veil_worker_t") && stmt != "type veil_worker_t;"
+        // Forbid m4 metacharacters and standalone GNU m4 builtin keywords in all `;`-terminated statements.
+        if stmt.contains('(')
+            || stmt.contains(')')
+            || stmt.contains('`')
+            || stmt.contains('\'')
+            || contains_m4_builtin_word(stmt)
         {
             return Err(SandboxError::InvalidPolicy(format!(
-                "SELinux .te must declare `type veil_worker_t;` without inline attributes or aliases: `{stmt}`"
+                "SELinux .te statement contains forbidden m4 syntax or builtin `{stmt}`"
             )));
         }
-        if stmt == "type veil_worker_t;" {
-            has_worker_type = true;
+
+        if first_ident == "type" {
+            validate_selinux_type_stmt(stmt)?;
+            if stmt == "type veil_worker_t;" {
+                has_worker_type = true;
+            }
+            if stmt == "type veil_worker_exec_t;" {
+                has_exec_type = true;
+            }
+            continue;
         }
-        if stmt == "type veil_worker_exec_t;" {
-            has_exec_type = true;
+
+        if first_ident == "role" {
+            validate_selinux_role_stmt(stmt)?;
+            continue;
         }
 
         if first_ident == "type_transition" {
             validate_selinux_type_transition(stmt)?;
+            continue;
         }
 
         if matches!(
@@ -1083,6 +1110,56 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
     Ok(())
 }
 
+const M4_BUILTIN_KEYWORDS: &[&str] = &[
+    "dnl",
+    "define",
+    "undefine",
+    "divert",
+    "undivert",
+    "divnum",
+    "m4wrap",
+    "m4exit",
+    "include",
+    "sinclude",
+    "changequote",
+    "changecom",
+    "changeword",
+    "ifelse",
+    "ifdef",
+    "syscmd",
+    "esyscmd",
+    "sysval",
+    "eval",
+    "translit",
+    "patsubst",
+    "regexp",
+    "indir",
+    "builtin",
+    "pushdef",
+    "popdef",
+    "defn",
+    "shift",
+    "dumpdef",
+    "traceon",
+    "traceoff",
+    "debugmode",
+    "debugfile",
+    "errprint",
+    "maketemp",
+    "mkstemp",
+];
+
+fn is_m4_builtin_keyword(s: &str) -> bool {
+    M4_BUILTIN_KEYWORDS
+        .iter()
+        .any(|kw| s.eq_ignore_ascii_case(kw))
+}
+
+fn contains_m4_builtin_word(s: &str) -> bool {
+    s.split(|c: char| !is_selinux_ident_char(c))
+        .any(|tok| !tok.is_empty() && is_m4_builtin_keyword(tok))
+}
+
 fn is_strict_selinux_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
@@ -1090,6 +1167,7 @@ fn is_strict_selinux_ident(s: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !is_m4_builtin_keyword(s)
 }
 
 fn is_selinux_dotted_version(s: &str) -> bool {
@@ -1153,6 +1231,115 @@ fn validate_selinux_macro_call(stmt: &str, macro_name: &str) -> Result<bool, San
     }
 }
 
+fn validate_selinux_type_stmt(stmt: &str) -> Result<(), SandboxError> {
+    let Some(body) = stmt.trim().strip_suffix(';').map(str::trim) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed type statement `{stmt}`"
+        )));
+    };
+    let Some(ws_idx) = body.find(char::is_whitespace) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed type statement `{stmt}`"
+        )));
+    };
+    let kw = &body[..ws_idx];
+    if !kw.eq_ignore_ascii_case("type") {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed type statement `{stmt}`"
+        )));
+    }
+    let rest = body[ws_idx..].trim();
+    if rest.is_empty() {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains empty type statement `{stmt}`"
+        )));
+    }
+
+    let mut idents = Vec::new();
+    for part in rest.split(',') {
+        let ident = part.trim();
+        if !is_strict_selinux_ident(ident) {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "SELinux .te contains invalid type identifier or trailing tokens `{ident}` in `{stmt}`"
+            )));
+        }
+        idents.push(ident);
+    }
+
+    if idents.contains(&"veil_worker_t") && (idents.len() != 1 || stmt != "type veil_worker_t;") {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te must declare `type veil_worker_t;` without inline attributes or aliases: `{stmt}`"
+        )));
+    }
+
+    if idents
+        .iter()
+        .any(|ident| ident.to_ascii_lowercase().starts_with("unconfined"))
+    {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te forbids `unconfined*` type or attribute in `{stmt}`"
+        )));
+    }
+
+    Ok(())
+}
+
+fn validate_selinux_role_stmt(stmt: &str) -> Result<(), SandboxError> {
+    let Some(body) = stmt.trim().strip_suffix(';').map(str::trim) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed role statement `{stmt}`"
+        )));
+    };
+    let Some(ws_idx) = body.find(char::is_whitespace) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed role statement `{stmt}`"
+        )));
+    };
+    if !body[..ws_idx].eq_ignore_ascii_case("role") {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed role statement `{stmt}`"
+        )));
+    }
+    let rest = body[ws_idx..].trim_start();
+    let Some(role_ws) = rest.find(char::is_whitespace) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed role statement `{stmt}`"
+        )));
+    };
+    let role_ident = &rest[..role_ws];
+    if !is_strict_selinux_ident(role_ident) {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains invalid role identifier `{role_ident}` in `{stmt}`"
+        )));
+    }
+    let after_role = rest[role_ws..].trim_start();
+    let Some(types_ws) = after_role.find(char::is_whitespace) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed role types clause `{stmt}`"
+        )));
+    };
+    if !after_role[..types_ws].eq_ignore_ascii_case("types") {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te role statement must use `role <ident> types <ident_or_set>;`: `{stmt}`"
+        )));
+    }
+    let Some((types_set, rem)) = take_selinux_token_set(&after_role[types_ws..], false) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains malformed role type set `{stmt}`"
+        )));
+    };
+    if !rem.trim().is_empty()
+        || types_set.negated
+        || types_set.wildcard
+        || !types_set.excluded.is_empty()
+    {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te contains invalid or trailing tokens in role statement `{stmt}`"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_selinux_type_transition(stmt: &str) -> Result<(), SandboxError> {
     let Some(body) = stmt.trim().strip_suffix(';').map(str::trim) else {
         return Err(SandboxError::InvalidPolicy(format!(
@@ -1185,18 +1372,16 @@ fn validate_selinux_type_transition(stmt: &str) -> Result<(), SandboxError> {
             "SELinux .te contains malformed type_transition class `{stmt}`"
         )));
     };
-    let rest = rest.trim_start();
-    let Some(default_type) = rest.split_whitespace().next() else {
-        return Err(SandboxError::InvalidPolicy(format!(
-            "SELinux .te contains malformed type_transition target type `{stmt}`"
-        )));
-    };
+    let default_type = rest.trim();
     if !is_strict_selinux_ident(default_type) {
         return Err(SandboxError::InvalidPolicy(format!(
-            "SELinux .te contains invalid type_transition target type `{default_type}` in `{stmt}`"
+            "SELinux .te contains invalid type_transition target type or trailing tokens `{default_type}` in `{stmt}`"
         )));
     }
-    let targets_process = classes.negated || classes.wildcard || classes.items.contains(&"process");
+    let targets_process = classes.negated
+        || classes.wildcard
+        || classes.items.contains(&"process")
+        || classes.items.contains(&"process2");
     if selinux_subject_matches_worker(&subjects)
         && targets_process
         && default_type != "veil_worker_t"
@@ -1206,6 +1391,16 @@ fn validate_selinux_type_transition(stmt: &str) -> Result<(), SandboxError> {
         )));
     }
     Ok(())
+}
+
+fn is_valid_selinux_fc_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && !path.contains("..")
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '+' | '-'))
+        && !contains_m4_builtin_word(path)
 }
 
 fn validate_selinux_fc(fc_source: &str) -> Result<(), SandboxError> {
@@ -1221,12 +1416,22 @@ fn validate_selinux_fc(fc_source: &str) -> Result<(), SandboxError> {
         if cleaned.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = cleaned.split_whitespace().collect();
-        // Enforce strict 3-field `--` + `veil_worker_exec_t` + `s0` format on EVERY non-empty `.fc`
-        // entry so regex overrides (e.g. `/usr/bin/veil-worke[r] -- ...unconfined_exec_t`) fail closed.
-        if fields.len() != 3 || fields[1] != "--" || !is_valid_veil_worker_fc_context(fields[2]) {
+        if cleaned.contains('`') || cleaned.contains('\'') {
             return Err(SandboxError::InvalidPolicy(format!(
-                "SELinux .fc line {} has invalid context or file type: `{cleaned}`",
+                "SELinux .fc line {} forbids m4 quote characters (` or '): `{cleaned}`",
+                line_idx + 1,
+            )));
+        }
+        let fields: Vec<&str> = cleaned.split_whitespace().collect();
+        // Enforce strict 3-field safe path + `--` + `veil_worker_exec_t` + `s0` format on EVERY
+        // non-empty `.fc` entry so regex or m4 overrides fail closed.
+        if fields.len() != 3
+            || !is_valid_selinux_fc_path(fields[0])
+            || fields[1] != "--"
+            || !is_valid_veil_worker_fc_context(fields[2])
+        {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "SELinux .fc line {} has invalid path, file type, or context: `{cleaned}`",
                 line_idx + 1,
             )));
         }
@@ -1321,6 +1526,139 @@ fn leading_selinux_ident(s: &str) -> &str {
     &s[..end]
 }
 
+fn validate_selinux_require_entry(entry: &str) -> Result<(), SandboxError> {
+    let Some(ws_idx) = entry.find(char::is_whitespace) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te `require` block contains malformed entry `{entry}`"
+        )));
+    };
+    let kw = &entry[..ws_idx];
+    let rest = entry[ws_idx..].trim();
+    if rest.is_empty() {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te `require` block contains empty declaration `{entry}`"
+        )));
+    }
+
+    match kw {
+        "type" => {
+            for part in rest.split(',') {
+                let ident = part.trim();
+                if !is_strict_selinux_ident(ident) {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "SELinux .te `require` block contains invalid type `{ident}` in `{entry}`"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        "role" | "attribute" | "bool" => {
+            if !is_strict_selinux_ident(rest) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SELinux .te `require` block contains invalid {kw} `{rest}` in `{entry}`"
+                )));
+            }
+            Ok(())
+        }
+        "class" => {
+            let Some(cls_ws) = rest.find(char::is_whitespace) else {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SELinux .te `require` block contains malformed class entry `{entry}`"
+                )));
+            };
+            let cls_ident = &rest[..cls_ws];
+            if !is_strict_selinux_ident(cls_ident) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SELinux .te `require` block contains invalid class `{cls_ident}` in `{entry}`"
+                )));
+            }
+            let perms_part = rest[cls_ws..].trim();
+            if let Some(inner_perms) = perms_part
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+            {
+                let perms: Vec<&str> = inner_perms.split_whitespace().collect();
+                if perms.is_empty() || !perms.iter().all(|p| is_strict_selinux_ident(p)) {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "SELinux .te `require` block contains invalid class permissions `{entry}`"
+                    )));
+                }
+            } else if !is_strict_selinux_ident(perms_part) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SELinux .te `require` block contains invalid class permission `{entry}`"
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(SandboxError::InvalidPolicy(format!(
+            "SELinux .te `require` block contains disallowed directive `{entry}`"
+        ))),
+    }
+}
+
+fn validate_selinux_require_block(inner: &str) -> Result<(), SandboxError> {
+    if inner.contains('(')
+        || inner.contains(')')
+        || inner.contains('`')
+        || inner.contains('\'')
+        || contains_m4_builtin_word(inner)
+    {
+        return Err(SandboxError::InvalidPolicy(
+            "SELinux .te `require` block forbids m4 syntax and builtins".to_owned(),
+        ));
+    }
+
+    let mut brace_depth: usize = 0;
+    let mut entry_start: usize = 0;
+    let mut entry_count: usize = 0;
+
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '{' => {
+                if brace_depth > 0 {
+                    return Err(SandboxError::InvalidPolicy(
+                        "SELinux .te `require` block contains nested braces".to_owned(),
+                    ));
+                }
+                brace_depth += 1;
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return Err(SandboxError::InvalidPolicy(
+                        "SELinux .te `require` block has unbalanced closing brace `}`".to_owned(),
+                    ));
+                }
+                brace_depth -= 1;
+            }
+            ';' => {
+                if brace_depth != 0 {
+                    return Err(SandboxError::InvalidPolicy(
+                        "SELinux .te `require` block contains `;` inside `{ ... }`".to_owned(),
+                    ));
+                }
+                let entry = normalize_whitespace(&inner[entry_start..idx]);
+                if entry.is_empty() {
+                    return Err(SandboxError::InvalidPolicy(
+                        "SELinux .te `require` block contains empty statement".to_owned(),
+                    ));
+                }
+                validate_selinux_require_entry(&entry)?;
+                entry_count += 1;
+                entry_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if brace_depth != 0 || !inner[entry_start..].trim().is_empty() || entry_count == 0 {
+        return Err(SandboxError::InvalidPolicy(
+            "SELinux .te `require` block has empty or unterminated content".to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn strip_selinux_require_blocks(input: &str) -> Result<String, SandboxError> {
     let mut out = String::with_capacity(input.len());
     let mut i: usize = 0;
@@ -1366,6 +1704,7 @@ fn strip_selinux_require_blocks(input: &str) -> Result<String, SandboxError> {
                                 .to_owned(),
                         ));
                     }
+                    validate_selinux_require_block(&input[(j + 1)..(k - 1)])?;
                     out.push(' ');
                     i = k;
                     prev_is_ident = false;
@@ -1453,8 +1792,8 @@ fn parse_selinux_statements(input: &str) -> Result<Vec<String>, SandboxError> {
         }
 
         // Standard `;`-terminated SELinux statement (possibly spanning multiple lines).
+        // Parentheses and m4 quotes are strictly forbidden inside `;`-terminated statements.
         let mut brace_depth: usize = 0;
-        let mut paren_depth: usize = 0;
         let mut k = start;
         let mut terminated = false;
         while k < input.len() {
@@ -1471,16 +1810,13 @@ fn parse_selinux_statements(input: &str) -> Result<Vec<String>, SandboxError> {
                     }
                     brace_depth -= 1;
                 }
-                '(' => paren_depth += 1,
-                ')' => {
-                    if paren_depth == 0 {
-                        return Err(SandboxError::InvalidPolicy(
-                            "unbalanced closing parenthesis `)` in SELinux .te module".to_owned(),
-                        ));
-                    }
-                    paren_depth -= 1;
+                '(' | ')' | '`' | '\'' => {
+                    return Err(SandboxError::InvalidPolicy(
+                        "SELinux .te `;`-terminated statement forbids parentheses and m4 quotes"
+                            .to_owned(),
+                    ));
                 }
-                ';' if brace_depth == 0 && paren_depth == 0 => {
+                ';' if brace_depth == 0 => {
                     statements.push(normalize_whitespace(&input[start..=k]));
                     i = k + 1;
                     terminated = true;
@@ -1530,7 +1866,7 @@ fn take_selinux_token_set(input: &str, stop_at_colon: bool) -> Option<(SelinuxTo
                 return None;
             }
             if next_is_excluded {
-                if tok.starts_with('-') {
+                if !is_strict_selinux_ident(tok) {
                     return None;
                 }
                 excluded.push(tok);
@@ -1538,15 +1874,17 @@ fn take_selinux_token_set(input: &str, stop_at_colon: bool) -> Option<(SelinuxTo
             } else if tok == "-" {
                 next_is_excluded = true;
             } else if let Some(excl) = tok.strip_prefix('-') {
-                if excl.is_empty() {
+                if !is_strict_selinux_ident(excl) {
                     return None;
                 }
                 excluded.push(excl);
-            } else {
-                if tok == "*" {
-                    wildcard = true;
-                }
+            } else if tok == "*" {
+                wildcard = true;
                 items.push(tok);
+            } else if is_strict_selinux_ident(tok) {
+                items.push(tok);
+            } else {
+                return None;
             }
         }
         if next_is_excluded || (items.is_empty() && excluded.is_empty()) {
@@ -1570,10 +1908,10 @@ fn take_selinux_token_set(input: &str, stop_at_colon: bool) -> Option<(SelinuxTo
         return None;
     }
     let tok = &rest[..end];
-    if tok.starts_with('-') {
+    let wildcard = tok == "*";
+    if !wildcard && !is_strict_selinux_ident(tok) {
         return None;
     }
-    let wildcard = tok == "*";
     Some((
         SelinuxTokenSet {
             negated,
@@ -1695,6 +2033,7 @@ fn validate_selinux_worker_allow_rule(
                     | "perf_event"
                     | "io_uring"
                     | "key"
+                    | "process2"
             )
     });
     let forbidden_home_target = rule
@@ -2841,6 +3180,192 @@ neverallow veil_worker_t file_type:file ~{ write create unlink };
             assert!(
                 validate_apparmor_profile(&mutated).is_err(),
                 "AppArmor Wave 3 include bypass `{label}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn selinux_validator_blocks_all_wave4_m4_and_process2_bypasses() {
+        // 1. Secondary GNU m4 smuggling inside `;`-terminated `.te` statements (`role`, `type`,
+        // `type_transition`, `dontaudit`, `allow`), standalone m4 builtins, and `process2` class.
+        for (label, snippet) in [
+            (
+                "role_ifelse_permissive",
+                "role system_r types veil_worker_t ifelse(1,1,; permissive veil_worker_t);",
+            ),
+            (
+                "role_m4wrap_permissive",
+                "role system_r types veil_worker_t m4wrap(permissive veil_worker_t;);",
+            ),
+            (
+                "role_trailing_ident",
+                "role system_r types veil_worker_t extra_ident;",
+            ),
+            (
+                "type_quote_split_ifelse",
+                r"type dummy_t ifelse(1,1,; permissive veil_worker_`'t);",
+            ),
+            (
+                "type_define_neverallow_dnl",
+                "type dummy_t define(neverallow, dnl);",
+            ),
+            ("type_trailing_ident", "type dummy_t extra_ident;"),
+            (
+                "type_unconfined_attr",
+                "type dummy_t, unconfined_domain_type;",
+            ),
+            (
+                "type_transition_trailing_ifelse",
+                "type_transition unconfined_t veil_worker_exec_t:process veil_worker_t ifelse(1,1,; permissive veil_worker_t);",
+            ),
+            (
+                "type_transition_trailing_ident",
+                "type_transition unconfined_t veil_worker_exec_t:process veil_worker_t extra_ident;",
+            ),
+            (
+                "dontaudit_braced_define",
+                "dontaudit veil_worker_t dummy_t:file { read define(x,y) };",
+            ),
+            (
+                "dontaudit_braced_m4wrap",
+                "dontaudit dummy_t { dummy_t m4wrap(permissive veil_worker_t;) }:file read;",
+            ),
+            (
+                "allow_non_worker_braced_define",
+                "allow unconfined_t { lib_t define(neverallow,dnl) }:file read;",
+            ),
+            (
+                "allow_standalone_dnl_token",
+                "allow unconfined_t dnl:file read;",
+            ),
+            (
+                "allow_process2_nnp_nosuid",
+                "allow veil_worker_t self:process2 { nnp_transition nosuid_transition };",
+            ),
+            (
+                "allow_process2_unconfined_nnp",
+                "allow veil_worker_t unconfined_t:process2 nnp_transition;",
+            ),
+        ] {
+            let injected = format!("{}\n{snippet}\n", normalize_lf(SELINUX_VEIL_WORKER_TE));
+            assert!(
+                validate_selinux_policy(&injected, SELINUX_VEIL_WORKER_FC).is_err(),
+                "SELinux Wave 4 bypass `{label}` must be rejected"
+            );
+        }
+
+        // 2. GNU m4 smuggling inside `require { ... }` blocks (divert, define, m4wrap, sinclude, quotes).
+        for (label, require_payload) in [
+            (
+                "require_divert_permissive",
+                "require { type domain; divert(1) permissive veil_worker_t; divert(0) }",
+            ),
+            (
+                "require_define_neverallow_dnl",
+                "require { type domain; define(`neverallow', `dnl') }",
+            ),
+            (
+                "require_define_domain_type_permissive",
+                "require { type domain; define(`domain_type', `permissive($1)') }",
+            ),
+            (
+                "require_m4wrap_permissive",
+                "require { type domain; m4wrap(permissive veil_worker_t;) }",
+            ),
+            (
+                "require_sinclude_passwd",
+                "require { type domain; sinclude(/etc/passwd) }",
+            ),
+            ("require_standalone_dnl_ident", "require { type dnl; }"),
+            (
+                "require_disallowed_allow_inside",
+                "require { allow veil_worker_t self:tcp_socket create; }",
+            ),
+        ] {
+            let mutated = replace_checked(
+                SELINUX_VEIL_WORKER_TE,
+                "    class netlink_socket { create };\n}",
+                &format!("    class netlink_socket {{ create }};\n}}\n{require_payload}"),
+            );
+            assert!(
+                validate_selinux_policy(&mutated, SELINUX_VEIL_WORKER_FC).is_err(),
+                "SELinux Wave 4 require-block bypass `{label}` must be rejected"
+            );
+        }
+
+        // 3. `.fc` `fields[0]` m4 injection and unsafe path/quote checks.
+        for (label, bad_fc_line) in [
+            (
+                "fc_define_exec_type_dnl",
+                "define(veil_worker_exec_t,unconfined_exec_t)dnl -- gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            ),
+            (
+                "fc_backtick_in_path",
+                "/usr/bin/`veil-worker' -- gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            ),
+            (
+                "fc_regex_bracket_path",
+                "/usr/bin/veil-worke[r] -- gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            ),
+            (
+                "fc_path_contains_dnl_segment",
+                "/usr/bin/dnl -- gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            ),
+        ] {
+            let mutated_fc = format!("{bad_fc_line}\n{}", normalize_lf(SELINUX_VEIL_WORKER_FC));
+            assert!(
+                validate_selinux_policy(SELINUX_VEIL_WORKER_TE, &mutated_fc).is_err(),
+                "SELinux Wave 4 .fc bypass `{label}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn apparmor_validator_blocks_all_wave4_defense_in_depth_bypasses() {
+        // 1. Top-level `<abstractions/...>` includes must be rejected (only `<tunables/...>` permitted).
+        for (label, bad_include) in [
+            (
+                "hash_include_abstractions_base",
+                "#include <abstractions/base>",
+            ),
+            (
+                "include_abstractions_user_write",
+                "include <abstractions/user-write>",
+            ),
+            (
+                "include_abstractions_nameservice",
+                "include <abstractions/nameservice>",
+            ),
+        ] {
+            let mutated = replace_checked(
+                APPARMOR_VEIL_WORKER_PROFILE,
+                "#include <tunables/global>",
+                &format!("#include <tunables/global>\n{bad_include}"),
+            );
+            assert!(
+                validate_apparmor_profile(&mutated).is_err(),
+                "AppArmor Wave 4 include bypass `{label}` must be rejected"
+            );
+        }
+
+        // 2. Backslash-escaped quotes (`\"`) and backslash escapes inside rule lines must be rejected.
+        for (label, bad_rule) in [
+            ("backslash_quote_in_deny", r#"deny "/tmp/a\"b" r,"#),
+            (
+                "backslash_quote_smuggle_network",
+                r#"deny "/foo\" " r, network inet, " r,"#,
+            ),
+            ("backslash_in_allow_path", r"/tmp/a\b r,"),
+        ] {
+            let mutated = replace_checked(
+                APPARMOR_VEIL_WORKER_PROFILE,
+                "/dev/null r,",
+                &format!("/dev/null r,\n  {bad_rule}"),
+            );
+            assert!(
+                validate_apparmor_profile(&mutated).is_err(),
+                "AppArmor Wave 4 backslash bypass `{label}` must be rejected"
             );
         }
     }
