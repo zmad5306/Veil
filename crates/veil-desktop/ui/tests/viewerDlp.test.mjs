@@ -1,0 +1,1585 @@
+/**
+ * Native Node 22 verification suite for View-Only PDF.js + Canvas/WebGL Renderer
+ * and DLP Lockdown / Instant Buffer Zeroization (#40, #41).
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
+
+import {
+  attachViewerDlpGuards,
+  clearCanvas2d,
+  clearWebGl2Canvas,
+  ViewerMemoryScrubber,
+  zeroizeBuffer,
+} from "../src/viewerDlp.ts";
+import { isSupportedViewOnlyDocument } from "../src/viewerIpc.ts";
+import {
+  ensureOfflinePdfWorkerConfigured,
+  OfflineStandardFontDataFactory,
+  registerPdfWorkerBufferObserver,
+  SecureViewerController,
+} from "../src/viewerPanel.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UI_ROOT = path.resolve(__dirname, "..");
+
+// Ensure the wrapped offline worker (tracking transferred fake-worker buffers)
+// is installed BEFORE any `pdfjsLib.getDocument()` call caches `PDFWorker._setupFakeWorkerGlobal`.
+ensureOfflinePdfWorkerConfigured();
+
+class MockEventTarget {
+  constructor() {
+    this.listeners = new Map();
+  }
+
+  addEventListener(type, fn, capture = false) {
+    const key = `${type}:${Boolean(capture)}`;
+    if (!this.listeners.has(key)) {
+      this.listeners.set(key, new Set());
+    }
+    this.listeners.get(key).add(fn);
+  }
+
+  removeEventListener(type, fn, capture = false) {
+    const key = `${type}:${Boolean(capture)}`;
+    this.listeners.get(key)?.delete(fn);
+  }
+
+  listenerCount(type, capture = true) {
+    return this.listeners.get(`${type}:${Boolean(capture)}`)?.size ?? 0;
+  }
+
+  dispatch(type, event, capture = true) {
+    const key = `${type}:${Boolean(capture)}`;
+    for (const fn of Array.from(this.listeners.get(key) ?? [])) {
+      fn(event);
+    }
+  }
+}
+
+class MockClassList {
+  constructor(initial = "") {
+    this._set = new Set(initial.split(/\s+/).filter(Boolean));
+  }
+
+  add(...names) {
+    for (const n of names) this._set.add(n);
+  }
+
+  remove(...names) {
+    for (const n of names) this._set.delete(n);
+  }
+
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this._set.has(name)) {
+        this._set.delete(name);
+        return false;
+      }
+      this._set.add(name);
+      return true;
+    }
+    if (force) {
+      this._set.add(name);
+      return true;
+    }
+    this._set.delete(name);
+    return false;
+  }
+
+  contains(name) {
+    return this._set.has(name);
+  }
+}
+
+class MockElement extends MockEventTarget {
+  constructor(tagName) {
+    super();
+    this.tagName = tagName.toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.attributes = new Map();
+    this.textContent = "";
+    this.value = "";
+    this.disabled = false;
+    this.scrollLeft = 0;
+    this.scrollTop = 0;
+    this.classList = new MockClassList();
+  }
+
+  get className() {
+    return Array.from(this.classList._set).join(" ");
+  }
+
+  set className(val) {
+    this.classList = new MockClassList(String(val ?? ""));
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+
+  getAttribute(name) {
+    return this.attributes.get(name) ?? null;
+  }
+
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  replaceChild(newChild, oldChild) {
+    const idx = this.children.indexOf(oldChild);
+    if (idx === -1) {
+      throw new Error("oldChild not found");
+    }
+    oldChild.parentNode = null;
+    newChild.parentNode = this;
+    this.children[idx] = newChild;
+    return oldChild;
+  }
+
+  replaceChildren(...nodes) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    for (const n of nodes) this.appendChild(n);
+  }
+
+  contains(target) {
+    if (target === this) return true;
+    for (const c of this.children) {
+      if (typeof c.contains === "function" && c.contains(target)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getBoundingClientRect() {
+    return { width: 800, height: 480, top: 0, left: 0, right: 800, bottom: 480 };
+  }
+
+  setPointerCapture() {}
+  releasePointerCapture() {}
+}
+
+/**
+ * HTML-Canvas-specification-compliant mock `<canvas>` element:
+ * - Once `"webgl2"` is acquired, `"2d"` ALWAYS returns `null` forever.
+ * - Once `WEBGL_lose_context.loseContext()` is called, the context is permanently
+ *   lost (`createShader()` returns `null`).
+ * - Supports injecting shader compile failure to verify WebGL2 -> Canvas2D fallback.
+ */
+class SpecCompliantMockCanvas extends MockElement {
+  constructor(options = {}) {
+    super("canvas");
+    this.width = 0;
+    this.height = 0;
+    this.boundContextType = null;
+    this.webglLost = false;
+    this.failShaderCompile = Boolean(options.failShaderCompile);
+    this.drawOps = [];
+    this.glCalls = [];
+    this._ctx2d = null;
+    this._ctxGl = null;
+  }
+
+  getContext(kind) {
+    if (kind === "2d") {
+      if (this.boundContextType && this.boundContextType !== "2d") {
+        // HTML Canvas spec: cannot acquire "2d" on a canvas bound to "webgl2".
+        return null;
+      }
+      this.boundContextType = "2d";
+      if (!this._ctx2d) {
+        const ops = this.drawOps;
+        this._ctx2d = {
+          canvas: this,
+          fillStyle: "#000",
+          strokeStyle: "#000",
+          font: "10px sans-serif",
+          lineWidth: 1,
+          lineCap: "butt",
+          lineJoin: "miter",
+          miterLimit: 10,
+          globalAlpha: 1,
+          globalCompositeOperation: "source-over",
+          save() {},
+          restore() {},
+          scale() {},
+          rotate() {},
+          translate() {},
+          transform() {},
+          setTransform() {},
+          resetTransform() {},
+          getTransform() {
+            return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+          },
+          beginPath() {
+            ops.push("beginPath");
+          },
+          closePath() {
+            ops.push("closePath");
+          },
+          moveTo() {
+            ops.push("moveTo");
+          },
+          lineTo() {
+            ops.push("lineTo");
+          },
+          bezierCurveTo() {
+            ops.push("bezierCurveTo");
+          },
+          quadraticCurveTo() {
+            ops.push("quadraticCurveTo");
+          },
+          rect() {
+            ops.push("rect");
+          },
+          clip() {},
+          fill() {
+            ops.push("fill");
+          },
+          stroke() {
+            ops.push("stroke");
+          },
+          fillRect() {
+            ops.push("fillRect");
+          },
+          strokeRect() {
+            ops.push("strokeRect");
+          },
+          clearRect() {
+            ops.push("clearRect");
+          },
+          fillText(text) {
+            ops.push(`fillText:${text}`);
+          },
+          strokeText(text) {
+            ops.push(`strokeText:${text}`);
+          },
+          measureText(text) {
+            return { width: String(text).length * 6 };
+          },
+          drawImage() {
+            ops.push("drawImage");
+          },
+          createImageData(w, h) {
+            return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+          },
+          putImageData() {
+            ops.push("putImageData");
+          },
+          getImageData(x, y, w, h) {
+            return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+          },
+          setLineDash() {},
+          getLineDash() {
+            return [];
+          },
+        };
+      }
+      return this._ctx2d;
+    }
+
+    if (kind === "webgl2") {
+      if (this.boundContextType && this.boundContextType !== "webgl2") {
+        return null;
+      }
+      this.boundContextType = "webgl2";
+      if (!this._ctxGl) {
+        const self = this;
+        const calls = this.glCalls;
+        this._ctxGl = {
+          VERTEX_SHADER: 0x8b31,
+          FRAGMENT_SHADER: 0x8b30,
+          COMPILE_STATUS: 0x8b81,
+          LINK_STATUS: 0x8b82,
+          ARRAY_BUFFER: 0x8892,
+          STATIC_DRAW: 0x88e4,
+          FLOAT: 0x1406,
+          TEXTURE_2D: 0x0de1,
+          TEXTURE0: 0x84c0,
+          TEXTURE_WRAP_S: 0x2802,
+          TEXTURE_WRAP_T: 0x2803,
+          TEXTURE_MIN_FILTER: 0x2801,
+          TEXTURE_MAG_FILTER: 0x2800,
+          CLAMP_TO_EDGE: 0x812f,
+          LINEAR: 0x2601,
+          RGBA: 0x1908,
+          UNSIGNED_BYTE: 0x1401,
+          FRAMEBUFFER: 0x8d40,
+          COLOR_BUFFER_BIT: 0x4000,
+          DEPTH_BUFFER_BIT: 0x0100,
+          TRIANGLES: 0x0004,
+          createShader() {
+            if (self.webglLost) return null;
+            return { kind: "shader" };
+          },
+          shaderSource() {},
+          compileShader() {},
+          getShaderParameter() {
+            return !self.webglLost && !self.failShaderCompile;
+          },
+          deleteShader() {
+            calls.push("deleteShader");
+          },
+          createProgram() {
+            return self.webglLost ? null : { kind: "program" };
+          },
+          attachShader() {},
+          linkProgram() {},
+          getProgramParameter() {
+            return !self.webglLost;
+          },
+          deleteProgram() {
+            calls.push("deleteProgram");
+          },
+          createVertexArray() {
+            return self.webglLost ? null : { kind: "vao" };
+          },
+          deleteVertexArray() {
+            calls.push("deleteVertexArray");
+          },
+          createBuffer() {
+            return self.webglLost ? null : { kind: "buffer" };
+          },
+          deleteBuffer() {
+            calls.push("deleteBuffer");
+          },
+          createTexture() {
+            return self.webglLost ? null : { kind: "texture" };
+          },
+          deleteTexture() {
+            calls.push("deleteTexture");
+          },
+          bindVertexArray() {},
+          getAttribLocation() {
+            return 0;
+          },
+          bindBuffer() {},
+          bufferData() {},
+          enableVertexAttribArray() {},
+          vertexAttribPointer() {},
+          bindTexture() {},
+          texParameteri() {},
+          texImage2D() {
+            calls.push("texImage2D");
+          },
+          getUniformLocation() {
+            return { kind: "uniform" };
+          },
+          bindFramebuffer() {},
+          viewport() {},
+          clearColor() {},
+          clear() {
+            calls.push("clear");
+          },
+          useProgram() {},
+          activeTexture() {},
+          uniform2f() {},
+          uniform1f() {},
+          drawArrays() {
+            calls.push("drawArrays");
+            self.drawOps.push("webgl:drawArrays");
+          },
+          getExtension(name) {
+            if (name === "WEBGL_lose_context") {
+              return {
+                loseContext() {
+                  self.webglLost = true;
+                  calls.push("loseContext");
+                },
+              };
+            }
+            return null;
+          },
+        };
+      }
+      return this._ctxGl;
+    }
+
+    return null;
+  }
+}
+
+function makeEvent(extra = {}) {
+  return {
+    defaultPrevented: false,
+    immediatePropagationStopped: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopImmediatePropagation() {
+      this.immediatePropagationStopped = true;
+    },
+    ...extra,
+  };
+}
+
+function makeDescriptor(overrides = {}) {
+  return {
+    document_session_id: "doc-session-1",
+    workspace_id: "ws-1",
+    resource_id: "res-1",
+    display_name: "secret.pdf",
+    virtual_path: "/Vault/secret.pdf",
+    mime_type: "application/pdf",
+    format: "pdf",
+    renderer_kind: "pdfjs_canvas",
+    byte_length: 256,
+    plaintext_sha256: "a".repeat(64),
+    access_mode: "view_only",
+    watermark_required: false,
+    dlp_policy: {
+      block_save: true,
+      block_print: true,
+      block_context_menu: true,
+      block_clipboard: true,
+      block_drag_drop: true,
+      block_selection: true,
+      devtools_disabled: true,
+      zeroize_on_close: true,
+      zero_disk_writes: true,
+    },
+    ...overrides,
+  };
+}
+
+/**
+ * Builds a valid multi-page PDF using Standard-14 `/BaseFont /Helvetica`
+ * containing arbitrary plaintext strings on pages 1 and 2.
+ */
+function buildHelveticaTwoPagePdf(page1Text, page2Text, commentSecret = "") {
+  const s1 = `BT /F1 18 Tf 72 720 Td (${page1Text}) Tj ET\n`;
+  const s2 = `BT /F1 18 Tf 72 720 Td (${page2Text}) Tj ET\n`;
+  const objects = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>\nendobj\n",
+    "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>\nendobj\n",
+    "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    `6 0 obj\n<< /Length ${s1.length} >>\nstream\n${s1}endstream\nendobj\n`,
+    `7 0 obj\n<< /Length ${s2.length} >>\nstream\n${s2}endstream\nendobj\n`,
+  ];
+
+  let out = `%PDF-1.4\n${commentSecret ? `% ${commentSecret}\n` : ""}`;
+  const offsets = [0];
+  for (const obj of objects) {
+    offsets.push(out.length);
+    out += obj;
+  }
+  const xrefOffset = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i += 1) {
+    out += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return new TextEncoder().encode(out);
+}
+
+function bufferContainsAscii(buf, needle) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const needleBytes = new TextEncoder().encode(needle);
+  if (needleBytes.length === 0 || bytes.length < needleBytes.length) {
+    return false;
+  }
+  outer: for (let i = 0; i <= bytes.length - needleBytes.length; i += 1) {
+    for (let j = 0; j < needleBytes.length; j += 1) {
+      if (bytes[i + j] !== needleBytes[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function installMockDomEnvironment(options = {}) {
+  const createdCanvases = [];
+  const createdStyleTags = [];
+  const mockDocument = new MockEventTarget();
+  mockDocument.createElement = (tag) => {
+    const lower = String(tag).toLowerCase();
+    if (lower === "style") {
+      createdStyleTags.push(tag);
+    }
+    if (lower === "canvas") {
+      const canvas = new SpecCompliantMockCanvas(
+        typeof options.canvasOptions === "function"
+          ? options.canvasOptions(createdCanvases.length)
+          : options.canvasOptions,
+      );
+      createdCanvases.push(canvas);
+      return canvas;
+    }
+    return new MockElement(lower);
+  };
+
+  const mockWindow = new MockEventTarget();
+  mockWindow.devicePixelRatio = 1;
+  mockWindow.print = () => {};
+  mockWindow.requestAnimationFrame = (cb) => setTimeout(() => cb(Date.now()), 0);
+  mockWindow.cancelAnimationFrame = (id) => clearTimeout(id);
+
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevCreateImageBitmap = globalThis.createImageBitmap;
+
+  globalThis.document = mockDocument;
+  globalThis.window = mockWindow;
+  globalThis.createImageBitmap = async () => ({
+    width: 128,
+    height: 96,
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  });
+
+  return {
+    mockDocument,
+    mockWindow,
+    createdCanvases,
+    createdStyleTags,
+    restore() {
+      globalThis.document = prevDocument;
+      globalThis.window = prevWindow;
+      globalThis.createImageBitmap = prevCreateImageBitmap;
+    },
+  };
+}
+
+test("attachViewerDlpGuards blocks full shortcut matrix (including Ctrl+Insert, Shift+Delete, Shift+F10, ContextMenu, macOS Option dead-keys, non-Latin codes) and handles frozen window.print prototype", () => {
+  const docTarget = new MockEventTarget();
+  const winTarget = new MockEventTarget();
+  let originalPrintCalls = 0;
+  winTarget.print = () => {
+    originalPrintCalls += 1;
+  };
+
+  const viewerInnerNode = { tagName: "CANVAS" };
+  const outsideInputNode = { tagName: "INPUT" };
+  const viewerRoot = new MockEventTarget();
+  viewerRoot.contains = (node) => node === viewerInnerNode || node === viewerRoot;
+
+  const blocked = [];
+  let beforePrintCallbacks = 0;
+
+  const guard = attachViewerDlpGuards(docTarget, winTarget, viewerRoot, {
+    devtoolsDisabled: true,
+    onBlockedAction: (action) => blocked.push(action),
+    onBeforePrint: () => {
+      beforePrintCallbacks += 1;
+    },
+  });
+
+  assert.equal(guard.isAttached(), true);
+
+  // Save: Ctrl+S, Cmd+S, and non-Latin keyboard layout using physical `code: "KeyS"`
+  for (const spec of [
+    { key: "s", code: "KeyS", ctrlKey: true, metaKey: false },
+    { key: "s", code: "KeyS", ctrlKey: false, metaKey: true },
+    { key: "ы", code: "KeyS", ctrlKey: true, metaKey: false },
+  ]) {
+    const ev = makeEvent({
+      shiftKey: false,
+      altKey: false,
+      target: viewerInnerNode,
+      ...spec,
+    });
+    winTarget.dispatch("keydown", ev);
+    assert.equal(ev.defaultPrevented, true);
+    assert.equal(ev.immediatePropagationStopped, true);
+  }
+
+  // Print: Ctrl+P, window.print(), beforeprint
+  const printKey = makeEvent({
+    key: "p",
+    code: "KeyP",
+    ctrlKey: true,
+    metaKey: false,
+    shiftKey: false,
+    altKey: false,
+    target: viewerInnerNode,
+  });
+  winTarget.dispatch("keydown", printKey);
+  assert.equal(printKey.defaultPrevented, true);
+
+  winTarget.print();
+  assert.equal(originalPrintCalls, 0);
+  assert.equal(beforePrintCallbacks, 1);
+
+  const beforePrintEv = makeEvent();
+  winTarget.dispatch("beforeprint", beforePrintEv);
+  assert.equal(beforePrintEv.defaultPrevented, true);
+  assert.equal(beforePrintCallbacks, 2);
+
+  // Context menu: right-click, Shift+F10, and ContextMenu/Apps key
+  const ctxEv = makeEvent({ target: viewerInnerNode });
+  docTarget.dispatch("contextmenu", ctxEv);
+  assert.equal(ctxEv.defaultPrevented, true);
+
+  for (const spec of [
+    { key: "F10", code: "F10", ctrlKey: false, metaKey: false, shiftKey: true, altKey: false },
+    { key: "ContextMenu", code: "ContextMenu", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false },
+  ]) {
+    const ev = makeEvent({ ...spec, target: viewerInnerNode });
+    winTarget.dispatch("keydown", ev);
+    assert.equal(ev.defaultPrevented, true, `expected ${spec.key} to be blocked`);
+  }
+
+  // Clipboard Copy/Cut: copy/cut events, Ctrl+C, Ctrl+Insert, Shift+Delete
+  let clearedClipboard = 0;
+  const copyEv = makeEvent({
+    target: viewerInnerNode,
+    clipboardData: {
+      clearData() {
+        clearedClipboard += 1;
+      },
+      setData() {},
+    },
+  });
+  docTarget.dispatch("copy", copyEv);
+  assert.equal(copyEv.defaultPrevented, true);
+  assert.equal(clearedClipboard, 1);
+
+  const cutEv = makeEvent({ target: viewerInnerNode });
+  docTarget.dispatch("cut", cutEv);
+  assert.equal(cutEv.defaultPrevented, true);
+
+  for (const spec of [
+    { key: "c", code: "KeyC", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false },
+    { key: "Insert", code: "Insert", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false },
+    { key: "Delete", code: "Delete", ctrlKey: false, metaKey: false, shiftKey: true, altKey: false },
+  ]) {
+    const inside = makeEvent({ ...spec, target: viewerInnerNode });
+    winTarget.dispatch("keydown", inside);
+    assert.equal(inside.defaultPrevented, true, `expected ${spec.key} blocked inside viewer`);
+
+    const outside = makeEvent({ ...spec, target: outsideInputNode });
+    winTarget.dispatch("keydown", outside);
+    assert.equal(outside.defaultPrevented, false, `expected ${spec.key} permitted on external input`);
+  }
+
+  // Selection & Drag-and-Drop
+  const selectEv = makeEvent({ target: viewerInnerNode });
+  viewerRoot.dispatch("selectstart", selectEv);
+  assert.equal(selectEv.defaultPrevented, true);
+
+  for (const dragType of ["dragstart", "dragover", "drop"]) {
+    const dragEv = makeEvent({ target: viewerInnerNode });
+    docTarget.dispatch(dragType, dragEv);
+    assert.equal(dragEv.defaultPrevented, true);
+  }
+
+  // DevTools & View Source shortcuts — including macOS Option-composed dead/symbol keys
+  const devtoolsKeys = [
+    { key: "F12", code: "F12", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false },
+    { key: "I", code: "KeyI", ctrlKey: true, metaKey: false, shiftKey: true, altKey: false },
+    { key: "J", code: "KeyJ", ctrlKey: true, metaKey: false, shiftKey: true, altKey: false },
+    { key: "C", code: "KeyC", ctrlKey: true, metaKey: false, shiftKey: true, altKey: false },
+    { key: "Dead", code: "KeyI", ctrlKey: false, metaKey: true, shiftKey: false, altKey: true },
+    { key: "ˆ", code: "KeyI", ctrlKey: false, metaKey: true, shiftKey: false, altKey: true },
+    { key: "∆", code: "KeyJ", ctrlKey: false, metaKey: true, shiftKey: false, altKey: true },
+    { key: "ç", code: "KeyC", ctrlKey: false, metaKey: true, shiftKey: false, altKey: true },
+    { key: "¨", code: "KeyU", ctrlKey: false, metaKey: true, shiftKey: false, altKey: true },
+    { key: "u", code: "KeyU", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false },
+  ];
+  for (const spec of devtoolsKeys) {
+    const ev = makeEvent({ ...spec, target: viewerInnerNode });
+    winTarget.dispatch("keydown", ev);
+    assert.equal(ev.defaultPrevented, true, `expected ${spec.key}/${spec.code} to be blocked`);
+  }
+
+  for (const expectedAction of [
+    "save",
+    "print",
+    "context_menu",
+    "clipboard_copy",
+    "clipboard_cut",
+    "selection",
+    "drag_drop",
+    "devtools",
+    "view_source",
+  ]) {
+    assert.ok(blocked.includes(expectedAction), `expected blocked action: ${expectedAction}`);
+  }
+
+  guard.detach();
+  assert.equal(guard.isAttached(), false);
+  winTarget.print();
+  assert.equal(originalPrintCalls, 1);
+
+  // Frozen prototype `window.print` fallback via `Object.defineProperty`
+  let protoPrintCalls = 0;
+  const frozenProto = Object.freeze({
+    print() {
+      protoPrintCalls += 1;
+    },
+    addEventListener: MockEventTarget.prototype.addEventListener,
+    removeEventListener: MockEventTarget.prototype.removeEventListener,
+  });
+  const frozenWin = Object.create(frozenProto);
+  frozenWin.listeners = new Map();
+
+  let frozenBlockedCount = 0;
+  const frozenGuard = attachViewerDlpGuards(docTarget, frozenWin, viewerRoot, {
+    devtoolsDisabled: true,
+    onBlockedAction: (a) => {
+      if (a === "print") frozenBlockedCount += 1;
+    },
+  });
+  frozenWin.print();
+  assert.equal(protoPrintCalls, 0, "frozen-prototype window.print must be intercepted via defineProperty");
+  assert.equal(frozenBlockedCount, 1);
+
+  frozenGuard.detach();
+  frozenWin.print();
+  assert.equal(protoPrintCalls, 1, "detach() must cleanly restore inherited prototype window.print");
+});
+
+test("zeroizeBuffer, clearCanvas2d, clearWebGl2Canvas, and ViewerMemoryScrubber wipe all buffers and GPU/canvas state", async () => {
+  const secretBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+  assert.equal(zeroizeBuffer(secretBytes), 8);
+  assert.deepEqual(Array.from(secretBytes), [0, 0, 0, 0, 0, 0, 0, 0]);
+
+  const ab = new ArrayBuffer(16);
+  new Uint8Array(ab).fill(0xaa);
+  const transferred = structuredClone(ab, { transfer: [ab] });
+  assert.equal(zeroizeBuffer(ab), 0);
+  assert.equal(zeroizeBuffer(transferred), 16);
+  assert.equal(new Uint8Array(transferred).every((b) => b === 0), true);
+
+  let clearedRect = false;
+  let filledRect = false;
+  const mockCanvas2d = {
+    width: 800,
+    height: 600,
+    getContext(kind) {
+      assert.equal(kind, "2d");
+      return {
+        fillStyle: "",
+        save() {},
+        restore() {},
+        setTransform() {},
+        clearRect(x, y, w, h) {
+          assert.equal(x, 0);
+          assert.equal(y, 0);
+          assert.equal(w, 800);
+          assert.equal(h, 600);
+          clearedRect = true;
+        },
+        fillRect() {
+          filledRect = true;
+        },
+      };
+    },
+  };
+  clearCanvas2d(mockCanvas2d);
+  assert.equal(clearedRect, true);
+  assert.equal(filledRect, true);
+  assert.equal(mockCanvas2d.width, 0);
+  assert.equal(mockCanvas2d.height, 0);
+
+  const glCalls = [];
+  const mockGl = {
+    FRAMEBUFFER: 0x8d40,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    deleteTexture: () => glCalls.push("deleteTexture"),
+    deleteBuffer: () => glCalls.push("deleteBuffer"),
+    deleteVertexArray: () => glCalls.push("deleteVertexArray"),
+    deleteShader: () => glCalls.push("deleteShader"),
+    deleteProgram: () => glCalls.push("deleteProgram"),
+    bindFramebuffer: () => glCalls.push("bindFramebuffer"),
+    viewport: () => glCalls.push("viewport"),
+    clearColor: () => glCalls.push("clearColor"),
+    clear: () => glCalls.push("clear"),
+    getExtension(name) {
+      assert.equal(name, "WEBGL_lose_context");
+      return {
+        loseContext() {
+          glCalls.push("loseContext");
+        },
+      };
+    },
+  };
+  const mockGlCanvas = { width: 1024, height: 768 };
+  clearWebGl2Canvas(mockGlCanvas, {
+    gl: mockGl,
+    textures: [{}],
+    buffers: [{}, {}],
+    vertexArrays: [{}],
+    shaders: [{}, {}],
+    programs: [{}],
+  });
+  assert.equal(mockGlCanvas.width, 0);
+  assert.equal(mockGlCanvas.height, 0);
+  assert.ok(glCalls.includes("deleteTexture"));
+  assert.ok(glCalls.includes("deleteBuffer"));
+  assert.ok(glCalls.includes("deleteProgram"));
+  assert.ok(glCalls.includes("clear"));
+  assert.ok(glCalls.includes("loseContext"));
+
+  const scrubber = new ViewerMemoryScrubber();
+  const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  let bitmapClosed = false;
+  let taskCanceled = false;
+  let loaderDestroyed = false;
+  let pdfDestroyed = false;
+
+  scrubber.trackBuffer(payload);
+  scrubber.trackBitmap({ close: () => (bitmapClosed = true) });
+  scrubber.trackRenderTask({ cancel: () => (taskCanceled = true) });
+  scrubber.trackLoadingTask({
+    async destroy() {
+      loaderDestroyed = true;
+    },
+  });
+  scrubber.trackPdfDocument({
+    async destroy() {
+      pdfDestroyed = true;
+    },
+  });
+  const c2d = {
+    width: 100,
+    height: 100,
+    getContext: () => ({
+      fillStyle: "",
+      clearRect() {},
+      fillRect() {},
+    }),
+  };
+  scrubber.trackCanvas2d(c2d);
+
+  const report = await scrubber.purgeAll();
+  assert.equal(report.zeroizedBytes, 10);
+  assert.equal(report.zeroizedBuffers, 1);
+  assert.equal(report.clearedCanvases, 1);
+  assert.equal(report.destroyedDocuments, 1);
+  assert.equal(report.destroyedLoadingTasks, 1);
+  assert.equal(report.closedBitmaps, 1);
+  assert.equal(report.canceledRenderTasks, 1);
+  assert.equal(payload.every((b) => b === 0), true);
+  assert.equal(bitmapClosed, true);
+  assert.equal(taskCanceled, true);
+  assert.equal(loaderDestroyed, true);
+  assert.equal(pdfDestroyed, true);
+  assert.equal(c2d.width, 0);
+  assert.equal(c2d.height, 0);
+});
+
+test("[HIGH-3] PDF.js fake-worker plaintext buffers are deterministically zeroized on close/purge", async () => {
+  assert.equal(typeof globalThis.Worker, "undefined");
+  ensureOfflinePdfWorkerConfigured();
+
+  const SECRET_MARKER = "VEIL_TOP_SECRET_PDF_MARKER_9876543210";
+  const pdfBytes = buildHelveticaTwoPagePdf(
+    "CONFIDENTIAL PAGE 1",
+    "CONFIDENTIAL PAGE 2",
+    SECRET_MARKER,
+  );
+  const scrubber = new ViewerMemoryScrubber();
+  const capturedWorkerBuffers = [];
+
+  const unregister = registerPdfWorkerBufferObserver((buf) => {
+    capturedWorkerBuffers.push(buf);
+    scrubber.trackBuffer(buf);
+  });
+
+  try {
+    const workerCopy = new Uint8Array(pdfBytes.byteLength);
+    workerCopy.set(pdfBytes);
+    scrubber.trackBuffer(workerCopy);
+
+    const loadingTask = pdfjsLib.getDocument({
+      data: workerCopy,
+      isEvalSupported: false,
+      useSystemFonts: false,
+      disableFontFace: true,
+      useWorkerFetch: false,
+      StandardFontDataFactory: OfflineStandardFontDataFactory,
+    });
+    scrubber.trackLoadingTask(loadingTask);
+
+    const doc = await loadingTask.promise;
+    scrubber.untrackLoadingTask(loadingTask);
+    scrubber.trackPdfDocument(doc);
+    assert.equal(doc.numPages, 2);
+
+    // Verify we actually captured the transferred worker-side plaintext buffer BEFORE purge.
+    assert.ok(
+      capturedWorkerBuffers.length > 0,
+      "must capture transferred worker-side ArrayBuffers from PDF.js fake worker",
+    );
+    assert.equal(
+      capturedWorkerBuffers.some((b) => bufferContainsAscii(b, SECRET_MARKER)),
+      true,
+      "expected captured worker-side buffer to hold PDF plaintext prior to purge",
+    );
+
+    const report = await scrubber.purgeAll();
+    assert.ok(report.zeroizedBytes >= pdfBytes.byteLength);
+
+    // Every captured worker-side buffer MUST be completely zeroized after purge!
+    for (const buf of capturedWorkerBuffers) {
+      const view = new Uint8Array(buf);
+      assert.equal(
+        view.every((byte) => byte === 0),
+        true,
+        `expected worker-side buffer (${view.byteLength} B) to be all zeros after purge`,
+      );
+      assert.equal(
+        bufferContainsAscii(buf, SECRET_MARKER),
+        false,
+        "secret marker must never remain in any worker-side buffer after purge",
+      );
+    }
+  } finally {
+    unregister();
+  }
+});
+
+test("[MEDIUM-2] Offline Standard-14 PDF font rendering draws real Helvetica glyphs with zero warnings and zero network/style calls", async () => {
+  const env = installMockDomEnvironment();
+  const warnings = [];
+  const fetchCalls = [];
+  const xhrConstructs = [];
+
+  const origWarn = console.warn;
+  const origFetch = globalThis.fetch;
+  const origXhr = globalThis.XMLHttpRequest;
+
+  console.warn = (...args) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  globalThis.fetch = (...args) => {
+    fetchCalls.push(args);
+    throw new Error("Unexpected network fetch during offline PDF render");
+  };
+  globalThis.XMLHttpRequest = class {
+    constructor() {
+      xhrConstructs.push("XMLHttpRequest");
+      throw new Error("Unexpected XMLHttpRequest during offline PDF render");
+    }
+  };
+
+  try {
+    const pdfBytes = buildHelveticaTwoPagePdf("VEIL PAGE 1", "VEIL PAGE 2");
+    const loadingTask = pdfjsLib.getDocument({
+      data: pdfBytes,
+      isEvalSupported: false,
+      useSystemFonts: false,
+      disableFontFace: true,
+      useWorkerFetch: false,
+      StandardFontDataFactory: OfflineStandardFontDataFactory,
+    });
+    const doc = await loadingTask.promise;
+    assert.equal(doc.numPages, 2);
+
+    for (const pageNum of [1, 2]) {
+      const page = await doc.getPage(pageNum);
+      const viewport = page.getViewport({ scale: 1.0 });
+      const canvas = new SpecCompliantMockCanvas();
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      const ctx = canvas.getContext("2d");
+
+      await page.render({ canvasContext: ctx, viewport }).promise;
+
+      const glyphOps = canvas.drawOps.filter(
+        (op) =>
+          op === "fill" ||
+          op === "stroke" ||
+          op.startsWith("fillText:") ||
+          op.startsWith("strokeText:") ||
+          op === "bezierCurveTo" ||
+          op === "lineTo",
+      );
+      assert.ok(
+        glyphOps.length > 0,
+        `expected non-empty Helvetica glyph drawing operations on page ${pageNum}, got ${canvas.drawOps.length} ops`,
+      );
+    }
+
+    await doc.destroy();
+
+    assert.equal(
+      warnings.some((w) => w.includes("standardFontDataUrl")),
+      false,
+      `unexpected standardFontDataUrl warning: ${warnings.join(" | ")}`,
+    );
+    assert.equal(
+      warnings.some((w) => w.includes("getPathGenerator - ignoring character")),
+      false,
+      `unexpected dropped glyph warning: ${warnings.join(" | ")}`,
+    );
+    assert.equal(fetchCalls.length, 0, "offline Standard-14 font rendering must make zero fetch() calls");
+    assert.equal(xhrConstructs.length, 0, "offline Standard-14 font rendering must make zero XMLHttpRequest calls");
+    assert.equal(env.createdStyleTags.length, 0, "offline Standard-14 font rendering must create zero <style> tags");
+  } finally {
+    console.warn = origWarn;
+    globalThis.fetch = origFetch;
+    globalThis.XMLHttpRequest = origXhr;
+    env.restore();
+  }
+});
+
+test("[HIGH-1] SecureViewerController prevents post-lock plaintext resurrection and isolates superseded load errors from active sessions", async () => {
+  const env = installMockDomEnvironment();
+  try {
+    // Part A: In-flight `openDocument()` interrupted by `purgeLocalOnly("lock_session")`
+    let resolvePayload;
+    const payloadPromise = new Promise((resolve) => {
+      resolvePayload = resolve;
+    });
+    const pdfPayload = buildHelveticaTwoPagePdf("POST LOCK SECRET", "PAGE 2");
+    const statusNotices = [];
+
+    const controller = new SecureViewerController(
+      {
+        onStatusNotice: (m) => statusNotices.push(m),
+      },
+      {
+        openViewOnlyDescriptor: async (req) =>
+          makeDescriptor({ document_session_id: req.document_session_id }),
+        fetchViewOnlyPayload: async () => payloadPromise,
+      },
+    );
+
+    const pdfCanvas = env.createdCanvases[0];
+    const openPromise = controller.openDocument("doc-locked-race", "sess-1");
+
+    // Yield microtasks so `openViewOnlyDescriptor` completes and `openDocument` awaits `fetchViewOnlyPayload`.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Session locks while payload fetch is in-flight!
+    await controller.purgeLocalOnly("lock_session");
+    assert.equal(controller.getActiveDocumentSessionId(), null);
+    assert.equal(env.mockWindow.listenerCount("keydown", true), 0);
+
+    // Now the stale IPC payload arrives post-lock.
+    resolvePayload(pdfPayload);
+    await openPromise;
+
+    assert.equal(controller.getActiveDocumentSessionId(), null, "activeDescriptor must remain null post-lock");
+    assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), true, "PDF canvas must stay hidden post-lock");
+    assert.equal(pdfCanvas.width, 0, "PDF canvas width must remain 0 post-lock");
+    assert.equal(pdfCanvas.height, 0, "PDF canvas height must remain 0 post-lock");
+    assert.equal(
+      pdfCanvas.drawOps.filter((op) => op !== "clearRect" && op !== "fillRect").length,
+      0,
+      "zero draw operations may execute post-lock",
+    );
+    assert.equal(env.mockWindow.listenerCount("keydown", true), 0, "DLP guard must stay detached post-lock");
+    assert.equal(pdfPayload.every((b) => b === 0), true, "late IPC payload must be zeroized immediately");
+    assert.equal(
+      statusNotices.some((m) => m.includes("Rendering")),
+      false,
+      "stale load must not emit Rendering notice post-lock",
+    );
+
+    // Part B: Superseded load throwing an error MUST NOT purge or detach DLP on a newer active session
+    let rejectStale;
+    const stalePayloadPromise = new Promise((_resolve, reject) => {
+      rejectStale = reject;
+    });
+    const controller2 = new SecureViewerController(
+      {},
+      {
+        openViewOnlyDescriptor: async (req) =>
+          makeDescriptor({ document_session_id: req.document_session_id }),
+        fetchViewOnlyPayload: async (req) => {
+          if (req.document_session_id === "doc-stale") {
+            return stalePayloadPromise;
+          }
+          return buildHelveticaTwoPagePdf("ACTIVE DOC", "PAGE 2");
+        },
+      },
+    );
+
+    const staleOpen = controller2.openDocument("doc-stale", "sess-1");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Start and complete a newer load `doc-active` while `doc-stale` is still pending.
+    await controller2.openDocument("doc-active", "sess-1");
+    assert.equal(controller2.getActiveDocumentSessionId(), "doc-active");
+    assert.equal(env.mockWindow.listenerCount("keydown", true), 1);
+
+    // Now fail `doc-stale` — must NOT wipe `doc-active` or detach its DLP guard!
+    rejectStale(new Error("simulated stale IPC error"));
+    await assert.rejects(staleOpen, /simulated stale IPC error/);
+
+    assert.equal(controller2.getActiveDocumentSessionId(), "doc-active");
+    assert.equal(
+      env.mockWindow.listenerCount("keydown", true),
+      1,
+      "superseded load failure must never detach newer session's DLP guard",
+    );
+
+    // Part C: `beforeprint` fully resets controller state and replaces WebGL canvas
+    const stageEl = controller2.getViewportElement();
+    const canvasBeforePrint = stageEl.children[2];
+    const bpEv = makeEvent();
+    env.mockWindow.dispatch("beforeprint", bpEv, true);
+    assert.equal(bpEv.defaultPrevented, true);
+    assert.equal(controller2.getActiveDocumentSessionId(), null);
+    assert.notEqual(
+      stageEl.children[2],
+      canvasBeforePrint,
+      "onBeforePrint must swap in a fresh image canvas element",
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test("[HIGH-1b] SecureViewerController prevents post-lock resurrection, stale-load clobber, and same-tick purge clobber during async switch_document teardown", async () => {
+  // Helper to wrap an active controller's PDFDocumentProxy.destroy() behind a manual deferred gate.
+  function gateActivePdfDestroy(controller) {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const state = { called: false, finished: false };
+    const doc = controller.pdfDoc;
+    assert.ok(doc, "expected an active PDFDocumentProxy to gate");
+    const realDestroy = doc.destroy.bind(doc);
+    doc.destroy = async () => {
+      state.called = true;
+      await gate;
+      const result = await realDestroy();
+      state.finished = true;
+      return result;
+    };
+    return { state, release };
+  }
+
+  // Probe 1D: Doc A open with slow async docA.destroy(); openDocument("doc-B") suspends in
+  // "switch_document" purge; concurrent purgeLocalOnly("lock_session") runs; after docA.destroy()
+  // resolves, doc-B MUST NOT be fetched/rendered and all state/canvas/DLP must remain locked & clean.
+  {
+    const env = installMockDomEnvironment();
+    const docAWorkerBuffers = [];
+    const unregisterCapture = registerPdfWorkerBufferObserver((buf) => {
+      docAWorkerBuffers.push(buf);
+    });
+    try {
+      const ipcCalls = [];
+      const statusNotices = [];
+      const controller = new SecureViewerController(
+        { onStatusNotice: (m) => statusNotices.push(m) },
+        {
+          openViewOnlyDescriptor: async (req) => {
+            ipcCalls.push(`open:${req.document_session_id}`);
+            return makeDescriptor({
+              document_session_id: req.document_session_id,
+              display_name: `${req.document_session_id}.pdf`,
+            });
+          },
+          fetchViewOnlyPayload: async (req) => {
+            ipcCalls.push(`fetch:${req.document_session_id}`);
+            return buildHelveticaTwoPagePdf(
+              `SECRET_${req.document_session_id}`,
+              "PAGE 2",
+              `MARKER_${req.document_session_id}`,
+            );
+          },
+        },
+      );
+
+      await controller.openDocument("doc-A", "sess-1");
+      unregisterCapture();
+      assert.equal(controller.getActiveDocumentSessionId(), "doc-A");
+      assert.ok(docAWorkerBuffers.length > 0, "must capture doc-A worker buffers");
+
+      const pdfCanvas = env.createdCanvases[0];
+      const cardEl = controller.getElement();
+      const { state: destroyState, release: releaseDocA } = gateActivePdfDestroy(controller);
+
+      // Start openDocument("doc-B") -> suspends inside switch_document awaiting docA.destroy().
+      const openBPromise = controller.openDocument("doc-B", "sess-1");
+      assert.equal(destroyState.called, true, "doc-A destroy must begin synchronously");
+      assert.equal(destroyState.finished, false, "doc-A destroy must still be pending");
+
+      // Concurrent lock_session runs while doc-B is suspended in switch_document teardown.
+      await controller.purgeLocalOnly("lock_session");
+      assert.equal(controller.getActiveDocumentSessionId(), null);
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), true);
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), true);
+      assert.equal(pdfCanvas.width, 0);
+      assert.equal(pdfCanvas.height, 0);
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 0);
+
+      // Now let docA.destroy() finish!
+      releaseDocA();
+      const openBResult = await openBPromise;
+
+      assert.equal(openBResult, null, "locked-out doc-B open must resolve to null");
+      assert.equal(destroyState.finished, true, "doc-A destroy must have completed");
+      assert.equal(
+        ipcCalls.some((c) => c.endsWith(":doc-B")),
+        false,
+        `doc-B must make zero IPC calls post-lock, got: ${ipcCalls.join(", ")}`,
+      );
+      assert.equal(controller.getActiveDocumentSessionId(), null, "activeDescriptor must remain null post-lock");
+      assert.equal(controller.pdfDoc, null, "pdfDoc must remain null post-lock");
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), true, "viewer card must stay hidden post-lock");
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), true, "PDF canvas must stay hidden post-lock");
+      assert.equal(pdfCanvas.width, 0, "PDF canvas width must remain 0 post-lock");
+      assert.equal(pdfCanvas.height, 0, "PDF canvas height must remain 0 post-lock");
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 0, "DLP guard must remain detached post-lock");
+      assert.equal(
+        statusNotices.some((m) => m.includes("doc-B")),
+        false,
+        "doc-B must not emit any status notice post-lock",
+      );
+      for (const buf of docAWorkerBuffers) {
+        if (buf.byteLength > 0) {
+          assert.equal(
+            new Uint8Array(buf).every((b) => b === 0),
+            true,
+            "every doc-A worker ArrayBuffer must be 100% zeroized",
+          );
+        }
+      }
+    } finally {
+      unregisterCapture();
+      env.restore();
+    }
+  }
+
+  // Probe 1E: Doc A open with slow async docA.destroy(); openDocument("doc-B") suspends in
+  // "switch_document" purge; concurrent openDocument("doc-C") completes; after docA.destroy()
+  // resolves, doc-C MUST remain intact, active, visible, and unclobbered!
+  {
+    const env = installMockDomEnvironment();
+    const docAWorkerBuffers = [];
+    const unregisterCapture = registerPdfWorkerBufferObserver((buf) => {
+      docAWorkerBuffers.push(buf);
+    });
+    try {
+      const ipcCalls = [];
+      const controller = new SecureViewerController(
+        {},
+        {
+          openViewOnlyDescriptor: async (req) => {
+            ipcCalls.push(`open:${req.document_session_id}`);
+            return makeDescriptor({
+              document_session_id: req.document_session_id,
+              display_name: `${req.document_session_id}.pdf`,
+            });
+          },
+          fetchViewOnlyPayload: async (req) => {
+            ipcCalls.push(`fetch:${req.document_session_id}`);
+            return buildHelveticaTwoPagePdf(
+              `CONTENT_${req.document_session_id}`,
+              "PAGE 2",
+              `MARKER_${req.document_session_id}`,
+            );
+          },
+        },
+      );
+
+      await controller.openDocument("doc-A", "sess-1");
+      unregisterCapture();
+      assert.ok(docAWorkerBuffers.length > 0, "must capture doc-A worker buffers");
+
+      const pdfCanvas = env.createdCanvases[0];
+      const cardEl = controller.getElement();
+      const { state: destroyState, release: releaseDocA } = gateActivePdfDestroy(controller);
+
+      // Start stale openDocument("doc-B") -> suspends awaiting docA.destroy().
+      const openBPromise = controller.openDocument("doc-B", "sess-1");
+      assert.equal(destroyState.called, true);
+      assert.equal(destroyState.finished, false);
+
+      // Newer openDocument("doc-C") runs and completes while doc-B is awaiting docA.destroy().
+      const docCDescriptor = await controller.openDocument("doc-C", "sess-1");
+      assert.equal(docCDescriptor?.document_session_id, "doc-C");
+      assert.equal(controller.getActiveDocumentSessionId(), "doc-C");
+      const docCWidth = pdfCanvas.width;
+      const docCHeight = pdfCanvas.height;
+      assert.ok(docCWidth > 0 && docCHeight > 0, "doc-C must render non-zero PDF canvas");
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), false);
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), false);
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 1);
+
+      // Now resolve docA.destroy() so older openDocument("doc-B") resumes!
+      releaseDocA();
+      const openBResult = await openBPromise;
+
+      assert.equal(openBResult, null, "superseded doc-B open must resolve to null");
+      assert.equal(destroyState.finished, true);
+      assert.equal(
+        ipcCalls.some((c) => c.endsWith(":doc-B")),
+        false,
+        `superseded doc-B must make zero IPC calls, got: ${ipcCalls.join(", ")}`,
+      );
+      assert.equal(controller.getActiveDocumentSessionId(), "doc-C", "doc-C must remain active and unclobbered");
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), false, "doc-C card must remain visible");
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), false, "doc-C PDF canvas must remain visible");
+      assert.equal(pdfCanvas.width, docCWidth, "delayed doc-A purge must NOT clear doc-C canvas width");
+      assert.equal(pdfCanvas.height, docCHeight, "delayed doc-A purge must NOT clear doc-C canvas height");
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 1, "doc-C DLP guard must remain attached");
+      for (const buf of docAWorkerBuffers) {
+        if (buf.byteLength > 0) {
+          assert.equal(
+            new Uint8Array(buf).every((b) => b === 0),
+            true,
+            "every doc-A worker ArrayBuffer must be 100% zeroized",
+          );
+        }
+      }
+
+      await controller.purgeLocalOnly("cleanup");
+    } finally {
+      unregisterCapture();
+      env.restore();
+    }
+  }
+
+  // Same-tick purgeLocalOnly() + openDocument("doc-D"): unawaited purgeLocalOnly() suspending
+  // on slow docA.destroy() MUST NOT clobber a synchronously started openDocument("doc-D").
+  {
+    const env = installMockDomEnvironment();
+    const docAWorkerBuffers = [];
+    const unregisterCapture = registerPdfWorkerBufferObserver((buf) => {
+      docAWorkerBuffers.push(buf);
+    });
+    try {
+      const controller = new SecureViewerController(
+        {},
+        {
+          openViewOnlyDescriptor: async (req) =>
+            makeDescriptor({
+              document_session_id: req.document_session_id,
+              display_name: `${req.document_session_id}.pdf`,
+            }),
+          fetchViewOnlyPayload: async (req) =>
+            buildHelveticaTwoPagePdf(
+              `CONTENT_${req.document_session_id}`,
+              "PAGE 2",
+              `MARKER_${req.document_session_id}`,
+            ),
+        },
+      );
+
+      await controller.openDocument("doc-A", "sess-1");
+      unregisterCapture();
+      assert.ok(docAWorkerBuffers.length > 0, "must capture doc-A worker buffers");
+
+      const pdfCanvas = env.createdCanvases[0];
+      const cardEl = controller.getElement();
+      const { state: destroyState, release: releaseDocA } = gateActivePdfDestroy(controller);
+
+      // Fire purgeLocalOnly() and immediately start openDocument("doc-D") synchronously on the same tick!
+      const purgePromise = controller.purgeLocalOnly("same_tick_purge");
+      const openDPromise = controller.openDocument("doc-D", "sess-1");
+
+      assert.equal(destroyState.called, true);
+      assert.equal(destroyState.finished, false);
+
+      const docDDescriptor = await openDPromise;
+      assert.equal(docDDescriptor?.document_session_id, "doc-D");
+      const docDWidth = pdfCanvas.width;
+      const docDHeight = pdfCanvas.height;
+      assert.ok(docDWidth > 0 && docDHeight > 0);
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 1);
+
+      // Now let the earlier purgeLocalOnly()'s docA.destroy() finish.
+      releaseDocA();
+      await purgePromise;
+
+      assert.equal(destroyState.finished, true);
+      assert.equal(controller.getActiveDocumentSessionId(), "doc-D", "doc-D must remain active after earlier purge resolves");
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), false, "earlier purge must not hide doc-D card");
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), false, "earlier purge must not hide doc-D canvas");
+      assert.equal(pdfCanvas.width, docDWidth, "earlier purge must not wipe doc-D canvas width");
+      assert.equal(pdfCanvas.height, docDHeight, "earlier purge must not wipe doc-D canvas height");
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 1, "earlier purge must not detach doc-D DLP guard");
+      for (const buf of docAWorkerBuffers) {
+        if (buf.byteLength > 0) {
+          assert.equal(
+            new Uint8Array(buf).every((b) => b === 0),
+            true,
+            "every doc-A worker ArrayBuffer must be 100% zeroized",
+          );
+        }
+      }
+
+      await controller.purgeLocalOnly("cleanup");
+    } finally {
+      unregisterCapture();
+      env.restore();
+    }
+  }
+});
+
+test("[HIGH-2] SecureViewerController replaces permanently-lost WebGL2 <canvas> on purge and before Canvas2D fallback", async () => {
+  // First 3 image canvases succeed WebGL2; the 4th simulates shader compile failure AFTER acquiring WebGL2.
+  let imageCanvasSpawnCount = 0;
+  const env = installMockDomEnvironment({
+    canvasOptions(totalCanvasIndex) {
+      // Index 0 = pdfCanvasEl, Index 1 = initial imageCanvasEl
+      if (totalCanvasIndex >= 1) {
+        imageCanvasSpawnCount += 1;
+        // Make the 3rd image canvas (after 2nd purge) fail WebGL2 shader compilation
+        return { failShaderCompile: imageCanvasSpawnCount === 3 };
+      }
+      return {};
+    },
+  });
+
+  try {
+    const errors = [];
+    const closedResults = [];
+    const controller = new SecureViewerController(
+      {
+        onError: (e) => errors.push(e),
+        onDocumentClosed: (r) => closedResults.push(r),
+      },
+      {
+        openViewOnlyDescriptor: async (req) =>
+          makeDescriptor({
+            document_session_id: req.document_session_id,
+            display_name: `${req.document_session_id}.png`,
+            virtual_path: `/Img/${req.document_session_id}.png`,
+            mime_type: "image/png",
+            format: "png",
+            renderer_kind: "webgl_canvas",
+          }),
+        fetchViewOnlyPayload: async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        closeViewOnlyDocument: async () => {
+          throw new Error("session already closed in Rust");
+        },
+      },
+    );
+
+    const stageEl = controller.getViewportElement();
+
+    // 1. Open first image -> renders via WebGL2 on first imageCanvasEl
+    const firstCanvas = stageEl.children[2];
+    await controller.openDocument("img-1", "sess-1");
+    assert.equal(firstCanvas.boundContextType, "webgl2");
+    assert.ok(firstCanvas.glCalls.includes("drawArrays"));
+
+    // 2. Close (even when Rust IPC returns error) -> triggers loseContext() on firstCanvas,
+    //    swaps in a fresh canvas, reports error via onError, and still calls onDocumentClosed(null).
+    await controller.closeActiveDocument({ notifyRust: true, reason: "user_close" });
+    assert.equal(firstCanvas.webglLost, true, "first canvas WebGL2 context must be lost on purge");
+    assert.equal(errors.length, 1);
+    assert.deepEqual(closedResults, [null]);
+
+    const secondCanvas = stageEl.children[2];
+    assert.notEqual(secondCanvas, firstCanvas, "purgeLocalOnly must replace lost WebGL2 <canvas>");
+
+    // 3. Open second image -> renders cleanly via WebGL2 on fresh secondCanvas!
+    await controller.openDocument("img-2", "sess-1");
+    assert.equal(secondCanvas.boundContextType, "webgl2");
+    assert.equal(secondCanvas.webglLost, false);
+    assert.ok(secondCanvas.glCalls.includes("drawArrays"));
+    assert.equal(secondCanvas.classList.contains("viewer-canvas-hidden"), false);
+
+    // 4. Purge again -> thirdCanvas will fail WebGL2 shader compile after acquiring "webgl2" context!
+    await controller.purgeLocalOnly("switch_to_fallback_test");
+    const failingWebGlCanvas = stageEl.children[2];
+    assert.equal(failingWebGlCanvas.failShaderCompile, true);
+
+    // Open third image -> WebGL2 shader compile fails, controller swaps in a fresh untainted
+    // 4th canvas, acquires "2d" context cleanly, and draws via Canvas2D fallback!
+    await controller.openDocument("img-3", "sess-1");
+    const fallbackCanvas = stageEl.children[2];
+    assert.notEqual(
+      fallbackCanvas,
+      failingWebGlCanvas,
+      "WebGL2 shader failure must replace tainted WebGL2 <canvas> before Canvas2D fallback",
+    );
+    assert.equal(failingWebGlCanvas.webglLost, true, "abandoned WebGL2 context must be lost");
+    assert.equal(fallbackCanvas.boundContextType, "2d");
+    assert.equal(fallbackCanvas.classList.contains("viewer-canvas-hidden"), false);
+    assert.ok(
+      fallbackCanvas.drawOps.includes("drawImage"),
+      "Canvas2D fallback must draw image onto the fresh untainted <canvas>",
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test("isSupportedViewOnlyDocument enforces exact extension-to-MIME pairing and rejects dotfiles", () => {
+  assert.equal(isSupportedViewOnlyDocument("/Vault/report.pdf", "application/pdf"), true);
+  assert.equal(isSupportedViewOnlyDocument("/Vault/photo.JPG", "image/jpeg; charset=binary"), true);
+  assert.equal(isSupportedViewOnlyDocument("/Vault/diagram.png", "image/png"), true);
+  assert.equal(isSupportedViewOnlyDocument("/Vault/banner.webp", "image/webp"), true);
+
+  // Mismatched extension vs MIME must be rejected
+  assert.equal(isSupportedViewOnlyDocument("/Vault/report.pdf", "image/png"), false);
+  assert.equal(isSupportedViewOnlyDocument("/Vault/diagram.png", "application/pdf"), false);
+  // Empty-stem dotfiles must be rejected
+  assert.equal(isSupportedViewOnlyDocument(".pdf", "application/pdf"), false);
+  assert.equal(isSupportedViewOnlyDocument("/Vault/.png", "image/png"), false);
+});
+
+test("built UI bundle and TypeScript sources comply strictly with Veil CSP (zero CDN, zero createObjectURL, zero inline styles, bundled offline Standard-14 fonts, @media print present)", () => {
+  const srcDir = path.join(UI_ROOT, "src");
+  for (const name of [
+    "viewerIpc.ts",
+    "viewerDlp.ts",
+    "viewerPanel.ts",
+    "pdfStandardFontsData.ts",
+    "main.ts",
+  ]) {
+    const content = fs.readFileSync(path.join(srcDir, name), "utf8");
+    const codeOnly = content
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+    assert.equal(codeOnly.includes("createObjectURL"), false, `${name} must never call URL.createObjectURL`);
+    assert.equal(codeOnly.includes("blob:"), false, `${name} must never construct blob: URLs`);
+    assert.equal(/\bnew\s+Function\b|\beval\s*\(/.test(codeOnly), false, `${name} must never invoke eval or new Function`);
+    assert.equal(/https?:\/\//i.test(codeOnly), false, `${name} must never embed external http(s) URLs`);
+    assert.equal(
+      codeOnly.includes('setAttribute("style"') || codeOnly.includes('createElement("style"'),
+      false,
+      `${name} must never inject inline style attributes or <style> tags`,
+    );
+  }
+
+  const distDir = path.join(UI_ROOT, "dist");
+  assert.equal(fs.existsSync(path.join(distDir, "index.html")), true, "dist/index.html must exist");
+
+  const indexHtml = fs.readFileSync(path.join(distDir, "index.html"), "utf8");
+  assert.equal(/https?:\/\//i.test(indexHtml), false, "dist/index.html must contain zero external URLs");
+  assert.equal(/<style\b/i.test(indexHtml), false, "dist/index.html must contain zero inline <style> tags");
+
+  const assetsDir = path.join(distDir, "assets");
+  const assetFiles = fs.readdirSync(assetsDir);
+  const cssFile = assetFiles.find((f) => f.endsWith(".css"));
+  const jsFile = assetFiles.find((f) => f.endsWith(".js"));
+  assert.ok(cssFile, "built CSS bundle must exist");
+  assert.ok(jsFile, "built JS bundle must exist");
+
+  const cssBundle = fs.readFileSync(path.join(assetsDir, cssFile), "utf8");
+  assert.ok(cssBundle.includes("@media print"), "CSS bundle must include @media print blanking");
+  assert.ok(cssBundle.includes(".viewer-stage"), "CSS bundle must include .viewer-stage styles");
+
+  const jsBundle = fs.readFileSync(path.join(assetsDir, jsFile), "utf8");
+  assert.equal(
+    /cdnjs\.cloudflare\.com|unpkg\.com|cdn\.jsdelivr\.net/i.test(jsBundle),
+    false,
+    "JS bundle must contain zero external CDN URLs",
+  );
+  assert.ok(jsBundle.includes("pdfjsWorker"), "JS bundle must wire offline globalThis.pdfjsWorker");
+  assert.ok(
+    jsBundle.includes("LiberationSans-Regular.ttf") && jsBundle.includes("FoxitSerif.pfb"),
+    "JS bundle must inline offline PDF Standard-14 font assets",
+  );
+});

@@ -23,6 +23,7 @@ pub mod error;
 pub mod ipc;
 pub mod security;
 pub mod state;
+pub mod viewer;
 
 use std::sync::Arc;
 
@@ -45,6 +46,12 @@ pub use crate::security::{
 pub use crate::state::{
     DesktopAppState, DesktopRuntimeConfig, PurgeSummary, SessionLifecycleStatus,
 };
+pub use crate::viewer::{
+    ActiveViewerSession, CloseViewOnlyDocumentResponseDto, ViewOnlyDlpPolicyDto,
+    ViewOnlyDocumentDescriptorDto, ViewOnlyDocumentRequest, ViewOnlyFormat, ViewerState,
+    attach_viewer_purge_hook, close_view_only_document_inner, fetch_view_only_payload_inner,
+    open_view_only_descriptor_inner,
+};
 
 /// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, typed IPC handlers,
 /// top-level navigation + popup lockdown, and window-close zeroization hooks.
@@ -52,6 +59,8 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
     validate_embedded_security_configs()?;
 
     let window_state = Arc::clone(&state);
+    let viewer_state = Arc::new(ViewerState::new());
+    let _viewer_purge_hook = attach_viewer_purge_hook(&state, &viewer_state);
 
     let nav_guard_plugin = tauri::plugin::Builder::<tauri::Wry, ()>::new("veil-nav-guard")
         .on_navigation(|_webview, url| is_allowed_navigation_url(url))
@@ -60,6 +69,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
     tauri::Builder::default()
         .plugin(nav_guard_plugin)
         .manage(state)
+        .manage(viewer_state)
         .setup(|app| {
             let main_cfg = app
                 .config()
@@ -76,6 +86,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
                 })?;
 
             let _window = WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?
+                .devtools(cfg!(debug_assertions))
                 .on_navigation(is_allowed_navigation_url)
                 .on_new_window(|_url, _features| NewWindowResponse::Deny)
                 .build()?;
@@ -83,6 +94,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            // Core IPC
             ipc::app_status,
             ipc::session_state,
             ipc::login,
@@ -92,6 +104,10 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
             ipc::list_workspace_entries,
             ipc::open_document_session,
             ipc::close_document_session,
+            // View-only renderer (#40/#41)
+            viewer::open_view_only_descriptor,
+            viewer::fetch_view_only_payload,
+            viewer::close_view_only_document,
         ])
         .on_window_event(move |window, event| {
             if matches!(
