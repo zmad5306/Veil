@@ -915,22 +915,42 @@ fn hardware_isolation_posture_mock_provider_and_display_capture_stub() {
         Err(SandboxError::HardwareKeyUnavailable(_))
     ));
 
-    // DisplayCaptureProtector Wave 1 stub returns UnsupportedOnPlatform.
+    // Native display-capture protection rejects synthetic/mismatched handles on Windows
+    // (`ERROR_INVALID_WINDOW_HANDLE`) and macOS (mismatched `Win32` handle), while
+    // platforms without a native affinity API return `UnsupportedOnPlatform`.
     let non_zero_hwnd = std::num::NonZeroIsize::new(1).expect("non-zero synthetic hwnd");
     let raw_handle = RawWindowHandle::Win32(Win32WindowHandle::new(non_zero_hwnd));
     let _ = NonNull::<u8>::dangling();
-    let status =
-        apply_display_capture_protection(raw_handle, DisplayCaptureMode::ExcludeFromCapture)
-            .expect("stub returns Ok(UnsupportedOnPlatform)");
-    assert_eq!(
-        status,
-        DisplayCaptureStatus::UnsupportedOnPlatform {
-            platform: std::env::consts::OS.to_owned(),
-        }
-    );
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let err =
+            apply_display_capture_protection(raw_handle, DisplayCaptureMode::ExcludeFromCapture)
+                .expect_err("synthetic Win32 HWND(1) must fail closed on Windows and macOS");
+        assert!(matches!(
+            err,
+            SandboxError::DisplayCaptureProtectionFailed(_)
+        ));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let status =
+            apply_display_capture_protection(raw_handle, DisplayCaptureMode::ExcludeFromCapture)
+                .expect("stub returns Ok(UnsupportedOnPlatform)");
+        assert_eq!(
+            status,
+            DisplayCaptureStatus::UnsupportedOnPlatform {
+                platform: std::env::consts::OS.to_owned(),
+            }
+        );
+    }
 
-    let status_json = serde_json::to_string(&status).expect("serialize DisplayCaptureStatus");
+    let sample_status = DisplayCaptureStatus::Protected {
+        mode: DisplayCaptureMode::MonitorOnly,
+        verified_readback: true,
+    };
+    let status_json =
+        serde_json::to_string(&sample_status).expect("serialize DisplayCaptureStatus");
     let status_parsed: DisplayCaptureStatus =
         serde_json::from_str(&status_json).expect("deserialize DisplayCaptureStatus");
-    assert_eq!(status_parsed, status);
+    assert_eq!(status_parsed, sample_status);
 }

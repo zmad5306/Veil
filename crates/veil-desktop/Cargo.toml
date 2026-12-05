@@ -20,10 +20,12 @@ path = "src/main.rs"
 veil-cli.workspace = true
 veil-core.workspace = true
 veil-crypto.workspace = true
+veil-sandbox.workspace = true
 veil-storage.workspace = true
 
 chrono.workspace = true
 hex.workspace = true
+raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

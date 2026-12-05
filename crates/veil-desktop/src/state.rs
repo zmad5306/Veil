@@ -51,6 +51,7 @@ use veil_storage::{
     NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend, VersionToken,
 };
 
+use crate::display_protection::DisplayProtectionManager;
 use crate::error::DesktopError;
 use crate::ipc::{
     AppStatusDto, CloseDocumentSessionResponseDto, ListWorkspaceEntriesRequest,
@@ -343,6 +344,7 @@ pub struct DesktopAppState {
     active_documents: Mutex<ActiveDocumentsState>,
     custom_storage_backend: Mutex<Option<Arc<dyn StorageBackend>>>,
     default_nextcloud_backend: Mutex<Option<Arc<NextcloudSyncBackend>>>,
+    display_protection: Mutex<Option<Arc<DisplayProtectionManager>>>,
 }
 
 impl fmt::Debug for DesktopAppState {
@@ -386,6 +388,7 @@ impl DesktopAppState {
             active_documents: Mutex::new(ActiveDocumentsState::default()),
             custom_storage_backend: Mutex::new(None),
             default_nextcloud_backend: Mutex::new(None),
+            display_protection: Mutex::new(None),
         })
     }
 
@@ -1152,6 +1155,8 @@ impl DesktopAppState {
         request: OpenDocumentSessionRequest,
         requested_mode: Option<CapabilityAccessMode>,
     ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
         let passphrase_handle = op_registry.register_secret(request.passphrase);
@@ -1464,6 +1469,8 @@ impl DesktopAppState {
     where
         F: FnOnce(Uuid, &OpenDocumentSessionDto, &[u8]) -> Result<R, DesktopError>,
     {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let now = self.now();
         let slot = lock_unpoisoned(&self.session);
         let active_session_id = match &*slot {
@@ -1730,6 +1737,8 @@ impl DesktopAppState {
     where
         F: FnOnce(&OpenDocumentSessionDto, &[u8]) -> Result<R, DesktopError>,
     {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let slot = lock_unpoisoned(&self.session);
         let active_session_id = match &*slot {
             SessionSlot::Unauthenticated => {
@@ -2503,6 +2512,58 @@ impl DesktopAppState {
         doc._plaintext_handle = doc.doc_registry.register_secret(commit.plaintext);
 
         Ok(doc.summary.clone())
+    }
+
+    // -----------------------------------------------------------------------
+    // OS Display-Capture Protection Helpers (#46 / #47)
+    // -----------------------------------------------------------------------
+
+    /// Attaches a [`DisplayProtectionManager`] used to enforce fail-closed OS
+    /// display-capture protection before sensitive documents are opened or read.
+    pub fn attach_display_protection(&self, manager: Arc<DisplayProtectionManager>) {
+        *lock_unpoisoned(&self.display_protection) = Some(manager);
+    }
+
+    /// Returns the attached [`DisplayProtectionManager`], if configured.
+    #[must_use]
+    pub fn display_protection_manager(&self) -> Option<Arc<DisplayProtectionManager>> {
+        lock_unpoisoned(&self.display_protection).clone()
+    }
+
+    /// Verifies that OS display-capture protection permits sensitive document access.
+    ///
+    /// Clones the manager `Arc` and releases `self.display_protection` before running
+    /// policy evaluation so no mutex is ever nested with `self.session` or
+    /// `self.active_documents`.
+    pub fn ensure_display_capture_protection_for_document_access(
+        &self,
+    ) -> Result<(), DesktopError> {
+        let manager = lock_unpoisoned(&self.display_protection).clone();
+        if let Some(mgr) = manager {
+            mgr.ensure_sensitive_document_access_allowed()?;
+        }
+        Ok(())
+    }
+
+    /// Immediately closes and zeroizes all active decrypted Rust-side document sessions
+    /// when OS display-capture protection degrades mid-session (without logging out the
+    /// authenticated user), acquiring locks strictly in canonical `session` -> `active_documents`
+    /// order.
+    #[must_use]
+    pub fn purge_documents_for_display_protection_loss(&self) -> PurgeSummary {
+        let drained = {
+            // Canonical lock order: `session` -> `active_documents`.
+            let _session_guard = lock_unpoisoned(&self.session);
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_active_documents_locked(&mut docs)
+        };
+        let summary = purge_drained_documents(drained);
+        tracing::warn!(
+            purged_document_sessions = summary.purged_document_sessions,
+            purged_secret_targets = summary.purged_secret_targets,
+            "purged active decrypted document sessions due to display-capture protection failure"
+        );
+        summary
     }
 
     #[cfg(test)]
