@@ -1,0 +1,54 @@
+# Enforceable AppArmor MAC profile for Veil sandboxed worker processes
+# (HLR §5, §7; Phase 3 Story #60).
+#
+# Install on Debian / Ubuntu / SUSE:
+#   sudo install -m 0644 crates/veil-sandbox/profiles/linux/apparmor-veil-worker /etc/apparmor.d/veil-worker
+#   sudo apparmor_parser -r -W /etc/apparmor.d/veil-worker
+
+abi <abi/3.0>,
+
+#include <tunables/global>
+
+profile veil-worker {/usr/libexec/veil/veil-worker,/usr/bin/veil-worker,/opt/veil/bin/veil-worker} flags=(attach_disconnected,mediate_deleted) {
+  # Mandatory zero-trust kernel denials (AppArmor `deny` overrides any allow rule)
+  deny network,
+  deny capability,
+  deny mount,
+  deny remount,
+  deny umount,
+  deny pivot_root,
+  deny ptrace,
+
+  # Forbid all user home directory and root directory access
+  deny @{HOME}/** rwlkmx,
+  deny /home/** rwlkmx,
+  deny /root/** rwlkmx,
+
+  # Forbid all filesystem writes and unauthorized child binary execution
+  deny /** w,
+  deny /** l,
+  deny /** k,
+  deny /** x,
+
+  # Allow read-only mapping of the Veil worker binary itself
+  /usr/libexec/veil/veil-worker mr,
+  /usr/bin/veil-worker mr,
+  /opt/veil/bin/veil-worker mr,
+
+  # Allow read-only shared libraries and dynamic linker cache
+  /usr/lib/** mr,
+  /usr/lib64/** mr,
+  /lib/** mr,
+  /lib64/** mr,
+  /etc/ld.so.cache r,
+
+  # Minimal non-persistent pseudo-device and self-proc reads
+  /dev/null r,
+  /dev/urandom r,
+  /proc/@{pid}/status r,
+  /proc/@{pid}/maps r,
+
+  # Allow supervisor termination signals and self signaling
+  signal (send, receive) peer=veil-worker,
+  signal (receive) set=(term, kill) peer=unconfined,
+}
