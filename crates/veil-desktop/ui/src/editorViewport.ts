@@ -157,7 +157,13 @@ function wipeTrackedDomControls(): void {
   }
 }
 
-function validateWatermarkSpecForEditor(spec: WatermarkSpecDto): string | null {
+function validateWatermarkSpecForEditor(
+  spec: WatermarkSpecDto,
+  expectedDocumentSessionId: string,
+): string | null {
+  if (spec.document_session_id !== expectedDocumentSessionId) {
+    return "Watermark specification document_session_id mismatch. Editor viewport blocked fail-closed.";
+  }
   if (spec.watermark_required && !spec.server_verified) {
     return "Mandatory watermark specification was not server-verified. Editor viewport blocked fail-closed.";
   }
@@ -182,20 +188,27 @@ function handleRuntimeEditorWatermarkFailClosed(
   documentSessionId: string,
   reason: string,
 ): void {
-  const activeDocId =
-    editorState.activeBuffer?.document_session_id ??
-    editorState.watermarkBlockedDocId;
-  if (activeDocId !== documentSessionId) {
+  const matchesDocument =
+    editorState.activeBuffer?.document_session_id === documentSessionId ||
+    editorState.pendingOpenDocumentId === documentSessionId ||
+    editorState.watermarkBlockedDocId === documentSessionId;
+  if (!matchesDocument) {
     return;
   }
+  purgeGeneration += 1;
   const wasAlreadyLocked = editorState.watermarkTamperLocked;
+  editorState.pendingOpenDocumentId = null;
+  editorState.busy = false;
   editorState.watermarkTamperLocked = true;
   editorState.watermarkTamperReason = reason;
   editorState.watermarkBlockedDocId = documentSessionId;
   editorState.activeBuffer = null;
   editorState.error = reason;
+  if (activeWatermarkController && !activeWatermarkController.isFailClosed()) {
+    destroyEditorViewportWatermark(false);
+  }
   // Immediately overwrite all live input/textarea controls and strip plaintext DOM nodes
-  // while leaving the active fail-closed banner mounted over `.editor-viewport-surface`.
+  // while leaving any active fail-closed banner mounted over `.editor-viewport-surface`.
   scrubEditorSurfacePreservingFailClosedBanner();
   if (!wasAlreadyLocked) {
     editorState.onWatermarkFailClosed?.(documentSessionId, reason);
@@ -362,10 +375,18 @@ export function syncEditorWatermarkSpec(
     );
     return;
   }
-  const violation = validateWatermarkSpecForEditor(spec);
+  const violation = validateWatermarkSpecForEditor(spec, documentSessionId);
   if (violation) {
     editorState.watermarkSpec = spec;
     lockEditorViewportFailClosed(documentSessionId, violation);
+    return;
+  }
+  if (editorState.activeBuffer === null) {
+    // Recovered from an earlier watermark verification error while no plaintext
+    // buffer is mounted: clear the blocked placeholder and tear down the transient
+    // fail-closed guard rather than rendering an empty watermarked surface.
+    destroyEditorViewportWatermark(true);
+    editorState.error = null;
     return;
   }
   editorState.watermarkSpec = spec;
@@ -378,29 +399,34 @@ export function syncEditorWatermarkSpec(
 
 /**
  * Engages fail-closed scrubbing on the editable viewport if server watermark
- * re-verification fails for the currently mounted document session.
+ * re-verification fails for the currently mounted or pending document session.
  */
 export function syncEditorWatermarkError(
   documentSessionId: string,
   errorMessage: string,
 ): void {
-  const activeDocId =
-    editorState.activeBuffer?.document_session_id ??
-    editorState.watermarkBlockedDocId;
-  if (activeDocId !== documentSessionId) {
+  const matchesDocument =
+    editorState.activeBuffer?.document_session_id === documentSessionId ||
+    editorState.pendingOpenDocumentId === documentSessionId ||
+    editorState.watermarkBlockedDocId === documentSessionId;
+  if (!matchesDocument) {
     return;
   }
+  purgeGeneration += 1;
+  editorState.pendingOpenDocumentId = null;
+  editorState.busy = false;
   editorState.watermarkSpec = null;
   editorState.watermarkError = errorMessage;
   editorState.watermarkBlockedDocId = documentSessionId;
   editorState.activeBuffer = null;
   editorState.error = errorMessage;
+  destroyEditorViewportWatermark(false);
   scrubEditorSurfacePreservingFailClosedBanner();
 }
 
 /**
  * Synchronizes a tamper-lock / claim-expiration fail-closed event from `main.ts`
- * onto the editable viewport if it is displaying `documentSessionId`.
+ * onto the editable viewport if it is displaying or opening `documentSessionId`.
  */
 export function lockEditorViewportFailClosed(
   documentSessionId: string,
@@ -430,14 +456,16 @@ export function mountEditorViewportWatermark(): WatermarkController | null {
 
   const surface = activeSurfaceEl;
   const spec = editorState.watermarkSpec;
+  const matchingSpec =
+    spec !== null && spec.document_session_id === docId ? spec : null;
 
   if (editorState.watermarkTamperLocked) {
     const reason =
       editorState.watermarkTamperReason ??
       "Watermark integrity violation or claim expiration locked this editable viewport fail-closed. Close and reopen the document to re-verify access.";
     scrubEditorSurfacePreservingFailClosedBanner();
-    activeWatermarkController = spec
-      ? attachWatermarkOverlay(surface, spec, {
+    activeWatermarkController = matchingSpec
+      ? attachWatermarkOverlay(surface, matchingSpec, {
           initialFailClosedReason: reason,
         })
       : attachFailClosedGuard(surface, reason);
@@ -455,16 +483,26 @@ export function mountEditorViewportWatermark(): WatermarkController | null {
   }
 
   if (spec) {
-    const specViolation = validateWatermarkSpecForEditor(spec);
+    const specViolation = validateWatermarkSpecForEditor(spec, docId);
     if (specViolation) {
+      purgeGeneration += 1;
+      editorState.pendingOpenDocumentId = null;
+      editorState.busy = false;
       editorState.watermarkTamperLocked = true;
       editorState.watermarkTamperReason = specViolation;
       editorState.watermarkBlockedDocId = docId;
       editorState.activeBuffer = null;
+      editorState.error = specViolation;
       scrubEditorSurfacePreservingFailClosedBanner();
-      activeWatermarkController = attachWatermarkOverlay(surface, spec, {
-        initialFailClosedReason: specViolation,
-      });
+      activeWatermarkController = matchingSpec
+        ? attachWatermarkOverlay(surface, matchingSpec, {
+            initialFailClosedReason: specViolation,
+          })
+        : attachFailClosedGuard(
+            surface,
+            specViolation,
+            "Editor Viewport Blocked — Watermark Session Mismatch",
+          );
       return activeWatermarkController;
     }
 
@@ -533,6 +571,9 @@ export async function openInEmbeddedEditor(
   onRender: () => void,
   options?: OpenInEmbeddedEditorOptions,
 ): Promise<void> {
+  // Invalidate any in-flight dispatchEdit, handleCloseEditorSession, refreshEditorHealth,
+  // or prior openInEmbeddedEditor before switching/clearing document or watermark state.
+  purgeGeneration += 1;
   const generation = purgeGeneration;
   const ipc: EditorViewportIpcDeps = {
     ...DEFAULT_EDITOR_IPC,
@@ -609,7 +650,7 @@ export async function openInEmbeddedEditor(
       return;
     }
 
-    const specViolation = validateWatermarkSpecForEditor(spec);
+    const specViolation = validateWatermarkSpecForEditor(spec, documentSessionId);
     if (specViolation) {
       editorState.watermarkSpec = spec;
       editorState.watermarkRequired = spec.watermark_required;
@@ -629,6 +670,16 @@ export async function openInEmbeddedEditor(
       generation !== purgeGeneration ||
       editorState.pendingOpenDocumentId !== documentSessionId
     ) {
+      return;
+    }
+    if (buffer.document_session_id !== documentSessionId) {
+      const mismatchReason =
+        "Editor session buffer document_session_id mismatch. Editor viewport blocked fail-closed.";
+      editorState.watermarkSpec = null;
+      editorState.watermarkError = mismatchReason;
+      editorState.watermarkBlockedDocId = documentSessionId;
+      editorState.error = mismatchReason;
+      options?.onWatermarkError?.(documentSessionId, mismatchReason);
       return;
     }
 
@@ -671,6 +722,10 @@ async function dispatchEdit(
   if (
     editorState.watermarkTamperLocked ||
     editorState.watermarkBlockedDocId !== null ||
+    editorState.watermarkError !== null ||
+    editorState.activeBuffer?.document_session_id !== documentSessionId ||
+    (editorState.watermarkSpec !== null &&
+      editorState.watermarkSpec.document_session_id !== documentSessionId) ||
     activeWatermarkController?.isFailClosed()
   ) {
     return;
@@ -684,14 +739,30 @@ async function dispatchEdit(
       document_session_id: documentSessionId,
       operation,
     });
-    if (generation !== purgeGeneration || editorState.watermarkTamperLocked) {
+    if (
+      generation !== purgeGeneration ||
+      editorState.watermarkTamperLocked ||
+      editorState.watermarkBlockedDocId !== null ||
+      editorState.watermarkError !== null ||
+      editorState.activeBuffer?.document_session_id !== documentSessionId ||
+      updated.document_session_id !== documentSessionId ||
+      (editorState.watermarkSpec !== null &&
+        editorState.watermarkSpec.document_session_id !== documentSessionId) ||
+      activeWatermarkController?.isFailClosed()
+    ) {
       return;
     }
     editorState.activeBuffer = updated;
     editorState.health = updated.runtime;
     editorState.notice = `Applied in-memory edit (rev #${updated.revision}, ${updated.plaintext_bytes} B).`;
   } catch (err) {
-    if (generation !== purgeGeneration) {
+    if (
+      generation !== purgeGeneration ||
+      editorState.watermarkTamperLocked ||
+      editorState.watermarkBlockedDocId !== null ||
+      editorState.watermarkError !== null ||
+      editorState.activeBuffer?.document_session_id !== documentSessionId
+    ) {
       return;
     }
     editorState.error = formatIpcError(err);
@@ -1140,23 +1211,34 @@ export function renderEditorViewportCard(
     );
   }
 
+  const specForActiveDoc =
+    activeOrBlockedDocId !== null &&
+    editorState.watermarkSpec !== null &&
+    editorState.watermarkSpec.document_session_id === activeOrBlockedDocId
+      ? editorState.watermarkSpec
+      : null;
+  const specMismatch =
+    activeOrBlockedDocId !== null &&
+    editorState.watermarkSpec !== null &&
+    editorState.watermarkSpec.document_session_id !== activeOrBlockedDocId;
+
   if (editorState.watermarkTamperLocked) {
     statusBar.appendChild(
       createEl("span", "editor-pill editor-health-failed", "Watermark Tamper-Locked"),
     );
-  } else if (editorState.watermarkError !== null) {
+  } else if (editorState.watermarkError !== null || specMismatch) {
     statusBar.appendChild(
       createEl("span", "editor-pill editor-health-failed", "Watermark Fail-Closed"),
     );
-  } else if (editorState.watermarkSpec?.server_verified) {
+  } else if (specForActiveDoc?.server_verified) {
     statusBar.appendChild(
       createEl(
         "span",
         "editor-pill editor-clean-badge",
-        `Watermark Verified · ${editorState.watermarkSpec.client_ip}`,
+        `Watermark Verified · ${specForActiveDoc.client_ip}`,
       ),
     );
-  } else if (editorState.watermarkSpec) {
+  } else if (specForActiveDoc) {
     statusBar.appendChild(
       createEl("span", "editor-pill editor-transport-badge", "Watermark Active"),
     );
@@ -1214,7 +1296,10 @@ export function renderEditorViewportCard(
     editorState.watermarkTamperLocked ||
     editorState.watermarkError !== null ||
     (editorState.watermarkSpec !== null &&
-      validateWatermarkSpecForEditor(editorState.watermarkSpec) !== null) ||
+      validateWatermarkSpecForEditor(
+        editorState.watermarkSpec,
+        activeOrBlockedDocId,
+      ) !== null) ||
     (editorState.watermarkSpec === null && editorState.watermarkRequired);
 
   if (buffer && !isFailClosed) {

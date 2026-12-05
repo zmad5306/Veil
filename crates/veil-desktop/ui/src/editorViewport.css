@@ -1,5 +1,5 @@
 /* Embedded Document Editor Viewport styles (#36)
- * Loaded directly from editorViewport.ts so Vite bundles into single CSS
+ * Loaded from main.ts so Vite bundles into single CSS
  * with zero inline style attributes (strict `style-src 'self'` CSP).
  */
 
