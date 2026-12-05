@@ -1254,6 +1254,134 @@ IFS= read -r _wait_forever
     }
 
     #[test]
+    fn linux_seccomp_two_stage_stacking_pre_exec_launcher_to_strict_worker() {
+        let arch = SeccompArch::host().expect("supported Linux arch");
+        let launcher_eperm = compile_seccomp_filter(
+            arch,
+            SeccompProfile::PreExecLauncher,
+            SeccompDefaultAction::Errno(LINUX_EPERM),
+        )
+        .expect("compile PreExecLauncher(EPERM)");
+        let launcher_kill = compile_seccomp_filter(
+            arch,
+            SeccompProfile::PreExecLauncher,
+            SeccompDefaultAction::KillProcess,
+        )
+        .expect("compile PreExecLauncher(KillProcess)");
+        let strict_eperm = compile_seccomp_filter(
+            arch,
+            SeccompProfile::StrictWorker,
+            SeccompDefaultAction::Errno(LINUX_EPERM),
+        )
+        .expect("compile StrictWorker(EPERM)");
+
+        let dev_null = CString::new("/dev/null").unwrap();
+        let deny_write_path = CString::new("/tmp/veil-seccomp-stack-deny-test").unwrap();
+        let exec_target = CString::new("/bin/true").unwrap();
+
+        // Case 1: PreExecLauncher(EPERM) -> StrictWorker(EPERM)
+        let pid = test_fork();
+        assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
+        if pid == 0 {
+            // Stage 1: install PreExecLauncher.
+            if install_seccomp_filter_raw(&launcher_eperm).is_err() {
+                test_exit(10);
+            }
+            // Non-stacking prctl (e.g. PR_SET_DUMPABLE) must already be blocked in Stage 1.
+            let (rc, err) = test_prctl_set_dumpable(1);
+            if rc != -1 || err != libc::EPERM {
+                test_exit(11);
+            }
+            // Stage 2: stack StrictWorker on top of PreExecLauncher -> MUST succeed!
+            if install_seccomp_filter_raw(&strict_eperm).is_err() {
+                test_exit(12);
+            }
+            // Allowed: getpid() and read-only openat("/dev/null", O_RDONLY | O_CLOEXEC).
+            if test_getpid() <= 0 {
+                test_exit(13);
+            }
+            let ro_fd = test_openat(&dev_null, libc::O_RDONLY | libc::O_CLOEXEC, 0);
+            if ro_fd < 0 {
+                test_exit(14);
+            }
+            let _ = test_close(ro_fd);
+
+            // Blocked after stacking: execve -> EPERM.
+            let (rc, err) = test_execve(&exec_target);
+            if rc != -1 || err != libc::EPERM {
+                test_exit(20);
+            }
+            // Blocked after stacking: prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) -> EPERM.
+            let (rc, err) = test_prctl_set_no_new_privs();
+            if rc != -1 || err != libc::EPERM {
+                test_exit(21);
+            }
+            // Blocked after stacking: prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...) -> EPERM.
+            let (rc, err) = test_prctl_set_seccomp_null();
+            if rc != -1 || err != libc::EPERM {
+                test_exit(22);
+            }
+            // Blocked after stacking: socket -> EPERM.
+            let (rc, err) = test_socket_inet();
+            if rc != -1 || err != libc::EPERM {
+                test_exit(23);
+            }
+            // Blocked after stacking: openat(O_CREAT | O_WRONLY) -> EPERM.
+            let (rc, err) = test_openat_with_errno(
+                &deny_write_path,
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o600,
+            );
+            if rc != -1 || err != libc::EPERM {
+                test_exit(24);
+            }
+
+            test_exit(0);
+        }
+        let status = test_waitpid(pid).expect("waitpid stacked child");
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "two-stage seccomp stacking (EPERM) child failed: exited={} code={} signaled={} sig={}",
+            libc::WIFEXITED(status),
+            libc::WEXITSTATUS(status),
+            libc::WIFSIGNALED(status),
+            libc::WTERMSIG(status)
+        );
+
+        // Case 2: PreExecLauncher(KillProcess) -> StrictWorker(EPERM) must NOT kill during Stage 2!
+        let pid_kill = test_fork();
+        assert!(pid_kill >= 0, "fork failed: {}", io::Error::last_os_error());
+        if pid_kill == 0 {
+            if install_seccomp_filter_raw(&launcher_kill).is_err() {
+                test_exit(30);
+            }
+            if install_seccomp_filter_raw(&strict_eperm).is_err() {
+                test_exit(31);
+            }
+            // Read-only openat succeeds; execve now fails with EPERM from StrictWorker.
+            let ro_fd = test_openat(&dev_null, libc::O_RDONLY | libc::O_CLOEXEC, 0);
+            if ro_fd < 0 {
+                test_exit(32);
+            }
+            let _ = test_close(ro_fd);
+            let (rc, err) = test_execve(&exec_target);
+            if rc != -1 || err != libc::EPERM {
+                test_exit(33);
+            }
+            test_exit(0);
+        }
+        let status_kill = test_waitpid(pid_kill).expect("waitpid kill-stage1 stacked child");
+        assert!(
+            libc::WIFEXITED(status_kill) && libc::WEXITSTATUS(status_kill) == 0,
+            "two-stage seccomp stacking (KillProcess->EPERM) child failed: exited={} code={} signaled={} sig={}",
+            libc::WIFEXITED(status_kill),
+            libc::WEXITSTATUS(status_kill),
+            libc::WIFSIGNALED(status_kill),
+            libc::WTERMSIG(status_kill)
+        );
+    }
+
+    #[test]
     #[ignore = "requires privileged cgroup v2 delegation or host AppArmor/SELinux enforcement"]
     fn linux_privileged_cgroup_and_mac_enforcement_smoke() {
         let cg = veil_sandbox::linux::probe_cgroup_v2_capabilities(None);
@@ -1422,6 +1550,57 @@ IFS= read -r _wait_forever
         let addr_len = u32::try_from(core::mem::size_of::<libc::sockaddr_in>()).unwrap_or(16);
         // SAFETY: `addr_ptr` points to a valid `sockaddr_in` of length `addr_len`.
         let rc = unsafe { libc::bind(999, addr_ptr, addr_len) };
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        (rc, err)
+    }
+
+    #[allow(unsafe_code)]
+    fn test_prctl_set_dumpable(val: libc::c_ulong) -> (c_int, c_int) {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, val, 0, 0, 0)` passes all 5 integer arguments
+        // with explicit `c_ulong` variadic widths and is async-signal-safe.
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                val,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        (rc, err)
+    }
+
+    #[allow(unsafe_code)]
+    fn test_prctl_set_no_new_privs() -> (c_int, c_int) {
+        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` passes all 5 integer arguments
+        // with explicit `c_ulong` variadic widths and is async-signal-safe.
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        (rc, err)
+    }
+
+    #[allow(unsafe_code)]
+    fn test_prctl_set_seccomp_null() -> (c_int, c_int) {
+        // SAFETY: `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, NULL, 0, 0)` passes explicit
+        // `c_ulong` variadic widths; seccomp denies this syscall before the kernel reads arg2.
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::c_ulong::from(libc::SECCOMP_MODE_FILTER),
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
         let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
         (rc, err)
     }

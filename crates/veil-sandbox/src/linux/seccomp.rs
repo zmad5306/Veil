@@ -8,18 +8,20 @@
 //!   and evaluates programs deterministically via [`evaluate_seccomp_program`] on Linux,
 //!   macOS, and Windows.
 //! - **Two-Stage Stacked Profiles:**
-//!   - [`SeccompProfile::PreExecLauncher`]: strict allowlist permitting `execve` solely so
+//!   - [`SeccompProfile::PreExecLauncher`]: strict allowlist permitting `execve` plus
+//!     strictly argument-checked `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` and
+//!     `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0)` solely so
 //!     [`crate::linux::LinuxNamespaceSandboxExecutor`] can install the filter inside
-//!     `pre_exec` immediately prior to `execve("/veil-worker")`. Because classic
-//!     `seccomp-bpf` is stateless, `execve` remains permitted after launch (`execveat`,
-//!     `clone`/`fork`/`vfork`, `socket`, `connect`, `bind`, `ptrace`, `mount`, and all
-//!     file writes remain blocked).
-//!   - [`SeccompProfile::StrictWorker`]: blocks `execve` and `execveat` in addition to
-//!     `socket`, `connect`, `bind`, `ptrace`, `mount`, `clone`/`fork`, `openat2`,
-//!     `creat`, `unlink*`, `rename*`, `mkdir*`, `bpf`, `io_uring_setup`, `ioctl`,
-//!     `prctl`, and write/create `openat`/`open` flags. Veil worker binaries MUST stack
+//!     `pre_exec` immediately prior to `execve("/veil-worker")` and the worker can then
+//!     stack [`SeccompProfile::StrictWorker`] on startup. All other `prctl` options and
+//!     arguments, `execveat`, `clone`/`fork`/`vfork`, `socket`, `connect`, `bind`,
+//!     `ptrace`, `mount`, and all file writes remain blocked.
+//!   - [`SeccompProfile::StrictWorker`]: blocks `execve`, `execveat`, and ALL `prctl`
+//!     calls in addition to `socket`, `connect`, `bind`, `ptrace`, `mount`, `clone`/`fork`,
+//!     `openat2`, `creat`, `unlink*`, `rename*`, `mkdir*`, `bpf`, `io_uring_setup`,
+//!     `ioctl`, and write/create `openat`/`open` flags. Veil worker binaries MUST stack
 //!     `StrictWorker` immediately on startup via [`install_seccomp_filter`] to permanently
-//!     block post-launch self-`execve`.
+//!     seal both post-launch self-`execve` and `prctl`.
 //! - **PID-Namespace Pairing Invariant (`PRLIMIT64` / `TGKILL`):**
 //!   - `prlimit64` and `tgkill` are permitted for libc/runtime thread and stack
 //!     self-management. Inside [`crate::linux::LinuxNamespaceSandboxExecutor`]'s isolated
@@ -118,6 +120,13 @@ pub const FORBIDDEN_OPEN_FLAGS_MASK: u32 = LINUX_O_WRONLY
     | LINUX_O_APPEND
     | LINUX_O_TMPFILE_BIT;
 
+/// Linux `PR_SET_SECCOMP` `prctl` option (identical on `x86_64` and `aarch64`).
+pub const LINUX_PR_SET_SECCOMP: u32 = 22;
+/// Linux `PR_SET_NO_NEW_PRIVS` `prctl` option (identical on `x86_64` and `aarch64`).
+pub const LINUX_PR_SET_NO_NEW_PRIVS: u32 = 38;
+/// Linux `SECCOMP_MODE_FILTER` value for `prctl(PR_SET_SECCOMP, ...)` (identical on `x86_64` and `aarch64`).
+pub const LINUX_SECCOMP_MODE_FILTER: u32 = 2;
+
 /// Byte offset of `seccomp_data.nr` (`u32`).
 pub const SECCOMP_DATA_OFFSET_NR: u32 = 0;
 /// Byte offset of `seccomp_data.arch` (`u32`).
@@ -126,14 +135,26 @@ pub const SECCOMP_DATA_OFFSET_ARCH: u32 = 4;
 pub const SECCOMP_DATA_OFFSET_IP_LO: u32 = 8;
 /// Byte offset of `seccomp_data.instruction_pointer` high 32 bits.
 pub const SECCOMP_DATA_OFFSET_IP_HI: u32 = 12;
-/// Byte offset of `seccomp_data.args[1]` low 32 bits (`open` flags on `x86_64`).
+/// Byte offset of `seccomp_data.args[0]` low 32 bits (`prctl` option).
+pub const SECCOMP_DATA_OFFSET_ARG0_LO: u32 = 16;
+/// Byte offset of `seccomp_data.args[0]` high 32 bits (`prctl` option high word).
+pub const SECCOMP_DATA_OFFSET_ARG0_HI: u32 = 20;
+/// Byte offset of `seccomp_data.args[1]` low 32 bits (`open` flags on `x86_64` / `prctl` arg2).
 pub const SECCOMP_DATA_OFFSET_ARG1_LO: u32 = 24;
-/// Byte offset of `seccomp_data.args[1]` high 32 bits (`open` flags high word on `x86_64`).
+/// Byte offset of `seccomp_data.args[1]` high 32 bits (`open` flags high word / `prctl` arg2 high word).
 pub const SECCOMP_DATA_OFFSET_ARG1_HI: u32 = 28;
-/// Byte offset of `seccomp_data.args[2]` low 32 bits (`openat` flags).
+/// Byte offset of `seccomp_data.args[2]` low 32 bits (`openat` flags / `prctl` arg3).
 pub const SECCOMP_DATA_OFFSET_ARG2_LO: u32 = 32;
-/// Byte offset of `seccomp_data.args[2]` high 32 bits (`openat` flags high word).
+/// Byte offset of `seccomp_data.args[2]` high 32 bits (`openat` flags high word / `prctl` arg3 high word).
 pub const SECCOMP_DATA_OFFSET_ARG2_HI: u32 = 36;
+/// Byte offset of `seccomp_data.args[3]` low 32 bits (`prctl` arg4).
+pub const SECCOMP_DATA_OFFSET_ARG3_LO: u32 = 40;
+/// Byte offset of `seccomp_data.args[3]` high 32 bits (`prctl` arg4 high word).
+pub const SECCOMP_DATA_OFFSET_ARG3_HI: u32 = 44;
+/// Byte offset of `seccomp_data.args[4]` low 32 bits (`prctl` arg5).
+pub const SECCOMP_DATA_OFFSET_ARG4_LO: u32 = 48;
+/// Byte offset of `seccomp_data.args[4]` high 32 bits (`prctl` arg5 high word).
+pub const SECCOMP_DATA_OFFSET_ARG4_HI: u32 = 52;
 /// Total size of Linux `struct seccomp_data` in bytes.
 pub const SECCOMP_DATA_SIZE_BYTES: u32 = 64;
 
@@ -583,10 +604,12 @@ pub enum SeccompProfile {
     /// addition to network, ptrace, mount, process-creation, and write syscalls.
     #[default]
     StrictWorker,
-    /// Identical strict allowlist except permitting `execve` so a parent sandbox
-    /// launcher can install the BPF filter inside `pre_exec` immediately before
-    /// `execve("/veil-worker")` (still blocking `execveat`, `clone`, `fork`,
-    /// `socket`, `connect`, `bind`, `ptrace`, `mount`, and all file writes).
+    /// Identical strict allowlist except permitting `execve` plus strictly argument-checked
+    /// `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` and `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0)`
+    /// so a parent sandbox launcher can install the BPF filter inside `pre_exec` immediately before
+    /// `execve("/veil-worker")` and the worker can then stack [`Self::StrictWorker`] on startup
+    /// (all other `prctl` calls, `execveat`, `clone`, `fork`, `socket`, `connect`, `bind`, `ptrace`,
+    /// `mount`, and all file writes remain blocked).
     PreExecLauncher,
 }
 
@@ -709,6 +732,9 @@ const _: () = {
     assert!(
         core::mem::offset_of!(BpfInstruction, k) == core::mem::offset_of!(libc::sock_filter, k)
     );
+    assert!(libc::PR_SET_SECCOMP == 22);
+    assert!(libc::PR_SET_NO_NEW_PRIVS == 38);
+    assert!(libc::SECCOMP_MODE_FILTER == 2);
 };
 
 /// Compiled and validated classic BPF `seccomp` program.
@@ -887,6 +913,18 @@ pub fn compile_seccomp_filter(
         }
     }
 
+    // 4b. In `PreExecLauncher`, permit ONLY the two exact `prctl` calls required for
+    //     stage-2 stacking of `StrictWorker` (`PR_SET_NO_NEW_PRIVS(1, 0, 0, 0)` and
+    //     `PR_SET_SECCOMP(SECCOMP_MODE_FILTER, &fprog, 0, 0)`). All other `prctl`
+    //     options/arguments fall through to `deny_ret`, and `StrictWorker` denies ALL `prctl`.
+    if profile == SeccompProfile::PreExecLauncher {
+        let prctl_nr = match arch {
+            SeccompArch::X86_64 => nr_x86_64::PRCTL,
+            SeccompArch::Aarch64 => nr_aarch64::PRCTL,
+        };
+        emit_pre_exec_prctl_check(&mut insns, prctl_nr, deny_ret);
+    }
+
     // 5. Build exact allowlist table for the target architecture and profile.
     let base_allowlist = match arch {
         SeccompArch::X86_64 => ALLOWED_SYSCALLS_X86_64,
@@ -947,6 +985,67 @@ fn emit_readonly_open_check(
     // Verify low 32 bits contain none of FORBIDDEN_OPEN_FLAGS_MASK.
     insns.push(BpfInstruction::ld_w_abs(flags_lo_offset));
     insns.push(BpfInstruction::jmp_jset_k(FORBIDDEN_OPEN_FLAGS_MASK, 0, 1));
+    insns.push(BpfInstruction::ret_k(deny_ret));
+    insns.push(BpfInstruction::ret_k(SECCOMP_RET_ALLOW));
+}
+
+/// Emits a 26-instruction argument-checked `prctl` rule for [`SeccompProfile::PreExecLauncher`].
+///
+/// Permits **only**:
+/// 1. `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`
+/// 2. `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0)`
+///
+/// If `A != prctl_nr`, jumps past the entire block with `A` still holding `seccomp_data.nr`.
+fn emit_pre_exec_prctl_check(insns: &mut Vec<BpfInstruction>, prctl_nr: u32, deny_ret: u32) {
+    // 0: If `A != prctl_nr`, skip the remaining 25 instructions (preserving `A == nr`).
+    insns.push(BpfInstruction::jmp_jeq_k(prctl_nr, 0, 25));
+
+    // Common invariants for both allowed calls:
+    //   arg0_hi == 0, arg1_hi == 0, arg3_hi == 0, arg3_lo == 0, arg4_hi == 0, arg4_lo == 0.
+    // Any mismatch jumps to relative pc 24 (`RET deny_ret`).
+    // 1..=2
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG0_HI));
+    insns.push(BpfInstruction::jmp_jeq_k(0, 0, 21));
+    // 3..=4
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG1_HI));
+    insns.push(BpfInstruction::jmp_jeq_k(0, 0, 19));
+    // 5..=6
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG3_HI));
+    insns.push(BpfInstruction::jmp_jeq_k(0, 0, 17));
+    // 7..=8
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG3_LO));
+    insns.push(BpfInstruction::jmp_jeq_k(0, 0, 15));
+    // 9..=10
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG4_HI));
+    insns.push(BpfInstruction::jmp_jeq_k(0, 0, 13));
+    // 11..=12
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG4_LO));
+    insns.push(BpfInstruction::jmp_jeq_k(0, 0, 11));
+
+    // 13..=14: Dispatch on `arg0_lo`.
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG0_LO));
+    insns.push(BpfInstruction::jmp_jeq_k(LINUX_PR_SET_NO_NEW_PRIVS, 0, 6));
+
+    // Branch 1: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` -> require arg1_lo == 1, arg2 == 0.
+    // 15..=16
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG1_LO));
+    insns.push(BpfInstruction::jmp_jeq_k(1, 0, 7));
+    // 17..=18
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG2_HI));
+    insns.push(BpfInstruction::jmp_jeq_k(0, 0, 5));
+    // 19..=20 (true -> pc 25 ALLOW; false -> pc 24 DENY)
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG2_LO));
+    insns.push(BpfInstruction::jmp_jeq_k(0, 4, 3));
+
+    // Branch 2: `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0)`.
+    // Accumulator `A` still holds `arg0_lo` loaded at relative pc 13.
+    // 21
+    insns.push(BpfInstruction::jmp_jeq_k(LINUX_PR_SET_SECCOMP, 0, 2));
+    // 22..=23 (true -> pc 25 ALLOW; false -> pc 24 DENY)
+    insns.push(BpfInstruction::ld_w_abs(SECCOMP_DATA_OFFSET_ARG1_LO));
+    insns.push(BpfInstruction::jmp_jeq_k(LINUX_SECCOMP_MODE_FILTER, 1, 0));
+
+    // 24: DENY, 25: ALLOW
     insns.push(BpfInstruction::ret_k(deny_ret));
     insns.push(BpfInstruction::ret_k(SECCOMP_RET_ALLOW));
 }
@@ -1456,5 +1555,154 @@ mod tests {
         )
         .expect("compile");
         assert!(validate_bpf_program_noalloc(valid.instructions()).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn evaluator_pre_exec_launcher_allows_only_exact_seccomp_stacking_prctl_calls() {
+        const PR_SET_PDEATHSIG_VAL: u64 = 1;
+        const PR_SET_DUMPABLE_VAL: u64 = 4;
+        const PR_SET_NAME_VAL: u64 = 15;
+        const SECCOMP_MODE_STRICT_VAL: u64 = 1;
+        const FAKE_FPROG_PTR: u64 = 0x0000_7fff_dead_beef;
+
+        let nnp = u64::from(LINUX_PR_SET_NO_NEW_PRIVS);
+        let set_seccomp = u64::from(LINUX_PR_SET_SECCOMP);
+        let mode_filter = u64::from(LINUX_SECCOMP_MODE_FILTER);
+
+        for (arch, prctl_nr) in [
+            (SeccompArch::X86_64, nr_x86_64::PRCTL),
+            (SeccompArch::Aarch64, nr_aarch64::PRCTL),
+        ] {
+            for action in [
+                SeccompDefaultAction::Errno(LINUX_EPERM),
+                SeccompDefaultAction::KillProcess,
+            ] {
+                let deny = action.to_ret_code();
+                let launcher =
+                    compile_seccomp_filter(arch, SeccompProfile::PreExecLauncher, action)
+                        .expect("launcher compiles");
+                let strict = compile_seccomp_filter(arch, SeccompProfile::StrictWorker, action)
+                    .expect("strict compiles");
+
+                // 1. Exact two permitted calls under PreExecLauncher (and DENIED under StrictWorker).
+                let allowed_cases: &[(&str, [u64; 6])] = &[
+                    ("PR_SET_NO_NEW_PRIVS(1,0,0,0)", [nnp, 1, 0, 0, 0, 0]),
+                    (
+                        "PR_SET_SECCOMP(FILTER,&fprog,0,0)",
+                        [set_seccomp, mode_filter, FAKE_FPROG_PTR, 0, 0, 0],
+                    ),
+                    (
+                        "PR_SET_SECCOMP(FILTER,0,0,0)",
+                        [set_seccomp, mode_filter, 0, 0, 0, 0],
+                    ),
+                ];
+                for &(label, args) in allowed_cases {
+                    let data = SeccompData::new(arch, prctl_nr).with_args(args);
+                    assert_eq!(
+                        evaluate_seccomp_program(launcher.instructions(), &data).expect("eval"),
+                        SECCOMP_RET_ALLOW,
+                        "PreExecLauncher must allow `{label}` on {arch:?}"
+                    );
+                    assert_eq!(
+                        evaluate_seccomp_program(strict.instructions(), &data).expect("eval"),
+                        deny,
+                        "StrictWorker must deny `{label}` on {arch:?}"
+                    );
+                }
+
+                // 2. All other prctl options, invalid arguments, and upper-32-bit smuggling
+                //    MUST be denied by BOTH PreExecLauncher and StrictWorker.
+                let denied_cases: &[(&str, [u64; 6])] = &[
+                    ("PR_SET_DUMPABLE(1)", [PR_SET_DUMPABLE_VAL, 1, 0, 0, 0, 0]),
+                    ("PR_SET_NAME", [PR_SET_NAME_VAL, FAKE_FPROG_PTR, 0, 0, 0, 0]),
+                    ("PR_SET_PDEATHSIG", [PR_SET_PDEATHSIG_VAL, 9, 0, 0, 0, 0]),
+                    ("PR_SET_NO_NEW_PRIVS(0)", [nnp, 0, 0, 0, 0, 0]),
+                    ("PR_SET_NO_NEW_PRIVS(2)", [nnp, 2, 0, 0, 0, 0]),
+                    ("PR_SET_NO_NEW_PRIVS(1,1,0,0)", [nnp, 1, 1, 0, 0, 0]),
+                    (
+                        "PR_SET_NO_NEW_PRIVS(1,1<<32,0,0)",
+                        [nnp, 1, 1 << 32, 0, 0, 0],
+                    ),
+                    ("PR_SET_NO_NEW_PRIVS(1,0,1,0)", [nnp, 1, 0, 1, 0, 0]),
+                    (
+                        "PR_SET_NO_NEW_PRIVS(1,0,1<<32,0)",
+                        [nnp, 1, 0, 1 << 32, 0, 0],
+                    ),
+                    ("PR_SET_NO_NEW_PRIVS(1,0,0,1)", [nnp, 1, 0, 0, 1, 0]),
+                    (
+                        "PR_SET_NO_NEW_PRIVS(1,0,0,1<<32)",
+                        [nnp, 1, 0, 0, 1 << 32, 0],
+                    ),
+                    (
+                        "PR_SET_NO_NEW_PRIVS arg0 upper-32 smuggle",
+                        [nnp | (1 << 32), 1, 0, 0, 0, 0],
+                    ),
+                    (
+                        "PR_SET_NO_NEW_PRIVS arg1 upper-32 smuggle",
+                        [nnp, 1 | (1 << 32), 0, 0, 0, 0],
+                    ),
+                    (
+                        "PR_SET_SECCOMP(STRICT)",
+                        [set_seccomp, SECCOMP_MODE_STRICT_VAL, 0, 0, 0, 0],
+                    ),
+                    (
+                        "PR_SET_SECCOMP(0)",
+                        [set_seccomp, 0, FAKE_FPROG_PTR, 0, 0, 0],
+                    ),
+                    (
+                        "PR_SET_SECCOMP arg0 upper-32 smuggle",
+                        [
+                            set_seccomp | (1 << 32),
+                            mode_filter,
+                            FAKE_FPROG_PTR,
+                            0,
+                            0,
+                            0,
+                        ],
+                    ),
+                    (
+                        "PR_SET_SECCOMP arg1 upper-32 smuggle",
+                        [
+                            set_seccomp,
+                            mode_filter | (1 << 32),
+                            FAKE_FPROG_PTR,
+                            0,
+                            0,
+                            0,
+                        ],
+                    ),
+                    (
+                        "PR_SET_SECCOMP non-zero arg3 lo",
+                        [set_seccomp, mode_filter, FAKE_FPROG_PTR, 1, 0, 0],
+                    ),
+                    (
+                        "PR_SET_SECCOMP non-zero arg3 hi",
+                        [set_seccomp, mode_filter, FAKE_FPROG_PTR, 1 << 32, 0, 0],
+                    ),
+                    (
+                        "PR_SET_SECCOMP non-zero arg4 lo",
+                        [set_seccomp, mode_filter, FAKE_FPROG_PTR, 0, 1, 0],
+                    ),
+                    (
+                        "PR_SET_SECCOMP non-zero arg4 hi",
+                        [set_seccomp, mode_filter, FAKE_FPROG_PTR, 0, 1 << 32, 0],
+                    ),
+                ];
+                for &(label, args) in denied_cases {
+                    let data = SeccompData::new(arch, prctl_nr).with_args(args);
+                    assert_eq!(
+                        evaluate_seccomp_program(launcher.instructions(), &data).expect("eval"),
+                        deny,
+                        "PreExecLauncher must deny `{label}` on {arch:?}"
+                    );
+                    assert_eq!(
+                        evaluate_seccomp_program(strict.instructions(), &data).expect("eval"),
+                        deny,
+                        "StrictWorker must deny `{label}` on {arch:?}"
+                    );
+                }
+            }
+        }
     }
 }

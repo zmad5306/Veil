@@ -99,121 +99,274 @@ pub fn validate_apparmor_profile(profile: &str) -> Result<(), SandboxError> {
         ));
     }
 
-    let mut brace_depth: i32 = 0;
-    let mut profile_count: usize = 0;
     let mut in_profile_block = false;
+    let mut profile_count: usize = 0;
     let mut denials = AppArmorProfileDenials::default();
 
     for (line_idx, raw_line) in profile.lines().enumerate() {
+        let line_no = line_idx + 1;
         let cleaned = strip_apparmor_comment(raw_line);
         if cleaned.is_empty() {
             continue;
         }
 
         let normalized = normalize_whitespace(cleaned);
-        let open_count = i32::try_from(cleaned.bytes().filter(|&b| b == b'{').count()).unwrap_or(0);
-        let close_count =
-            i32::try_from(cleaned.bytes().filter(|&b| b == b'}').count()).unwrap_or(0);
-        let prev_depth = brace_depth;
-        brace_depth += open_count - close_count;
-        if brace_depth < 0 {
-            return Err(SandboxError::InvalidPolicy(format!(
-                "unbalanced closing brace `}}` in AppArmor profile at line {}",
-                line_idx + 1
-            )));
+
+        if !in_profile_block {
+            // Top-level directives allowed only outside `profile { ... }` blocks.
+            if normalized.starts_with("#include") || normalized.starts_with("include ") {
+                if normalized.contains('{') || normalized.contains('}') || normalized.contains(',')
+                {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "AppArmor profile line {line_no} contains malformed include directive `{normalized}`"
+                    )));
+                }
+                continue;
+            }
+            if normalized.starts_with("abi ") {
+                if !normalized.ends_with(',')
+                    || normalized.contains('{')
+                    || normalized.contains('}')
+                    || split_apparmor_rules(&normalized, line_no)?.len() != 1
+                {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "AppArmor profile line {line_no} contains malformed abi directive `{normalized}`"
+                    )));
+                }
+                continue;
+            }
+
+            // Must be a clean top-level profile header ending with `{` (no trailing inline rules).
+            validate_apparmor_profile_header(&normalized, line_no)?;
+            in_profile_block = true;
+            denials = AppArmorProfileDenials::default();
+            continue;
         }
 
-        let lower = normalized.to_ascii_lowercase();
-        let is_profile_header = prev_depth == 0
-            && (normalized.starts_with("profile ")
-                || normalized.starts_with('/')
-                || normalized.starts_with('^'))
-            && open_count > 0;
-        let is_nested_header = prev_depth > 0 && normalized.ends_with('{');
+        // Inside a top-level `profile { ... }` block (`brace_depth == 1`).
+        if normalized == "}" {
+            denials.verify_complete()?;
+            denials = AppArmorProfileDenials::default();
+            in_profile_block = false;
+            profile_count += 1;
+            continue;
+        }
 
-        if is_profile_header || is_nested_header {
+        // Reject nested subprofiles, hats, inline blocks, or stray braces fail-closed.
+        let lower = normalized.to_ascii_lowercase();
+        if normalized.starts_with('^')
+            || lower.starts_with("profile ")
+            || lower.starts_with("hat ")
+            || normalized.ends_with('{')
+            || normalized.ends_with('}')
+        {
             if lower.contains("complain") || lower.contains("unconfined") {
                 return Err(SandboxError::InvalidPolicy(format!(
-                    "AppArmor profile line {} uses forbidden permissive flag (`complain`/`unconfined`)",
-                    line_idx + 1
+                    "AppArmor profile line {line_no} uses forbidden permissive flag (`complain`/`unconfined`)"
                 )));
             }
-            if is_profile_header {
-                in_profile_block = true;
-                denials = AppArmorProfileDenials::default();
-                // Single-line empty profile such as `profile dummy { }` closes immediately.
-                if brace_depth == 0 {
-                    denials.verify_complete()?;
-                    profile_count += 1;
-                    in_profile_block = false;
-                }
-            }
-            continue;
+            return Err(SandboxError::InvalidPolicy(format!(
+                "AppArmor profile line {line_no} contains forbidden nested subprofile/hat `{normalized}`"
+            )));
         }
+        verify_apparmor_rule_line_no_nested_blocks(&normalized, line_no)?;
 
-        if normalized == "}" {
-            if prev_depth > 0 && brace_depth == 0 && in_profile_block {
-                denials.verify_complete()?;
-                profile_count += 1;
-                in_profile_block = false;
-            }
-            continue;
-        }
-
-        // Directives allowed at top-level or inside a profile without trailing comma.
-        if normalized.starts_with("#include")
-            || normalized.starts_with("include ")
-            || normalized.starts_with("abi ")
-        {
-            if normalized.starts_with("abi ") && !normalized.ends_with(',') {
-                return Err(SandboxError::InvalidPolicy(format!(
-                    "AppArmor profile line {} is missing trailing comma: `{normalized}`",
-                    line_idx + 1
-                )));
-            }
-            continue;
-        }
-
-        // Reject rule lines missing trailing comma.
+        // Every rule line inside a profile block must terminate with `,`.
         if !normalized.ends_with(',') {
             return Err(SandboxError::InvalidPolicy(format!(
-                "AppArmor profile line {} is missing trailing comma: `{normalized}`",
-                line_idx + 1
+                "AppArmor profile line {line_no} is missing trailing comma: `{normalized}`"
             )));
         }
 
-        // Reject `deny` or access rules placed outside a profile block.
-        if prev_depth == 0 || !in_profile_block {
-            return Err(SandboxError::InvalidPolicy(format!(
-                "AppArmor rule at line {} must appear inside a `profile {{ ... }}` block: `{normalized}`",
-                line_idx + 1
-            )));
+        // Split multiple comma-separated rules on one line (respecting `(...)`, `{...}`, `"..."`)
+        // and validate EVERY rule individually.
+        for rule_body in split_apparmor_rules(&normalized, line_no)? {
+            if let Some(denied_rule) = strip_apparmor_deny_prefix(rule_body) {
+                record_apparmor_denial(denied_rule, &mut denials);
+            } else {
+                validate_apparmor_non_deny_rule(rule_body, line_no, &normalized)?;
+            }
         }
-
-        let body = normalized.strip_suffix(',').unwrap_or(&normalized).trim();
-
-        // Handle explicit `deny` / `audit deny` rules strictly inside the profile block.
-        if let Some(denied_rule) = strip_apparmor_deny_prefix(body) {
-            record_apparmor_denial(denied_rule, &mut denials);
-            continue;
-        }
-
-        // `signal` rules are permitted for supervisor teardown (`term`/`kill`).
-        if body.starts_with("signal ") || body == "signal" {
-            continue;
-        }
-
-        // Reject any dangerous non-`deny` rule (stripping optional `audit`/`allow`/`owner`).
-        validate_apparmor_non_deny_rule(body, line_idx + 1, &normalized)?;
     }
 
-    if brace_depth != 0 || profile_count == 0 {
+    if in_profile_block || profile_count == 0 {
         return Err(SandboxError::InvalidPolicy(
             "AppArmor profile must contain a balanced `profile ... { ... }` block".to_owned(),
         ));
     }
 
     Ok(())
+}
+
+fn validate_apparmor_profile_header(normalized: &str, line_no: usize) -> Result<(), SandboxError> {
+    let lower = normalized.to_ascii_lowercase();
+    if normalized.starts_with('^') {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} cannot open a top-level hat `{normalized}`"
+        )));
+    }
+    if !(normalized.starts_with("profile ")
+        || normalized.starts_with('/')
+        || normalized.starts_with('"'))
+    {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor rule at line {line_no} must appear inside a `profile {{ ... }}` block: `{normalized}`"
+        )));
+    }
+    if lower.contains("complain") || lower.contains("unconfined") {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} uses forbidden permissive flag (`complain`/`unconfined`)"
+        )));
+    }
+    let Some(prefix) = normalized.strip_suffix('{').map(str::trim) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile header at line {line_no} must end with `{{` with no trailing inline rules: `{normalized}`"
+        )));
+    };
+    if prefix.is_empty() {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile header at line {line_no} is empty before `{{`"
+        )));
+    }
+
+    // Any `{...}` in the header prefix must be a balanced attachment path glob (e.g. `/{a,b}`),
+    // never a standalone `{ ... }` block.
+    for tok in prefix.split_whitespace() {
+        if tok.contains('{') || tok.contains('}') {
+            if !(tok.starts_with('/') || tok.starts_with('"')) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "AppArmor profile header at line {line_no} contains invalid brace token `{tok}`"
+                )));
+            }
+            let mut depth: i32 = 0;
+            for ch in tok.chars() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return Err(SandboxError::InvalidPolicy(format!(
+                                "unbalanced closing brace `}}` in AppArmor profile header at line {line_no}"
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "unbalanced braces in AppArmor profile header at line {line_no}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_apparmor_rule_line_no_nested_blocks(
+    line: &str,
+    line_no: usize,
+) -> Result<(), SandboxError> {
+    let mut in_quotes = false;
+    let mut brace_depth: usize = 0;
+    let mut prev_char: Option<char> = None;
+
+    for ch in line.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            prev_char = Some(ch);
+            continue;
+        }
+        if !in_quotes {
+            match ch {
+                '{' => {
+                    if prev_char.is_none_or(char::is_whitespace) {
+                        return Err(SandboxError::InvalidPolicy(format!(
+                            "AppArmor profile line {line_no} contains forbidden nested block/subprofile `{line}`"
+                        )));
+                    }
+                    brace_depth += 1;
+                }
+                '}' => {
+                    if brace_depth == 0 {
+                        return Err(SandboxError::InvalidPolicy(format!(
+                            "unbalanced closing brace `}}` in AppArmor profile at line {line_no}"
+                        )));
+                    }
+                    brace_depth -= 1;
+                }
+                c if c.is_whitespace() && brace_depth > 0 => {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "AppArmor profile line {line_no} contains forbidden nested block/subprofile `{line}`"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        prev_char = Some(ch);
+    }
+
+    if in_quotes || brace_depth != 0 {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "unbalanced delimiters in AppArmor profile at line {line_no}: `{line}`"
+        )));
+    }
+    Ok(())
+}
+
+fn split_apparmor_rules(line: &str, line_no: usize) -> Result<Vec<&str>, SandboxError> {
+    let mut rules = Vec::new();
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut in_quotes = false;
+    let mut start: usize = 0;
+
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => paren_depth += 1,
+            ')' if !in_quotes => {
+                if paren_depth == 0 {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "unbalanced `)` in AppArmor profile at line {line_no}: `{line}`"
+                    )));
+                }
+                paren_depth -= 1;
+            }
+            '{' if !in_quotes => brace_depth += 1,
+            '}' if !in_quotes => {
+                if brace_depth == 0 {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "unbalanced `}}` in AppArmor profile at line {line_no}: `{line}`"
+                    )));
+                }
+                brace_depth -= 1;
+            }
+            ',' if !in_quotes && paren_depth == 0 && brace_depth == 0 => {
+                let seg = line[start..idx].trim();
+                if seg.is_empty() {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "empty AppArmor rule at line {line_no}: `{line}`"
+                    )));
+                }
+                rules.push(seg);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if in_quotes || paren_depth != 0 || brace_depth != 0 {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "unbalanced delimiters in AppArmor profile at line {line_no}: `{line}`"
+        )));
+    }
+    if !line[start..].trim().is_empty() {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} is missing trailing comma: `{line}`"
+        )));
+    }
+    Ok(rules)
 }
 
 fn strip_apparmor_comment(raw_line: &str) -> &str {
@@ -236,6 +389,9 @@ fn strip_apparmor_deny_prefix(body: &str) -> Option<&str> {
         return Some(rest.trim());
     }
     if let Some(rest) = body.strip_prefix("audit deny ") {
+        return Some(rest.trim());
+    }
+    if let Some(rest) = body.strip_prefix("quiet deny ") {
         return Some(rest.trim());
     }
     None
@@ -268,11 +424,179 @@ fn record_apparmor_denial(denied_rule: &str, denials: &mut AppArmorProfileDenial
     }
 }
 
+fn is_apparmor_path_token(tok: &str) -> bool {
+    tok.starts_with('/') || tok.starts_with("@{") || tok.starts_with('"')
+}
+
+fn split_apparmor_rule_clauses(input: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut paren_depth: usize = 0;
+    let mut in_quotes = false;
+    let mut tok_start: Option<usize> = None;
+
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '"' => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+                in_quotes = !in_quotes;
+            }
+            '(' if !in_quotes => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+                paren_depth += 1;
+            }
+            ')' if !in_quotes => {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth -= 1;
+            }
+            c if c.is_whitespace() && !in_quotes && paren_depth == 0 => {
+                if let Some(start) = tok_start.take() {
+                    out.push(&input[start..idx]);
+                }
+            }
+            _ => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+            }
+        }
+    }
+    if in_quotes || paren_depth != 0 {
+        return None;
+    }
+    if let Some(start) = tok_start {
+        out.push(&input[start..]);
+    }
+    Some(out)
+}
+
+fn parse_apparmor_paren_or_single_list(raw: &str) -> Option<Vec<String>> {
+    let inner = if let Some(rest) = raw.strip_prefix('(') {
+        rest.strip_suffix(')')?
+    } else {
+        raw
+    };
+    let items: Vec<String> = inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if items.is_empty() { None } else { Some(items) }
+}
+
+fn validate_apparmor_signal_rule(
+    effective: &str,
+    line_no: usize,
+    original: &str,
+) -> Result<(), SandboxError> {
+    let Some(clauses) = split_apparmor_rule_clauses(effective) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} contains malformed signal rule `{original}`"
+        )));
+    };
+    if clauses.len() < 2 || !clauses[0].eq_ignore_ascii_case("signal") {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} contains unscoped signal rule `{original}`"
+        )));
+    }
+
+    let mut peer: Option<&str> = None;
+    let mut allows_send = false;
+    let mut allows_receive = false;
+    let mut has_access = false;
+    let mut set_signals: Option<Vec<String>> = None;
+
+    for &clause in &clauses[1..] {
+        if let Some(p) = clause.strip_prefix("peer=") {
+            if peer.is_some()
+                || p.is_empty()
+                || p.contains('*')
+                || p.contains('?')
+                || p.contains(',')
+                || p.contains('{')
+                || p.contains('}')
+            {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "AppArmor profile line {line_no} contains forbidden signal peer `{clause}` in `{original}`"
+                )));
+            }
+            peer = Some(p);
+        } else if let Some(s) = clause.strip_prefix("set=") {
+            if set_signals.is_some() {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "AppArmor profile line {line_no} contains duplicate `set=` clause in `{original}`"
+                )));
+            }
+            let Some(sigs) = parse_apparmor_paren_or_single_list(s) else {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "AppArmor profile line {line_no} contains malformed signal set in `{original}`"
+                )));
+            };
+            if !sigs.iter().all(|sig| {
+                sig.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            }) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "AppArmor profile line {line_no} contains invalid signal name in `{original}`"
+                )));
+            }
+            set_signals = Some(sigs);
+        } else {
+            let Some(perms) = parse_apparmor_paren_or_single_list(clause) else {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "AppArmor profile line {line_no} contains malformed signal access `{clause}` in `{original}`"
+                )));
+            };
+            for perm in perms {
+                match perm.as_str() {
+                    "send" => allows_send = true,
+                    "receive" => allows_receive = true,
+                    _ => {
+                        return Err(SandboxError::InvalidPolicy(format!(
+                            "AppArmor profile line {line_no} contains unsupported signal access `{perm}` in `{original}`"
+                        )));
+                    }
+                }
+            }
+            has_access = true;
+        }
+    }
+
+    let Some(peer_val) = peer else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} signal rule requires explicit `peer=` scoping: `{original}`"
+        )));
+    };
+
+    let peer_lower = peer_val.to_ascii_lowercase();
+    if peer_lower.contains("unconfined") {
+        // Permit `peer=unconfined` ONLY for strictly receive-only supervisor termination (`term`/`kill`).
+        let only_term_kill = set_signals
+            .as_ref()
+            .is_some_and(|sigs| sigs.iter().all(|s| s == "term" || s == "kill"));
+        if !has_access || allows_send || !allows_receive || !only_term_kill {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "AppArmor profile line {line_no} grants overly broad unconfined signal rule `{original}`"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 fn validate_apparmor_non_deny_rule(
     body: &str,
     line_no: usize,
     original: &str,
 ) -> Result<(), SandboxError> {
+    const QUALIFIERS: &[&str] = &[
+        "audit", "allow", "owner", "other", "unsafe", "safe", "quiet",
+    ];
     const FORBIDDEN_KEYWORDS: &[&str] = &[
         "network",
         "capability",
@@ -282,64 +606,113 @@ fn validate_apparmor_non_deny_rule(
         "pivot_root",
         "ptrace",
         "userns",
-        "file",
         "dbus",
         "unix",
         "change_profile",
+        "link",
+        "rlimit",
+        "mqueue",
+        "io_uring",
+        "file",
     ];
 
     let mut effective = body.trim();
     loop {
-        if let Some(rest) = effective.strip_prefix("audit ") {
-            effective = rest.trim();
-        } else if let Some(rest) = effective.strip_prefix("allow ") {
-            effective = rest.trim();
-        } else if let Some(rest) = effective.strip_prefix("owner ") {
-            effective = rest.trim();
+        let Some(first_word) = effective.split_whitespace().next() else {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "AppArmor profile line {line_no} contains empty rule `{original}`"
+            )));
+        };
+        if QUALIFIERS.contains(&first_word.to_ascii_lowercase().as_str()) {
+            effective = effective[first_word.len()..].trim_start();
         } else {
             break;
         }
     }
 
-    let tokens: Vec<&str> = effective.split_whitespace().collect();
-    let Some(&first_raw) = tokens.first() else {
-        return Ok(());
-    };
-    let first = first_raw.to_ascii_lowercase();
-    let lower = effective.to_ascii_lowercase();
+    if effective.is_empty() {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} contains qualifier-only rule `{original}`"
+        )));
+    }
 
-    if FORBIDDEN_KEYWORDS.contains(&first.as_str()) || lower.contains("unconfined") {
+    // Reject any named profile transition (`->`) unconditionally.
+    if effective.contains("->") {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} contains forbidden profile/link transition `->` in `{original}`"
+        )));
+    }
+
+    let first_word = effective.split_whitespace().next().unwrap_or("");
+    let first_lower = first_word.to_ascii_lowercase();
+
+    if FORBIDDEN_KEYWORDS.contains(&first_lower.as_str()) {
         return Err(SandboxError::InvalidPolicy(format!(
             "AppArmor profile line {line_no} contains forbidden grant `{original}`"
         )));
     }
 
-    // Check path-based rules (e.g. `/usr/lib/** mr`, `@{...} r`, `"/path" r`) for write/append/exec modes.
-    if first_raw.starts_with('/') || first_raw.starts_with("@{") || first_raw.starts_with('"') {
-        if tokens.len() < 2 {
+    // Strict allowlist — Form A: scoped `signal` rules.
+    if first_lower == "signal" {
+        return validate_apparmor_signal_rule(effective, line_no, original);
+    }
+
+    // Strict allowlist — Form B: 2-token read-only file path rules (`<path> <perms>` or `<perms> <path>`).
+    let Some(tokens) = split_apparmor_rule_clauses(effective) else {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} has malformed rule `{original}`"
+        )));
+    };
+    if tokens.len() != 2 {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} contains unrecognized or multi-clause non-deny rule `{original}`"
+        )));
+    }
+
+    let t0_is_path = is_apparmor_path_token(tokens[0]);
+    let t1_is_path = is_apparmor_path_token(tokens[1]);
+    let (path_tok, perms_tok) = match (t0_is_path, t1_is_path) {
+        (true, false) => (tokens[0], tokens[1]),
+        (false, true) => (tokens[1], tokens[0]),
+        _ => {
             return Err(SandboxError::InvalidPolicy(format!(
-                "AppArmor profile line {line_no} has malformed path rule `{original}`"
+                "AppArmor profile line {line_no} contains unrecognized non-deny rule `{original}`"
             )));
         }
-        let perms = tokens[tokens.len() - 1];
-        let perms_lower = perms.to_ascii_lowercase();
-        if perms_lower.contains('w') || perms_lower.contains('a') || perms_lower.contains('x') {
-            return Err(SandboxError::InvalidPolicy(format!(
-                "AppArmor profile line {line_no} grants forbidden write/append/exec mode `{perms}` in `{original}`"
-            )));
-        }
+    };
+
+    if path_tok.to_ascii_lowercase().contains("unconfined") {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} contains forbidden `unconfined` reference in `{original}`"
+        )));
+    }
+
+    // Only strict read-only / mmap-read permissions (`r`, `m`) are permitted in allow rules;
+    // all write, append, exec, link, lock, and transition chars (`w`, `a`, `x`, `l`, `k`, `u`, `U`, `p`, `P`, `c`, `C`, `i`, etc.) are rejected.
+    if perms_tok.is_empty() || !perms_tok.chars().all(|c| matches!(c, 'r' | 'm')) {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "AppArmor profile line {line_no} grants forbidden write/append/exec/lock/link mode `{perms_tok}` in `{original}`"
+        )));
     }
 
     Ok(())
 }
 
 #[derive(Debug)]
+struct SelinuxTokenSet<'a> {
+    negated: bool,
+    wildcard: bool,
+    items: Vec<&'a str>,
+    excluded: Vec<&'a str>,
+}
+
+#[derive(Debug)]
 struct SelinuxAvRule<'a> {
     keyword: &'a str,
-    subjects: Vec<&'a str>,
-    targets: Vec<&'a str>,
-    classes: Vec<&'a str>,
-    perms: Vec<&'a str>,
+    subjects: SelinuxTokenSet<'a>,
+    targets: SelinuxTokenSet<'a>,
+    classes: SelinuxTokenSet<'a>,
+    perms: SelinuxTokenSet<'a>,
 }
 
 /// Validates an `SELinux` Type Enforcement (`.te`) module and matching file contexts (`.fc`)
@@ -347,14 +720,30 @@ struct SelinuxAvRule<'a> {
 /// invariants, and absence of permissive or unconfined escapes.
 #[allow(clippy::too_many_lines)]
 pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), SandboxError> {
+    const ALLOWED_SELINUX_MACROS: &[&str] = &["policy_module", "domain_type", "domain_entry_file"];
+    const ALLOWED_SELINUX_STATEMENTS: &[&str] = &[
+        "type",
+        "role",
+        "type_transition",
+        "allow",
+        "dontaudit",
+        "auditallow",
+        "neverallow",
+    ];
+
     if te_source.trim().is_empty() || fc_source.trim().is_empty() {
         return Err(SandboxError::InvalidPolicy(
             "SELinux .te and .fc policy sources must not be empty".to_owned(),
         ));
     }
 
-    let mut brace_depth: i32 = 0;
-    let mut in_require_block = false;
+    // 1. Strip `#` comments across the entire `.te` input first.
+    let comment_free = strip_selinux_comments_all(te_source);
+    // 2. Strip `require { ... }` blocks by balanced brace span without dropping trailing text after `}`.
+    let without_require = strip_selinux_require_blocks(&comment_free)?;
+    // 3. Parse remaining `.te` source into complete multi-line `;`-terminated statements and `m4` macros.
+    let statements = parse_selinux_statements(&without_require)?;
+
     let mut has_policy_module = false;
     let mut has_worker_type = false;
     let mut has_exec_type = false;
@@ -365,111 +754,89 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
     let mut has_neverallow_home_file = false;
     let mut has_neverallow_file_write = false;
 
-    for (line_idx, raw_line) in te_source.lines().enumerate() {
-        let cleaned = strip_selinux_comment(raw_line);
-        if cleaned.is_empty() {
-            continue;
-        }
+    for stmt in &statements {
+        let lower = stmt.to_ascii_lowercase();
+        let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+        let first_ident = leading_selinux_ident(&lower);
+        let is_macro_call = !stmt.ends_with(';');
 
-        let open_count = i32::try_from(cleaned.bytes().filter(|&b| b == b'{').count()).unwrap_or(0);
-        let close_count =
-            i32::try_from(cleaned.bytes().filter(|&b| b == b'}').count()).unwrap_or(0);
-        let prev_depth = brace_depth;
-        brace_depth += open_count - close_count;
-        if brace_depth < 0 {
+        // Reject permissive domains, `unconfined_domain*` macros (multi-line & whitespace-insensitive),
+        // and `typeattribute` / `typeattributeset` / `typealias` directives.
+        if first_ident == "permissive"
+            || first_ident.starts_with("unconfined_domain")
+            || matches!(
+                first_ident,
+                "typeattribute" | "typeattributeset" | "typealias" | "allowxperm"
+            )
+        {
             return Err(SandboxError::InvalidPolicy(format!(
-                "unbalanced closing brace `}}` in SELinux .te module at line {}",
-                line_idx + 1
+                "SELinux .te contains forbidden permissive/unconfined/escape directive `{stmt}`"
             )));
         }
 
-        let normalized = normalize_whitespace(cleaned);
-        if prev_depth == 0 && normalized.starts_with("require") && normalized.ends_with('{') {
-            in_require_block = true;
-            continue;
-        }
-        if in_require_block {
-            if brace_depth == 0 {
-                in_require_block = false;
-            }
-            continue;
-        }
-
-        // Split multiple `;`-delimited statements on the same line after comment stripping.
-        for stmt_raw in split_selinux_statements(&normalized) {
-            let stmt = stmt_raw.trim();
-            if stmt.is_empty() {
-                continue;
-            }
-            let lower = stmt.to_ascii_lowercase();
-            let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-
-            // Reject permissive domains, unconfined macros (whitespace-insensitive), and unconfined attributes.
-            if lower.starts_with("permissive ")
-                || compact.contains("unconfined_domain(veil_worker_t)")
-                || (lower.starts_with("typeattribute ")
-                    && lower.contains("veil_worker_t")
-                    && lower.contains("unconfined"))
-            {
+        // Fail-closed on unknown m4 macros (e.g. `optional_policy(...)`, `tunable_policy(...)`,
+        // `corenet_*`, `userdom_*`) and unknown statement keywords.
+        if is_macro_call {
+            if !ALLOWED_SELINUX_MACROS.contains(&first_ident) {
                 return Err(SandboxError::InvalidPolicy(format!(
-                    "SELinux .te line {} contains forbidden permissive/unconfined directive `{stmt}`",
-                    line_idx + 1
+                    "SELinux .te contains disallowed m4 macro `{stmt}`"
+                )));
+            }
+        } else if !ALLOWED_SELINUX_STATEMENTS.contains(&first_ident) {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "SELinux .te contains disallowed statement `{stmt}`"
+            )));
+        }
+
+        if first_ident == "policy_module" && compact.starts_with("policy_module(veil_worker,") {
+            has_policy_module = true;
+        }
+        if first_ident == "type" && lower.contains("veil_worker_t") && stmt != "type veil_worker_t;"
+        {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "SELinux .te must declare `type veil_worker_t;` without inline attributes or aliases: `{stmt}`"
+            )));
+        }
+        if stmt == "type veil_worker_t;" {
+            has_worker_type = true;
+        }
+        if stmt == "type veil_worker_exec_t;" {
+            has_exec_type = true;
+        }
+
+        if matches!(
+            first_ident,
+            "allow" | "dontaudit" | "auditallow" | "neverallow"
+        ) {
+            let Some(rule) = parse_selinux_av_rule(stmt) else {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SELinux .te contains malformed AV rule `{stmt}`"
+                )));
+            };
+
+            // Reject invalid SELinux syntax: `search` is only valid on `class dir`, never `class file`.
+            if rule.classes.items.contains(&"file") && rule.perms.items.contains(&"search") {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SELinux .te applies invalid permission `search` to `class file` in `{stmt}`"
                 )));
             }
 
-            if stmt.starts_with("policy_module(veil_worker,") {
-                has_policy_module = true;
-            }
-            if stmt == "type veil_worker_t;" {
-                has_worker_type = true;
-            }
-            if stmt == "type veil_worker_exec_t;" {
-                has_exec_type = true;
+            if rule.keyword == "allow" && selinux_subject_matches_worker(&rule.subjects) {
+                validate_selinux_worker_allow_rule(&rule, stmt)?;
             }
 
-            let first_word = stmt.split_whitespace().next().unwrap_or("");
-            if matches!(
-                first_word,
-                "allow" | "dontaudit" | "auditallow" | "neverallow"
-            ) {
-                let Some(rule) = parse_selinux_av_rule(stmt) else {
-                    return Err(SandboxError::InvalidPolicy(format!(
-                        "SELinux .te line {} contains malformed AV rule `{stmt}`",
-                        line_idx + 1
-                    )));
-                };
-
-                // Reject invalid SELinux syntax: `search` is only valid on `class dir`, never `class file`.
-                if rule.classes.contains(&"file") && rule.perms.contains(&"search") {
-                    return Err(SandboxError::InvalidPolicy(format!(
-                        "SELinux .te line {} applies invalid permission `search` to `class file` in `{stmt}`",
-                        line_idx + 1
-                    )));
-                }
-
-                if rule.keyword == "allow" && rule.subjects.contains(&"veil_worker_t") {
-                    validate_selinux_worker_allow_rule(&rule, line_idx + 1, stmt)?;
-                }
-
-                if rule.keyword == "neverallow" && rule.subjects.contains(&"veil_worker_t") {
-                    record_selinux_neverallow(
-                        &rule,
-                        &mut has_neverallow_sockets,
-                        &mut has_neverallow_ptrace,
-                        &mut has_neverallow_mount,
-                        &mut has_neverallow_home_dir,
-                        &mut has_neverallow_home_file,
-                        &mut has_neverallow_file_write,
-                    );
-                }
+            if rule.keyword == "neverallow" {
+                record_selinux_neverallow(
+                    &rule,
+                    &mut has_neverallow_sockets,
+                    &mut has_neverallow_ptrace,
+                    &mut has_neverallow_mount,
+                    &mut has_neverallow_home_dir,
+                    &mut has_neverallow_home_file,
+                    &mut has_neverallow_file_write,
+                );
             }
         }
-    }
-
-    if brace_depth != 0 {
-        return Err(SandboxError::InvalidPolicy(
-            "SELinux .te module has unbalanced braces".to_owned(),
-        ));
     }
 
     let te_requirements: &[(&str, bool)] = &[
@@ -500,30 +867,40 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
         }
     }
 
-    // Validate `.fc` file contexts cover all expected Veil worker binary paths (comments stripped,
-    // exact field-0 path match, and valid `:veil_worker_exec_t` + `s0` context field).
-    let expected_paths = [
+    validate_selinux_fc(fc_source)?;
+
+    Ok(())
+}
+
+fn validate_selinux_fc(fc_source: &str) -> Result<(), SandboxError> {
+    const EXPECTED_PATHS: [&str; 3] = [
         "/usr/bin/veil-worker",
         "/usr/libexec/veil/veil-worker",
         "/opt/veil/bin/veil-worker",
     ];
-    for expected in expected_paths {
-        let matched = fc_source.lines().any(|raw_line| {
-            let cleaned = strip_selinux_comment(raw_line);
-            if cleaned.is_empty() {
-                return false;
+    let mut matched = [false; 3];
+
+    for (line_idx, raw_line) in fc_source.lines().enumerate() {
+        let cleaned = strip_selinux_comment(raw_line);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = cleaned.split_whitespace().collect();
+        if let Some(pos) = EXPECTED_PATHS.iter().position(|&p| p == fields[0]) {
+            if fields.len() != 3 || fields[1] != "--" || !is_valid_veil_worker_fc_context(fields[2])
+            {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SELinux .fc line {} has invalid context or file type for `{}`: `{cleaned}`",
+                    line_idx + 1,
+                    fields[0]
+                )));
             }
-            let fields: Vec<&str> = cleaned.split_whitespace().collect();
-            if fields.len() < 2 {
-                return false;
-            }
-            let path_field = fields[0];
-            let context_field = fields[fields.len() - 1];
-            path_field == expected
-                && context_field.contains(":veil_worker_exec_t")
-                && context_field.contains("s0")
-        });
-        if !matched {
+            matched[pos] = true;
+        }
+    }
+
+    for (idx, &expected) in EXPECTED_PATHS.iter().enumerate() {
+        if !matched[idx] {
             return Err(SandboxError::InvalidPolicy(format!(
                 "SELinux .fc file contexts missing `veil_worker_exec_t` label for `{expected}`"
             )));
@@ -531,6 +908,45 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
     }
 
     Ok(())
+}
+
+fn is_valid_veil_worker_fc_context(field: &str) -> bool {
+    if let Some(inner) = field
+        .strip_prefix("gen_context(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let mut comma_parts = inner.split(',');
+        let (Some(sec_ctx), Some(mls), None) =
+            (comma_parts.next(), comma_parts.next(), comma_parts.next())
+        else {
+            return false;
+        };
+        if mls.trim() != "s0" {
+            return false;
+        }
+        let mut ctx_parts = sec_ctx.trim().split(':');
+        let (Some(user), Some(role), Some(typ), None) = (
+            ctx_parts.next(),
+            ctx_parts.next(),
+            ctx_parts.next(),
+            ctx_parts.next(),
+        ) else {
+            return false;
+        };
+        return !user.is_empty() && !role.is_empty() && typ == "veil_worker_exec_t";
+    }
+
+    let mut raw_parts = field.split(':');
+    let (Some(user), Some(role), Some(typ), Some(mls), None) = (
+        raw_parts.next(),
+        raw_parts.next(),
+        raw_parts.next(),
+        raw_parts.next(),
+        raw_parts.next(),
+    ) else {
+        return false;
+    };
+    !user.is_empty() && !role.is_empty() && typ == "veil_worker_exec_t" && mls == "s0"
 }
 
 fn strip_selinux_comment(raw_line: &str) -> &str {
@@ -541,46 +957,287 @@ fn strip_selinux_comment(raw_line: &str) -> &str {
     }
 }
 
-fn split_selinux_statements(normalized_line: &str) -> Vec<String> {
-    if !normalized_line.contains(';') {
-        return vec![normalized_line.to_owned()];
+fn strip_selinux_comments_all(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        let cleaned = strip_selinux_comment(line);
+        if !cleaned.is_empty() {
+            out.push_str(cleaned);
+            out.push('\n');
+        }
     }
-    normalized_line
-        .split(';')
-        .filter_map(|part| {
-            let t = part.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(format!("{t};"))
-            }
-        })
-        .collect()
+    out
 }
 
-fn take_selinux_token_set(input: &str, stop_at_colon: bool) -> Option<(Vec<&str>, &str)> {
+fn is_selinux_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn leading_selinux_ident(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !is_selinux_ident_char(c))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+fn strip_selinux_require_blocks(input: &str) -> Result<String, SandboxError> {
+    let mut out = String::with_capacity(input.len());
+    let mut i: usize = 0;
+    let mut prev_is_ident = false;
+
+    while i < input.len() {
+        if !prev_is_ident && input[i..].starts_with("require") {
+            let after_kw = i + "require".len();
+            let boundary_ok = input[after_kw..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_selinux_ident_char(c));
+            if boundary_ok {
+                let mut j = after_kw;
+                while let Some(c) = input[j..].chars().next() {
+                    if c.is_whitespace() {
+                        j += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if input[j..].starts_with('{') {
+                    let mut depth: usize = 1;
+                    let mut k = j + 1;
+                    while k < input.len() && depth > 0 {
+                        let Some(c) = input[k..].chars().next() else {
+                            break;
+                        };
+                        match c {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        k += c.len_utf8();
+                    }
+                    if depth != 0 {
+                        return Err(SandboxError::InvalidPolicy(
+                            "SELinux .te module has unbalanced braces in `require` block"
+                                .to_owned(),
+                        ));
+                    }
+                    out.push(' ');
+                    i = k;
+                    prev_is_ident = false;
+                    continue;
+                }
+            }
+        }
+
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        prev_is_ident = is_selinux_ident_char(ch);
+        i += ch.len_utf8();
+    }
+
+    Ok(out)
+}
+
+fn skip_ws(input: &str, mut idx: usize) -> usize {
+    while let Some(c) = input[idx..].chars().next() {
+        if c.is_whitespace() {
+            idx += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn parse_selinux_statements(input: &str) -> Result<Vec<String>, SandboxError> {
+    let mut statements = Vec::new();
+    let mut i: usize = 0;
+
+    while i < input.len() {
+        i = skip_ws(input, i);
+        if i >= input.len() {
+            break;
+        }
+
+        let start = i;
+        let ident = leading_selinux_ident(&input[start..]);
+        if !ident.is_empty() {
+            let after_ws = skip_ws(input, start + ident.len());
+            if input[after_ws..].starts_with('(') {
+                // Top-level m4 macro invocation `<ident>(...)` (possibly spanning multiple lines).
+                let mut paren_depth: usize = 1;
+                let mut brace_depth: usize = 0;
+                let mut k = after_ws + 1;
+                while k < input.len() && paren_depth > 0 {
+                    let Some(c) = input[k..].chars().next() else {
+                        break;
+                    };
+                    match c {
+                        '(' => paren_depth += 1,
+                        ')' => paren_depth -= 1,
+                        '{' => brace_depth += 1,
+                        '}' => {
+                            if brace_depth == 0 {
+                                return Err(SandboxError::InvalidPolicy(
+                                    "unbalanced closing brace `}` in SELinux .te macro invocation"
+                                        .to_owned(),
+                                ));
+                            }
+                            brace_depth -= 1;
+                        }
+                        _ => {}
+                    }
+                    k += c.len_utf8();
+                }
+                if paren_depth != 0 || brace_depth != 0 {
+                    return Err(SandboxError::InvalidPolicy(
+                        "unbalanced delimiters in SELinux .te macro invocation".to_owned(),
+                    ));
+                }
+                statements.push(normalize_whitespace(&input[start..k]));
+                i = k;
+                // Consume optional trailing `;` after macro call if present.
+                let look = skip_ws(input, i);
+                if input[look..].starts_with(';') {
+                    i = look + 1;
+                }
+                continue;
+            }
+        }
+
+        // Standard `;`-terminated SELinux statement (possibly spanning multiple lines).
+        let mut brace_depth: usize = 0;
+        let mut paren_depth: usize = 0;
+        let mut k = start;
+        let mut terminated = false;
+        while k < input.len() {
+            let Some(c) = input[k..].chars().next() else {
+                break;
+            };
+            match c {
+                '{' => brace_depth += 1,
+                '}' => {
+                    if brace_depth == 0 {
+                        return Err(SandboxError::InvalidPolicy(
+                            "unbalanced closing brace `}` in SELinux .te module".to_owned(),
+                        ));
+                    }
+                    brace_depth -= 1;
+                }
+                '(' => paren_depth += 1,
+                ')' => {
+                    if paren_depth == 0 {
+                        return Err(SandboxError::InvalidPolicy(
+                            "unbalanced closing parenthesis `)` in SELinux .te module".to_owned(),
+                        ));
+                    }
+                    paren_depth -= 1;
+                }
+                ';' if brace_depth == 0 && paren_depth == 0 => {
+                    statements.push(normalize_whitespace(&input[start..=k]));
+                    i = k + 1;
+                    terminated = true;
+                    break;
+                }
+                _ => {}
+            }
+            k += c.len_utf8();
+        }
+        if !terminated {
+            return Err(SandboxError::InvalidPolicy(
+                "SELinux .te module has unbalanced braces or unterminated statement".to_owned(),
+            ));
+        }
+    }
+
+    Ok(statements)
+}
+
+fn take_selinux_token_set(input: &str, stop_at_colon: bool) -> Option<(SelinuxTokenSet<'_>, &str)> {
     let trimmed = input.trim_start();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(after_tilde) = trimmed.strip_prefix('~') {
-        return take_selinux_token_set(after_tilde, stop_at_colon);
+
+    let (negated, rest) = match trimmed.strip_prefix('~') {
+        Some(after_tilde) => (true, after_tilde.trim_start()),
+        None => (false, trimmed),
+    };
+    if rest.is_empty() || rest.starts_with('~') {
+        return None;
     }
-    if let Some(after_open) = trimmed.strip_prefix('{') {
+
+    if let Some(after_open) = rest.strip_prefix('{') {
         let close_idx = after_open.find('}')?;
-        let items: Vec<&str> = after_open[..close_idx].split_whitespace().collect();
-        if items.is_empty() {
+        let inner = &after_open[..close_idx];
+        if inner.contains('{') {
             return None;
         }
-        return Some((items, &after_open[close_idx + 1..]));
+        let mut items = Vec::new();
+        let mut excluded = Vec::new();
+        let mut wildcard = false;
+        let mut next_is_excluded = false;
+
+        for tok in inner.split_whitespace() {
+            if tok.starts_with('~') {
+                return None;
+            }
+            if next_is_excluded {
+                if tok.starts_with('-') {
+                    return None;
+                }
+                excluded.push(tok);
+                next_is_excluded = false;
+            } else if tok == "-" {
+                next_is_excluded = true;
+            } else if let Some(excl) = tok.strip_prefix('-') {
+                if excl.is_empty() {
+                    return None;
+                }
+                excluded.push(excl);
+            } else {
+                if tok == "*" {
+                    wildcard = true;
+                }
+                items.push(tok);
+            }
+        }
+        if next_is_excluded || (items.is_empty() && excluded.is_empty()) {
+            return None;
+        }
+        return Some((
+            SelinuxTokenSet {
+                negated,
+                wildcard,
+                items,
+                excluded,
+            },
+            &after_open[close_idx + 1..],
+        ));
     }
-    let end = trimmed
+
+    let end = rest
         .find(|c: char| c.is_whitespace() || (stop_at_colon && c == ':'))
-        .unwrap_or(trimmed.len());
+        .unwrap_or(rest.len());
     if end == 0 {
         return None;
     }
-    Some((vec![&trimmed[..end]], &trimmed[end..]))
+    let tok = &rest[..end];
+    if tok.starts_with('-') {
+        return None;
+    }
+    let wildcard = tok == "*";
+    Some((
+        SelinuxTokenSet {
+            negated,
+            wildcard,
+            items: vec![tok],
+            excluded: Vec::new(),
+        },
+        &rest[end..],
+    ))
 }
 
 fn parse_selinux_av_rule(stmt: &str) -> Option<SelinuxAvRule<'_>> {
@@ -606,9 +1263,20 @@ fn parse_selinux_av_rule(stmt: &str) -> Option<SelinuxAvRule<'_>> {
     })
 }
 
+fn selinux_subject_matches_worker(subjects: &SelinuxTokenSet<'_>) -> bool {
+    if subjects.wildcard {
+        return !subjects.excluded.contains(&"veil_worker_t");
+    }
+    if subjects.negated {
+        // Set complement `~{ ... }` applies to `veil_worker_t` unless `veil_worker_t` is listed.
+        return !subjects.items.contains(&"veil_worker_t");
+    }
+    !subjects.excluded.contains(&"veil_worker_t")
+        && (subjects.items.contains(&"veil_worker_t") || subjects.items.contains(&"domain"))
+}
+
 fn validate_selinux_worker_allow_rule(
     rule: &SelinuxAvRule<'_>,
-    line_no: usize,
     stmt: &str,
 ) -> Result<(), SandboxError> {
     const FORBIDDEN_SOCKET_CLASSES: &[&str] = &[
@@ -622,10 +1290,33 @@ fn validate_selinux_worker_allow_rule(
         "socket",
     ];
     const FORBIDDEN_HOME_TYPES: &[&str] = &["user_home_t", "user_home_dir_t", "admin_home_t"];
-    const FORBIDDEN_FILE_WRITE_PERMS: &[&str] =
-        &["write", "create", "unlink", "append", "rename", "*"];
+    const FORBIDDEN_FILE_WRITE_PERMS: &[&str] = &[
+        "write",
+        "create",
+        "unlink",
+        "append",
+        "rename",
+        "add_name",
+        "remove_name",
+        "rmdir",
+        "setattr",
+        "link",
+        "reparent",
+        "relabelfrom",
+        "relabelto",
+        "mounton",
+        "*",
+    ];
 
-    let forbidden_class = rule.classes.iter().any(|&cls| {
+    // Any negated (`~`) or wildcard (`*`) target, class, or permission on `veil_worker_t` is forbidden.
+    let negated_or_wildcard = rule.targets.negated
+        || rule.targets.wildcard
+        || rule.classes.negated
+        || rule.classes.wildcard
+        || rule.perms.negated
+        || rule.perms.wildcard;
+
+    let forbidden_class = rule.classes.items.iter().any(|&cls| {
         FORBIDDEN_SOCKET_CLASSES.contains(&cls)
             || cls.ends_with("_socket")
             || cls == "filesystem"
@@ -634,19 +1325,27 @@ fn validate_selinux_worker_allow_rule(
     });
     let forbidden_home_target = rule
         .targets
+        .items
         .iter()
         .any(|&tgt| FORBIDDEN_HOME_TYPES.contains(&tgt));
-    let forbidden_ptrace = rule.perms.contains(&"ptrace")
-        || (rule.classes.contains(&"process") && rule.perms.contains(&"*"));
-    let forbidden_file_write = (rule.classes.contains(&"file") || rule.classes.contains(&"dir"))
+    let forbidden_ptrace = rule.perms.items.contains(&"ptrace");
+    let forbidden_file_write = (rule.classes.items.contains(&"file")
+        || rule.classes.items.contains(&"dir")
+        || rule.classes.items.contains(&"lnk_file"))
         && rule
             .perms
+            .items
             .iter()
             .any(|&p| FORBIDDEN_FILE_WRITE_PERMS.contains(&p));
 
-    if forbidden_class || forbidden_home_target || forbidden_ptrace || forbidden_file_write {
+    if negated_or_wildcard
+        || forbidden_class
+        || forbidden_home_target
+        || forbidden_ptrace
+        || forbidden_file_write
+    {
         return Err(SandboxError::InvalidPolicy(format!(
-            "SELinux .te line {line_no} contains forbidden `veil_worker_t` allow rule `{stmt}`"
+            "SELinux .te contains forbidden `veil_worker_t` allow rule `{stmt}`"
         )));
     }
     Ok(())
@@ -661,37 +1360,55 @@ fn record_selinux_neverallow(
     has_home_file: &mut bool,
     has_file_write: &mut bool,
 ) {
-    let perm_covers = |p: &str| rule.perms.contains(&p) || rule.perms.contains(&"*");
+    // Reject any negated (`~`) or `-excluded` token sets from satisfying mandatory `neverallow` invariants.
+    if rule.subjects.negated
+        || !rule.subjects.excluded.is_empty()
+        || !rule.subjects.items.contains(&"veil_worker_t")
+        || rule.targets.negated
+        || !rule.targets.excluded.is_empty()
+        || rule.classes.negated
+        || !rule.classes.excluded.is_empty()
+        || rule.perms.negated
+        || !rule.perms.excluded.is_empty()
+    {
+        return;
+    }
 
-    if rule.classes.contains(&"tcp_socket")
-        && rule.classes.contains(&"udp_socket")
-        && rule.classes.contains(&"rawip_socket")
+    let perm_covers = |p: &str| rule.perms.items.contains(&p) || rule.perms.wildcard;
+
+    if rule.classes.items.contains(&"tcp_socket")
+        && rule.classes.items.contains(&"udp_socket")
+        && rule.classes.items.contains(&"rawip_socket")
         && perm_covers("create")
     {
         *has_sockets = true;
     }
 
-    if rule.classes.contains(&"process") && perm_covers("ptrace") {
+    if (rule.targets.items.contains(&"domain") || rule.targets.wildcard)
+        && rule.classes.items.contains(&"process")
+        && perm_covers("ptrace")
+    {
         *has_ptrace = true;
     }
 
-    if rule.classes.contains(&"filesystem") && perm_covers("mount") {
+    if rule.classes.items.contains(&"filesystem") && perm_covers("mount") {
         *has_mount = true;
     }
 
-    let covers_all_homes = rule.targets.contains(&"user_home_t")
-        && rule.targets.contains(&"user_home_dir_t")
-        && rule.targets.contains(&"admin_home_t");
+    let covers_all_homes = rule.targets.items.contains(&"user_home_t")
+        && rule.targets.items.contains(&"user_home_dir_t")
+        && rule.targets.items.contains(&"admin_home_t");
     if covers_all_homes && perm_covers("read") && perm_covers("write") && perm_covers("open") {
-        if rule.classes.contains(&"dir") {
+        if rule.classes.items.contains(&"dir") {
             *has_home_dir = true;
         }
-        if rule.classes.contains(&"file") {
+        if rule.classes.items.contains(&"file") {
             *has_home_file = true;
         }
     }
 
-    if rule.classes.contains(&"file")
+    if (rule.targets.items.contains(&"file_type") || rule.targets.wildcard)
+        && rule.classes.items.contains(&"file")
         && perm_covers("write")
         && perm_covers("create")
         && perm_covers("unlink")
@@ -701,15 +1418,32 @@ fn record_selinux_neverallow(
 }
 
 /// Returns `true` when an `AppArmor` `/proc/self/attr/apparmor/current` label represents
-/// an actively enforcing confined profile (rejecting `unconfined`, `(complain)`, and
-/// `AppArmor` 4.0+ `(unconfined)` mode labels).
+/// an actively enforcing confined profile across all stacked (`//&`) components,
+/// rejecting `unconfined`, namespaced `.../unconfined` / `://unconfined`, `(complain)`,
+/// `(unconfined)`, `(prompt)`, `(mixed)`, and `(default)` modes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_apparmor_label_enforcing(label: &str) -> bool {
     let trimmed = label.trim();
-    !trimmed.is_empty()
-        && trimmed != "unconfined"
-        && !trimmed.contains("(complain)")
-        && !trimmed.contains("(unconfined)")
+    if trimmed.is_empty() {
+        return false;
+    }
+    for component in trimmed.split("//&") {
+        let comp = component.trim();
+        if comp.is_empty()
+            || comp == "unconfined"
+            || comp.starts_with("unconfined ")
+            || comp.ends_with("/unconfined")
+            || comp.ends_with("://unconfined")
+            || comp.contains("(complain)")
+            || comp.contains("(unconfined)")
+            || comp.contains("(prompt)")
+            || comp.contains("(mixed)")
+            || comp.contains("(default)")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Detects active Linux `AppArmor` / `SELinux` status from kernel sysfs/procfs interfaces.
@@ -1121,13 +1855,312 @@ neverallow veil_worker_t self:process transition; # tcp_socket udp_socket rawip_
     }
 
     #[test]
-    fn apparmor_label_enforcing_classifier_rejects_unconfined_and_complain_modes() {
+    fn apparmor_validator_blocks_all_11_wave2_novel_bypasses() {
+        // NEW_AA1: Inline rules smuggled on profile header after `{`.
+        let aa1 = APPARMOR_VEIL_WORKER_PROFILE.replace(
+            "flags=(attach_disconnected,mediate_deleted) {",
+            "flags=(attach_disconnected,mediate_deleted) { network inet, capability sys_admin, /** rwx,",
+        );
+        assert!(
+            validate_apparmor_profile(&aa1).is_err(),
+            "NEW_AA1 inline header rules must be rejected"
+        );
+
+        // NEW_AA2: Placing all 9 mandatory denials inside an unused nested `^hat` while main profile has 0 denials.
+        let aa2 = r"
+abi <abi/3.0>,
+profile veil-worker /veil-worker {
+  ^unused_hat {
+    deny network,
+    deny capability,
+    deny mount,
+    deny ptrace,
+    deny @{HOME}/** rwlkmx,
+    deny /home/** rwlkmx,
+    deny /root/** rwlkmx,
+    deny /** w,
+    deny /** x,
+  }
+  /etc/shadow r,
+}
+";
+        assert!(
+            validate_apparmor_profile(aa2).is_err(),
+            "NEW_AA2 denials inside unused nested hat must be rejected"
+        );
+
+        // NEW_AA3: Adding a nested `^evil_hat { ... }` inside an otherwise valid profile.
+        let aa3 = APPARMOR_VEIL_WORKER_PROFILE.replace(
+            "/dev/null r,",
+            "/dev/null r,\n  ^evil_hat {\n    /etc/shadow r,\n  }",
+        );
+        assert!(
+            validate_apparmor_profile(&aa3).is_err(),
+            "NEW_AA3 nested hat without denials must be rejected"
+        );
+
+        // Second top-level profile block missing denials must also be rejected independently.
+        let second_empty_profile = format!(
+            "{APPARMOR_VEIL_WORKER_PROFILE}\nprofile extra-worker /bin/sh {{\n  /dev/null r,\n}}\n"
+        );
+        assert!(
+            validate_apparmor_profile(&second_empty_profile).is_err(),
+            "second top-level profile missing denials must be rejected"
+        );
+
+        // NEW_AA4a & NEW_AA4b: Permission-first file rules (`rw /**,`, `rux /bin/sh,`).
+        // NEW_AA5: Named profile transition hiding perms (`/bin/sh px -> other_prof,`).
+        // NEW_AA6b & NEW_AA6c: Multi-rule comma-separated lines after signal/path/deny.
+        // NEW_AA7f: `other` modifier (`other /tmp/out rw,`).
+        // NEW_AA7g: `link` keyword (`link /etc/shadow -> /tmp/leak,`).
+        // NEW_AA7h: `l` / `k` permissions (`/** l,`, `/** k,`).
+        // Plus forbidden keywords (`rlimit`, `mqueue`, `io_uring`, `file`) and unscoped/broad signal rules.
+        for (label, bad_rule) in [
+            ("NEW_AA4a_perm_first_rw", "rw /**,"),
+            ("NEW_AA4b_perm_first_rux", "rux /bin/sh,"),
+            ("NEW_AA5_named_transition", "/bin/sh px -> other_prof,"),
+            (
+                "NEW_AA6b_multi_rule_after_signal",
+                "signal (send, receive) peer=veil-worker, network inet, /** rw,",
+            ),
+            (
+                "NEW_AA6c_multi_rule_after_path",
+                "/dev/null r, network inet, capability sys_admin, /bin/sh rux,",
+            ),
+            (
+                "NEW_AA6d_multi_rule_after_deny",
+                "deny /tmp/foo r, network inet, /** rw,",
+            ),
+            ("NEW_AA7f_other_modifier_rw", "other /tmp/out rw,"),
+            ("NEW_AA7f_unsafe_modifier_rw", "unsafe /tmp/out rw,"),
+            ("NEW_AA7f_quiet_modifier_rw", "quiet /tmp/out rw,"),
+            ("NEW_AA7g_link_keyword", "link /etc/shadow -> /tmp/leak,"),
+            ("NEW_AA7h_only_l_perm", "/** l,"),
+            ("NEW_AA7h_only_k_perm", "/** k,"),
+            ("rlimit_forbidden", "set rlimit nofile <= 1024,"),
+            ("rlimit_direct", "rlimit fsize <= 1024,"),
+            ("mqueue_forbidden", "mqueue,"),
+            ("io_uring_forbidden", "io_uring,"),
+            ("file_keyword_forbidden", "file,"),
+            ("bare_signal", "signal,"),
+            ("wildcard_signal_peer", "signal (send) peer=*,"),
+            ("unconfined_signal_send", "signal (send) peer=unconfined,"),
+            (
+                "unconfined_signal_unrestricted_set",
+                "signal (receive) peer=unconfined,",
+            ),
+            (
+                "unconfined_signal_non_term",
+                "signal (receive) set=(usr1) peer=unconfined,",
+            ),
+            (
+                "unconfined_signal_duplicate_set",
+                "signal (receive) set=(usr1) set=(term, kill) peer=unconfined,",
+            ),
+            ("unknown_directive", "mystery_rule foo bar,"),
+        ] {
+            let injected = APPARMOR_VEIL_WORKER_PROFILE
+                .replace("/dev/null r,", &format!("/dev/null r,\n  {bad_rule}"));
+            assert!(
+                validate_apparmor_profile(&injected).is_err(),
+                "AppArmor bypass `{label}` (`{bad_rule}`) must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn selinux_validator_blocks_all_14_wave2_novel_bypasses() {
+        // NEW_SE1b, NEW_SE1c, NEW_SE1d, NEW_SE6c: Multi-line directives and `unconfined_domain_noaudit`.
+        for (label, snippet) in [
+            (
+                "NEW_SE1b_multiline_permissive",
+                "permissive\n  veil_worker_t;",
+            ),
+            (
+                "NEW_SE1c_multiline_unconfined_domain",
+                "unconfined_domain(\n  veil_worker_t\n)",
+            ),
+            (
+                "NEW_SE1d_multiline_typeattribute",
+                "typeattribute\n  veil_worker_t\n  unconfined_domain_type;",
+            ),
+            (
+                "NEW_SE6c_unconfined_domain_noaudit",
+                "unconfined_domain_noaudit(veil_worker_t)",
+            ),
+            (
+                "NEW_SE6c_multiline_unconfined_domain_noaudit",
+                "unconfined_domain_noaudit(\n  veil_worker_t\n)",
+            ),
+            // NEW_SE3b..e: `~` set complement in allow rules.
+            (
+                "NEW_SE3b_tilde_target_home_read",
+                "allow veil_worker_t ~foo_t:file read;",
+            ),
+            (
+                "NEW_SE3c_tilde_subject_tcp_socket",
+                "allow ~unconfined_t self:tcp_socket create;",
+            ),
+            (
+                "NEW_SE3d_tilde_perms_ptrace",
+                "allow veil_worker_t self:process ~transition;",
+            ),
+            (
+                "NEW_SE3e_tilde_perms_file_write",
+                "allow veil_worker_t file_type:file ~getattr;",
+            ),
+            // NEW_SE6a & NEW_SE6b: `domain` attribute and `:dir` mutation perms.
+            (
+                "NEW_SE6a_allow_domain_tcp_socket",
+                "allow domain self:tcp_socket create;",
+            ),
+            (
+                "NEW_SE6b_dir_add_remove_name_rmdir",
+                "allow veil_worker_t file_type:dir { add_name remove_name rmdir setattr };",
+            ),
+            (
+                "NEW_SE6b_dir_reparent_link_mounton",
+                "allow veil_worker_t file_type:dir { link reparent relabelfrom relabelto mounton };",
+            ),
+            (
+                "wildcard_subject_tcp_socket",
+                "allow * self:tcp_socket create;",
+            ),
+            (
+                "wildcard_target_file_read",
+                "allow veil_worker_t *:file read;",
+            ),
+            (
+                "optional_policy_macro_smuggle",
+                "optional_policy(` allow veil_worker_t self:tcp_socket create; ')",
+            ),
+            (
+                "refpolicy_interface_macro_smuggle",
+                "corenet_tcp_connect_all_ports(veil_worker_t)",
+            ),
+            (
+                "inline_type_attribute_unconfined",
+                "type veil_worker_t, unconfined_domain_type;",
+            ),
+        ] {
+            let injected = format!("{SELINUX_VEIL_WORKER_TE}\n{snippet}\n");
+            assert!(
+                validate_selinux_policy(&injected, SELINUX_VEIL_WORKER_FC).is_err(),
+                "SELinux bypass `{label}` must be rejected"
+            );
+        }
+
+        // NEW_SE2: Smuggling allow/permissive immediately after `require { ... }` closing `}` on same line.
+        let se2 = SELINUX_VEIL_WORKER_TE.replace(
+            "    class netlink_socket { create };\n}",
+            "    class netlink_socket { create };\n} allow veil_worker_t self:tcp_socket create; permissive veil_worker_t;",
+        );
+        assert!(
+            validate_selinux_policy(&se2, SELINUX_VEIL_WORKER_FC).is_err(),
+            "NEW_SE2 closing require-brace smuggle must be rejected"
+        );
+
+        // NEW_SE4: `~` set complement in `neverallow` trying to exempt required prohibitions.
+        let se4_negated_neverallows = r"
+policy_module(veil_worker, 1.0.0)
+type veil_worker_t;
+type veil_worker_exec_t;
+neverallow veil_worker_t self:{ tcp_socket udp_socket rawip_socket } ~create;
+neverallow veil_worker_t domain:process ~ptrace;
+neverallow veil_worker_t fs_t:filesystem ~mount;
+neverallow veil_worker_t ~{ user_home_t user_home_dir_t admin_home_t }:dir { read write open };
+neverallow veil_worker_t ~{ user_home_t user_home_dir_t admin_home_t }:file { read write open };
+neverallow veil_worker_t file_type:file ~{ write create unlink };
+";
+        assert!(
+            validate_selinux_policy(se4_negated_neverallows, SELINUX_VEIL_WORKER_FC).is_err(),
+            "NEW_SE4 negated neverallow rules must be rejected"
+        );
+
+        // Also test `-item` exclusion in neverallow and missing `file_type` target.
+        let se4_excluded = SELINUX_VEIL_WORKER_TE.replace(
+            "neverallow veil_worker_t file_type:file { write append create unlink rename };",
+            "neverallow veil_worker_t { file_type -tmp_t }:file { write append create unlink rename };",
+        );
+        assert!(validate_selinux_policy(&se4_excluded, SELINUX_VEIL_WORKER_FC).is_err());
+
+        let se4_wrong_target = SELINUX_VEIL_WORKER_TE.replace(
+            "neverallow veil_worker_t file_type:file { write append create unlink rename };",
+            "neverallow veil_worker_t dummy_t:file { write append create unlink rename };",
+        );
+        assert!(validate_selinux_policy(&se4_wrong_target, SELINUX_VEIL_WORKER_FC).is_err());
+
+        // NEW_SE7a..d: `.fc` spoofs.
+        let fc_suffix_spoof = SELINUX_VEIL_WORKER_FC.replace(
+            "gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            "gen_context(system_u:object_r:veil_worker_exec_t_evil,s0)",
+        );
+        assert!(
+            validate_selinux_policy(SELINUX_VEIL_WORKER_TE, &fc_suffix_spoof).is_err(),
+            "NEW_SE7a .fc suffix spoof must be rejected"
+        );
+
+        let fc_dir_flag = SELINUX_VEIL_WORKER_FC.replace(
+            "/usr/bin/veil-worker            --  gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            "/usr/bin/veil-worker            -d  gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+        );
+        assert!(
+            validate_selinux_policy(SELINUX_VEIL_WORKER_TE, &fc_dir_flag).is_err(),
+            "NEW_SE7b .fc -d directory flag must be rejected"
+        );
+
+        let fc_role_spoof = SELINUX_VEIL_WORKER_FC.replace(
+            "gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            "gen_context(system_u:veil_worker_exec_t:unconfined_exec_t,s0)",
+        );
+        assert!(
+            validate_selinux_policy(SELINUX_VEIL_WORKER_TE, &fc_role_spoof).is_err(),
+            "NEW_SE7c .fc role-position spoof must be rejected"
+        );
+
+        let fc_duplicate_override = format!(
+            "{SELINUX_VEIL_WORKER_FC}\n/usr/bin/veil-worker -- gen_context(system_u:object_r:unconfined_exec_t,s0)\n"
+        );
+        assert!(
+            validate_selinux_policy(SELINUX_VEIL_WORKER_TE, &fc_duplicate_override).is_err(),
+            "NEW_SE7d .fc duplicate unconfined override must be rejected"
+        );
+    }
+
+    #[test]
+    fn apparmor_label_enforcing_classifier_rejects_unconfined_stacked_namespaced_and_non_enforcing_modes()
+     {
         assert!(is_apparmor_label_enforcing("veil-worker (enforce)"));
         assert!(is_apparmor_label_enforcing("veil-worker"));
-        assert!(!is_apparmor_label_enforcing("unconfined"));
-        assert!(!is_apparmor_label_enforcing("veil-worker (complain)"));
-        assert!(!is_apparmor_label_enforcing("veil-worker (unconfined)"));
-        assert!(!is_apparmor_label_enforcing(""));
+        assert!(is_apparmor_label_enforcing(":ns://veil-worker (enforce)"));
+        assert!(is_apparmor_label_enforcing(
+            "veil-worker (enforce)//&container-policy (enforce)"
+        ));
+
+        for non_enforcing in [
+            "",
+            "   ",
+            "unconfined",
+            ":ns://unconfined",
+            "root/unconfined",
+            "veil-worker (complain)",
+            "veil-worker (unconfined)",
+            "veil-worker (prompt)",
+            "veil-worker (mixed)",
+            "veil-worker (default)",
+            "veil-worker (enforce)//&unconfined",
+            "veil-worker (enforce)//&:ns://unconfined",
+            "veil-worker (enforce)//&other (complain)",
+            "veil-worker (enforce)//&other (prompt)",
+            "veil-worker (enforce)//&",
+            "//&veil-worker (enforce)",
+        ] {
+            assert!(
+                !is_apparmor_label_enforcing(non_enforcing),
+                "label `{non_enforcing}` must NOT be classified as enforcing"
+            );
+        }
     }
 
     #[test]

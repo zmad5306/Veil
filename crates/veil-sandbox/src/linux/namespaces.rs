@@ -1860,10 +1860,12 @@ mod linux_impl {
         if first_fd < 0 {
             return;
         }
-        let first_u = c_uint::try_from(first_fd).unwrap_or(0);
+        let first_u = c_ulong::try_from(first_fd).unwrap_or(0);
+        let last_u = c_ulong::from(u32::MAX);
         // SAFETY: `SYS_close_range(first, u32::MAX, 0)` is an async-signal-safe Linux syscall
-        // closing all open file descriptors `>= first_u` in the Child A supervisor process.
-        let rc = unsafe { libc::syscall(libc::SYS_close_range, first_u, u32::MAX, 0 as c_uint) };
+        // closing all open file descriptors `>= first_u` in the Child A supervisor process,
+        // passing explicit `c_ulong` variadic arguments matching the kernel ABI.
+        let rc = unsafe { libc::syscall(libc::SYS_close_range, first_u, last_u, 0 as c_ulong) };
         if rc == 0 {
             return;
         }
@@ -1879,18 +1881,14 @@ mod linux_impl {
         if first_fd < 0 {
             return;
         }
-        let first_u = c_uint::try_from(first_fd).unwrap_or(0);
+        let first_u = c_ulong::try_from(first_fd).unwrap_or(0);
+        let last_u = c_ulong::from(u32::MAX);
+        let flags_u = c_ulong::from(CLOSE_RANGE_CLOEXEC_FLAG);
         // SAFETY: `SYS_close_range(first, u32::MAX, CLOSE_RANGE_CLOEXEC)` is an
         // async-signal-safe Linux syscall marking all open descriptors `>= first_u`
-        // close-on-exec without closing Rust's `O_CLOEXEC` exec-error pipe prior to `execve`.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                first_u,
-                u32::MAX,
-                CLOSE_RANGE_CLOEXEC_FLAG,
-            )
-        };
+        // close-on-exec without closing Rust's `O_CLOEXEC` exec-error pipe prior to `execve`,
+        // passing explicit `c_ulong` variadic arguments matching the kernel ABI.
+        let rc = unsafe { libc::syscall(libc::SYS_close_range, first_u, last_u, flags_u) };
         if rc == 0 {
             return;
         }
