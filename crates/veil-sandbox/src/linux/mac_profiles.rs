@@ -1207,9 +1207,9 @@ fn validate_selinux_macro_call(stmt: &str, macro_name: &str) -> Result<bool, San
             Ok(true)
         }
         "domain_type" => {
-            if args.len() != 1 || !is_strict_selinux_ident(args[0]) {
+            if args.len() != 1 || !is_strict_selinux_ident(args[0]) || args[0] != "veil_worker_t" {
                 return Err(SandboxError::InvalidPolicy(format!(
-                    "SELinux .te contains invalid `domain_type` arguments in `{stmt}`"
+                    "SELinux .te `domain_type` must pin `veil_worker_t` in `{stmt}`"
                 )));
             }
             Ok(false)
@@ -1218,9 +1218,11 @@ fn validate_selinux_macro_call(stmt: &str, macro_name: &str) -> Result<bool, San
             if args.len() != 2
                 || !is_strict_selinux_ident(args[0])
                 || !is_strict_selinux_ident(args[1])
+                || args[0] != "veil_worker_t"
+                || args[1] != "veil_worker_exec_t"
             {
                 return Err(SandboxError::InvalidPolicy(format!(
-                    "SELinux .te contains invalid `domain_entry_file` arguments in `{stmt}`"
+                    "SELinux .te `domain_entry_file` must pin `(veil_worker_t, veil_worker_exec_t)` in `{stmt}`"
                 )));
             }
             Ok(false)
@@ -1396,10 +1398,10 @@ fn validate_selinux_type_transition(stmt: &str) -> Result<(), SandboxError> {
 fn is_valid_selinux_fc_path(path: &str) -> bool {
     path.starts_with('/')
         && path.len() > 1
-        && !path.contains("..")
+        && !path.contains("//")
         && path
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '+' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-'))
         && !contains_m4_builtin_word(path)
 }
 
@@ -1963,112 +1965,96 @@ fn selinux_subject_matches_worker(subjects: &SelinuxTokenSet<'_>) -> bool {
         && (subjects.items.contains(&"veil_worker_t") || subjects.items.contains(&"domain"))
 }
 
+fn is_allowed_selinux_worker_allow_triple(class: &str, target: &str, perm: &str) -> bool {
+    match class {
+        // Minimal self-signaling only; ZERO domain transitions, ptrace, execmem/stack/heap,
+        // or refpolicy permission-set macros (`all_process_perms`).
+        "process" => {
+            target == "self"
+                && matches!(
+                    perm,
+                    "sigchld" | "sigkill" | "sigstop" | "signull" | "signal"
+                )
+        }
+        // Inherited descriptor use from supervisor or self only.
+        "fd" => matches!(target, "self" | "unconfined_t") && perm == "use",
+        // Inherited anonymous memory-pipe FIFOs only; no create/open/unlink/rename/setattr.
+        "fifo_file" => {
+            matches!(target, "self" | "unconfined_t")
+                && matches!(perm, "read" | "write" | "getattr")
+        }
+        // Character devices restricted to `/dev/null` (rw) and `/dev/urandom`/`/dev/zero` (ro).
+        "chr_file" => match target {
+            "null_device_t" => matches!(perm, "read" | "write" | "getattr" | "open"),
+            "urandom_device_t" | "zero_device_t" => matches!(perm, "read" | "getattr" | "open"),
+            _ => false,
+        },
+        // Read-only runtime/loader/proc files; `execute` permitted ONLY on runtime loader/libraries
+        // and the worker entrypoint binary itself.
+        "file" => match target {
+            "lib_t" | "ld_so_t" | "veil_worker_exec_t" => {
+                matches!(perm, "read" | "getattr" | "open" | "map" | "execute")
+            }
+            "ld_so_cache_t" | "locale_t" | "usr_t" => {
+                matches!(perm, "read" | "getattr" | "open" | "map")
+            }
+            "self" | "proc_t" => matches!(perm, "read" | "getattr" | "open"),
+            _ => false,
+        },
+        // Read-only symlink resolution for runtime libraries and system assets.
+        "lnk_file" => {
+            matches!(target, "lib_t" | "ld_so_t" | "usr_t" | "locale_t")
+                && matches!(perm, "read" | "getattr")
+        }
+        // Read-only directory traversal for `/proc/self` and system runtime directories.
+        "dir" => {
+            matches!(target, "self" | "lib_t" | "usr_t" | "locale_t" | "etc_t")
+                && matches!(perm, "read" | "getattr" | "open" | "search")
+        }
+        // Fail closed on ALL other SELinux classes (sockets, capabilities, filesystems,
+        // `port`, `netif`, `node`, `shm`, `blk_file`, `sock_file`, `memprotect`, `lockdown`,
+        // `process2`, and refpolicy zero-arg `*_class_set` macros).
+        _ => false,
+    }
+}
+
 fn validate_selinux_worker_allow_rule(
     rule: &SelinuxAvRule<'_>,
     stmt: &str,
 ) -> Result<(), SandboxError> {
-    const FORBIDDEN_SOCKET_CLASSES: &[&str] = &[
-        "tcp_socket",
-        "udp_socket",
-        "rawip_socket",
-        "packet_socket",
-        "netlink_socket",
-        "unix_stream_socket",
-        "unix_dgram_socket",
-        "socket",
-    ];
-    const FORBIDDEN_HOME_TYPES: &[&str] = &["user_home_t", "user_home_dir_t", "admin_home_t"];
-    const FORBIDDEN_PROCESS_PERMS: &[&str] = &[
-        "transition",
-        "dyntransition",
-        "setexec",
-        "setcurrent",
-        "setfscreate",
-        "execmem",
-        "execstack",
-        "execheap",
-        "ptrace",
-        "*",
-    ];
-    const FORBIDDEN_FILE_WRITE_PERMS: &[&str] = &[
-        "write",
-        "create",
-        "unlink",
-        "append",
-        "rename",
-        "add_name",
-        "remove_name",
-        "rmdir",
-        "setattr",
-        "link",
-        "reparent",
-        "relabelfrom",
-        "relabelto",
-        "mounton",
-        "*",
-    ];
-
-    // Any negated (`~`) or wildcard (`*`) target, class, or permission on `veil_worker_t` is forbidden.
-    let negated_or_wildcard = rule.targets.negated
+    // Any negated (`~`), wildcard (`*`), excluded (`-item`), or empty token set on
+    // `veil_worker_t` allow rules is strictly forbidden.
+    if rule.targets.negated
         || rule.targets.wildcard
+        || !rule.targets.excluded.is_empty()
+        || rule.targets.items.is_empty()
         || rule.classes.negated
         || rule.classes.wildcard
+        || !rule.classes.excluded.is_empty()
+        || rule.classes.items.is_empty()
         || rule.perms.negated
-        || rule.perms.wildcard;
-
-    let forbidden_class = rule.classes.items.iter().any(|&cls| {
-        FORBIDDEN_SOCKET_CLASSES.contains(&cls)
-            || cls.ends_with("_socket")
-            || matches!(
-                cls,
-                "filesystem"
-                    | "capability"
-                    | "capability2"
-                    | "cap_userns"
-                    | "cap2_userns"
-                    | "bpf"
-                    | "user_namespace"
-                    | "system"
-                    | "security"
-                    | "perf_event"
-                    | "io_uring"
-                    | "key"
-                    | "process2"
-            )
-    });
-    let forbidden_home_target = rule
-        .targets
-        .items
-        .iter()
-        .any(|&tgt| FORBIDDEN_HOME_TYPES.contains(&tgt));
-    let forbidden_ptrace = rule.perms.items.contains(&"ptrace");
-    let forbidden_process = rule.classes.items.contains(&"process")
-        && (rule
-            .perms
-            .items
-            .iter()
-            .any(|&p| FORBIDDEN_PROCESS_PERMS.contains(&p))
-            || !rule.targets.items.iter().all(|&t| t == "self"));
-    let forbidden_file_write = (rule.classes.items.contains(&"file")
-        || rule.classes.items.contains(&"dir")
-        || rule.classes.items.contains(&"lnk_file"))
-        && rule
-            .perms
-            .items
-            .iter()
-            .any(|&p| FORBIDDEN_FILE_WRITE_PERMS.contains(&p));
-
-    if negated_or_wildcard
-        || forbidden_class
-        || forbidden_home_target
-        || forbidden_ptrace
-        || forbidden_process
-        || forbidden_file_write
+        || rule.perms.wildcard
+        || !rule.perms.excluded.is_empty()
+        || rule.perms.items.is_empty()
     {
         return Err(SandboxError::InvalidPolicy(format!(
             "SELinux .te contains forbidden `veil_worker_t` allow rule `{stmt}`"
         )));
     }
+
+    // Strict fail-closed per-class `(class, target, perm)` allowlist matching `veil_worker.te`.
+    for &cls in &rule.classes.items {
+        for &tgt in &rule.targets.items {
+            for &perm in &rule.perms.items {
+                if !is_allowed_selinux_worker_allow_triple(cls, tgt, perm) {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "SELinux .te contains disallowed `veil_worker_t` allow rule `{stmt}` (`{tgt}:{cls} {perm}`)"
+                    )));
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -3317,6 +3303,219 @@ neverallow veil_worker_t file_type:file ~{ write create unlink };
             assert!(
                 validate_selinux_policy(SELINUX_VEIL_WORKER_TE, &mutated_fc).is_err(),
                 "SELinux Wave 4 .fc bypass `{label}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn selinux_validator_enforces_strict_allowlist_and_blocks_all_wave5_bypasses() {
+        // 1. Refpolicy zero-arg `*_class_set` / `*_perms` macros and unblocked SELinux kernel classes.
+        for (label, snippet) in [
+            (
+                "refpolicy_stream_socket_class_set",
+                "allow veil_worker_t self:stream_socket_class_set { connect bind listen accept read write };",
+            ),
+            (
+                "refpolicy_socket_class_set",
+                "allow veil_worker_t self:socket_class_set { connect bind listen accept sendto recvfrom };",
+            ),
+            (
+                "refpolicy_manage_dir_perms_file_type",
+                "allow veil_worker_t file_type:dir manage_dir_perms;",
+            ),
+            (
+                "refpolicy_manage_dir_perms_self",
+                "allow veil_worker_t self:dir manage_dir_perms;",
+            ),
+            (
+                "refpolicy_dir_file_class_set",
+                "allow veil_worker_t file_type:dir_file_class_set { write create unlink rename setattr };",
+            ),
+            (
+                "refpolicy_exec_file_perms_file_type",
+                "allow veil_worker_t file_type:file exec_file_perms;",
+            ),
+            (
+                "refpolicy_exec_file_perms_lib_t",
+                "allow veil_worker_t lib_t:file exec_file_perms;",
+            ),
+            (
+                "refpolicy_relabel_file_perms",
+                "allow veil_worker_t lib_t:file relabel_file_perms;",
+            ),
+            (
+                "refpolicy_all_process_perms",
+                "allow veil_worker_t self:process all_process_perms;",
+            ),
+            (
+                "kernel_port_class",
+                "allow veil_worker_t self:port name_bind;",
+            ),
+            (
+                "kernel_netif_class",
+                "allow veil_worker_t self:netif ingress;",
+            ),
+            (
+                "kernel_node_class",
+                "allow veil_worker_t self:node node_bind;",
+            ),
+            ("kernel_peer_class", "allow veil_worker_t self:peer recv;"),
+            (
+                "kernel_packet_class",
+                "allow veil_worker_t self:packet send;",
+            ),
+            (
+                "kernel_shm_class",
+                "allow veil_worker_t self:shm { create read write };",
+            ),
+            (
+                "kernel_sem_class",
+                "allow veil_worker_t self:sem { create read write };",
+            ),
+            (
+                "kernel_msgq_class",
+                "allow veil_worker_t self:msgq { create read write };",
+            ),
+            (
+                "kernel_ipc_class",
+                "allow veil_worker_t self:ipc { create read write };",
+            ),
+            (
+                "kernel_blk_file_class",
+                "allow veil_worker_t self:blk_file { read write open };",
+            ),
+            (
+                "kernel_sock_file_class",
+                "allow veil_worker_t self:sock_file { create write unlink };",
+            ),
+            (
+                "kernel_memprotect_class",
+                "allow veil_worker_t self:memprotect mmap_zero;",
+            ),
+            (
+                "kernel_lockdown_class",
+                "allow veil_worker_t self:lockdown { integrity confidentiality };",
+            ),
+            // 2. Per-class target/permission allowlist boundaries.
+            (
+                "fifo_file_tmp_t_create_write_unlink",
+                "allow veil_worker_t tmp_t:fifo_file { create write unlink };",
+            ),
+            (
+                "fifo_file_self_create_open_unlink",
+                "allow veil_worker_t self:fifo_file { create open unlink rename setattr };",
+            ),
+            (
+                "chr_file_tmp_t_create_write",
+                "allow veil_worker_t tmp_t:chr_file { create write };",
+            ),
+            (
+                "chr_file_urandom_write",
+                "allow veil_worker_t urandom_device_t:chr_file write;",
+            ),
+            (
+                "chr_file_zero_write",
+                "allow veil_worker_t zero_device_t:chr_file write;",
+            ),
+            (
+                "chr_file_mixed_target_write",
+                "allow veil_worker_t { null_device_t urandom_device_t }:chr_file { read write };",
+            ),
+            (
+                "file_ld_so_cache_execute",
+                "allow veil_worker_t ld_so_cache_t:file execute;",
+            ),
+            (
+                "file_self_execute",
+                "allow veil_worker_t self:file execute;",
+            ),
+            (
+                "file_proc_t_execute",
+                "allow veil_worker_t proc_t:file execute;",
+            ),
+            (
+                "file_usr_t_execute",
+                "allow veil_worker_t usr_t:file execute;",
+            ),
+            (
+                "file_locale_t_execute",
+                "allow veil_worker_t locale_t:file execute;",
+            ),
+            (
+                "file_arbitrary_target_read",
+                "allow veil_worker_t file_type:file read;",
+            ),
+            (
+                "process_unapproved_perm_fork",
+                "allow veil_worker_t self:process fork;",
+            ),
+            ("fd_disallowed_target", "allow veil_worker_t tmp_t:fd use;"),
+            (
+                "multi_class_cross_product_write",
+                "allow veil_worker_t self:{ file fifo_file } write;",
+            ),
+            (
+                "excluded_target_item_in_allow",
+                "allow veil_worker_t { lib_t -lib_t }:file read;",
+            ),
+        ] {
+            let injected = format!("{}\n{snippet}\n", normalize_lf(SELINUX_VEIL_WORKER_TE));
+            assert!(
+                validate_selinux_policy(&injected, SELINUX_VEIL_WORKER_FC).is_err(),
+                "SELinux Wave 5 allowlist bypass `{label}` must be rejected"
+            );
+        }
+
+        // 3. Macro pinning: `domain_type` and `domain_entry_file` must pin `veil_worker_t` / `veil_worker_exec_t`.
+        for (label, from, to) in [
+            (
+                "domain_type_other_t",
+                "domain_type(veil_worker_t)",
+                "domain_type(other_t)",
+            ),
+            (
+                "domain_entry_file_other_domain",
+                "domain_entry_file(veil_worker_t, veil_worker_exec_t)",
+                "domain_entry_file(other_t, veil_worker_exec_t)",
+            ),
+            (
+                "domain_entry_file_other_exec",
+                "domain_entry_file(veil_worker_t, veil_worker_exec_t)",
+                "domain_entry_file(veil_worker_t, other_exec_t)",
+            ),
+            (
+                "domain_entry_file_both_other",
+                "domain_entry_file(veil_worker_t, veil_worker_exec_t)",
+                "domain_entry_file(other_t, other_exec_t)",
+            ),
+        ] {
+            let mutated = replace_checked(SELINUX_VEIL_WORKER_TE, from, to);
+            assert!(
+                validate_selinux_policy(&mutated, SELINUX_VEIL_WORKER_FC).is_err(),
+                "SELinux Wave 5 macro pinning bypass `{label}` must be rejected"
+            );
+        }
+
+        // 4. `.fc` PCRE metacharacters (`.` and `+`) must be rejected.
+        for (label, bad_fc_line) in [
+            (
+                "fc_unescaped_dot_pcre",
+                "/usr/bin/veil.worker -- gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            ),
+            (
+                "fc_dot_plus_wildcard_pcre",
+                "/.+ -- gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            ),
+            (
+                "fc_unescaped_plus_pcre",
+                "/usr/bin/veil-worker+ -- gen_context(system_u:object_r:veil_worker_exec_t,s0)",
+            ),
+        ] {
+            let mutated_fc = format!("{}\n{bad_fc_line}\n", normalize_lf(SELINUX_VEIL_WORKER_FC));
+            assert!(
+                validate_selinux_policy(SELINUX_VEIL_WORKER_TE, &mutated_fc).is_err(),
+                "SELinux Wave 5 .fc PCRE bypass `{label}` must be rejected"
             );
         }
     }
