@@ -339,6 +339,54 @@ fn entitlements_parser_handles_codesign_preamble_and_rejects_malformed_xml() {
             "double hyphen inside xml comment",
             r#"<?xml version="1.0"?><!-- a -- b --><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
         ),
+        (
+            "comment ending with trailing hyphen",
+            r#"<?xml version="1.0"?><!-- foo ---><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "quoted comment-start hiding internal DTD subset",
+            r#"<?xml version="1.0"?><!DOCTYPE plist SYSTEM "<!--" [<!ENTITY a "com.apple.security.app-sandbox"><!ENTITY close "-->">]><plist version="1.0"><dict><key>&a;</key><true/></dict></plist>"#,
+        ),
+        (
+            "quoted comment-start hiding ATTLIST and nested entities",
+            r#"<?xml version="1.0"?><!DOCTYPE plist SYSTEM "<!--" [<!ENTITY a "com.apple.security."><!ENTITY b "app-sandbox"><!ENTITY c "&a;&b;"><!ATTLIST plist version CDATA "1.0"><!ENTITY close "-->">]><plist><dict><key>&c;</key><true/></dict></plist>"#,
+        ),
+        (
+            "cdata inside true element",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true><![CDATA[]]></true></dict></plist>"#,
+        ),
+        (
+            "cdata inside key element",
+            r#"<plist version="1.0"><dict><key><![CDATA[com.apple.security.app-sandbox]]></key><true/></dict></plist>"#,
+        ),
+        (
+            "numeric character reference inside key",
+            r#"<plist version="1.0"><dict><key>&#99;om.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "empty xml declaration",
+            r#"<?xml?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "garbage xml declaration",
+            r#"<?xml garbage?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "xml declaration version 1.1",
+            r#"<?xml version="1.1"?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "nbsp before plist attribute",
+            "<?xml version=\"1.0\"?><plist\u{00a0}version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "nbsp inside plist element",
+            "<?xml version=\"1.0\"?><plist version=\"1.0\">\u{00a0}<dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "nbsp inside dict element",
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\u{00a0}<key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
     ];
 
     for (label, bad_xml) in malformed_cases {
@@ -586,6 +634,66 @@ fn verify_macos_entitlements_script_passes_valid_and_rejects_forbidden_fixtures(
             "desktop",
             r#"<?xmlgarbage?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
         ),
+        (
+            "quoted-comment-dtd-bypass.plist",
+            "desktop",
+            r#"<?xml version="1.0"?><!DOCTYPE plist SYSTEM "<!--" [<!ENTITY a "com.apple.security.app-sandbox"><!ENTITY close "-->">]><plist version="1.0"><dict><key>&a;</key><true/></dict></plist>"#,
+        ),
+        (
+            "quoted-comment-attlist-bypass.plist",
+            "desktop",
+            r#"<?xml version="1.0"?><!DOCTYPE plist SYSTEM "<!--" [<!ENTITY a "com.apple.security."><!ENTITY b "app-sandbox"><!ENTITY c "&a;&b;"><!ATTLIST plist version CDATA "1.0"><!ENTITY close "-->">]><plist><dict><key>&c;</key><true/></dict></plist>"#,
+        ),
+        (
+            "cdata-in-true.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true><![CDATA[]]></true></dict></plist>"#,
+        ),
+        (
+            "cdata-in-key.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict><key><![CDATA[com.apple.security.app-sandbox]]></key><true/></dict></plist>"#,
+        ),
+        (
+            "numeric-entity-in-key.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict><key>&#99;om.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "empty-xml-decl.plist",
+            "desktop",
+            r#"<?xml?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "garbage-xml-decl.plist",
+            "desktop",
+            r#"<?xml garbage?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "xml-decl-version-1-1.plist",
+            "desktop",
+            r#"<?xml version="1.1"?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "comment-trailing-hyphen.plist",
+            "desktop",
+            r#"<?xml version="1.0"?><!-- foo ---><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "nbsp-plist-attr.plist",
+            "desktop",
+            "<?xml version=\"1.0\"?><plist\u{00a0}version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "nbsp-inside-plist.plist",
+            "desktop",
+            "<?xml version=\"1.0\"?><plist version=\"1.0\">\u{00a0}<dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "nbsp-inside-dict.plist",
+            "desktop",
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\u{00a0}<key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
     ];
 
     for (filename, role, content) in xml_attack_fixtures {
@@ -685,6 +793,58 @@ fn verify_macos_entitlements_script_passes_valid_and_rejects_forbidden_fixtures(
             "unicode-nbsp-whitespace.sb",
             "(version 1)\n(deny\u{00a0}default)\n(deny network*)\n(deny file-write*)\n(deny ipc-posix-shm*)\n(deny mach-lookup)\n(deny sysctl-write)\n(deny process-fork)\n(deny process-exec*)\n",
         ),
+        (
+            "file-read-star-root-literal.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* (literal \"/\"))\n"),
+        ),
+        (
+            "file-map-exec-root-literal.sb",
+            &format!(
+                "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-map-executable (literal \"/\"))\n"
+            ),
+        ),
+        (
+            "process-exec-root-literal.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-exec (literal \"/\"))\n"),
+        ),
+        (
+            "file-read-data-root-subpath.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read-data (subpath \"/\"))\n"),
+        ),
+        (
+            "file-read-metadata-root-subpath.sb",
+            &format!(
+                "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read-metadata (subpath \"/\"))\n"
+            ),
+        ),
+        (
+            "cr-comment-allow-default.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n; comment\r(allow default)\n"),
+        ),
+        (
+            "cr-comment-allow-network.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n; comment\r(allow network*)\n"),
+        ),
+        (
+            "scheme-char-literal-comment-desync.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny #\\; ) (allow default) (begin\n)\n"),
+        ),
+        (
+            "deny-quoted-atom.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny 'default)\n"),
+        ),
+        (
+            "deny-bool-atom.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny #t)\n"),
+        ),
+        (
+            "deny-numeric-atom.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny 123)\n"),
+        ),
+        (
+            "deny-non-ascii-atom.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny foo\u{200b}bar)\n"),
+        ),
     ];
 
     for (filename, content) in sbpl_attack_fixtures {
@@ -703,6 +863,28 @@ fn verify_macos_entitlements_script_passes_valid_and_rejects_forbidden_fixtures(
             "verify-macos-entitlements.sh MUST reject SBPL attack fixture `{filename}`"
         );
     }
+
+    // 6b. Explicitly verify `(allow file-read-data (literal "/"))` and
+    //     `(allow file-read-metadata (literal "/"))` are accepted by the shell auditor.
+    let valid_root_literal_sb = temp_dir.path().join("valid-root-literal.sb");
+    std::fs::write(
+        &valid_root_literal_sb,
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read-metadata (literal \"/\"))\n"),
+    )
+    .expect("write valid root-literal fixture");
+    let out = Command::new("bash")
+        .args([
+            script.to_str().expect("utf8 script"),
+            "--seatbelt-profile",
+            valid_root_literal_sb.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run valid root-literal fixture");
+    assert!(
+        out.status.success(),
+        "verify-macos-entitlements.sh MUST accept (allow file-read-data/file-read-metadata (literal \"/\")): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 7. Script MUST fail closed (no weak bash fallback, no external dirname dependency)
     //    when python3 is unavailable under both an empty temp PATH and PATH="".
@@ -860,6 +1042,18 @@ fn seatbelt_profile_builder_and_validator_block_injection_and_tampering() {
         format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* (literal \"\\/usr\\/lib\"))"),
         "(version 1)\n(deny\u{00a0}default)\n(deny network*)\n(deny file-write*)\n(deny ipc-posix-shm*)\n(deny mach-lookup)\n(deny sysctl-write)\n(deny process-fork)\n(deny process-exec*)\n".to_owned(),
         format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow\u{00a0}sysctl-read)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* (literal \"/\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-map-executable (literal \"/\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-exec (literal \"/\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read-data (subpath \"/\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read-metadata (subpath \"/\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n; comment\r(allow default)\n"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n; comment\r(allow network*)\n"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny #\\; ) (allow default) (begin\n)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny 'default)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny #t)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny 123)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny foo\u{200b}bar)"),
     ];
     for tampered in tampered_profiles {
         assert!(
@@ -870,6 +1064,17 @@ fn seatbelt_profile_builder_and_validator_block_injection_and_tampering() {
             "tampered Seatbelt profile must be rejected: {tampered}"
         );
     }
+
+    // Explicitly verify `(allow file-read-data (literal "/"))` (shipped in `veil-helper.sb`)
+    // and `(allow file-read-metadata (literal "/"))` are accepted by the Rust validator.
+    assert!(
+        DEFAULT_HELPER_SEATBELT_PROFILE.contains("(allow file-read-data (literal \"/\"))"),
+        "shipped veil-helper.sb must include non-recursive root directory handle for macOS 26 dyld"
+    );
+    validate_seatbelt_profile(&format!(
+        "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read-metadata (literal \"/\"))\n"
+    ))
+    .expect("(allow file-read-metadata (literal \"/\")) must be accepted");
 }
 
 #[test]
@@ -1102,14 +1307,20 @@ fn macos_seatbelt_executor_spawns_isolated_child_with_memory_pipe_and_denies_wri
     assert!(process.pid().is_some());
 
     let payload = b"veil-macos-seatbelt-zero-disk-ipc-56";
-    process
+    if let Err(err) = process
         .channel()
         .send_frame(&IpcFrame::sensitive_data(payload.to_vec()))
-        .expect("send frame to Seatbelt child");
-    let reply = process
-        .channel()
-        .recv_frame()
-        .expect("recv echoed frame from Seatbelt child");
+    {
+        let diagnostics = collect_seatbelt_failure_diagnostics();
+        panic!("send frame to Seatbelt child failed: {err}{diagnostics}");
+    }
+    let reply = match process.channel().recv_frame() {
+        Ok(frame) => frame,
+        Err(err) => {
+            let diagnostics = collect_seatbelt_failure_diagnostics();
+            panic!("recv echoed frame from Seatbelt child failed: {err}{diagnostics}");
+        }
+    };
     assert_eq!(reply.payload(), payload);
 
     let shm = process
@@ -1125,30 +1336,39 @@ fn macos_seatbelt_executor_spawns_isolated_child_with_memory_pipe_and_denies_wri
     assert!(exit.reaped);
     assert!(shm.with_lock(|region| region.is_all_zero()));
 
-    // 2. Seatbelt `(deny file-write*)` MUST block filesystem writes AFTER proving `/bin/sh`
-    //    actually started and ran inside the compiled Seatbelt profile.
+    // 2. Seatbelt `(deny file-write*)` MUST block filesystem writes AFTER proving `/bin/bash`
+    //    actually started and ran inside the compiled Seatbelt profile (using `/bin/bash`
+    //    directly with `--noprofile --norc` avoids macOS's `/bin/sh` wrapper re-execing
+    //    under `(deny process-exec*)`).
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let forbidden_target = temp_dir.path().join("seatbelt_denied_write.txt");
     let target_str = forbidden_target.to_str().expect("utf8 path");
-    let sh_script = format!("printf 'veil-seatbelt-sh-started\\n'; echo leaked > '{target_str}'");
-    let write_spec =
-        SandboxSpawnSpec::new("/bin/sh", "macos-seatbelt-write-deny").with_args(["-c", &sh_script]);
+    let sh_script = format!("printf 'veil-seatbelt-bash-started\\n'; echo leaked > '{target_str}'");
+    let write_spec = SandboxSpawnSpec::new("/bin/bash", "macos-seatbelt-write-deny").with_args([
+        "--noprofile",
+        "--norc",
+        "-c",
+        &sh_script,
+    ]);
 
     let write_profile = SeatbeltProfileBuilder::build_for_spec(&write_spec, &policy)
-        .expect("build Seatbelt profile for /bin/sh");
+        .expect("build Seatbelt profile for /bin/bash");
     let diag = Command::new("/usr/bin/sandbox-exec")
         .arg("-p")
         .arg(&write_profile)
-        .arg("/bin/sh")
-        .args(["-c", &sh_script])
+        .arg("/bin/bash")
+        .args(["--noprofile", "--norc", "-c", &sh_script])
         .output()
-        .expect("run /bin/sh under sandbox-exec for write-denial verification");
+        .expect("run /bin/bash under sandbox-exec for write-denial verification");
     let diag_stdout = String::from_utf8_lossy(&diag.stdout);
     let diag_stderr = String::from_utf8_lossy(&diag.stderr);
-    assert!(
-        diag_stdout.contains("veil-seatbelt-sh-started"),
-        "/bin/sh MUST actually execute inside Seatbelt before testing write denial; stdout={diag_stdout:?}, stderr={diag_stderr:?}"
-    );
+    if !diag_stdout.contains("veil-seatbelt-bash-started") {
+        let diagnostics = collect_seatbelt_failure_diagnostics();
+        panic!(
+            "/bin/bash MUST actually execute inside Seatbelt before testing write denial; status={}, stdout={diag_stdout:?}, stderr={diag_stderr:?}{diagnostics}",
+            diag.status
+        );
+    }
     assert!(
         !diag.status.success(),
         "file write redirection inside Seatbelt MUST fail with non-zero exit status"
@@ -1161,7 +1381,7 @@ fn macos_seatbelt_executor_spawns_isolated_child_with_memory_pipe_and_denies_wri
     // Also exercise the full MacOsAppSandboxExecutor spawn + deterministic reap path.
     let mut write_proc = executor
         .spawn(write_spec, &policy, &registry)
-        .expect("spawn /bin/sh write-denial test under Seatbelt executor");
+        .expect("spawn /bin/bash write-denial test under Seatbelt executor");
     std::thread::sleep(std::time::Duration::from_millis(200));
     let status = write_proc
         .terminate_and_reap()

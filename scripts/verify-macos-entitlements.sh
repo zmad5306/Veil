@@ -117,10 +117,17 @@ audit_plist_with_python() {
   python3 - "$file_path" "$role" <<'PYEOF'
 import sys
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 
 MAX_ENTITLEMENTS_BYTES = 256 * 1024
+XML_ASCII_WS = frozenset((" ", "\t", "\n", "\r"))
 file_path = sys.argv[1]
 role = sys.argv[2]
+
+def is_xml_ascii_ws_only(text) -> bool:
+    if not text:
+        return True
+    return all(ch in XML_ASCII_WS for ch in text)
 
 try:
     with open(file_path, "rb") as fh:
@@ -167,78 +174,85 @@ if "<" in preamble or ">" in preamble:
     sys.exit(1)
 
 xml_body = raw_text[start_idx:]
+xml_body_bytes = xml_body.encode("utf-8")
 
-# Strip XML comments first (failing closed on unterminated comments or `--` in comment bodies)
-# so comments such as `<!-- <!DOCTYPE fake> -->` cannot mask a real internal DTD subset.
-stripped_chunks = []
-pos = 0
-body_len = len(xml_body)
-while pos < body_len:
-    c_start = xml_body.find("<!--", pos)
-    if c_start == -1:
-        stripped_chunks.append(xml_body[pos:])
-        break
-    stripped_chunks.append(xml_body[pos:c_start])
-    c_end = xml_body.find("-->", c_start + 4)
-    if c_end == -1:
-        sys.stderr.write(f"ERROR: unterminated XML comment in {file_path}\n")
-        sys.exit(1)
-    if "--" in xml_body[c_start + 4 : c_end]:
-        sys.stderr.write(f"ERROR: XML comment must not contain '--' in {file_path}\n")
-        sys.exit(1)
-    pos = c_end + 3
+# Fail-closed Expat structural audit BEFORE building the ElementTree:
+# hooks real Expat callbacks directly so quoted `"<!--"` in DOCTYPE or other XML syntax
+# tricks can never mask internal DTD subsets, ENTITY/ELEMENT/ATTLIST/NOTATION declarations,
+# external entity refs, CDATA sections, PIs, non-1.0 XML declarations, malformed comments,
+# or numeric character references inside <key>.
+def run_strict_expat_audit(raw_xml_bytes: bytes) -> None:
+    xp = expat.ParserCreate()
+    key_starts = []
 
-xml_no_comments = "".join(stripped_chunks)
-xml_upper = xml_no_comments.upper()
+    def on_start_doctype(doctype_name, system_id, public_id, has_internal_subset):
+        if doctype_name != "plist":
+            raise expat.ExpatError(
+                f"entitlements plist <!DOCTYPE> must target 'plist', got {doctype_name!r}"
+            )
+        if has_internal_subset:
+            raise expat.ExpatError("entitlements plist must not contain internal DTD subsets")
 
-# Reject internal DTD subsets and ENTITY/ELEMENT/ATTLIST/NOTATION declarations BEFORE Expat,
-# scanning ALL `<!DOCTYPE` occurrences with quote-aware `>` matching.
-search_pos = 0
-while True:
-    doctype_idx = xml_upper.find("<!DOCTYPE", search_pos)
-    if doctype_idx == -1:
-        break
-    after_kw = doctype_idx + len("<!DOCTYPE")
-    if after_kw >= len(xml_no_comments) or not xml_no_comments[after_kw].isspace():
-        sys.stderr.write(f"ERROR: malformed <!DOCTYPE ...> declaration in {file_path}\n")
-        sys.exit(1)
-    in_quote = None
-    scan = after_kw
-    closed = False
-    while scan < len(xml_no_comments):
-        ch = xml_no_comments[scan]
-        if in_quote is not None:
-            if ch == in_quote:
-                in_quote = None
-        else:
-            if ch in ('"', "'"):
-                in_quote = ch
-            elif ch == "[":
-                sys.stderr.write(
-                    f"ERROR: entitlements plist must not contain internal DTD entity subsets ({file_path})\n"
+    def forbid_handler(kind: str):
+        def _handler(*_args):
+            raise expat.ExpatError(f"entitlements plist must not contain {kind}")
+        return _handler
+
+    def on_xml_decl(version, encoding, standalone):
+        if version != "1.0":
+            raise expat.ExpatError(
+                f"entitlements plist XML declaration must specify version='1.0' (got {version!r})"
+            )
+
+    def on_comment(text: str):
+        if "--" in text or text.endswith("-"):
+            raise expat.ExpatError("XML comment must not contain '--' or end with '-'")
+
+    def on_start_element(name: str, _attrs):
+        if name == "key":
+            key_starts.append(xp.CurrentByteIndex)
+
+    def on_end_element(name: str):
+        if name == "key" and key_starts:
+            start_off = key_starts.pop()
+            segment = raw_xml_bytes[start_off : xp.CurrentByteIndex]
+            if b"&#" in segment:
+                raise expat.ExpatError(
+                    "numeric character references are forbidden inside <key>"
                 )
-                sys.exit(1)
-            elif ch == ">":
-                closed = True
-                search_pos = scan + 1
-                break
-        scan += 1
-    if not closed:
-        sys.stderr.write(f"ERROR: unterminated <!DOCTYPE ...> declaration in {file_path}\n")
-        sys.exit(1)
 
-for forbidden_dtd in ("<!ENTITY", "<!ELEMENT", "<!ATTLIST", "<!NOTATION"):
-    if forbidden_dtd in xml_upper:
-        sys.stderr.write(
-            f"ERROR: entitlements plist must not contain {forbidden_dtd} declarations ({file_path})\n"
-        )
-        sys.exit(1)
+    xp.StartDoctypeDeclHandler = on_start_doctype
+    xp.EntityDeclHandler = forbid_handler("<!ENTITY> declarations")
+    xp.ElementDeclHandler = forbid_handler("<!ELEMENT> declarations")
+    xp.AttlistDeclHandler = forbid_handler("<!ATTLIST> declarations")
+    xp.NotationDeclHandler = forbid_handler("<!NOTATION> declarations")
+    xp.UnparsedEntityDeclHandler = forbid_handler("unparsed entity declarations")
+    xp.ExternalEntityRefHandler = forbid_handler("external entity references")
+    xp.StartCdataSectionHandler = forbid_handler("<![CDATA[...]]> sections")
+    xp.ProcessingInstructionHandler = forbid_handler("XML processing instructions")
+    xp.SkippedEntityHandler = forbid_handler("XML entity references")
+    xp.XmlDeclHandler = on_xml_decl
+    xp.CommentHandler = on_comment
+    xp.StartElementHandler = on_start_element
+    xp.EndElementHandler = on_end_element
+    xp.Parse(raw_xml_bytes, True)
+
+try:
+    run_strict_expat_audit(xml_body_bytes)
+except expat.ExpatError as exc:
+    sys.stderr.write(f"ERROR: XML security audit failed in {file_path}: {exc}\n")
+    sys.exit(1)
 
 # Parse with insert_comments=True and insert_pis=True and reject any XML Processing Instructions
 # (e.g. `<?foo?>` or `<?xmlgarbage?>`) anywhere in the document.
 class StrictPlistTreeBuilder(ET.TreeBuilder):
     def pi(self, target, data=None):
         raise ET.ParseError(f"XML processing instruction <?{target}?> is forbidden")
+
+    def comment(self, text):
+        if "--" in text or text.endswith("-"):
+            raise ET.ParseError("XML comment must not contain '--' or end with '-'")
+        return super().comment(text)
 
 try:
     builder = StrictPlistTreeBuilder(insert_comments=True, insert_pis=True)
@@ -258,13 +272,13 @@ if root.attrib and root.attrib != {"version": "1.0"}:
     )
     sys.exit(1)
 
-if (root.text or "").strip():
+if not is_xml_ascii_ws_only(root.text):
     sys.stderr.write(f"ERROR: unexpected character data inside <plist> in {file_path}\n")
     sys.exit(1)
 
 plist_children = []
 for child in list(root):
-    if (child.tail or "").strip():
+    if not is_xml_ascii_ws_only(child.tail):
         sys.stderr.write(f"ERROR: unexpected character data inside <plist> in {file_path}\n")
         sys.exit(1)
     if child.tag is ET.ProcessingInstruction:
@@ -282,13 +296,13 @@ if dict_elem.attrib:
     sys.stderr.write(f"ERROR: unexpected attributes on <dict> in {file_path}\n")
     sys.exit(1)
 
-if (dict_elem.text or "").strip():
+if not is_xml_ascii_ws_only(dict_elem.text):
     sys.stderr.write(f"ERROR: unexpected character data inside <dict> in {file_path}\n")
     sys.exit(1)
 
 dict_children = []
 for child in list(dict_elem):
-    if (child.tail or "").strip():
+    if not is_xml_ascii_ws_only(child.tail):
         sys.stderr.write(f"ERROR: unexpected character data inside <dict> in {file_path}\n")
         sys.exit(1)
     if child.tag is ET.ProcessingInstruction:
@@ -474,6 +488,22 @@ except UnicodeDecodeError as exc:
 
 ASCII_WS = (" ", "\t", "\n", "\r")
 
+def is_valid_sbpl_atom(atom: str) -> bool:
+    if not atom:
+        return False
+    first = atom[0]
+    if not (("a" <= first <= "z") or ("0" <= first <= "9")):
+        return False
+    return all(("a" <= c <= "z") or ("0" <= c <= "9") or c in "*-" for c in atom[1:])
+
+def is_valid_sbpl_identifier(atom: str) -> bool:
+    if not atom:
+        return False
+    first = atom[0]
+    if not ("a" <= first <= "z"):
+        return False
+    return all(("a" <= c <= "z") or ("0" <= c <= "9") or c in "*-" for c in atom[1:])
+
 def parse_sbpl(src: str):
     stack = []
     top_level = []
@@ -494,7 +524,7 @@ def parse_sbpl(src: str):
         if ch.isspace():
             fail("profile must not contain non-ASCII or vertical whitespace")
         if ch == ";":
-            while i < n and src[i] != "\n":
+            while i < n and src[i] not in ("\n", "\r"):
                 i += 1
             continue
         if ch == "(":
@@ -534,7 +564,10 @@ def parse_sbpl(src: str):
             if src[i].isspace():
                 fail("profile must not contain non-ASCII or vertical whitespace")
             i += 1
-        push_node(("atom", src[start:i]))
+        atom = src[start:i]
+        if not is_valid_sbpl_atom(atom):
+            fail(f"invalid Seatbelt atom {atom!r}")
+        push_node(("atom", atom))
 
     if stack:
         fail("unbalanced opening parenthesis '('")
@@ -555,7 +588,7 @@ def validate_sbpl_posix_path(raw: str) -> None:
     if any(seg in ("", ".", "..") for seg in raw.split("/")[1:]):
         fail(f"Seatbelt path must not contain empty, '.', or '..' segments: {raw!r}")
 
-def validate_path_filter(node, allow_subpath: bool) -> None:
+def validate_path_filter(node, allow_subpath: bool, allow_root_literal: bool = False) -> None:
     if node[0] != "list":
         fail("file/exec allow filter must be a list expression")
     sub = node[1]
@@ -564,6 +597,8 @@ def validate_path_filter(node, allow_subpath: bool) -> None:
     kind = sub[0][1]
     path = sub[1][1]
     if kind == "literal":
+        if allow_root_literal and path == "/":
+            return
         validate_sbpl_posix_path(path)
     elif kind == "subpath" and allow_subpath:
         validate_sbpl_posix_path(path)
@@ -611,6 +646,8 @@ for form in forms[1:]:
         if len(items) != 2 or items[1][0] != "atom":
             fail("(deny ...) forms must be strictly unconditional two-element (deny <operation>) directives")
         op = items[1][1]
+        if not is_valid_sbpl_identifier(op):
+            fail(f"invalid Seatbelt operation identifier '{op}' in (deny ...)")
         if op in REQUIRED_DENIES:
             seen_denies.add(op)
     elif head == "allow":
@@ -620,14 +657,19 @@ for form in forms[1:]:
             fail("(allow ...) must specify a single allowlisted operation atom")
         op = items[1][1]
         filters = items[2:]
-        if op in ("file-read*", "file-read-data", "file-map-executable"):
+        if op in ("file-read*", "file-map-executable"):
             if not filters:
                 fail(f"(allow {op}) must include at least one explicit (literal ...) or (subpath ...) filter")
             for flt in filters:
-                validate_path_filter(flt, allow_subpath=True)
+                validate_path_filter(flt, allow_subpath=True, allow_root_literal=False)
+        elif op == "file-read-data":
+            if not filters:
+                fail("(allow file-read-data) must include at least one explicit (literal ...) or (subpath ...) filter")
+            for flt in filters:
+                validate_path_filter(flt, allow_subpath=True, allow_root_literal=True)
         elif op == "file-read-metadata":
             for flt in filters:
-                validate_path_filter(flt, allow_subpath=True)
+                validate_path_filter(flt, allow_subpath=True, allow_root_literal=True)
         elif op == "sysctl-read":
             for flt in filters:
                 validate_sysctl_filter(flt)
@@ -638,7 +680,7 @@ for form in forms[1:]:
             if not filters:
                 fail("(allow process-exec ...) must include at least one explicit (literal \"/...\") filter")
             for flt in filters:
-                validate_path_filter(flt, allow_subpath=False)
+                validate_path_filter(flt, allow_subpath=False, allow_root_literal=False)
         else:
             fail(f"unallowlisted or forbidden allow action '{op}'")
     else:

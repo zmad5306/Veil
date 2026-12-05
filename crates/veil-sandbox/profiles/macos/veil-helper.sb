@@ -42,6 +42,11 @@
     (subpath "/private/preboot/Cryptexes/OS")
     (subpath "/private/var/db/dyld"))
 
+;; Non-recursive root directory inode handle required by macOS 26 dyld startup
+;; (strictly `(literal "/")`, NEVER `(subpath "/")`; grants zero access to
+;; /Users, /tmp, /var/folders, or any subdirectory).
+(allow file-read-data (literal "/"))
+
 ;; Metadata traversal and self-only introspection/signals for inherited IPC pipes.
 (allow file-read-metadata)
 (allow sysctl-read)

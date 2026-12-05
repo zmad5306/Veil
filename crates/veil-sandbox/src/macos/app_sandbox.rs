@@ -412,6 +412,118 @@ fn strip_codesign_preamble(raw: &str) -> Result<&str, SandboxError> {
     Ok(&raw[offset..])
 }
 
+const fn is_xml_ascii_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
+}
+
+fn trim_start_xml_ws(s: &str) -> &str {
+    s.trim_start_matches(is_xml_ascii_whitespace)
+}
+
+fn trim_end_xml_ws(s: &str) -> &str {
+    s.trim_end_matches(is_xml_ascii_whitespace)
+}
+
+fn trim_xml_ws(s: &str) -> &str {
+    s.trim_matches(is_xml_ascii_whitespace)
+}
+
+fn parse_xml_decl_attr(rest: &str) -> Result<(&str, &str, &str), SandboxError> {
+    let name_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if name_len == 0 {
+        return Err(SandboxError::InvalidPolicy(
+            "malformed attribute in <?xml ...?> declaration".to_owned(),
+        ));
+    }
+    let name = &rest[..name_len];
+    let after_name = trim_start_xml_ws(&rest[name_len..]);
+    let Some(after_eq_raw) = after_name.strip_prefix('=') else {
+        return Err(SandboxError::InvalidPolicy(
+            "missing `=` in <?xml ...?> declaration attribute".to_owned(),
+        ));
+    };
+    let after_eq = trim_start_xml_ws(after_eq_raw);
+    let Some(quote) = after_eq.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return Err(SandboxError::InvalidPolicy(
+            "missing quoted value in <?xml ...?> declaration attribute".to_owned(),
+        ));
+    };
+    let val_start = &after_eq[quote.len_utf8()..];
+    let Some(close_idx) = val_start.find(quote) else {
+        return Err(SandboxError::InvalidPolicy(
+            "unterminated quoted value in <?xml ...?> declaration attribute".to_owned(),
+        ));
+    };
+    let value = &val_start[..close_idx];
+    let tail = &val_start[close_idx + quote.len_utf8()..];
+    Ok((name, value, tail))
+}
+
+fn is_valid_xml_encoding_name(enc: &str) -> bool {
+    let mut bytes = enc.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn validate_xml_declaration(body: &str) -> Result<(), SandboxError> {
+    if !body.starts_with(is_xml_ascii_whitespace) {
+        return Err(SandboxError::InvalidPolicy(
+            "malformed <?xml ...?> declaration in entitlements plist".to_owned(),
+        ));
+    }
+    let rest = trim_start_xml_ws(body);
+    let (ver_name, ver_val, mut rem) = parse_xml_decl_attr(rest)?;
+    if ver_name != "version" || ver_val != "1.0" {
+        return Err(SandboxError::InvalidPolicy(
+            "<?xml ...?> declaration must specify version=\"1.0\"".to_owned(),
+        ));
+    }
+
+    let mut seen_encoding = false;
+    let mut seen_standalone = false;
+    while !trim_start_xml_ws(rem).is_empty() {
+        if !rem.starts_with(is_xml_ascii_whitespace) {
+            return Err(SandboxError::InvalidPolicy(
+                "<?xml ...?> attributes must be separated by XML whitespace".to_owned(),
+            ));
+        }
+        let next = trim_start_xml_ws(rem);
+        let (attr_name, attr_val, after_attr) = parse_xml_decl_attr(next)?;
+        match attr_name {
+            "encoding" if !seen_encoding && !seen_standalone => {
+                if !is_valid_xml_encoding_name(attr_val) {
+                    return Err(SandboxError::InvalidPolicy(
+                        "invalid encoding name in <?xml ...?> declaration".to_owned(),
+                    ));
+                }
+                seen_encoding = true;
+            }
+            "standalone" if !seen_standalone => {
+                if attr_val != "yes" && attr_val != "no" {
+                    return Err(SandboxError::InvalidPolicy(
+                        "standalone attribute in <?xml ...?> declaration must be `yes` or `no`"
+                            .to_owned(),
+                    ));
+                }
+                seen_standalone = true;
+            }
+            _ => {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "unexpected or out-of-order attribute `{attr_name}` in <?xml ...?> declaration"
+                )));
+            }
+        }
+        rem = after_attr;
+    }
+
+    Ok(())
+}
+
 struct PlistXmlParser<'a> {
     input: &'a str,
     pos: usize,
@@ -428,7 +540,7 @@ impl<'a> PlistXmlParser<'a> {
 
     fn skip_ws_and_comments(&mut self) -> Result<(), SandboxError> {
         loop {
-            let trimmed_len = self.remaining().trim_start().len();
+            let trimmed_len = trim_start_xml_ws(self.remaining()).len();
             self.pos = self.input.len().saturating_sub(trimmed_len);
 
             if self.remaining().starts_with("<!--") {
@@ -437,9 +549,10 @@ impl<'a> PlistXmlParser<'a> {
                         "unterminated XML comment in entitlements plist".to_owned(),
                     ));
                 };
-                if self.remaining()[4..4 + end_rel].contains("--") {
+                let comment_body = &self.remaining()[4..4 + end_rel];
+                if comment_body.contains("--") || comment_body.ends_with('-') {
                     return Err(SandboxError::InvalidPolicy(
-                        "XML comment must not contain `--` inside comment body".to_owned(),
+                        "XML comment must not contain `--` or end with `-`".to_owned(),
                     ));
                 }
                 self.pos += 4 + end_rel + 3;
@@ -453,23 +566,19 @@ impl<'a> PlistXmlParser<'a> {
     fn skip_prolog(&mut self) -> Result<(), SandboxError> {
         self.skip_ws_and_comments()?;
         if self.remaining().starts_with("<?xml") {
-            let after_xml = &self.remaining()[5..];
-            if !after_xml.starts_with(char::is_whitespace) && !after_xml.starts_with('?') {
-                return Err(SandboxError::InvalidPolicy(
-                    "malformed <?xml ...?> declaration in entitlements plist".to_owned(),
-                ));
-            }
-            let Some(end_rel) = self.remaining().find("?>") else {
+            let Some(end_rel) = self.remaining()[5..].find("?>") else {
                 return Err(SandboxError::InvalidPolicy(
                     "unterminated <?xml ...?> declaration in entitlements plist".to_owned(),
                 ));
             };
-            self.pos += end_rel + 2;
+            let decl_body = &self.remaining()[5..5 + end_rel];
+            validate_xml_declaration(decl_body)?;
+            self.pos += 5 + end_rel + 2;
         }
         self.skip_ws_and_comments()?;
         if self.remaining().starts_with("<!DOCTYPE") {
             let rem = self.remaining();
-            if !rem[9..].starts_with(char::is_whitespace) {
+            if !rem[9..].starts_with(is_xml_ascii_whitespace) {
                 return Err(SandboxError::InvalidPolicy(
                     "malformed <!DOCTYPE ...> declaration in entitlements plist".to_owned(),
                 ));
@@ -679,7 +788,7 @@ impl<'a> PlistXmlParser<'a> {
                     ));
                 }
                 let raw = self.parse_text_until_close("integer")?;
-                let parsed = raw.trim().parse::<i64>().map_err(|_| {
+                let parsed = trim_xml_ws(raw).parse::<i64>().map_err(|_| {
                     SandboxError::InvalidPolicy("invalid <integer> value in entitlements".into())
                 })?;
                 Ok(EntitlementValue::Integer(parsed))
@@ -744,7 +853,7 @@ impl<'a> PlistXmlParser<'a> {
         };
 
         let raw_inner = &rem[1..end];
-        if raw_inner.is_empty() || raw_inner.starts_with(char::is_whitespace) {
+        if raw_inner.is_empty() || raw_inner.starts_with(is_xml_ascii_whitespace) {
             return Err(SandboxError::InvalidPolicy(
                 "malformed XML opening tag in entitlements plist".to_owned(),
             ));
@@ -766,12 +875,12 @@ impl<'a> PlistXmlParser<'a> {
         }
 
         let rest = &content[tag_name.len()..];
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        if !rest.is_empty() && !rest.starts_with(is_xml_ascii_whitespace) {
             return Err(SandboxError::InvalidPolicy(format!(
                 "malformed XML opening tag `<{tag_name}>` in entitlements plist"
             )));
         }
-        let attrs = rest.trim();
+        let attrs = trim_xml_ws(rest);
         if tag_name == "plist" {
             if !attrs.is_empty() && attrs != r#"version="1.0""# && attrs != "version='1.0'" {
                 return Err(SandboxError::InvalidPolicy(format!(
@@ -801,12 +910,12 @@ impl<'a> PlistXmlParser<'a> {
             )));
         };
         let raw_actual = &rem[2..end];
-        if raw_actual.starts_with(char::is_whitespace) {
+        if raw_actual.starts_with(is_xml_ascii_whitespace) {
             return Err(SandboxError::InvalidPolicy(format!(
                 "malformed closing tag </{raw_actual}> with leading whitespace in entitlements plist"
             )));
         }
-        let actual = raw_actual.trim_end();
+        let actual = trim_end_xml_ws(raw_actual);
         if actual != expected {
             return Err(SandboxError::InvalidPolicy(format!(
                 "mismatched closing tag: expected </{expected}>, found </{actual}>"
@@ -1165,6 +1274,35 @@ fn is_version_1(expr: &SExpr) -> bool {
     )
 }
 
+fn is_valid_sbpl_atom(atom: &str) -> bool {
+    let mut bytes = atom.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'*' | b'-'))
+}
+
+fn is_valid_sbpl_identifier(atom: &str) -> bool {
+    let mut bytes = atom.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'*' | b'-'))
+}
+
+#[derive(Clone, Copy)]
+enum SbplPathFilterPolicy {
+    NonRootLiteralOrSubpath,
+    AllowRootLiteralAndSubpath,
+    NonRootLiteralOnly,
+}
+
 fn audit_sbpl_deny_form(items: &[SExpr], denies: &mut RequiredDenies) -> Result<(), SandboxError> {
     if items.len() != 2 {
         return Err(SandboxError::InvalidPolicy(
@@ -1177,6 +1315,11 @@ fn audit_sbpl_deny_form(items: &[SExpr], denies: &mut RequiredDenies) -> Result<
             "Seatbelt `(deny ...)` operation must be an atom".to_owned(),
         ));
     };
+    if !is_valid_sbpl_identifier(action) {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "Seatbelt `(deny ...)` operation `{action}` is not a valid ASCII identifier"
+        )));
+    }
 
     match action.as_str() {
         "default" => denies.default = true,
@@ -1207,20 +1350,38 @@ fn audit_sbpl_allow_form(items: &[SExpr]) -> Result<(), SandboxError> {
 
     let filters = &items[2..];
     match action.as_str() {
-        "file-read*" | "file-read-data" | "file-map-executable" => {
+        "file-read*" | "file-map-executable" => {
             if filters.is_empty() {
                 return Err(SandboxError::InvalidPolicy(format!(
                     "Seatbelt `(allow {action})` must include at least one explicit `(literal ...)` or `(subpath ...)` filter"
                 )));
             }
             for filter in filters {
-                validate_sbpl_path_filter(filter, true)?;
+                validate_sbpl_path_filter(filter, SbplPathFilterPolicy::NonRootLiteralOrSubpath)?;
+            }
+            Ok(())
+        }
+        "file-read-data" => {
+            if filters.is_empty() {
+                return Err(SandboxError::InvalidPolicy(
+                    "Seatbelt `(allow file-read-data)` must include at least one explicit `(literal ...)` or `(subpath ...)` filter"
+                        .to_owned(),
+                ));
+            }
+            for filter in filters {
+                validate_sbpl_path_filter(
+                    filter,
+                    SbplPathFilterPolicy::AllowRootLiteralAndSubpath,
+                )?;
             }
             Ok(())
         }
         "file-read-metadata" => {
             for filter in filters {
-                validate_sbpl_path_filter(filter, true)?;
+                validate_sbpl_path_filter(
+                    filter,
+                    SbplPathFilterPolicy::AllowRootLiteralAndSubpath,
+                )?;
             }
             Ok(())
         }
@@ -1246,7 +1407,7 @@ fn audit_sbpl_allow_form(items: &[SExpr]) -> Result<(), SandboxError> {
                 ));
             }
             for filter in filters {
-                validate_sbpl_path_filter(filter, false)?;
+                validate_sbpl_path_filter(filter, SbplPathFilterPolicy::NonRootLiteralOnly)?;
             }
             Ok(())
         }
@@ -1256,7 +1417,10 @@ fn audit_sbpl_allow_form(items: &[SExpr]) -> Result<(), SandboxError> {
     }
 }
 
-fn validate_sbpl_path_filter(expr: &SExpr, allow_subpath: bool) -> Result<(), SandboxError> {
+fn validate_sbpl_path_filter(
+    expr: &SExpr,
+    policy: SbplPathFilterPolicy,
+) -> Result<(), SandboxError> {
     let SExpr::List(sub) = expr else {
         return Err(SandboxError::InvalidPolicy(
             "Seatbelt file/exec allow filter must be a `(literal \"/...\")` or `(subpath \"/...\")` list"
@@ -1281,8 +1445,22 @@ fn validate_sbpl_path_filter(expr: &SExpr, allow_subpath: bool) -> Result<(), Sa
     };
 
     match kind.as_str() {
+        "literal"
+            if matches!(policy, SbplPathFilterPolicy::AllowRootLiteralAndSubpath)
+                && path == "/" =>
+        {
+            Ok(())
+        }
         "literal" => validate_sbpl_posix_path_str(path),
-        "subpath" if allow_subpath => validate_sbpl_posix_path_str(path),
+        "subpath"
+            if matches!(
+                policy,
+                SbplPathFilterPolicy::NonRootLiteralOrSubpath
+                    | SbplPathFilterPolicy::AllowRootLiteralAndSubpath
+            ) =>
+        {
+            validate_sbpl_posix_path_str(path)
+        }
         "subpath" => Err(SandboxError::InvalidPolicy(
             "Seatbelt `(allow process-exec ...)` must not use `(subpath ...)`; only `(literal \"/...\")` is permitted"
                 .to_owned(),
@@ -1378,7 +1556,7 @@ fn parse_sbpl_forms(input: &str) -> Result<Vec<SExpr>, SandboxError> {
         }
         if ch == ';' {
             for c in chars.by_ref() {
-                if c == '\n' {
+                if matches!(c, '\n' | '\r') {
                     break;
                 }
             }
@@ -1442,6 +1620,11 @@ fn parse_sbpl_forms(input: &str) -> Result<Vec<SExpr>, SandboxError> {
             }
             atom.push(c);
             let _ = chars.next();
+        }
+        if !is_valid_sbpl_atom(&atom) {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "Seatbelt profile contains invalid atom `{atom}`"
+            )));
         }
         push_sbpl_expr(&mut stack, &mut top_level, SExpr::Atom(atom));
     }
