@@ -44,7 +44,8 @@ use veil_cli::{
 use veil_crypto::KdfParams;
 use veil_desktop::{
     DesktopAppState, DesktopError, DesktopRuntimeConfig, GetDocumentWatermarkSpecRequest,
-    LoginRequest, OpenDocumentSessionRequest, UNAVAILABLE_CLIENT_IP_LABEL, WatermarkState,
+    LoginRequest, OpenDocumentSessionRequest, UNAVAILABLE_CLIENT_IP_LABEL, VerifyTotpRequest,
+    WatermarkState,
 };
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
@@ -679,7 +680,7 @@ async fn watermark_spec_server_verified_monotonic_clock_and_ip_fallback() {
     )
     .await;
 
-    // Intentionally skew local desktop clock forward by +2 seconds relative to server clock
+    // Intentionally skew local desktop clock forward by +45 seconds relative to server clock
     // (within capability claim validity window, yet visibly distinct from server_time_utc)
     // to verify watermark timestamps anchor strictly to server_time_utc + Rust Instant.
     let server_clock = Arc::clone(&h.clock);
@@ -1214,4 +1215,526 @@ async fn watermark_fail_closed_when_required_and_explicit_optional_when_not_requ
     assert_eq!(opt_offline.username, alice_email);
     assert_eq!(opt_offline.client_ip, UNAVAILABLE_CLIENT_IP_LABEL);
     assert_eq!(opt_offline.observed_client_ip, None);
+}
+
+#[tokio::test]
+async fn revocation_purges_watermark_cache_preventing_stale_cached_reuse() {
+    let h = WatermarkTestHarness::spawn(false, true, None).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cfg = h.work_dir.path().join("alice-rev-cache-cfg");
+    let alice_email = "alice-rev-cache@veil.test";
+    let alice_pw = "AliceRevCachePassword!2026";
+    let alice_pass = "AliceRevCacheKeystore!2026";
+    let alice_dev = "dev_alice_rev_cache_01";
+    let (alice_uid, alice_totp) = h
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+
+    let (ws_id, res_id) = h
+        .create_workspace_and_upload_doc(
+            &mut admin,
+            &alice_cfg,
+            &alice_uid,
+            &alice_totp,
+            alice_pass,
+            "Revocation Cache Vault",
+            "/board/secret.pdf",
+        )
+        .await;
+    h.add_watermark_policy_rule(&mut admin, &ws_id, "view_only", true, Some("STRICT-REV"))
+        .await;
+
+    let desktop = Arc::new(h.desktop_state(&alice_cfg, None));
+    let watermark_state = Arc::new(WatermarkState::new());
+    let _hook = watermark_state.register_purge_hook(&desktop.session_purge_registry());
+
+    h.advance_totp_window();
+    let code = h.generate_totp_code(&alice_totp);
+    let _ = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw.to_owned()),
+            totp_code: Some(SecretText::new(code)),
+        })
+        .await
+        .unwrap();
+
+    let doc = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_id,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass.to_owned()),
+        })
+        .await
+        .unwrap();
+
+    // Populate the 30-second per-session verified watermark cache.
+    let initial = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(initial.server_verified);
+    assert!(watermark_state.has_cached_context());
+
+    // Admin suspends Alice so `/v1/auth/me` returns 401/403.
+    h.refresh_admin_step_up(&mut admin).await;
+    let suspend_resp = h
+        .http
+        .post(h.url(&format!("/v1/admin/accounts/{alice_uid}/suspend")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suspend_resp.status(), StatusCode::OK);
+
+    // Forced refresh fails closed AND purges WatermarkState cache immediately.
+    let forced_err = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc.document_session_id,
+                force_refresh: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            forced_err,
+            DesktopError::Server {
+                status: 401 | 403,
+                ..
+            }
+        ),
+        "expected 401/403 on forced refresh after suspension, got: {forced_err:?}"
+    );
+    assert!(
+        !watermark_state.has_cached_context(),
+        "401/403 must purge cached watermark context immediately"
+    );
+
+    // Immediate non-forced call MUST NOT serve stale `server_verified: true` from cache.
+    let cached_path_err = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            cached_path_err,
+            DesktopError::Server {
+                status: 401 | 403,
+                ..
+            }
+        ),
+        "expected immediate force_refresh=false to fail closed after revocation purge, got: {cached_path_err:?}"
+    );
+    assert!(!watermark_state.has_cached_context());
+}
+
+#[tokio::test]
+async fn optional_watermark_fails_closed_on_revocation_but_allows_transport_outage_fallback() {
+    let h = WatermarkTestHarness::spawn(false, true, None).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cfg = h.work_dir.path().join("alice-opt-rev-cfg");
+    let alice_email = "alice-opt-rev@veil.test";
+    let alice_pw = "AliceOptRevPassword!2026";
+    let alice_pass = "AliceOptRevKeystore!2026";
+    let alice_dev = "dev_alice_opt_rev_01";
+    let (alice_uid, alice_totp) = h
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+
+    let bob_cfg = h.work_dir.path().join("bob-opt-outage-cfg");
+    let bob_email = "bob-opt-outage@veil.test";
+    let bob_pw = "BobOptOutagePassword!2026";
+    let bob_pass = "BobOptOutageKeystore!2026";
+    let bob_dev = "dev_bob_opt_outage_01";
+    let (bob_uid, bob_totp) = h
+        .provision_user(&bob_cfg, bob_email, bob_pw, bob_dev, bob_pass)
+        .await;
+
+    // Workspaces with NO mandatory watermark rule (`watermark_required == false`).
+    let (alice_ws, alice_res) = h
+        .create_workspace_and_upload_doc(
+            &mut admin,
+            &alice_cfg,
+            &alice_uid,
+            &alice_totp,
+            alice_pass,
+            "Alice Optional Vault",
+            "/notes.txt",
+        )
+        .await;
+    let (bob_ws, bob_res) = h
+        .create_workspace_and_upload_doc(
+            &mut admin,
+            &bob_cfg,
+            &bob_uid,
+            &bob_totp,
+            bob_pass,
+            "Bob Optional Vault",
+            "/draft.txt",
+        )
+        .await;
+
+    let alice_desktop = Arc::new(h.desktop_state(&alice_cfg, None));
+    let alice_watermark = Arc::new(WatermarkState::new());
+    let _alice_hook = alice_watermark.register_purge_hook(&alice_desktop.session_purge_registry());
+
+    h.advance_totp_window();
+    let alice_code = h.generate_totp_code(&alice_totp);
+    let _ = alice_desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw.to_owned()),
+            totp_code: Some(SecretText::new(alice_code)),
+        })
+        .await
+        .unwrap();
+    let alice_doc = alice_desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: alice_ws,
+            resource_id: alice_res,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass.to_owned()),
+        })
+        .await
+        .unwrap();
+    assert!(!alice_doc.watermark_required);
+
+    let bob_desktop = Arc::new(h.desktop_state(&bob_cfg, None));
+    let bob_watermark = Arc::new(WatermarkState::new());
+    let _bob_hook = bob_watermark.register_purge_hook(&bob_desktop.session_purge_registry());
+
+    h.advance_totp_window();
+    let bob_code = h.generate_totp_code(&bob_totp);
+    let _ = bob_desktop
+        .login(LoginRequest {
+            email: bob_email.to_owned(),
+            password: SecretText::new(bob_pw.to_owned()),
+            totp_code: Some(SecretText::new(bob_code)),
+        })
+        .await
+        .unwrap();
+    let bob_doc = bob_desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: bob_ws,
+            resource_id: bob_res,
+            device_id: Some(bob_dev.to_owned()),
+            passphrase: SecretText::new(bob_pass.to_owned()),
+        })
+        .await
+        .unwrap();
+    assert!(!bob_doc.watermark_required);
+
+    // Populate Alice's cache first.
+    let alice_online = alice_watermark
+        .build_document_watermark_spec(
+            &alice_desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: alice_doc.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(alice_online.server_verified);
+    assert!(alice_watermark.has_cached_context());
+
+    // Suspend Alice's account; optional watermark MUST STILL fail closed on 401/403 and purge cache.
+    h.refresh_admin_step_up(&mut admin).await;
+    let suspend_resp = h
+        .http
+        .post(h.url(&format!("/v1/admin/accounts/{alice_uid}/suspend")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suspend_resp.status(), StatusCode::OK);
+
+    let alice_revoked = alice_watermark
+        .build_document_watermark_spec(
+            &alice_desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: alice_doc.document_session_id,
+                force_refresh: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            alice_revoked,
+            DesktopError::Server {
+                status: 401 | 403,
+                ..
+            }
+        ),
+        "optional watermark MUST fail closed on 401/403 revocation, got: {alice_revoked:?}"
+    );
+    assert!(!alice_watermark.has_cached_context());
+
+    let alice_revoked_cached = alice_watermark
+        .build_document_watermark_spec(
+            &alice_desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: alice_doc.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        alice_revoked_cached,
+        DesktopError::Server {
+            status: 401 | 403,
+            ..
+        }
+    ));
+
+    // Shut down server to simulate transient transport outage; Bob's optional watermark
+    // still explicitly degrades to `server_verified: false` (never revoked).
+    h.server_handle.abort();
+    let _ = h.server_handle.await;
+
+    let bob_offline = bob_watermark
+        .build_document_watermark_spec(
+            &bob_desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: bob_doc.document_session_id,
+                force_refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!bob_offline.watermark_required);
+    assert!(!bob_offline.server_verified);
+    assert_eq!(bob_offline.client_ip, UNAVAILABLE_CLIENT_IP_LABEL);
+    assert_eq!(bob_offline.observed_client_ip, None);
+}
+
+#[tokio::test]
+async fn watermark_rejects_expired_capability_claim_and_evicts_expired_session_cache() {
+    let fixed_start = Utc.with_ymd_and_hms(2026, 7, 1, 12, 0, 0).unwrap();
+    let h = WatermarkTestHarness::spawn(false, true, Some(fixed_start)).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cfg = h.work_dir.path().join("alice-exp-cfg");
+    let alice_email = "alice-exp@veil.test";
+    let alice_pw = "AliceExpPassword!2026";
+    let alice_pass = "AliceExpKeystore!2026";
+    let alice_dev = "dev_alice_exp_01";
+    let (alice_uid, alice_totp) = h
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+
+    let (ws_id, res_id) = h
+        .create_workspace_and_upload_doc(
+            &mut admin,
+            &alice_cfg,
+            &alice_uid,
+            &alice_totp,
+            alice_pass,
+            "Expiry Enforcement Vault",
+            "/contracts/nda.pdf",
+        )
+        .await;
+    h.add_watermark_policy_rule(&mut admin, &ws_id, "view_only", true, Some("EXPIRY-TEST"))
+        .await;
+
+    let desktop = Arc::new(h.desktop_state(&alice_cfg, None));
+    let watermark_state = Arc::new(WatermarkState::new());
+    let _hook = watermark_state.register_purge_hook(&desktop.session_purge_registry());
+
+    h.advance_totp_window();
+    let code = h.generate_totp_code(&alice_totp);
+    let login_time = h.clock.now();
+    let _ = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw.to_owned()),
+            totp_code: Some(SecretText::new(code)),
+        })
+        .await
+        .unwrap();
+
+    // Open doc_a with a 120s capability claim TTL.
+    let doc_a = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_id.clone(),
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass.to_owned()),
+        })
+        .await
+        .unwrap();
+    let initial_a = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_a.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(initial_a.server_verified);
+
+    // Advance TestClock past doc_a.claim_expires_at (+125s > 120s TTL), while access token (3600s) is valid.
+    h.clock.advance_secs(125);
+
+    // 1. Fresh path (`force_refresh: true`) MUST reject expired capability claim.
+    let fresh_expired_err = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_a.document_session_id,
+                force_refresh: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(fresh_expired_err, DesktopError::CapabilityDenied(_)),
+        "expected CapabilityDenied on fresh path after claim expiry, got: {fresh_expired_err:?}"
+    );
+
+    // 2. Open doc_b at T+125s and populate session cache with server_time_utc = T+125s.
+    let doc_b = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_id.clone(),
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass.to_owned()),
+        })
+        .await
+        .unwrap();
+    let spec_b = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_b.document_session_id,
+                force_refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(spec_b.server_verified);
+    assert!(watermark_state.has_cached_context());
+
+    // Cached path (`force_refresh: false`) for expired doc_a MUST also reject with CapabilityDenied.
+    let cached_expired_err = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_a.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cached_expired_err, DesktopError::CapabilityDenied(_)),
+        "expected CapabilityDenied on cached path after claim expiry, got: {cached_expired_err:?}"
+    );
+
+    // Non-expired doc_b still succeeds cleanly from cache.
+    let spec_b_cached = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_b.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(spec_b_cached.server_verified);
+
+    // 3. Cached session `expires_at` eviction before 30s `cache_ttl`:
+    //    Advance TestClock to 1 second before Alice's access token expires (3600s from login).
+    let session_expires_at = login_time + chrono::Duration::seconds(3600);
+    let secs_until_almost_expired = (session_expires_at - h.clock.now()).num_seconds() - 1;
+    assert!(secs_until_almost_expired > 0);
+    h.clock.advance_secs(secs_until_almost_expired);
+
+    // Refresh TOTP step-up assertion before opening doc_c (step-up TTL is 300s).
+    let fresh_totp = h.generate_totp_code(&alice_totp);
+    let _ = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(fresh_totp),
+        })
+        .await
+        .unwrap();
+
+    let doc_c = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_id,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass.to_owned()),
+        })
+        .await
+        .unwrap();
+
+    // Populate cache when access token has exactly 1 second left (while cache_ttl is 30s).
+    let spec_c = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_c.document_session_id,
+                force_refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(spec_c.server_verified);
+    assert!(watermark_state.has_cached_context());
+
+    // Sleep 1.1s (monotonic Instant advances past cached session_expires_at, far below 30s cache_ttl)
+    // and advance server clock past access_expires_at so fallback `/v1/auth/me` also returns 401.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    h.clock.advance_secs(2);
+
+    let session_expired_err = watermark_state
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_c.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            session_expired_err,
+            DesktopError::Server {
+                status: 401 | 403,
+                ..
+            }
+        ),
+        "expected cached context to evict past profile.expires_at and fail with 401/403, got: {session_expired_err:?}"
+    );
+    assert!(
+        !watermark_state.has_cached_context(),
+        "expired session cache entry must be evicted and purged"
+    );
 }

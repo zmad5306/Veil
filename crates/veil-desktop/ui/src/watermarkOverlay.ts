@@ -26,7 +26,7 @@ const CLASS_FAIL_CLOSED_BANNER = "veil-watermark-fail-closed-banner";
 const CLASS_FAIL_CLOSED_TITLE = "veil-watermark-fail-closed-title";
 const CLASS_FAIL_CLOSED_DETAIL = "veil-watermark-fail-closed-detail";
 
-const MIN_LAYER_Z_INDEX = 2147483640;
+const MIN_LAYER_Z_INDEX = 2147483647;
 const MIN_ELEMENT_OPACITY = 0.85;
 const TICK_INTERVAL_MS = 1000;
 const TAMPER_WINDOW_MS = 5000;
@@ -53,7 +53,14 @@ export function computeMonotonicUtcMs(
   anchorPerfNow: number,
   currentPerfNow: number,
 ): number {
-  const deltaMs = Math.max(0, Math.floor(currentPerfNow - anchorPerfNow));
+  if (!Number.isFinite(serverTimeUtcMs)) {
+    return Number.NaN;
+  }
+  if (!Number.isFinite(anchorPerfNow) || !Number.isFinite(currentPerfNow)) {
+    return serverTimeUtcMs;
+  }
+  const rawDelta = currentPerfNow - anchorPerfNow;
+  const deltaMs = Number.isFinite(rawDelta) ? Math.max(0, Math.floor(rawDelta)) : 0;
   return serverTimeUtcMs + deltaMs;
 }
 
@@ -61,12 +68,14 @@ export function computeMonotonicUtcMs(
  * Formats an epoch millisecond timestamp as canonical ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
  */
 export function formatUtcTimestampIso8601(epochMs: number): string {
+  if (!Number.isFinite(epochMs)) {
+    return "1970-01-01T00:00:00Z";
+  }
   const date = new Date(epochMs);
   if (Number.isNaN(date.getTime())) {
     return "1970-01-01T00:00:00Z";
   }
-  const iso = date.toISOString();
-  return `${iso.slice(0, 19)}Z`;
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 function sanitizeWatermarkSegment(raw: string, maxLen = 80): string {
@@ -143,12 +152,33 @@ function stripForbiddenTamperAttributes(el: HTMLElement): void {
   }
 }
 
+function readCssProperty(
+  cs: CSSStyleDeclaration,
+  camelProp: string,
+  kebabProp: string,
+): string {
+  const direct = (cs as unknown as Record<string, unknown>)[camelProp];
+  if (typeof direct === "string" && direct.length > 0) {
+    return direct.trim();
+  }
+  if (typeof cs.getPropertyValue === "function") {
+    return cs.getPropertyValue(kebabProp).trim();
+  }
+  return "";
+}
+
 function checkComputedStylesIntact(
+  viewportEl: HTMLElement,
   layerEl: HTMLElement,
   canvasEl: HTMLCanvasElement,
 ): boolean {
   if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
     return true;
+  }
+
+  const viewportStyle = window.getComputedStyle(viewportEl);
+  if (viewportStyle.position === "static") {
+    return false;
   }
 
   const layerStyle = window.getComputedStyle(layerEl);
@@ -179,9 +209,50 @@ function checkComputedStylesIntact(
     if (cs.transform !== "" && cs.transform !== "none") {
       return false;
     }
+
+    const contentVisibility = readCssProperty(cs, "contentVisibility", "content-visibility");
+    if (contentVisibility === "hidden" || contentVisibility === "auto") {
+      return false;
+    }
+
+    const scale = readCssProperty(cs, "scale", "scale");
+    if (
+      scale !== "" &&
+      scale !== "none" &&
+      scale !== "1" &&
+      scale !== "1 1" &&
+      scale !== "1 1 1"
+    ) {
+      return false;
+    }
+
+    const translate = readCssProperty(cs, "translate", "translate");
+    if (
+      translate !== "" &&
+      translate !== "none" &&
+      translate !== "0px" &&
+      translate !== "0px 0px" &&
+      translate !== "0px 0px 0px"
+    ) {
+      return false;
+    }
+
+    const maskImage = readCssProperty(cs, "maskImage", "mask-image");
+    if (maskImage !== "" && maskImage !== "none") {
+      return false;
+    }
+
+    const webkitMaskImage = readCssProperty(cs, "webkitMaskImage", "-webkit-mask-image");
+    if (webkitMaskImage !== "" && webkitMaskImage !== "none") {
+      return false;
+    }
   }
 
   if (layerStyle.position !== "" && layerStyle.position !== "absolute") {
+    return false;
+  }
+
+  if (canvasStyle.position !== "" && canvasStyle.position !== "absolute") {
     return false;
   }
 
@@ -200,11 +271,15 @@ function checkComputedStylesIntact(
 
 function clearAndZeroCanvas(canvas: HTMLCanvasElement): void {
   const ctx = canvas.getContext("2d");
-  if (ctx) {
+  if (ctx && (canvas.width > 0 || canvas.height > 0)) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
   }
-  canvas.width = 0;
-  canvas.height = 0;
+  if (canvas.width !== 0) {
+    canvas.width = 0;
+  }
+  if (canvas.height !== 0) {
+    canvas.height = 0;
+  }
 }
 
 /**
@@ -233,6 +308,7 @@ export function attachWatermarkOverlay(
   layerEl.appendChild(canvasEl);
 
   let failClosedBannerEl: HTMLDivElement | null = null;
+  let mutationObserver: MutationObserver | null = null;
 
   function withSelfMutation(fn: () => void): void {
     const prev = selfMutating;
@@ -240,6 +316,9 @@ export function attachWatermarkOverlay(
     try {
       fn();
     } finally {
+      if (!prev) {
+        mutationObserver?.takeRecords();
+      }
       selfMutating = prev;
     }
   }
@@ -251,9 +330,40 @@ export function attachWatermarkOverlay(
     return { width, height };
   }
 
+  function getSpecViolation(spec: WatermarkSpecDto, nowUtcMs: number): string | null {
+    if (spec.watermark_required && !spec.server_verified) {
+      return "Mandatory watermark specification was not server-verified. Document display blocked fail-closed.";
+    }
+    if (spec.watermark_required && !Number.isFinite(spec.server_time_utc_ms)) {
+      return "Mandatory watermark specification has an invalid server UTC baseline. Document display blocked fail-closed.";
+    }
+    const claimExpiresMs = Date.parse(spec.claim_expires_at);
+    if (Number.isFinite(nowUtcMs) && Number.isFinite(claimExpiresMs) && nowUtcMs >= claimExpiresMs) {
+      return "Document capability claim has expired — reopen document to re-verify access.";
+    }
+    return null;
+  }
+
+  function enforceSpecValidityOrFailClosed(): boolean {
+    const nowUtcMs = computeMonotonicUtcMs(
+      currentSpec.server_time_utc_ms,
+      anchorPerfNow,
+      performance.now(),
+    );
+    const violation = getSpecViolation(currentSpec, nowUtcMs);
+    if (violation) {
+      enterFailClosed(violation);
+      return false;
+    }
+    return true;
+  }
+
   function drawWatermark(): boolean {
     if (destroyed || failClosed) {
       return !failClosed;
+    }
+    if (!enforceSpecValidityOrFailClosed()) {
+      return false;
     }
 
     const { width: cssWidth, height: cssHeight } = currentDimensions();
@@ -265,14 +375,16 @@ export function attachWatermarkOverlay(
     const targetWidth = Math.max(1, Math.round(cssWidth * dpr));
     const targetHeight = Math.max(1, Math.round(cssHeight * dpr));
 
-    withSelfMutation(() => {
-      if (canvasEl.width !== targetWidth) {
-        canvasEl.width = targetWidth;
-      }
-      if (canvasEl.height !== targetHeight) {
-        canvasEl.height = targetHeight;
-      }
-    });
+    if (canvasEl.width !== targetWidth || canvasEl.height !== targetHeight) {
+      withSelfMutation(() => {
+        if (canvasEl.width !== targetWidth) {
+          canvasEl.width = targetWidth;
+        }
+        if (canvasEl.height !== targetHeight) {
+          canvasEl.height = targetHeight;
+        }
+      });
+    }
 
     const ctx = canvasEl.getContext("2d");
     if (!ctx) {
@@ -284,6 +396,11 @@ export function attachWatermarkOverlay(
       anchorPerfNow,
       performance.now(),
     );
+    const violation = getSpecViolation(currentSpec, nowUtcMs);
+    if (violation) {
+      enterFailClosed(violation);
+      return false;
+    }
     const utcIso = formatUtcTimestampIso8601(nowUtcMs);
     const lines = buildWatermarkLines(currentSpec, utcIso);
     const primaryLine = lines[0] ?? "Veil Verified Session";
@@ -332,6 +449,39 @@ export function attachWatermarkOverlay(
     return true;
   }
 
+  function isFailClosedStateIntact(): boolean {
+    if (
+      !viewportEl.classList.contains(CLASS_HOST) ||
+      !viewportEl.classList.contains(CLASS_TAMPER_LOCKED)
+    ) {
+      return false;
+    }
+    if (hasForbiddenTamperAttributes(viewportEl)) {
+      return false;
+    }
+    if (layerEl.isConnected || layerEl.parentElement === viewportEl) {
+      return false;
+    }
+    if (
+      !failClosedBannerEl ||
+      (viewportEl.isConnected && !failClosedBannerEl.isConnected) ||
+      failClosedBannerEl.parentElement !== viewportEl ||
+      viewportEl.lastElementChild !== failClosedBannerEl
+    ) {
+      return false;
+    }
+    if (
+      failClosedBannerEl.className !== CLASS_FAIL_CLOSED_BANNER ||
+      failClosedBannerEl.getAttribute("role") !== "alert"
+    ) {
+      return false;
+    }
+    if (hasForbiddenTamperAttributes(failClosedBannerEl)) {
+      return false;
+    }
+    return true;
+  }
+
   function ensureFailClosedBanner(): void {
     withSelfMutation(() => {
       if (!viewportEl.classList.contains(CLASS_HOST)) {
@@ -340,6 +490,10 @@ export function attachWatermarkOverlay(
       if (!viewportEl.classList.contains(CLASS_TAMPER_LOCKED)) {
         viewportEl.classList.add(CLASS_TAMPER_LOCKED);
       }
+      stripForbiddenTamperAttributes(viewportEl);
+      if (layerEl.parentElement === viewportEl) {
+        viewportEl.removeChild(layerEl);
+      }
       if (!failClosedBannerEl) {
         failClosedBannerEl = createFailClosedBanner(
           failClosedReason ||
@@ -347,7 +501,12 @@ export function attachWatermarkOverlay(
         );
       }
       stripForbiddenTamperAttributes(failClosedBannerEl);
-      failClosedBannerEl.className = CLASS_FAIL_CLOSED_BANNER;
+      if (failClosedBannerEl.className !== CLASS_FAIL_CLOSED_BANNER) {
+        failClosedBannerEl.className = CLASS_FAIL_CLOSED_BANNER;
+      }
+      if (failClosedBannerEl.getAttribute("role") !== "alert") {
+        failClosedBannerEl.setAttribute("role", "alert");
+      }
       if (
         failClosedBannerEl.parentElement !== viewportEl ||
         viewportEl.lastElementChild !== failClosedBannerEl
@@ -397,6 +556,8 @@ export function attachWatermarkOverlay(
     if (
       !canvasEl.isConnected ||
       canvasEl.parentElement !== layerEl ||
+      layerEl.children.length !== 1 ||
+      layerEl.firstElementChild !== canvasEl ||
       layerEl.lastElementChild !== canvasEl
     ) {
       return false;
@@ -407,8 +568,26 @@ export function attachWatermarkOverlay(
     if (hasForbiddenTamperAttributes(canvasEl)) {
       return false;
     }
-    if (viewportEl.isConnected && !checkComputedStylesIntact(layerEl, canvasEl)) {
+    if (viewportEl.isConnected && !checkComputedStylesIntact(viewportEl, layerEl, canvasEl)) {
       return false;
+    }
+
+    if (viewportEl.isConnected) {
+      const vpRect = viewportEl.getBoundingClientRect();
+      if (vpRect.width > 0 && vpRect.height > 0) {
+        const layerRect = layerEl.getBoundingClientRect();
+        const canvasRect = canvasEl.getBoundingClientRect();
+        for (const rect of [layerRect, canvasRect]) {
+          if (
+            Math.abs(rect.left - vpRect.left) > 2 ||
+            Math.abs(rect.top - vpRect.top) > 2 ||
+            rect.width < vpRect.width * 0.9 - 2 ||
+            rect.height < vpRect.height * 0.9 - 2
+          ) {
+            return false;
+          }
+        }
+      }
     }
 
     const { width: cssWidth, height: cssHeight } = currentDimensions();
@@ -434,8 +613,12 @@ export function attachWatermarkOverlay(
         layerEl = document.createElement("div");
       }
       stripForbiddenTamperAttributes(layerEl);
-      layerEl.className = CLASS_LAYER;
-      layerEl.setAttribute("aria-hidden", "true");
+      if (layerEl.className !== CLASS_LAYER) {
+        layerEl.className = CLASS_LAYER;
+      }
+      if (layerEl.getAttribute("aria-hidden") !== "true") {
+        layerEl.setAttribute("aria-hidden", "true");
+      }
 
       const needsFreshCanvas =
         !canvasEl ||
@@ -446,10 +629,18 @@ export function attachWatermarkOverlay(
         canvasEl = document.createElement("canvas");
       }
       stripForbiddenTamperAttributes(canvasEl);
-      canvasEl.className = CLASS_CANVAS;
-      canvasEl.setAttribute("aria-hidden", "true");
+      if (canvasEl.className !== CLASS_CANVAS) {
+        canvasEl.className = CLASS_CANVAS;
+      }
+      if (canvasEl.getAttribute("aria-hidden") !== "true") {
+        canvasEl.setAttribute("aria-hidden", "true");
+      }
 
-      if (layerEl.children.length !== 1 || layerEl.lastElementChild !== canvasEl) {
+      if (
+        layerEl.children.length !== 1 ||
+        layerEl.firstElementChild !== canvasEl ||
+        layerEl.lastElementChild !== canvasEl
+      ) {
         layerEl.replaceChildren(canvasEl);
       }
 
@@ -467,7 +658,9 @@ export function attachWatermarkOverlay(
       return;
     }
     if (failClosed) {
-      ensureFailClosedBanner();
+      if (!isFailClosedStateIntact()) {
+        ensureFailClosedBanner();
+      }
       return;
     }
 
@@ -478,35 +671,54 @@ export function attachWatermarkOverlay(
     }
 
     const restored = restoreOverlay();
-    const intactAfterRestore = restored && checkIntegrityInternal();
+    const intactAfterRestore = !failClosed && restored && checkIntegrityInternal();
 
     if (!intactAfterRestore || tamperTimestamps.length >= MAX_TAMPER_EVENTS_IN_WINDOW) {
-      enterFailClosed(
-        `Watermark integrity violation (${reason}). Document display has been locked fail-closed.`,
-      );
+      if (!failClosed) {
+        enterFailClosed(
+          `Watermark integrity violation (${reason}). Document display has been locked fail-closed.`,
+        );
+      }
     }
   }
 
-  // Initial mount: fail closed immediately if policy requires a watermark but spec is unverified.
-  if (currentSpec.watermark_required && !currentSpec.server_verified) {
-    enterFailClosed(
-      "Mandatory watermark specification was not server-verified. Document display blocked fail-closed.",
-    );
-  } else {
+  // Initial mount: fail closed immediately if policy requires a verified watermark,
+  // server UTC baseline is non-finite, or the capability claim has already expired.
+  if (enforceSpecValidityOrFailClosed()) {
     const mounted = restoreOverlay();
-    if (!mounted) {
+    if (!mounted && !failClosed) {
       enterFailClosed(
         "Unable to initialize 2D watermark canvas context. Document display blocked fail-closed.",
       );
     }
   }
 
-  const mutationObserver = new MutationObserver((records) => {
+  mutationObserver = new MutationObserver((records) => {
     if (destroyed || selfMutating) {
       return;
     }
     if (failClosed) {
-      ensureFailClosedBanner();
+      if (!isFailClosedStateIntact()) {
+        ensureFailClosedBanner();
+      }
+      return;
+    }
+
+    const overlayAttributeTamper = records.some(
+      (record) =>
+        record.type === "attributes" &&
+        (record.target === layerEl || record.target === canvasEl),
+    );
+    if (overlayAttributeTamper) {
+      handleTamper("overlay_attribute_tamper");
+      return;
+    }
+
+    const overlayChildListTamper = records.some(
+      (record) => record.type === "childList" && record.target === layerEl,
+    );
+    if (overlayChildListTamper) {
+      handleTamper("overlay_childlist_tamper");
       return;
     }
 
@@ -527,7 +739,7 @@ export function attachWatermarkOverlay(
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["class", "style", "hidden", "inert", "width", "height", "aria-hidden"],
+    attributeFilter: ["class", "style", "hidden", "inert", "width", "height", "aria-hidden", "role"],
   });
 
   let resizeObserver: ResizeObserver | null = null;
@@ -536,7 +748,7 @@ export function attachWatermarkOverlay(
       if (destroyed || failClosed) {
         return;
       }
-      if (!drawWatermark()) {
+      if (!drawWatermark() && !failClosed) {
         handleTamper("resize_redraw_failed");
       }
     });
@@ -548,14 +760,19 @@ export function attachWatermarkOverlay(
       return;
     }
     if (failClosed) {
-      ensureFailClosedBanner();
+      if (!isFailClosedStateIntact()) {
+        ensureFailClosedBanner();
+      }
+      return;
+    }
+    if (!enforceSpecValidityOrFailClosed()) {
       return;
     }
     if (!checkIntegrityInternal()) {
       handleTamper("periodic_integrity_check");
       return;
     }
-    if (!drawWatermark()) {
+    if (!drawWatermark() && !failClosed) {
       handleTamper("periodic_redraw_failed");
     }
   }, TICK_INTERVAL_MS);
@@ -567,10 +784,7 @@ export function attachWatermarkOverlay(
       }
       currentSpec = { ...nextSpec };
       anchorPerfNow = performance.now();
-      if (currentSpec.watermark_required && !currentSpec.server_verified) {
-        enterFailClosed(
-          "Mandatory watermark update was not server-verified. Document display blocked fail-closed.",
-        );
+      if (!enforceSpecValidityOrFailClosed()) {
         return;
       }
       if (!failClosed) {
@@ -587,7 +801,12 @@ export function attachWatermarkOverlay(
         return;
       }
       if (failClosed) {
-        ensureFailClosedBanner();
+        if (!isFailClosedStateIntact()) {
+          ensureFailClosedBanner();
+        }
+        return;
+      }
+      if (!enforceSpecValidityOrFailClosed()) {
         return;
       }
       if (!checkIntegrityInternal()) {
@@ -599,6 +818,9 @@ export function attachWatermarkOverlay(
 
     verifyIntegrity(): boolean {
       if (destroyed || failClosed) {
+        return false;
+      }
+      if (!enforceSpecValidityOrFailClosed()) {
         return false;
       }
       const ok = checkIntegrityInternal();
@@ -618,7 +840,8 @@ export function attachWatermarkOverlay(
       }
       destroyed = true;
       window.clearInterval(intervalId);
-      mutationObserver.disconnect();
+      mutationObserver?.disconnect();
+      mutationObserver = null;
       if (resizeObserver) {
         resizeObserver.disconnect();
         resizeObserver = null;

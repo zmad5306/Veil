@@ -108,6 +108,7 @@ struct CachedWatermarkContext {
     username: String,
     observed_client_ip: Option<String>,
     server_time_utc: DateTime<Utc>,
+    session_expires_at: DateTime<Utc>,
     anchored_at: Instant,
 }
 
@@ -243,6 +244,41 @@ impl WatermarkState {
         }
     }
 
+    fn verify_post_cache_document_session(
+        &self,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Uuid,
+        start_epoch: u64,
+        changed_message: &str,
+    ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        let (verify_session_id, verified_doc) =
+            match state.document_session_summary(document_session_id) {
+                Ok(summary) => summary,
+                Err(err) => {
+                    if !matches!(err, DesktopError::DocumentSessionNotFound(_))
+                        || state
+                            .authenticated_session_identity(expected_session_id)
+                            .is_err()
+                        || self.purge_epoch.load(Ordering::SeqCst) != start_epoch
+                    {
+                        self.purge();
+                    }
+                    return Err(err);
+                }
+            };
+        if verify_session_id != expected_session_id
+            || state
+                .authenticated_session_identity(expected_session_id)
+                .is_err()
+            || self.purge_epoch.load(Ordering::SeqCst) != start_epoch
+        {
+            self.purge();
+            return Err(DesktopError::SessionLocked(changed_message.to_owned()));
+        }
+        Ok(verified_doc)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_verified_profile(
         &self,
@@ -262,20 +298,20 @@ impl WatermarkState {
         }
 
         if profile.user_id.trim().is_empty() || profile.username.trim().is_empty() {
+            self.purge();
             return Err(DesktopError::SecurityPolicyViolation(
                 "server session profile returned empty user identity".to_owned(),
             ));
         }
 
         // Re-verify document session and active session continuity AFTER `.await`.
-        let (post_session_id, post_doc_summary) =
-            state.document_session_summary(document_session_id)?;
-        if post_session_id != expected_session_id {
-            self.purge();
-            return Err(DesktopError::SessionLocked(
-                "session changed while building watermark specification".to_owned(),
-            ));
-        }
+        let post_doc_summary = self.verify_post_cache_document_session(
+            state,
+            document_session_id,
+            expected_session_id,
+            start_epoch,
+            "session changed while building watermark specification",
+        )?;
 
         let observed_client_ip = normalize_observed_ip(profile.observed_client_ip.as_deref());
         let client_ip = observed_client_ip
@@ -291,11 +327,13 @@ impl WatermarkState {
             }
 
             if self.purge_epoch.load(Ordering::SeqCst) != start_epoch {
+                self.purge();
                 return Err(DesktopError::SessionLocked(
                     "session purged while building watermark specification".to_owned(),
                 ));
             }
             let fallback_utc = state.now();
+            ensure_claim_not_expired(&post_doc_summary, fallback_utc)?;
             return Ok(assemble_spec(
                 &post_doc_summary,
                 expected_session_id,
@@ -307,6 +345,15 @@ impl WatermarkState {
                 false,
             ));
         };
+
+        if server_time_utc >= profile.expires_at {
+            self.purge();
+            return Err(DesktopError::NotAuthenticated(
+                "authenticated server session has expired".to_owned(),
+            ));
+        }
+
+        ensure_claim_not_expired(&post_doc_summary, server_time_utc)?;
 
         // Atomically verify no purge occurred mid-flight before populating the cache.
         {
@@ -323,21 +370,20 @@ impl WatermarkState {
                 username: profile.username.clone(),
                 observed_client_ip: observed_client_ip.clone(),
                 server_time_utc,
+                session_expires_at: profile.expires_at,
                 anchored_at,
             });
         }
 
-        // Final continuity check in case lock/logout raced immediately after caching.
-        let (final_session_id, final_doc_summary) =
-            state.document_session_summary(document_session_id)?;
-        if final_session_id != expected_session_id
-            || self.purge_epoch.load(Ordering::SeqCst) != start_epoch
-        {
-            self.purge();
-            return Err(DesktopError::SessionLocked(
-                "session purged or changed while finalizing watermark specification".to_owned(),
-            ));
-        }
+        // Final continuity check in case lock/logout/login swap raced immediately after caching.
+        let final_doc_summary = self.verify_post_cache_document_session(
+            state,
+            document_session_id,
+            expected_session_id,
+            start_epoch,
+            "session purged or changed while finalizing watermark specification",
+        )?;
+        ensure_claim_not_expired(&final_doc_summary, server_time_utc)?;
 
         Ok(assemble_spec(
             &final_doc_summary,
@@ -360,34 +406,73 @@ impl WatermarkState {
         start_epoch: u64,
         err: DesktopError,
     ) -> Result<WatermarkSpecDto, DesktopError> {
-        if watermark_required
-            || matches!(
-                err,
-                DesktopError::NotAuthenticated(_)
-                    | DesktopError::SessionLocked(_)
-                    | DesktopError::TotpRequired(_)
-                    | DesktopError::SecurityPolicyViolation(_)
-                    | DesktopError::DocumentSessionNotFound(_)
-            )
-        {
+        // Server-confirmed auth/revocation or policy/security errors ALWAYS purge cached
+        // watermark context and fail closed regardless of `watermark_required`.
+        if matches!(
+            err,
+            DesktopError::Server {
+                status: 401 | 403,
+                ..
+            } | DesktopError::NotAuthenticated(_)
+                | DesktopError::SessionLocked(_)
+                | DesktopError::TotpRequired(_)
+                | DesktopError::SecurityPolicyViolation(_)
+                | DesktopError::CapabilityDenied(_)
+        ) {
+            self.purge();
             return Err(err);
         }
 
-        let (post_session_id, post_doc_summary) =
-            state.document_session_summary(document_session_id)?;
-        if post_session_id != expected_session_id
-            || self.purge_epoch.load(Ordering::SeqCst) != start_epoch
+        // Even on transient transport/5xx errors, never leave stale cached entries behind
+        // if the active session identity or purge epoch changed mid-flight.
+        if self.purge_epoch.load(Ordering::SeqCst) != start_epoch
+            || state
+                .authenticated_session_identity(expected_session_id)
+                .is_err()
         {
+            self.purge();
             return Err(DesktopError::SessionLocked(
                 "session changed or purged during watermark check".to_owned(),
             ));
         }
+
+        if watermark_required || matches!(err, DesktopError::DocumentSessionNotFound(_)) {
+            return Err(err);
+        }
+
+        // Optional-watermark offline fallback is strictly restricted to transient
+        // transport outages or 5xx server unavailability.
+        if !matches!(
+            err,
+            DesktopError::Transport(_)
+                | DesktopError::Server {
+                    status: 500..=599,
+                    ..
+                }
+        ) {
+            return Err(err);
+        }
+
+        let post_doc_summary = self.verify_post_cache_document_session(
+            state,
+            document_session_id,
+            expected_session_id,
+            start_epoch,
+            "session changed or purged during watermark check",
+        )?;
         if post_doc_summary.watermark_required {
             return Err(err);
         }
 
-        let (user_id, username) = state.authenticated_session_identity(expected_session_id)?;
+        let (user_id, username) = match state.authenticated_session_identity(expected_session_id) {
+            Ok(identity) => identity,
+            Err(auth_err) => {
+                self.purge();
+                return Err(auth_err);
+            }
+        };
         let fallback_utc = state.now();
+        ensure_claim_not_expired(&post_doc_summary, fallback_utc)?;
         Ok(assemble_spec(
             &post_doc_summary,
             expected_session_id,
@@ -418,14 +503,24 @@ impl WatermarkState {
                         && cached.user_id == expected_user_id
                         && cached.username == expected_username
                     {
-                        chrono::Duration::from_std(elapsed).ok().map(|delta| {
-                            (
-                                cached.user_id.clone(),
-                                cached.username.clone(),
-                                cached.observed_client_ip.clone(),
-                                cached.server_time_utc + delta,
-                            )
-                        })
+                        if let Ok(delta) = chrono::Duration::from_std(elapsed) {
+                            let adjusted_utc = cached.server_time_utc + delta;
+                            if adjusted_utc >= cached.session_expires_at {
+                                // Cached server access token has expired: evict & force refresh.
+                                let _ = guard.take();
+                                None
+                            } else {
+                                Some((
+                                    cached.user_id.clone(),
+                                    cached.username.clone(),
+                                    cached.observed_client_ip.clone(),
+                                    adjusted_utc,
+                                ))
+                            }
+                        } else {
+                            let _ = guard.take();
+                            None
+                        }
                     } else {
                         let _ = guard.take();
                         None
@@ -444,16 +539,14 @@ impl WatermarkState {
             return Ok(None);
         };
 
-        let (verify_session_id, verified_doc) =
-            state.document_session_summary(doc_summary.document_session_id)?;
-        if verify_session_id != expected_session_id
-            || self.purge_epoch.load(Ordering::SeqCst) != start_epoch
-        {
-            self.purge();
-            return Err(DesktopError::SessionLocked(
-                "session changed or purged while reading cached watermark context".to_owned(),
-            ));
-        }
+        let verified_doc = self.verify_post_cache_document_session(
+            state,
+            doc_summary.document_session_id,
+            expected_session_id,
+            start_epoch,
+            "session changed or purged while reading cached watermark context",
+        )?;
+        ensure_claim_not_expired(&verified_doc, adjusted_utc)?;
 
         let client_ip = observed_client_ip
             .clone()
@@ -518,6 +611,18 @@ fn assemble_spec(
     }
 }
 
+fn ensure_claim_not_expired(
+    doc: &OpenDocumentSessionDto,
+    effective_utc: DateTime<Utc>,
+) -> Result<(), DesktopError> {
+    if effective_utc >= doc.claim_expires_at {
+        return Err(DesktopError::CapabilityDenied(
+            "document capability claim has expired; reopen document to re-verify access".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates that a server-provided `observed_client_ip` parses as a genuine IPv4 or IPv6
 /// address, rejecting empty or malformed strings.
 fn normalize_observed_ip(raw: Option<&str>) -> Option<String> {
@@ -562,12 +667,14 @@ mod tests {
 
         {
             let mut guard = lock_unpoisoned(&watermark_state.cache);
+            let now = Utc::now();
             *guard = Some(CachedWatermarkContext {
                 session_id: Uuid::new_v4(),
                 user_id: "usr_test".to_owned(),
                 username: "alice@veil.test".to_owned(),
                 observed_client_ip: Some("198.51.100.7".to_owned()),
-                server_time_utc: Utc::now(),
+                server_time_utc: now,
+                session_expires_at: now + chrono::Duration::seconds(3600),
                 anchored_at: Instant::now(),
             });
         }
