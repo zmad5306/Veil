@@ -8,7 +8,7 @@
 //! (`veil-desktop`'s `DisplayProtectionEnforcement`) can decide cleanly between
 //! `PlatformAdaptive` and `StrictFailClosed`.
 
-use raw_window_handle::RawWindowHandle;
+use raw_window_handle::WindowHandle;
 
 use super::{DisplayCaptureMode, DisplayCaptureProtector, DisplayCaptureStatus};
 use crate::error::SandboxError;
@@ -43,6 +43,12 @@ impl StubDisplayCaptureProtector {
     pub fn platform(&self) -> &str {
         &self.platform
     }
+
+    fn unsupported_status(&self) -> DisplayCaptureStatus {
+        DisplayCaptureStatus::UnsupportedOnPlatform {
+            platform: self.platform.clone(),
+        }
+    }
 }
 
 impl Default for StubDisplayCaptureProtector {
@@ -54,17 +60,31 @@ impl Default for StubDisplayCaptureProtector {
 impl DisplayCaptureProtector for StubDisplayCaptureProtector {
     fn apply(
         &self,
-        _raw_handle: RawWindowHandle,
+        _window_handle: WindowHandle<'_>,
         _mode: DisplayCaptureMode,
     ) -> Result<DisplayCaptureStatus, SandboxError> {
-        Ok(DisplayCaptureStatus::UnsupportedOnPlatform {
-            platform: self.platform.clone(),
-        })
+        Ok(self.unsupported_status())
     }
 
-    fn query(&self, _raw_handle: RawWindowHandle) -> Result<DisplayCaptureStatus, SandboxError> {
-        Ok(DisplayCaptureStatus::UnsupportedOnPlatform {
-            platform: self.platform.clone(),
-        })
+    fn query(
+        &self,
+        _window_handle: WindowHandle<'_>,
+    ) -> Result<DisplayCaptureStatus, SandboxError> {
+        Ok(self.unsupported_status())
+    }
+
+    fn apply_synthetic(
+        &self,
+        _handle_kind: &'static str,
+        _mode: DisplayCaptureMode,
+    ) -> Result<DisplayCaptureStatus, SandboxError> {
+        Ok(self.unsupported_status())
+    }
+
+    fn query_synthetic(
+        &self,
+        _handle_kind: &'static str,
+    ) -> Result<DisplayCaptureStatus, SandboxError> {
+        Ok(self.unsupported_status())
     }
 }
