@@ -295,6 +295,50 @@ fn entitlements_parser_handles_codesign_preamble_and_rejects_malformed_xml() {
             "attribute on true",
             r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true evil="1"/></dict></plist>"#,
         ),
+        (
+            "comment-masked internal DTD subset",
+            r#"<?xml version="1.0"?><!-- <!DOCTYPE fake> --><!DOCTYPE plist [<!ELEMENT plist ANY>]><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "quoted gt hiding internal DTD subset",
+            r#"<?xml version="1.0"?><!DOCTYPE plist PUBLIC "a>b" [<!ENTITY x "boom">]><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "processing instruction inside key",
+            r#"<plist version="1.0"><dict><key>com.apple.security.<?foo?>app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "processing instruction inside true",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true><?foo?></true></dict></plist>"#,
+        ),
+        (
+            "stray text inside plist and dict",
+            r#"<plist version="1.0">GARBAGE<dict>MORE<key>com.apple.security.app-sandbox</key>STUFF<true/>TAIL</dict></plist>"#,
+        ),
+        (
+            "plist version 2.0",
+            r#"<plist version="2.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "plist with extra attribute",
+            r#"<plist version="1.0" evil="1"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "plist with malformed attribute",
+            "<plist garbage===broken><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "whitespace after closing tag slash",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</ key><true/></dict></plist>"#,
+        ),
+        (
+            "malformed xml prolog without whitespace",
+            r#"<?xmlgarbage?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "double hyphen inside xml comment",
+            r#"<?xml version="1.0"?><!-- a -- b --><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
     ];
 
     for (label, bad_xml) in malformed_cases {
@@ -492,6 +536,56 @@ fn verify_macos_entitlements_script_passes_valid_and_rejects_forbidden_fixtures(
             "desktop",
             r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true>   </true></dict></plist>"#,
         ),
+        (
+            "comment-masked-dtd.plist",
+            "desktop",
+            r#"<?xml version="1.0"?><!-- <!DOCTYPE fake> --><!DOCTYPE plist [<!ELEMENT plist ANY>]><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "quoted-gt-dtd.plist",
+            "desktop",
+            r#"<?xml version="1.0"?><!DOCTYPE plist PUBLIC "a>b" [<!ENTITY x "boom">]><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "pi-in-key.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict><key>com.apple.security.<?foo?>app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "pi-in-true.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true><?foo?></true></dict></plist>"#,
+        ),
+        (
+            "stray-text-in-dict.plist",
+            "desktop",
+            r#"<plist version="1.0">GARBAGE<dict>MORE<key>com.apple.security.app-sandbox</key>STUFF<true/>TAIL</dict></plist>"#,
+        ),
+        (
+            "plist-version-2.plist",
+            "desktop",
+            r#"<plist version="2.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "plist-extra-attr.plist",
+            "desktop",
+            r#"<plist version="1.0" evil="1"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "plist-garbage-attr.plist",
+            "desktop",
+            "<plist garbage===broken><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "closing-tag-space.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</ key><true/></dict></plist>"#,
+        ),
+        (
+            "xmlgarbage-pi.plist",
+            "desktop",
+            r#"<?xmlgarbage?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
     ];
 
     for (filename, role, content) in xml_attack_fixtures {
@@ -567,6 +661,30 @@ fn verify_macos_entitlements_script_passes_valid_and_rejects_forbidden_fixtures(
             "filtered-denies.sb",
             "(version 1)\n(deny default (literal \"/none\"))\n(deny network* (remote ip \"127.0.0.1:1\"))\n(deny file-write* (literal \"/none\"))\n(deny ipc-posix-shm* (ipc-posix-name \"none\"))\n(deny mach-lookup (global-name \"none\"))\n(deny sysctl-write (sysctl-name \"none\"))\n(deny process-fork)\n(deny process-exec* (literal \"/none\"))\n",
         ),
+        (
+            "deny-begin-allow-default.sb",
+            &format!(
+                "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny file-read* (begin (allow default) (literal \"/nonexistent\")))\n"
+            ),
+        ),
+        (
+            "deny-nested-allow-network.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny file-read* (allow network*))\n"),
+        ),
+        (
+            "deny-nested-import.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny file-write* (import \"bsd.sb\"))\n"),
+        ),
+        (
+            "string-escape-newline.sb",
+            &format!(
+                "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* (literal \"/tmp/a\\nb\"))\n"
+            ),
+        ),
+        (
+            "unicode-nbsp-whitespace.sb",
+            "(version 1)\n(deny\u{00a0}default)\n(deny network*)\n(deny file-write*)\n(deny ipc-posix-shm*)\n(deny mach-lookup)\n(deny sysctl-write)\n(deny process-fork)\n(deny process-exec*)\n",
+        ),
     ];
 
     for (filename, content) in sbpl_attack_fixtures {
@@ -586,27 +704,34 @@ fn verify_macos_entitlements_script_passes_valid_and_rejects_forbidden_fixtures(
         );
     }
 
-    // 7. Script MUST fail closed (no weak bash fallback) when python3 is unavailable in PATH.
+    // 7. Script MUST fail closed (no weak bash fallback, no external dirname dependency)
+    //    when python3 is unavailable under both an empty temp PATH and PATH="".
     let empty_bin = temp_dir.path().join("no-python-bin");
     std::fs::create_dir(&empty_bin).expect("create empty bin dir");
-    let out = Command::new("/bin/bash")
-        .env("PATH", &empty_bin)
-        .arg(&script)
-        .arg("--codesign-output")
-        .arg(&valid_desktop)
-        .arg("--role")
-        .arg("desktop")
-        .output()
-        .expect("run script without python3");
-    assert!(
-        !out.status.success(),
-        "verify-macos-entitlements.sh MUST fail closed when python3 is unavailable"
-    );
-    let stderr_str = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr_str.contains("python3"),
-        "expected actionable python3 error message, got: {stderr_str}"
-    );
+    for path_env in [empty_bin.as_os_str(), std::ffi::OsStr::new("")] {
+        let out = Command::new("/bin/bash")
+            .env("PATH", path_env)
+            .arg(&script)
+            .arg("--codesign-output")
+            .arg(&valid_desktop)
+            .arg("--role")
+            .arg("desktop")
+            .output()
+            .expect("run script without python3");
+        assert!(
+            !out.status.success(),
+            "verify-macos-entitlements.sh MUST fail closed when python3 is unavailable (PATH={path_env:?})"
+        );
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr_str.contains("python3"),
+            "expected actionable python3 error message for PATH={path_env:?}, got: {stderr_str}"
+        );
+        assert!(
+            !stderr_str.contains("dirname"),
+            "script must not invoke external dirname before require_python3, got: {stderr_str}"
+        );
+    }
 }
 
 #[test]
@@ -726,6 +851,15 @@ fn seatbelt_profile_builder_and_validator_block_injection_and_tampering() {
         "(deny default)\n(deny network*)".to_owned(),
         "(version 1)\n(allow sysctl-read)\n(deny default)\n(deny network*)\n(deny file-write*)\n(deny ipc-posix-shm*)\n(deny mach-lookup)\n(deny sysctl-write)\n(deny process-fork)\n(deny process-exec*)\n".to_owned(),
         "(version 1)\n(deny default (literal \"/none\"))\n(deny network* (remote ip \"127.0.0.1:1\"))\n(deny file-write* (literal \"/none\"))\n(deny ipc-posix-shm* (ipc-posix-name \"none\"))\n(deny mach-lookup (global-name \"none\"))\n(deny sysctl-write (sysctl-name \"none\"))\n(deny process-fork)\n(deny process-exec* (literal \"/none\"))\n".to_owned(),
+        format!(
+            "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny file-read* (begin (allow default) (literal \"/nonexistent\")))"
+        ),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny file-read* (allow network*))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(deny file-write* (import \"bsd.sb\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* (literal \"/tmp/a\\nb\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* (literal \"\\/usr\\/lib\"))"),
+        "(version 1)\n(deny\u{00a0}default)\n(deny network*)\n(deny file-write*)\n(deny ipc-posix-shm*)\n(deny mach-lookup)\n(deny sysctl-write)\n(deny process-fork)\n(deny process-exec*)\n".to_owned(),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow\u{00a0}sysctl-read)"),
     ];
     for tampered in tampered_profiles {
         assert!(
@@ -756,6 +890,29 @@ fn macos_app_sandbox_executor_enforces_hardened_policy_cross_platform() {
         !MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::SeatbeltProfile)
             .verify_helper_codesign()
     );
+    let auto_exec = MacOsAppSandboxExecutor::new();
+    assert!(
+        auto_exec.effective_verify_helper_codesign(MacOsSandboxMode::AppSandboxInherit),
+        "Auto mode resolving to AppSandboxInherit MUST default verify_helper_codesign to true"
+    );
+    assert!(
+        !auto_exec.effective_verify_helper_codesign(MacOsSandboxMode::SeatbeltProfile),
+        "Auto mode resolving to SeatbeltProfile MUST default verify_helper_codesign to false"
+    );
+    assert!(
+        !auto_exec
+            .clone()
+            .with_verify_helper_codesign(false)
+            .effective_verify_helper_codesign(MacOsSandboxMode::AppSandboxInherit),
+        "explicit with_verify_helper_codesign(false) MUST override AppSandboxInherit default"
+    );
+    assert!(
+        auto_exec
+            .with_verify_helper_codesign(true)
+            .effective_verify_helper_codesign(MacOsSandboxMode::SeatbeltProfile),
+        "explicit with_verify_helper_codesign(true) MUST override SeatbeltProfile default"
+    );
+
     let inherit_exec = MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::AppSandboxInherit);
     assert_eq!(
         inherit_exec.resolve_effective_mode(),
@@ -843,6 +1000,56 @@ fn macos_app_sandbox_executor_enforces_hardened_policy_cross_platform() {
 }
 
 #[cfg(target_os = "macos")]
+fn collect_seatbelt_failure_diagnostics() -> String {
+    use std::process::Command;
+
+    let mut diag = String::new();
+
+    let log_section = match Command::new("/usr/bin/log")
+        .args([
+            "show",
+            "--last",
+            "30s",
+            "--style",
+            "compact",
+            "--predicate",
+            "eventMessage CONTAINS \"Sandbox\"",
+        ])
+        .output()
+    {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(20);
+            format!("log_status={}\n{}", out.status, lines[start..].join("\n"))
+        }
+        Err(err) => format!("failed to execute /usr/bin/log: {err}"),
+    };
+    diag.push_str("\n--- macOS Sandbox Unified Log (last 20 lines) ---\n");
+    diag.push_str(&log_section);
+
+    let probe_profile = "(version 1) (deny default) (allow process-exec (literal \"/bin/echo\")) (allow file-read*) (allow file-map-executable) (allow sysctl-read) (allow signal (target self)) (allow process-info* (target self))";
+    let probe_section = match Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(probe_profile)
+        .arg("/bin/echo")
+        .arg("probe-ok")
+        .output()
+    {
+        Ok(out) => format!(
+            "probe_status={}\nprobe_stdout={:?}\nprobe_stderr={:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ),
+        Err(err) => format!("failed to execute comparison probe: {err}"),
+    };
+    diag.push_str("\n--- Broad file-read* Comparison Probe ---\n");
+    diag.push_str(&probe_section);
+    diag
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_seatbelt_sandbox_exec_diagnostic_smoke() {
     use std::process::Command;
@@ -863,11 +1070,13 @@ fn macos_seatbelt_sandbox_exec_diagnostic_smoke() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "sandbox-exec diagnostic smoke failed (status={}): stderr={stderr}\nstdout={stdout}\nprofile:\n{profile}",
-        output.status
-    );
+    if !output.status.success() {
+        let diagnostics = collect_seatbelt_failure_diagnostics();
+        panic!(
+            "sandbox-exec diagnostic smoke failed (status={}): stderr={stderr}\nstdout={stdout}\nprofile:\n{profile}{diagnostics}",
+            output.status
+        );
+    }
     assert!(
         stdout.contains("veil-seatbelt-ok"),
         "expected stdout marker `veil-seatbelt-ok`, got stdout={stdout:?}, stderr={stderr:?}"

@@ -229,7 +229,7 @@ pub struct AuthenticatedEphemeralExchange {
 pub struct SecureEnclaveAttestationPayload {
     /// Canonical `snake_case` posture (`"apple_secure_enclave"` or `"software_only"`).
     pub hardware_isolation_posture: HardwareIsolationPosture,
-    /// Bounded (`<= 64` chars), non-secret attestation reference safe for server audit logs.
+    /// Bounded (`<= 64` UTF-8 bytes), non-secret attestation reference safe for server audit logs.
     pub attestation_reference: Option<String>,
     /// Key algorithm identifier (`"p256-secure-enclave"` or `"software-mock-p256-ecdh"`).
     pub key_algorithm: String,
@@ -339,7 +339,7 @@ pub fn validate_attestation_reference(reference: &str) -> Result<(), SandboxErro
     Ok(())
 }
 
-/// Derives a deterministic, non-secret, `<= 64`-character ABAC `attestation_reference`
+/// Derives a deterministic, non-secret, `<= 64` UTF-8 bytes ABAC `attestation_reference`
 /// from a validated public key and logical `key_id` (contains zero secret key material).
 pub fn build_attestation_reference(
     key_id: &str,
@@ -2476,7 +2476,16 @@ mod macos_ffi {
                 guard.remove(key_id).is_some()
             };
             let tag = self.tag_for_key(key_id);
-            let removed_keychain = delete_keychain_key(&tag)?;
+            let removed_keychain = if removed_ephemeral {
+                // Ephemeral keys live strictly in memory and are never written to the
+                // Data Protection Keychain; treat Keychain cleanup as best-effort so
+                // binaries without Keychain entitlements do not fail with
+                // `errSecMissingEntitlement (-34018)`.
+                let _ = delete_keychain_key(&tag);
+                false
+            } else {
+                delete_keychain_key(&tag)?
+            };
             {
                 let mut prefix_guard = match self.tag_prefixes.lock() {
                     Ok(g) => g,

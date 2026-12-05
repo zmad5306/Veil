@@ -11,7 +11,17 @@ set -euo pipefail
 #   scripts/verify-macos-entitlements.sh --codesign-output <file> --role <desktop|helper>
 #   scripts/verify-macos-entitlements.sh --seatbelt-profile <file>
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_script_src="${BASH_SOURCE[0]}"
+case "$_script_src" in
+  */*)
+    _script_dir="${_script_src%/*}"
+    _script_dir="${_script_dir:-/}"
+    ;;
+  *)
+    _script_dir="."
+    ;;
+esac
+SCRIPT_DIR="$(cd "$_script_dir" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 DESKTOP_MANIFEST="${REPO_ROOT}/crates/veil-sandbox/profiles/macos/veil-desktop.entitlements"
@@ -158,29 +168,80 @@ if "<" in preamble or ">" in preamble:
 
 xml_body = raw_text[start_idx:]
 
-# Reject internal DTD subsets and ENTITY declarations BEFORE invoking Expat.
-doctype_idx = xml_body.find("<!DOCTYPE")
-if doctype_idx != -1:
-    doctype_end = xml_body.find(">", doctype_idx)
-    if doctype_end == -1:
+# Strip XML comments first (failing closed on unterminated comments or `--` in comment bodies)
+# so comments such as `<!-- <!DOCTYPE fake> -->` cannot mask a real internal DTD subset.
+stripped_chunks = []
+pos = 0
+body_len = len(xml_body)
+while pos < body_len:
+    c_start = xml_body.find("<!--", pos)
+    if c_start == -1:
+        stripped_chunks.append(xml_body[pos:])
+        break
+    stripped_chunks.append(xml_body[pos:c_start])
+    c_end = xml_body.find("-->", c_start + 4)
+    if c_end == -1:
+        sys.stderr.write(f"ERROR: unterminated XML comment in {file_path}\n")
+        sys.exit(1)
+    if "--" in xml_body[c_start + 4 : c_end]:
+        sys.stderr.write(f"ERROR: XML comment must not contain '--' in {file_path}\n")
+        sys.exit(1)
+    pos = c_end + 3
+
+xml_no_comments = "".join(stripped_chunks)
+xml_upper = xml_no_comments.upper()
+
+# Reject internal DTD subsets and ENTITY/ELEMENT/ATTLIST/NOTATION declarations BEFORE Expat,
+# scanning ALL `<!DOCTYPE` occurrences with quote-aware `>` matching.
+search_pos = 0
+while True:
+    doctype_idx = xml_upper.find("<!DOCTYPE", search_pos)
+    if doctype_idx == -1:
+        break
+    after_kw = doctype_idx + len("<!DOCTYPE")
+    if after_kw >= len(xml_no_comments) or not xml_no_comments[after_kw].isspace():
+        sys.stderr.write(f"ERROR: malformed <!DOCTYPE ...> declaration in {file_path}\n")
+        sys.exit(1)
+    in_quote = None
+    scan = after_kw
+    closed = False
+    while scan < len(xml_no_comments):
+        ch = xml_no_comments[scan]
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "[":
+                sys.stderr.write(
+                    f"ERROR: entitlements plist must not contain internal DTD entity subsets ({file_path})\n"
+                )
+                sys.exit(1)
+            elif ch == ">":
+                closed = True
+                search_pos = scan + 1
+                break
+        scan += 1
+    if not closed:
         sys.stderr.write(f"ERROR: unterminated <!DOCTYPE ...> declaration in {file_path}\n")
         sys.exit(1)
-    if "[" in xml_body[doctype_idx:doctype_end]:
+
+for forbidden_dtd in ("<!ENTITY", "<!ELEMENT", "<!ATTLIST", "<!NOTATION"):
+    if forbidden_dtd in xml_upper:
         sys.stderr.write(
-            f"ERROR: entitlements plist must not contain internal DTD entity subsets ({file_path})\n"
+            f"ERROR: entitlements plist must not contain {forbidden_dtd} declarations ({file_path})\n"
         )
         sys.exit(1)
 
-if "<!ENTITY" in xml_body:
-    sys.stderr.write(
-        f"ERROR: entitlements plist must not contain <!ENTITY declarations ({file_path})\n"
-    )
-    sys.exit(1)
+# Parse with insert_comments=True and insert_pis=True and reject any XML Processing Instructions
+# (e.g. `<?foo?>` or `<?xmlgarbage?>`) anywhere in the document.
+class StrictPlistTreeBuilder(ET.TreeBuilder):
+    def pi(self, target, data=None):
+        raise ET.ParseError(f"XML processing instruction <?{target}?> is forbidden")
 
-# Parse with insert_comments=True so XML comments inside <key>/<true>/<false> are detected
-# and rejected rather than silently stripped by Expat.
 try:
-    builder = ET.TreeBuilder(insert_comments=True)
+    builder = StrictPlistTreeBuilder(insert_comments=True, insert_pis=True)
     parser = ET.XMLParser(target=builder)
     root = ET.fromstring(xml_body, parser=parser)
 except ET.ParseError as exc:
@@ -197,7 +258,21 @@ if root.attrib and root.attrib != {"version": "1.0"}:
     )
     sys.exit(1)
 
-plist_children = [c for c in list(root) if c.tag is not ET.Comment]
+if (root.text or "").strip():
+    sys.stderr.write(f"ERROR: unexpected character data inside <plist> in {file_path}\n")
+    sys.exit(1)
+
+plist_children = []
+for child in list(root):
+    if (child.tail or "").strip():
+        sys.stderr.write(f"ERROR: unexpected character data inside <plist> in {file_path}\n")
+        sys.exit(1)
+    if child.tag is ET.ProcessingInstruction:
+        sys.stderr.write(f"ERROR: processing instruction forbidden inside <plist> in {file_path}\n")
+        sys.exit(1)
+    if child.tag is not ET.Comment:
+        plist_children.append(child)
+
 if len(plist_children) != 1 or plist_children[0].tag != "dict":
     sys.stderr.write(f"ERROR: <plist> must contain exactly one top-level <dict> in {file_path}\n")
     sys.exit(1)
@@ -207,7 +282,21 @@ if dict_elem.attrib:
     sys.stderr.write(f"ERROR: unexpected attributes on <dict> in {file_path}\n")
     sys.exit(1)
 
-dict_children = [c for c in list(dict_elem) if c.tag is not ET.Comment]
+if (dict_elem.text or "").strip():
+    sys.stderr.write(f"ERROR: unexpected character data inside <dict> in {file_path}\n")
+    sys.exit(1)
+
+dict_children = []
+for child in list(dict_elem):
+    if (child.tail or "").strip():
+        sys.stderr.write(f"ERROR: unexpected character data inside <dict> in {file_path}\n")
+        sys.exit(1)
+    if child.tag is ET.ProcessingInstruction:
+        sys.stderr.write(f"ERROR: processing instruction forbidden inside <dict> in {file_path}\n")
+        sys.exit(1)
+    if child.tag is not ET.Comment:
+        dict_children.append(child)
+
 if len(dict_children) % 2 != 0:
     sys.stderr.write(f"ERROR: top-level <dict> has unbalanced key/value entries in {file_path}\n")
     sys.exit(1)
@@ -383,6 +472,8 @@ try:
 except UnicodeDecodeError as exc:
     fail(f"profile is not valid UTF-8: {exc}")
 
+ASCII_WS = (" ", "\t", "\n", "\r")
+
 def parse_sbpl(src: str):
     stack = []
     top_level = []
@@ -397,9 +488,11 @@ def parse_sbpl(src: str):
 
     while i < n:
         ch = src[i]
-        if ch.isspace():
+        if ch in ASCII_WS:
             i += 1
             continue
+        if ch.isspace():
+            fail("profile must not contain non-ASCII or vertical whitespace")
         if ch == ";":
             while i < n and src[i] != "\n":
                 i += 1
@@ -425,10 +518,7 @@ def parse_sbpl(src: str):
                 c = src[i]
                 i += 1
                 if c == "\\":
-                    if i >= n:
-                        fail("unterminated escape sequence in string literal")
-                    buf.append(src[i])
-                    i += 1
+                    fail("string literals must not contain backslash escape sequences")
                 elif c == '"':
                     closed = True
                     break
@@ -440,7 +530,9 @@ def parse_sbpl(src: str):
             continue
 
         start = i
-        while i < n and not src[i].isspace() and src[i] not in '();"':
+        while i < n and src[i] not in ASCII_WS and src[i] not in '();"':
+            if src[i].isspace():
+                fail("profile must not contain non-ASCII or vertical whitespace")
             i += 1
         push_node(("atom", src[start:i]))
 
@@ -516,14 +608,11 @@ for form in forms[1:]:
     head = items[0][1]
 
     if head == "deny":
-        if len(items) < 2 or items[1][0] != "atom":
-            fail("(deny ...) must specify an operation atom")
+        if len(items) != 2 or items[1][0] != "atom":
+            fail("(deny ...) forms must be strictly unconditional two-element (deny <operation>) directives")
         op = items[1][1]
-        if len(items) == 2:
-            if op in REQUIRED_DENIES:
-                seen_denies.add(op)
-        elif op == "default":
-            fail("(deny default) must be unconditional with zero filter expressions")
+        if op in REQUIRED_DENIES:
+            seen_denies.add(op)
     elif head == "allow":
         if "default" not in seen_denies:
             fail("(deny default) must appear before any (allow ...) directive")

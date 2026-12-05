@@ -14,36 +14,33 @@
 (deny process-fork)
 (deny process-exec*)
 
-;; Minimal read-only runtime libraries and dyld shared cache required for process startup.
+;; Minimal read-only runtime libraries, Cryptex OS bundles, and dyld shared cache
+;; required for macOS process startup (including macOS 26 ARM64).
+;; Zero access to /Users, /tmp, /var/folders, or any writable locations.
 ;; Seatbelt SBPL requires one operation per `(allow ...)` form.
 (allow file-read*
     (subpath "/usr/lib")
-    (subpath "/System/Library/Frameworks")
-    (subpath "/System/Library/PrivateFrameworks")
-    (subpath "/System/Library/Dyld")
-    (subpath "/System/Library/dyld")
-    (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib")
-    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
-    (subpath "/System/Cryptexes/OS/usr/lib")
-    (subpath "/System/Cryptexes/OS/System/Library/dyld")
-    (subpath "/private/var/db/dyld"))
+    (subpath "/usr/share/icu")
+    (subpath "/usr/share/locale")
+    (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    (subpath "/System/Cryptexes/OS")
+    (subpath "/private/preboot/Cryptexes/OS")
+    (subpath "/private/var/db/dyld")
+    (subpath "/private/var/db/timezone")
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/dev/autofs_nowait"))
 
 (allow file-map-executable
     (subpath "/usr/lib")
-    (subpath "/System/Library/Frameworks")
-    (subpath "/System/Library/PrivateFrameworks")
-    (subpath "/System/Library/Dyld")
-    (subpath "/System/Library/dyld")
-    (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib")
-    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
-    (subpath "/System/Cryptexes/OS/usr/lib")
-    (subpath "/System/Cryptexes/OS/System/Library/dyld")
+    (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    (subpath "/System/Cryptexes/OS")
+    (subpath "/private/preboot/Cryptexes/OS")
     (subpath "/private/var/db/dyld"))
-
-;; Minimal device nodes for CSPRNG and stderr sink.
-(allow file-read*
-    (literal "/dev/null")
-    (literal "/dev/urandom"))
 
 ;; Metadata traversal and self-only introspection/signals for inherited IPC pipes.
 (allow file-read-metadata)

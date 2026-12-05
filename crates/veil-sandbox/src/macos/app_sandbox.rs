@@ -437,6 +437,11 @@ impl<'a> PlistXmlParser<'a> {
                         "unterminated XML comment in entitlements plist".to_owned(),
                     ));
                 };
+                if self.remaining()[4..4 + end_rel].contains("--") {
+                    return Err(SandboxError::InvalidPolicy(
+                        "XML comment must not contain `--` inside comment body".to_owned(),
+                    ));
+                }
                 self.pos += 4 + end_rel + 3;
                 continue;
             }
@@ -448,6 +453,12 @@ impl<'a> PlistXmlParser<'a> {
     fn skip_prolog(&mut self) -> Result<(), SandboxError> {
         self.skip_ws_and_comments()?;
         if self.remaining().starts_with("<?xml") {
+            let after_xml = &self.remaining()[5..];
+            if !after_xml.starts_with(char::is_whitespace) && !after_xml.starts_with('?') {
+                return Err(SandboxError::InvalidPolicy(
+                    "malformed <?xml ...?> declaration in entitlements plist".to_owned(),
+                ));
+            }
             let Some(end_rel) = self.remaining().find("?>") else {
                 return Err(SandboxError::InvalidPolicy(
                     "unterminated <?xml ...?> declaration in entitlements plist".to_owned(),
@@ -457,18 +468,43 @@ impl<'a> PlistXmlParser<'a> {
         }
         self.skip_ws_and_comments()?;
         if self.remaining().starts_with("<!DOCTYPE") {
-            let Some(end_rel) = self.remaining().find('>') else {
+            let rem = self.remaining();
+            if !rem[9..].starts_with(char::is_whitespace) {
+                return Err(SandboxError::InvalidPolicy(
+                    "malformed <!DOCTYPE ...> declaration in entitlements plist".to_owned(),
+                ));
+            }
+            let mut in_quote: Option<char> = None;
+            let mut end_rel = None;
+            for (idx, ch) in rem.char_indices().skip(9) {
+                match in_quote {
+                    Some(q) => {
+                        if ch == q {
+                            in_quote = None;
+                        }
+                    }
+                    None => match ch {
+                        '"' | '\'' => in_quote = Some(ch),
+                        '[' => {
+                            return Err(SandboxError::InvalidPolicy(
+                                "entitlements plist must not contain internal DTD entity subsets"
+                                    .to_owned(),
+                            ));
+                        }
+                        '>' => {
+                            end_rel = Some(idx);
+                            break;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            let Some(end) = end_rel else {
                 return Err(SandboxError::InvalidPolicy(
                     "unterminated <!DOCTYPE ...> declaration in entitlements plist".to_owned(),
                 ));
             };
-            // Reject internal DTD subset `[` entity definitions to prevent entity expansion tricks.
-            if self.remaining()[..end_rel].contains('[') {
-                return Err(SandboxError::InvalidPolicy(
-                    "entitlements plist must not contain internal DTD entity subsets".to_owned(),
-                ));
-            }
-            self.pos += end_rel + 1;
+            self.pos += end + 1;
         }
         self.skip_ws_and_comments()
     }
@@ -736,7 +772,13 @@ impl<'a> PlistXmlParser<'a> {
             )));
         }
         let attrs = rest.trim();
-        if !attrs.is_empty() && tag_name != "plist" {
+        if tag_name == "plist" {
+            if !attrs.is_empty() && attrs != r#"version="1.0""# && attrs != "version='1.0'" {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "unexpected or invalid attributes on <plist> in entitlements plist: `{attrs}`"
+                )));
+            }
+        } else if !attrs.is_empty() {
             return Err(SandboxError::InvalidPolicy(format!(
                 "unexpected attributes on <{tag_name}> in entitlements plist"
             )));
@@ -758,7 +800,13 @@ impl<'a> PlistXmlParser<'a> {
                 "unterminated closing tag </{expected}> in entitlements plist"
             )));
         };
-        let actual = rem[2..end].trim();
+        let raw_actual = &rem[2..end];
+        if raw_actual.starts_with(char::is_whitespace) {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "malformed closing tag </{raw_actual}> with leading whitespace in entitlements plist"
+            )));
+        }
+        let actual = raw_actual.trim_end();
         if actual != expected {
             return Err(SandboxError::InvalidPolicy(format!(
                 "mismatched closing tag: expected </{expected}>, found </{actual}>"
@@ -1000,9 +1048,10 @@ enum SExpr {
 ///   `(let ...)`, `(lambda ...)`, `(eval ...)`, `(apply ...)`, `(load ...)`, `(with-filter ...)`,
 ///   and bare atoms/strings).
 /// - `(deny default)` MUST appear unconditionally before any `(allow ...)` directive.
-/// - All 8 mandatory denies (`default`, `network*`, `file-write*`, `ipc-posix-shm*`,
-///   `mach-lookup`, `sysctl-write`, `process-fork`, `process-exec*`) MUST be unconditional
-///   two-element forms with zero filter predicates.
+/// - Every `(deny ...)` form MUST be a strictly unconditional two-element `(deny <operation>)`
+///   directive (preventing `TinyScheme` call-by-value side-effect smuggling in filter positions),
+///   and all 8 mandatory denies (`default`, `network*`, `file-write*`, `ipc-posix-shm*`,
+///   `mach-lookup`, `sysctl-write`, `process-fork`, `process-exec*`) MUST be present.
 /// - Every `(allow ...)` form MUST name a single allowlisted helper operation with strictly
 ///   allowlisted filter expressions (`file-read*`, `file-read-data`, `file-map-executable`,
 ///   `file-read-metadata`, `sysctl-read`, `signal (target self)`, `process-info* (target self)`,
@@ -1117,9 +1166,10 @@ fn is_version_1(expr: &SExpr) -> bool {
 }
 
 fn audit_sbpl_deny_form(items: &[SExpr], denies: &mut RequiredDenies) -> Result<(), SandboxError> {
-    if items.len() < 2 {
+    if items.len() != 2 {
         return Err(SandboxError::InvalidPolicy(
-            "Seatbelt `(deny ...)` form must specify an operation".to_owned(),
+            "Seatbelt `(deny ...)` forms must be strictly unconditional two-element `(deny <operation>)` directives"
+                .to_owned(),
         ));
     }
     let SExpr::Atom(action) = &items[1] else {
@@ -1128,23 +1178,16 @@ fn audit_sbpl_deny_form(items: &[SExpr], denies: &mut RequiredDenies) -> Result<
         ));
     };
 
-    if items.len() == 2 {
-        match action.as_str() {
-            "default" => denies.default = true,
-            "network*" => denies.network = true,
-            "file-write*" => denies.file_write = true,
-            "process-fork" => denies.process_fork = true,
-            "ipc-posix-shm*" => denies.ipc_shm = true,
-            "mach-lookup" => denies.mach_lookup = true,
-            "sysctl-write" => denies.sysctl_write = true,
-            "process-exec*" => denies.process_exec = true,
-            _ => {}
-        }
-    } else if action == "default" {
-        return Err(SandboxError::InvalidPolicy(
-            "Seatbelt `(deny default)` must be unconditional with zero filter expressions"
-                .to_owned(),
-        ));
+    match action.as_str() {
+        "default" => denies.default = true,
+        "network*" => denies.network = true,
+        "file-write*" => denies.file_write = true,
+        "process-fork" => denies.process_fork = true,
+        "ipc-posix-shm*" => denies.ipc_shm = true,
+        "mach-lookup" => denies.mach_lookup = true,
+        "sysctl-write" => denies.sysctl_write = true,
+        "process-exec*" => denies.process_exec = true,
+        _ => {}
     }
 
     Ok(())
@@ -1306,15 +1349,32 @@ fn check_forbidden_pasteboard_ref(expr: &SExpr) -> Result<(), SandboxError> {
     }
 }
 
+const fn is_sbpl_ascii_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
+}
+
+fn push_sbpl_expr(stack: &mut [Vec<SExpr>], top_level: &mut Vec<SExpr>, expr: SExpr) {
+    if let Some(parent) = stack.last_mut() {
+        parent.push(expr);
+    } else {
+        top_level.push(expr);
+    }
+}
+
 fn parse_sbpl_forms(input: &str) -> Result<Vec<SExpr>, SandboxError> {
     let mut stack: Vec<Vec<SExpr>> = Vec::new();
     let mut top_level = Vec::new();
     let mut chars = input.chars().peekable();
 
     while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
+        if is_sbpl_ascii_whitespace(ch) {
             let _ = chars.next();
             continue;
+        }
+        if ch.is_whitespace() {
+            return Err(SandboxError::InvalidPolicy(
+                "Seatbelt profile must not contain non-ASCII or vertical whitespace".to_owned(),
+            ));
         }
         if ch == ';' {
             for c in chars.by_ref() {
@@ -1341,61 +1401,49 @@ fn parse_sbpl_forms(input: &str) -> Result<Vec<SExpr>, SandboxError> {
                     "unbalanced closing parenthesis `)` in Seatbelt profile".to_owned(),
                 ));
             };
-            let expr = SExpr::List(completed);
-            if let Some(parent) = stack.last_mut() {
-                parent.push(expr);
-            } else {
-                top_level.push(expr);
-            }
+            push_sbpl_expr(&mut stack, &mut top_level, SExpr::List(completed));
             continue;
         }
         if ch == '"' {
             let _ = chars.next();
             let mut literal = String::new();
             let mut closed = false;
-            while let Some(c) = chars.next() {
+            for c in chars.by_ref() {
                 if c == '\\' {
-                    let Some(escaped) = chars.next() else {
-                        return Err(SandboxError::InvalidPolicy(
-                            "unterminated escape sequence in Seatbelt string literal".to_owned(),
-                        ));
-                    };
-                    literal.push(escaped);
-                } else if c == '"' {
+                    return Err(SandboxError::InvalidPolicy(
+                        "Seatbelt string literals must not contain backslash escape sequences"
+                            .to_owned(),
+                    ));
+                }
+                if c == '"' {
                     closed = true;
                     break;
-                } else {
-                    literal.push(c);
                 }
+                literal.push(c);
             }
             if !closed {
                 return Err(SandboxError::InvalidPolicy(
                     "unterminated string literal in Seatbelt profile".to_owned(),
                 ));
             }
-            let expr = SExpr::Str(literal);
-            if let Some(parent) = stack.last_mut() {
-                parent.push(expr);
-            } else {
-                top_level.push(expr);
-            }
+            push_sbpl_expr(&mut stack, &mut top_level, SExpr::Str(literal));
             continue;
         }
 
         let mut atom = String::new();
         while let Some(&c) = chars.peek() {
-            if c.is_whitespace() || matches!(c, '(' | ')' | ';' | '"') {
+            if is_sbpl_ascii_whitespace(c) || matches!(c, '(' | ')' | ';' | '"') {
                 break;
+            }
+            if c.is_whitespace() {
+                return Err(SandboxError::InvalidPolicy(
+                    "Seatbelt profile must not contain non-ASCII or vertical whitespace".to_owned(),
+                ));
             }
             atom.push(c);
             let _ = chars.next();
         }
-        let expr = SExpr::Atom(atom);
-        if let Some(parent) = stack.last_mut() {
-            parent.push(expr);
-        } else {
-            top_level.push(expr);
-        }
+        push_sbpl_expr(&mut stack, &mut top_level, SExpr::Atom(atom));
     }
 
     if !stack.is_empty() {
@@ -1414,6 +1462,7 @@ unsafe extern "C" {
         pid: libc::pid_t,
         operation: *const libc::c_char,
         filter_type: libc::c_int,
+        ...
     ) -> libc::c_int;
 }
 
@@ -1422,9 +1471,10 @@ unsafe extern "C" {
 fn kernel_process_is_sandboxed() -> bool {
     // SAFETY: `libc::getpid` is always safe to call and returns the current process PID.
     let pid = unsafe { libc::getpid() };
-    // SAFETY: Passing a NULL operation and filter_type `0` (`SANDBOX_FILTER_NONE`) queries
-    // kernel sandbox status for `pid` without dereferencing any pointer argument.
-    // `sandbox_check` returns >0 when sandboxed, 0 when unsandboxed, and -1 on error (fail closed).
+    // SAFETY: Passing a NULL operation and filter_type `0` (`SANDBOX_FILTER_NONE`) with zero
+    // variadic arguments queries kernel sandbox status for `pid` without dereferencing any
+    // pointer argument. `sandbox_check` returns >0 when sandboxed, 0 when unsandboxed, and
+    // -1 on error (fail closed).
     let rc = unsafe { sandbox_check(pid, core::ptr::null(), 0) };
     rc > 0
 }
@@ -1479,31 +1529,37 @@ pub enum MacOsSandboxMode {
 pub struct MacOsAppSandboxExecutor {
     mode: MacOsSandboxMode,
     shared_memory_bytes: usize,
-    verify_helper_codesign: bool,
+    verify_helper_codesign: Option<bool>,
 }
 
 impl MacOsAppSandboxExecutor {
     /// Creates an executor using [`MacOsSandboxMode::Auto`] and default shared-memory sizing.
+    ///
+    /// Pre-spawn `codesign` entitlement verification defaults to `true` whenever the
+    /// effective mode resolves to [`MacOsSandboxMode::AppSandboxInherit`] (including via
+    /// [`MacOsSandboxMode::Auto`] inside an active App Sandbox container) and `false` for
+    /// [`MacOsSandboxMode::SeatbeltProfile`], unless explicitly overridden via
+    /// [`Self::with_verify_helper_codesign`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
             mode: MacOsSandboxMode::Auto,
             shared_memory_bytes: DEFAULT_WORKER_SHM_BYTES,
-            verify_helper_codesign: false,
+            verify_helper_codesign: None,
         }
     }
 
     /// Creates an executor configured with an explicit [`MacOsSandboxMode`].
     ///
-    /// When constructed with [`MacOsSandboxMode::AppSandboxInherit`], `verify_helper_codesign`
-    /// defaults to `true` (fail-closed) unless explicitly overridden via
-    /// [`Self::with_verify_helper_codesign`].
+    /// When the effective mode resolves to [`MacOsSandboxMode::AppSandboxInherit`],
+    /// pre-spawn `codesign` entitlement verification defaults to `true` (fail-closed)
+    /// unless explicitly overridden via [`Self::with_verify_helper_codesign`].
     #[must_use]
     pub const fn with_mode(mode: MacOsSandboxMode) -> Self {
         Self {
             mode,
             shared_memory_bytes: DEFAULT_WORKER_SHM_BYTES,
-            verify_helper_codesign: matches!(mode, MacOsSandboxMode::AppSandboxInherit),
+            verify_helper_codesign: None,
         }
     }
 
@@ -1514,10 +1570,11 @@ impl MacOsAppSandboxExecutor {
         self
     }
 
-    /// Enables or disables pre-spawn `codesign -d --entitlements :-` verification of helper binaries.
+    /// Explicitly enables or disables pre-spawn `codesign -d --entitlements :-` verification
+    /// of helper binaries, overriding the effective-mode default.
     #[must_use]
     pub const fn with_verify_helper_codesign(mut self, verify: bool) -> Self {
-        self.verify_helper_codesign = verify;
+        self.verify_helper_codesign = Some(verify);
         self
     }
 
@@ -1527,10 +1584,21 @@ impl MacOsAppSandboxExecutor {
         self.mode
     }
 
-    /// Returns whether pre-spawn `codesign` entitlement auditing is enabled.
+    /// Returns whether pre-spawn `codesign` entitlement auditing is enabled for the
+    /// currently resolved effective sandbox mode.
     #[must_use]
-    pub const fn verify_helper_codesign(&self) -> bool {
-        self.verify_helper_codesign
+    pub fn verify_helper_codesign(&self) -> bool {
+        self.effective_verify_helper_codesign(self.resolve_effective_mode())
+    }
+
+    /// Returns whether pre-spawn `codesign` entitlement auditing is enabled for a given
+    /// resolved [`MacOsSandboxMode`].
+    #[must_use]
+    pub const fn effective_verify_helper_codesign(&self, effective_mode: MacOsSandboxMode) -> bool {
+        match self.verify_helper_codesign {
+            Some(explicit) => explicit,
+            None => matches!(effective_mode, MacOsSandboxMode::AppSandboxInherit),
+        }
     }
 
     /// Resolves [`MacOsSandboxMode::Auto`] based on verified macOS App Sandbox confinement
@@ -1613,7 +1681,7 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
 
         #[cfg(target_os = "macos")]
         {
-            if self.verify_helper_codesign {
+            if self.effective_verify_helper_codesign(effective_mode) {
                 verify_binary_entitlements_via_codesign(&spec.program, EntitlementsRole::Helper)?;
             }
 
