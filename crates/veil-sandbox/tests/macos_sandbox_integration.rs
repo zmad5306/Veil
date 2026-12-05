@@ -25,10 +25,10 @@ use veil_sandbox::macos::{
     MacOsAppSandboxExecutor, MacOsSandboxMode, P256_UNCOMPRESSED_POINT_PREFIX,
     P256_UNCOMPRESSED_PUBLIC_KEY_LEN, SECURE_ENCLAVE_KEY_ALGORITHM, SOFTWARE_MOCK_KEY_ALGORITHM,
     SeatbeltProfileBuilder, SecureEnclaveAttestationPayload, SecureEnclaveKeyConfig,
-    audit_entitlements_xml, build_attestation_reference, parse_entitlements_plist,
-    probe_hardware_secure_enclave, validate_attestation_reference, validate_entitlements,
-    validate_p256_uncompressed_public_key, validate_sbpl_path, validate_seatbelt_profile,
-    verify_binary_entitlements_via_codesign,
+    audit_entitlements_xml, build_attestation_reference, is_inside_app_sandbox,
+    parse_entitlements_plist, probe_hardware_secure_enclave, validate_attestation_reference,
+    validate_entitlements, validate_p256_uncompressed_public_key, validate_sbpl_path,
+    validate_seatbelt_profile, verify_binary_entitlements_via_codesign,
 };
 use veil_sandbox::{
     HardwareAttestationReport, HardwareIsolationPosture, HardwareKeyProvider, SandboxError,
@@ -251,6 +251,50 @@ fn entitlements_parser_handles_codesign_preamble_and_rejects_malformed_xml() {
             "trailing garbage",
             r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>JUNK"#,
         ),
+        (
+            "space-padded key",
+            r#"<plist version="1.0"><dict><key> com.apple.security.app-sandbox </key><true/></dict></plist>"#,
+        ),
+        (
+            "newline-padded key",
+            "<plist version=\"1.0\"><dict><key>\n  com.apple.security.app-sandbox\n</key><true/></dict></plist>",
+        ),
+        (
+            "child element inside key",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox<x/>.evil</key><true/></dict></plist>"#,
+        ),
+        (
+            "comment inside key",
+            r#"<plist version="1.0"><dict><key>com.apple.<!-- x -->security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "space between slash and gt on true",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/ ></dict></plist>"#,
+        ),
+        (
+            "whitespace inside true element",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true>   </true></dict></plist>"#,
+        ),
+        (
+            "whitespace inside false element",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><false>   </false></dict></plist>"#,
+        ),
+        (
+            "malformed plist tag without whitespace before attr",
+            "<plist!garbage><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "xml markup in preamble",
+            "<evil>ignored</evil>\n<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "attribute on dict",
+            r#"<plist version="1.0"><dict evil="1"><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "attribute on true",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true evil="1"/></dict></plist>"#,
+        ),
     ];
 
     for (label, bad_xml) in malformed_cases {
@@ -391,6 +435,178 @@ fn verify_macos_entitlements_script_passes_valid_and_rejects_forbidden_fixtures(
         !out.status.success(),
         "desktop with user-selected filesystem entitlement MUST be rejected"
     );
+
+    // 5. Strict XML parity fixtures (whitespace-padded <key>, child elements, comments in <key>,
+    //    DTD entity expansion, preamble XML markup, unexpected attributes, whitespace in <true>)
+    //    MUST all be rejected by verify-macos-entitlements.sh.
+    let xml_attack_fixtures = [
+        (
+            "space-padded-key.plist",
+            "helper",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key> com.apple.security.app-sandbox </key><true/>
+  <key> com.apple.security.inherit </key><true/>
+</dict></plist>"#,
+        ),
+        (
+            "child-in-key.plist",
+            "helper",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox<x/>.evil</key><true/>
+  <key>com.apple.security.inherit</key><true/>
+</dict></plist>"#,
+        ),
+        (
+            "comment-in-key.plist",
+            "desktop",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.<!-- x -->security.app-sandbox</key><true/>
+</dict></plist>"#,
+        ),
+        (
+            "dtd-entity.plist",
+            "desktop",
+            r#"<!DOCTYPE plist [<!ENTITY sb "com.apple.security.app-sandbox">]>
+<plist version="1.0"><dict><key>&sb;</key><true/></dict></plist>"#,
+        ),
+        (
+            "preamble-xml.plist",
+            "desktop",
+            "<evil>ignored</evil>\n<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>",
+        ),
+        (
+            "attr-on-true.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true foo="bar"/></dict></plist>"#,
+        ),
+        (
+            "attr-on-dict.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict foo="bar"><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+        ),
+        (
+            "whitespace-in-true.plist",
+            "desktop",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true>   </true></dict></plist>"#,
+        ),
+    ];
+
+    for (filename, role, content) in xml_attack_fixtures {
+        let path = temp_dir.path().join(filename);
+        std::fs::write(&path, content).expect("write xml attack fixture");
+        let out = Command::new("bash")
+            .args([
+                script.to_str().expect("utf8 script"),
+                "--codesign-output",
+                path.to_str().expect("utf8 path"),
+                "--role",
+                role,
+            ])
+            .output()
+            .expect("run xml attack fixture");
+        assert!(
+            !out.status.success(),
+            "verify-macos-entitlements.sh MUST reject XML attack fixture `{filename}`"
+        );
+    }
+
+    // 6. Seatbelt profile auditor in verify-macos-entitlements.sh MUST reject every SBPL bypass.
+    let sbpl_attack_fixtures = [
+        (
+            "commented-denies.sb",
+            "; (version 1)\n; (deny default)\n; (deny network*)\n; (deny file-write*)\n; (deny ipc-posix-shm*)\n; (deny mach-lookup)\n; (deny sysctl-write)\n; (deny process-fork)\n; (deny process-exec*)\n",
+        ),
+        (
+            "multiline-allow-network.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow\n  network*)\n"),
+        ),
+        (
+            "spaced-allow-network.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n( allow network* )\n"),
+        ),
+        (
+            "pasteboard-lookup.sb",
+            &format!(
+                "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow mach-lookup (global-name \"com.apple.pasteboard.1\"))\n"
+            ),
+        ),
+        (
+            "multi-op-network.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* network*)\n"),
+        ),
+        (
+            "allow-process-wildcard.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process*)\n"),
+        ),
+        (
+            "allow-mach-wildcard.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow mach*)\n"),
+        ),
+        (
+            "allow-file-wildcard.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file*)\n"),
+        ),
+        (
+            "import-bsd.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(import \"bsd.sb\")\n"),
+        ),
+        (
+            "define-alias.sb",
+            &format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(define a allow)\n(a network*)\n"),
+        ),
+        (
+            "process-exec-or-subpath.sb",
+            &format!(
+                "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-exec (literal \"/bin/cat\") (subpath \"/\"))\n"
+            ),
+        ),
+        (
+            "filtered-denies.sb",
+            "(version 1)\n(deny default (literal \"/none\"))\n(deny network* (remote ip \"127.0.0.1:1\"))\n(deny file-write* (literal \"/none\"))\n(deny ipc-posix-shm* (ipc-posix-name \"none\"))\n(deny mach-lookup (global-name \"none\"))\n(deny sysctl-write (sysctl-name \"none\"))\n(deny process-fork)\n(deny process-exec* (literal \"/none\"))\n",
+        ),
+    ];
+
+    for (filename, content) in sbpl_attack_fixtures {
+        let path = temp_dir.path().join(filename);
+        std::fs::write(&path, content).expect("write sbpl attack fixture");
+        let out = Command::new("bash")
+            .args([
+                script.to_str().expect("utf8 script"),
+                "--seatbelt-profile",
+                path.to_str().expect("utf8 path"),
+            ])
+            .output()
+            .expect("run sbpl attack fixture");
+        assert!(
+            !out.status.success(),
+            "verify-macos-entitlements.sh MUST reject SBPL attack fixture `{filename}`"
+        );
+    }
+
+    // 7. Script MUST fail closed (no weak bash fallback) when python3 is unavailable in PATH.
+    let empty_bin = temp_dir.path().join("no-python-bin");
+    std::fs::create_dir(&empty_bin).expect("create empty bin dir");
+    let out = Command::new("/bin/bash")
+        .env("PATH", &empty_bin)
+        .arg(&script)
+        .arg("--codesign-output")
+        .arg(&valid_desktop)
+        .arg("--role")
+        .arg("desktop")
+        .output()
+        .expect("run script without python3");
+    assert!(
+        !out.status.success(),
+        "verify-macos-entitlements.sh MUST fail closed when python3 is unavailable"
+    );
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_str.contains("python3"),
+        "expected actionable python3 error message, got: {stderr_str}"
+    );
 }
 
 #[test]
@@ -405,12 +621,20 @@ fn seatbelt_profile_builder_and_validator_block_injection_and_tampering() {
         &policy,
     )
     .expect("valid POSIX paths must generate hardened Seatbelt profile");
-    assert!(generated.contains("(literal \"/usr/libexec/veil-helper\")"));
-    assert!(generated.contains("(subpath \"/opt/veil/fonts\")"));
+    assert!(generated.contains("(allow file-read* (literal \"/usr/libexec/veil-helper\"))"));
+    assert!(
+        generated.contains("(allow file-map-executable (literal \"/usr/libexec/veil-helper\"))")
+    );
+    assert!(generated.contains("(allow process-exec (literal \"/usr/libexec/veil-helper\"))"));
+    assert!(generated.contains("(allow file-read* (subpath \"/opt/veil/fonts\"))"));
     validate_seatbelt_profile(&generated).expect("generated profile must validate");
 
-    // SBPL injection payloads MUST fail closed.
+    // SBPL injection, root, trailing-slash, and traversal payloads MUST fail closed.
     let injection_paths = [
+        "/",
+        "/opt/veil/",
+        "/opt/./veil",
+        "/opt//veil",
         "/opt/veil/\")(allow network*)(\"",
         "/opt/veil/bad\\path",
         "/opt/veil/bad(paren)",
@@ -450,7 +674,13 @@ fn seatbelt_profile_builder_and_validator_block_injection_and_tampering() {
         );
     }
 
-    // Tampered profiles allowing forbidden operations MUST fail closed.
+    // Tampered profiles allowing forbidden operations, wildcards, imports, aliases, filtered
+    // denies, multi-filter OR smuggling, or excessive nesting MUST fail closed.
+    let deeply_nested = format!(
+        "{DEFAULT_HELPER_SEATBELT_PROFILE}\n{}{}",
+        "(".repeat(40),
+        ")".repeat(40)
+    );
     let tampered_profiles = [
         format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow network*)"),
         format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-write* (subpath \"/tmp\"))"),
@@ -461,9 +691,41 @@ fn seatbelt_profile_builder_and_validator_block_injection_and_tampering() {
             "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow mach-lookup (global-name \"com.apple.pasteboard.1\"))"
         ),
         format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-exec)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-exec-interpreter)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow mach*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow mach-per-user-lookup)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow ipc*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow ipc-posix*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow sysctl*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow system*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow system-socket)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow iokit*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-clone)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-link)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-ioctl)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-mount)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-chroot)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* (subpath \"/\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-read* file-map-executable (subpath \"/usr/lib\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-exec (literal \"/bin/cat\") (subpath \"/\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-exec (literal \"/bin/cat\") (regex \".*\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow signal)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow signal (target others))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-info*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(import \"bsd.sb\")"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(define myallow allow)\n(myallow network*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(eval '(allow network*))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(with-filter (subpath \"/usr/lib\") (allow file-read*))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\nbare-atom"),
+        deeply_nested,
         format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(unbalanced"),
         format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\0"),
         "(deny default)\n(deny network*)".to_owned(),
+        "(version 1)\n(allow sysctl-read)\n(deny default)\n(deny network*)\n(deny file-write*)\n(deny ipc-posix-shm*)\n(deny mach-lookup)\n(deny sysctl-write)\n(deny process-fork)\n(deny process-exec*)\n".to_owned(),
+        "(version 1)\n(deny default (literal \"/none\"))\n(deny network* (remote ip \"127.0.0.1:1\"))\n(deny file-write* (literal \"/none\"))\n(deny ipc-posix-shm* (ipc-posix-name \"none\"))\n(deny mach-lookup (global-name \"none\"))\n(deny sysctl-write (sysctl-name \"none\"))\n(deny process-fork)\n(deny process-exec* (literal \"/none\"))\n".to_owned(),
     ];
     for tampered in tampered_profiles {
         assert!(
@@ -471,7 +733,7 @@ fn seatbelt_profile_builder_and_validator_block_injection_and_tampering() {
                 validate_seatbelt_profile(&tampered),
                 Err(SandboxError::InvalidPolicy(_))
             ),
-            "tampered Seatbelt profile must be rejected"
+            "tampered Seatbelt profile must be rejected: {tampered}"
         );
     }
 }
@@ -490,10 +752,23 @@ fn macos_app_sandbox_executor_enforces_hardened_policy_cross_platform() {
             .resolve_effective_mode(),
         MacOsSandboxMode::SeatbeltProfile
     );
+    assert!(
+        !MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::SeatbeltProfile)
+            .verify_helper_codesign()
+    );
+    let inherit_exec = MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::AppSandboxInherit);
     assert_eq!(
-        MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::AppSandboxInherit)
-            .resolve_effective_mode(),
+        inherit_exec.resolve_effective_mode(),
         MacOsSandboxMode::AppSandboxInherit
+    );
+    assert!(
+        inherit_exec.verify_helper_codesign(),
+        "AppSandboxInherit mode MUST enable verify_helper_codesign by default"
+    );
+    assert!(!is_inside_app_sandbox());
+    assert_eq!(
+        executor.resolve_effective_mode(),
+        MacOsSandboxMode::SeatbeltProfile
     );
     let caps = executor.capabilities();
     assert!(caps.network_isolation);
@@ -509,6 +784,16 @@ fn macos_app_sandbox_executor_enforces_hardened_policy_cross_platform() {
 
     let registry = PurgeRegistry::new();
     let valid_spec = SandboxSpawnSpec::new("/bin/cat", "macos-policy-check");
+
+    // AppSandboxInherit MUST fail closed outside an active App Sandbox container on every OS.
+    assert!(matches!(
+        inherit_exec.spawn(
+            valid_spec.clone(),
+            &SandboxPolicy::hardened_default(),
+            &registry
+        ),
+        Err(SandboxError::SpawnFailed(_))
+    ));
 
     // Network enabled MUST fail closed on every OS.
     let mut bad_net = SandboxPolicy::hardened_default();
@@ -559,7 +844,40 @@ fn macos_app_sandbox_executor_enforces_hardened_policy_cross_platform() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn macos_seatbelt_sandbox_exec_diagnostic_smoke() {
+    use std::process::Command;
+
+    let policy = SandboxPolicy::hardened_default();
+    let spec = SandboxSpawnSpec::new("/bin/echo", "macos-seatbelt-echo-smoke")
+        .with_args(["veil-seatbelt-ok"]);
+    let profile = SeatbeltProfileBuilder::build_for_spec(&spec, &policy)
+        .expect("build Seatbelt profile for /bin/echo");
+
+    let output = Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(&profile)
+        .arg("/bin/echo")
+        .arg("veil-seatbelt-ok")
+        .output()
+        .expect("invoke /usr/bin/sandbox-exec diagnostic smoke test");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "sandbox-exec diagnostic smoke failed (status={}): stderr={stderr}\nstdout={stdout}\nprofile:\n{profile}",
+        output.status
+    );
+    assert!(
+        stdout.contains("veil-seatbelt-ok"),
+        "expected stdout marker `veil-seatbelt-ok`, got stdout={stdout:?}, stderr={stderr:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn macos_seatbelt_executor_spawns_isolated_child_with_memory_pipe_and_denies_writes() {
+    use std::process::Command;
     use veil_sandbox::IpcFrame;
 
     let registry = PurgeRegistry::new();
@@ -598,17 +916,43 @@ fn macos_seatbelt_executor_spawns_isolated_child_with_memory_pipe_and_denies_wri
     assert!(exit.reaped);
     assert!(shm.with_lock(|region| region.is_all_zero()));
 
-    // 2. Seatbelt `(deny file-write*)` MUST block filesystem writes from the child.
+    // 2. Seatbelt `(deny file-write*)` MUST block filesystem writes AFTER proving `/bin/sh`
+    //    actually started and ran inside the compiled Seatbelt profile.
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let forbidden_target = temp_dir.path().join("seatbelt_denied_write.txt");
     let target_str = forbidden_target.to_str().expect("utf8 path");
-    let write_spec = SandboxSpawnSpec::new("/bin/sh", "macos-seatbelt-write-deny")
-        .with_args(["-c", &format!("echo leaked > '{target_str}'")]);
+    let sh_script = format!("printf 'veil-seatbelt-sh-started\\n'; echo leaked > '{target_str}'");
+    let write_spec =
+        SandboxSpawnSpec::new("/bin/sh", "macos-seatbelt-write-deny").with_args(["-c", &sh_script]);
+
+    let write_profile = SeatbeltProfileBuilder::build_for_spec(&write_spec, &policy)
+        .expect("build Seatbelt profile for /bin/sh");
+    let diag = Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(&write_profile)
+        .arg("/bin/sh")
+        .args(["-c", &sh_script])
+        .output()
+        .expect("run /bin/sh under sandbox-exec for write-denial verification");
+    let diag_stdout = String::from_utf8_lossy(&diag.stdout);
+    let diag_stderr = String::from_utf8_lossy(&diag.stderr);
+    assert!(
+        diag_stdout.contains("veil-seatbelt-sh-started"),
+        "/bin/sh MUST actually execute inside Seatbelt before testing write denial; stdout={diag_stdout:?}, stderr={diag_stderr:?}"
+    );
+    assert!(
+        !diag.status.success(),
+        "file write redirection inside Seatbelt MUST fail with non-zero exit status"
+    );
+    assert!(
+        !forbidden_target.exists(),
+        "Seatbelt (deny file-write*) MUST prevent child from creating files"
+    );
+
+    // Also exercise the full MacOsAppSandboxExecutor spawn + deterministic reap path.
     let mut write_proc = executor
         .spawn(write_spec, &policy, &registry)
-        .expect("spawn /bin/sh write-denial test under Seatbelt");
-
-    // Wait briefly for `/bin/sh` to fail on write and exit, then reap deterministically.
+        .expect("spawn /bin/sh write-denial test under Seatbelt executor");
     std::thread::sleep(std::time::Duration::from_millis(200));
     let status = write_proc
         .terminate_and_reap()
@@ -616,7 +960,7 @@ fn macos_seatbelt_executor_spawns_isolated_child_with_memory_pipe_and_denies_wri
     assert!(status.reaped);
     assert!(
         !forbidden_target.exists(),
-        "Seatbelt (deny file-write*) MUST prevent child from creating files"
+        "Seatbelt (deny file-write*) MUST prevent executor child from creating files"
     );
 }
 
@@ -817,6 +1161,49 @@ fn software_mock_provider_honestly_reports_software_only_and_runs_full_crypto_li
             .expect("tampered device_id must fail exchange verification")
     );
 
+    // Substituted signer public key MUST be rejected.
+    let mut substituted_signer = exchange.clone();
+    substituted_signer.signer_public_key = key_b.public_key_bytes.clone();
+    assert!(
+        !provider
+            .verify_ephemeral_x25519_exchange(&substituted_signer)
+            .expect("substituted signer_public_key must fail verification")
+    );
+
+    // Curve25519 low-order points MUST be rejected in both authenticate and verify.
+    let mut high_bit_zero = [0u8; 32];
+    high_bit_zero[31] = 0x80;
+    let mut low_order_one = [0u8; 32];
+    low_order_one[0] = 1;
+    for low_point in [[0u8; 32], high_bit_zero, low_order_one] {
+        assert!(matches!(
+            provider.authenticate_ephemeral_x25519_exchange(
+                "device-key-a",
+                "device-macos-01",
+                veil_crypto::X25519PublicKey::from_bytes(low_point),
+                b"fresh-nonce-16-bytes-minimum",
+            ),
+            Err(SandboxError::HardwareKeyOperationFailed(_))
+        ));
+        let mut forged_low = exchange.clone();
+        forged_low.ephemeral_x25519_public_key =
+            veil_crypto::X25519PublicKey::from_bytes(low_point);
+        assert!(matches!(
+            provider.verify_ephemeral_x25519_exchange(&forged_low),
+            Err(SandboxError::HardwareKeyOperationFailed(_))
+        ));
+    }
+
+    // Invalid tag_prefix configurations MUST fail closed.
+    for bad_prefix in ["", "  ", " io.veil.", "io.veil.\0bad", &"a".repeat(65)] {
+        let mut cfg = SecureEnclaveKeyConfig::ephemeral_default();
+        cfg.tag_prefix = bad_prefix.to_owned();
+        assert!(matches!(
+            provider.generate_key_with_config("bad-prefix-key", &cfg),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+    }
+
     // Key deletion removes the key cleanly.
     provider
         .delete_key("device-key-b")
@@ -895,10 +1282,55 @@ fn abac_attestation_payload_matches_veil_server_wire_contract_and_prevents_escal
     assert!(!degraded.hardware_backed);
     assert!(!degraded.verified);
 
-    // 4. Oversized or control-character attestation references MUST be rejected.
+    // 3b. Fail-closed no-escalation: wrong platform or wrong algorithm MUST degrade to software_only!
+    let wrong_platform = HardwareAttestationReport {
+        posture: HardwareIsolationPosture::AppleSecureEnclave,
+        verified: true,
+        platform: "linux".to_owned(),
+        key_algorithm: SECURE_ENCLAVE_KEY_ALGORITHM.to_owned(),
+        details: "spoofed non-macos report".to_owned(),
+    };
+    let degraded_platform = SecureEnclaveAttestationPayload::from_report(&wrong_platform, None)
+        .expect("non-macos report degrades cleanly");
+    assert_eq!(
+        degraded_platform.hardware_isolation_posture,
+        HardwareIsolationPosture::SoftwareOnly
+    );
+    assert!(!degraded_platform.hardware_backed);
+    assert!(!degraded_platform.verified);
+
+    let wrong_algorithm = HardwareAttestationReport {
+        posture: HardwareIsolationPosture::AppleSecureEnclave,
+        verified: true,
+        platform: "macos".to_owned(),
+        key_algorithm: SOFTWARE_MOCK_KEY_ALGORITHM.to_owned(),
+        details: "spoofed mock algorithm report".to_owned(),
+    };
+    let degraded_alg = SecureEnclaveAttestationPayload::from_report(&wrong_algorithm, None)
+        .expect("wrong-algorithm report degrades cleanly");
+    assert_eq!(
+        degraded_alg.hardware_isolation_posture,
+        HardwareIsolationPosture::SoftwareOnly
+    );
+    assert!(!degraded_alg.hardware_backed);
+    assert!(!degraded_alg.verified);
+
+    // 4. Oversized (including multi-byte UTF-8 > 64 bytes), whitespace-padded, or
+    //    control-character attestation references MUST be rejected.
     let too_long = "a".repeat(65);
     assert!(matches!(
         SecureEnclaveAttestationPayload::from_report(&verified_report, Some(&too_long)),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+    let multibyte_80_bytes = "é".repeat(40);
+    assert_eq!(multibyte_80_bytes.chars().count(), 40);
+    assert_eq!(multibyte_80_bytes.len(), 80);
+    assert!(matches!(
+        validate_attestation_reference(&multibyte_80_bytes),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+    assert!(matches!(
+        validate_attestation_reference("  se-p256-padded  "),
         Err(SandboxError::InvalidPolicy(_))
     ));
     assert!(matches!(

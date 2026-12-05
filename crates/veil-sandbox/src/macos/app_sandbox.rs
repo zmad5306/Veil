@@ -37,6 +37,7 @@ const KEY_NETWORK_CLIENT: &str = "com.apple.security.network.client";
 const MAX_PLIST_NESTING_DEPTH: usize = 8;
 const MAX_ENTITLEMENTS_BYTES: usize = 256 * 1024;
 const MAX_SBPL_BYTES: usize = 256 * 1024;
+const MAX_SBPL_NESTING_DEPTH: usize = 32;
 
 const FORBIDDEN_EXACT_ENTITLEMENTS: &[&str] = &[
     "com.apple.security.files.user-selected.read-write",
@@ -67,7 +68,10 @@ const FORBIDDEN_ENTITLEMENT_PREFIXES: &[&str] = &[
 pub enum EntitlementsRole {
     /// Main `veil-desktop` application bundle (`app-sandbox` + outbound `network.client` only).
     Desktop,
-    /// Isolated helper/editor child binary (`app-sandbox` + `inherit` ONLY; zero network/FS).
+    /// Isolated helper/editor child binary (`app-sandbox` + `inherit` ONLY; declares zero
+    /// additional network/FS entitlements — note that under macOS App Sandbox `inherit` inherits
+    /// the parent container's entitlements, so strict zero-network isolation uses a standalone XPC
+    /// Service without `inherit`/`network.client` or Seatbelt `veil-helper.sb`).
     Helper,
 }
 
@@ -339,6 +343,7 @@ pub fn verify_binary_entitlements_via_codesign(
             .arg("-d")
             .arg("--entitlements")
             .arg(":-")
+            .arg("--")
             .arg(binary_path)
             .output()
             .map_err(|err| {
@@ -541,10 +546,21 @@ impl<'a> PlistXmlParser<'a> {
                 ));
             }
             let raw_key = self.parse_text_until_close("key")?;
-            let key = decode_xml_entities(raw_key.trim())?;
+            let key = decode_xml_entities(raw_key)?;
             if key.is_empty() {
                 return Err(SandboxError::InvalidPolicy(
                     "entitlements plist contains empty <key>".to_owned(),
+                ));
+            }
+            if key != key.trim() {
+                return Err(SandboxError::InvalidPolicy(
+                    "entitlements plist <key> must not contain leading or trailing whitespace"
+                        .to_owned(),
+                ));
+            }
+            if key.chars().any(char::is_control) {
+                return Err(SandboxError::InvalidPolicy(
+                    "entitlements plist <key> must not contain control characters".to_owned(),
                 ));
             }
             if map.contains_key(&key) {
@@ -593,9 +609,9 @@ impl<'a> PlistXmlParser<'a> {
             "true" => {
                 if !self_closing {
                     let body = self.parse_text_until_close("true")?;
-                    if !body.trim().is_empty() {
+                    if !body.is_empty() {
                         return Err(SandboxError::InvalidPolicy(
-                            "malformed <true> element with text content".to_owned(),
+                            "malformed <true> element with text or whitespace content".to_owned(),
                         ));
                     }
                 }
@@ -604,9 +620,9 @@ impl<'a> PlistXmlParser<'a> {
             "false" => {
                 if !self_closing {
                     let body = self.parse_text_until_close("false")?;
-                    if !body.trim().is_empty() {
+                    if !body.is_empty() {
                         return Err(SandboxError::InvalidPolicy(
-                            "malformed <false> element with text content".to_owned(),
+                            "malformed <false> element with text or whitespace content".to_owned(),
                         ));
                     }
                 }
@@ -691,11 +707,16 @@ impl<'a> PlistXmlParser<'a> {
             ));
         };
 
-        let inner = rem[1..end].trim();
-        let (content, self_closing) = if let Some(stripped) = inner.strip_suffix('/') {
-            (stripped.trim_end(), true)
+        let raw_inner = &rem[1..end];
+        if raw_inner.is_empty() || raw_inner.starts_with(char::is_whitespace) {
+            return Err(SandboxError::InvalidPolicy(
+                "malformed XML opening tag in entitlements plist".to_owned(),
+            ));
+        }
+        let (content, self_closing) = if let Some(stripped) = raw_inner.strip_suffix('/') {
+            (stripped, true)
         } else {
-            (inner, false)
+            (raw_inner, false)
         };
 
         let tag_name: String = content
@@ -708,7 +729,13 @@ impl<'a> PlistXmlParser<'a> {
             ));
         }
 
-        let attrs = content[tag_name.len()..].trim();
+        let rest = &content[tag_name.len()..];
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "malformed XML opening tag `<{tag_name}>` in entitlements plist"
+            )));
+        }
+        let attrs = rest.trim();
         if !attrs.is_empty() && tag_name != "plist" {
             return Err(SandboxError::InvalidPolicy(format!(
                 "unexpected attributes on <{tag_name}> in entitlements plist"
@@ -787,19 +814,22 @@ fn decode_xml_entities(input: &str) -> Result<String, SandboxError> {
 
 /// Validates a POSIX path before embedding it into a Seatbelt (SBPL) string literal.
 ///
-/// Rejects empty, relative, parent-traversing (`..`), NUL/newline/control-character, and
-/// SBPL metacharacter (`"`, `\`, `(`, `)`, `;`) paths to prevent Seatbelt profile injection.
+/// Rejects empty, relative, root (`/`), trailing-slash, current/parent-directory (`.` / `..`),
+/// NUL/newline/control-character, and SBPL metacharacter (`"`, `\`, `(`, `)`, `;`) paths to
+/// prevent Seatbelt profile injection and runtime compilation errors.
 pub fn validate_sbpl_path(path: &Path) -> Result<String, SandboxError> {
     let raw = path.to_str().ok_or_else(|| {
         SandboxError::InvalidPolicy("Seatbelt path must be valid UTF-8".to_owned())
     })?;
     validate_sbpl_posix_path_str(raw)?;
-    if path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
         return Err(SandboxError::InvalidPolicy(
-            "Seatbelt path must not contain parent directory traversal (`..`)".to_owned(),
+            "Seatbelt path must not contain `.` or `..` directory traversal segments".to_owned(),
         ));
     }
     Ok(raw.to_owned())
@@ -816,6 +846,16 @@ fn validate_sbpl_posix_path_str(raw: &str) -> Result<(), SandboxError> {
             "Seatbelt path must be an absolute POSIX path starting with `/`, got `{raw}`"
         )));
     }
+    if raw == "/" {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt path must not be the root directory `/`".to_owned(),
+        ));
+    }
+    if raw.ends_with('/') {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "Seatbelt path must not have a trailing `/`, got `{raw}`"
+        )));
+    }
     for ch in raw.chars() {
         if matches!(ch, '"' | '\\' | '(' | ')' | ';' | '\0' | '\n' | '\r') || ch.is_control() {
             return Err(SandboxError::InvalidPolicy(
@@ -823,9 +863,13 @@ fn validate_sbpl_posix_path_str(raw: &str) -> Result<(), SandboxError> {
             ));
         }
     }
-    if raw.split('/').any(|segment| segment == "..") {
+    if raw
+        .split('/')
+        .skip(1)
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
         return Err(SandboxError::InvalidPolicy(
-            "Seatbelt path must not contain parent directory traversal (`..`)".to_owned(),
+            "Seatbelt path must not contain empty, `.`, or `..` path segments".to_owned(),
         ));
     }
     Ok(())
@@ -870,6 +914,13 @@ impl SeatbeltProfileBuilder {
             if !mount_paths.contains(&validated) {
                 mount_paths.push(validated);
             }
+            #[cfg(target_os = "macos")]
+            if let Ok(canonical) = std::fs::canonicalize(mount)
+                && let Ok(canonical_str) = validate_sbpl_path(&canonical)
+                && !mount_paths.contains(&canonical_str)
+            {
+                mount_paths.push(canonical_str);
+            }
         }
 
         let profile = render_seatbelt_profile(&program_paths, &mount_paths);
@@ -907,8 +958,15 @@ fn render_seatbelt_profile(program_paths: &[String], mount_paths: &[String]) -> 
     out.push('\n');
 
     out.push_str("\n;; Strictly allowlisted executable literal(s) for initial spawn only.\n");
+    out.push_str(";; Seatbelt SBPL requires one operation per `(allow ...)` form.\n");
     for exe in program_paths {
-        out.push_str("(allow file-read* file-map-executable process-exec (literal \"");
+        out.push_str("(allow file-read* (literal \"");
+        out.push_str(exe);
+        out.push_str("\"))\n");
+        out.push_str("(allow file-map-executable (literal \"");
+        out.push_str(exe);
+        out.push_str("\"))\n");
+        out.push_str("(allow process-exec (literal \"");
         out.push_str(exe);
         out.push_str("\"))\n");
     }
@@ -932,16 +990,23 @@ enum SExpr {
     List(Vec<Self>),
 }
 
-/// Validates a macOS Seatbelt (SBPL) profile against Veil's default-deny helper policy.
+/// Validates a macOS Seatbelt (SBPL) profile against Veil's strict default-deny allowlist.
 ///
 /// Enforces:
-/// - No NUL bytes, balanced parentheses, and well-formed string literals.
-/// - First top-level form is `(version 1)`.
-/// - Explicit `(deny default)`, `(deny network*)`, `(deny file-write*)`, `(deny process-fork)`,
-///   `(deny ipc-posix-shm*)`, `(deny mach-lookup)`, `(deny sysctl-write)`, and `(deny process-exec*)`.
-/// - Zero `(allow ...)` directives granting `default`, `network*`, `file-write*`, `file*`,
-///   `process-fork`, `ipc-posix-shm*`, `sysctl-write`, `mach-lookup` (including pasteboard),
-///   or unscoped `process-exec*` / `process-exec` without a `(literal "...")` filter.
+/// - Bounded size, bounded nesting depth (`<= 32`), no NUL bytes, balanced parentheses, and
+///   well-formed string literals.
+/// - Strict top-level form allowlist: first form MUST be `(version 1)`; all remaining top-level
+///   forms MUST be `(deny ...)` or `(allow ...)` (rejecting `(import ...)`, `(define ...)`,
+///   `(let ...)`, `(lambda ...)`, `(eval ...)`, `(apply ...)`, `(load ...)`, `(with-filter ...)`,
+///   and bare atoms/strings).
+/// - `(deny default)` MUST appear unconditionally before any `(allow ...)` directive.
+/// - All 8 mandatory denies (`default`, `network*`, `file-write*`, `ipc-posix-shm*`,
+///   `mach-lookup`, `sysctl-write`, `process-fork`, `process-exec*`) MUST be unconditional
+///   two-element forms with zero filter predicates.
+/// - Every `(allow ...)` form MUST name a single allowlisted helper operation with strictly
+///   allowlisted filter expressions (`file-read*`, `file-read-data`, `file-map-executable`,
+///   `file-read-metadata`, `sysctl-read`, `signal (target self)`, `process-info* (target self)`,
+///   and `process-exec` restricted strictly to validated `(literal "/...")` paths).
 pub fn validate_seatbelt_profile(profile: &str) -> Result<(), SandboxError> {
     if profile.len() > MAX_SBPL_BYTES {
         return Err(SandboxError::InvalidPolicy(format!(
@@ -967,61 +1032,78 @@ pub fn validate_seatbelt_profile(profile: &str) -> Result<(), SandboxError> {
         ));
     }
 
-    let mut has_deny_default = false;
-    let mut has_deny_network = false;
-    let mut has_deny_file_write = false;
-    let mut has_deny_process_fork = false;
-    let mut has_deny_ipc_shm = false;
-    let mut has_deny_mach_lookup = false;
-    let mut has_deny_sysctl_write = false;
-    let mut has_deny_process_exec = false;
-
-    for form in &forms {
-        if let SExpr::List(items) = form
-            && let Some(SExpr::Atom(head)) = items.first()
-            && head == "deny"
-        {
-            for item in items.iter().skip(1) {
-                if let SExpr::Atom(action) = item {
-                    match action.as_str() {
-                        "default" => has_deny_default = true,
-                        "network*" => has_deny_network = true,
-                        "file-write*" => has_deny_file_write = true,
-                        "process-fork" => has_deny_process_fork = true,
-                        "ipc-posix-shm*" => has_deny_ipc_shm = true,
-                        "mach-lookup" => has_deny_mach_lookup = true,
-                        "sysctl-write" => has_deny_sysctl_write = true,
-                        "process-exec*" => has_deny_process_exec = true,
-                        _ => {}
-                    }
+    let mut denies = RequiredDenies::default();
+    for form in forms.iter().skip(1) {
+        let SExpr::List(items) = form else {
+            return Err(SandboxError::InvalidPolicy(
+                "Seatbelt profile top-level entries must be S-expression lists".to_owned(),
+            ));
+        };
+        let Some(SExpr::Atom(head)) = items.first() else {
+            return Err(SandboxError::InvalidPolicy(
+                "Seatbelt profile top-level form must start with an operation keyword".to_owned(),
+            ));
+        };
+        match head.as_str() {
+            "deny" => audit_sbpl_deny_form(items, &mut denies)?,
+            "allow" => {
+                if !denies.default {
+                    return Err(SandboxError::InvalidPolicy(
+                        "Seatbelt `(deny default)` must appear before any `(allow ...)` directive"
+                            .to_owned(),
+                    ));
                 }
+                audit_sbpl_allow_form(items)?;
+            }
+            other => {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "Seatbelt profile contains unallowlisted top-level form `({other} ...)`"
+                )));
             }
         }
-        audit_sbpl_expr(form)?;
+        check_forbidden_pasteboard_ref(form)?;
     }
 
-    let missing: Vec<&str> = [
-        (!has_deny_default, "(deny default)"),
-        (!has_deny_network, "(deny network*)"),
-        (!has_deny_file_write, "(deny file-write*)"),
-        (!has_deny_process_fork, "(deny process-fork)"),
-        (!has_deny_ipc_shm, "(deny ipc-posix-shm*)"),
-        (!has_deny_mach_lookup, "(deny mach-lookup)"),
-        (!has_deny_sysctl_write, "(deny sysctl-write)"),
-        (!has_deny_process_exec, "(deny process-exec*)"),
-    ]
-    .into_iter()
-    .filter_map(|(is_missing, label)| is_missing.then_some(label))
-    .collect();
+    denies.ensure_all_present()
+}
 
-    if !missing.is_empty() {
-        return Err(SandboxError::InvalidPolicy(format!(
-            "Seatbelt profile missing required deny directives: {}",
-            missing.join(", ")
-        )));
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct RequiredDenies {
+    default: bool,
+    network: bool,
+    file_write: bool,
+    process_fork: bool,
+    ipc_shm: bool,
+    mach_lookup: bool,
+    sysctl_write: bool,
+    process_exec: bool,
+}
+
+impl RequiredDenies {
+    fn ensure_all_present(&self) -> Result<(), SandboxError> {
+        let missing: Vec<&str> = [
+            (!self.default, "(deny default)"),
+            (!self.network, "(deny network*)"),
+            (!self.file_write, "(deny file-write*)"),
+            (!self.process_fork, "(deny process-fork)"),
+            (!self.ipc_shm, "(deny ipc-posix-shm*)"),
+            (!self.mach_lookup, "(deny mach-lookup)"),
+            (!self.sysctl_write, "(deny sysctl-write)"),
+            (!self.process_exec, "(deny process-exec*)"),
+        ]
+        .into_iter()
+        .filter_map(|(is_missing, label)| is_missing.then_some(label))
+        .collect();
+
+        if !missing.is_empty() {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "Seatbelt profile missing required unconditional deny directives: {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(())
     }
-
-    Ok(())
 }
 
 fn is_version_1(expr: &SExpr) -> bool {
@@ -1034,61 +1116,179 @@ fn is_version_1(expr: &SExpr) -> bool {
     )
 }
 
-fn audit_sbpl_expr(expr: &SExpr) -> Result<(), SandboxError> {
-    let SExpr::List(items) = expr else {
-        return Ok(());
+fn audit_sbpl_deny_form(items: &[SExpr], denies: &mut RequiredDenies) -> Result<(), SandboxError> {
+    if items.len() < 2 {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(deny ...)` form must specify an operation".to_owned(),
+        ));
+    }
+    let SExpr::Atom(action) = &items[1] else {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(deny ...)` operation must be an atom".to_owned(),
+        ));
     };
 
-    if let Some(SExpr::Atom(head)) = items.first()
-        && head == "allow"
-    {
-        let mut has_process_exec = false;
-        let mut has_literal_filter = false;
-        for item in items.iter().skip(1) {
-            match item {
-                SExpr::Atom(action) => {
-                    if action == "default"
-                        || action.starts_with("network")
-                        || action.starts_with("file-write")
-                        || action == "file*"
-                        || action == "process-fork"
-                        || action.starts_with("ipc-posix-shm")
-                        || action == "sysctl-write"
-                        || action == "mach-lookup"
-                        || action == "process-exec*"
-                    {
-                        return Err(SandboxError::InvalidPolicy(format!(
-                            "Seatbelt profile contains forbidden allow action `{action}`"
-                        )));
-                    }
-                    if action == "process-exec" {
-                        has_process_exec = true;
-                    }
-                }
-                SExpr::List(sub) => {
-                    if let Some(SExpr::Atom(sub_head)) = sub.first()
-                        && sub_head == "literal"
-                        && sub.len() == 2
-                        && matches!(&sub[1], SExpr::Str(path) if path.starts_with('/'))
-                    {
-                        has_literal_filter = true;
-                    }
-                    check_forbidden_pasteboard_ref(item)?;
-                }
-                SExpr::Str(_) => {}
-            }
+    if items.len() == 2 {
+        match action.as_str() {
+            "default" => denies.default = true,
+            "network*" => denies.network = true,
+            "file-write*" => denies.file_write = true,
+            "process-fork" => denies.process_fork = true,
+            "ipc-posix-shm*" => denies.ipc_shm = true,
+            "mach-lookup" => denies.mach_lookup = true,
+            "sysctl-write" => denies.sysctl_write = true,
+            "process-exec*" => denies.process_exec = true,
+            _ => {}
         }
-        if has_process_exec && !has_literal_filter {
-            return Err(SandboxError::InvalidPolicy(
-                "Seatbelt `(allow process-exec ...)` must be scoped to an explicit `(literal \"/...\")` executable path".to_owned(),
-            ));
-        }
+    } else if action == "default" {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(deny default)` must be unconditional with zero filter expressions"
+                .to_owned(),
+        ));
     }
 
-    for child in items {
-        audit_sbpl_expr(child)?;
+    Ok(())
+}
+
+fn audit_sbpl_allow_form(items: &[SExpr]) -> Result<(), SandboxError> {
+    if items.len() < 2 {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(allow ...)` form must specify a single allowlisted operation".to_owned(),
+        ));
+    }
+    let SExpr::Atom(action) = &items[1] else {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(allow ...)` operation must be an atom".to_owned(),
+        ));
+    };
+
+    let filters = &items[2..];
+    match action.as_str() {
+        "file-read*" | "file-read-data" | "file-map-executable" => {
+            if filters.is_empty() {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "Seatbelt `(allow {action})` must include at least one explicit `(literal ...)` or `(subpath ...)` filter"
+                )));
+            }
+            for filter in filters {
+                validate_sbpl_path_filter(filter, true)?;
+            }
+            Ok(())
+        }
+        "file-read-metadata" => {
+            for filter in filters {
+                validate_sbpl_path_filter(filter, true)?;
+            }
+            Ok(())
+        }
+        "sysctl-read" => {
+            for filter in filters {
+                validate_sbpl_sysctl_filter(filter)?;
+            }
+            Ok(())
+        }
+        "signal" | "process-info*" => {
+            if filters.len() != 1 || !is_target_self_filter(&filters[0]) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "Seatbelt `(allow {action} ...)` must be scoped strictly to `(target self)`"
+                )));
+            }
+            Ok(())
+        }
+        "process-exec" => {
+            if filters.is_empty() {
+                return Err(SandboxError::InvalidPolicy(
+                    "Seatbelt `(allow process-exec ...)` must include at least one explicit `(literal \"/...\")` filter"
+                        .to_owned(),
+                ));
+            }
+            for filter in filters {
+                validate_sbpl_path_filter(filter, false)?;
+            }
+            Ok(())
+        }
+        other => Err(SandboxError::InvalidPolicy(format!(
+            "Seatbelt profile contains unallowlisted or forbidden allow action `{other}`"
+        ))),
+    }
+}
+
+fn validate_sbpl_path_filter(expr: &SExpr, allow_subpath: bool) -> Result<(), SandboxError> {
+    let SExpr::List(sub) = expr else {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt file/exec allow filter must be a `(literal \"/...\")` or `(subpath \"/...\")` list"
+                .to_owned(),
+        ));
+    };
+    if sub.len() != 2 {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt path filter must contain exactly a filter kind and a path string literal"
+                .to_owned(),
+        ));
+    }
+    let SExpr::Atom(kind) = &sub[0] else {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt path filter kind must be an atom".to_owned(),
+        ));
+    };
+    let SExpr::Str(path) = &sub[1] else {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt path filter target must be a string literal".to_owned(),
+        ));
+    };
+
+    match kind.as_str() {
+        "literal" => validate_sbpl_posix_path_str(path),
+        "subpath" if allow_subpath => validate_sbpl_posix_path_str(path),
+        "subpath" => Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(allow process-exec ...)` must not use `(subpath ...)`; only `(literal \"/...\")` is permitted"
+                .to_owned(),
+        )),
+        other => Err(SandboxError::InvalidPolicy(format!(
+            "Seatbelt allow form contains unallowlisted filter `({other} ...)`"
+        ))),
+    }
+}
+
+fn validate_sbpl_sysctl_filter(expr: &SExpr) -> Result<(), SandboxError> {
+    let SExpr::List(sub) = expr else {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(allow sysctl-read ...)` filter must be `(sysctl-name \"...\")`".to_owned(),
+        ));
+    };
+    if sub.len() != 2 {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(sysctl-name ...)` filter must contain exactly one string argument"
+                .to_owned(),
+        ));
+    }
+    let SExpr::Atom(kind) = &sub[0] else {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt sysctl filter kind must be an atom".to_owned(),
+        ));
+    };
+    let SExpr::Str(name) = &sub[1] else {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(sysctl-name ...)` target must be a string literal".to_owned(),
+        ));
+    };
+    if kind != "sysctl-name" || name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(SandboxError::InvalidPolicy(
+            "Seatbelt `(allow sysctl-read ...)` only permits non-empty `(sysctl-name \"...\")` filters"
+                .to_owned(),
+        ));
     }
     Ok(())
+}
+
+fn is_target_self_filter(expr: &SExpr) -> bool {
+    matches!(
+        expr,
+        SExpr::List(sub)
+            if sub.len() == 2
+                && matches!(&sub[0], SExpr::Atom(k) if k == "target")
+                && matches!(&sub[1], SExpr::Atom(v) if v == "self")
+    )
 }
 
 fn check_forbidden_pasteboard_ref(expr: &SExpr) -> Result<(), SandboxError> {
@@ -1126,6 +1326,11 @@ fn parse_sbpl_forms(input: &str) -> Result<Vec<SExpr>, SandboxError> {
         }
         if ch == '(' {
             let _ = chars.next();
+            if stack.len() >= MAX_SBPL_NESTING_DEPTH {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "Seatbelt profile exceeds maximum nesting depth ({MAX_SBPL_NESTING_DEPTH})"
+                )));
+            }
             stack.push(Vec::new());
             continue;
         }
@@ -1202,15 +1407,67 @@ fn parse_sbpl_forms(input: &str) -> Result<Vec<SExpr>, SandboxError> {
     Ok(top_level)
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn sandbox_check(
+        pid: libc::pid_t,
+        operation: *const libc::c_char,
+        filter_type: libc::c_int,
+    ) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn kernel_process_is_sandboxed() -> bool {
+    // SAFETY: `libc::getpid` is always safe to call and returns the current process PID.
+    let pid = unsafe { libc::getpid() };
+    // SAFETY: Passing a NULL operation and filter_type `0` (`SANDBOX_FILTER_NONE`) queries
+    // kernel sandbox status for `pid` without dereferencing any pointer argument.
+    // `sandbox_check` returns >0 when sandboxed, 0 when unsandboxed, and -1 on error (fail closed).
+    let rc = unsafe { sandbox_check(pid, core::ptr::null(), 0) };
+    rc > 0
+}
+
+#[cfg(target_os = "macos")]
+fn has_non_empty_sandbox_container_env() -> bool {
+    std::env::var_os("APP_SANDBOX_CONTAINER_ID")
+        .is_some_and(|val| val.to_str().is_some_and(|s| !s.trim().is_empty()))
+}
+
+/// Returns `true` strictly when the current process is verified to be running inside an active
+/// macOS App Sandbox container.
+///
+/// On macOS this requires **both** a non-empty, non-whitespace `APP_SANDBOX_CONTAINER_ID`
+/// environment variable **and** a positive kernel `sandbox_check(getpid(), NULL, 0)` result,
+/// preventing environment-variable spoofing from downgrading sandbox confinement. On non-macOS
+/// hosts this always returns `false`.
+#[must_use]
+pub fn is_inside_app_sandbox() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        has_non_empty_sandbox_container_env() && kernel_process_is_sandboxed()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Strategy used by [`MacOsAppSandboxExecutor`] to isolate helper child processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MacOsSandboxMode {
-    /// Selects [`Self::AppSandboxInherit`] when `APP_SANDBOX_CONTAINER_ID` is present in
-    /// the parent process environment; otherwise falls back to [`Self::SeatbeltProfile`].
+    /// Selects [`Self::AppSandboxInherit`] only when [`is_inside_app_sandbox`] verifies both a
+    /// non-empty `APP_SANDBOX_CONTAINER_ID` and active kernel confinement; otherwise falls back
+    /// to [`Self::SeatbeltProfile`].
     #[default]
     Auto,
     /// Relies on the inherited macOS App Sandbox container (`com.apple.security.inherit`).
+    /// Fails closed if invoked outside an active App Sandbox container. Note that under macOS
+    /// App Sandbox, `inherit` inherits the parent's entitlements (such as `network.client`);
+    /// strict zero-network helper isolation requires an XPC Service without `inherit` or
+    /// [`Self::SeatbeltProfile`].
     AppSandboxInherit,
     /// Wraps helper execution inside `/usr/bin/sandbox-exec` using a validated SBPL profile.
     SeatbeltProfile,
@@ -1237,12 +1494,16 @@ impl MacOsAppSandboxExecutor {
     }
 
     /// Creates an executor configured with an explicit [`MacOsSandboxMode`].
+    ///
+    /// When constructed with [`MacOsSandboxMode::AppSandboxInherit`], `verify_helper_codesign`
+    /// defaults to `true` (fail-closed) unless explicitly overridden via
+    /// [`Self::with_verify_helper_codesign`].
     #[must_use]
     pub const fn with_mode(mode: MacOsSandboxMode) -> Self {
         Self {
             mode,
             shared_memory_bytes: DEFAULT_WORKER_SHM_BYTES,
-            verify_helper_codesign: false,
+            verify_helper_codesign: matches!(mode, MacOsSandboxMode::AppSandboxInherit),
         }
     }
 
@@ -1272,13 +1533,13 @@ impl MacOsAppSandboxExecutor {
         self.verify_helper_codesign
     }
 
-    /// Resolves [`MacOsSandboxMode::Auto`] based on whether the current process is already
-    /// running inside a macOS App Sandbox container (`APP_SANDBOX_CONTAINER_ID`).
+    /// Resolves [`MacOsSandboxMode::Auto`] based on verified macOS App Sandbox confinement
+    /// ([`is_inside_app_sandbox`]).
     #[must_use]
     pub fn resolve_effective_mode(&self) -> MacOsSandboxMode {
         match self.mode {
             MacOsSandboxMode::Auto => {
-                if std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_some() {
+                if is_inside_app_sandbox() {
                     MacOsSandboxMode::AppSandboxInherit
                 } else {
                     MacOsSandboxMode::SeatbeltProfile
@@ -1304,6 +1565,12 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
         SandboxPlatform::Macos
     }
 
+    /// Reports the executor's hardened macOS Seatbelt-enforced capability posture.
+    ///
+    /// Note that on non-macOS hosts [`Self::spawn`] always fails closed with
+    /// [`SandboxError::UnsupportedPlatform`], and in [`MacOsSandboxMode::AppSandboxInherit`]
+    /// mode an inherited child shares its parent's App Sandbox entitlements rather than applying
+    /// a separate Seatbelt profile.
     fn capabilities(&self) -> SandboxCapabilities {
         SandboxCapabilities {
             network_isolation: true,
@@ -1337,6 +1604,13 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
         let sbpl_profile = SeatbeltProfileBuilder::build_for_spec(&spec, policy)?;
         validate_seatbelt_profile(&sbpl_profile)?;
 
+        let effective_mode = self.resolve_effective_mode();
+        if effective_mode == MacOsSandboxMode::AppSandboxInherit && !is_inside_app_sandbox() {
+            return Err(SandboxError::SpawnFailed(
+                "MacOsSandboxMode::AppSandboxInherit requires an active macOS App Sandbox container (verified via APP_SANDBOX_CONTAINER_ID and kernel sandbox_check)".to_owned(),
+            ));
+        }
+
         #[cfg(target_os = "macos")]
         {
             if self.verify_helper_codesign {
@@ -1346,7 +1620,7 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
             let pipe_executor = crate::executor::OsPipeSandboxExecutor::new()
                 .with_shared_memory_bytes(self.shared_memory_bytes);
 
-            match self.resolve_effective_mode() {
+            match effective_mode {
                 MacOsSandboxMode::AppSandboxInherit => {
                     pipe_executor.spawn(spec, policy, purge_registry)
                 }
@@ -1356,11 +1630,19 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
                             "program path must be valid UTF-8 for macOS Seatbelt spawn".to_owned(),
                         )
                     })?;
+                    if !program_str.starts_with('/') {
+                        return Err(SandboxError::InvalidSpawnSpec(
+                            "program path must be an absolute POSIX path starting with `/`"
+                                .to_owned(),
+                        ));
+                    }
 
-                    let mut wrapped_args = Vec::with_capacity(spec.args.len() + 4);
+                    // `program_str` is guaranteed to begin with `/` so it can never be parsed
+                    // as a `sandbox-exec` option flag; omit `--` to avoid macOS `sandbox-exec`
+                    // option-terminator quirks.
+                    let mut wrapped_args = Vec::with_capacity(spec.args.len() + 3);
                     wrapped_args.push("-p".to_owned());
                     wrapped_args.push(sbpl_profile);
-                    wrapped_args.push("--".to_owned());
                     wrapped_args.push(program_str.to_owned());
                     wrapped_args.extend(spec.args);
 

@@ -9,6 +9,7 @@ set -euo pipefail
 #   scripts/verify-macos-entitlements.sh [--manifest-only]
 #   scripts/verify-macos-entitlements.sh --binary <path> --role <desktop|helper>
 #   scripts/verify-macos-entitlements.sh --codesign-output <file> --role <desktop|helper>
+#   scripts/verify-macos-entitlements.sh --seatbelt-profile <file>
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -27,6 +28,7 @@ Usage:
   verify-macos-entitlements.sh [--manifest-only]
   verify-macos-entitlements.sh --binary <path> --role <desktop|helper>
   verify-macos-entitlements.sh --codesign-output <file> --role <desktop|helper>
+  verify-macos-entitlements.sh --seatbelt-profile <file>
 EOF
 }
 
@@ -51,6 +53,15 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       MODE="codesign-output"
+      TARGET_PATH="$2"
+      shift 2
+      ;;
+    --seatbelt-profile)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --seatbelt-profile requires a file path argument" >&2
+        exit 2
+      fi
+      MODE="seatbelt-profile"
       TARGET_PATH="$2"
       shift 2
       ;;
@@ -82,13 +93,22 @@ validate_role() {
   fi
 }
 
+require_python3() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: 'python3' is required for strict fail-closed macOS entitlements and Seatbelt SBPL auditing. Install Python 3 and retry." >&2
+    exit 1
+  fi
+}
+
 audit_plist_with_python() {
   local file_path="$1"
   local role="$2"
+  require_python3
   python3 - "$file_path" "$role" <<'PYEOF'
 import sys
 import xml.etree.ElementTree as ET
 
+MAX_ENTITLEMENTS_BYTES = 256 * 1024
 file_path = sys.argv[1]
 role = sys.argv[2]
 
@@ -97,6 +117,12 @@ try:
         raw_bytes = fh.read()
 except OSError as exc:
     sys.stderr.write(f"ERROR: failed to read {file_path}: {exc}\n")
+    sys.exit(1)
+
+if len(raw_bytes) > MAX_ENTITLEMENTS_BYTES:
+    sys.stderr.write(
+        f"ERROR: entitlements payload exceeds maximum allowed size ({MAX_ENTITLEMENTS_BYTES} bytes) in {file_path}\n"
+    )
     sys.exit(1)
 
 if b"\x00" in raw_bytes:
@@ -109,19 +135,54 @@ except UnicodeDecodeError as exc:
     sys.stderr.write(f"ERROR: entitlements payload is not valid UTF-8 ({file_path}): {exc}\n")
     sys.exit(1)
 
+if raw_text.startswith("\ufeff"):
+    raw_text = raw_text[1:]
+
 # Strip optional codesign diagnostic preamble lines before <?xml or <plist.
 xml_start = raw_text.find("<?xml")
 plist_start = raw_text.find("<plist")
 if xml_start != -1 and (plist_start == -1 or xml_start < plist_start):
-    xml_body = raw_text[xml_start:]
+    start_idx = xml_start
 elif plist_start != -1:
-    xml_body = raw_text[plist_start:]
+    start_idx = plist_start
 else:
     sys.stderr.write(f"ERROR: missing <plist> XML document in {file_path}\n")
     sys.exit(1)
 
+preamble = raw_text[:start_idx]
+if "<" in preamble or ">" in preamble:
+    sys.stderr.write(
+        f"ERROR: unexpected XML markup before <plist> in {file_path}\n"
+    )
+    sys.exit(1)
+
+xml_body = raw_text[start_idx:]
+
+# Reject internal DTD subsets and ENTITY declarations BEFORE invoking Expat.
+doctype_idx = xml_body.find("<!DOCTYPE")
+if doctype_idx != -1:
+    doctype_end = xml_body.find(">", doctype_idx)
+    if doctype_end == -1:
+        sys.stderr.write(f"ERROR: unterminated <!DOCTYPE ...> declaration in {file_path}\n")
+        sys.exit(1)
+    if "[" in xml_body[doctype_idx:doctype_end]:
+        sys.stderr.write(
+            f"ERROR: entitlements plist must not contain internal DTD entity subsets ({file_path})\n"
+        )
+        sys.exit(1)
+
+if "<!ENTITY" in xml_body:
+    sys.stderr.write(
+        f"ERROR: entitlements plist must not contain <!ENTITY declarations ({file_path})\n"
+    )
+    sys.exit(1)
+
+# Parse with insert_comments=True so XML comments inside <key>/<true>/<false> are detected
+# and rejected rather than silently stripped by Expat.
 try:
-    root = ET.fromstring(xml_body)
+    builder = ET.TreeBuilder(insert_comments=True)
+    parser = ET.XMLParser(target=builder)
+    root = ET.fromstring(xml_body, parser=parser)
 except ET.ParseError as exc:
     sys.stderr.write(f"ERROR: malformed XML plist in {file_path}: {exc}\n")
     sys.exit(1)
@@ -130,13 +191,23 @@ if root.tag != "plist":
     sys.stderr.write(f"ERROR: expected root <plist>, found <{root.tag}> in {file_path}\n")
     sys.exit(1)
 
-children = list(root)
-if len(children) != 1 or children[0].tag != "dict":
+if root.attrib and root.attrib != {"version": "1.0"}:
+    sys.stderr.write(
+        f"ERROR: unexpected attributes on <plist> in {file_path}: {sorted(root.attrib.items())}\n"
+    )
+    sys.exit(1)
+
+plist_children = [c for c in list(root) if c.tag is not ET.Comment]
+if len(plist_children) != 1 or plist_children[0].tag != "dict":
     sys.stderr.write(f"ERROR: <plist> must contain exactly one top-level <dict> in {file_path}\n")
     sys.exit(1)
 
-dict_elem = children[0]
-dict_children = list(dict_elem)
+dict_elem = plist_children[0]
+if dict_elem.attrib:
+    sys.stderr.write(f"ERROR: unexpected attributes on <dict> in {file_path}\n")
+    sys.exit(1)
+
+dict_children = [c for c in list(dict_elem) if c.tag is not ET.Comment]
 if len(dict_children) % 2 != 0:
     sys.stderr.write(f"ERROR: top-level <dict> has unbalanced key/value entries in {file_path}\n")
     sys.exit(1)
@@ -150,19 +221,38 @@ for idx in range(0, len(dict_children), 2):
     if key_elem.tag != "key":
         violations.append(f"expected <key> at dict index {idx}, found <{key_elem.tag}>")
         continue
-    key_name = (key_elem.text or "").strip()
+    if key_elem.attrib:
+        violations.append(f"unexpected attributes on <key> at dict index {idx}")
+        continue
+    if list(key_elem):
+        violations.append(
+            f"<key> at dict index {idx} must not contain child elements or XML comments"
+        )
+        continue
+    key_name = key_elem.text or ""
     if not key_name:
         violations.append(f"empty <key> at dict index {idx}")
+        continue
+    if key_name != key_name.strip():
+        violations.append(
+            f"<key> at dict index {idx} must not contain leading or trailing whitespace"
+        )
+        continue
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key_name):
+        violations.append(f"<key> at dict index {idx} must not contain control characters")
         continue
     if key_name in entries:
         violations.append(f"duplicate entitlement key '{key_name}'")
         continue
+    if val_elem.attrib:
+        violations.append(f"unexpected attributes on <{val_elem.tag}> for '{key_name}'")
+        continue
     if val_elem.tag == "true":
-        if list(val_elem) or (val_elem.text and val_elem.text.strip()):
+        if list(val_elem) or val_elem.text is not None:
             violations.append(f"malformed <true/> element for '{key_name}'")
         entries[key_name] = True
     elif val_elem.tag == "false":
-        if list(val_elem) or (val_elem.text and val_elem.text.strip()):
+        if list(val_elem) or val_elem.text is not None:
             violations.append(f"malformed <false/> element for '{key_name}'")
         entries[key_name] = False
     else:
@@ -234,40 +324,6 @@ print(f"OK: entitlements audit passed for {file_path} (role={role}, keys={sorted
 PYEOF
 }
 
-audit_plist_fallback_bash() {
-  local file_path="$1"
-  local role="$2"
-
-  if ! grep -q '<plist' "$file_path" || ! grep -q '<dict>' "$file_path" || ! grep -q '</plist>' "$file_path"; then
-    echo "ERROR: malformed plist structure in ${file_path}" >&2
-    return 1
-  fi
-
-  if ! grep -q '<key>com\.apple\.security\.app-sandbox</key>' "$file_path"; then
-    echo "ERROR: missing required entitlement com.apple.security.app-sandbox in ${file_path}" >&2
-    return 1
-  fi
-
-  if [[ "$role" == "helper" ]]; then
-    if ! grep -q '<key>com\.apple\.security\.inherit</key>' "$file_path"; then
-      echo "ERROR: missing required entitlement com.apple.security.inherit in ${file_path}" >&2
-      return 1
-    fi
-    if grep -q 'com\.apple\.security\.network\.client' "$file_path"; then
-      echo "ERROR: forbidden network.client entitlement in helper manifest ${file_path}" >&2
-      return 1
-    fi
-  fi
-
-  local forbidden_pattern='com\.apple\.security\.(files\.|network\.server|cs\.|get-task-allow|automation\.apple-events|temporary-exception\.|device\.)'
-  if grep -Eq "$forbidden_pattern" "$file_path"; then
-    echo "ERROR: forbidden entitlement found in ${file_path}" >&2
-    return 1
-  fi
-
-  echo "OK: bash fallback entitlements audit passed for ${file_path} (role=${role})"
-}
-
 audit_entitlements_file() {
   local file_path="$1"
   local role="$2"
@@ -277,11 +333,7 @@ audit_entitlements_file() {
     exit 1
   fi
 
-  if command -v python3 >/dev/null 2>&1; then
-    audit_plist_with_python "$file_path" "$role"
-  else
-    audit_plist_fallback_bash "$file_path" "$role"
-  fi
+  audit_plist_with_python "$file_path" "$role"
 }
 
 audit_seatbelt_profile() {
@@ -291,32 +343,226 @@ audit_seatbelt_profile() {
     exit 1
   fi
 
-  local required_rules=(
-    "(version 1)"
-    "(deny default)"
-    "(deny network*)"
-    "(deny file-write*)"
-    "(deny ipc-posix-shm*)"
-    "(deny mach-lookup)"
-    "(deny sysctl-write)"
-    "(deny process-fork)"
-    "(deny process-exec*)"
-  )
+  require_python3
+  python3 - "$profile_path" <<'PYEOF'
+import sys
 
-  local rule
-  for rule in "${required_rules[@]}"; do
-    if ! grep -Fq "$rule" "$profile_path"; then
-      echo "ERROR: Seatbelt profile ${profile_path} missing required rule: ${rule}" >&2
-      exit 1
-    fi
-  done
+MAX_SBPL_BYTES = 256 * 1024
+MAX_SBPL_NESTING_DEPTH = 32
+REQUIRED_DENIES = (
+    "default",
+    "network*",
+    "file-write*",
+    "ipc-posix-shm*",
+    "mach-lookup",
+    "sysctl-write",
+    "process-fork",
+    "process-exec*",
+)
 
-  if grep -Eq '\(allow[[:space:]]+(default|network|file-write|process-fork|mach-lookup[[:space:]]*\))' "$profile_path"; then
-    echo "ERROR: Seatbelt profile ${profile_path} contains forbidden allow directive" >&2
-    exit 1
-  fi
+profile_path = sys.argv[1]
 
-  echo "OK: Seatbelt profile audit passed for ${profile_path}"
+def fail(msg: str) -> None:
+    sys.stderr.write(f"ERROR: Seatbelt profile audit failed ({profile_path}): {msg}\n")
+    sys.exit(1)
+
+try:
+    with open(profile_path, "rb") as fh:
+        raw_bytes = fh.read()
+except OSError as exc:
+    fail(f"failed to read profile: {exc}")
+
+if len(raw_bytes) > MAX_SBPL_BYTES:
+    fail(f"profile exceeds maximum allowed size ({MAX_SBPL_BYTES} bytes)")
+
+if b"\x00" in raw_bytes:
+    fail("profile must not contain NUL bytes")
+
+try:
+    text = raw_bytes.decode("utf-8")
+except UnicodeDecodeError as exc:
+    fail(f"profile is not valid UTF-8: {exc}")
+
+def parse_sbpl(src: str):
+    stack = []
+    top_level = []
+    i = 0
+    n = len(src)
+
+    def push_node(node):
+        if stack:
+            stack[-1].append(node)
+        else:
+            top_level.append(node)
+
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == ";":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "(":
+            if len(stack) >= MAX_SBPL_NESTING_DEPTH:
+                fail(f"profile exceeds maximum nesting depth ({MAX_SBPL_NESTING_DEPTH})")
+            stack.append([])
+            i += 1
+            continue
+        if ch == ")":
+            if not stack:
+                fail("unbalanced closing parenthesis ')'")
+            completed = ("list", stack.pop())
+            push_node(completed)
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            buf = []
+            closed = False
+            while i < n:
+                c = src[i]
+                i += 1
+                if c == "\\":
+                    if i >= n:
+                        fail("unterminated escape sequence in string literal")
+                    buf.append(src[i])
+                    i += 1
+                elif c == '"':
+                    closed = True
+                    break
+                else:
+                    buf.append(c)
+            if not closed:
+                fail("unterminated string literal")
+            push_node(("str", "".join(buf)))
+            continue
+
+        start = i
+        while i < n and not src[i].isspace() and src[i] not in '();"':
+            i += 1
+        push_node(("atom", src[start:i]))
+
+    if stack:
+        fail("unbalanced opening parenthesis '('")
+    return top_level
+
+def validate_sbpl_posix_path(raw: str) -> None:
+    if not raw.strip():
+        fail("Seatbelt path must not be empty")
+    if not raw.startswith("/"):
+        fail(f"Seatbelt path must be absolute starting with '/', got {raw!r}")
+    if raw == "/":
+        fail("Seatbelt path must not be the root directory '/'")
+    if raw.endswith("/"):
+        fail(f"Seatbelt path must not have a trailing '/', got {raw!r}")
+    for ch in raw:
+        if ch in '"\\();\x00\n\r' or ord(ch) < 0x20 or ord(ch) == 0x7F:
+            fail("Seatbelt path contains forbidden control or SBPL metacharacters")
+    if any(seg in ("", ".", "..") for seg in raw.split("/")[1:]):
+        fail(f"Seatbelt path must not contain empty, '.', or '..' segments: {raw!r}")
+
+def validate_path_filter(node, allow_subpath: bool) -> None:
+    if node[0] != "list":
+        fail("file/exec allow filter must be a list expression")
+    sub = node[1]
+    if len(sub) != 2 or sub[0][0] != "atom" or sub[1][0] != "str":
+        fail("path filter must be (literal \"/...\") or (subpath \"/...\")")
+    kind = sub[0][1]
+    path = sub[1][1]
+    if kind == "literal":
+        validate_sbpl_posix_path(path)
+    elif kind == "subpath" and allow_subpath:
+        validate_sbpl_posix_path(path)
+    elif kind == "subpath":
+        fail("(allow process-exec ...) must not use (subpath ...); only (literal \"/...\") is permitted")
+    else:
+        fail(f"unallowlisted path filter ({kind} ...)")
+
+def validate_sysctl_filter(node) -> None:
+    if node[0] != "list":
+        fail("(allow sysctl-read ...) filter must be (sysctl-name \"...\")")
+    sub = node[1]
+    if len(sub) != 2 or sub[0] != ("atom", "sysctl-name") or sub[1][0] != "str":
+        fail("(allow sysctl-read ...) only permits (sysctl-name \"...\") filters")
+    name = sub[1][1]
+    if not name.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        fail("(sysctl-name ...) must be non-empty and free of control characters")
+
+def check_no_pasteboard(node) -> None:
+    kind, val = node
+    if kind == "str" and "com.apple.pasteboard" in val:
+        fail("profile must not reference com.apple.pasteboard")
+    elif kind == "list":
+        for child in val:
+            check_no_pasteboard(child)
+
+forms = parse_sbpl(text)
+if not forms:
+    fail("profile must not be empty")
+
+if forms[0] != ("list", [("atom", "version"), ("atom", "1")]):
+    fail("profile must begin with (version 1)")
+
+seen_denies = set()
+
+for form in forms[1:]:
+    if form[0] != "list":
+        fail("top-level entries must be S-expression lists")
+    items = form[1]
+    if not items or items[0][0] != "atom":
+        fail("top-level form must start with an operation keyword")
+    head = items[0][1]
+
+    if head == "deny":
+        if len(items) < 2 or items[1][0] != "atom":
+            fail("(deny ...) must specify an operation atom")
+        op = items[1][1]
+        if len(items) == 2:
+            if op in REQUIRED_DENIES:
+                seen_denies.add(op)
+        elif op == "default":
+            fail("(deny default) must be unconditional with zero filter expressions")
+    elif head == "allow":
+        if "default" not in seen_denies:
+            fail("(deny default) must appear before any (allow ...) directive")
+        if len(items) < 2 or items[1][0] != "atom":
+            fail("(allow ...) must specify a single allowlisted operation atom")
+        op = items[1][1]
+        filters = items[2:]
+        if op in ("file-read*", "file-read-data", "file-map-executable"):
+            if not filters:
+                fail(f"(allow {op}) must include at least one explicit (literal ...) or (subpath ...) filter")
+            for flt in filters:
+                validate_path_filter(flt, allow_subpath=True)
+        elif op == "file-read-metadata":
+            for flt in filters:
+                validate_path_filter(flt, allow_subpath=True)
+        elif op == "sysctl-read":
+            for flt in filters:
+                validate_sysctl_filter(flt)
+        elif op in ("signal", "process-info*"):
+            if len(filters) != 1 or filters[0] != ("list", [("atom", "target"), ("atom", "self")]):
+                fail(f"(allow {op} ...) must be scoped strictly to (target self)")
+        elif op == "process-exec":
+            if not filters:
+                fail("(allow process-exec ...) must include at least one explicit (literal \"/...\") filter")
+            for flt in filters:
+                validate_path_filter(flt, allow_subpath=False)
+        else:
+            fail(f"unallowlisted or forbidden allow action '{op}'")
+    else:
+        fail(f"unallowlisted top-level form '({head} ...)'")
+
+    check_no_pasteboard(form)
+
+missing = [f"(deny {op})" for op in REQUIRED_DENIES if op not in seen_denies]
+if missing:
+    fail(f"missing required unconditional deny directives: {', '.join(missing)}")
+
+print(f"OK: Seatbelt profile audit passed for {profile_path}")
+PYEOF
 }
 
 case "$MODE" in
@@ -328,6 +574,9 @@ case "$MODE" in
   codesign-output)
     validate_role "$ROLE"
     audit_entitlements_file "$TARGET_PATH" "$ROLE"
+    ;;
+  seatbelt-profile)
+    audit_seatbelt_profile "$TARGET_PATH"
     ;;
   binary)
     validate_role "$ROLE"
@@ -341,7 +590,7 @@ case "$MODE" in
     fi
     TMP_ENTITLEMENTS="$(mktemp)"
     trap 'rm -f "${TMP_ENTITLEMENTS}"' EXIT
-    codesign -d --entitlements :- "$TARGET_PATH" >"${TMP_ENTITLEMENTS}"
+    codesign -d --entitlements :- -- "$TARGET_PATH" >"${TMP_ENTITLEMENTS}"
     if command -v plutil >/dev/null 2>&1; then
       plutil -lint "${TMP_ENTITLEMENTS}" >/dev/null
     fi

@@ -21,12 +21,16 @@ Only strictly required capabilities are granted:
 
 ### 1.2 Isolated Helper Manifest (`crates/veil-sandbox/profiles/macos/veil-helper.entitlements`)
 
-Child worker/editor processes run inside an inherited App Sandbox container with **zero** network and **zero** filesystem entitlements:
+Child worker/editor binaries signed with `veil-helper.entitlements` declare **zero** additional entitlements of their own (no network, no filesystem, no device entitlements):
 
 | Entitlement Key | Value | Justification |
 | --- | --- | --- |
 | `com.apple.security.app-sandbox` | `<true/>` | Mandatory App Sandbox enforcement. |
 | `com.apple.security.inherit` | `<true/>` | Apple-mandated inheritance entitlement for sandboxed helper children; MUST NOT be combined with any other capability. |
+
+> **macOS App Sandbox Inheritance Semantics:** Under macOS App Sandbox, a child binary signed with `com.apple.security.inherit` inherits its parent's App Sandbox container **and parent entitlements** (including `veil-desktop`'s `com.apple.security.network.client`). When strict **zero-network** helper isolation is required, deploy either:
+> 1. A standalone macOS XPC Service (`.xpc`) signed with `com.apple.security.app-sandbox = true` only (no `com.apple.security.inherit` and no `com.apple.security.network.client`), or
+> 2. Seatbelt confinement (`veil-helper.sb` with explicit `(deny network*)`) via `MacOsSandboxMode::SeatbeltProfile` outside an App Sandbox container.
 
 ### 1.3 Strictly Forbidden Entitlements (Fail-Closed Policy)
 
@@ -48,13 +52,13 @@ When spawning isolated helper workers outside an App Sandbox container (or as de
 
 - **Default-deny baseline:** `(version 1)` and `(deny default)`.
 - **Explicit defense-in-depth denies:** `(deny network*)`, `(deny file-write*)`, `(deny ipc-posix-shm*)`, `(deny mach-lookup)` (blocks pasteboard `com.apple.pasteboard.*` and external XPC services), `(deny sysctl-write)`, `(deny process-fork)`, and `(deny process-exec*)`.
-- **Minimal read-only allowances:** dyld shared cache & read-only system libraries (`/usr/lib`, `/System/Library/Frameworks`, `/System/Library/PrivateFrameworks`, `/System/Library/Dyld`, `/System/Library/dyld`, `/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld`, `/System/Cryptexes/OS/System/Library/dyld`), `/dev/null`, `/dev/urandom`, `(allow file-read-metadata)`, `(allow sysctl-read)`, `(allow signal (target self))`, and `(allow process-info* (target self))`.
-- **Per-spawn executable & read-only mounts:** `SeatbeltProfileBuilder::build_for_spec` appends `(allow file-read* file-map-executable process-exec (literal "<validated-exe>"))` and `(allow file-read* (subpath "<validated-ro-mount>"))`.
-- **SBPL Injection Prevention:** `validate_sbpl_path` rejects any non-UTF-8, empty, relative, `..`-traversing, control-character, or SBPL metacharacter (`"`, `\`, `(`, `)`, `;`, `\0`, `\n`, `\r`) path before rendering.
+- **Minimal read-only allowances (single-operation SBPL forms):** separate `(allow file-read* ...)` and `(allow file-map-executable ...)` rules for dyld shared cache & read-only system libraries (`/usr/lib`, `/System/Library/Frameworks`, `/System/Library/PrivateFrameworks`, `/System/Library/Dyld`, `/System/Library/dyld`, `/System/Volumes/Preboot/Cryptexes/OS/usr/lib`, `/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld`, `/System/Cryptexes/OS/usr/lib`, `/System/Cryptexes/OS/System/Library/dyld`, `/private/var/db/dyld`), `(allow file-read* (literal "/dev/null") (literal "/dev/urandom"))`, `(allow file-read-metadata)`, `(allow sysctl-read)`, `(allow signal (target self))`, and `(allow process-info* (target self))`.
+- **Per-spawn executable & read-only mounts:** `SeatbeltProfileBuilder::build_for_spec` appends separate single-op rules `(allow file-read* (literal "<validated-exe>"))`, `(allow file-map-executable (literal "<validated-exe>"))`, and `(allow process-exec (literal "<validated-exe>"))`, plus `(allow file-read* (subpath "<validated-ro-mount>"))` (canonicalizing both executables and read-only mounts on macOS for `/var` -> `/private/var` and `/tmp` -> `/private/tmp`).
+- **SBPL Injection & Tamper Prevention:** `validate_sbpl_path` rejects any non-UTF-8, empty, relative, root (`/`), trailing-slash, `.` / `..`-traversing, control-character, or SBPL metacharacter (`"`, `\`, `(`, `)`, `;`, `\0`, `\n`, `\r`) path before rendering, and `validate_seatbelt_profile` enforces a strict top-level and single-operation SBPL allowlist with bounded nesting depth.
 
 ### 2.2 Container IPC & Memory Hygiene
 
-`MacOsAppSandboxExecutor` delegates process spawning to `OsPipeSandboxExecutor` (either wrapping `/usr/bin/sandbox-exec -p <sbpl> -- <program> <args...>` in `SeatbeltProfile` mode or directly in `AppSandboxInherit` mode when `APP_SANDBOX_CONTAINER_ID` is present), inheriting:
+`MacOsAppSandboxExecutor` delegates process spawning to `OsPipeSandboxExecutor` (either wrapping `/usr/bin/sandbox-exec -p <sbpl> <validated-absolute-program> <args...>` in `SeatbeltProfile` mode or directly in `AppSandboxInherit` mode only when verified inside an active macOS App Sandbox via both non-empty `APP_SANDBOX_CONTAINER_ID` and kernel `sandbox_check(getpid(), NULL, 0) > 0`; `AppSandboxInherit` fails closed if invoked outside an App Sandbox and enables `verify_helper_codesign` by default), inheriting:
 
 1. **Zero-disk anonymous pipes:** Framed, bounded, `poll()`-timeout-protected `MemoryPipeChannel` over inherited `stdin`/`stdout` FDs.
 2. **Environment & core-dump lockdown:** `env_clear()` with explicit `env_allowlist` only, plus async-signal-safe `setrlimit(RLIMIT_CORE, 0)` prior to `exec`.
@@ -123,6 +127,7 @@ Apple Secure Enclave natively supports NIST P-256 (`ECSECPrimeRandom`), whereas 
 `SecureEnclaveAttestationPayload` aligns directly with `veil-server`'s device hardware posture API and ABAC policy engine:
 
 - **Server Admin Attestation Endpoint:** `PUT /v1/admin/devices/{device_id}/hardware-posture`
+  - `veil-server` consumes `hardware_isolation_posture` and `attestation_reference` (see `docs/openapi/veil-server-v1.json`); `key_algorithm`, `hardware_backed`, and `verified` are additional client-side diagnostic/audit metadata fields ignored by `veil-server`.
   ```json
   {
     "hardware_isolation_posture": "apple_secure_enclave",
@@ -135,8 +140,8 @@ Apple Secure Enclave natively supports NIST P-256 (`ECSECPrimeRandom`), whereas 
 - **ABAC Policy Gate:** `AbacCondition::HardwareIsolationIn { postures: [HardwareIsolationPosture::AppleSecureEnclave, ...] }`.
 - **Fail-Closed No-Self-Escalation Invariant:**
   - Client self-enrollment (`POST /v1/devices`) always begins at `software_only`; only an authorized server-side attestation update upgrades the device record.
-  - `SecureEnclaveAttestationPayload::from_report` enforces fail-closed downgrade: it emits `"apple_secure_enclave"` **only** when `report.posture == HardwareIsolationPosture::AppleSecureEnclave && report.verified == true`. Any unverified or software report always emits `"software_only"` with `hardware_backed = false` and `verified = false`.
-  - `attestation_reference` is strictly bounded to `<= 64` non-control characters derived from public key metadata (zero secret material).
+  - `SecureEnclaveAttestationPayload::from_report` enforces fail-closed downgrade: it emits `"apple_secure_enclave"` **only** when `report.posture == HardwareIsolationPosture::AppleSecureEnclave`, `report.verified == true`, `report.platform == "macos"`, and `report.key_algorithm == "p256-secure-enclave"`. Any unverified, non-macOS, wrong-algorithm, or software report always emits `"software_only"` with `hardware_backed = false` and `verified = false`.
+  - `attestation_reference` is strictly bounded to `<= 64` UTF-8 bytes (matching `veil-server`'s `validate_device_label`), with no leading/trailing whitespace or control characters, derived from public key metadata (zero secret material).
 
 ---
 

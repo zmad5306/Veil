@@ -67,6 +67,49 @@ const MOCK_SHARED_SECRET_INFO: &[u8] = b"veil-mock-se-ecdh-shared-v1";
 const MOCK_SIGNATURE_INFO: &[u8] = b"veil-mock-se-ecdsa-sig-v1";
 const DEFAULT_KEY_TAG_PREFIX: &str = "io.veil.secure-enclave.";
 const MAX_KEY_ID_LEN: usize = 96;
+const MAX_TAG_PREFIX_LEN: usize = 64;
+
+/// Known canonical Curve25519 low-order u-coordinates (RFC 7748 / `SafeCurves`),
+/// matching `crates/veil-server/src/keys.rs`.
+const CURVE25519_LOW_ORDER_POINTS: [[u8; 32]; 7] = [
+    // 0 (order 4 / identity)
+    [0u8; 32],
+    // 1 (order 4)
+    [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ],
+    // 325606250916557431795983626356110631294008115727848805560023387167927233504 (order 8)
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    // 39382357235489614581723060781553021112529911719440698176882885853963445705823 (order 8)
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    // p - 1 (order 2)
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // p (non-canonical 0)
+    [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // p + 1 (non-canonical 1)
+    [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
 
 /// Access-control policy applied when generating keys in Apple Secure Enclave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -201,8 +244,13 @@ impl SecureEnclaveAttestationPayload {
     ///
     /// # Fail-Closed No-Escalation Invariant
     /// Only emits [`HardwareIsolationPosture::AppleSecureEnclave`] with `hardware_backed = true`
-    /// and `verified = true` when `report.posture == HardwareIsolationPosture::AppleSecureEnclave`
-    /// **and** `report.verified == true`. Unverified, degraded, or software reports always emit
+    /// and `verified = true` when **all** of the following hold:
+    /// - `report.posture == HardwareIsolationPosture::AppleSecureEnclave`
+    /// - `report.verified == true`
+    /// - `report.platform == "macos"`
+    /// - `report.key_algorithm == SECURE_ENCLAVE_KEY_ALGORITHM`
+    ///
+    /// Any unverified, non-macOS, wrong-algorithm, degraded, or software report always emits
     /// [`HardwareIsolationPosture::SoftwareOnly`] with `hardware_backed = false` and
     /// `verified = false`.
     pub fn from_report(
@@ -217,8 +265,10 @@ impl SecureEnclaveAttestationPayload {
             None => None,
         };
 
-        let is_verified_se =
-            report.posture == HardwareIsolationPosture::AppleSecureEnclave && report.verified;
+        let is_verified_se = report.posture == HardwareIsolationPosture::AppleSecureEnclave
+            && report.verified
+            && report.platform == "macos"
+            && report.key_algorithm == SECURE_ENCLAVE_KEY_ALGORITHM;
 
         Ok(Self {
             hardware_isolation_posture: if is_verified_se {
@@ -234,9 +284,12 @@ impl SecureEnclaveAttestationPayload {
     }
 }
 
-/// Validates a 65-byte ANSI X9.63 uncompressed NIST P-256 public key (`0x04 || X(32) || Y(32)`).
+/// Performs structural ANSI X9.63 framing validation for an uncompressed 65-byte NIST P-256
+/// public key (`0x04 || X(32) || Y(32)`).
 ///
 /// Rejects incorrect lengths, non-`0x04` point prefixes, and all-zero X or Y coordinates.
+/// On macOS hardware, `SecKeyCreateWithData` additionally enforces full NIST P-256 curve
+/// membership and prime-field range checks when importing the key.
 pub fn validate_p256_uncompressed_public_key(public_key: &[u8]) -> Result<(), SandboxError> {
     if public_key.len() != P256_UNCOMPRESSED_PUBLIC_KEY_LEN {
         return Err(SandboxError::HardwareKeyOperationFailed(format!(
@@ -261,16 +314,21 @@ pub fn validate_p256_uncompressed_public_key(public_key: &[u8]) -> Result<(), Sa
 }
 
 /// Validates an ABAC `attestation_reference` string against `veil-server` bounds
-/// (non-empty, `<= 64` characters, free of ASCII control characters).
+/// (non-empty, no leading/trailing whitespace, `<= 64` UTF-8 bytes, free of control characters).
 pub fn validate_attestation_reference(reference: &str) -> Result<(), SandboxError> {
     if reference.trim().is_empty() {
         return Err(SandboxError::InvalidPolicy(
             "attestation_reference must not be empty or whitespace-only".to_owned(),
         ));
     }
-    if reference.chars().count() > MAX_ATTESTATION_REFERENCE_LEN {
+    if reference != reference.trim() {
+        return Err(SandboxError::InvalidPolicy(
+            "attestation_reference must not contain leading or trailing whitespace".to_owned(),
+        ));
+    }
+    if reference.len() > MAX_ATTESTATION_REFERENCE_LEN {
         return Err(SandboxError::InvalidPolicy(format!(
-            "attestation_reference exceeds maximum length of {MAX_ATTESTATION_REFERENCE_LEN} characters"
+            "attestation_reference exceeds maximum length of {MAX_ATTESTATION_REFERENCE_LEN} UTF-8 bytes"
         )));
     }
     if reference.chars().any(char::is_control) {
@@ -473,6 +531,7 @@ impl AppleSecureEnclaveProvider {
         config: &SecureEnclaveKeyConfig,
     ) -> Result<HardwareKeyHandle, SandboxError> {
         validate_key_id(key_id)?;
+        validate_tag_prefix(&config.tag_prefix)?;
         self.backend.generate_key(key_id, config)
     }
 
@@ -583,6 +642,7 @@ impl AppleSecureEnclaveProvider {
         exchange_nonce: &[u8],
     ) -> Result<AuthenticatedEphemeralExchange, SandboxError> {
         validate_key_id(key_id)?;
+        validate_x25519_public_key(&ephemeral_x25519_public_key)?;
         if device_id.trim().is_empty() {
             return Err(SandboxError::HardwareKeyOperationFailed(
                 "device_id must not be empty".to_owned(),
@@ -613,11 +673,13 @@ impl AppleSecureEnclaveProvider {
         })
     }
 
-    /// Verifies an [`AuthenticatedEphemeralExchange`] transcript signature.
+    /// Verifies an [`AuthenticatedEphemeralExchange`] transcript signature and enforces that
+    /// `exchange.signer_public_key` matches the managed Secure Enclave key for `exchange.key_id`.
     pub fn verify_ephemeral_x25519_exchange(
         &self,
         exchange: &AuthenticatedEphemeralExchange,
     ) -> Result<bool, SandboxError> {
+        validate_x25519_public_key(&exchange.ephemeral_x25519_public_key)?;
         if exchange.device_id.trim().is_empty() || exchange.exchange_nonce.len() < 16 {
             return Err(SandboxError::HardwareKeyOperationFailed(
                 "invalid ephemeral exchange device_id or nonce length".to_owned(),
@@ -729,6 +791,47 @@ fn validate_key_id(key_id: &str) -> Result<(), SandboxError> {
     {
         return Err(SandboxError::HardwareKeyOperationFailed(
             "key_id must contain only ASCII alphanumeric characters, `-`, `_`, or `.`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tag_prefix(tag_prefix: &str) -> Result<(), SandboxError> {
+    if tag_prefix.is_empty() || tag_prefix.trim().is_empty() {
+        return Err(SandboxError::InvalidPolicy(
+            "SecureEnclaveKeyConfig.tag_prefix must not be empty".to_owned(),
+        ));
+    }
+    if tag_prefix != tag_prefix.trim() {
+        return Err(SandboxError::InvalidPolicy(
+            "SecureEnclaveKeyConfig.tag_prefix must not contain leading or trailing whitespace"
+                .to_owned(),
+        ));
+    }
+    if tag_prefix.len() > MAX_TAG_PREFIX_LEN {
+        return Err(SandboxError::InvalidPolicy(format!(
+            "SecureEnclaveKeyConfig.tag_prefix exceeds maximum length of {MAX_TAG_PREFIX_LEN} bytes"
+        )));
+    }
+    if tag_prefix.chars().any(char::is_control) {
+        return Err(SandboxError::InvalidPolicy(
+            "SecureEnclaveKeyConfig.tag_prefix must not contain NUL or control characters"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_x25519_public_key(public_key: &X25519PublicKey) -> Result<(), SandboxError> {
+    let raw = *public_key.as_bytes();
+    let mut masked = raw;
+    masked[31] &= 0x7f;
+    if CURVE25519_LOW_ORDER_POINTS
+        .iter()
+        .any(|low| *low == raw || *low == masked)
+    {
+        return Err(SandboxError::HardwareKeyOperationFailed(
+            "X25519 public key is a low-order Curve25519 point".to_owned(),
         ));
     }
     Ok(())
@@ -856,8 +959,9 @@ impl SecureEnclaveBackend for SoftwareMockSecureEnclaveBackend {
     fn generate_key(
         &self,
         key_id: &str,
-        _config: &SecureEnclaveKeyConfig,
+        config: &SecureEnclaveKeyConfig,
     ) -> Result<HardwareKeyHandle, SandboxError> {
+        validate_tag_prefix(&config.tag_prefix)?;
         let x25519_pair = ClientKeyPair::generate(MemoryLockPolicy::NoLock)?;
         let ecdh_seed = generate_symmetric_key(MemoryLockPolicy::NoLock)?;
         let signing_secret = generate_symmetric_key(MemoryLockPolicy::NoLock)?;
@@ -1271,8 +1375,8 @@ mod macos_ffi {
     use super::{
         DEFAULT_KEY_TAG_PREFIX, SEALED_KEY_VERSION, SECURE_ENCLAVE_KEY_ALGORITHM,
         SecureEnclaveAccessPolicy, SecureEnclaveBackend, SecureEnclaveKeyConfig,
-        SecureEnclaveProbeResult, SecureEnclaveSealedKey, build_sealed_key_aad,
-        validate_p256_uncompressed_public_key,
+        SecureEnclaveProbeResult, SecureEnclaveSealedKey, build_sealed_key_aad, constant_time_eq,
+        validate_p256_uncompressed_public_key, validate_tag_prefix,
     };
     use crate::error::SandboxError;
     use crate::posture::{HardwareIsolationPosture, HardwareKeyHandle};
@@ -1306,6 +1410,7 @@ mod macos_ffi {
         static kSecAttrKeySizeInBits: CFStringRef;
         static kSecAttrKeyClass: CFStringRef;
         static kSecAttrKeyClassPublic: CFStringRef;
+        static kSecAttrKeyClassPrivate: CFStringRef;
         static kSecAttrTokenID: CFStringRef;
         static kSecAttrTokenIDSecureEnclave: CFStringRef;
         static kSecPrivateKeyAttrs: CFStringRef;
@@ -1313,6 +1418,7 @@ mod macos_ffi {
         static kSecAttrApplicationTag: CFStringRef;
         static kSecAttrAccessControl: CFStringRef;
         static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
+        static kSecUseDataProtectionKeychain: CFStringRef;
         static kSecClass: CFStringRef;
         static kSecClassKey: CFStringRef;
         static kSecReturnRef: CFStringRef;
@@ -1409,6 +1515,12 @@ mod macos_ffi {
     }
 
     #[allow(unsafe_code)]
+    fn sec_attr_key_class_private() -> CFStringRef {
+        // SAFETY: `kSecAttrKeyClassPrivate` is an immutable Security.framework global constant.
+        unsafe { kSecAttrKeyClassPrivate }
+    }
+
+    #[allow(unsafe_code)]
     fn sec_attr_token_id() -> CFStringRef {
         // SAFETY: `kSecAttrTokenID` is an immutable Security.framework global constant.
         unsafe { kSecAttrTokenID }
@@ -1448,6 +1560,12 @@ mod macos_ffi {
     fn sec_attr_accessible_after_first_unlock_this_device_only() -> CFStringRef {
         // SAFETY: `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` is an immutable Security.framework constant.
         unsafe { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }
+    }
+
+    #[allow(unsafe_code)]
+    fn sec_use_data_protection_keychain() -> CFStringRef {
+        // SAFETY: `kSecUseDataProtectionKeychain` is an immutable Security.framework global constant.
+        unsafe { kSecUseDataProtectionKeychain }
     }
 
     #[allow(unsafe_code)]
@@ -1567,8 +1685,9 @@ mod macos_ffi {
 
         // SAFETY: All pointers are valid CoreFoundation/Security.framework references and
         // `error` points to an initialized local `CFErrorRef` out-parameter.
-        let ac_ref =
-            unsafe { SecAccessControlCreateWithFlags(allocator, protection, flags, &mut error) };
+        let ac_ref = unsafe {
+            SecAccessControlCreateWithFlags(allocator, protection, flags, &raw mut error)
+        };
         if ac_ref.is_null() {
             let detail = format_and_release_cf_error(error);
             return Err(SandboxError::HardwareKeyUnavailable(format!(
@@ -1590,7 +1709,7 @@ mod macos_ffi {
 
         // SAFETY: `params_ref` is a valid immutable view of `params`, and `error` is a valid
         // stack-allocated out-parameter initialized to null.
-        let key_ref = unsafe { SecKeyCreateRandomKey(params_ref, &mut error) };
+        let key_ref = unsafe { SecKeyCreateRandomKey(params_ref, &raw mut error) };
         if key_ref.is_null() {
             let detail = format_and_release_cf_error(error);
             return Err(SandboxError::HardwareKeyUnavailable(format!(
@@ -1615,6 +1734,7 @@ mod macos_ffi {
         } else {
             CFBoolean::false_value()
         };
+        let use_dp_keychain = CFBoolean::true_value();
 
         let mut private_attrs = CFMutableDictionary::<*const c_void, *const c_void>::new();
         private_attrs.set(
@@ -1647,6 +1767,12 @@ mod macos_ffi {
             sec_private_key_attrs().cast::<c_void>(),
             private_attrs.as_CFTypeRef(),
         );
+        if config.is_permanent {
+            attrs.set(
+                sec_use_data_protection_keychain().cast::<c_void>(),
+                use_dp_keychain.as_CFTypeRef(),
+            );
+        }
 
         create_random_sec_key(&attrs)
     }
@@ -1697,7 +1823,7 @@ mod macos_ffi {
         let mut error: CFErrorRef = core::ptr::null_mut();
 
         // SAFETY: `key_ptr` is a valid non-null `SecKeyRef` and `error` is a valid out-parameter.
-        let data_ref = unsafe { SecKeyCopyExternalRepresentation(key_ptr, &mut error) };
+        let data_ref = unsafe { SecKeyCopyExternalRepresentation(key_ptr, &raw mut error) };
         if data_ref.is_null() {
             let detail = format_and_release_cf_error(error);
             return Err(SandboxError::HardwareKeyOperationFailed(format!(
@@ -1738,7 +1864,7 @@ mod macos_ffi {
 
         // SAFETY: `data_ref` and `attrs_ref` are valid Core Foundation objects and `error`
         // points to an initialized local out-parameter.
-        let pub_ref = unsafe { SecKeyCreateWithData(data_ref, attrs_ref, &mut error) };
+        let pub_ref = unsafe { SecKeyCreateWithData(data_ref, attrs_ref, &raw mut error) };
         if pub_ref.is_null() {
             let detail = format_and_release_cf_error(error);
             return Err(SandboxError::HardwareKeyOperationFailed(format!(
@@ -1772,7 +1898,8 @@ mod macos_ffi {
         let dict_ref = attrs.as_concrete_TypeRef();
         // SAFETY: `dict_ref` is a valid `CFDictionaryRef`, `token_key` is a valid `CFStringRef`,
         // and `token_val` is a valid initialized out-pointer.
-        let found = unsafe { CFDictionaryGetValueIfPresent(dict_ref, token_key, &mut token_val) };
+        let found =
+            unsafe { CFDictionaryGetValueIfPresent(dict_ref, token_key, &raw mut token_val) };
         if found == 0 || token_val.is_null() {
             return Ok(false);
         }
@@ -1810,8 +1937,9 @@ mod macos_ffi {
 
         // SAFETY: All `SecKeyRef`, `CFStringRef`, and `CFDictionaryRef` arguments are valid
         // non-null Core Foundation objects and `error` is a valid local out-parameter.
-        let data_ref =
-            unsafe { SecKeyCopyKeyExchangeResult(priv_ptr, alg, peer_ptr, params_ref, &mut error) };
+        let data_ref = unsafe {
+            SecKeyCopyKeyExchangeResult(priv_ptr, alg, peer_ptr, params_ref, &raw mut error)
+        };
         if data_ref.is_null() {
             let detail = format_and_release_cf_error(error);
             return Err(SandboxError::HardwareKeyOperationFailed(format!(
@@ -1823,7 +1951,14 @@ mod macos_ffi {
         }
         // SAFETY: `data_ref` is non-null and owned under the Core Foundation Copy Rule.
         let cf_data = unsafe { CFData::wrap_under_create_rule(data_ref) };
-        let secret = SecretBuffer::with_policy(cf_data.bytes(), MemoryLockPolicy::BestEffort)?;
+        let shared_bytes = cf_data.bytes();
+        if shared_bytes.len() != 32 {
+            return Err(SandboxError::HardwareKeyOperationFailed(format!(
+                "SecKeyCopyKeyExchangeResult returned {} bytes, expected 32",
+                shared_bytes.len()
+            )));
+        }
+        let secret = SecretBuffer::with_policy(shared_bytes, MemoryLockPolicy::BestEffort)?;
         drop(cf_data);
         Ok(secret)
     }
@@ -1841,7 +1976,7 @@ mod macos_ffi {
 
         // SAFETY: `key_ptr`, `alg`, and `data_ref` are valid non-null Core Foundation objects
         // and `error` points to an initialized local out-parameter.
-        let sig_ref = unsafe { SecKeyCreateSignature(key_ptr, alg, data_ref, &mut error) };
+        let sig_ref = unsafe { SecKeyCreateSignature(key_ptr, alg, data_ref, &raw mut error) };
         if sig_ref.is_null() {
             let detail = format_and_release_cf_error(error);
             return Err(SandboxError::HardwareKeyOperationFailed(format!(
@@ -1857,11 +1992,7 @@ mod macos_ffi {
     }
 
     #[allow(unsafe_code)]
-    fn verify_ecdsa_sha256(
-        public_key: &OwnedSecKey,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<bool, SandboxError> {
+    fn verify_ecdsa_sha256(public_key: &OwnedSecKey, message: &[u8], signature: &[u8]) -> bool {
         let data = CFData::from_buffer(message);
         let sig = CFData::from_buffer(signature);
         let key_ptr = public_key.as_ptr();
@@ -1873,11 +2004,11 @@ mod macos_ffi {
         // SAFETY: `key_ptr`, `alg`, `data_ref`, and `sig_ref` are valid Core Foundation objects
         // and `error` points to an initialized local out-parameter.
         let verified =
-            unsafe { SecKeyVerifySignature(key_ptr, alg, data_ref, sig_ref, &mut error) };
+            unsafe { SecKeyVerifySignature(key_ptr, alg, data_ref, sig_ref, &raw mut error) };
         if !error.is_null() {
             let _ = format_and_release_cf_error(error);
         }
-        Ok(verified != 0)
+        verified != 0
     }
 
     fn build_keychain_tag(tag_prefix: &str, key_id: &str) -> Vec<u8> {
@@ -1891,11 +2022,24 @@ mod macos_ffi {
     fn lookup_keychain_key(tag: &[u8]) -> Result<Option<OwnedSecKey>, SandboxError> {
         let tag_data = CFData::from_buffer(tag);
         let return_ref = CFBoolean::true_value();
+        let use_dp_keychain = CFBoolean::true_value();
 
         let mut query = CFMutableDictionary::<*const c_void, *const c_void>::new();
         query.set(
             sec_class().cast::<c_void>(),
             sec_class_key().cast::<c_void>(),
+        );
+        query.set(
+            sec_use_data_protection_keychain().cast::<c_void>(),
+            use_dp_keychain.as_CFTypeRef(),
+        );
+        query.set(
+            sec_attr_token_id().cast::<c_void>(),
+            sec_attr_token_id_secure_enclave().cast::<c_void>(),
+        );
+        query.set(
+            sec_attr_key_class().cast::<c_void>(),
+            sec_attr_key_class_private().cast::<c_void>(),
         );
         query.set(
             sec_attr_application_tag().cast::<c_void>(),
@@ -1912,7 +2056,7 @@ mod macos_ffi {
 
         // SAFETY: `query_ref` is a valid `CFDictionaryRef` and `result` is an initialized local
         // out-parameter populated on `ERR_SEC_SUCCESS` under the Core Foundation Copy Rule.
-        let status = unsafe { SecItemCopyMatching(query_ref, &mut result) };
+        let status = unsafe { SecItemCopyMatching(query_ref, &raw mut result) };
         if status == ERR_SEC_ITEM_NOT_FOUND {
             return Ok(None);
         }
@@ -1927,11 +2071,24 @@ mod macos_ffi {
     #[allow(unsafe_code)]
     fn delete_keychain_key(tag: &[u8]) -> Result<bool, SandboxError> {
         let tag_data = CFData::from_buffer(tag);
+        let use_dp_keychain = CFBoolean::true_value();
 
         let mut query = CFMutableDictionary::<*const c_void, *const c_void>::new();
         query.set(
             sec_class().cast::<c_void>(),
             sec_class_key().cast::<c_void>(),
+        );
+        query.set(
+            sec_use_data_protection_keychain().cast::<c_void>(),
+            use_dp_keychain.as_CFTypeRef(),
+        );
+        query.set(
+            sec_attr_token_id().cast::<c_void>(),
+            sec_attr_token_id_secure_enclave().cast::<c_void>(),
+        );
+        query.set(
+            sec_attr_key_class().cast::<c_void>(),
+            sec_attr_key_class_private().cast::<c_void>(),
         );
         query.set(
             sec_attr_application_tag().cast::<c_void>(),
@@ -2009,10 +2166,15 @@ mod macos_ffi {
                 Ok(g) => g.len(),
                 Err(poisoned) => poisoned.into_inner().len(),
             };
+            let tag_prefix_count = match self.tag_prefixes.lock() {
+                Ok(g) => g.len(),
+                Err(poisoned) => poisoned.into_inner().len(),
+            };
             f.debug_struct("MacOsHardwareSecureEnclaveBackend")
                 .field("default_tag_prefix", &self.default_tag_prefix)
                 .field("ephemeral_key_count", &ephemeral_count)
-                .finish()
+                .field("tag_prefix_count", &tag_prefix_count)
+                .finish_non_exhaustive()
         }
     }
 
@@ -2059,6 +2221,12 @@ mod macos_ffi {
                     "Secure Enclave key `{key_id}` not found"
                 )));
             };
+            let is_se = verify_key_is_secure_enclave_backed(&keychain_key)?;
+            if !is_se {
+                return Err(SandboxError::HardwareKeyUnavailable(format!(
+                    "Keychain key `{key_id}` is not backed by kSecAttrTokenIDSecureEnclave"
+                )));
+            }
             op(&keychain_key)
         }
     }
@@ -2080,25 +2248,55 @@ mod macos_ffi {
             key_id: &str,
             config: &SecureEnclaveKeyConfig,
         ) -> Result<HardwareKeyHandle, SandboxError> {
+            validate_tag_prefix(&config.tag_prefix)?;
             let tag = build_keychain_tag(&config.tag_prefix, key_id);
+
+            if config.is_permanent {
+                {
+                    let mut guard = match self.ephemeral_keys.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    let _ = guard.remove(key_id);
+                }
+                let previous_tag = self.tag_for_key(key_id);
+                if previous_tag != tag {
+                    let _ = delete_keychain_key(&previous_tag);
+                }
+                let _ = delete_keychain_key(&tag);
+            }
+
             let private_key = create_secure_enclave_p256_key(&tag, config)?;
 
-            let is_se = verify_key_is_secure_enclave_backed(&private_key)?;
-            if !is_se {
-                return Err(SandboxError::HardwareKeyUnavailable(
-                    "generated key did not report kSecAttrTokenIDSecureEnclave".to_owned(),
-                ));
-            }
-            if export_external_representation(&private_key).is_ok() {
-                return Err(SandboxError::HardwareKeyOperationFailed(
-                    "generated Secure Enclave private key unexpectedly permitted raw export"
-                        .to_owned(),
-                ));
-            }
+            let verified_pub = (|| -> Result<Vec<u8>, SandboxError> {
+                let is_se = verify_key_is_secure_enclave_backed(&private_key)?;
+                if !is_se {
+                    return Err(SandboxError::HardwareKeyUnavailable(
+                        "generated key did not report kSecAttrTokenIDSecureEnclave".to_owned(),
+                    ));
+                }
+                if export_external_representation(&private_key).is_ok() {
+                    return Err(SandboxError::HardwareKeyOperationFailed(
+                        "generated Secure Enclave private key unexpectedly permitted raw export"
+                            .to_owned(),
+                    ));
+                }
 
-            let public_key = copy_public_key(&private_key)?;
-            let public_key_bytes = export_external_representation(&public_key)?;
-            validate_p256_uncompressed_public_key(&public_key_bytes)?;
+                let public_key = copy_public_key(&private_key)?;
+                let public_key_bytes = export_external_representation(&public_key)?;
+                validate_p256_uncompressed_public_key(&public_key_bytes)?;
+                Ok(public_key_bytes)
+            })();
+
+            let public_key_bytes = match verified_pub {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if config.is_permanent {
+                        let _ = delete_keychain_key(&tag);
+                    }
+                    return Err(err);
+                }
+            };
 
             {
                 let mut prefix_guard = match self.tag_prefixes.lock() {
@@ -2218,6 +2416,12 @@ mod macos_ffi {
                     sealed.algorithm
                 )));
             }
+            if sealed.wrapped_kek.is_some() {
+                return Err(SandboxError::HardwareKeyOperationFailed(
+                    "hardware Secure Enclave sealed key must not carry a software wrapped_kek"
+                        .to_owned(),
+                ));
+            }
             let eph_pub = import_p256_public_key(&sealed.ephemeral_public_key)?;
             let shared = self.with_private_key(&sealed.key_id, |priv_key| {
                 ecdh_x963_sha256(priv_key, &eph_pub)
@@ -2250,13 +2454,17 @@ mod macos_ffi {
 
         fn verify_challenge_signature(
             &self,
-            _key_id: &str,
+            key_id: &str,
             public_key: &[u8],
             challenge: &[u8],
             signature: &[u8],
         ) -> Result<bool, SandboxError> {
+            let managed = self.public_key(key_id)?;
+            if !constant_time_eq(&managed.public_key_bytes, public_key) {
+                return Ok(false);
+            }
             let pub_key = import_p256_public_key(public_key)?;
-            verify_ecdsa_sha256(&pub_key, challenge, signature)
+            Ok(verify_ecdsa_sha256(&pub_key, challenge, signature))
         }
 
         fn delete_key(&self, key_id: &str) -> Result<(), SandboxError> {

@@ -15,14 +15,30 @@
 (deny process-exec*)
 
 ;; Minimal read-only runtime libraries and dyld shared cache required for process startup.
-(allow file-read* file-map-executable
+;; Seatbelt SBPL requires one operation per `(allow ...)` form.
+(allow file-read*
     (subpath "/usr/lib")
     (subpath "/System/Library/Frameworks")
     (subpath "/System/Library/PrivateFrameworks")
     (subpath "/System/Library/Dyld")
     (subpath "/System/Library/dyld")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib")
     (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
-    (subpath "/System/Cryptexes/OS/System/Library/dyld"))
+    (subpath "/System/Cryptexes/OS/usr/lib")
+    (subpath "/System/Cryptexes/OS/System/Library/dyld")
+    (subpath "/private/var/db/dyld"))
+
+(allow file-map-executable
+    (subpath "/usr/lib")
+    (subpath "/System/Library/Frameworks")
+    (subpath "/System/Library/PrivateFrameworks")
+    (subpath "/System/Library/Dyld")
+    (subpath "/System/Library/dyld")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
+    (subpath "/System/Cryptexes/OS/usr/lib")
+    (subpath "/System/Cryptexes/OS/System/Library/dyld")
+    (subpath "/private/var/db/dyld"))
 
 ;; Minimal device nodes for CSPRNG and stderr sink.
 (allow file-read*
