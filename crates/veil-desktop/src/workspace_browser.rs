@@ -1139,6 +1139,9 @@ impl WorkspaceSyncManager {
         request: BrowseWorkspaceRequest,
         sink: Arc<dyn WorkspaceSyncEventSink>,
     ) -> Result<WorkspaceTreeDto, DesktopError> {
+        let initial_display_guard = app_state.current_display_protection_manager_and_epoch()?;
+        app_state.ensure_display_capture_protection_for_document_access()?;
+
         let expected_session_id = app_state.authenticated_session_id()?;
         let parsed_ws = veil_crypto::WorkspaceId::parse(request.workspace_id.trim())?;
         let target_ws_id = parsed_ws.as_str().to_owned();
@@ -1185,7 +1188,8 @@ impl WorkspaceSyncManager {
             Err(
                 err @ (DesktopError::SessionLocked(_)
                 | DesktopError::NotAuthenticated(_)
-                | DesktopError::TotpRequired(_)),
+                | DesktopError::TotpRequired(_)
+                | DesktopError::SecurityPolicyViolation(_)),
             ) => {
                 self.stop_if_generation(browse_generation);
                 return Err(err);
@@ -1245,6 +1249,48 @@ impl WorkspaceSyncManager {
             }
         };
 
+        let verify_display_protection_continuity = || -> Result<(), DesktopError> {
+            let degraded = || {
+                DesktopError::SecurityPolicyViolation(
+                    "display capture protection degraded while browsing workspace tree".to_owned(),
+                )
+            };
+            app_state
+                .ensure_display_capture_protection_for_document_access()
+                .map_err(|_| degraded())?;
+            let current_display_guard = app_state
+                .current_display_protection_manager_and_epoch()
+                .map_err(|_| degraded())?;
+            if let Some((ref initial_mgr, initial_epoch)) = initial_display_guard
+                && initial_mgr.failure_epoch() != initial_epoch
+            {
+                return Err(degraded());
+            }
+            match (&initial_display_guard, &current_display_guard) {
+                (Some((initial_mgr, initial_epoch)), Some((current_mgr, current_epoch))) => {
+                    if !Arc::ptr_eq(initial_mgr, current_mgr)
+                        || *current_epoch != *initial_epoch
+                        || current_mgr.failure_epoch() != *initial_epoch
+                    {
+                        return Err(degraded());
+                    }
+                }
+                (None, None) => {}
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(degraded());
+                }
+            }
+            Ok(())
+        };
+
+        // Re-verify display-capture protection & failure_epoch continuity immediately after
+        // `start_watch_for_session(...).await` across ALL paths (live watcher AND degraded
+        // Offline/Error fallbacks) before mutating sync posture or returning decrypted names.
+        if let Err(err) = verify_display_protection_continuity() {
+            self.stop_if_generation(browse_generation);
+            return Err(err);
+        }
+
         let mut tree = build_workspace_tree(&listing, sync_snapshot, purged_before);
 
         if !app_state.is_authenticated_session_active(expected_session_id) {
@@ -1275,6 +1321,11 @@ impl WorkspaceSyncManager {
             ));
         }
 
+        if let Err(err) = verify_display_protection_continuity() {
+            self.stop_if_generation(browse_generation);
+            return Err(err);
+        }
+
         // Post-`.await` foreign-workspace document purge: ensures an in-flight
         // `open_document_session(ws_a)` that completed during `browse_workspace_tree(ws_b)`
         // cannot survive in RAM after `ws_b` commits, scoped strictly to `expected_session_id`.
@@ -1285,6 +1336,11 @@ impl WorkspaceSyncManager {
         tree.purged_previous_document_sessions = tree
             .purged_previous_document_sessions
             .saturating_add(post_purge.purged_document_sessions);
+
+        if let Err(err) = verify_display_protection_continuity() {
+            self.stop_if_generation(browse_generation);
+            return Err(err);
+        }
 
         Ok(tree)
     }

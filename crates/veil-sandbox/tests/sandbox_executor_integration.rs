@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
 use veil_crypto::{PurgeReason, PurgeRegistry};
+use veil_sandbox::display_capture::apply_display_capture_protection_raw;
 use veil_sandbox::{
     ABSOLUTE_MAX_INHERITED_FDS, ABSOLUTE_MAX_IPC_FRAME_BYTES, ABSOLUTE_MAX_IPC_QUEUE_DEPTH,
     ABSOLUTE_MAX_IPC_TIMEOUT, DisplayCaptureMode, DisplayCaptureStatus, HardwareIsolationPosture,
@@ -33,9 +34,21 @@ use veil_sandbox::{
     IPC_FRAME_HEADER_LEN, IPC_FRAME_MAGIC, IPC_PROTOCOL_VERSION, IpcFrame, MemoryPipeConfig,
     MemoryPipePair, MockHardwareKeyProvider, MockSandboxExecutor, OsPipeSandboxExecutor,
     SandboxError, SandboxExecutor, SandboxFallbackPolicy, SandboxPlatform, SandboxPolicy,
-    SandboxSpawnSpec, SharedMemoryBacking, SharedMemoryRegion, apply_display_capture_protection,
-    decode_frame_header, encode_frame_header, read_frame_from_reader, write_frame_to_writer,
+    SandboxSpawnSpec, SharedMemoryBacking, SharedMemoryRegion, decode_frame_header,
+    encode_frame_header, read_frame_from_reader, write_frame_to_writer,
 };
+
+#[allow(unsafe_code)]
+fn apply_synthetic_win32_handle_for_test(
+    raw_handle: RawWindowHandle,
+    mode: DisplayCaptureMode,
+) -> Result<DisplayCaptureStatus, SandboxError> {
+    // SAFETY: Caller passes a synthetic `RawWindowHandle::Win32` (never an `AppKit`
+    // pointer). On Windows `user32` validates `HWND` safely without dereferencing user
+    // pointers, on macOS non-`AppKit` handles are rejected before touching `AppKit`,
+    // and on Linux/other platforms the stub returns `UnsupportedOnPlatform`.
+    unsafe { apply_display_capture_protection_raw(raw_handle, mode) }
+}
 
 #[test]
 fn sandbox_policy_hardened_validation_and_bounds() {
@@ -915,22 +928,46 @@ fn hardware_isolation_posture_mock_provider_and_display_capture_stub() {
         Err(SandboxError::HardwareKeyUnavailable(_))
     ));
 
-    // DisplayCaptureProtector Wave 1 stub returns UnsupportedOnPlatform.
+    // Native display-capture protection rejects synthetic/mismatched handles on Windows
+    // (`ERROR_INVALID_WINDOW_HANDLE`) and macOS (mismatched `Win32` handle), while
+    // platforms without a native affinity API return `UnsupportedOnPlatform`.
     let non_zero_hwnd = std::num::NonZeroIsize::new(1).expect("non-zero synthetic hwnd");
     let raw_handle = RawWindowHandle::Win32(Win32WindowHandle::new(non_zero_hwnd));
     let _ = NonNull::<u8>::dangling();
-    let status =
-        apply_display_capture_protection(raw_handle, DisplayCaptureMode::ExcludeFromCapture)
-            .expect("stub returns Ok(UnsupportedOnPlatform)");
-    assert_eq!(
-        status,
-        DisplayCaptureStatus::UnsupportedOnPlatform {
-            platform: std::env::consts::OS.to_owned(),
-        }
-    );
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let err = apply_synthetic_win32_handle_for_test(
+            raw_handle,
+            DisplayCaptureMode::ExcludeFromCapture,
+        )
+        .expect_err("synthetic Win32 HWND(1) must fail closed on Windows and macOS");
+        assert!(matches!(
+            err,
+            SandboxError::DisplayCaptureProtectionFailed(_)
+        ));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let status = apply_synthetic_win32_handle_for_test(
+            raw_handle,
+            DisplayCaptureMode::ExcludeFromCapture,
+        )
+        .expect("stub returns Ok(UnsupportedOnPlatform)");
+        assert_eq!(
+            status,
+            DisplayCaptureStatus::UnsupportedOnPlatform {
+                platform: std::env::consts::OS.to_owned(),
+            }
+        );
+    }
 
-    let status_json = serde_json::to_string(&status).expect("serialize DisplayCaptureStatus");
+    let sample_status = DisplayCaptureStatus::Protected {
+        mode: DisplayCaptureMode::MonitorOnly,
+        verified_readback: true,
+    };
+    let status_json =
+        serde_json::to_string(&sample_status).expect("serialize DisplayCaptureStatus");
     let status_parsed: DisplayCaptureStatus =
         serde_json::from_str(&status_json).expect("deserialize DisplayCaptureStatus");
-    assert_eq!(status_parsed, status);
+    assert_eq!(status_parsed, sample_status);
 }

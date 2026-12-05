@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod display_protection;
 pub mod editor_io;
 pub mod editor_runtime;
 pub mod error;
@@ -32,8 +33,13 @@ pub mod workspace_browser;
 use std::sync::Arc;
 
 use tauri::webview::NewWindowResponse;
-use tauri::{Emitter as _, RunEvent, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter as _, Manager as _, RunEvent, WebviewWindowBuilder, WindowEvent};
 
+pub use crate::display_protection::{
+    DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT, DisplayProtectionConfig, DisplayProtectionEnforcement,
+    DisplayProtectionManager, DisplayProtectionSnapshotDto, ENV_DISPLAY_CAPTURE_ENFORCEMENT,
+    ENV_DISPLAY_CAPTURE_MODE, EVENT_DISPLAY_PROTECTION_STATUS, WindowDisplayProtectionDto,
+};
 pub use crate::editor_io::{
     ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
     EditorIoCloseRequest, EditorIoCloseResponseDto, EditorIoOpenRequest, EditorIoOpenResponseDto,
@@ -87,11 +93,24 @@ pub use crate::workspace_browser::{
     WorkspaceTreeNodeDto, build_workspace_tree, classify_virtual_file,
 };
 
-/// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, the managed
-/// [`EditorRuntimeManager`], typed IPC handlers, top-level navigation + popup
-/// lockdown, and window-close zeroization hooks.
+/// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, OS display-capture
+/// protection loaded from `VEIL_DISPLAY_CAPTURE_*` environment configuration, the managed
+/// [`EditorRuntimeManager`], typed IPC handlers, top-level navigation + popup lockdown,
+/// and window-close zeroization hooks.
 pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError> {
+    let display_protection = Arc::new(DisplayProtectionManager::from_env()?);
+    build_app_with_display_protection(state, display_protection)
+}
+
+/// Builds the hardened Tauri v2 [`tauri::App`] using an explicit
+/// [`DisplayProtectionManager`] (enabling deterministic dependency injection).
+#[allow(clippy::too_many_lines)]
+pub fn build_app_with_display_protection(
+    state: Arc<DesktopAppState>,
+    display_protection: Arc<DisplayProtectionManager>,
+) -> Result<tauri::App, DesktopError> {
     validate_embedded_security_configs()?;
+    state.attach_display_protection(Arc::clone(&display_protection));
 
     let editor_manager = Arc::new(EditorRuntimeManager::new_default()?);
     let _editor_purge_hook_id = editor_manager.attach_to_desktop_state(&state);
@@ -100,6 +119,8 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
     let sync_manager = Arc::new(WorkspaceSyncManager::new());
     let _sync_purge_hook_id = sync_manager.attach_purge_hook(&state);
     let window_state = Arc::clone(&state);
+    let setup_display_protection = Arc::clone(&display_protection);
+    let event_display_protection = Arc::clone(&display_protection);
     let viewer_state = Arc::new(ViewerState::new());
     let _viewer_purge_hook = attach_viewer_purge_hook(&state, &viewer_state);
     let watermark_state = Arc::new(WatermarkState::new());
@@ -113,12 +134,13 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
     tauri::Builder::default()
         .plugin(nav_guard_plugin)
         .manage(state)
+        .manage(display_protection)
         .manage(editor_manager)
         .manage(editor_io)
         .manage(sync_manager)
         .manage(viewer_state)
         .manage(watermark_state)
-        .setup(|app| {
+        .setup(move |app| {
             let main_cfg = app
                 .config()
                 .app
@@ -133,11 +155,22 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
                     )
                 })?;
 
-            let _window = WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?
+            let window = WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?
+                .content_protected(true)
                 .devtools(cfg!(debug_assertions))
                 .on_navigation(is_allowed_navigation_url)
                 .on_new_window(|_url, _features| NewWindowResponse::Deny)
                 .build()?;
+
+            if let Err(err) =
+                setup_display_protection.protect_webview_window(&window, "window_created")
+            {
+                tracing::error!(
+                    window_label = window.label(),
+                    error = %err,
+                    "initial OS display-capture protection failed; sensitive document access will fail closed"
+                );
+            }
 
             Ok(())
         })
@@ -174,13 +207,68 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
             viewer::close_view_only_document,
             // Watermark (#44)
             watermark::get_document_watermark_spec,
+            // OS display-capture protection (#46/#47)
+            display_protection::get_display_protection_status,
+            display_protection::verify_display_protection,
         ])
-        .on_window_event(move |window, event| {
-            if matches!(
-                event,
-                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-            ) {
+        .on_window_event(move |window, event| match event {
+            WindowEvent::Focused(true)
+            | WindowEvent::Moved(_)
+            | WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. } => {
+                let (trigger, verification_res) = match event {
+                    WindowEvent::Focused(true) => (
+                        "window_focused",
+                        event_display_protection.protect_window(window, "window_focused"),
+                    ),
+                    WindowEvent::Moved(_) => (
+                        "window_moved",
+                        event_display_protection
+                            .reverify_window_on_geometry_event(window, "window_moved"),
+                    ),
+                    WindowEvent::Resized(_) => (
+                        "window_resized",
+                        event_display_protection
+                            .reverify_window_on_geometry_event(window, "window_resized"),
+                    ),
+                    WindowEvent::ScaleFactorChanged { .. } => (
+                        "scale_factor_changed",
+                        event_display_protection.protect_window(window, "scale_factor_changed"),
+                    ),
+                    _ => (
+                        "window_lifecycle",
+                        event_display_protection.protect_window(window, "window_lifecycle"),
+                    ),
+                };
+                if let Err(err) = verification_res
+                    && event_display_protection
+                        .ensure_sensitive_document_access_allowed()
+                        .is_err()
+                {
+                    tracing::error!(
+                        window_label = window.label(),
+                        trigger,
+                        error = %err,
+                        "OS display-capture re-verification failed; purging active document sessions"
+                    );
+                    let summary = window_state.purge_documents_for_display_protection_loss();
+                    if summary.purged_document_sessions > 0 || summary.purged_secret_targets > 0 {
+                        let _ = window.app_handle().emit(
+                            EVENT_SESSION_PURGED,
+                            SessionPurgeEventDto {
+                                reason: "display_protection_failed".to_owned(),
+                                purged_document_sessions: summary.purged_document_sessions,
+                                purged_secret_targets: summary.purged_secret_targets,
+                            },
+                        );
+                    }
+                }
+            }
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
                 let summary = window_state.purge_all_for_window_close();
+                if matches!(event, WindowEvent::Destroyed) {
+                    event_display_protection.unregister_window(window.label());
+                }
                 let _ = window.emit(
                     EVENT_SESSION_PURGED,
                     SessionPurgeEventDto {
@@ -190,6 +278,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
                     },
                 );
             }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .map_err(|err| DesktopError::Runtime(format!("failed to initialize Tauri runtime: {err}")))
