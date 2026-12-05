@@ -1,0 +1,5 @@
+# SELinux file contexts for Veil sandboxed worker binaries (HLR §5, §7; Phase 3 Story #60).
+
+/usr/bin/veil-worker            --  gen_context(system_u:object_r:veil_worker_exec_t,s0)
+/usr/libexec/veil/veil-worker   --  gen_context(system_u:object_r:veil_worker_exec_t,s0)
+/opt/veil/bin/veil-worker       --  gen_context(system_u:object_r:veil_worker_exec_t,s0)
