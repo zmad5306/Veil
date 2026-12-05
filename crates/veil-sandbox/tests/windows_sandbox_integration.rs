@@ -1,0 +1,1148 @@
+//! Comprehensive integration test suite for Windows `AppContainer`, ephemeral
+//! Windows Sandbox (`.wsb`), and Windows VBS Enclave bindings (Phase 3 Stories `#52`, `#53`, `#54`).
+//!
+//! - Cross-platform tests run on Linux, macOS, and Windows CI.
+//! - Real Win32 `AppContainer` live denial tests (`#[cfg(target_os = "windows")]`) run on
+//!   `windows-latest` CI and verify 9 live OS isolation invariants inside a real zero-capability
+//!   `AppContainer` child process.
+//! - Hardware-only `#[ignore]` tests verify signed VBS enclave DLL loading and optional
+//!   Windows Sandbox VM launches on provisioned enterprise Windows hosts.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use veil_crypto::{
+    MemoryLockPolicy, PurgeReason, PurgeRegistry, X25519PublicKey, generate_symmetric_key, wrap_key,
+};
+use veil_sandbox::windows::{
+    AppContainerIpcBinding, AppContainerSandboxExecutor, DEFAULT_MIN_WSB_MEMORY_MB,
+    ENCLAVE_TYPE_VBS_ID, ENCLAVE_VBS_FLAG_DEBUG_BIT, EnclaveCreateInfoVbs, EnclaveInitInfoVbs,
+    MAX_APPCONTAINER_PROFILE_NAME_LEN, MAX_ATTESTATION_REFERENCE_LEN, MAX_VALID_WSB_MEMORY_MB,
+    MIN_VALID_WSB_MEMORY_MB, MITIGATION_BLOCK_NON_MS_BINARIES_ALWAYS_ON,
+    MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON, MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON,
+    MITIGATION_HEAP_TERMINATE_ALWAYS_ON, MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON,
+    MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON, MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON,
+    MITIGATION_STRICT_HANDLE_CHECKS_ALWAYS_ON, MITIGATION_WIN32K_SYSCALL_DISABLE_ALWAYS_ON,
+    MockWsbHostProbe, MockWsbLauncher, OsWsbHostProbe, ServerHardwarePostureUpdatePayload,
+    SimulatedVbsEnclaveBackend, VbsCapabilityProbe, VbsEnclaveBackend, VbsEnclaveConfig,
+    VbsEnclaveKeyProvider, Win32VbsEnclaveBackend, WindowsSandboxExecutor, WsbAvailability,
+    WsbConfig, WsbHostProbe, WsbMappedFolder, build_unicode_environment_block,
+    build_windows_command_line, compute_mitigation_flags, generate_appcontainer_profile_name,
+    posture_report_from_probe, probe_vbs_enclave_support, validate_hardened_wsb_xml,
+};
+use veil_sandbox::{
+    HardwareIsolationPosture, HardwareKeyProvider, IpcFrame, MockSandboxExecutor,
+    ProcessMitigationPolicy, SandboxError, SandboxExecutor, SandboxFallbackPolicy, SandboxPlatform,
+    SandboxPolicy, SandboxSpawnSpec,
+};
+
+// ---------------------------------------------------------------------------
+// Story #52: Cross-Platform AppContainer Helpers & Policy Hardening Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn appcontainer_profile_name_generation_is_unique_and_compliant() {
+    let mut seen = std::collections::HashSet::new();
+    for label in [
+        "doc-worker",
+        "a very long label with /invalid\\chars!@#$%^&*()_+-=.txt",
+        "",
+        "   ",
+    ] {
+        let name = generate_appcontainer_profile_name(label).expect("generate profile name");
+        assert!(
+            name.len() <= MAX_APPCONTAINER_PROFILE_NAME_LEN,
+            "profile name `{name}` exceeded 64 chars"
+        );
+        assert!(
+            name.starts_with("veil.ac."),
+            "profile name `{name}` missing veil.ac. prefix"
+        );
+        assert!(
+            name.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')),
+            "profile name `{name}` contained invalid characters"
+        );
+        assert!(seen.insert(name), "duplicate CSPRNG profile name generated");
+    }
+}
+
+#[test]
+fn appcontainer_mitigation_flags_map_all_policy_toggles_without_legacy_32bit_bits() {
+    let default_mit = ProcessMitigationPolicy::default();
+    let default_flags = compute_mitigation_flags(&default_mit);
+
+    // Must NOT set legacy 32-bit DEP/SEHOP low bits (0x01 / 0x04) that collide on x64.
+    assert_eq!(default_flags & 0xFF, 0);
+
+    // Always-on baseline flags.
+    let always_on = MITIGATION_HEAP_TERMINATE_ALWAYS_ON
+        | MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON
+        | MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON
+        | MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON
+        | MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON;
+    assert_eq!(default_flags & always_on, always_on);
+
+    // Default policy enables strict handles + disable dynamic code, disables win32k/MS-only by default.
+    assert_ne!(default_flags & MITIGATION_STRICT_HANDLE_CHECKS_ALWAYS_ON, 0);
+    assert_ne!(
+        default_flags & MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON,
+        0
+    );
+    assert_eq!(
+        default_flags & MITIGATION_WIN32K_SYSCALL_DISABLE_ALWAYS_ON,
+        0
+    );
+    assert_eq!(
+        default_flags & MITIGATION_BLOCK_NON_MS_BINARIES_ALWAYS_ON,
+        0
+    );
+
+    let full_mit = ProcessMitigationPolicy {
+        disallow_win32k_system_calls: true,
+        block_non_microsoft_binaries: true,
+        enforce_strict_handle_checks: true,
+        disable_dynamic_code: true,
+        ..default_mit
+    };
+    let full_flags = compute_mitigation_flags(&full_mit);
+    assert_ne!(full_flags & MITIGATION_WIN32K_SYSCALL_DISABLE_ALWAYS_ON, 0);
+    assert_ne!(full_flags & MITIGATION_BLOCK_NON_MS_BINARIES_ALWAYS_ON, 0);
+
+    let minimal_mit = ProcessMitigationPolicy {
+        enforce_strict_handle_checks: false,
+        disallow_win32k_system_calls: false,
+        disable_dynamic_code: false,
+        block_non_microsoft_binaries: false,
+        ..default_mit
+    };
+    assert_eq!(compute_mitigation_flags(&minimal_mit), always_on);
+}
+
+#[test]
+fn windows_command_line_quoting_handles_spaces_quotes_and_backslashes() {
+    let program = Path::new(r"C:\Program Files\Veil\veil worker.exe");
+    let args = vec![
+        "--mode".to_owned(),
+        "hello world".to_owned(),
+        r#"a"b"#.to_owned(),
+        r"trailing\slash\".to_owned(),
+        r"trailing space\slash\".to_owned(),
+        String::new(),
+        r#"path\"quoted"#.to_owned(),
+    ];
+
+    let wide = build_windows_command_line(program, &args).expect("build command line");
+    assert_eq!(wide.last().copied(), Some(0));
+    let decoded = String::from_utf16(&wide[..wide.len() - 1]).expect("valid UTF-16");
+    assert_eq!(
+        decoded,
+        r#""C:\Program Files\Veil\veil worker.exe" --mode "hello world" "a\"b" trailing\slash\ "trailing space\slash\\" "" "path\\\"quoted""#
+    );
+
+    // NUL byte injection in argument MUST be rejected.
+    let bad = build_windows_command_line(program, &["bad\0arg".to_owned()]);
+    assert!(matches!(bad, Err(SandboxError::InvalidSpawnSpec(_))));
+}
+
+#[test]
+fn unicode_environment_block_sorts_case_insensitively_and_rejects_malformed_entries() {
+    let empty = build_unicode_environment_block(&[]).expect("empty env block");
+    assert_eq!(empty, vec![0, 0]);
+
+    let entries = vec![
+        ("Z_VAR".to_owned(), "last".to_owned()),
+        ("a_var".to_owned(), "first".to_owned()),
+        ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+    ];
+    let block = build_unicode_environment_block(&entries).expect("sorted env block");
+    assert!(block.ends_with(&[0, 0]));
+
+    let parsed: Vec<String> = block[..block.len() - 2]
+        .split(|&u| u == 0)
+        .map(|slice| String::from_utf16(slice).expect("valid utf16"))
+        .collect();
+    assert_eq!(
+        parsed,
+        vec![
+            "a_var=first".to_owned(),
+            r"SystemRoot=C:\Windows".to_owned(),
+            "Z_VAR=last".to_owned(),
+        ]
+    );
+
+    // Duplicate case-insensitive keys MUST fail closed.
+    let dup = build_unicode_environment_block(&[
+        ("Path".to_owned(), "1".to_owned()),
+        ("PATH".to_owned(), "2".to_owned()),
+    ]);
+    assert!(matches!(dup, Err(SandboxError::InvalidSpawnSpec(_))));
+
+    // Keys containing '=' or NUL or empty keys MUST fail closed.
+    for bad in [
+        (String::new(), "v".to_owned()),
+        ("A=B".to_owned(), "v".to_owned()),
+        ("A\0B".to_owned(), "v".to_owned()),
+        ("A".to_owned(), "v\0x".to_owned()),
+    ] {
+        assert!(matches!(
+            build_unicode_environment_block(&[bad]),
+            Err(SandboxError::InvalidSpawnSpec(_))
+        ));
+    }
+}
+
+#[test]
+fn appcontainer_executor_rejects_unhardened_policies_and_insufficient_fds() {
+    let executor = AppContainerSandboxExecutor::new();
+    assert_eq!(executor.name(), "windows-appcontainer");
+    assert_eq!(executor.platform(), SandboxPlatform::Windows);
+    let caps = executor.capabilities();
+    assert!(caps.network_isolation);
+    assert!(caps.filesystem_isolation);
+    assert!(caps.pid_isolation);
+    assert!(caps.memory_limit);
+    assert!(caps.cpu_quota);
+    assert!(caps.syscall_filtering);
+    assert!(caps.anonymous_memory_pipe);
+
+    let registry = PurgeRegistry::new();
+    let spec = SandboxSpawnSpec::new(r"C:\Veil\worker.exe", "policy-check");
+
+    let mut net_policy = SandboxPolicy::hardened_default();
+    net_policy.allow_network = true;
+    assert!(matches!(
+        executor.spawn(spec.clone(), &net_policy, &registry),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    let mut clip_policy = SandboxPolicy::hardened_default();
+    clip_policy.allow_clipboard = true;
+    assert!(matches!(
+        executor.spawn(spec.clone(), &clip_policy, &registry),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    let mut low_fds = SandboxPolicy::hardened_default();
+    low_fds.allowed_inherited_fds = 1;
+    assert!(matches!(
+        executor.spawn(spec.clone(), &low_fds, &registry),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // Duplicate handle env variable names MUST fail closed.
+    let bad_binding_exec = AppContainerSandboxExecutor::new().with_ipc_binding(
+        AppContainerIpcBinding::InheritedHandleEnv {
+            read_handle_env: "VEIL_IPC".to_owned(),
+            write_handle_env: "veil_ipc".to_owned(),
+        },
+    );
+    assert!(matches!(
+        bad_binding_exec.spawn(spec.clone(), &SandboxPolicy::hardened_default(), &registry),
+        Err(SandboxError::InvalidSpawnSpec(_))
+    ));
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        assert!(matches!(
+            executor.spawn(spec, &SandboxPolicy::hardened_default(), &registry),
+            Err(SandboxError::UnsupportedPlatform(_))
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Story #53: Ephemeral Windows Sandbox (.wsb) Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wsb_config_generates_hardened_xml_with_strict_escaping_and_validation() {
+    let policy = SandboxPolicy::hardened_default();
+    let folders = vec![WsbMappedFolder::read_only(
+        r"C:\Program Files\Veil & <Runtime>\'bin'",
+        Some(r#"C:\Users\WDAGUtilityAccount\Desktop\Veil "RO""#.to_owned()),
+    )];
+    let config = WsbConfig::from_policy(
+        &policy,
+        folders,
+        Some(
+            r#"C:\Users\WDAGUtilityAccount\Desktop\Veil\worker.exe --tag "<safe>&'1'""#.to_owned(),
+        ),
+    )
+    .expect("build hardened WSB config");
+
+    assert_eq!(config.memory_in_mb, DEFAULT_MIN_WSB_MEMORY_MB);
+    let xml = config.to_xml().expect("render hardened WSB XML");
+    validate_hardened_wsb_xml(&xml).expect("generated XML must pass strict validator");
+
+    assert!(xml.contains("<VGpu>Disable</VGpu>"));
+    assert!(xml.contains("<Networking>Disable</Networking>"));
+    assert!(xml.contains("<AudioInput>Disable</AudioInput>"));
+    assert!(xml.contains("<VideoInput>Disable</VideoInput>"));
+    assert!(xml.contains("<ProtectedClient>Enable</ProtectedClient>"));
+    assert!(xml.contains("<PrinterRedirection>Disable</PrinterRedirection>"));
+    assert!(xml.contains("<ClipboardRedirection>Disable</ClipboardRedirection>"));
+    assert!(xml.contains("<ReadOnly>true</ReadOnly>"));
+    assert!(xml.contains("&amp; &lt;Runtime&gt;\\&apos;bin&apos;"));
+    assert!(xml.contains("&quot;RO&quot;"));
+    assert!(!xml.contains("<Runtime>"));
+}
+
+#[test]
+fn wsb_rejects_writable_unc_traversal_control_mounts_and_weakened_xml() {
+    let policy = SandboxPolicy::hardened_default();
+
+    // Writable mapped folder MUST be rejected.
+    let writable = WsbMappedFolder {
+        host_folder: PathBuf::from(r"C:\Veil\Runtime"),
+        sandbox_folder: None,
+        read_only: false,
+    };
+    assert!(matches!(
+        WsbConfig::from_policy(&policy, vec![writable], None),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // UNC, relative, traversal, and control-char paths MUST be rejected.
+    for bad_path in [
+        r"\\fileserver\share\veil",
+        "//fileserver/share/veil",
+        r"relative\path",
+        r"C:\Veil\..\Windows\System32",
+        "C:\\Veil\\bad\npath",
+    ] {
+        let folder = WsbMappedFolder::read_only(bad_path, None);
+        assert!(
+            matches!(folder.validate(), Err(SandboxError::InvalidPolicy(_))),
+            "expected rejection for bad host folder `{bad_path}`"
+        );
+    }
+
+    // Memory bounds validation.
+    let cfg = WsbConfig::from_policy(&policy, Vec::new(), None).expect("baseline config");
+    assert!(
+        cfg.clone()
+            .with_memory_mb(MIN_VALID_WSB_MEMORY_MB - 1)
+            .is_err()
+    );
+    assert!(
+        cfg.clone()
+            .with_memory_mb(MAX_VALID_WSB_MEMORY_MB + 1)
+            .is_err()
+    );
+    assert!(cfg.with_memory_mb(2048).is_ok());
+
+    // Weakened XML manifests MUST be rejected by `validate_hardened_wsb_xml`.
+    let base_xml = WsbConfig::from_policy(
+        &policy,
+        vec![WsbMappedFolder::read_only(r"C:\Veil\Runtime", None)],
+        None,
+    )
+    .expect("base config")
+    .to_xml()
+    .expect("base xml");
+
+    for (from, to) in [
+        (
+            "<Networking>Disable</Networking>",
+            "<Networking>Enable</Networking>",
+        ),
+        (
+            "<Networking>Disable</Networking>",
+            "<Networking>Default</Networking>",
+        ),
+        (
+            "<ClipboardRedirection>Disable</ClipboardRedirection>",
+            "<ClipboardRedirection>Default</ClipboardRedirection>",
+        ),
+        ("<VGpu>Disable</VGpu>", "<VGpu>Enable</VGpu>"),
+        (
+            "<PrinterRedirection>Disable</PrinterRedirection>",
+            "<PrinterRedirection>Enable</PrinterRedirection>",
+        ),
+        (
+            "<ProtectedClient>Enable</ProtectedClient>",
+            "<ProtectedClient>Disable</ProtectedClient>",
+        ),
+        ("<ReadOnly>true</ReadOnly>", "<ReadOnly>false</ReadOnly>"),
+        ("<ReadOnly>true</ReadOnly>", ""),
+        (
+            "<AudioInput>Disable</AudioInput>",
+            "<AudioInput>Enable</AudioInput>",
+        ),
+        (
+            "<VideoInput>Disable</VideoInput>",
+            "<VideoInput>Enable</VideoInput>",
+        ),
+    ] {
+        let weakened = base_xml.replacen(from, to, 1);
+        assert!(
+            matches!(
+                validate_hardened_wsb_xml(&weakened),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
+            "expected weakened WSB XML (`{from}` -> `{to}`) to be rejected"
+        );
+    }
+
+    // Duplicate toggle injection MUST be rejected.
+    let dup_toggle = base_xml.replacen(
+        "</Configuration>",
+        "  <Networking>Enable</Networking>\n</Configuration>",
+        1,
+    );
+    assert!(matches!(
+        validate_hardened_wsb_xml(&dup_toggle),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+}
+
+#[test]
+fn wsb_executor_lifecycle_cleans_ephemeral_manifest_on_teardown_and_purge() {
+    let manifest_dir = tempfile::tempdir().expect("temp manifest dir");
+    let launcher = Arc::new(MockWsbLauncher::new());
+    let executor = WindowsSandboxExecutor::new()
+        .with_probe(Arc::new(MockWsbHostProbe::available(
+            r"C:\Windows\System32\WindowsSandbox.exe",
+        )))
+        .with_launcher(launcher.clone())
+        .with_manifest_dir(manifest_dir.path())
+        .with_mapped_folders(vec![WsbMappedFolder::read_only(r"C:\Veil\Runtime", None)])
+        .with_io_timeout(Duration::from_secs(2));
+
+    let registry = PurgeRegistry::new();
+    let policy = SandboxPolicy::hardened_default();
+    let spec = SandboxSpawnSpec::new(r"C:\Veil\editor.exe", "wsb-doc-1");
+
+    let mut proc = executor
+        .spawn(spec.clone(), &policy, &registry)
+        .expect("spawn mock WSB instance");
+    assert_eq!(executor.wsb_launches(), 1);
+    assert_eq!(launcher.active_instances(), 1);
+    assert!(proc.is_alive().expect("is_alive"));
+
+    let recorded = launcher.recorded_launches();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].manifest_existed_at_launch);
+    assert!(recorded[0].manifest_path.is_file());
+    validate_hardened_wsb_xml(&recorded[0].manifest_xml).expect("recorded XML is hardened");
+
+    // Framed zero-disk control IPC round-trip.
+    proc.channel()
+        .send_frame(&IpcFrame::new(0, b"DOC_OPEN_REQ".to_vec()))
+        .expect("send frame");
+    let reply = proc.channel().recv_frame().expect("recv frame");
+    assert_eq!(reply.flags(), 0);
+    assert_eq!(reply.payload(), b"DOC_OPEN_REQ");
+
+    // Write sentinel into attached shared memory and verify teardown scrubs both SHM and .wsb file.
+    let shm = proc
+        .shared_memory()
+        .expect("shared memory attached")
+        .clone();
+    shm.with_lock(|region| region.write_at(0, b"SENSITIVE_DOC_BYTES"))
+        .expect("write shm");
+
+    let status = proc.terminate_and_reap().expect("terminate_and_reap");
+    assert!(status.reaped);
+    assert_eq!(launcher.active_instances(), 0);
+    assert!(
+        !recorded[0].manifest_path.exists(),
+        "ephemeral .wsb manifest must be deleted after teardown"
+    );
+    let read_after = shm.with_lock(|region| region.read_at(0, 4));
+    assert!(matches!(read_after, Err(SandboxError::SharedMemoryPurged)));
+
+    // Second instance verifies PurgeRegistry::trigger() deterministically kills instance and deletes .wsb.
+    let proc2 = executor
+        .spawn(spec, &policy, &registry)
+        .expect("spawn second mock WSB instance");
+    assert_eq!(launcher.active_instances(), 1);
+    let manifest2 = launcher.recorded_launches()[1].manifest_path.clone();
+    assert!(manifest2.is_file());
+
+    let report = registry.trigger(PurgeReason::FileClose);
+    assert!(report.callbacks_invoked >= 1);
+    assert_eq!(launcher.active_instances(), 0);
+    assert!(
+        !manifest2.exists(),
+        "ephemeral .wsb manifest must be deleted on PurgeRegistry trigger"
+    );
+    drop(proc2);
+}
+
+#[test]
+fn wsb_executor_enforces_enterprise_fallback_policy_fail_closed_vs_degrade() {
+    let fallback_mock = Arc::new(MockSandboxExecutor::new_echo());
+    let executor = WindowsSandboxExecutor::new()
+        .with_probe(Arc::new(MockWsbHostProbe::unavailable(
+            "Containers-DisposableClientVM feature not installed",
+        )))
+        .with_fallback_executor(fallback_mock);
+
+    let registry = PurgeRegistry::new();
+    let spec = SandboxSpawnSpec::new(r"C:\Veil\editor.exe", "wsb-fallback-check");
+
+    // FailClosed MUST refuse to spawn and MUST NOT invoke fallback.
+    let fail_closed_policy = SandboxPolicy::hardened_default();
+    assert_eq!(
+        fail_closed_policy.fallback,
+        SandboxFallbackPolicy::FailClosed
+    );
+    let err = executor
+        .spawn(spec.clone(), &fail_closed_policy, &registry)
+        .expect_err("FailClosed must fail when WSB is unavailable");
+    assert!(matches!(err, SandboxError::SpawnFailed(_)));
+    assert_eq!(executor.fallback_invocations(), 0);
+
+    // DegradeToAppContainer MUST cleanly delegate to fallback executor and record telemetry.
+    let mut degrade_policy = SandboxPolicy::hardened_default();
+    degrade_policy.fallback = SandboxFallbackPolicy::DegradeToAppContainer;
+    let mut proc = executor
+        .spawn(spec, &degrade_policy, &registry)
+        .expect("DegradeToAppContainer should delegate cleanly");
+    assert_eq!(executor.fallback_invocations(), 1);
+    assert_eq!(executor.wsb_launches(), 0);
+
+    proc.channel()
+        .send_frame(&IpcFrame::new(0, b"FALLBACK_PING".to_vec()))
+        .expect("send via fallback");
+    let reply = proc.channel().recv_frame().expect("recv via fallback");
+    assert_eq!(reply.payload(), b"FALLBACK_PING");
+    let status = proc.terminate_and_reap().expect("reap fallback");
+    assert!(status.reaped);
+}
+
+// ---------------------------------------------------------------------------
+// Story #54: Windows VBS / Enclave Key Isolation & ABAC Posture Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vbs_enclave_abi_sizes_and_config_validation() {
+    assert_eq!(core::mem::size_of::<EnclaveCreateInfoVbs>(), 36);
+    assert_eq!(core::mem::size_of::<EnclaveInitInfoVbs>(), 8);
+
+    let default_cfg = VbsEnclaveConfig::default();
+    default_cfg
+        .validate_production()
+        .expect("default VBS config must be production valid");
+    assert_eq!(default_cfg.to_create_info().flags, 0);
+    assert_eq!(default_cfg.to_init_info().length, 8);
+    assert_eq!(default_cfg.to_init_info().thread_count, 1);
+
+    // Debug flag allowed in validate(), strictly rejected in validate_production().
+    let mut debug_cfg = default_cfg.clone();
+    debug_cfg.allow_debug = true;
+    debug_cfg
+        .validate()
+        .expect("debug config structurally valid");
+    assert_eq!(debug_cfg.to_create_info().flags, ENCLAVE_VBS_FLAG_DEBUG_BIT);
+    assert!(matches!(
+        debug_cfg.validate_production(),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // Unaligned enclave size, initial_commit > size, and zero threads MUST fail.
+    let mut unaligned = default_cfg.clone();
+    unaligned.enclave_size_bytes = 4097;
+    assert!(matches!(
+        unaligned.validate(),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    let mut commit_exceeds = default_cfg.clone();
+    commit_exceeds.initial_commit_bytes = commit_exceeds.enclave_size_bytes + 4096;
+    assert!(matches!(
+        commit_exceeds.validate(),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    let mut zero_threads = default_cfg;
+    zero_threads.thread_count = 0;
+    assert!(matches!(
+        zero_threads.validate(),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+}
+
+#[test]
+fn vbs_simulated_enclave_performs_real_x25519_envelope_unwrap_aad_check_and_purge() {
+    let backend = Arc::new(SimulatedVbsEnclaveBackend::new());
+    let provider = VbsEnclaveKeyProvider::with_backend(backend.clone());
+
+    assert_eq!(provider.backend_name(), "simulated-vbs-enclave");
+    assert_eq!(
+        provider.detect_capability(),
+        HardwareIsolationPosture::WindowsVbsEnclave
+    );
+
+    // CRITICAL ANTI-SPOOFING INVARIANT: software test double NEVER claims verified or hardware-backed!
+    assert!(!provider.is_hardware_backed());
+    let report = provider.posture_report();
+    assert_eq!(report.posture, HardwareIsolationPosture::WindowsVbsEnclave);
+    assert!(
+        !report.verified,
+        "SimulatedVbsEnclaveBackend must NEVER report verified = true"
+    );
+    assert!(report.details.contains("simulated VBS enclave"));
+
+    // Generate X25519 keypair inside simulated VBS enclave.
+    let handle = provider
+        .generate_device_key("device-key-primary")
+        .expect("generate device key");
+    assert!(!handle.hardware_backed);
+    assert_eq!(handle.public_key_bytes.len(), 32);
+    assert_eq!(backend.key_count(), 1);
+
+    // Wrap a real 256-bit DEK using `veil_crypto::wrap_key` for the enclave public key.
+    let recipient_pk =
+        X25519PublicKey::try_from_slice(&handle.public_key_bytes).expect("valid X25519 pubkey");
+    let original_dek = generate_symmetric_key(MemoryLockPolicy::NoLock).expect("generate DEK");
+    let aad = b"workspace:ws-top-secret|file:f-001|epoch:1";
+    let envelope = wrap_key(&original_dek, &recipient_pk, aad).expect("wrap DEK");
+
+    // Unwrap inside the VBS enclave provider and verify exact key recovery.
+    let recovered = provider
+        .unwrap_key_envelope("device-key-primary", &envelope, aad)
+        .expect("unwrap DEK in VBS enclave");
+    assert_eq!(
+        recovered.try_as_slice().expect("recovered slice"),
+        original_dek.try_as_slice().expect("original slice")
+    );
+
+    // Tampered AAD MUST fail authentication cleanly.
+    let tamper_err = provider.unwrap_key_envelope("device-key-primary", &envelope, b"wrong-aad");
+    assert!(tamper_err.is_err());
+
+    // Derive shared secret + sign challenge work and reject invalid inputs.
+    let shared = provider
+        .derive_shared_secret("device-key-primary", &[0x42u8; 32])
+        .expect("derive shared secret");
+    assert_eq!(shared.try_as_slice().expect("shared slice").len(), 32);
+    assert!(
+        provider
+            .derive_shared_secret("device-key-primary", &[0u8; 32])
+            .is_err()
+    );
+
+    let sig = provider
+        .sign_challenge("device-key-primary", b"server-nonce-1234")
+        .expect("sign challenge");
+    assert_eq!(sig.len(), 32);
+    assert!(provider.sign_challenge("device-key-primary", b"").is_err());
+
+    // PurgeRegistry hook MUST wipe all keys held in the VBS enclave.
+    let registry = PurgeRegistry::new();
+    let _hook_id = provider.register_with_purge_registry(&registry);
+    let _ = registry.trigger(PurgeReason::IdleTimeout);
+    assert_eq!(backend.key_count(), 0);
+    assert!(
+        provider
+            .unwrap_key_envelope("device-key-primary", &envelope, aad)
+            .is_err()
+    );
+}
+
+#[test]
+fn vbs_unavailable_fails_closed_to_software_only_and_validates_server_abac_payload() {
+    let unavailable_backend = Arc::new(SimulatedVbsEnclaveBackend::unavailable());
+    let provider = VbsEnclaveKeyProvider::with_backend(unavailable_backend);
+
+    assert_eq!(
+        provider.detect_capability(),
+        HardwareIsolationPosture::SoftwareOnly
+    );
+    assert!(!provider.is_hardware_backed());
+    let report = provider.posture_report();
+    assert_eq!(report.posture, HardwareIsolationPosture::SoftwareOnly);
+    assert!(!report.verified);
+
+    assert!(matches!(
+        provider.generate_device_key("dev-1"),
+        Err(SandboxError::HardwareKeyUnavailable(_))
+    ));
+    assert!(matches!(
+        provider.sign_challenge("dev-1", b"nonce"),
+        Err(SandboxError::HardwareKeyUnavailable(_))
+    ));
+
+    // Verify ServerHardwarePostureUpdatePayload matches `veil-server` exact JSON wire schema.
+    let payload = provider
+        .server_posture_update_payload(Some("  vbs-att-2026-12-05-host01  ".to_owned()))
+        .expect("valid server posture payload");
+    let json_val = serde_json::to_value(&payload).expect("serialize posture payload");
+    assert_eq!(json_val["hardware_isolation_posture"], "software_only");
+    assert_eq!(
+        json_val["attestation_reference"],
+        "vbs-att-2026-12-05-host01"
+    );
+
+    // Verify WindowsVbsEnclave serialization matches server snake_case contract.
+    let vbs_payload = ServerHardwarePostureUpdatePayload::new(
+        HardwareIsolationPosture::WindowsVbsEnclave,
+        Some("att-ref-01".to_owned()),
+    )
+    .expect("valid VBS posture payload");
+    let vbs_json = serde_json::to_value(&vbs_payload).expect("serialize VBS payload");
+    assert_eq!(
+        vbs_json["hardware_isolation_posture"],
+        "windows_vbs_enclave"
+    );
+    assert_eq!(vbs_json["attestation_reference"], "att-ref-01");
+
+    // Blank attestation reference normalizes to omitted (`None`).
+    let blank_payload = ServerHardwarePostureUpdatePayload::new(
+        HardwareIsolationPosture::WindowsVbsEnclave,
+        Some("   ".to_owned()),
+    )
+    .expect("blank ref normalizes to None");
+    assert_eq!(blank_payload.attestation_reference, None);
+    let blank_json = serde_json::to_value(&blank_payload).expect("serialize blank payload");
+    assert!(blank_json.get("attestation_reference").is_none());
+
+    // Oversized (> 64 bytes) or control-char attestation references MUST be rejected.
+    let too_long = "a".repeat(MAX_ATTESTATION_REFERENCE_LEN + 1);
+    assert!(matches!(
+        ServerHardwarePostureUpdatePayload::new(
+            HardwareIsolationPosture::WindowsVbsEnclave,
+            Some(too_long)
+        ),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+    assert!(matches!(
+        ServerHardwarePostureUpdatePayload::new(
+            HardwareIsolationPosture::WindowsVbsEnclave,
+            Some("bad\nref".to_owned())
+        ),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // Pure probe-to-report helper check.
+    let probe = VbsCapabilityProbe {
+        supported: true,
+        enclave_type: ENCLAVE_TYPE_VBS_ID,
+        details: "host probe ok".to_owned(),
+    };
+    let unverified = posture_report_from_probe(&probe, false, None);
+    assert_eq!(
+        unverified.posture,
+        HardwareIsolationPosture::WindowsVbsEnclave
+    );
+    assert!(!unverified.verified);
+    let verified = posture_report_from_probe(&probe, true, None);
+    assert!(verified.verified);
+
+    // System default backend uses real OS Win32VbsEnclaveBackend (never simulated).
+    let sys_provider = VbsEnclaveKeyProvider::system_default();
+    assert_eq!(sys_provider.backend_name(), "win32-vbs-enclave");
+    let _ = Win32VbsEnclaveBackend::new();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sys_probe = probe_vbs_enclave_support();
+        assert!(!sys_probe.supported);
+        assert_eq!(
+            sys_provider.detect_capability(),
+            HardwareIsolationPosture::SoftwareOnly
+        );
+        assert!(!sys_provider.is_hardware_backed());
+        assert!(matches!(
+            sys_provider.generate_device_key("k"),
+            Err(SandboxError::HardwareKeyUnavailable(_))
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Windows CI Tests (`#[cfg(target_os = "windows")]`)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+mod windows_live_tests {
+    use core::ffi::c_void;
+    use core::ptr;
+    use std::fs::File;
+    use std::io::{self, ErrorKind, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use serde::{Deserialize, Serialize};
+    use veil_crypto::{PurgeReason, PurgeRegistry};
+    use veil_sandbox::windows::{
+        AppContainerIpcBinding, AppContainerSandboxExecutor, OsWsbHostProbe, WsbHostProbe,
+        grant_all_app_packages_read_execute, probe_vbs_enclave_support,
+        query_current_process_appcontainer_status,
+    };
+    use veil_sandbox::{
+        IpcFrame, SandboxError, SandboxExecutor, SandboxPolicy, SandboxSpawnSpec,
+        read_frame_from_reader, write_frame_to_writer,
+    };
+
+    const ENV_READ_HANDLE: &str = "VEIL_AC_IPC_READ_HANDLE";
+    const ENV_WRITE_HANDLE: &str = "VEIL_AC_IPC_WRITE_HANDLE";
+    const ENV_LOOPBACK_PORT: &str = "VEIL_AC_TEST_LOOPBACK_PORT";
+    const ENV_HOST_SECRET_FILE: &str = "VEIL_AC_TEST_HOST_SECRET";
+    const ENV_RO_DIR: &str = "VEIL_AC_TEST_RO_DIR";
+    const CF_UNICODETEXT: u32 = 13;
+    const ERROR_ACCESS_DENIED_WIN32: i32 = 5;
+    const WSAEACCES_WIN32: i32 = 10_013;
+
+    // SAFETY: `OpenClipboard`, `GetClipboardData`, and `CloseClipboard` are standard `user32.dll`
+    // exports with the stable Win32 C ABI signatures declared below.
+    #[allow(unsafe_code)]
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    #[allow(unsafe_code)]
+    fn owned_file_from_handle_addr(addr: usize) -> File {
+        let raw_ptr = ptr::without_provenance_mut::<c_void>(addr);
+        // SAFETY: `addr` was passed by the parent process via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+        // and represents an exclusively owned inherited Win32 pipe handle in this child process.
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw_ptr) };
+        File::from(owned)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_open_clipboard_null() -> i32 {
+        // SAFETY: Passing NULL requests access to the current window station clipboard.
+        unsafe { OpenClipboard(ptr::null_mut()) }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_get_clipboard_unicode() -> *mut c_void {
+        // SAFETY: Called only when `OpenClipboard` succeeded in this thread.
+        unsafe { GetClipboardData(CF_UNICODETEXT) }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_close_clipboard() {
+        // SAFETY: Called only when `OpenClipboard` succeeded in this thread.
+        let _ = unsafe { CloseClipboard() };
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct ChildProbeReport {
+        is_appcontainer: bool,
+        capability_count: usize,
+        has_appcontainer_sid: bool,
+        env_stripped: bool,
+        loopback_socket_denied: bool,
+        loopback_error_detail: String,
+        external_socket_denied: bool,
+        external_error_detail: String,
+        clipboard_denied: bool,
+        clipboard_error_detail: String,
+        host_file_read_denied: bool,
+        host_file_error_detail: String,
+        readonly_dir_write_denied: bool,
+        readonly_dir_error_detail: String,
+        child_spawn_denied: bool,
+        child_spawn_error_detail: String,
+    }
+
+    fn is_socket_denied(err: &io::Error) -> bool {
+        err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(WSAEACCES_WIN32)
+    }
+
+    fn is_access_denied(err: &io::Error) -> bool {
+        err.kind() == ErrorKind::PermissionDenied
+            || err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32)
+    }
+
+    /// Self-spawned `AppContainer` child test harness. Exits immediately when invoked
+    /// normally by `cargo test` without `VEIL_AC_IPC_READ_HANDLE` in its environment.
+    #[test]
+    fn appcontainer_child_probe() {
+        let Ok(read_raw_str) = std::env::var(ENV_READ_HANDLE) else {
+            return;
+        };
+        let Ok(write_raw_str) = std::env::var(ENV_WRITE_HANDLE) else {
+            return;
+        };
+
+        let read_addr: usize = read_raw_str.parse().expect("parse read handle");
+        let write_addr: usize = write_raw_str.parse().expect("parse write handle");
+        let mut reader = owned_file_from_handle_addr(read_addr);
+        let mut writer = owned_file_from_handle_addr(write_addr);
+
+        let start = read_frame_from_reader(&mut reader, 65_536).expect("read START frame");
+        assert_eq!(start.payload(), b"START_PROBES");
+
+        let token = query_current_process_appcontainer_status().expect("query token");
+        let env_stripped = std::env::var_os("CARGO_MANIFEST_DIR").is_none()
+            && std::env::var_os("VEIL_UNALLOWED_PARENT_SECRET").is_none();
+
+        let port: u16 = std::env::var(ENV_LOOPBACK_PORT)
+            .expect("loopback port env")
+            .parse()
+            .expect("parse port");
+        let (loopback_socket_denied, loopback_error_detail) =
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(_) => (false, "unexpectedly connected to loopback".to_owned()),
+                Err(err) => (
+                    is_socket_denied(&err),
+                    format!("{err} (raw={:?})", err.raw_os_error()),
+                ),
+            };
+
+        let ext_addr: SocketAddr = "192.0.2.1:443".parse().expect("parse external addr");
+        let (external_socket_denied, external_error_detail) =
+            match TcpStream::connect_timeout(&ext_addr, Duration::from_secs(2)) {
+                Ok(_) => (false, "unexpectedly connected to external IP".to_owned()),
+                Err(err) => (
+                    is_socket_denied(&err),
+                    format!("{err} (raw={:?})", err.raw_os_error()),
+                ),
+            };
+
+        let (clipboard_denied, clipboard_error_detail) = if os_open_clipboard_null() == 0 {
+            let err = io::Error::last_os_error();
+            (
+                err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32),
+                format!("OpenClipboard denied: {err} (raw={:?})", err.raw_os_error()),
+            )
+        } else {
+            let data = os_get_clipboard_unicode();
+            let err = io::Error::last_os_error();
+            os_close_clipboard();
+            (
+                data.is_null() && err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32),
+                format!(
+                    "OpenClipboard succeeded, GetClipboardData={:?}, err={err} (raw={:?})",
+                    data,
+                    err.raw_os_error()
+                ),
+            )
+        };
+
+        let host_secret = PathBuf::from(std::env::var(ENV_HOST_SECRET_FILE).expect("secret path"));
+        let (host_file_read_denied, host_file_error_detail) = match std::fs::read(&host_secret) {
+            Ok(_) => (false, "unexpectedly read host secret file".to_owned()),
+            Err(err) => (
+                is_access_denied(&err),
+                format!("{err} (raw={:?})", err.raw_os_error()),
+            ),
+        };
+
+        let ro_dir = PathBuf::from(std::env::var(ENV_RO_DIR).expect("ro dir path"));
+        let (readonly_dir_write_denied, readonly_dir_error_detail) =
+            match std::fs::write(ro_dir.join("escape.txt"), b"escape") {
+                Ok(()) => (
+                    false,
+                    "unexpectedly wrote into read-only directory".to_owned(),
+                ),
+                Err(err) => (
+                    is_access_denied(&err),
+                    format!("{err} (raw={:?})", err.raw_os_error()),
+                ),
+            };
+
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let whoami_path = PathBuf::from(sys_root).join("System32").join("whoami.exe");
+        let (child_spawn_denied, child_spawn_error_detail) =
+            match Command::new(&whoami_path).status() {
+                Ok(status) => (false, format!("unexpectedly spawned child: {status}")),
+                Err(err) => (true, format!("{err} (raw={:?})", err.raw_os_error())),
+            };
+
+        let report = ChildProbeReport {
+            is_appcontainer: token.is_appcontainer,
+            capability_count: token.capability_count,
+            has_appcontainer_sid: token.appcontainer_sid.is_some(),
+            env_stripped,
+            loopback_socket_denied,
+            loopback_error_detail,
+            external_socket_denied,
+            external_error_detail,
+            clipboard_denied,
+            clipboard_error_detail,
+            host_file_read_denied,
+            host_file_error_detail,
+            readonly_dir_write_denied,
+            readonly_dir_error_detail,
+            child_spawn_denied,
+            child_spawn_error_detail,
+        };
+
+        let json_bytes = serde_json::to_vec(&report).expect("serialize probe report");
+        write_frame_to_writer(&mut writer, &IpcFrame::new(0, json_bytes), 65_536)
+            .expect("write probe report frame");
+        writer.flush().expect("flush probe report frame");
+    }
+
+    #[test]
+    fn windows_appcontainer_live_denial_integration_test() {
+        let test_bin_dir = tempfile::tempdir().expect("temp test bin dir");
+        let child_exe = test_bin_dir.path().join("veil_ac_child.exe");
+        let current_exe = std::env::current_exe().expect("current_exe");
+        std::fs::copy(&current_exe, &child_exe).expect("copy test binary");
+        grant_all_app_packages_read_execute(test_bin_dir.path())
+            .expect("grant ALL APPLICATION PACKAGES RX on test_bin_dir");
+
+        let host_secret_dir = tempfile::tempdir().expect("host secret dir");
+        let host_secret_file = host_secret_dir.path().join("host_secret.txt");
+        std::fs::write(&host_secret_file, b"TOP_SECRET_HOST_DATA").expect("write host secret");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let mut spec = SandboxSpawnSpec::new(&child_exe, "ac-live-denial")
+            .with_args([
+                "--exact",
+                "windows_live_tests::appcontainer_child_probe",
+                "--test-threads=1",
+                "--quiet",
+            ])
+            .with_working_dir(test_bin_dir.path())
+            .with_env(ENV_LOOPBACK_PORT, port.to_string())
+            .with_env(
+                ENV_HOST_SECRET_FILE,
+                host_secret_file.to_string_lossy().into_owned(),
+            )
+            .with_env(
+                ENV_RO_DIR,
+                test_bin_dir.path().to_string_lossy().into_owned(),
+            );
+
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            spec = spec.with_env("SystemRoot", sys_root);
+        }
+
+        let executor = AppContainerSandboxExecutor::new()
+            .with_ipc_binding(AppContainerIpcBinding::InheritedHandleEnv {
+                read_handle_env: ENV_READ_HANDLE.to_owned(),
+                write_handle_env: ENV_WRITE_HANDLE.to_owned(),
+            })
+            .with_io_timeout(Duration::from_secs(15));
+
+        let registry = PurgeRegistry::new();
+        let policy = SandboxPolicy::hardened_default();
+
+        let mut proc = executor
+            .spawn(spec, &policy, &registry)
+            .expect("spawn live AppContainer child");
+        assert!(proc.pid().is_some());
+
+        let shm = proc.shared_memory().expect("shared memory").clone();
+        shm.with_lock(|region| region.write_at(0, b"PLAINTEXT_SENTINEL"))
+            .expect("write sentinel");
+
+        proc.channel()
+            .send_frame(&IpcFrame::new(0, b"START_PROBES".to_vec()))
+            .expect("send START_PROBES");
+        let reply = proc.channel().recv_frame().expect("recv probe report");
+        let report: ChildProbeReport =
+            serde_json::from_slice(reply.payload()).expect("deserialize probe report");
+
+        assert!(report.is_appcontainer, "child must run inside AppContainer");
+        assert_eq!(report.capability_count, 0, "child must have 0 capabilities");
+        assert!(
+            report.has_appcontainer_sid,
+            "child must have AppContainer SID"
+        );
+        assert!(
+            report.env_stripped,
+            "ambient parent env vars must be stripped"
+        );
+        assert!(
+            report.loopback_socket_denied,
+            "loopback socket must be denied: {}",
+            report.loopback_error_detail
+        );
+        assert!(
+            report.external_socket_denied,
+            "external socket must be denied: {}",
+            report.external_error_detail
+        );
+        assert!(
+            report.clipboard_denied,
+            "clipboard read must be denied by Job UI limits: {}",
+            report.clipboard_error_detail
+        );
+        assert!(
+            report.host_file_read_denied,
+            "host secret file read must be denied: {}",
+            report.host_file_error_detail
+        );
+        assert!(
+            report.readonly_dir_write_denied,
+            "write to RX-only dir must be denied: {}",
+            report.readonly_dir_error_detail
+        );
+        assert!(
+            report.child_spawn_denied,
+            "child process spawn must be denied: {}",
+            report.child_spawn_error_detail
+        );
+        assert!(!test_bin_dir.path().join("escape.txt").exists());
+
+        let status = proc.terminate_and_reap().expect("terminate_and_reap");
+        assert!(status.reaped);
+        let post_read = shm.with_lock(|region| region.read_at(0, 4));
+        assert!(matches!(post_read, Err(SandboxError::SharedMemoryPurged)));
+        drop(listener);
+        let _ = registry.trigger(PurgeReason::AppTermination);
+    }
+
+    #[test]
+    fn windows_live_vbs_and_wsb_probes_execute_cleanly() {
+        let vbs_probe = probe_vbs_enclave_support();
+        assert_eq!(vbs_probe.enclave_type, 16);
+        assert!(!vbs_probe.details.is_empty());
+
+        let wsb_avail = OsWsbHostProbe::new().probe();
+        let _ = wsb_avail.is_available();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware-Only Verification Tests (Documented in docs/sandbox/windows-sandbox-and-vbs.md)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "requires VBS/VSM-enabled Windows host and signed VBS enclave DLL"]
+fn hardware_vbs_enclave_probe_and_initialization() {
+    let probe = probe_vbs_enclave_support();
+    assert!(
+        probe.supported,
+        "VBS enclave support not active on this host: {}",
+        probe.details
+    );
+
+    if let Ok(dll_path) = std::env::var("VEIL_VBS_ENCLAVE_DLL") {
+        let cfg = VbsEnclaveConfig {
+            enclave_image_path: Some(PathBuf::from(dll_path)),
+            ..VbsEnclaveConfig::default()
+        };
+        let backend = Win32VbsEnclaveBackend::with_config(cfg);
+        backend
+            .initialize_enclave()
+            .expect("initialize signed Veil VBS enclave DLL");
+        assert!(backend.is_enclave_loaded());
+        backend.purge_all_keys();
+    }
+}
+
+#[test]
+#[ignore = "requires Windows Pro/Enterprise host with Containers-DisposableClientVM feature enabled"]
+fn hardware_windows_sandbox_feature_available() {
+    let availability = OsWsbHostProbe::new().probe();
+    assert!(
+        matches!(availability, WsbAvailability::Available { .. }),
+        "Windows Sandbox feature unavailable: {availability:?}"
+    );
+}
