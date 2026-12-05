@@ -51,6 +51,7 @@ use veil_storage::{
     NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend, VersionToken,
 };
 
+use crate::display_protection::DisplayProtectionManager;
 use crate::error::DesktopError;
 use crate::ipc::{
     AppStatusDto, CloseDocumentSessionResponseDto, ListWorkspaceEntriesRequest,
@@ -317,13 +318,19 @@ impl fmt::Debug for SessionSlot {
     }
 }
 
-/// Active decrypted document sessions plus monotonic workspace-switch epoch and
-/// active workspace scope protected by `DesktopAppState::active_documents` (always
-/// acquired AFTER `DesktopAppState::session` in canonical lock order).
+/// Callback invoked when active decrypted documents are purged due to
+/// display-capture protection loss (returning cleared subsystem record count).
+type DocumentLossHook = Arc<dyn Fn() -> usize + Send + Sync>;
+
+/// Active decrypted document sessions plus monotonic workspace-switch epoch,
+/// display-protection purge epoch, and active workspace scope protected by
+/// `DesktopAppState::active_documents` (always acquired AFTER `DesktopAppState::session`
+/// in canonical lock order).
 #[derive(Default)]
 struct ActiveDocumentsState {
     docs: BTreeMap<Uuid, ActiveDocumentSession>,
     workspace_switch_epoch: u64,
+    display_protection_purge_epoch: u64,
     active_workspace_scope: Option<String>,
 }
 
@@ -343,6 +350,8 @@ pub struct DesktopAppState {
     active_documents: Mutex<ActiveDocumentsState>,
     custom_storage_backend: Mutex<Option<Arc<dyn StorageBackend>>>,
     default_nextcloud_backend: Mutex<Option<Arc<NextcloudSyncBackend>>>,
+    display_protection: Mutex<Option<Arc<DisplayProtectionManager>>>,
+    document_loss_hooks: Mutex<Vec<DocumentLossHook>>,
 }
 
 impl fmt::Debug for DesktopAppState {
@@ -386,6 +395,8 @@ impl DesktopAppState {
             active_documents: Mutex::new(ActiveDocumentsState::default()),
             custom_storage_backend: Mutex::new(None),
             default_nextcloud_backend: Mutex::new(None),
+            display_protection: Mutex::new(None),
+            document_loss_hooks: Mutex::new(Vec::new()),
         })
     }
 
@@ -958,6 +969,9 @@ impl DesktopAppState {
         &self,
         request: ListWorkspaceEntriesRequest,
     ) -> Result<WorkspaceEntriesDto, DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+        let initial_display_guard = self.current_display_protection_manager_and_epoch()?;
+
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
         let passphrase_handle = op_registry.register_secret(request.passphrase);
@@ -1112,8 +1126,17 @@ impl DesktopAppState {
         });
         manifest_handle.purge_now();
 
-        // Enforce session continuity after async I/O so an in-flight listing cannot leak
-        // decrypted workspace names or virtual filenames after lock, logout, or account switch.
+        // Enforce display-capture protection & session continuity after async I/O so an
+        // in-flight listing cannot leak decrypted workspace names or virtual filenames
+        // after display-protection degradation, lock, logout, or account switch.
+        self.ensure_display_capture_protection_for_document_access()?;
+        if let Some((ref mgr, initial_epoch)) = initial_display_guard
+            && mgr.failure_epoch() != initial_epoch
+        {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "display capture protection degraded while listing workspace entries".to_owned(),
+            ));
+        }
         if !self.is_authenticated_session(expected_session_id) {
             return Err(DesktopError::SessionLocked(
                 "session changed, locked, or logged out while listing workspace entries".to_owned(),
@@ -1152,6 +1175,9 @@ impl DesktopAppState {
         request: OpenDocumentSessionRequest,
         requested_mode: Option<CapabilityAccessMode>,
     ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+        let initial_display_guard = self.current_display_protection_manager_and_epoch()?;
+
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
         let passphrase_handle = op_registry.register_secret(request.passphrase);
@@ -1165,8 +1191,12 @@ impl DesktopAppState {
             )));
         }
 
-        let (session_handle, expected_session_id, initial_switch_epoch) =
-            self.clone_authenticated_session_with_switch_epoch(&op_registry)?;
+        let (
+            session_handle,
+            expected_session_id,
+            initial_switch_epoch,
+            initial_display_purge_epoch,
+        ) = self.clone_authenticated_session_with_epochs(&op_registry)?;
         let device_id = session_handle
             .with_lock(|session| resolve_device_id(session, request.device_id.as_deref()))?;
         let keypair_handle = self.unlock_device_keypair(
@@ -1292,10 +1322,27 @@ impl DesktopAppState {
             _plaintext_handle: plaintext_handle,
         };
 
-        // Atomically verify exact session continuity (`session_id == expected_session_id`)
-        // AND workspace-switch epoch/scope validity, then insert `active_doc` in canonical
+        // Re-verify display-capture protection AFTER all `.await` boundaries and
+        // decryption, strictly BEFORE acquiring `session -> active_documents`.
+        if let Err(err) = self.ensure_display_capture_protection_for_document_access() {
+            let _ = active_doc.purge_and_close();
+            drop(active_doc);
+            return Err(err);
+        }
+        let commit_display_guard = match self.current_display_protection_manager_and_epoch() {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = active_doc.purge_and_close();
+                drop(active_doc);
+                return Err(err);
+            }
+        };
+
+        // Atomically verify exact session continuity (`session_id == expected_session_id`),
+        // unconditional display-protection purge & failure epoch continuity, AND
+        // workspace-switch epoch/scope validity, then insert `active_doc` in canonical
         // lock order (`session` -> `active_documents`).
-        let rejection: Option<(ActiveDocumentSession, &'static str)> = {
+        let rejection: Option<(ActiveDocumentSession, DesktopError)> = {
             let slot = lock_unpoisoned(&self.session);
             let matches_expected = matches!(
                 *slot,
@@ -1303,30 +1350,56 @@ impl DesktopAppState {
             );
             if matches_expected {
                 let mut docs_state = lock_unpoisoned(&self.active_documents);
+                let display_purge_unchanged =
+                    docs_state.display_protection_purge_epoch == initial_display_purge_epoch;
+                let initial_failure_epoch_unchanged = initial_display_guard
+                    .as_ref()
+                    .is_none_or(|(mgr, initial_epoch)| mgr.failure_epoch() == *initial_epoch);
+                let commit_failure_epoch_unchanged = commit_display_guard
+                    .as_ref()
+                    .is_none_or(|(mgr, commit_epoch)| mgr.failure_epoch() == *commit_epoch);
                 let workspace_still_valid = docs_state.workspace_switch_epoch
                     == initial_switch_epoch
                     || docs_state.active_workspace_scope.as_deref() == Some(core_ws_id.as_str());
-                if workspace_still_valid {
+
+                if !display_purge_unchanged
+                    || !initial_failure_epoch_unchanged
+                    || !commit_failure_epoch_unchanged
+                {
+                    Some((
+                        active_doc,
+                        DesktopError::SecurityPolicyViolation(
+                            "display capture protection degraded or purged while opening document; buffers purged"
+                                .to_owned(),
+                        ),
+                    ))
+                } else if workspace_still_valid {
                     docs_state.docs.insert(document_session_id, active_doc);
                     None
                 } else {
                     Some((
                         active_doc,
-                        "workspace switched or purged while opening document; buffers purged",
+                        DesktopError::SessionLocked(
+                            "workspace switched or purged while opening document; buffers purged"
+                                .to_owned(),
+                        ),
                     ))
                 }
             } else {
                 Some((
                     active_doc,
-                    "session changed, locked, or logged out while opening document; buffers purged",
+                    DesktopError::SessionLocked(
+                        "session changed, locked, or logged out while opening document; buffers purged"
+                            .to_owned(),
+                    ),
                 ))
             }
         };
 
-        if let Some((rejected_doc, msg)) = rejection {
+        if let Some((rejected_doc, err)) = rejection {
             let _ = rejected_doc.purge_and_close();
             drop(rejected_doc);
-            return Err(DesktopError::SessionLocked(msg.to_owned()));
+            return Err(err);
         }
 
         tracing::info!(
@@ -1464,6 +1537,8 @@ impl DesktopAppState {
     where
         F: FnOnce(Uuid, &OpenDocumentSessionDto, &[u8]) -> Result<R, DesktopError>,
     {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let now = self.now();
         let slot = lock_unpoisoned(&self.session);
         let active_session_id = match &*slot {
@@ -1581,6 +1656,8 @@ impl DesktopAppState {
         &self,
         doc_id: Uuid,
     ) -> Result<(Uuid, OpenDocumentSessionDto), DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let slot = lock_unpoisoned(&self.session);
         let session_id = match &*slot {
             SessionSlot::Unauthenticated => {
@@ -1672,6 +1749,8 @@ impl DesktopAppState {
         expected_session_id: Uuid,
         document_session_id: Option<Uuid>,
     ) -> Result<(), DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => {
@@ -1730,6 +1809,8 @@ impl DesktopAppState {
     where
         F: FnOnce(&OpenDocumentSessionDto, &[u8]) -> Result<R, DesktopError>,
     {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let slot = lock_unpoisoned(&self.session);
         let active_session_id = match &*slot {
             SessionSlot::Unauthenticated => {
@@ -2157,10 +2238,10 @@ impl DesktopAppState {
         }
     }
 
-    fn clone_authenticated_session_with_switch_epoch(
+    fn clone_authenticated_session_with_epochs(
         &self,
         op_registry: &PurgeRegistry,
-    ) -> Result<(SharedSecretHandle<LocalSession>, Uuid, u64), DesktopError> {
+    ) -> Result<(SharedSecretHandle<LocalSession>, Uuid, u64, u64), DesktopError> {
         // Canonical lock order: `session` -> `active_documents`.
         let slot = lock_unpoisoned(&self.session);
         match &*slot {
@@ -2176,13 +2257,16 @@ impl DesktopAppState {
             SessionSlot::Authenticated {
                 handle, session_id, ..
             } => {
-                let initial_switch_epoch =
-                    lock_unpoisoned(&self.active_documents).workspace_switch_epoch;
+                let docs = lock_unpoisoned(&self.active_documents);
+                let initial_switch_epoch = docs.workspace_switch_epoch;
+                let initial_display_purge_epoch = docs.display_protection_purge_epoch;
+                drop(docs);
                 let copy = handle.with_lock(|v| v.clone());
                 Ok((
                     op_registry.register_secret(copy),
                     *session_id,
                     initial_switch_epoch,
+                    initial_display_purge_epoch,
                 ))
             }
         }
@@ -2299,6 +2383,8 @@ impl DesktopAppState {
         expected_session_id: Option<Uuid>,
         op_registry: &PurgeRegistry,
     ) -> Result<EditableSaveSnapshot, DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let now = self.now();
         let slot = lock_unpoisoned(&self.session);
         let (session_handle, active_session_id) = match &*slot {
@@ -2398,6 +2484,8 @@ impl DesktopAppState {
         document_session_id: Uuid,
         initial_switch_epoch: u64,
     ) -> Result<(), DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+
         let now = self.now();
         let slot = lock_unpoisoned(&self.session);
         match &*slot {
@@ -2462,6 +2550,11 @@ impl DesktopAppState {
         initial_switch_epoch: u64,
         mut commit: SavedDocumentCommit,
     ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        if let Err(err) = self.ensure_display_capture_protection_for_document_access() {
+            commit.plaintext.purge();
+            return Err(err);
+        }
+
         let slot = lock_unpoisoned(&self.session);
         let session_matches = matches!(
             *slot,
@@ -2503,6 +2596,121 @@ impl DesktopAppState {
         doc._plaintext_handle = doc.doc_registry.register_secret(commit.plaintext);
 
         Ok(doc.summary.clone())
+    }
+
+    // -----------------------------------------------------------------------
+    // OS Display-Capture Protection Helpers (#46 / #47)
+    // -----------------------------------------------------------------------
+
+    /// Attaches a [`DisplayProtectionManager`] used to enforce fail-closed OS
+    /// display-capture protection before sensitive documents or workspace metadata
+    /// are opened, listed, viewed, edited, watermarked, or saved.
+    pub fn attach_display_protection(&self, manager: Arc<DisplayProtectionManager>) {
+        if let Ok(mut guard) = self.display_protection.lock() {
+            *guard = Some(manager);
+        } else {
+            tracing::error!(
+                "display protection manager mutex poisoned during attach; keeping fail-closed poisoned state"
+            );
+        }
+    }
+
+    /// Returns the attached [`DisplayProtectionManager`], if configured and unlocked.
+    #[must_use]
+    pub fn display_protection_manager(&self) -> Option<Arc<DisplayProtectionManager>> {
+        self.display_protection
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Registers a callback invoked when active decrypted documents are purged due
+    /// to display-capture protection loss (without logging out the user).
+    ///
+    /// Callbacks execute strictly after `session` and `active_documents` locks are
+    /// released and return the count of cleared subsystem records (e.g., view-only
+    /// renderer sessions).
+    pub fn register_document_loss_hook<F>(&self, hook: F)
+    where
+        F: Fn() -> usize + Send + Sync + 'static,
+    {
+        lock_unpoisoned(&self.document_loss_hooks).push(Arc::new(hook));
+    }
+
+    fn current_display_protection_manager_and_epoch(
+        &self,
+    ) -> Result<Option<(Arc<DisplayProtectionManager>, u64)>, DesktopError> {
+        let manager = match self.display_protection.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_poisoned) => {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "display capture protection state lock poisoned; failing closed".to_owned(),
+                ));
+            }
+        };
+        Ok(manager.map(|mgr| {
+            let epoch = mgr.failure_epoch();
+            (mgr, epoch)
+        }))
+    }
+
+    /// Verifies that OS display-capture protection permits sensitive document access.
+    ///
+    /// Clones the manager `Arc` and releases `self.display_protection` before running
+    /// policy evaluation so no mutex is ever nested with `self.session` or
+    /// `self.active_documents`. Fails closed without panicking if the mutex is poisoned.
+    pub fn ensure_display_capture_protection_for_document_access(
+        &self,
+    ) -> Result<(), DesktopError> {
+        let manager = match self.display_protection.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_poisoned) => {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "display capture protection state lock poisoned; failing closed".to_owned(),
+                ));
+            }
+        };
+        if let Some(mgr) = manager {
+            mgr.ensure_sensitive_document_access_allowed()?;
+        }
+        Ok(())
+    }
+
+    /// Immediately closes and zeroizes all active decrypted Rust-side document sessions
+    /// and invokes registered document-loss hooks (such as [`crate::viewer::ViewerState`])
+    /// when OS display-capture protection degrades mid-session (without logging out the
+    /// authenticated user), acquiring locks strictly in canonical `session` ->
+    /// `active_documents` order.
+    #[must_use]
+    pub fn purge_documents_for_display_protection_loss(&self) -> PurgeSummary {
+        let drained = {
+            // Canonical lock order: `session` -> `active_documents`.
+            let _session_guard = lock_unpoisoned(&self.session);
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            docs.display_protection_purge_epoch =
+                docs.display_protection_purge_epoch.saturating_add(1);
+            drain_active_documents_locked(&mut docs)
+        };
+        let mut summary = purge_drained_documents(drained);
+
+        // Snapshot hooks and release `document_loss_hooks` before invoking them so
+        // subsystem locks (e.g., `ViewerState`) never nest with `DesktopAppState` locks.
+        let hooks: Vec<DocumentLossHook> = lock_unpoisoned(&self.document_loss_hooks).clone();
+        let mut cleared_subsystem_sessions: usize = 0;
+        for hook in hooks {
+            cleared_subsystem_sessions = cleared_subsystem_sessions.saturating_add(hook());
+        }
+        summary.purged_secret_targets = summary
+            .purged_secret_targets
+            .saturating_add(cleared_subsystem_sessions);
+
+        tracing::warn!(
+            purged_document_sessions = summary.purged_document_sessions,
+            cleared_subsystem_sessions,
+            purged_secret_targets = summary.purged_secret_targets,
+            "purged active decrypted document sessions due to display-capture protection failure"
+        );
+        summary
     }
 
     #[cfg(test)]
@@ -2849,5 +3057,31 @@ mod tests {
         let mut expected = vec![valid_sync_ws.as_str(), valid_state_ws.as_str()];
         expected.sort_unstable();
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn poisoned_display_protection_slot_mutex_fails_closed_without_panicking() {
+        let tmp = tempdir().unwrap();
+        let state = Arc::new(test_state(&tmp));
+
+        let poison_state = Arc::clone(&state);
+        let join_res = std::thread::spawn(move || {
+            let _guard = poison_state
+                .display_protection
+                .lock()
+                .expect("acquire display_protection lock to poison");
+            panic!("intentional panic while holding DesktopAppState::display_protection");
+        })
+        .join();
+        assert!(join_res.is_err(), "poisoning thread must panic");
+
+        let err = state
+            .ensure_display_capture_protection_for_document_access()
+            .expect_err("poisoned display_protection lock must fail closed");
+        assert!(matches!(
+            err,
+            DesktopError::SecurityPolicyViolation(ref msg) if msg.contains("poisoned")
+        ));
+        assert!(state.display_protection_manager().is_none());
     }
 }

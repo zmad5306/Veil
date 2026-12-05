@@ -527,9 +527,20 @@ impl ViewerState {
     }
 }
 
-/// Registers a [`veil_crypto::PurgeRegistry`] hook on `state` so lock, logout,
-/// window close, and application exit automatically clear all [`ViewerState`] records.
+/// Registers lifecycle purge hooks on `state` so lock, logout, window close,
+/// application exit, and display-capture protection loss automatically clear
+/// all [`ViewerState`] records.
 pub fn attach_viewer_purge_hook(state: &DesktopAppState, viewer: &Arc<ViewerState>) -> u64 {
+    let viewer_for_display_loss = Arc::clone(viewer);
+    state.register_document_loss_hook(move || {
+        let cleared = viewer_for_display_loss.clear_all();
+        tracing::debug!(
+            cleared_viewer_sessions = cleared,
+            "cleared view-only viewer session registry on display-capture protection loss"
+        );
+        cleared
+    });
+
     let viewer_ref = Arc::clone(viewer);
     state
         .session_purge_registry()
