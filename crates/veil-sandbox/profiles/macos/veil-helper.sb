@@ -1,0 +1,36 @@
+(version 1)
+
+;; Veil isolated helper/editor Seatbelt profile (HLR §5, §7; Story #56).
+;; Default-deny posture: zero network, zero filesystem writes, zero clipboard/XPC
+;; Mach lookups, zero POSIX shared memory, and zero child process spawning.
+(deny default)
+
+;; Explicit defense-in-depth deny rules.
+(deny network*)
+(deny file-write*)
+(deny ipc-posix-shm*)
+(deny mach-lookup)
+(deny sysctl-write)
+(deny process-fork)
+(deny process-exec*)
+
+;; Minimal read-only runtime libraries and dyld shared cache required for process startup.
+(allow file-read* file-map-executable
+    (subpath "/usr/lib")
+    (subpath "/System/Library/Frameworks")
+    (subpath "/System/Library/PrivateFrameworks")
+    (subpath "/System/Library/Dyld")
+    (subpath "/System/Library/dyld")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
+    (subpath "/System/Cryptexes/OS/System/Library/dyld"))
+
+;; Minimal device nodes for CSPRNG and stderr sink.
+(allow file-read*
+    (literal "/dev/null")
+    (literal "/dev/urandom"))
+
+;; Metadata traversal and self-only introspection/signals for inherited IPC pipes.
+(allow file-read-metadata)
+(allow sysctl-read)
+(allow signal (target self))
+(allow process-info* (target self))

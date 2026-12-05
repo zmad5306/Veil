@@ -1,0 +1,1008 @@
+//! Integration test suite for Phase 3 Wave 2 Stories `#56` & `#57`:
+//! - `#56`: macOS App Sandbox entitlements manifests, pure-Rust XML plist auditor,
+//!   `codesign -d --entitlements :-` verification script & parser, hardened Seatbelt
+//!   (SBPL) profile builder/validator, and [`MacOsAppSandboxExecutor`].
+//! - `#57`: Apple Secure Enclave hardware capability detection, honest software/mock
+//!   cryptographic provider (`SoftwareOnly`), P-256 ↔ X25519 envelope sealing/unwrapping,
+//!   ephemeral key-exchange signing & verification, private-key non-exportability, and
+//!   `veil-server` ABAC posture payload serialization.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+
+use std::path::Path;
+
+use veil_crypto::{
+    ClientKeyPair, MemoryLockPolicy, PurgeRegistry, generate_symmetric_key, unwrap_key, wrap_key,
+};
+use veil_sandbox::macos::{
+    AppleSecureEnclaveProvider, DEFAULT_DESKTOP_ENTITLEMENTS, DEFAULT_HELPER_ENTITLEMENTS,
+    DEFAULT_HELPER_SEATBELT_PROFILE, EntitlementViolationKind, EntitlementsRole,
+    MacOsAppSandboxExecutor, MacOsSandboxMode, P256_UNCOMPRESSED_POINT_PREFIX,
+    P256_UNCOMPRESSED_PUBLIC_KEY_LEN, SECURE_ENCLAVE_KEY_ALGORITHM, SOFTWARE_MOCK_KEY_ALGORITHM,
+    SeatbeltProfileBuilder, SecureEnclaveAttestationPayload, SecureEnclaveKeyConfig,
+    audit_entitlements_xml, build_attestation_reference, parse_entitlements_plist,
+    probe_hardware_secure_enclave, validate_attestation_reference, validate_entitlements,
+    validate_p256_uncompressed_public_key, validate_sbpl_path, validate_seatbelt_profile,
+    verify_binary_entitlements_via_codesign,
+};
+use veil_sandbox::{
+    HardwareAttestationReport, HardwareIsolationPosture, HardwareKeyProvider, SandboxError,
+    SandboxExecutor, SandboxPlatform, SandboxPolicy, SandboxSpawnSpec,
+};
+
+// ============================================================================
+// Story #56: macOS App Sandbox Entitlements & Seatbelt Container Boundaries
+// ============================================================================
+
+#[test]
+fn shipped_desktop_and_helper_entitlements_pass_strict_audit() {
+    let desktop = audit_entitlements_xml(DEFAULT_DESKTOP_ENTITLEMENTS, EntitlementsRole::Desktop)
+        .expect("shipped veil-desktop.entitlements must pass strict audit");
+    assert!(desktop.is_enabled("com.apple.security.app-sandbox"));
+    assert!(desktop.is_enabled("com.apple.security.network.client"));
+    assert_eq!(
+        desktop.len(),
+        2,
+        "desktop manifest must contain strictly minimal capabilities"
+    );
+
+    let helper = audit_entitlements_xml(DEFAULT_HELPER_ENTITLEMENTS, EntitlementsRole::Helper)
+        .expect("shipped veil-helper.entitlements must pass strict audit");
+    assert!(helper.is_enabled("com.apple.security.app-sandbox"));
+    assert!(helper.is_enabled("com.apple.security.inherit"));
+    assert!(!helper.is_enabled("com.apple.security.network.client"));
+    assert_eq!(
+        helper.len(),
+        2,
+        "helper manifest must contain ONLY app-sandbox + inherit"
+    );
+}
+
+#[test]
+fn entitlements_auditor_rejects_forbidden_and_unallowlisted_capabilities() {
+    let forbidden_cases = [
+        (
+            "helper with outbound network",
+            EntitlementsRole::Helper,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.inherit</key><true/>
+  <key>com.apple.security.network.client</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with user-selected filesystem read-write",
+            EntitlementsRole::Desktop,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.files.user-selected.read-write</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with downloads read-write",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.files.downloads.read-write</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with network.server",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.network.server</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with disable-library-validation",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with allow-jit",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with get-task-allow",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.get-task-allow</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with automation.apple-events",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.automation.apple-events</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with temporary-exception",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+  <array><string>/tmp</string></array>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with device.camera",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.device.camera</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::ForbiddenEntitlement,
+        ),
+        (
+            "desktop with unknown unallowlisted key",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.example.custom-entitlement</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::UnallowlistedEntitlement,
+        ),
+        (
+            "desktop missing app-sandbox",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.network.client</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::MissingRequired,
+        ),
+        (
+            "helper missing inherit",
+            EntitlementsRole::Helper,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+</dict></plist>"#,
+            EntitlementViolationKind::MissingRequired,
+        ),
+        (
+            "desktop with app-sandbox false",
+            EntitlementsRole::Desktop,
+            r#"<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><false/>
+</dict></plist>"#,
+            EntitlementViolationKind::InvalidValue,
+        ),
+    ];
+
+    for (label, role, xml, expected_kind) in forbidden_cases {
+        let parsed = parse_entitlements_plist(xml)
+            .unwrap_or_else(|e| panic!("case `{label}` should parse XML cleanly: {e}"));
+        let violations = validate_entitlements(&parsed, role)
+            .expect_err(&format!("case `{label}` must fail validation"));
+        assert!(
+            violations.iter().any(|v| v.kind == expected_kind),
+            "case `{label}` expected violation kind {expected_kind:?}, got {violations:?}"
+        );
+        assert!(matches!(
+            audit_entitlements_xml(xml, role),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+    }
+}
+
+#[test]
+fn entitlements_parser_handles_codesign_preamble_and_rejects_malformed_xml() {
+    let codesign_sample = format!(
+        "Executable=/Applications/Veil.app/Contents/MacOS/veil-desktop\n{DEFAULT_DESKTOP_ENTITLEMENTS}"
+    );
+    let parsed = audit_entitlements_xml(&codesign_sample, EntitlementsRole::Desktop)
+        .expect("codesign preamble before <?xml must parse cleanly");
+    assert!(parsed.is_enabled("com.apple.security.app-sandbox"));
+    assert!(parsed.is_enabled("com.apple.security.network.client"));
+
+    let malformed_cases = [
+        ("empty", ""),
+        ("missing plist", "<dict><key>a</key><true/></dict>"),
+        (
+            "duplicate keys",
+            r#"<plist version="1.0"><dict>
+                <key>com.apple.security.app-sandbox</key><true/>
+                <key>com.apple.security.app-sandbox</key><true/>
+            </dict></plist>"#,
+        ),
+        (
+            "unclosed dict",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></plist>"#,
+        ),
+        (
+            "unbalanced key without value",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key></dict></plist>"#,
+        ),
+        (
+            "internal DTD subset",
+            r#"<!DOCTYPE plist [<!ENTITY x "boom">]><plist version="1.0"><dict/></plist>"#,
+        ),
+        (
+            "NUL byte injection",
+            "<plist version=\"1.0\"><dict>\0</dict></plist>",
+        ),
+        (
+            "trailing garbage",
+            r#"<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>JUNK"#,
+        ),
+    ];
+
+    for (label, bad_xml) in malformed_cases {
+        assert!(
+            matches!(
+                parse_entitlements_plist(bad_xml),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
+            "malformed XML case `{label}` must fail closed"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_macos_entitlements_script_passes_valid_and_rejects_forbidden_fixtures() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf();
+    let script = repo_root.join("scripts/verify-macos-entitlements.sh");
+    assert!(script.is_file(), "verification script must exist");
+
+    // 1. Shipped manifests pass `--manifest-only`.
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg("--manifest-only")
+        .output()
+        .expect("run verify-macos-entitlements.sh --manifest-only");
+    assert!(
+        out.status.success(),
+        "manifest-only check failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let temp_dir = tempfile::tempdir().expect("tempdir for codesign fixtures");
+
+    // 2. Valid captured codesign output (with preamble) passes for desktop & helper.
+    let valid_desktop = temp_dir.path().join("desktop.codesign.txt");
+    std::fs::write(
+        &valid_desktop,
+        format!("Executable=/Applications/Veil.app/Contents/MacOS/veil-desktop\n{DEFAULT_DESKTOP_ENTITLEMENTS}"),
+    )
+    .expect("write valid desktop fixture");
+    let out = Command::new("bash")
+        .args([
+            script.to_str().expect("utf8 script"),
+            "--codesign-output",
+            valid_desktop.to_str().expect("utf8 fixture"),
+            "--role",
+            "desktop",
+        ])
+        .output()
+        .expect("run desktop fixture check");
+    assert!(
+        out.status.success(),
+        "valid desktop codesign fixture failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let valid_helper = temp_dir.path().join("helper.codesign.txt");
+    std::fs::write(
+        &valid_helper,
+        format!("Executable=/Applications/Veil.app/Contents/Helpers/veil-helper\n{DEFAULT_HELPER_ENTITLEMENTS}"),
+    )
+    .expect("write valid helper fixture");
+    let out = Command::new("bash")
+        .args([
+            script.to_str().expect("utf8 script"),
+            "--codesign-output",
+            valid_helper.to_str().expect("utf8 fixture"),
+            "--role",
+            "helper",
+        ])
+        .output()
+        .expect("run helper fixture check");
+    assert!(
+        out.status.success(),
+        "valid helper codesign fixture failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. Helper with network.client MUST fail.
+    let bad_helper = temp_dir.path().join("bad-helper.codesign.txt");
+    std::fs::write(
+        &bad_helper,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.inherit</key><true/>
+  <key>com.apple.security.network.client</key><true/>
+</dict></plist>"#,
+    )
+    .expect("write bad helper fixture");
+    let out = Command::new("bash")
+        .args([
+            script.to_str().expect("utf8 script"),
+            "--codesign-output",
+            bad_helper.to_str().expect("utf8 fixture"),
+            "--role",
+            "helper",
+        ])
+        .output()
+        .expect("run bad helper fixture check");
+    assert!(
+        !out.status.success(),
+        "helper with network.client MUST be rejected by verify-macos-entitlements.sh"
+    );
+
+    // 4. Desktop with arbitrary filesystem read-write MUST fail.
+    let bad_desktop = temp_dir.path().join("bad-desktop.codesign.txt");
+    std::fs::write(
+        &bad_desktop,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.files.user-selected.read-write</key><true/>
+</dict></plist>"#,
+    )
+    .expect("write bad desktop fixture");
+    let out = Command::new("bash")
+        .args([
+            script.to_str().expect("utf8 script"),
+            "--codesign-output",
+            bad_desktop.to_str().expect("utf8 fixture"),
+            "--role",
+            "desktop",
+        ])
+        .output()
+        .expect("run bad desktop fixture check");
+    assert!(
+        !out.status.success(),
+        "desktop with user-selected filesystem entitlement MUST be rejected"
+    );
+}
+
+#[test]
+fn seatbelt_profile_builder_and_validator_block_injection_and_tampering() {
+    validate_seatbelt_profile(DEFAULT_HELPER_SEATBELT_PROFILE)
+        .expect("shipped veil-helper.sb must pass validator");
+
+    let policy = SandboxPolicy::hardened_default();
+    let generated = SeatbeltProfileBuilder::build_for_posix_paths(
+        "/usr/libexec/veil-helper",
+        &["/opt/veil/fonts", "/opt/veil/resources"],
+        &policy,
+    )
+    .expect("valid POSIX paths must generate hardened Seatbelt profile");
+    assert!(generated.contains("(literal \"/usr/libexec/veil-helper\")"));
+    assert!(generated.contains("(subpath \"/opt/veil/fonts\")"));
+    validate_seatbelt_profile(&generated).expect("generated profile must validate");
+
+    // SBPL injection payloads MUST fail closed.
+    let injection_paths = [
+        "/opt/veil/\")(allow network*)(\"",
+        "/opt/veil/bad\\path",
+        "/opt/veil/bad(paren)",
+        "/opt/veil/bad;comment",
+        "/opt/veil/line\nbreak",
+        "/opt/veil/carriage\rreturn",
+        "/opt/veil/nul\0byte",
+        "/opt/veil/../etc/passwd",
+        "relative/path/helper",
+        "C:\\Windows\\System32\\cmd.exe",
+    ];
+    for bad_path in injection_paths {
+        assert!(
+            matches!(
+                validate_sbpl_path(Path::new(bad_path)),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
+            "SBPL injection path `{bad_path:?}` must be rejected"
+        );
+        assert!(
+            matches!(
+                SeatbeltProfileBuilder::build_for_posix_paths(bad_path, &[], &policy),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
+            "builder must reject program path `{bad_path:?}`"
+        );
+        assert!(
+            matches!(
+                SeatbeltProfileBuilder::build_for_posix_paths(
+                    "/usr/libexec/veil-helper",
+                    &[bad_path],
+                    &policy
+                ),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
+            "builder must reject readonly mount `{bad_path:?}`"
+        );
+    }
+
+    // Tampered profiles allowing forbidden operations MUST fail closed.
+    let tampered_profiles = [
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow network*)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow file-write* (subpath \"/tmp\"))"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow default)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-fork)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow mach-lookup)"),
+        format!(
+            "{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow mach-lookup (global-name \"com.apple.pasteboard.1\"))"
+        ),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(allow process-exec)"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\n(unbalanced"),
+        format!("{DEFAULT_HELPER_SEATBELT_PROFILE}\0"),
+        "(deny default)\n(deny network*)".to_owned(),
+    ];
+    for tampered in tampered_profiles {
+        assert!(
+            matches!(
+                validate_seatbelt_profile(&tampered),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
+            "tampered Seatbelt profile must be rejected"
+        );
+    }
+}
+
+#[test]
+fn macos_app_sandbox_executor_enforces_hardened_policy_cross_platform() {
+    let executor = MacOsAppSandboxExecutor::new()
+        .with_shared_memory_bytes(4096)
+        .with_verify_helper_codesign(false);
+    assert_eq!(executor.name(), "macos-app-sandbox");
+    assert_eq!(executor.platform(), SandboxPlatform::Macos);
+    assert_eq!(executor.mode(), MacOsSandboxMode::Auto);
+    assert!(!executor.verify_helper_codesign());
+    assert_eq!(
+        MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::SeatbeltProfile)
+            .resolve_effective_mode(),
+        MacOsSandboxMode::SeatbeltProfile
+    );
+    assert_eq!(
+        MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::AppSandboxInherit)
+            .resolve_effective_mode(),
+        MacOsSandboxMode::AppSandboxInherit
+    );
+    let caps = executor.capabilities();
+    assert!(caps.network_isolation);
+    assert!(caps.filesystem_isolation);
+    assert!(caps.syscall_filtering);
+    assert!(caps.anonymous_memory_pipe);
+
+    // Empty binary path MUST fail closed before invoking codesign on every OS.
+    assert!(matches!(
+        verify_binary_entitlements_via_codesign(Path::new(""), EntitlementsRole::Helper),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    let registry = PurgeRegistry::new();
+    let valid_spec = SandboxSpawnSpec::new("/bin/cat", "macos-policy-check");
+
+    // Network enabled MUST fail closed on every OS.
+    let mut bad_net = SandboxPolicy::hardened_default();
+    bad_net.allow_network = true;
+    assert!(matches!(
+        executor.spawn(valid_spec.clone(), &bad_net, &registry),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // Clipboard enabled MUST fail closed on every OS.
+    let mut bad_clip = SandboxPolicy::hardened_default();
+    bad_clip.allow_clipboard = true;
+    assert!(matches!(
+        executor.spawn(valid_spec.clone(), &bad_clip, &registry),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // Insufficient inherited FDs MUST fail closed on every OS.
+    let mut bad_fds = SandboxPolicy::hardened_default();
+    bad_fds.allowed_inherited_fds = 1;
+    assert!(matches!(
+        executor.spawn(valid_spec.clone(), &bad_fds, &registry),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // SBPL injection in program path MUST fail closed on every OS.
+    let bad_spec = SandboxSpawnSpec::new("/bin/cat\")(allow network*)(\"", "sbpl-inject");
+    assert!(matches!(
+        executor.spawn(bad_spec, &SandboxPolicy::hardened_default(), &registry),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(matches!(
+            executor.spawn(valid_spec, &SandboxPolicy::hardened_default(), &registry),
+            Err(SandboxError::UnsupportedPlatform(_))
+        ));
+        assert!(matches!(
+            verify_binary_entitlements_via_codesign(
+                Path::new("/bin/cat"),
+                EntitlementsRole::Helper
+            ),
+            Err(SandboxError::UnsupportedPlatform(_))
+        ));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_executor_spawns_isolated_child_with_memory_pipe_and_denies_writes() {
+    use veil_sandbox::IpcFrame;
+
+    let registry = PurgeRegistry::new();
+    let executor = MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::SeatbeltProfile)
+        .with_shared_memory_bytes(4096);
+    let policy = SandboxPolicy::hardened_default();
+
+    // 1. Bidirectional zero-disk framed IPC round-trip with `/bin/cat` under Seatbelt.
+    let spec = SandboxSpawnSpec::new("/bin/cat", "macos-seatbelt-cat");
+    let mut process = executor
+        .spawn(spec, &policy, &registry)
+        .expect("spawn /bin/cat under macOS Seatbelt");
+    assert!(process.pid().is_some());
+
+    let payload = b"veil-macos-seatbelt-zero-disk-ipc-56";
+    process
+        .channel()
+        .send_frame(&IpcFrame::sensitive_data(payload.to_vec()))
+        .expect("send frame to Seatbelt child");
+    let reply = process
+        .channel()
+        .recv_frame()
+        .expect("recv echoed frame from Seatbelt child");
+    assert_eq!(reply.payload(), payload);
+
+    let shm = process
+        .shared_memory()
+        .expect("shared memory allocated")
+        .clone();
+    shm.with_lock(|region| region.write_at(0, b"sensitive-shm-bytes"))
+        .expect("write shared memory");
+
+    let exit = process
+        .terminate_and_reap()
+        .expect("terminate and reap Seatbelt child");
+    assert!(exit.reaped);
+    assert!(shm.with_lock(|region| region.is_all_zero()));
+
+    // 2. Seatbelt `(deny file-write*)` MUST block filesystem writes from the child.
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let forbidden_target = temp_dir.path().join("seatbelt_denied_write.txt");
+    let target_str = forbidden_target.to_str().expect("utf8 path");
+    let write_spec = SandboxSpawnSpec::new("/bin/sh", "macos-seatbelt-write-deny")
+        .with_args(["-c", &format!("echo leaked > '{target_str}'")]);
+    let mut write_proc = executor
+        .spawn(write_spec, &policy, &registry)
+        .expect("spawn /bin/sh write-denial test under Seatbelt");
+
+    // Wait briefly for `/bin/sh` to fail on write and exit, then reap deterministically.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let status = write_proc
+        .terminate_and_reap()
+        .expect("reap write-denial child");
+    assert!(status.reaped);
+    assert!(
+        !forbidden_target.exists(),
+        "Seatbelt (deny file-write*) MUST prevent child from creating files"
+    );
+}
+
+// ============================================================================
+// Story #57: Apple Secure Enclave Hardware Key Binding & ABAC Posture
+// ============================================================================
+
+#[test]
+fn software_mock_provider_honestly_reports_software_only_and_runs_full_crypto_lifecycle() {
+    let provider = AppleSecureEnclaveProvider::software_mock();
+
+    // CRITICAL INTEGRITY CHECK: software mock MUST NEVER claim hardware backing!
+    assert_eq!(
+        provider.detect_capability(),
+        HardwareIsolationPosture::SoftwareOnly
+    );
+    assert!(!provider.is_hardware_backed());
+    let report = provider.posture_report();
+    assert_eq!(report.posture, HardwareIsolationPosture::SoftwareOnly);
+    assert!(!report.verified);
+    assert_eq!(report.platform, "macos");
+    assert_eq!(report.key_algorithm, SOFTWARE_MOCK_KEY_ALGORITHM);
+    assert!(
+        report.details.contains("non-hardware-backed"),
+        "software mock details must explicitly state non-hardware-backed status"
+    );
+
+    // Key generation & ANSI X9.63 public key validation.
+    let key_a = provider
+        .generate_device_key("device-key-a")
+        .expect("generate software mock key A");
+    assert!(!key_a.hardware_backed);
+    assert_eq!(key_a.algorithm, SOFTWARE_MOCK_KEY_ALGORITHM);
+    assert_eq!(
+        key_a.public_key_bytes.len(),
+        P256_UNCOMPRESSED_PUBLIC_KEY_LEN
+    );
+    assert_eq!(key_a.public_key_bytes[0], P256_UNCOMPRESSED_POINT_PREFIX);
+    validate_p256_uncompressed_public_key(&key_a.public_key_bytes)
+        .expect("generated public key must satisfy ANSI X9.63 P-256 framing");
+
+    let key_b = provider
+        .generate_device_key("device-key-b")
+        .expect("generate software mock key B");
+    assert_ne!(key_a.public_key_bytes, key_b.public_key_bytes);
+
+    // Non-exportability enforcement.
+    assert!(matches!(
+        provider.attempt_export_private_key("device-key-a"),
+        Err(SandboxError::HardwareKeyOperationFailed(_))
+    ));
+    assert!(
+        provider
+            .verify_non_exportable("device-key-a")
+            .expect("verify_non_exportable")
+    );
+
+    // ECDH shared secret derivation into swap-pinned SecretBuffer + invalid peer rejection.
+    let shared = provider
+        .derive_shared_secret("device-key-a", &key_b.public_key_bytes)
+        .expect("derive shared secret");
+    assert_eq!(shared.len(), 32);
+    assert!(matches!(
+        provider.derive_shared_secret("device-key-a", &[0x04; 64]),
+        Err(SandboxError::HardwareKeyOperationFailed(_))
+    ));
+    assert!(matches!(
+        provider.derive_shared_secret("device-key-a", &[0x02; 65]),
+        Err(SandboxError::HardwareKeyOperationFailed(_))
+    ));
+    let mut zero_y = vec![0x04u8; 65];
+    zero_y[33..65].fill(0);
+    assert!(matches!(
+        provider.derive_shared_secret("device-key-a", &zero_y),
+        Err(SandboxError::HardwareKeyOperationFailed(_))
+    ));
+
+    // Challenge signing & verification + tamper detection.
+    let challenge = b"veil-abac-device-attestation-challenge-v1";
+    let signature = provider
+        .sign_challenge("device-key-a", challenge)
+        .expect("sign challenge");
+    assert!(
+        provider
+            .verify_challenge_signature(
+                "device-key-a",
+                &key_a.public_key_bytes,
+                challenge,
+                &signature
+            )
+            .expect("verify valid signature")
+    );
+    assert!(
+        !provider
+            .verify_challenge_signature(
+                "device-key-a",
+                &key_a.public_key_bytes,
+                b"tampered-challenge",
+                &signature,
+            )
+            .expect("verify tampered challenge")
+    );
+    let mut tampered_sig = signature.clone();
+    tampered_sig[0] ^= 0xff;
+    assert!(
+        !provider
+            .verify_challenge_signature(
+                "device-key-a",
+                &key_a.public_key_bytes,
+                challenge,
+                &tampered_sig,
+            )
+            .expect("verify tampered signature")
+    );
+    assert!(
+        !provider
+            .verify_challenge_signature(
+                "device-key-a",
+                &key_b.public_key_bytes,
+                challenge,
+                &signature,
+            )
+            .expect("wrong public key must not verify")
+    );
+
+    // Document DEK seal & unwrap round-trip + AAD tamper rejection.
+    let dek = generate_symmetric_key(MemoryLockPolicy::NoLock).expect("generate DEK");
+    let seal_aad = b"workspace=ws-01;doc=doc-99";
+    let sealed_dek = provider
+        .seal_key_material("device-key-a", &dek, seal_aad)
+        .expect("seal DEK");
+    let unwrapped_dek = provider
+        .unwrap_key_material(&sealed_dek, seal_aad)
+        .expect("unwrap DEK");
+    assert_eq!(unwrapped_dek.as_slice(), dek.as_slice());
+
+    // Wrong AAD or tampered ciphertext MUST fail closed.
+    assert!(
+        provider
+            .unwrap_key_material(&sealed_dek, b"wrong-aad")
+            .is_err()
+    );
+    let mut tampered_sealed = sealed_dek.clone();
+    if let Some(last) = tampered_sealed.ciphertext.last_mut() {
+        *last ^= 0x55;
+    }
+    assert!(
+        provider
+            .unwrap_key_material(&tampered_sealed, seal_aad)
+            .is_err()
+    );
+
+    // End-to-end P-256 ↔ X25519 binding: seal device X25519 secret scalar under Secure Enclave
+    // key, unwrap it back into an X25519SecretKey, and unwrap a real `veil_crypto::WrappedKeyEnvelope`!
+    let x25519_scalar =
+        generate_symmetric_key(MemoryLockPolicy::NoLock).expect("generate X25519 scalar");
+    let device_keypair = ClientKeyPair::from_secret_key(
+        veil_crypto::X25519SecretKey::from_secret_buffer(
+            x25519_scalar.try_clone().expect("clone scalar"),
+        )
+        .expect("construct X25519SecretKey"),
+    )
+    .expect("construct ClientKeyPair");
+    let file_dek = generate_symmetric_key(MemoryLockPolicy::NoLock).expect("generate file DEK");
+    let server_envelope = wrap_key(&file_dek, device_keypair.public_key(), b"file-envelope-aad")
+        .expect("wrap file DEK to device X25519 public key");
+
+    let sealed_x25519 = provider
+        .seal_x25519_secret_key("device-key-a", &x25519_scalar, b"device-dev-42")
+        .expect("seal X25519 secret scalar");
+    let recovered_x25519 = provider
+        .unwrap_x25519_secret_key(&sealed_x25519, b"device-dev-42")
+        .expect("unwrap X25519SecretKey");
+    let recovered_file_dek = unwrap_key(&server_envelope, &recovered_x25519, b"file-envelope-aad")
+        .expect("unwrap server WrappedKeyEnvelope using hardware-unwrapped X25519SecretKey");
+    assert_eq!(recovered_file_dek.as_slice(), file_dek.as_slice());
+
+    // Ephemeral X25519 key-exchange authentication & tamper detection.
+    let eph_pair = ClientKeyPair::generate(MemoryLockPolicy::NoLock).expect("ephemeral X25519");
+    let exchange = provider
+        .authenticate_ephemeral_x25519_exchange(
+            "device-key-a",
+            "device-macos-01",
+            *eph_pair.public_key(),
+            b"fresh-nonce-16-bytes-minimum",
+        )
+        .expect("authenticate ephemeral X25519 exchange");
+    assert!(
+        provider
+            .verify_ephemeral_x25519_exchange(&exchange)
+            .expect("verify ephemeral exchange")
+    );
+    let mut tampered_exchange = exchange.clone();
+    tampered_exchange.device_id = "attacker-device".to_owned();
+    assert!(
+        !provider
+            .verify_ephemeral_x25519_exchange(&tampered_exchange)
+            .expect("tampered device_id must fail exchange verification")
+    );
+
+    // Key deletion removes the key cleanly.
+    provider
+        .delete_key("device-key-b")
+        .expect("delete device-key-b");
+    assert!(provider.public_key("device-key-b").is_err());
+}
+
+#[test]
+fn abac_attestation_payload_matches_veil_server_wire_contract_and_prevents_escalation() {
+    // 1. Software mock provider payload serializes cleanly to `"software_only"`.
+    let mock = AppleSecureEnclaveProvider::software_mock();
+    let handle = mock
+        .generate_device_key("abac-key-1")
+        .expect("generate key for attestation reference");
+    let payload = mock
+        .attestation_payload(Some("abac-key-1"))
+        .expect("build attestation payload");
+    assert_eq!(
+        payload.hardware_isolation_posture,
+        HardwareIsolationPosture::SoftwareOnly
+    );
+    assert!(!payload.hardware_backed);
+    assert!(!payload.verified);
+    let reference = payload
+        .attestation_reference
+        .as_deref()
+        .expect("attestation_reference present");
+    assert!(reference.starts_with("se-p256-"));
+    assert!(reference.len() <= 64);
+    validate_attestation_reference(reference).expect("valid reference");
+
+    let json = serde_json::to_value(&payload).expect("serialize payload");
+    assert_eq!(json["hardware_isolation_posture"], "software_only");
+    assert_eq!(json["hardware_backed"], false);
+    assert_eq!(json["verified"], false);
+
+    // 2. Verified AppleSecureEnclave report serializes to `"apple_secure_enclave"`.
+    let verified_report = HardwareAttestationReport {
+        posture: HardwareIsolationPosture::AppleSecureEnclave,
+        verified: true,
+        platform: "macos".to_owned(),
+        key_algorithm: SECURE_ENCLAVE_KEY_ALGORITHM.to_owned(),
+        details: "hardware probe verified".to_owned(),
+    };
+    let ref_str = build_attestation_reference("abac-key-1", &handle.public_key_bytes)
+        .expect("build reference");
+    let verified_payload =
+        SecureEnclaveAttestationPayload::from_report(&verified_report, Some(&ref_str))
+            .expect("verified report payload");
+    assert_eq!(
+        verified_payload.hardware_isolation_posture,
+        HardwareIsolationPosture::AppleSecureEnclave
+    );
+    assert!(verified_payload.hardware_backed);
+    assert!(verified_payload.verified);
+    let verified_json = serde_json::to_value(&verified_payload).expect("serialize verified");
+    assert_eq!(
+        verified_json["hardware_isolation_posture"],
+        "apple_secure_enclave"
+    );
+
+    // 3. Fail-closed no-escalation: unverified AppleSecureEnclave report MUST degrade to software_only!
+    let unverified_report = HardwareAttestationReport {
+        posture: HardwareIsolationPosture::AppleSecureEnclave,
+        verified: false,
+        platform: "macos".to_owned(),
+        key_algorithm: SECURE_ENCLAVE_KEY_ALGORITHM.to_owned(),
+        details: "unverified claim".to_owned(),
+    };
+    let degraded = SecureEnclaveAttestationPayload::from_report(&unverified_report, None)
+        .expect("unverified report degrades cleanly");
+    assert_eq!(
+        degraded.hardware_isolation_posture,
+        HardwareIsolationPosture::SoftwareOnly
+    );
+    assert!(!degraded.hardware_backed);
+    assert!(!degraded.verified);
+
+    // 4. Oversized or control-character attestation references MUST be rejected.
+    let too_long = "a".repeat(65);
+    assert!(matches!(
+        SecureEnclaveAttestationPayload::from_report(&verified_report, Some(&too_long)),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+    assert!(matches!(
+        SecureEnclaveAttestationPayload::from_report(&verified_report, Some("bad\nref")),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+}
+
+#[test]
+fn hardware_probe_never_panics_on_any_platform_or_ci_runner() {
+    let probe = probe_hardware_secure_enclave();
+    let provider = AppleSecureEnclaveProvider::new();
+    let posture = provider.detect_capability();
+    let report = provider.posture_report();
+
+    assert!(matches!(
+        posture,
+        HardwareIsolationPosture::AppleSecureEnclave | HardwareIsolationPosture::SoftwareOnly
+    ));
+    assert_eq!(report.posture, posture);
+    assert_eq!(probe.posture, posture);
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(!probe.available);
+        assert!(!probe.verified);
+        assert_eq!(posture, HardwareIsolationPosture::SoftwareOnly);
+        assert!(!provider.is_hardware_backed());
+        assert!(matches!(
+            provider.generate_device_key("non-macos-key"),
+            Err(SandboxError::UnsupportedPlatform(_))
+        ));
+    }
+}
+
+#[test]
+#[ignore = "requires physical Apple Secure Enclave hardware and signed app bundle"]
+fn apple_secure_enclave_hardware_key_lifecycle_round_trip() {
+    let provider = AppleSecureEnclaveProvider::new()
+        .with_key_config(SecureEnclaveKeyConfig::ephemeral_default());
+
+    assert_eq!(
+        provider.detect_capability(),
+        HardwareIsolationPosture::AppleSecureEnclave,
+        "physical Apple Secure Enclave hardware must be available for ignored hardware test"
+    );
+    assert!(provider.is_hardware_backed());
+
+    let key_id = "veil-hw-test-key";
+    let handle = provider
+        .generate_device_key(key_id)
+        .expect("create non-exportable Secure Enclave P-256 key");
+    assert!(handle.hardware_backed);
+    assert_eq!(handle.algorithm, SECURE_ENCLAVE_KEY_ALGORITHM);
+    validate_p256_uncompressed_public_key(&handle.public_key_bytes)
+        .expect("hardware P-256 public key must be 65-byte ANSI X9.63");
+
+    // Non-exportability proof: private key export MUST be rejected by Security.framework.
+    assert!(provider.attempt_export_private_key(key_id).is_err());
+    assert!(
+        provider
+            .verify_non_exportable(key_id)
+            .expect("verify hardware key is non-exportable and Secure Enclave token backed")
+    );
+
+    // Hardware ECDSA-P256-SHA256 sign/verify round-trip.
+    let challenge = b"veil-physical-secure-enclave-challenge";
+    let sig = provider
+        .sign_challenge(key_id, challenge)
+        .expect("hardware ECDSA sign");
+    assert!(
+        provider
+            .verify_challenge_signature(key_id, &handle.public_key_bytes, challenge, &sig)
+            .expect("verify hardware ECDSA signature")
+    );
+    assert!(
+        !provider
+            .verify_challenge_signature(key_id, &handle.public_key_bytes, b"wrong-msg", &sig)
+            .expect("reject tampered message")
+    );
+
+    // Hardware ECDH-X963-SHA256 seal & unwrap round-trip.
+    let dek = generate_symmetric_key(MemoryLockPolicy::BestEffort).expect("generate DEK");
+    let sealed = provider
+        .seal_key_material(key_id, &dek, b"hw-seal-aad")
+        .expect("seal DEK to hardware Secure Enclave key");
+    assert!(sealed.wrapped_kek.is_none());
+    let unwrapped = provider
+        .unwrap_key_material(&sealed, b"hw-seal-aad")
+        .expect("unwrap DEK inside Apple Secure Enclave");
+    assert_eq!(unwrapped.as_slice(), dek.as_slice());
+
+    // Verified ABAC posture payload reports `"apple_secure_enclave"`.
+    let attestation = provider
+        .attestation_payload(Some(key_id))
+        .expect("build hardware attestation payload");
+    assert_eq!(
+        attestation.hardware_isolation_posture,
+        HardwareIsolationPosture::AppleSecureEnclave
+    );
+    assert!(attestation.hardware_backed);
+    assert!(attestation.verified);
+
+    provider
+        .delete_key(key_id)
+        .expect("clean up ephemeral hardware key");
+}
