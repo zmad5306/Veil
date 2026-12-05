@@ -29,6 +29,16 @@ import {
   attachFailClosedGuard,
   attachWatermarkOverlay,
 } from "../src/watermarkOverlay.ts";
+import {
+  getActiveEditorDocumentId,
+  getActiveEditorSurfaceElement,
+  getActiveEditorWatermarkController,
+  getBlockedEditorDocumentId,
+  mountEditorViewportWatermark,
+  openInEmbeddedEditor,
+  renderEditorViewportCard,
+  wipeEditorViewportForPurge,
+} from "../src/editorViewport.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_ROOT = path.resolve(__dirname, "..");
@@ -769,6 +779,7 @@ function installMockDomEnvironment(options = {}) {
     mockWindow,
     createdCanvases,
     createdStyleTags,
+    activeIntervals,
     restore() {
       for (const id of activeIntervals) {
         clearInterval(id);
@@ -2019,3 +2030,308 @@ test("[#44 + #40/#41] SecureViewerController view-only viewport hosts dynamic wa
     env.restore();
   }
 });
+
+function findElementsByTag(root, tagName) {
+  const target = tagName.toUpperCase();
+  const out = [];
+  const visit = (node) => {
+    if (!node) return;
+    if (node.tagName === target) {
+      out.push(node);
+    }
+    for (const child of node.children ?? []) {
+      visit(child);
+    }
+  };
+  visit(root);
+  return out;
+}
+
+function makeEditableBuffer(overrides = {}) {
+  return {
+    document_session_id: "doc-edit-1",
+    workspace_id: "ws-1",
+    resource_id: "res-edit-1",
+    original_filename: "notes.txt",
+    virtual_path: "/Vault/notes.txt",
+    format: "txt",
+    revision: 1,
+    dirty: false,
+    plaintext_bytes: 28,
+    plaintext_sha256: "b".repeat(64),
+    opened_at: "2026-12-05T00:00:00Z",
+    modified_at: "2026-12-05T00:00:00Z",
+    runtime: {
+      backend_kind: "simulated",
+      health: "healthy",
+      bound_endpoint: "127.0.0.1:49200",
+      external_network_disabled: true,
+      disk_persistence_disabled: true,
+      restart_count: 0,
+      max_restarts: 3,
+      active_editor_sessions: 1,
+      detail: "Healthy",
+    },
+    content: {
+      format: "txt",
+      text: "Top Secret Editable Draft 42",
+    },
+    ...overrides,
+  };
+}
+
+function makeEditableWatermarkSpec(overrides = {}) {
+  return {
+    document_session_id: "doc-edit-1",
+    workspace_id: "ws-1",
+    resource_id: "res-edit-1",
+    claim_id: "claim-edit-1",
+    access_mode: "editable",
+    watermark_required: true,
+    watermark_label: "CONFIDENTIAL-EDIT",
+    user_id: "user-edit-1",
+    username: "alice@example.com",
+    session_id: "sess-edit-1",
+    client_ip: "203.0.113.77",
+    observed_client_ip: "203.0.113.77",
+    server_time_utc: "2026-12-05T00:00:00Z",
+    server_time_utc_ms: Date.parse("2026-12-05T00:00:00Z"),
+    opened_at: "2026-12-05T00:00:00Z",
+    claim_expires_at: "2026-12-05T01:00:00Z",
+    server_verified: true,
+    ...overrides,
+  };
+}
+
+test("[#44 + #36] Editable viewport attaches dynamic watermark over .editor-viewport-surface with unblocked controls, clean re-render teardown, and deterministic purge", async () => {
+  const env = installMockDomEnvironment();
+  try {
+    wipeEditorViewportForPurge("test_init");
+    const callOrder = [];
+    const spec = makeEditableWatermarkSpec();
+    const buffer = makeEditableBuffer();
+    const root = document.createElement("div");
+
+    let renderCount = 0;
+    const renderAll = () => {
+      renderCount += 1;
+      root.replaceChildren();
+      const card = renderEditorViewportCard(false, renderAll);
+      root.appendChild(card);
+      mountEditorViewportWatermark();
+    };
+
+    await openInEmbeddedEditor("doc-edit-1", "sess-edit-1", renderAll, {
+      watermarkRequired: true,
+      ipc: {
+        getDocumentWatermarkSpec: async (req) => {
+          callOrder.push(`watermark:${req.document_session_id}`);
+          return spec;
+        },
+        editorOpenSession: async (req) => {
+          callOrder.push(`editor_open:${req.document_session_id}`);
+          return buffer;
+        },
+      },
+    });
+
+    assert.deepEqual(callOrder, ["watermark:doc-edit-1", "editor_open:doc-edit-1"]);
+    assert.ok(renderCount >= 2);
+    assert.equal(getActiveEditorDocumentId(), "doc-edit-1");
+
+    const surface = getActiveEditorSurfaceElement();
+    assert.ok(surface, "editor viewport surface must be mounted");
+    assert.equal(surface.getAttribute("data-editor-viewport-surface"), "true");
+    assert.ok(
+      surface.lastElementChild?.classList.contains("veil-watermark-layer"),
+      "watermark layer must cover .editor-viewport-surface as lastElementChild",
+    );
+
+    const controller = getActiveEditorWatermarkController();
+    assert.ok(controller, "WatermarkController must be active on editable surface");
+    assert.equal(controller.isFailClosed(), false);
+    assert.equal(controller.verifyIntegrity(), true);
+
+    const canvas = surface.lastElementChild.firstElementChild;
+    assert.equal(canvas.tagName, "CANVAS");
+    assert.ok(
+      canvas.drawOps.some((op) => op.includes("alice@example.com") && op.includes("203.0.113.77")),
+      "editable viewport watermark canvas must draw verified identity and client IP",
+    );
+
+    // Editable controls remain present and unblocked for typing.
+    const textareas = findElementsByTag(surface, "textarea");
+    assert.equal(textareas.length, 1);
+    assert.equal(textareas[0].value, "Top Secret Editable Draft 42");
+    assert.equal(textareas[0].disabled, false);
+
+    // Re-rendering must deterministically destroy the prior WatermarkController without leaks.
+    assert.equal(activeMutationObservers.size, 1);
+    assert.equal(env.activeIntervals.size, 1);
+    renderAll();
+    renderAll();
+    assert.equal(activeMutationObservers.size, 1, "no orphaned MutationObservers across re-renders");
+    assert.equal(env.activeIntervals.size, 1, "no orphaned intervals across re-renders");
+
+    const liveTextareaBeforePurge = findElementsByTag(
+      getActiveEditorSurfaceElement(),
+      "textarea",
+    )[0];
+    assert.equal(liveTextareaBeforePurge.value, "Top Secret Editable Draft 42");
+
+    // Purge/lock tears down watermark controller, zeroes live textarea, and leaks zero observers/intervals.
+    wipeEditorViewportForPurge("session_locked");
+    assert.equal(liveTextareaBeforePurge.value, "", "live textarea value must be scrubbed on purge");
+    assert.equal(getActiveEditorDocumentId(), null);
+    assert.equal(getActiveEditorWatermarkController(), null);
+    assert.equal(activeMutationObservers.size, 0, "zero MutationObservers after purge");
+    assert.equal(env.activeIntervals.size, 0, "zero intervals after purge");
+    assert.equal(env.createdStyleTags.length, 0, "zero <style> tags may be created");
+  } finally {
+    wipeEditorViewportForPurge("test_cleanup");
+    env.restore();
+  }
+});
+
+test("[#44 + #36] Editable viewport enforces fail-closed blocking on watermark IPC error, runtime tamper scrubbing, and purgeGeneration stale promise rejection", async () => {
+  const env = installMockDomEnvironment();
+  try {
+    wipeEditorViewportForPurge("test_init");
+    const root = document.createElement("div");
+
+    const renderAll = () => {
+      root.replaceChildren();
+      const card = renderEditorViewportCard(false, renderAll);
+      root.appendChild(card);
+      mountEditorViewportWatermark();
+    };
+
+    // 1. Watermark IPC failure -> fail-closed BEFORE editorOpenSession is ever invoked!
+    let editorOpenCalledOnFailure = false;
+    await openInEmbeddedEditor("doc-fail-1", "sess-edit-1", renderAll, {
+      watermarkRequired: true,
+      ipc: {
+        getDocumentWatermarkSpec: async () => {
+          throw new Error("server /v1/auth/me unreachable");
+        },
+        editorOpenSession: async () => {
+          editorOpenCalledOnFailure = true;
+          return makeEditableBuffer({ document_session_id: "doc-fail-1" });
+        },
+      },
+    });
+
+    assert.equal(
+      editorOpenCalledOnFailure,
+      false,
+      "plaintext must never be fetched via editor_open_session when watermark verification fails",
+    );
+    assert.equal(getActiveEditorDocumentId(), null);
+    assert.equal(getBlockedEditorDocumentId(), "doc-fail-1");
+    const failedSurface = getActiveEditorSurfaceElement();
+    assert.ok(failedSurface);
+    assert.equal(
+      findElementsByTag(failedSurface, "textarea").length,
+      0,
+      "zero editable plaintext controls may render when fail-closed",
+    );
+    assert.equal(getActiveEditorWatermarkController()?.isFailClosed(), true);
+    assert.equal(failedSurface.classList.contains("veil-watermark-tamper-locked"), true);
+    assert.ok(
+      failedSurface.lastElementChild?.classList.contains("veil-watermark-fail-closed-banner"),
+    );
+
+    // 2. Runtime tamper during active editing -> scrubs live textarea & strips plaintext DOM immediately!
+    const tamperCallbacks = [];
+    await openInEmbeddedEditor("doc-edit-2", "sess-edit-1", renderAll, {
+      watermarkRequired: true,
+      onWatermarkFailClosed: (docId, reason) => {
+        tamperCallbacks.push({ docId, reason });
+      },
+      ipc: {
+        getDocumentWatermarkSpec: async () =>
+          makeEditableWatermarkSpec({ document_session_id: "doc-edit-2" }),
+        editorOpenSession: async () =>
+          makeEditableBuffer({
+            document_session_id: "doc-edit-2",
+            content: { format: "txt", text: "Sensitive M&A Numbers" },
+          }),
+      },
+    });
+
+    const activeSurface = getActiveEditorSurfaceElement();
+    assert.ok(activeSurface);
+    const liveTextarea = findElementsByTag(activeSurface, "textarea")[0];
+    assert.equal(liveTextarea.value, "Sensitive M&A Numbers");
+
+    // Simulate persistent attacker removal of .veil-watermark-layer 3 times
+    for (let i = 0; i < 3; i += 1) {
+      const layer = activeSurface.lastElementChild;
+      if (layer && layer.classList.contains("veil-watermark-layer")) {
+        activeSurface.removeChild(layer);
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    }
+
+    assert.equal(getActiveEditorWatermarkController()?.isFailClosed(), true);
+    assert.equal(tamperCallbacks.length, 1);
+    assert.equal(tamperCallbacks[0].docId, "doc-edit-2");
+    assert.equal(liveTextarea.value, "", "live textarea must be scrubbed synchronously on tamper");
+    assert.equal(liveTextarea.disabled, true);
+    assert.equal(getActiveEditorDocumentId(), null, "activeBuffer must be dropped on tamper");
+    assert.equal(getBlockedEditorDocumentId(), "doc-edit-2");
+    assert.equal(
+      findElementsByTag(activeSurface, "textarea").length,
+      0,
+      "plaintext DOM nodes must be removed from surface on tamper",
+    );
+    assert.ok(
+      activeSurface.lastElementChild?.classList.contains("veil-watermark-fail-closed-banner"),
+    );
+
+    // Subsequent re-render keeps fail-closed lock intact with zero plaintext controls
+    renderAll();
+    const lockedSurface = getActiveEditorSurfaceElement();
+    assert.ok(lockedSurface);
+    assert.equal(findElementsByTag(lockedSurface, "textarea").length, 0);
+    assert.equal(getActiveEditorWatermarkController()?.isFailClosed(), true);
+
+    // 3. Stale post-logout/purge watermark promise guarded by purgeGeneration NEVER attaches!
+    wipeEditorViewportForPurge("logout");
+    assert.equal(activeMutationObservers.size, 0);
+    assert.equal(env.activeIntervals.size, 0);
+
+    let resolveStaleSpec;
+    let editorOpenCalledAfterPurge = false;
+    const staleOpenPromise = openInEmbeddedEditor("doc-stale-3", "sess-edit-1", renderAll, {
+      watermarkRequired: true,
+      ipc: {
+        getDocumentWatermarkSpec: () =>
+          new Promise((resolve) => {
+            resolveStaleSpec = resolve;
+          }),
+        editorOpenSession: async () => {
+          editorOpenCalledAfterPurge = true;
+          return makeEditableBuffer({ document_session_id: "doc-stale-3" });
+        },
+      },
+    });
+
+    // Lock/logout fires while getDocumentWatermarkSpec is in flight
+    wipeEditorViewportForPurge("session_locked");
+    resolveStaleSpec(makeEditableWatermarkSpec({ document_session_id: "doc-stale-3" }));
+    await staleOpenPromise;
+
+    assert.equal(editorOpenCalledAfterPurge, false);
+    assert.equal(getActiveEditorDocumentId(), null);
+    assert.equal(getBlockedEditorDocumentId(), null);
+    assert.equal(getActiveEditorWatermarkController(), null);
+    assert.equal(activeMutationObservers.size, 0);
+    assert.equal(env.activeIntervals.size, 0);
+    assert.equal(env.createdStyleTags.length, 0, "zero <style> tags may be created");
+  } finally {
+    wipeEditorViewportForPurge("test_cleanup");
+    env.restore();
+  }
+});
+

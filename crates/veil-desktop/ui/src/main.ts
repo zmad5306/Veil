@@ -16,14 +16,21 @@ import {
   type SessionStateDto,
   type WorkspaceEntriesDto,
 } from "./ipc";
+import "./editorViewport.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
 import { isEditableDocumentFilename } from "./editorIpc";
 import {
+  destroyEditorViewportWatermark,
   getActiveEditorDocumentId,
+  getBlockedEditorDocumentId,
   getPendingEditorDocumentId,
+  lockEditorViewportFailClosed,
+  mountEditorViewportWatermark,
   openInEmbeddedEditor,
   renderEditorViewportCard,
+  syncEditorWatermarkError,
+  syncEditorWatermarkSpec,
   wipeEditorViewportForPurge,
 } from "./editorViewport";
 import { isSupportedViewOnlyDocument } from "./viewerIpc";
@@ -147,6 +154,7 @@ function recordRuntimeFailClosed(docId: string, reason: string): void {
   if (reason) {
     watermarkTamperLockedReasons.set(docId, reason);
   }
+  lockEditorViewportFailClosed(docId, reason);
   if (!wasAlreadyLocked && !isRendering) {
     queueMicrotask(() => {
       if (
@@ -262,6 +270,7 @@ function mountViewerWatermarkForDocument(docId: string): void {
 
 function destroyAllWatermarks(clearMetadata: boolean): void {
   destroyViewerWatermark(clearMetadata);
+  destroyEditorViewportWatermark(clearMetadata);
   if (!clearMetadata) {
     for (const [docId, entry] of watermarkControllers.entries()) {
       if (entry.persistFailClosedOnRerender && entry.controller.isFailClosed()) {
@@ -292,6 +301,13 @@ function destroyWatermarkForDocument(documentSessionId: string): void {
   nextWatermarkRequestSeq(documentSessionId);
   if (viewerWatermark?.docId === documentSessionId) {
     destroyViewerWatermark(true);
+  }
+  if (
+    getActiveEditorDocumentId() === documentSessionId ||
+    getPendingEditorDocumentId() === documentSessionId ||
+    getBlockedEditorDocumentId() === documentSessionId
+  ) {
+    wipeEditorViewportForPurge("document_closed");
   }
   const entry = watermarkControllers.get(documentSessionId);
   if (entry) {
@@ -353,6 +369,7 @@ async function syncWatermarkForDocument(
     }
     watermarkSpecs.set(docId, spec);
     watermarkErrors.delete(docId);
+    syncEditorWatermarkSpec(docId, spec);
   } catch (err) {
     if (
       epoch !== watermarkLifecycleEpoch ||
@@ -367,8 +384,10 @@ async function syncWatermarkForDocument(
     if (!stillActive) {
       return;
     }
+    const formattedErr = formatIpcError(err);
     watermarkSpecs.delete(docId);
-    watermarkErrors.set(docId, formatIpcError(err));
+    watermarkErrors.set(docId, formattedErr);
+    syncEditorWatermarkError(docId, formattedErr);
   } finally {
     if (
       epoch === watermarkLifecycleEpoch &&
@@ -396,7 +415,13 @@ async function refreshSnapshot(skipAutoWatermarkSync?: Set<string>): Promise<voi
       void viewerController.purgeLocalOnly("document_closed");
     }
     const activeEditorDocId = getActiveEditorDocumentId();
-    if (activeEditorDocId && !activeIds.has(activeEditorDocId)) {
+    const pendingEditorDocId = getPendingEditorDocumentId();
+    const blockedEditorDocId = getBlockedEditorDocumentId();
+    if (
+      (activeEditorDocId && !activeIds.has(activeEditorDocId)) ||
+      (pendingEditorDocId && !activeIds.has(pendingEditorDocId)) ||
+      (blockedEditorDocId && !activeIds.has(blockedEditorDocId))
+    ) {
       wipeEditorViewportForPurge("document_closed");
     }
     const trackedIds = new Set<string>([
@@ -867,12 +892,28 @@ function renderActiveDocumentsCard(pendingMounts: PendingWatermarkMount[]): HTML
     ) {
       const editBtn = el("button", "btn btn-primary btn-sm", "Open in Editor");
       editBtn.type = "button";
-      editBtn.disabled = state.busy;
+      editBtn.disabled = state.busy || isTamperLocked;
       editBtn.addEventListener("click", () => {
         void openInEmbeddedEditor(
           doc.document_session_id,
           state.session?.session_id,
           render,
+          {
+            watermarkRequired: doc.watermark_required,
+            isTamperLocked,
+            tamperReason: watermarkTamperLockedReasons.get(docId),
+            onWatermarkSpecLoaded: (loadedSpec) => {
+              watermarkSpecs.set(docId, loadedSpec);
+              watermarkErrors.delete(docId);
+            },
+            onWatermarkError: (failedDocId, errorMessage) => {
+              watermarkSpecs.delete(failedDocId);
+              watermarkErrors.set(failedDocId, errorMessage);
+            },
+            onWatermarkFailClosed: (lockedDocId, reason) => {
+              recordRuntimeFailClosed(lockedDocId, reason);
+            },
+          },
         );
       });
       actions.appendChild(editBtn);
@@ -1031,6 +1072,10 @@ function render(): void {
     const activeViewerDocId = viewerController.getDisplayedDocumentSessionId();
     if (activeViewerDocId) {
       mountViewerWatermarkForDocument(activeViewerDocId);
+    }
+
+    if (state.session?.status === "authenticated") {
+      mountEditorViewportWatermark();
     }
   } finally {
     isRendering = prevRendering;
@@ -1203,7 +1248,8 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
     destroyWatermarkForDocument(documentSessionId);
     if (
       getActiveEditorDocumentId() === documentSessionId ||
-      getPendingEditorDocumentId() === documentSessionId
+      getPendingEditorDocumentId() === documentSessionId ||
+      getBlockedEditorDocumentId() === documentSessionId
     ) {
       wipeEditorViewportForPurge("document_closed");
     }
