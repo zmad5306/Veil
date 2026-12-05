@@ -42,9 +42,9 @@ use veil_server::{
     API_ROUTES, AccessMode, AppState, Argon2Config, AuditStore as _, BOOTSTRAP_TOKEN_HEADER,
     CapabilityPublicKeyResponse, CapabilityVerifyingKey, Clock as _, DevicePublicKeyRecord,
     DeviceRevocationResult, DeviceTrustPosture, ExchangeSessionManager, ExchangeSessionStore,
-    InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore,
-    KeyRotationResult, KeyVaultStore, OpaqueResourceRecord, STEP_UP_HEADER, SecretBytes32,
-    SecretString, ServerConfig, ServerError, SignedCapabilityClaim, TestClock,
+    HardwareIsolationPosture, InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore,
+    InMemoryPolicyStore, KeyRotationResult, KeyVaultStore, OpaqueResourceRecord, STEP_UP_HEADER,
+    SecretBytes32, SecretString, ServerConfig, ServerError, SignedCapabilityClaim, TestClock,
     UserKeyRevocationResult, WrappedKeyEnvelopeRecord, build_router, verify_audit_chain,
 };
 
@@ -104,6 +104,16 @@ impl KeyVaultStore for SpyKeyVaultStore {
     ) -> Result<DevicePublicKeyRecord, ServerError> {
         self.inner
             .update_device_trust_posture(device_id, trust_posture)
+            .await
+    }
+
+    async fn update_device_hardware_isolation_posture(
+        &self,
+        device_id: &DeviceId,
+        hardware_isolation_posture: HardwareIsolationPosture,
+    ) -> Result<DevicePublicKeyRecord, ServerError> {
+        self.inner
+            .update_device_hardware_isolation_posture(device_id, hardware_isolation_posture)
             .await
     }
 

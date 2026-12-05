@@ -459,6 +459,7 @@
                 "public_key_b64",
                 "algorithm",
                 "trust_posture",
+                "hardware_isolation_posture",
                 "status",
                 "enrolled_at"
               ],
@@ -471,10 +472,34 @@
                   "type": "string",
                   "enum": ["untrusted", "trusted", "managed"]
                 },
+                "hardware_isolation_posture": {
+                  "$ref": "#/components/schemas/HardwareIsolationPosture"
+                },
                 "status": { "type": "string", "enum": ["active"] },
                 "enrolled_at": { "type": "string", "format": "date-time" }
               }
             }
+          }
+        }
+      },
+      "HardwareIsolationPosture": {
+        "type": "string",
+        "enum": [
+          "software_only",
+          "windows_vbs_enclave",
+          "apple_secure_enclave",
+          "linux_kernel_hardened"
+        ]
+      },
+      "UpdateDeviceHardwarePostureRequest": {
+        "type": "object",
+        "required": ["hardware_isolation_posture"],
+        "properties": {
+          "hardware_isolation_posture": {
+            "$ref": "#/components/schemas/HardwareIsolationPosture"
+          },
+          "attestation_reference": {
+            "type": ["string", "null"]
           }
         }
       }
@@ -991,6 +1016,28 @@
         ],
         "responses": {
           "200": { "description": "Device posture updated" },
+          "404": { "description": "Device not found" },
+          "409": { "description": "Device is revoked" }
+        }
+      }
+    },
+    "/v1/admin/devices/{device_id}/hardware-posture": {
+      "put": {
+        "summary": "Admin: update server-controlled device hardware isolation posture",
+        "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "parameters": [
+          { "name": "device_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateDeviceHardwarePostureRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Device hardware isolation posture updated" },
           "404": { "description": "Device not found" },
           "409": { "description": "Device is revoked" }
         }

@@ -7,8 +7,7 @@ members = [
     "crates/veil-server",
     "crates/veil-cli",
     "crates/veil-desktop",
-    # Future Phase 3 crates:
-    # "crates/veil-sandbox",  # OS-specific sandbox primitives: Windows AppContainer, macOS Sandbox/SE, Linux namespaces/seccomp (Phase 3)
+    "crates/veil-sandbox",
 ]
 
 [workspace.package]
@@ -25,6 +24,7 @@ veil-crypto = { path = "crates/veil-crypto" }
 veil-storage = { path = "crates/veil-storage" }
 veil-core = { path = "crates/veil-core" }
 veil-cli = { path = "crates/veil-cli" }
+veil-sandbox = { path = "crates/veil-sandbox" }
 
 # Desktop shell runtime (Phase 2: #33)
 tauri = { version = "2", features = [] }
@@ -72,8 +72,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 notify = "8"
 
-# Audited FFI / OS memory-pinning dependencies (Phase 1: #8)
+# Audited FFI / OS memory-pinning & sandbox dependencies (Phase 1: #8; Phase 3: #50)
 libc = "0.2"
+raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_System_Memory"] }
 
 # Testing & property-based verification

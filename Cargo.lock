@@ -5307,6 +5307,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "veil-sandbox"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "veil-crypto",
+ "windows",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
 name = "veil-server"
 version = "0.1.0"
 dependencies = [
