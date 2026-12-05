@@ -1,0 +1,54 @@
+(version 1)
+
+;; Veil isolated helper/editor Seatbelt profile (HLR §5, §7; Story #56).
+;; Default-deny posture: zero network, zero filesystem writes, zero clipboard/XPC
+;; Mach lookups, zero POSIX shared memory, and zero child process spawning.
+(deny default)
+
+;; Explicit defense-in-depth deny rules.
+(deny network*)
+(deny file-write*)
+(deny ipc-posix-shm*)
+(deny mach-lookup)
+(deny sysctl-write)
+(deny process-fork)
+(deny process-exec*)
+
+;; Minimal read-only runtime libraries, Cryptex OS bundles, and dyld shared cache
+;; required for macOS process startup (including macOS 26 ARM64).
+;; Zero access to /Users, /tmp, /var/folders, or any writable locations.
+;; Seatbelt SBPL requires one operation per `(allow ...)` form.
+(allow file-read*
+    (subpath "/usr/lib")
+    (subpath "/usr/share/icu")
+    (subpath "/usr/share/locale")
+    (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    (subpath "/System/Cryptexes/OS")
+    (subpath "/private/preboot/Cryptexes/OS")
+    (subpath "/private/var/db/dyld")
+    (subpath "/private/var/db/timezone")
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/dev/autofs_nowait"))
+
+(allow file-map-executable
+    (subpath "/usr/lib")
+    (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    (subpath "/System/Cryptexes/OS")
+    (subpath "/private/preboot/Cryptexes/OS")
+    (subpath "/private/var/db/dyld"))
+
+;; Non-recursive root directory inode handle required by macOS 26 dyld startup
+;; (strictly `(literal "/")`, NEVER `(subpath "/")`; grants zero access to
+;; /Users, /tmp, /var/folders, or any subdirectory).
+(allow file-read-data (literal "/"))
+
+;; Metadata traversal and self-only introspection/signals for inherited IPC pipes.
+(allow file-read-metadata)
+(allow sysctl-read)
+(allow signal (target self))
+(allow process-info* (target self))
