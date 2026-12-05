@@ -25,6 +25,25 @@ import {
   attachWatermarkOverlay,
   type WatermarkController,
 } from "./watermarkOverlay.ts";
+import {
+  isEditorSaveBusy,
+  renderEditorSaveControlsBar,
+  syncSaveControlsDocument,
+  wipeEditorSaveControlsState,
+  type EditorIoCloseResponseDto,
+  type EditorSaveControlsIpcDeps,
+  type EditorSaveDocumentResponseDto,
+} from "./editorSaveControls.ts";
+
+export interface EditorViewportSaveOptions {
+  expectedSessionId?: string;
+  onDocumentSaved?: (response: EditorSaveDocumentResponseDto) => void;
+  onDocumentClosed?: (
+    documentSessionId: string,
+    response?: EditorIoCloseResponseDto,
+  ) => void;
+  saveIpc?: Partial<EditorSaveControlsIpcDeps>;
+}
 
 export interface EditorViewportIpcDeps {
   editorOpenSession: (request: EditorOpenSessionRequest) => Promise<EditorBufferDto>;
@@ -209,6 +228,7 @@ function handleRuntimeEditorWatermarkFailClosed(
   }
   // Immediately overwrite all live input/textarea controls and strip plaintext DOM nodes
   // while leaving any active fail-closed banner mounted over `.editor-viewport-surface`.
+  wipeEditorSaveControlsState();
   scrubEditorSurfacePreservingFailClosedBanner();
   if (!wasAlreadyLocked) {
     editorState.onWatermarkFailClosed?.(documentSessionId, reason);
@@ -292,6 +312,7 @@ function formatHealthLabel(health: EditorHealthDto["health"]): string {
  */
 export function wipeEditorViewportForPurge(reason?: string): void {
   purgeGeneration += 1;
+  wipeEditorSaveControlsState();
   destroyEditorViewportWatermark(true);
   wipeTrackedDomControls();
   editorState.activeBuffer = null;
@@ -421,6 +442,7 @@ export function syncEditorWatermarkError(
   editorState.activeBuffer = null;
   editorState.error = errorMessage;
   destroyEditorViewportWatermark(false);
+  wipeEditorSaveControlsState();
   scrubEditorSurfacePreservingFailClosedBanner();
 }
 
@@ -580,6 +602,7 @@ export async function openInEmbeddedEditor(
     ...options?.ipc,
   };
 
+  wipeEditorSaveControlsState();
   destroyEditorViewportWatermark(true);
   wipeTrackedDomControls();
   editorState.activeBuffer = null;
@@ -689,6 +712,7 @@ export async function openInEmbeddedEditor(
     editorState.watermarkBlockedDocId = null;
     editorState.hasOpenRustEditorSession = true;
     editorState.activeBuffer = buffer;
+    syncSaveControlsDocument(buffer.document_session_id);
     editorState.health = buffer.runtime;
     editorState.activeSheetIndex = 0;
     editorState.activeSlideIndex = 0;
@@ -1143,13 +1167,14 @@ function renderPptxSurface(
 export function renderEditorViewportCard(
   parentBusy: boolean,
   onRender: () => void,
+  saveOptions?: EditorViewportSaveOptions,
 ): HTMLElement {
   // Deterministically tear down any active watermark controller and scrub previously
   // mounted DOM input/textarea values on every re-render.
   destroyEditorViewportWatermark(false);
   wipeTrackedDomControls();
 
-  const disabled = parentBusy || editorState.busy;
+  const disabled = parentBusy || editorState.busy || isEditorSaveBusy();
   const card = createEl("section", "card editor-card");
 
   const headerRow = createEl("div", "editor-header-row");
@@ -1309,6 +1334,33 @@ export function renderEditorViewportCard(
         "editor-meta-strip mono",
         `${buffer.virtual_path} · ${buffer.plaintext_bytes} B · sha256: ${buffer.plaintext_sha256.slice(0, 24)}… · Disk Persistence: Disabled`,
       ),
+    );
+    card.appendChild(
+      renderEditorSaveControlsBar(buffer, disabled, {
+        expectedSessionId: saveOptions?.expectedSessionId,
+        onRender,
+        ipc: saveOptions?.saveIpc,
+        onSaved: (res) => {
+          if (
+            editorState.activeBuffer &&
+            editorState.activeBuffer.document_session_id ===
+              res.document_session_id
+          ) {
+            editorState.activeBuffer = {
+              ...editorState.activeBuffer,
+              dirty: false,
+              modified_at: res.modified_at,
+              plaintext_bytes: res.plaintext_bytes,
+              plaintext_sha256: res.plaintext_sha256,
+            };
+          }
+          saveOptions?.onDocumentSaved?.(res);
+        },
+        onClosed: (docId, res) => {
+          wipeEditorViewportForPurge("editor_io_close");
+          saveOptions?.onDocumentClosed?.(docId, res);
+        },
+      }),
     );
   }
 

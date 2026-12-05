@@ -22,6 +22,14 @@ export type EditorRuntimeHealth =
 
 export type EditableDocumentFormat = "txt" | "docx" | "xlsx" | "pptx";
 
+export interface EditorPersistenceHardeningDto {
+  disable_autosave: boolean;
+  disable_backups: boolean;
+  disable_lockfiles: boolean;
+  disable_crash_recovery_dumps: boolean;
+  disable_recent_files: boolean;
+}
+
 export interface EditorHealthDto {
   backend_kind: string;
   health: EditorRuntimeHealth;
@@ -29,6 +37,7 @@ export interface EditorHealthDto {
   pid?: number;
   external_network_disabled: boolean;
   disk_persistence_disabled: boolean;
+  persistence_hardening?: EditorPersistenceHardeningDto;
   restart_count: number;
   max_restarts: number;
   active_editor_sessions: number;

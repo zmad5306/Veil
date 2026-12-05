@@ -14,6 +14,7 @@ import {
   type OpenDocumentSessionDto,
   type SessionStateDto,
 } from "./ipc";
+import "./editorSaveControls.css";
 import "./editorViewport.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
@@ -1069,7 +1070,30 @@ function renderDocumentViewportHost(): HTMLElement {
   const editorSlot = el("div", "wb-viewport-slot");
   editorSlot.id = "veil-editor-viewport-slot";
   if (state.session?.status === "authenticated") {
-    editorSlot.appendChild(renderEditorViewportCard(state.busy, render));
+    editorSlot.appendChild(
+      renderEditorViewportCard(state.busy, render, {
+        expectedSessionId: state.session.session_id,
+        onDocumentSaved: (res) => {
+          setBanner(
+            res.rotated
+              ? `Saved & rotated key (key_v${res.previous_key_version} -> key_v${res.key_version}, rev #${res.document_version}, blob ${res.blob_version}).`
+              : `Saved document atomically with fresh CSPRNG nonces (rev #${res.document_version}, blob ${res.blob_version}).`,
+            null,
+          );
+          void refreshSnapshot();
+        },
+        onDocumentClosed: (docId, res) => {
+          destroyWatermarkForDocument(docId);
+          setBanner(
+            res
+              ? `Closed editor & zeroized ${res.purged_targets} Rust buffer/pipe target(s).`
+              : "Closed editor viewport and wiped local buffers.",
+            null,
+          );
+          void refreshSnapshot();
+        },
+      }),
+    );
   }
   host.appendChild(editorSlot);
 

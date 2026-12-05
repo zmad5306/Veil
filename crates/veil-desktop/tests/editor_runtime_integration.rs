@@ -556,6 +556,7 @@ fn health_checks_crash_detection_bounded_recovery_and_fail_closed_exhaustion() {
         restart_backoff_ms: 1,
         max_document_bytes: 1024 * 1024,
         disable_disk_persistence: true,
+        ..EditorRuntimeConfig::default()
     };
     let manager = EditorRuntimeManager::new(cfg, Arc::clone(&backend) as _).unwrap();
 

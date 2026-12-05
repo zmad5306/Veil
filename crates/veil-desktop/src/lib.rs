@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod editor_io;
 pub mod editor_runtime;
 pub mod error;
 pub mod ipc;
@@ -33,15 +34,22 @@ use std::sync::Arc;
 use tauri::webview::NewWindowResponse;
 use tauri::{Emitter as _, RunEvent, WebviewWindowBuilder, WindowEvent};
 
+pub use crate::editor_io::{
+    ChannelPurgeObserver, EditorIoChannelMetricsDto, EditorIoCloseRequest,
+    EditorIoCloseResponseDto, EditorIoOpenRequest, EditorIoOpenResponseDto, EditorIoService,
+    EditorSaveDocumentRequest, EditorSaveDocumentResponseDto, EditorSavePolicy,
+    MemoryTransportKind, parse_optional_cipher_suite, stream_bytes_via_memory_duplex,
+    stream_through_anonymous_stdio_pipe,
+};
 pub use crate::editor_runtime::{
     DocxDocument, EditableDocumentContent, EditableDocumentFormat, EditorApplyEditRequest,
     EditorBackendStatus, EditorBindConfig, EditorBindEndpoint, EditorBufferDto,
     EditorCloseSessionRequest, EditorCloseSessionResponseDto, EditorEditOperation,
-    EditorGetBufferRequest, EditorHealthDto, EditorOpenSessionRequest, EditorRuntimeBackend,
-    EditorRuntimeConfig, EditorRuntimeHealth, EditorRuntimeManager, EditorTeardownSummary,
-    LocalHeadlessEditorBackend, LocalHeadlessEditorConfig, PptxDocument, PptxSlide,
-    SimulatedBackendMetrics, SimulatedEditorBackend, XlsxDocument, XlsxSheet, parse_document_bytes,
-    serialize_document_content,
+    EditorGetBufferRequest, EditorHealthDto, EditorOpenSessionRequest, EditorPersistenceHardening,
+    EditorRuntimeBackend, EditorRuntimeConfig, EditorRuntimeHealth, EditorRuntimeManager,
+    EditorTeardownSummary, LocalHeadlessEditorBackend, LocalHeadlessEditorConfig, PptxDocument,
+    PptxSlide, SimulatedBackendMetrics, SimulatedEditorBackend, XlsxDocument, XlsxSheet,
+    parse_document_bytes, serialize_document_content,
 };
 pub use crate::error::{DesktopError, IpcErrorDto};
 pub use crate::ipc::{
@@ -87,6 +95,8 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
 
     let editor_manager = Arc::new(EditorRuntimeManager::new_default()?);
     let _editor_purge_hook_id = editor_manager.attach_to_desktop_state(&state);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _editor_io_purge_hook_id = editor_io.attach_to_desktop_state(&state);
     let sync_manager = Arc::new(WorkspaceSyncManager::new());
     let _sync_purge_hook_id = sync_manager.attach_purge_hook(&state);
     let window_state = Arc::clone(&state);
@@ -104,6 +114,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
         .plugin(nav_guard_plugin)
         .manage(state)
         .manage(editor_manager)
+        .manage(editor_io)
         .manage(sync_manager)
         .manage(viewer_state)
         .manage(watermark_state)
@@ -153,6 +164,10 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
             editor_runtime::editor_get_buffer,
             editor_runtime::editor_apply_edit,
             editor_runtime::editor_close_session,
+            // Editor in-memory I/O & atomic save/key rotation (#37/#38)
+            editor_io::editor_io_open_document,
+            editor_io::editor_io_save_document,
+            editor_io::editor_io_close_document,
             // View-only renderer (#40/#41)
             viewer::open_view_only_descriptor,
             viewer::fetch_view_only_payload,

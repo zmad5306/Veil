@@ -35,8 +35,8 @@ use veil_cli::envelope_codec::{
     manifest_resource_attr_key, unwrap_file_dek_from_server, unwrap_workspace_key_from_server,
 };
 use veil_cli::{
-    CliClock, EncryptedDeviceKeystore, LocalSession, SESSION_SCHEMA_VERSION, SecretText,
-    SessionProfileDto, SessionStore, VeilApiClient, WorkspaceStateStore,
+    CapabilityAccessMode, CliClock, EncryptedDeviceKeystore, LocalSession, SESSION_SCHEMA_VERSION,
+    SecretText, SessionProfileDto, SessionStore, VeilApiClient, WorkspaceStateStore,
     ephemeral_retrieve_verified,
 };
 use veil_core::{ClientEnvironmentConfig, DeviceId, ResourceId, WorkspaceId};
@@ -48,7 +48,7 @@ use veil_crypto::{
 };
 use veil_storage::{
     BlobAddress, BlobHydrationState, BlobId, BlobMetadata, NEXTCLOUD_VEIL_ROOT_DIR,
-    NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend,
+    NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend, VersionToken,
 };
 
 use crate::error::DesktopError;
@@ -163,9 +163,34 @@ impl Drop for ScopedFileCloseGuard {
 /// metadata strictly inside a dedicated [`PurgeRegistry`].
 struct ActiveDocumentSession {
     summary: OpenDocumentSessionDto,
+    blob_version: VersionToken,
     doc_registry: PurgeRegistry,
     _metadata_handle: SharedSecretHandle<DocumentMetadata>,
     _plaintext_handle: SharedSecretHandle<ZeroizingPlaintext>,
+}
+
+/// Scoped non-leaking snapshot of an active editable document prepared for atomic save/rotation.
+pub(crate) struct EditableSaveSnapshot {
+    pub(crate) session_handle: SharedSecretHandle<LocalSession>,
+    pub(crate) expected_session_id: Uuid,
+    pub(crate) summary: OpenDocumentSessionDto,
+    pub(crate) expected_blob_version: VersionToken,
+    pub(crate) metadata_handle: SharedSecretHandle<DocumentMetadata>,
+    pub(crate) initial_switch_epoch: u64,
+}
+
+/// Updated metadata and swap-pinned plaintext committed back into [`ActiveDocumentSession`]
+/// after an atomic storage save or key rotation completes.
+pub(crate) struct SavedDocumentCommit {
+    pub(crate) opaque_blob_id: String,
+    pub(crate) blob_version: VersionToken,
+    pub(crate) key_version: u32,
+    pub(crate) cipher_suite: String,
+    pub(crate) metadata: DocumentMetadata,
+    pub(crate) plaintext: ZeroizingPlaintext,
+    pub(crate) plaintext_bytes: u64,
+    pub(crate) plaintext_sha256: String,
+    pub(crate) claim_expires_at: DateTime<Utc>,
 }
 
 impl ActiveDocumentSession {
@@ -1115,6 +1140,18 @@ impl DesktopAppState {
         &self,
         request: OpenDocumentSessionRequest,
     ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        self.open_document_session_with_mode(request, None).await
+    }
+
+    /// Opens a policy-verified, Rust-resident in-memory document session while optionally
+    /// requiring a specific [`CapabilityAccessMode`] (e.g., `Some(CapabilityAccessMode::Editable)`
+    /// for in-memory editor open interception, failing closed on `ViewOnly` before envelope release).
+    #[allow(clippy::too_many_lines)]
+    pub async fn open_document_session_with_mode(
+        &self,
+        request: OpenDocumentSessionRequest,
+        requested_mode: Option<CapabilityAccessMode>,
+    ) -> Result<OpenDocumentSessionDto, DesktopError> {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
         let passphrase_handle = op_registry.register_secret(request.passphrase);
@@ -1150,13 +1187,23 @@ impl DesktopAppState {
                 &core_ws_id,
                 &resource_id,
                 &device_id,
-                None,
+                requested_mode,
                 self.now(),
             )
             .await;
             drop(session_snapshot);
             res?
         };
+
+        if let Some(required) = requested_mode
+            && retrieved.capability_claim.claims.access_mode != required
+        {
+            keypair_handle.purge_now();
+            return Err(DesktopError::CapabilityDenied(format!(
+                "verified capability access_mode `{}` does not satisfy required `{required}` mode",
+                retrieved.capability_claim.claims.access_mode
+            )));
+        }
 
         let envelope_dto = find_active_device_envelope(
             &retrieved.envelopes,
@@ -1185,7 +1232,8 @@ impl DesktopAppState {
         let blob_id = BlobId::new(blob_name.as_str())?;
         let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
 
-        let (ciphertext_bytes, _) = backend.get_blob(&blob_addr).await?.into_bytes().await?;
+        let (ciphertext_bytes, blob_meta) =
+            backend.get_blob(&blob_addr).await?.into_bytes().await?;
         let sealed = SealedBlob {
             workspace_id: crypto_ws_id,
             blob_name,
@@ -1238,6 +1286,7 @@ impl DesktopAppState {
 
         let active_doc = ActiveDocumentSession {
             summary: summary.clone(),
+            blob_version: blob_meta.version,
             doc_registry,
             _metadata_handle: metadata_handle,
             _plaintext_handle: plaintext_handle,
@@ -2205,6 +2254,257 @@ impl DesktopAppState {
         Ok((nextcloud as Arc<dyn StorageBackend>, conflicts))
     }
 
+    // -----------------------------------------------------------------------
+    // Editor In-Memory I/O & Atomic Save/Rotation Helpers (#37 / #38)
+    // -----------------------------------------------------------------------
+
+    /// Returns a reference to the underlying verified [`VeilApiClient`].
+    #[must_use]
+    pub(crate) fn api_client(&self) -> &VeilApiClient {
+        &self.api
+    }
+
+    /// Returns a reference to the local owner-only [`SessionStore`] (keystores & pins).
+    #[must_use]
+    pub(crate) fn session_store(&self) -> &SessionStore {
+        &self.store
+    }
+
+    /// Returns the optional pinned Ed25519 capability verifying-key fingerprint.
+    #[must_use]
+    pub(crate) fn pinned_capability_key_fingerprint(&self) -> Option<&str> {
+        self.config.pinned_capability_key_fingerprint.as_deref()
+    }
+
+    /// Returns the last observed blind-storage optimistic concurrency [`VersionToken`]
+    /// for an active Rust-side document session.
+    pub fn document_blob_version(
+        &self,
+        document_session_id: Uuid,
+    ) -> Result<VersionToken, DesktopError> {
+        let docs = lock_unpoisoned(&self.active_documents);
+        docs.docs
+            .get(&document_session_id)
+            .map(|doc| doc.blob_version.clone())
+            .ok_or(DesktopError::DocumentSessionNotFound(document_session_id))
+    }
+
+    /// Prepares an active [`CapabilityAccessMode::Editable`] document session for atomic
+    /// save/rotation while enforcing canonical lock order (`session` -> `active_documents`),
+    /// `expected_session_id` continuity, access-token expiry, and capability-claim expiry.
+    #[allow(clippy::used_underscore_binding)]
+    pub(crate) fn prepare_editable_document_for_save(
+        &self,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        op_registry: &PurgeRegistry,
+    ) -> Result<EditableSaveSnapshot, DesktopError> {
+        let now = self.now();
+        let slot = lock_unpoisoned(&self.session);
+        let (session_handle, active_session_id) = match &*slot {
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "no active desktop session; log in first".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "complete TOTP verification before saving documents".to_owned(),
+                ));
+            }
+            SessionSlot::Locked { .. } => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session is locked; re-authenticate to save documents".to_owned(),
+                ));
+            }
+            SessionSlot::Authenticated {
+                handle,
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if let Some(expected) = expected_session_id
+                    && *session_id != expected
+                {
+                    return Err(DesktopError::SessionLocked(
+                        "active desktop session changed; document save rejected".to_owned(),
+                    ));
+                }
+                if now >= *access_expires_at {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to save".to_owned(),
+                    ));
+                }
+                let copy = handle.with_lock(|v| v.clone());
+                (op_registry.register_secret(copy), *session_id)
+            }
+        };
+
+        let docs_state = lock_unpoisoned(&self.active_documents);
+        let Some(doc) = docs_state.docs.get(&document_session_id) else {
+            session_handle.purge_now();
+            return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        };
+        if doc.summary.access_mode != CapabilityAccessMode::Editable {
+            session_handle.purge_now();
+            return Err(DesktopError::CapabilityDenied(
+                "document session is view-only; saving or modifying ciphertext is forbidden"
+                    .to_owned(),
+            ));
+        }
+        if now >= doc.summary.claim_expires_at {
+            session_handle.purge_now();
+            return Err(DesktopError::CapabilityDenied(
+                "document capability claim has expired; re-open the document before saving"
+                    .to_owned(),
+            ));
+        }
+
+        let metadata_clone = doc._metadata_handle.with_lock(|m| m.clone());
+        let metadata_handle = op_registry.register_secret(metadata_clone);
+
+        Ok(EditableSaveSnapshot {
+            session_handle,
+            expected_session_id: active_session_id,
+            summary: doc.summary.clone(),
+            expected_blob_version: doc.blob_version.clone(),
+            metadata_handle,
+            initial_switch_epoch: docs_state.workspace_switch_epoch,
+        })
+    }
+
+    /// Resolves the target [`DeviceId`] and unlocks the local encrypted X25519 keypair
+    /// into `op_registry` without retaining the passphrase.
+    pub(crate) fn resolve_and_unlock_device_keypair(
+        &self,
+        session_handle: &SharedSecretHandle<LocalSession>,
+        explicit_device_id: Option<&str>,
+        passphrase_handle: &SharedSecretHandle<SecretText>,
+        op_registry: &PurgeRegistry,
+    ) -> Result<(DeviceId, SharedSecretHandle<ClientKeyPair>), DesktopError> {
+        let device_id =
+            session_handle.with_lock(|session| resolve_device_id(session, explicit_device_id))?;
+        let keypair_handle =
+            self.unlock_device_keypair(session_handle, &device_id, passphrase_handle, op_registry)?;
+        Ok((device_id, keypair_handle))
+    }
+
+    /// Re-verifies exact `expected_session_id`, workspace-switch epoch, active document
+    /// presence, and `CapabilityAccessMode::Editable` continuity across `.await` boundaries
+    /// strictly in canonical lock order (`session` -> `active_documents`).
+    pub(crate) fn verify_save_session_continuity(
+        &self,
+        expected_session_id: Uuid,
+        document_session_id: Uuid,
+        initial_switch_epoch: u64,
+    ) -> Result<(), DesktopError> {
+        let now = self.now();
+        let slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "desktop session ended while saving document".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "TOTP verification required; save aborted".to_owned(),
+                ));
+            }
+            SessionSlot::Locked { .. } => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while saving document".to_owned(),
+                ));
+            }
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if *session_id != expected_session_id {
+                    return Err(DesktopError::SessionLocked(
+                        "active desktop session changed while saving document".to_owned(),
+                    ));
+                }
+                if now >= *access_expires_at {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session expired while saving document".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let docs_state = lock_unpoisoned(&self.active_documents);
+        if docs_state.workspace_switch_epoch != initial_switch_epoch {
+            return Err(DesktopError::SessionLocked(
+                "workspace switched or purged while saving document".to_owned(),
+            ));
+        }
+        let Some(doc) = docs_state.docs.get(&document_session_id) else {
+            return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        };
+        if doc.summary.access_mode != CapabilityAccessMode::Editable {
+            return Err(DesktopError::CapabilityDenied(
+                "document session is view-only; save rejected".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically installs updated metadata, swap-pinned plaintext, `opaque_blob_id`,
+    /// `key_version`, and `blob_version` into an active [`ActiveDocumentSession`] after
+    /// storage commit while purging the superseded handles.
+    #[allow(clippy::used_underscore_binding)]
+    pub(crate) fn commit_saved_document_state(
+        &self,
+        expected_session_id: Uuid,
+        document_session_id: Uuid,
+        initial_switch_epoch: u64,
+        mut commit: SavedDocumentCommit,
+    ) -> Result<OpenDocumentSessionDto, DesktopError> {
+        let slot = lock_unpoisoned(&self.session);
+        let session_matches = matches!(
+            *slot,
+            SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
+        );
+        if !session_matches {
+            commit.plaintext.purge();
+            return Err(DesktopError::SessionLocked(
+                "session changed or locked before committing saved document state".to_owned(),
+            ));
+        }
+
+        let mut docs_state = lock_unpoisoned(&self.active_documents);
+        if docs_state.workspace_switch_epoch != initial_switch_epoch {
+            commit.plaintext.purge();
+            return Err(DesktopError::SessionLocked(
+                "workspace switched before committing saved document state".to_owned(),
+            ));
+        }
+        let Some(doc) = docs_state.docs.get_mut(&document_session_id) else {
+            commit.plaintext.purge();
+            return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        };
+
+        doc.blob_version = commit.blob_version;
+        doc.summary.opaque_blob_id = commit.opaque_blob_id;
+        doc.summary.key_version = commit.key_version;
+        doc.summary.cipher_suite = commit.cipher_suite;
+        doc.summary.document_version = commit.metadata.version;
+        doc.summary.plaintext_bytes = commit.plaintext_bytes;
+        doc.summary.plaintext_sha256 = commit.plaintext_sha256;
+        doc.summary.modified_at = commit.metadata.modified_at;
+        doc.summary.claim_expires_at = commit.claim_expires_at;
+
+        // Immediately scrub superseded metadata & plaintext before replacing handles.
+        doc._metadata_handle.purge_now();
+        doc._plaintext_handle.purge_now();
+        doc._metadata_handle = doc.doc_registry.register_secret(commit.metadata);
+        doc._plaintext_handle = doc.doc_registry.register_secret(commit.plaintext);
+
+        Ok(doc.summary.clone())
+    }
+
     #[cfg(test)]
     #[allow(clippy::unwrap_used)]
     fn insert_test_document_session(
@@ -2252,6 +2552,7 @@ impl DesktopAppState {
         };
         let active = ActiveDocumentSession {
             summary,
+            blob_version: VersionToken::from_revision(1),
             doc_registry,
             _metadata_handle: meta_handle.clone(),
             _plaintext_handle: pt_handle.clone(),
