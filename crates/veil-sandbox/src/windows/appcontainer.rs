@@ -637,7 +637,7 @@ mod win32_appcontainer {
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
         GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
         LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
@@ -1121,9 +1121,13 @@ mod win32_appcontainer {
         }
         startup_ex.lpAttributeList = attr_list.as_mut_ptr();
 
+        // Use `DETACHED_PROCESS` (no console attached or allocated) rather than `CREATE_NO_WINDOW`
+        // (which still allocates a hidden `ConDrv`/`conhost.exe` console that fails during
+        // `kernelbase!ConsoleInitialize` with `STATUS_DLL_INIT_FAILED` inside a zero-capability
+        // `AppContainer` restricted by `ActiveProcessLimit = 1` and `CHILD_PROCESS_RESTRICTED`).
         let creation_flags = EXTENDED_STARTUPINFO_PRESENT
             | CREATE_SUSPENDED
-            | CREATE_NO_WINDOW
+            | DETACHED_PROCESS
             | CREATE_UNICODE_ENVIRONMENT;
         let working_dir_ptr = working_dir_wide.as_ref().map_or(ptr::null(), Vec::as_ptr);
 
