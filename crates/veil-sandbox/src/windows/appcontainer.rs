@@ -32,6 +32,10 @@ use crate::policy::{ProcessMitigationPolicy, SandboxPolicy, SandboxSpawnSpec};
 /// `AppContainer` profile name by `CreateAppContainerProfile`.
 pub const MAX_APPCONTAINER_PROFILE_NAME_LEN: usize = 64;
 
+/// Maximum UTF-16 code units (including terminating NUL) accepted by Win32 `CreateProcessW`
+/// for `lpCommandLine`.
+pub const MAX_WINDOWS_COMMAND_LINE_UTF16: usize = 32_767;
+
 /// `PROCESS_CREATION_MITIGATION_POLICY_HEAP_TERMINATE_ALWAYS_ON` (`WinBase.h`).
 pub const MITIGATION_HEAP_TERMINATE_ALWAYS_ON: u64 = 0x01 << 12;
 
@@ -124,8 +128,8 @@ pub const fn compute_mitigation_flags(policy: &ProcessMitigationPolicy) -> u64 {
 }
 
 /// Generates a unique, CSPRNG-suffixed Windows `AppContainer` profile name guaranteed
-/// to be at most [`MAX_APPCONTAINER_PROFILE_NAME_LEN`] (64) characters and restricted
-/// strictly to `[A-Za-z0-9._-]`.
+/// to be at most [`MAX_APPCONTAINER_PROFILE_NAME_LEN`] (64) characters, restricted
+/// strictly to `[A-Za-z0-9._-]`, and never containing consecutive dots (`".."`).
 pub fn generate_appcontainer_profile_name(label: &str) -> Result<String, SandboxError> {
     let random_key = generate_symmetric_key(MemoryLockPolicy::NoLock)?;
     let random_bytes = random_key.try_as_slice()?;
@@ -134,9 +138,12 @@ pub fn generate_appcontainer_profile_name(label: &str) -> Result<String, Sandbox
         let _ = fmt::Write::write_fmt(&mut hex_suffix, format_args!("{byte:02x}"));
     }
 
+    // Restrict the caller-derived label segment strictly to `[A-Za-z0-9_-]` (excluding `.`)
+    // so joining segments with `.` can never produce `".."`, leading dots, or trailing dots
+    // rejected by `CreateAppContainerProfile` (`E_INVALIDARG`).
     let sanitized_label: String = label
         .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
         .take(12)
         .collect();
     let label_segment = if sanitized_label.is_empty() {
@@ -163,7 +170,10 @@ pub fn generate_appcontainer_profile_name(label: &str) -> Result<String, Sandbox
 }
 
 /// Builds a NUL-terminated UTF-16 command line following Microsoft `CommandLineToArgvW`
-/// quoting and backslash-escaping rules.
+/// quoting and backslash-escaping rules, enforcing Win32's 32,767 UTF-16 code-unit limit.
+///
+/// `argv[0]` (`program`) rejects embedded `"` and control characters and is quoted without
+/// backslash-doubling to match Win32 `CommandLineToArgvW` `argv[0]` parsing semantics.
 pub fn build_windows_command_line(
     program: &Path,
     args: &[String],
@@ -173,33 +183,67 @@ pub fn build_windows_command_line(
             "program path must be valid UTF-8 for command-line encoding".to_owned(),
         )
     })?;
-    if program_str.is_empty() || program_str.contains('\0') {
+    if program_str.is_empty()
+        || program_str.contains('"')
+        || program_str.chars().any(char::is_control)
+    {
         return Err(SandboxError::InvalidSpawnSpec(
-            "program path must be non-empty and free of NUL characters".to_owned(),
+            "program path must be non-empty and free of quotes and control characters".to_owned(),
         ));
     }
 
-    let mut command_line = String::new();
-    append_windows_quoted_arg(&mut command_line, program_str, true);
+    // Fail fast before allocating unbounded memory on pathological inputs.
+    let program_utf16_len = program_str.encode_utf16().count();
+    if program_utf16_len.saturating_add(3) > MAX_WINDOWS_COMMAND_LINE_UTF16 {
+        return Err(SandboxError::InvalidSpawnSpec(format!(
+            "Windows command line exceeds maximum {MAX_WINDOWS_COMMAND_LINE_UTF16} UTF-16 code units"
+        )));
+    }
 
+    let mut command_line = String::with_capacity(program_str.len().saturating_add(2));
+    // Per Win32 `CommandLineToArgvW` rules, `argv[0]` does NOT treat `\` as an escape before `"`.
+    // Because `program_str` is strictly free of `"` and control characters, quoting directly
+    // preserves trailing backslashes (e.g. `C:\dir\`) without argument injection.
+    command_line.push('"');
+    command_line.push_str(program_str);
+    command_line.push('"');
+
+    let mut utf16_units = program_utf16_len.saturating_add(2);
     for arg in args {
         if arg.contains('\0') {
             return Err(SandboxError::InvalidSpawnSpec(
                 "command-line arguments must not contain NUL characters".to_owned(),
             ));
         }
+        if arg.len() > MAX_WINDOWS_COMMAND_LINE_UTF16.saturating_mul(4) {
+            return Err(SandboxError::InvalidSpawnSpec(format!(
+                "Windows command line exceeds maximum {MAX_WINDOWS_COMMAND_LINE_UTF16} UTF-16 code units"
+            )));
+        }
+        let start_byte = command_line.len();
         command_line.push(' ');
-        append_windows_quoted_arg(&mut command_line, arg, false);
+        append_windows_quoted_arg(&mut command_line, arg);
+        let added_units = command_line[start_byte..].encode_utf16().count();
+        utf16_units = utf16_units.saturating_add(added_units);
+        if utf16_units.saturating_add(1) > MAX_WINDOWS_COMMAND_LINE_UTF16 {
+            return Err(SandboxError::InvalidSpawnSpec(format!(
+                "Windows command line exceeds maximum {MAX_WINDOWS_COMMAND_LINE_UTF16} UTF-16 code units"
+            )));
+        }
     }
 
     let mut wide: Vec<u16> = command_line.encode_utf16().collect();
     wide.push(0);
+    if wide.len() > MAX_WINDOWS_COMMAND_LINE_UTF16 {
+        return Err(SandboxError::InvalidSpawnSpec(format!(
+            "Windows command line exceeds maximum {MAX_WINDOWS_COMMAND_LINE_UTF16} UTF-16 code units"
+        )));
+    }
     Ok(wide)
 }
 
-fn append_windows_quoted_arg(out: &mut String, arg: &str, force_quote: bool) {
-    let needs_quotes = force_quote
-        || arg.is_empty()
+fn append_windows_quoted_arg(out: &mut String, arg: &str) {
+    let needs_quotes = arg.is_empty()
         || arg
             .chars()
             .any(|ch| matches!(ch, ' ' | '\t' | '"' | '\n' | '\r' | '\x0b'));
@@ -241,9 +285,9 @@ fn append_windows_quoted_arg(out: &mut String, arg: &str, force_quote: bool) {
 /// Builds a double-NUL-terminated UTF-16 environment block suitable for Win32
 /// `CreateProcessW` with `CREATE_UNICODE_ENVIRONMENT`.
 ///
-/// Entries are strictly validated (non-empty keys without `'='` or NUL, values without NUL,
-/// no duplicate case-insensitive keys) and sorted case-insensitively by key as required
-/// by Windows `CreateProcessW`.
+/// Entries are strictly validated (non-empty keys without `'='` or control characters,
+/// values without NUL, no duplicate Unicode case-insensitive keys) and sorted
+/// case-insensitively by key as required by Windows `CreateProcessW`.
 pub fn build_unicode_environment_block(
     allowlist: &[(String, String)],
 ) -> Result<Vec<u16>, SandboxError> {
@@ -281,12 +325,81 @@ pub fn build_unicode_environment_block(
 }
 
 fn validate_env_entry(key: &str, value: &str) -> Result<(), SandboxError> {
-    if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+    if key.is_empty()
+        || key.contains('=')
+        || key.chars().any(char::is_control)
+        || value.contains('\0')
+    {
         return Err(SandboxError::InvalidSpawnSpec(
-            "environment entries must have non-empty keys without '=' or NUL characters".to_owned(),
+            "environment entries must have non-empty keys without '=' or control characters and values without NUL"
+                .to_owned(),
         ));
     }
     Ok(())
+}
+
+/// Seeds only the 7 deterministic, non-secret OS baseline environment keys required by
+/// Windows `kernelbase!BasepAppContainerEnvironmentExtension` when launching an
+/// `AppContainer` child with a custom `CREATE_UNICODE_ENVIRONMENT` block, without ever
+/// inheriting ambient parent environment variables.
+///
+/// Any key already present (Unicode case-insensitively) in `env_entries` is preserved.
+#[cfg(any(target_os = "windows", test))]
+fn seed_appcontainer_baseline_env(env_entries: &mut Vec<(String, String)>, windows_dir: &str) {
+    let trimmed_win_dir = windows_dir.trim().trim_end_matches(['\\', '/']);
+    let win_dir = if trimmed_win_dir.is_empty() {
+        r"C:\Windows"
+    } else {
+        trimmed_win_dir
+    };
+    let drive_bytes = win_dir.as_bytes();
+    let system_drive =
+        if drive_bytes.len() >= 2 && drive_bytes[0].is_ascii_alphabetic() && drive_bytes[1] == b':'
+        {
+            &win_dir[..2]
+        } else {
+            "C:"
+        };
+
+    let baseline = [
+        ("SystemRoot", win_dir.to_owned()),
+        ("WINDIR", win_dir.to_owned()),
+        ("SystemDrive", system_drive.to_owned()),
+        ("USERPROFILE", format!(r"{system_drive}\Users\Default")),
+        (
+            "LOCALAPPDATA",
+            format!(r"{system_drive}\Users\Default\AppData\Local"),
+        ),
+        ("TEMP", format!(r"{win_dir}\Temp")),
+        ("TMP", format!(r"{win_dir}\Temp")),
+    ];
+
+    for (key, value) in baseline {
+        let key_upper = key.to_uppercase();
+        let already_present = env_entries
+            .iter()
+            .any(|(existing, _)| existing.to_uppercase() == key_upper);
+        if !already_present {
+            env_entries.push((key.to_owned(), value));
+        }
+    }
+}
+
+/// Parses the leading `GroupCount: u32` field from a 4-byte aligned `GetTokenInformation`
+/// (`TokenCapabilities`) buffer.
+///
+/// On Windows, zero-capability `AppContainer` tokens return only `FIELD_OFFSET(TOKEN_GROUPS, Groups)`
+/// (4–8 bytes), which is smaller than `size_of::<TOKEN_GROUPS>()` (24 bytes on x64). Reading only
+/// the leading `u32` safely handles zero-capability tokens without over-reading `Groups[0]`.
+#[cfg(any(target_os = "windows", test))]
+fn parse_token_groups_count(buf: &[u32], byte_len: usize) -> Result<usize, SandboxError> {
+    if byte_len < core::mem::size_of::<u32>() || buf.is_empty() {
+        return Err(SandboxError::SpawnFailed(
+            "TokenCapabilities buffer smaller than TOKEN_GROUPS.GroupCount (4 bytes)".to_owned(),
+        ));
+    }
+    usize::try_from(buf[0])
+        .map_err(|_| SandboxError::SpawnFailed("TokenCapabilities GroupCount overflow".to_owned()))
 }
 
 /// Windows `AppContainer` sandbox process launcher implementing [`SandboxExecutor`].
@@ -388,7 +501,9 @@ impl SandboxExecutor for AppContainerSandboxExecutor {
             )));
         }
         spec.validate()?;
+        let _ = build_windows_command_line(&spec.program, &spec.args)?;
 
+        let mut env_preview = spec.env_allowlist.clone();
         if let AppContainerIpcBinding::InheritedHandleEnv {
             read_handle_env,
             write_handle_env,
@@ -396,13 +511,16 @@ impl SandboxExecutor for AppContainerSandboxExecutor {
         {
             validate_env_entry(read_handle_env, "0")?;
             validate_env_entry(write_handle_env, "0")?;
-            if read_handle_env.eq_ignore_ascii_case(write_handle_env) {
+            if read_handle_env.to_uppercase() == write_handle_env.to_uppercase() {
                 return Err(SandboxError::InvalidSpawnSpec(
                     "read_handle_env and write_handle_env must be distinct variable names"
                         .to_owned(),
                 ));
             }
+            env_preview.push((read_handle_env.clone(), "0".to_owned()));
+            env_preview.push((write_handle_env.clone(), "0".to_owned()));
         }
+        let _ = build_unicode_environment_block(&env_preview)?;
 
         #[cfg(target_os = "windows")]
         {
@@ -490,7 +608,6 @@ mod win32_appcontainer {
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
-        DeriveAppContainerSidFromAppContainerName,
     };
     use windows_sys::Win32::Security::{
         ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation,
@@ -515,6 +632,7 @@ mod win32_appcontainer {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
@@ -522,8 +640,8 @@ mod win32_appcontainer {
         LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject,
     };
     use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
 
@@ -535,11 +653,16 @@ mod win32_appcontainer {
     use super::{
         AppContainerIpcBinding, AppContainerTokenInfo, build_unicode_environment_block,
         build_windows_command_line, compute_mitigation_flags, generate_appcontainer_profile_name,
+        parse_token_groups_count, seed_appcontainer_baseline_env,
     };
 
     const STILL_ACTIVE_EXIT_CODE: u32 = 259;
+    const MAX_PROFILE_CREATE_ATTEMPTS: usize = 4;
     const HRESULT_ALREADY_EXISTS: i32 =
         i32::from_ne_bytes((0x8007_0000_u32 | ERROR_ALREADY_EXISTS).to_ne_bytes());
+
+    const _: () = assert!(core::mem::offset_of!(STARTUPINFOEXW, StartupInfo) == 0);
+    const _: () = assert!(core::mem::offset_of!(TOKEN_GROUPS, GroupCount) == 0);
 
     /// Owned Win32 `PSID` allocated by `userenv.dll` and freed strictly via `FreeSid`.
     struct OwnedAppContainerSid {
@@ -587,24 +710,36 @@ mod win32_appcontainer {
 
     impl AppContainerProfileGuard {
         fn create(label: &str) -> Result<Self, SandboxError> {
-            let profile_name = generate_appcontainer_profile_name(label)?;
-            let profile_name_wide = encode_wide_nul(&profile_name);
             let display_wide = encode_wide_nul("Veil Isolated Document Worker");
             let desc_wide = encode_wide_nul("Per-session zero-capability Veil AppContainer");
 
-            let sid = os_create_appcontainer_profile(
-                &profile_name_wide,
-                &display_wide,
-                &desc_wide,
-                &profile_name,
-            )?;
+            for _attempt in 0..MAX_PROFILE_CREATE_ATTEMPTS {
+                let profile_name = generate_appcontainer_profile_name(label)?;
+                let profile_name_wide = encode_wide_nul(&profile_name);
+                match os_create_appcontainer_profile(
+                    &profile_name_wide,
+                    &display_wide,
+                    &desc_wide,
+                    &profile_name,
+                )? {
+                    Some(sid) => {
+                        return Ok(Self {
+                            profile_name,
+                            profile_name_wide,
+                            sid: Some(sid),
+                            deleted: false,
+                        });
+                    }
+                    None => {
+                        // Profile name collided (`HRESULT_ALREADY_EXISTS`); retry with a
+                        // fresh CSPRNG profile name rather than reusing an existing SID.
+                    }
+                }
+            }
 
-            Ok(Self {
-                profile_name,
-                profile_name_wide,
-                sid: Some(sid),
-                deleted: false,
-            })
+            Err(SandboxError::SpawnFailed(format!(
+                "CreateAppContainerProfile collided across {MAX_PROFILE_CREATE_ATTEMPTS} fresh CSPRNG names for `{label}`"
+            )))
         }
 
         fn sid_ptr(&self) -> Result<PSID, SandboxError> {
@@ -918,6 +1053,12 @@ mod win32_appcontainer {
             env_entries.push((read_handle_env.clone(), child_read_raw.addr().to_string()));
             env_entries.push((write_handle_env.clone(), child_write_raw.addr().to_string()));
         }
+
+        // Seed only the 7 deterministic, non-secret OS baseline keys required by
+        // `kernelbase!BasepAppContainerEnvironmentExtension` so custom `CREATE_UNICODE_ENVIRONMENT`
+        // blocks succeed without leaking ambient parent environment variables.
+        let windows_dir = os_system_windows_directory();
+        seed_appcontainer_baseline_env(&mut env_entries, &windows_dir);
 
         let application_wide = encode_os_str_wide_nul(spec.program.as_os_str());
         let mut command_line_wide = build_windows_command_line(&spec.program, &spec.args)?;
@@ -1244,8 +1385,9 @@ mod win32_appcontainer {
         path: &Path,
     ) -> Result<(), SandboxError> {
         let path_wide = encode_os_str_wide_nul(path.as_os_str());
-        let mut sid_buf = [0u8; 68];
-        let mut sid_size = u32::try_from(sid_buf.len()).unwrap_or(68);
+        // 68 bytes (`SECURITY_MAX_SID_SIZE`), 4-byte aligned for Win32 `SID` and `TRUSTEE_W.ptstrName`.
+        let mut sid_buf = [0u32; 17];
+        let mut sid_size = u32::try_from(size_of::<[u32; 17]>()).unwrap_or(68);
         os_create_well_known_any_package_sid(&mut sid_buf, &mut sid_size)?;
 
         let (old_dacl, _sd_guard) = os_get_named_dacl(&path_wide)?;
@@ -1281,12 +1423,11 @@ mod win32_appcontainer {
         let is_ac_raw = os_query_token_u32(token_raw, TokenIsAppContainer)?;
         let is_appcontainer = is_ac_raw != 0;
 
-        let cap_buf = os_query_token_variable(token_raw, TokenCapabilities)?;
-        let capability_count = if cap_buf.is_empty() {
+        let (cap_buf, cap_bytes) = os_query_token_u32_buffer(token_raw, TokenCapabilities)?;
+        let capability_count = if cap_buf.is_empty() && cap_bytes == 0 {
             0
         } else {
-            let groups = read_token_groups(&cap_buf)?;
-            usize::try_from(groups.GroupCount).unwrap_or(0)
+            parse_token_groups_count(&cap_buf, cap_bytes)?
         };
 
         let appcontainer_sid = if is_appcontainer {
@@ -1337,12 +1478,47 @@ mod win32_appcontainer {
     }
 
     #[allow(unsafe_code)]
+    fn os_system_windows_directory() -> String {
+        let mut buf = vec![0u16; 260];
+        let cap = u32::try_from(buf.len()).unwrap_or(260);
+        // SAFETY: `buf` is a writable UTF-16 buffer of `cap` code units for `GetSystemWindowsDirectoryW`.
+        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), cap) };
+        if len == 0 {
+            return r"C:\Windows".to_owned();
+        }
+        let Ok(len_usize) = usize::try_from(len) else {
+            return r"C:\Windows".to_owned();
+        };
+        if len_usize < buf.len() {
+            let resolved = String::from_utf16_lossy(&buf[..len_usize]);
+            if !resolved.trim().is_empty() {
+                return resolved;
+            }
+            return r"C:\Windows".to_owned();
+        }
+        let mut large = vec![0u16; len_usize.saturating_add(1)];
+        let large_cap = u32::try_from(large.len()).unwrap_or(u32::MAX);
+        // SAFETY: `large` is a writable UTF-16 buffer of `large_cap` code units.
+        let len2 = unsafe { GetSystemWindowsDirectoryW(large.as_mut_ptr(), large_cap) };
+        let Ok(len2_usize) = usize::try_from(len2) else {
+            return r"C:\Windows".to_owned();
+        };
+        if len2_usize > 0 && len2_usize < large.len() {
+            let resolved = String::from_utf16_lossy(&large[..len2_usize]);
+            if !resolved.trim().is_empty() {
+                return resolved;
+            }
+        }
+        r"C:\Windows".to_owned()
+    }
+
+    #[allow(unsafe_code)]
     fn os_create_appcontainer_profile(
         name_wide: &[u16],
         display_wide: &[u16],
         desc_wide: &[u16],
         profile_name: &str,
-    ) -> Result<OwnedAppContainerSid, SandboxError> {
+    ) -> Result<Option<OwnedAppContainerSid>, SandboxError> {
         let mut raw_sid: PSID = ptr::null_mut();
         // SAFETY: All wide strings are NUL-terminated; `pcapabilities` is null with count 0
         // (zero capabilities granted); `raw_sid` receives a `FreeSid`-owned `PSID` on success.
@@ -1357,21 +1533,10 @@ mod win32_appcontainer {
             )
         };
         if hr >= 0 && !raw_sid.is_null() {
-            return Ok(OwnedAppContainerSid { raw: raw_sid });
+            return Ok(Some(OwnedAppContainerSid { raw: raw_sid }));
         }
         if hr == HRESULT_ALREADY_EXISTS {
-            let mut derived_sid: PSID = ptr::null_mut();
-            // SAFETY: `name_wide` is NUL-terminated; `derived_sid` receives a `FreeSid`-owned `PSID`.
-            let derive_hr = unsafe {
-                DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &raw mut derived_sid)
-            };
-            if derive_hr >= 0 && !derived_sid.is_null() {
-                return Ok(OwnedAppContainerSid { raw: derived_sid });
-            }
-            return Err(SandboxError::SpawnFailed(format!(
-                "DeriveAppContainerSidFromAppContainerName failed for `{profile_name}`: HRESULT 0x{:08x}",
-                u32::from_ne_bytes(derive_hr.to_ne_bytes())
-            )));
+            return Ok(None);
         }
         Err(SandboxError::SpawnFailed(format!(
             "CreateAppContainerProfile failed for `{profile_name}`: HRESULT 0x{:08x}",
@@ -1493,7 +1658,9 @@ mod win32_appcontainer {
             dwProcessId: 0,
             dwThreadId: 0,
         };
-        let startup_info_ptr = ptr::from_ref(&inputs.startup_ex.StartupInfo);
+        // Preserve full `STARTUPINFOEXW` provenance for `EXTENDED_STARTUPINFO_PRESENT`
+        // (compile-time verified `offset_of!(STARTUPINFOEXW, StartupInfo) == 0`).
+        let startup_info_ptr = ptr::from_ref(inputs.startup_ex).cast::<STARTUPINFOW>();
         // SAFETY: `application_name`, `command_line`, `environment`, `current_directory`,
         // `startup_ex` (with `cb == size_of::<STARTUPINFOEXW>()` and `EXTENDED_STARTUPINFO_PRESENT`),
         // and `proc_info` are valid for the duration of `CreateProcessW`.
@@ -1619,10 +1786,10 @@ mod win32_appcontainer {
 
     #[allow(unsafe_code)]
     fn os_create_well_known_any_package_sid(
-        buf: &mut [u8],
+        buf: &mut [u32],
         size: &mut u32,
     ) -> Result<(), SandboxError> {
-        // SAFETY: `buf` is a writable byte buffer of length `*size` for `CreateWellKnownSid`.
+        // SAFETY: `buf` is a 4-byte aligned writable buffer of length `*size` bytes for `CreateWellKnownSid`.
         let ok = unsafe {
             CreateWellKnownSid(
                 WinBuiltinAnyPackageSid,
@@ -1790,17 +1957,48 @@ mod win32_appcontainer {
     }
 
     #[allow(unsafe_code)]
-    fn read_token_groups(buf: &[usize]) -> Result<TOKEN_GROUPS, SandboxError> {
-        let byte_len = buf.len().saturating_mul(size_of::<usize>());
-        if byte_len < size_of::<TOKEN_GROUPS>() {
-            return Err(SandboxError::SpawnFailed(
-                "TokenCapabilities buffer smaller than TOKEN_GROUPS".to_owned(),
-            ));
+    fn os_query_token_u32_buffer(
+        token: HANDLE,
+        info_class: i32,
+    ) -> Result<(Vec<u32>, usize), SandboxError> {
+        let mut needed: u32 = 0;
+        // SAFETY: Querying required buffer size with a null buffer and length 0 is documented by Win32.
+        let _ =
+            unsafe { GetTokenInformation(token, info_class, ptr::null_mut(), 0, &raw mut needed) };
+        let last_err = io::Error::last_os_error();
+        if needed == 0 {
+            if last_err.raw_os_error()
+                == Some(i32::from_ne_bytes(ERROR_INSUFFICIENT_BUFFER.to_ne_bytes()))
+            {
+                return Ok((Vec::new(), 0));
+            }
+            return Err(SandboxError::SpawnFailed(format!(
+                "GetTokenInformation({info_class}) size query failed: {last_err}"
+            )));
         }
-        let ptr_groups: *const TOKEN_GROUPS = buf.as_ptr().cast();
-        // SAFETY: `buf` is pointer-aligned and contains at least `size_of::<TOKEN_GROUPS>()` bytes
-        // initialized by `GetTokenInformation(TokenCapabilities)`.
-        Ok(unsafe { ptr::read(ptr_groups) })
+
+        let needed_usize = usize::try_from(needed).unwrap_or(0);
+        let words = needed_usize.div_ceil(size_of::<u32>()).max(1);
+        let mut buffer = vec![0u32; words];
+        let mut actual: u32 = 0;
+        // SAFETY: `buffer` is 4-byte aligned with capacity >= `needed` bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                info_class,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &raw mut actual,
+            )
+        };
+        if ok == 0 {
+            return Err(SandboxError::SpawnFailed(format!(
+                "GetTokenInformation({info_class}) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let actual_usize = usize::try_from(actual).unwrap_or(0);
+        Ok((buffer, actual_usize))
     }
 
     #[allow(unsafe_code)]
@@ -1848,5 +2046,68 @@ mod win32_appcontainer {
             idx += 1;
         }
         Ok(String::from_utf16_lossy(&units))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_token_groups_count_handles_zero_capability_short_buffers() {
+        // Zero-capability AppContainer tokens return 4 bytes (x86) or 8 bytes (x64)
+        // (`FIELD_OFFSET(TOKEN_GROUPS, Groups)`), both smaller than `size_of::<TOKEN_GROUPS>()`.
+        assert_eq!(
+            parse_token_groups_count(&[0u32], 4).expect("4B zero caps"),
+            0
+        );
+        assert_eq!(
+            parse_token_groups_count(&[0u32, 0u32], 8).expect("8B zero caps"),
+            0
+        );
+        assert_eq!(
+            parse_token_groups_count(&[3u32, 0u32], 8).expect("non-zero caps"),
+            3
+        );
+        assert!(parse_token_groups_count(&[], 0).is_err());
+        assert!(parse_token_groups_count(&[0u32], 3).is_err());
+    }
+
+    #[test]
+    fn seed_appcontainer_baseline_env_seeds_non_secret_defaults_and_preserves_overrides() {
+        let mut entries = vec![
+            ("systemroot".to_owned(), r"E:\CustomWindows".to_owned()),
+            ("VEIL_IPC_READ".to_owned(), "42".to_owned()),
+        ];
+        seed_appcontainer_baseline_env(&mut entries, r"D:\Windows\");
+
+        // Must NOT duplicate caller-supplied `systemroot`.
+        let sys_roots: Vec<_> = entries
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("SystemRoot"))
+            .collect();
+        assert_eq!(sys_roots.len(), 1);
+        assert_eq!(sys_roots[0].1, r"E:\CustomWindows");
+
+        // Must seed the remaining 6 non-secret OS baseline keys derived from `D:\Windows`.
+        for (expected_key, expected_val) in [
+            ("WINDIR", r"D:\Windows"),
+            ("SystemDrive", "D:"),
+            ("USERPROFILE", r"D:\Users\Default"),
+            ("LOCALAPPDATA", r"D:\Users\Default\AppData\Local"),
+            ("TEMP", r"D:\Windows\Temp"),
+            ("TMP", r"D:\Windows\Temp"),
+        ] {
+            let found = entries
+                .iter()
+                .find(|(k, _)| k == expected_key)
+                .map(|(_, v)| v.as_str());
+            assert_eq!(found, Some(expected_val), "missing or wrong {expected_key}");
+        }
+
+        // Combined entries must produce a valid sorted UTF-16 environment block.
+        let block = build_unicode_environment_block(&entries).expect("valid seeded env block");
+        assert!(block.ends_with(&[0, 0]));
     }
 }
