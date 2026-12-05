@@ -1538,6 +1538,13 @@ mod windows_live_tests {
         err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(WSAEACCES_WIN32)
     }
 
+    fn is_loopback_denied(err: &io::Error) -> bool {
+        // Windows AppContainer WFP loopback isolation either rejects synchronously with
+        // `WSAEACCES` (`10013`) or silently drops loopback SYN packets (`TimedOut` against
+        // the live parent `TcpListener`, verified separately via non-blocking `accept()`).
+        is_socket_denied(err) || err.kind() == ErrorKind::TimedOut
+    }
+
     fn is_access_denied(err: &io::Error) -> bool {
         err.kind() == ErrorKind::PermissionDenied
             || err.raw_os_error() == Some(ERROR_ACCESS_DENIED_WIN32)
@@ -1574,7 +1581,7 @@ mod windows_live_tests {
             match TcpStream::connect_timeout(&loopback_addr, Duration::from_secs(2)) {
                 Ok(_) => (false, "unexpectedly connected to loopback".to_owned()),
                 Err(err) => (
-                    is_socket_denied(&err),
+                    is_loopback_denied(&err),
                     format!("{err} (raw={:?})", err.raw_os_error()),
                 ),
             };
@@ -1825,6 +1832,13 @@ mod windows_live_tests {
             report.loopback_socket_denied,
             "loopback socket must be denied: {}",
             report.loopback_error_detail
+        );
+        listener
+            .set_nonblocking(true)
+            .expect("set loopback listener nonblocking");
+        assert!(
+            matches!(listener.accept(), Err(ref err) if err.kind() == ErrorKind::WouldBlock),
+            "live loopback TcpListener must not accept any connection from AppContainer child"
         );
         assert!(
             report.external_socket_denied,
