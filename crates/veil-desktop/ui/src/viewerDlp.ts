@@ -641,6 +641,18 @@ export class ViewerMemoryScrubber {
     this.pdfDocuments.add(doc);
   }
 
+  hasTrackedResources(): boolean {
+    return (
+      this.buffers.size > 0 ||
+      this.canvases2d.size > 0 ||
+      this.webglCanvases.size > 0 ||
+      this.bitmaps.size > 0 ||
+      this.renderTasks.size > 0 ||
+      this.loadingTasks.size > 0 ||
+      this.pdfDocuments.size > 0
+    );
+  }
+
   /**
    * Synchronously scrubs all tracked raw buffers, bitmaps, render/loading tasks,
    * and Canvas2D/WebGL2 backing stores (suitable for `beforeunload`/`pagehide`/`beforeprint`).
@@ -723,9 +735,9 @@ export class ViewerMemoryScrubber {
   }
 
   /**
-   * Cancels active render tasks, destroys active PDF loading tasks and documents,
-   * closes any bitmaps, zeroes all tracked buffers (including captured PDF.js
-   * fake-worker buffers) with `fill(0)`, and scrubs every Canvas2D and WebGL2 context.
+   * Synchronously cancels active render tasks, closes ImageBitmaps, and scrubs all
+   * Canvas2D and WebGL2 contexts before awaiting asynchronous PDF loading-task /
+   * document teardown and deterministically zeroizing all tracked raw & worker buffers.
    */
   async purgeAll(): Promise<ViewerPurgeReport> {
     let canceledRenderTasks = 0;
@@ -738,6 +750,34 @@ export class ViewerMemoryScrubber {
       canceledRenderTasks += 1;
     }
     this.renderTasks.clear();
+
+    // Synchronously release decoded bitmaps and blank all Canvas2D/WebGL2 backing
+    // stores BEFORE awaiting async PDF teardown so pixels vanish immediately on
+    // lock/logout/switch and a delayed `doc.destroy()` can never wipe a newer
+    // document's shared `<canvas>` element.
+    let closedBitmaps = 0;
+    for (const bitmap of this.bitmaps) {
+      try {
+        bitmap.close();
+      } catch {
+        // Ignore already-closed ImageBitmap.
+      }
+      closedBitmaps += 1;
+    }
+    this.bitmaps.clear();
+
+    let clearedCanvases = 0;
+    for (const canvas of this.canvases2d) {
+      clearCanvas2d(canvas);
+      clearedCanvases += 1;
+    }
+    this.canvases2d.clear();
+
+    for (const [canvas, resources] of this.webglCanvases.entries()) {
+      clearWebGl2Canvas(canvas, resources);
+      clearedCanvases += 1;
+    }
+    this.webglCanvases.clear();
 
     let destroyedLoadingTasks = 0;
     const loaders = Array.from(this.loadingTasks);
@@ -763,17 +803,6 @@ export class ViewerMemoryScrubber {
       destroyedDocuments += 1;
     }
 
-    let closedBitmaps = 0;
-    for (const bitmap of this.bitmaps) {
-      try {
-        bitmap.close();
-      } catch {
-        // Ignore already-closed ImageBitmap.
-      }
-      closedBitmaps += 1;
-    }
-    this.bitmaps.clear();
-
     let zeroizedBytes = 0;
     let zeroizedBuffers = 0;
     for (const buf of this.buffers) {
@@ -781,19 +810,6 @@ export class ViewerMemoryScrubber {
       zeroizedBuffers += 1;
     }
     this.buffers.clear();
-
-    let clearedCanvases = 0;
-    for (const canvas of this.canvases2d) {
-      clearCanvas2d(canvas);
-      clearedCanvases += 1;
-    }
-    this.canvases2d.clear();
-
-    for (const [canvas, resources] of this.webglCanvases.entries()) {
-      clearWebGl2Canvas(canvas, resources);
-      clearedCanvases += 1;
-    }
-    this.webglCanvases.clear();
 
     return {
       zeroizedBytes,

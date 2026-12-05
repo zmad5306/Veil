@@ -105,7 +105,7 @@ const pdfWorkerBufferObservers = new Set<PdfWorkerBufferObserver>();
 
 function collectBinaryBuffers(
   value: unknown,
-  seenBuffers: Set<ArrayBuffer>,
+  seenBuffers: WeakSet<ArrayBuffer>,
   visited: WeakSet<object>,
   onFound: (buffer: ArrayBuffer) => void,
 ): void {
@@ -169,7 +169,7 @@ const WRAPPED_PDFJS_WORKER = {
   WorkerMessageHandler: {
     setup(handler: unknown, port: FakeWorkerPortLike): void {
       if (port && typeof port.addEventListener === "function") {
-        const seenBuffers = new Set<ArrayBuffer>();
+        const seenBuffers = new WeakSet<ArrayBuffer>();
         port.addEventListener("message", (event) => {
           const visited = new WeakSet<object>();
           collectBinaryBuffers(event?.data, seenBuffers, visited, (buf) => {
@@ -341,7 +341,8 @@ function createEl<K extends keyof HTMLElementTagNameMap>(
 export class SecureViewerController {
   private readonly callbacks: SecureViewerCallbacks;
   private readonly ipc: ViewerIpcClient;
-  private readonly scrubber = new ViewerMemoryScrubber();
+  private scrubber = new ViewerMemoryScrubber();
+  private readonly pendingPurgeScrubbers = new Set<ViewerMemoryScrubber>();
 
   private readonly cardEl: HTMLElement;
   private readonly titleEl: HTMLElement;
@@ -507,7 +508,12 @@ export class SecureViewerController {
       this.activeLoadingTask = null;
       this.activeRenderTask = null;
       this.imagePipeline = null;
-      this.scrubber.purgeSync();
+      const previousScrubber = this.scrubber;
+      this.scrubber = new ViewerMemoryScrubber();
+      previousScrubber.purgeSync();
+      for (const pending of this.pendingPurgeScrubbers) {
+        pending.purgeSync();
+      }
       this.unregisterPdfWorkerObserver?.();
       this.unregisterPdfWorkerObserver = null;
       this.dlpGuard?.detach();
@@ -541,19 +547,30 @@ export class SecureViewerController {
   async openDocument(
     documentSessionId: string,
     expectedSessionId?: string,
-  ): Promise<ViewOnlyDocumentDescriptorDto> {
-    // Zeroize any previously active view-only document in the WebView BEFORE capturing
-    // the monotonic load sequence so `purgeLocalOnly()` never invalidates this load.
+  ): Promise<ViewOnlyDocumentDescriptorDto | null> {
+    // Capture the monotonic load sequence synchronously BEFORE any `await` so a
+    // concurrent `purgeLocalOnly("lock_session")` or newer `openDocument()` invoked
+    // while awaiting prior-document teardown always invalidates this load.
+    const seq = ++this.loadSequence;
+    this.pdfRenderSequence += 1;
+
     if (
       this.activeDescriptor !== null ||
       this.pdfDoc !== null ||
       this.activeLoadingTask !== null ||
-      this.imagePipeline !== null
+      this.imagePipeline !== null ||
+      this.dlpGuard !== null ||
+      this.unregisterPdfWorkerObserver !== null ||
+      this.scrubber.hasTrackedResources()
     ) {
-      await this.purgeLocalOnly("switch_document");
+      await this.purgeLocalResources("switch_document", false);
     }
 
-    const seq = ++this.loadSequence;
+    if (seq !== this.loadSequence) {
+      return null;
+    }
+
+    const sessionScrubber = this.scrubber;
 
     this.cardEl.classList.remove("viewer-card-hidden");
     this.loadingEl.textContent = "Verifying format & loading raw binary buffer from Rust...";
@@ -569,7 +586,7 @@ export class SecureViewerController {
         expected_session_id: expectedSessionId,
       });
       if (seq !== this.loadSequence) {
-        return descriptor;
+        return null;
       }
 
       this.activeDescriptor = descriptor;
@@ -586,23 +603,29 @@ export class SecureViewerController {
         document_session_id: documentSessionId,
         expected_session_id: expectedSessionId,
       });
-      this.scrubber.trackBuffer(rawBytes);
 
       if (seq !== this.loadSequence) {
-        this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+        zeroizeBuffer(rawBytes);
         rawBytes = null;
-        return descriptor;
+        return null;
       }
 
+      sessionScrubber.trackBuffer(rawBytes);
+
       if (descriptor.format === "pdf") {
-        await this.renderPdfDocument(rawBytes, seq);
+        await this.renderPdfDocument(rawBytes, seq, sessionScrubber);
       } else {
-        await this.renderImageDocument(rawBytes, descriptor.mime_type, seq);
+        await this.renderImageDocument(
+          rawBytes,
+          descriptor.mime_type,
+          seq,
+          sessionScrubber,
+        );
       }
       rawBytes = null;
 
       if (seq !== this.loadSequence || this.activeDescriptor === null) {
-        return descriptor;
+        return null;
       }
 
       this.loadingEl.classList.add("viewer-loading-hidden");
@@ -612,7 +635,7 @@ export class SecureViewerController {
       return descriptor;
     } catch (err) {
       if (rawBytes) {
-        this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+        sessionScrubber.zeroizeAndUntrackBuffer(rawBytes);
         rawBytes = null;
       }
       if (seq === this.loadSequence) {
@@ -663,16 +686,29 @@ export class SecureViewerController {
    * clears Canvas2D / WebGL2 contexts, replaces the permanently-lost WebGL2 `<canvas>`,
    * and detaches DLP guards (used on session lock, logout, or window purge events).
    */
-  async purgeLocalOnly(_reason = "purge"): Promise<ViewerPurgeReport> {
-    this.loadSequence += 1;
+  async purgeLocalOnly(reason = "purge"): Promise<ViewerPurgeReport> {
+    return this.purgeLocalResources(reason, true);
+  }
+
+  private async purgeLocalResources(
+    _reason: string,
+    invalidateLoadSequence: boolean,
+  ): Promise<ViewerPurgeReport> {
+    if (invalidateLoadSequence) {
+      this.loadSequence += 1;
+    }
     this.pdfRenderSequence += 1;
+    const expectedSeq = this.loadSequence;
+
+    // Synchronously detach active state, observers, DLP guards, and swap in a fresh
+    // `ViewerMemoryScrubber` BEFORE awaiting async PDF teardown so any concurrent or
+    // same-tick `openDocument()` tracks its resources in isolation and can never be
+    // clobbered when `previousScrubber.purgeAll()` finishes asynchronously.
     this.activeDescriptor = null;
     this.pdfDoc = null;
     this.activeLoadingTask = null;
     this.activeRenderTask = null;
     this.imagePipeline = null;
-
-    const report = await this.scrubber.purgeAll();
 
     this.unregisterPdfWorkerObserver?.();
     this.unregisterPdfWorkerObserver = null;
@@ -680,9 +716,18 @@ export class SecureViewerController {
     this.dlpGuard?.detach();
     this.dlpGuard = null;
 
+    const previousScrubber = this.scrubber;
+    this.scrubber = new ViewerMemoryScrubber();
+    this.pendingPurgeScrubbers.add(previousScrubber);
+
+    // `purgeAll()` synchronously cancels render tasks, closes ImageBitmaps, clears
+    // Canvas2D backing stores, and releases/loses WebGL2 contexts BEFORE its first
+    // `await` (`loadingTask.destroy()` / `doc.destroy()`).
+    const purgePromise = previousScrubber.purgeAll();
+
     // `clearWebGl2Canvas()` invokes `WEBGL_lose_context.loseContext()`, permanently
     // placing the old `<canvas>` into a lost WebGL2 state; swap in a fresh element
-    // at the exact same DOM slot so subsequent image opens and Canvas2D fallbacks work.
+    // synchronously before awaiting async teardown so subsequent opens never collide.
     this.replaceImageCanvasElement();
 
     this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
@@ -692,7 +737,17 @@ export class SecureViewerController {
     this.stageEl.classList.remove("viewer-stage-image", "viewer-stage-panning");
     this.cardEl.classList.add("viewer-card-hidden");
 
-    return report;
+    try {
+      const report = await purgePromise;
+      // All DOM/handle resets already occurred synchronously before `await`; never
+      // touch controller or DOM state if a newer load/purge superseded `expectedSeq`.
+      if (expectedSeq !== this.loadSequence) {
+        return report;
+      }
+      return report;
+    } finally {
+      this.pendingPurgeScrubbers.delete(previousScrubber);
+    }
   }
 
   private replaceImageCanvasElement(): HTMLCanvasElement {
@@ -735,7 +790,12 @@ export class SecureViewerController {
         this.activeLoadingTask = null;
         this.activeRenderTask = null;
         this.imagePipeline = null;
-        this.scrubber.purgeSync();
+        const previousScrubber = this.scrubber;
+        this.scrubber = new ViewerMemoryScrubber();
+        previousScrubber.purgeSync();
+        for (const pending of this.pendingPurgeScrubbers) {
+          pending.purgeSync();
+        }
         this.unregisterPdfWorkerObserver?.();
         this.unregisterPdfWorkerObserver = null;
         this.replaceImageCanvasElement();
@@ -799,9 +859,10 @@ export class SecureViewerController {
   private async renderPdfDocument(
     rawBytes: Uint8Array,
     seq: number,
+    sessionScrubber: ViewerMemoryScrubber,
   ): Promise<void> {
     if (seq !== this.loadSequence) {
-      this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+      sessionScrubber.zeroizeAndUntrackBuffer(rawBytes);
       return;
     }
 
@@ -811,14 +872,14 @@ export class SecureViewerController {
     // and track every transferred worker-side ArrayBuffer for deterministic zeroization on close.
     const workerCopy = new Uint8Array(rawBytes.byteLength);
     workerCopy.set(rawBytes);
-    this.scrubber.trackBuffer(workerCopy);
-    this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+    sessionScrubber.trackBuffer(workerCopy);
+    sessionScrubber.zeroizeAndUntrackBuffer(rawBytes);
 
     const loadWorkerBuffers = new Set<ArrayBuffer>();
     const unregisterObserver = registerPdfWorkerBufferObserver((buf) => {
       loadWorkerBuffers.add(buf);
       if (seq === this.loadSequence) {
-        this.scrubber.trackBuffer(buf);
+        sessionScrubber.trackBuffer(buf);
       } else {
         zeroizeBuffer(buf);
       }
@@ -836,23 +897,23 @@ export class SecureViewerController {
       stopAtErrors: false,
     });
     this.activeLoadingTask = loadingTask;
-    this.scrubber.trackLoadingTask(loadingTask);
+    sessionScrubber.trackLoadingTask(loadingTask);
 
     let doc: PDFDocumentProxy;
     try {
       doc = await loadingTask.promise;
     } catch (err) {
-      this.scrubber.zeroizeAndUntrackBuffer(workerCopy);
+      sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
       if (seq !== this.loadSequence) {
         unregisterObserver();
         for (const buf of loadWorkerBuffers) {
-          this.scrubber.zeroizeAndUntrackBuffer(buf);
+          sessionScrubber.zeroizeAndUntrackBuffer(buf);
         }
         return;
       }
       throw err;
     } finally {
-      this.scrubber.untrackLoadingTask(loadingTask);
+      sessionScrubber.untrackLoadingTask(loadingTask);
       if (this.activeLoadingTask === loadingTask) {
         this.activeLoadingTask = null;
       }
@@ -865,16 +926,16 @@ export class SecureViewerController {
       } catch {
         // Ignore already-destroyed PDFDocumentProxy.
       }
-      this.scrubber.zeroizeAndUntrackBuffer(workerCopy);
+      sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
       for (const buf of loadWorkerBuffers) {
-        this.scrubber.zeroizeAndUntrackBuffer(buf);
+        sessionScrubber.zeroizeAndUntrackBuffer(buf);
       }
       return;
     }
 
     this.pdfDoc = doc;
-    this.scrubber.trackPdfDocument(doc);
-    this.scrubber.trackCanvas2d(this.pdfCanvasEl);
+    sessionScrubber.trackPdfDocument(doc);
+    sessionScrubber.trackCanvas2d(this.pdfCanvasEl);
     this.totalPages = Math.max(doc.numPages, 1);
     this.currentPage = 1;
 
@@ -893,6 +954,7 @@ export class SecureViewerController {
       return;
     }
 
+    const sessionScrubber = this.scrubber;
     const renderSeq = ++this.pdfRenderSequence;
 
     if (this.activeRenderTask) {
@@ -901,7 +963,7 @@ export class SecureViewerController {
       } catch {
         // Ignore already-finished task.
       }
-      this.scrubber.untrackRenderTask(this.activeRenderTask);
+      sessionScrubber.untrackRenderTask(this.activeRenderTask);
       this.activeRenderTask = null;
     }
 
@@ -938,7 +1000,7 @@ export class SecureViewerController {
       viewport,
     });
     this.activeRenderTask = renderTask;
-    this.scrubber.trackRenderTask(renderTask);
+    sessionScrubber.trackRenderTask(renderTask);
 
     try {
       await renderTask.promise;
@@ -952,7 +1014,7 @@ export class SecureViewerController {
         throw err;
       }
     } finally {
-      this.scrubber.untrackRenderTask(renderTask);
+      sessionScrubber.untrackRenderTask(renderTask);
       if (this.activeRenderTask === renderTask) {
         this.activeRenderTask = null;
       }
@@ -963,9 +1025,10 @@ export class SecureViewerController {
     rawBytes: Uint8Array,
     mimeType: string,
     seq: number,
+    sessionScrubber: ViewerMemoryScrubber,
   ): Promise<void> {
     if (seq !== this.loadSequence) {
-      this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+      sessionScrubber.zeroizeAndUntrackBuffer(rawBytes);
       return;
     }
 
@@ -975,13 +1038,15 @@ export class SecureViewerController {
       bitmap = await createImageBitmap(
         new Blob([rawBytes as BlobPart], { type: mimeType }),
       );
-      this.scrubber.trackBitmap(bitmap);
+      if (seq === this.loadSequence) {
+        sessionScrubber.trackBitmap(bitmap);
+      }
     } finally {
-      this.scrubber.zeroizeAndUntrackBuffer(rawBytes);
+      sessionScrubber.zeroizeAndUntrackBuffer(rawBytes);
     }
 
     if (seq !== this.loadSequence) {
-      this.scrubber.closeAndUntrackBitmap(bitmap);
+      sessionScrubber.closeAndUntrackBitmap(bitmap);
       return;
     }
 
@@ -1002,7 +1067,11 @@ export class SecureViewerController {
       this.imageCanvasEl.width = canvasW;
       this.imageCanvasEl.height = canvasH;
 
-      const webgl = this.initWebGl2ImagePipeline(this.imageCanvasEl, bitmap);
+      const webgl = this.initWebGl2ImagePipeline(
+        this.imageCanvasEl,
+        bitmap,
+        sessionScrubber,
+      );
       if (webgl) {
         this.imagePipeline = webgl;
       } else {
@@ -1013,11 +1082,14 @@ export class SecureViewerController {
         freshCanvas.classList.remove("viewer-canvas-hidden");
         freshCanvas.width = canvasW;
         freshCanvas.height = canvasH;
-        this.imagePipeline = this.initCanvas2dImageFallback(bitmap);
+        this.imagePipeline = this.initCanvas2dImageFallback(
+          bitmap,
+          sessionScrubber,
+        );
       }
     } finally {
       // Immediately release decoded ImageBitmap pixels right after GPU/canvas upload.
-      this.scrubber.closeAndUntrackBitmap(bitmap);
+      sessionScrubber.closeAndUntrackBitmap(bitmap);
     }
 
     if (seq !== this.loadSequence) {
@@ -1030,6 +1102,7 @@ export class SecureViewerController {
   private initWebGl2ImagePipeline(
     canvas: HTMLCanvasElement,
     bitmap: ImageBitmap,
+    sessionScrubber: ViewerMemoryScrubber,
   ): WebGlImagePipeline | null {
     const gl = canvas.getContext("webgl2", {
       alpha: true,
@@ -1127,7 +1200,7 @@ export class SecureViewerController {
       bitmap,
     );
 
-    this.scrubber.trackWebGl2(canvas, {
+    sessionScrubber.trackWebGl2(canvas, {
       gl,
       textures: [texture],
       buffers: [positionBuffer, texCoordBuffer],
@@ -1151,7 +1224,10 @@ export class SecureViewerController {
     };
   }
 
-  private initCanvas2dImageFallback(bitmap: ImageBitmap): Canvas2dImagePipeline {
+  private initCanvas2dImageFallback(
+    bitmap: ImageBitmap,
+    sessionScrubber: ViewerMemoryScrubber,
+  ): Canvas2dImagePipeline {
     const backingCanvas = document.createElement("canvas");
     backingCanvas.width = Math.max(1, bitmap.width);
     backingCanvas.height = Math.max(1, bitmap.height);
@@ -1161,8 +1237,8 @@ export class SecureViewerController {
     }
     backingCtx.drawImage(bitmap, 0, 0);
 
-    this.scrubber.trackCanvas2d(backingCanvas);
-    this.scrubber.trackCanvas2d(this.imageCanvasEl);
+    sessionScrubber.trackCanvas2d(backingCanvas);
+    sessionScrubber.trackCanvas2d(this.imageCanvasEl);
 
     return {
       kind: "canvas2d",

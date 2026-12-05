@@ -1142,6 +1142,288 @@ test("[HIGH-1] SecureViewerController prevents post-lock plaintext resurrection 
   }
 });
 
+test("[HIGH-1b] SecureViewerController prevents post-lock resurrection, stale-load clobber, and same-tick purge clobber during async switch_document teardown", async () => {
+  // Helper to wrap an active controller's PDFDocumentProxy.destroy() behind a manual deferred gate.
+  function gateActivePdfDestroy(controller) {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const state = { called: false, finished: false };
+    const doc = controller.pdfDoc;
+    assert.ok(doc, "expected an active PDFDocumentProxy to gate");
+    const realDestroy = doc.destroy.bind(doc);
+    doc.destroy = async () => {
+      state.called = true;
+      await gate;
+      const result = await realDestroy();
+      state.finished = true;
+      return result;
+    };
+    return { state, release };
+  }
+
+  // Probe 1D: Doc A open with slow async docA.destroy(); openDocument("doc-B") suspends in
+  // "switch_document" purge; concurrent purgeLocalOnly("lock_session") runs; after docA.destroy()
+  // resolves, doc-B MUST NOT be fetched/rendered and all state/canvas/DLP must remain locked & clean.
+  {
+    const env = installMockDomEnvironment();
+    const docAWorkerBuffers = [];
+    const unregisterCapture = registerPdfWorkerBufferObserver((buf) => {
+      docAWorkerBuffers.push(buf);
+    });
+    try {
+      const ipcCalls = [];
+      const statusNotices = [];
+      const controller = new SecureViewerController(
+        { onStatusNotice: (m) => statusNotices.push(m) },
+        {
+          openViewOnlyDescriptor: async (req) => {
+            ipcCalls.push(`open:${req.document_session_id}`);
+            return makeDescriptor({
+              document_session_id: req.document_session_id,
+              display_name: `${req.document_session_id}.pdf`,
+            });
+          },
+          fetchViewOnlyPayload: async (req) => {
+            ipcCalls.push(`fetch:${req.document_session_id}`);
+            return buildHelveticaTwoPagePdf(
+              `SECRET_${req.document_session_id}`,
+              "PAGE 2",
+              `MARKER_${req.document_session_id}`,
+            );
+          },
+        },
+      );
+
+      await controller.openDocument("doc-A", "sess-1");
+      unregisterCapture();
+      assert.equal(controller.getActiveDocumentSessionId(), "doc-A");
+      assert.ok(docAWorkerBuffers.length > 0, "must capture doc-A worker buffers");
+
+      const pdfCanvas = env.createdCanvases[0];
+      const cardEl = controller.getElement();
+      const { state: destroyState, release: releaseDocA } = gateActivePdfDestroy(controller);
+
+      // Start openDocument("doc-B") -> suspends inside switch_document awaiting docA.destroy().
+      const openBPromise = controller.openDocument("doc-B", "sess-1");
+      assert.equal(destroyState.called, true, "doc-A destroy must begin synchronously");
+      assert.equal(destroyState.finished, false, "doc-A destroy must still be pending");
+
+      // Concurrent lock_session runs while doc-B is suspended in switch_document teardown.
+      await controller.purgeLocalOnly("lock_session");
+      assert.equal(controller.getActiveDocumentSessionId(), null);
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), true);
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), true);
+      assert.equal(pdfCanvas.width, 0);
+      assert.equal(pdfCanvas.height, 0);
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 0);
+
+      // Now let docA.destroy() finish!
+      releaseDocA();
+      const openBResult = await openBPromise;
+
+      assert.equal(openBResult, null, "locked-out doc-B open must resolve to null");
+      assert.equal(destroyState.finished, true, "doc-A destroy must have completed");
+      assert.equal(
+        ipcCalls.some((c) => c.endsWith(":doc-B")),
+        false,
+        `doc-B must make zero IPC calls post-lock, got: ${ipcCalls.join(", ")}`,
+      );
+      assert.equal(controller.getActiveDocumentSessionId(), null, "activeDescriptor must remain null post-lock");
+      assert.equal(controller.pdfDoc, null, "pdfDoc must remain null post-lock");
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), true, "viewer card must stay hidden post-lock");
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), true, "PDF canvas must stay hidden post-lock");
+      assert.equal(pdfCanvas.width, 0, "PDF canvas width must remain 0 post-lock");
+      assert.equal(pdfCanvas.height, 0, "PDF canvas height must remain 0 post-lock");
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 0, "DLP guard must remain detached post-lock");
+      assert.equal(
+        statusNotices.some((m) => m.includes("doc-B")),
+        false,
+        "doc-B must not emit any status notice post-lock",
+      );
+      for (const buf of docAWorkerBuffers) {
+        if (buf.byteLength > 0) {
+          assert.equal(
+            new Uint8Array(buf).every((b) => b === 0),
+            true,
+            "every doc-A worker ArrayBuffer must be 100% zeroized",
+          );
+        }
+      }
+    } finally {
+      unregisterCapture();
+      env.restore();
+    }
+  }
+
+  // Probe 1E: Doc A open with slow async docA.destroy(); openDocument("doc-B") suspends in
+  // "switch_document" purge; concurrent openDocument("doc-C") completes; after docA.destroy()
+  // resolves, doc-C MUST remain intact, active, visible, and unclobbered!
+  {
+    const env = installMockDomEnvironment();
+    const docAWorkerBuffers = [];
+    const unregisterCapture = registerPdfWorkerBufferObserver((buf) => {
+      docAWorkerBuffers.push(buf);
+    });
+    try {
+      const ipcCalls = [];
+      const controller = new SecureViewerController(
+        {},
+        {
+          openViewOnlyDescriptor: async (req) => {
+            ipcCalls.push(`open:${req.document_session_id}`);
+            return makeDescriptor({
+              document_session_id: req.document_session_id,
+              display_name: `${req.document_session_id}.pdf`,
+            });
+          },
+          fetchViewOnlyPayload: async (req) => {
+            ipcCalls.push(`fetch:${req.document_session_id}`);
+            return buildHelveticaTwoPagePdf(
+              `CONTENT_${req.document_session_id}`,
+              "PAGE 2",
+              `MARKER_${req.document_session_id}`,
+            );
+          },
+        },
+      );
+
+      await controller.openDocument("doc-A", "sess-1");
+      unregisterCapture();
+      assert.ok(docAWorkerBuffers.length > 0, "must capture doc-A worker buffers");
+
+      const pdfCanvas = env.createdCanvases[0];
+      const cardEl = controller.getElement();
+      const { state: destroyState, release: releaseDocA } = gateActivePdfDestroy(controller);
+
+      // Start stale openDocument("doc-B") -> suspends awaiting docA.destroy().
+      const openBPromise = controller.openDocument("doc-B", "sess-1");
+      assert.equal(destroyState.called, true);
+      assert.equal(destroyState.finished, false);
+
+      // Newer openDocument("doc-C") runs and completes while doc-B is awaiting docA.destroy().
+      const docCDescriptor = await controller.openDocument("doc-C", "sess-1");
+      assert.equal(docCDescriptor?.document_session_id, "doc-C");
+      assert.equal(controller.getActiveDocumentSessionId(), "doc-C");
+      const docCWidth = pdfCanvas.width;
+      const docCHeight = pdfCanvas.height;
+      assert.ok(docCWidth > 0 && docCHeight > 0, "doc-C must render non-zero PDF canvas");
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), false);
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), false);
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 1);
+
+      // Now resolve docA.destroy() so older openDocument("doc-B") resumes!
+      releaseDocA();
+      const openBResult = await openBPromise;
+
+      assert.equal(openBResult, null, "superseded doc-B open must resolve to null");
+      assert.equal(destroyState.finished, true);
+      assert.equal(
+        ipcCalls.some((c) => c.endsWith(":doc-B")),
+        false,
+        `superseded doc-B must make zero IPC calls, got: ${ipcCalls.join(", ")}`,
+      );
+      assert.equal(controller.getActiveDocumentSessionId(), "doc-C", "doc-C must remain active and unclobbered");
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), false, "doc-C card must remain visible");
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), false, "doc-C PDF canvas must remain visible");
+      assert.equal(pdfCanvas.width, docCWidth, "delayed doc-A purge must NOT clear doc-C canvas width");
+      assert.equal(pdfCanvas.height, docCHeight, "delayed doc-A purge must NOT clear doc-C canvas height");
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 1, "doc-C DLP guard must remain attached");
+      for (const buf of docAWorkerBuffers) {
+        if (buf.byteLength > 0) {
+          assert.equal(
+            new Uint8Array(buf).every((b) => b === 0),
+            true,
+            "every doc-A worker ArrayBuffer must be 100% zeroized",
+          );
+        }
+      }
+
+      await controller.purgeLocalOnly("cleanup");
+    } finally {
+      unregisterCapture();
+      env.restore();
+    }
+  }
+
+  // Same-tick purgeLocalOnly() + openDocument("doc-D"): unawaited purgeLocalOnly() suspending
+  // on slow docA.destroy() MUST NOT clobber a synchronously started openDocument("doc-D").
+  {
+    const env = installMockDomEnvironment();
+    const docAWorkerBuffers = [];
+    const unregisterCapture = registerPdfWorkerBufferObserver((buf) => {
+      docAWorkerBuffers.push(buf);
+    });
+    try {
+      const controller = new SecureViewerController(
+        {},
+        {
+          openViewOnlyDescriptor: async (req) =>
+            makeDescriptor({
+              document_session_id: req.document_session_id,
+              display_name: `${req.document_session_id}.pdf`,
+            }),
+          fetchViewOnlyPayload: async (req) =>
+            buildHelveticaTwoPagePdf(
+              `CONTENT_${req.document_session_id}`,
+              "PAGE 2",
+              `MARKER_${req.document_session_id}`,
+            ),
+        },
+      );
+
+      await controller.openDocument("doc-A", "sess-1");
+      unregisterCapture();
+      assert.ok(docAWorkerBuffers.length > 0, "must capture doc-A worker buffers");
+
+      const pdfCanvas = env.createdCanvases[0];
+      const cardEl = controller.getElement();
+      const { state: destroyState, release: releaseDocA } = gateActivePdfDestroy(controller);
+
+      // Fire purgeLocalOnly() and immediately start openDocument("doc-D") synchronously on the same tick!
+      const purgePromise = controller.purgeLocalOnly("same_tick_purge");
+      const openDPromise = controller.openDocument("doc-D", "sess-1");
+
+      assert.equal(destroyState.called, true);
+      assert.equal(destroyState.finished, false);
+
+      const docDDescriptor = await openDPromise;
+      assert.equal(docDDescriptor?.document_session_id, "doc-D");
+      const docDWidth = pdfCanvas.width;
+      const docDHeight = pdfCanvas.height;
+      assert.ok(docDWidth > 0 && docDHeight > 0);
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 1);
+
+      // Now let the earlier purgeLocalOnly()'s docA.destroy() finish.
+      releaseDocA();
+      await purgePromise;
+
+      assert.equal(destroyState.finished, true);
+      assert.equal(controller.getActiveDocumentSessionId(), "doc-D", "doc-D must remain active after earlier purge resolves");
+      assert.equal(cardEl.classList.contains("viewer-card-hidden"), false, "earlier purge must not hide doc-D card");
+      assert.equal(pdfCanvas.classList.contains("viewer-canvas-hidden"), false, "earlier purge must not hide doc-D canvas");
+      assert.equal(pdfCanvas.width, docDWidth, "earlier purge must not wipe doc-D canvas width");
+      assert.equal(pdfCanvas.height, docDHeight, "earlier purge must not wipe doc-D canvas height");
+      assert.equal(env.mockWindow.listenerCount("keydown", true), 1, "earlier purge must not detach doc-D DLP guard");
+      for (const buf of docAWorkerBuffers) {
+        if (buf.byteLength > 0) {
+          assert.equal(
+            new Uint8Array(buf).every((b) => b === 0),
+            true,
+            "every doc-A worker ArrayBuffer must be 100% zeroized",
+          );
+        }
+      }
+
+      await controller.purgeLocalOnly("cleanup");
+    } finally {
+      unregisterCapture();
+      env.restore();
+    }
+  }
+});
+
 test("[HIGH-2] SecureViewerController replaces permanently-lost WebGL2 <canvas> on purge and before Canvas2D fallback", async () => {
   // First 3 image canvases succeed WebGL2; the 4th simulates shader compile failure AFTER acquiring WebGL2.
   let imageCanvasSpawnCount = 0;

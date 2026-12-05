@@ -49,7 +49,6 @@ use veil_storage::{
     BlobAddress, BlobHydrationState, BlobId, BlobMetadata, NextcloudSyncBackend,
     NextcloudSyncConfig, StorageBackend,
 };
-use zeroize::Zeroizing;
 
 use crate::error::DesktopError;
 use crate::ipc::{
@@ -1464,24 +1463,6 @@ impl DesktopAppState {
         })?;
 
         Ok((active_session_id, result))
-    }
-
-    /// Reads an active document session's decrypted bytes into a [`Zeroizing<Vec<u8>>`]
-    /// staging buffer for raw binary view-only IPC delivery, enforcing active session
-    /// continuity and capability expiration under canonical lock order.
-    pub fn read_view_only_document_bytes(
-        &self,
-        document_session_id: Uuid,
-        expected_session_id: Option<Uuid>,
-    ) -> Result<(Uuid, OpenDocumentSessionDto, Zeroizing<Vec<u8>>), DesktopError> {
-        let (auth_session_id, (summary, bytes)) = self.with_active_document_plaintext(
-            document_session_id,
-            expected_session_id,
-            |_auth_session_id, summary, slice| {
-                Ok((summary.clone(), Zeroizing::new(slice.to_vec())))
-            },
-        )?;
-        Ok((auth_session_id, summary, bytes))
     }
 
     // -----------------------------------------------------------------------
