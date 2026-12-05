@@ -9,7 +9,7 @@ abi <abi/3.0>,
 
 #include <tunables/global>
 
-profile veil-worker {/usr/libexec/veil/veil-worker,/usr/bin/veil-worker,/opt/veil/bin/veil-worker} flags=(attach_disconnected,mediate_deleted) {
+profile veil-worker /{veil-worker,usr/libexec/veil/veil-worker,usr/bin/veil-worker,opt/veil/bin/veil-worker} flags=(attach_disconnected,mediate_deleted) {
   # Mandatory zero-trust kernel denials (AppArmor `deny` overrides any allow rule)
   deny network,
   deny capability,
@@ -31,6 +31,8 @@ profile veil-worker {/usr/libexec/veil/veil-worker,/usr/bin/veil-worker,/opt/vei
   deny /** x,
 
   # Allow read-only mapping of the Veil worker binary itself
+  # (`/veil-worker` is the exec path inside `LinuxNamespaceSandboxExecutor`'s `pivot_root`)
+  /veil-worker mr,
   /usr/libexec/veil/veil-worker mr,
   /usr/bin/veil-worker mr,
   /opt/veil/bin/veil-worker mr,
@@ -42,7 +44,10 @@ profile veil-worker {/usr/libexec/veil/veil-worker,/usr/bin/veil-worker,/opt/vei
   /lib64/** mr,
   /etc/ld.so.cache r,
 
-  # Minimal non-persistent pseudo-device and self-proc reads
+  # Minimal non-persistent pseudo-device and self-proc reads.
+  # Note: `deny /** w,` overrides `allow` in AppArmor, so direct write opens of
+  # `/dev/null` are denied; the worker's stderr uses the inherited `/dev/null` FD
+  # opened by the parent prior to `execve`.
   /dev/null r,
   /dev/urandom r,
   /proc/@{pid}/status r,

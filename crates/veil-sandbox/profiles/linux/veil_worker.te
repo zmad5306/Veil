@@ -1,16 +1,15 @@
 # Enforceable SELinux Type Enforcement module for Veil sandboxed worker processes
 # (HLR §5, §7; Phase 3 Story #60).
 #
-# Build and install on RHEL / Fedora / Rocky / AlmaLinux:
-#   checkmodule -M -m -o veil_worker.mod crates/veil-sandbox/profiles/linux/veil_worker.te
-#   semodule_package -o veil_worker.pp -m veil_worker.mod -f crates/veil-sandbox/profiles/linux/veil_worker.fc
+# Build and install on RHEL / Fedora / Rocky / AlmaLinux (requires `selinux-policy-devel`):
+#   cd crates/veil-sandbox/profiles/linux
+#   make -f /usr/share/selinux/devel/Makefile veil_worker.pp
 #   sudo semodule -i veil_worker.pp
-#   sudo restorecon -v /usr/bin/veil-worker /usr/libexec/veil/veil-worker /opt/veil/bin/veil-worker
+#   sudo restorecon -Fv /usr/bin/veil-worker /usr/libexec/veil/veil-worker /opt/veil/bin/veil-worker
 
 policy_module(veil_worker, 1.0.0)
 
 require {
-    type bin_t;
     type lib_t;
     type ld_so_t;
     type ld_so_cache_t;
@@ -22,6 +21,8 @@ require {
     type user_home_dir_t;
     type admin_home_t;
     type unconfined_t;
+    role system_r;
+    role unconfined_r;
     attribute domain;
     attribute file_type;
     class process { transition sigchld sigkill sigstop signull signal ptrace };
@@ -45,29 +46,37 @@ type veil_worker_exec_t;
 domain_type(veil_worker_t)
 domain_entry_file(veil_worker_t, veil_worker_exec_t)
 
+role system_r types veil_worker_t;
+role unconfined_r types veil_worker_t;
+
 # Allow desktop supervisor domain to transition into confined veil_worker_t on exec
 allow unconfined_t veil_worker_exec_t:file { read getattr open execute };
 allow unconfined_t veil_worker_t:process transition;
 type_transition unconfined_t veil_worker_exec_t:process veil_worker_t;
 
-# Minimal worker domain permissions: inherited memory-pipe FDs and read-only runtime libraries
+# Minimal worker domain permissions: inherited memory-pipe FDs, /proc/self, and read-only runtime libraries
 allow veil_worker_t self:process { sigchld sigkill sigstop signull signal };
+allow veil_worker_t self:dir { search read getattr open };
+allow veil_worker_t self:file { read getattr open };
 allow veil_worker_t self:fifo_file { read write getattr };
 allow veil_worker_t unconfined_t:fd use;
 allow veil_worker_t unconfined_t:fifo_file { read write getattr };
 
-allow veil_worker_t { lib_t ld_so_t ld_so_cache_t }:file { read getattr open map execute };
+allow veil_worker_t { lib_t ld_so_t }:file { read getattr open map execute };
+allow veil_worker_t ld_so_cache_t:file { read getattr open map };
 allow veil_worker_t { lib_t ld_so_t }:lnk_file { read getattr };
 allow veil_worker_t null_device_t:chr_file { read write getattr open };
 allow veil_worker_t urandom_device_t:chr_file { read getattr open };
 allow veil_worker_t proc_t:file { read getattr open };
 
 # Silence benign probe noise while strictly enforcing zero-trust denials below
-dontaudit veil_worker_t { user_home_t user_home_dir_t admin_home_t }:{ dir file } { getattr search };
+dontaudit veil_worker_t { user_home_t user_home_dir_t admin_home_t }:dir { getattr search };
+dontaudit veil_worker_t { user_home_t user_home_dir_t admin_home_t }:file { getattr };
 
 # Compile-time mandatory non-escalation assertions (neverallow)
 neverallow veil_worker_t self:{ tcp_socket udp_socket rawip_socket packet_socket netlink_socket } create;
 neverallow veil_worker_t domain:process ptrace;
 neverallow veil_worker_t fs_t:filesystem { mount remount unmount };
-neverallow veil_worker_t { user_home_t user_home_dir_t admin_home_t }:{ dir file } { read write open getattr search };
-neverallow veil_worker_t { file_type -null_device_t }:file { write append create unlink rename };
+neverallow veil_worker_t { user_home_t user_home_dir_t admin_home_t }:dir { read write open getattr search };
+neverallow veil_worker_t { user_home_t user_home_dir_t admin_home_t }:file { read write open getattr };
+neverallow veil_worker_t file_type:file { write append create unlink rename };

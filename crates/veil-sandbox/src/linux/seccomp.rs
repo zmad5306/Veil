@@ -7,14 +7,25 @@
 //!   (`AUDIT_ARCH_AARCH64`), validates DAG jump bounds and program length (`<= 4096`),
 //!   and evaluates programs deterministically via [`evaluate_seccomp_program`] on Linux,
 //!   macOS, and Windows.
-//! - **Dual Profiles:**
+//! - **Two-Stage Stacked Profiles:**
+//!   - [`SeccompProfile::PreExecLauncher`]: strict allowlist permitting `execve` solely so
+//!     [`crate::linux::LinuxNamespaceSandboxExecutor`] can install the filter inside
+//!     `pre_exec` immediately prior to `execve("/veil-worker")`. Because classic
+//!     `seccomp-bpf` is stateless, `execve` remains permitted after launch (`execveat`,
+//!     `clone`/`fork`/`vfork`, `socket`, `connect`, `bind`, `ptrace`, `mount`, and all
+//!     file writes remain blocked).
 //!   - [`SeccompProfile::StrictWorker`]: blocks `execve` and `execveat` in addition to
 //!     `socket`, `connect`, `bind`, `ptrace`, `mount`, `clone`/`fork`, `openat2`,
 //!     `creat`, `unlink*`, `rename*`, `mkdir*`, `bpf`, `io_uring_setup`, `ioctl`,
-//!     `prctl`, and write/create `openat`/`open` flags.
-//!   - [`SeccompProfile::PreExecLauncher`]: identical strict allowlist except permitting
-//!     `execve` solely so [`crate::linux::LinuxNamespaceSandboxExecutor`] can install
-//!     the filter inside `pre_exec` immediately prior to `execve("/veil-worker")`.
+//!     `prctl`, and write/create `openat`/`open` flags. Veil worker binaries MUST stack
+//!     `StrictWorker` immediately on startup via [`install_seccomp_filter`] to permanently
+//!     block post-launch self-`execve`.
+//! - **PID-Namespace Pairing Invariant (`PRLIMIT64` / `TGKILL`):**
+//!   - `prlimit64` and `tgkill` are permitted for libc/runtime thread and stack
+//!     self-management. Inside [`crate::linux::LinuxNamespaceSandboxExecutor`]'s isolated
+//!     PID namespace (where only PID 1 exists), both syscalls are strictly self-scoped.
+//!     Standalone callers installing [`SeccompProfile::StrictWorker`] outside a PID
+//!     namespace should pair it with PID namespace isolation.
 //! - **Anti-Architecture-Confusion & Flag-Smuggling Defenses:**
 //!   - First verifies `seccomp_data.arch == expected_arch`, killing mismatched ABI
 //!     attempts immediately with `SECCOMP_RET_KILL_PROCESS`.
@@ -685,6 +696,19 @@ impl BpfInstruction {
 const _: () = {
     assert!(core::mem::size_of::<BpfInstruction>() == core::mem::size_of::<libc::sock_filter>());
     assert!(core::mem::align_of::<BpfInstruction>() == core::mem::align_of::<libc::sock_filter>());
+    assert!(
+        core::mem::offset_of!(BpfInstruction, code)
+            == core::mem::offset_of!(libc::sock_filter, code)
+    );
+    assert!(
+        core::mem::offset_of!(BpfInstruction, jt) == core::mem::offset_of!(libc::sock_filter, jt)
+    );
+    assert!(
+        core::mem::offset_of!(BpfInstruction, jf) == core::mem::offset_of!(libc::sock_filter, jf)
+    );
+    assert!(
+        core::mem::offset_of!(BpfInstruction, k) == core::mem::offset_of!(libc::sock_filter, k)
+    );
 };
 
 /// Compiled and validated classic BPF `seccomp` program.
@@ -803,11 +827,19 @@ pub fn validate_bpf_program(instructions: &[BpfInstruction]) -> Result<(), Sandb
 }
 
 /// Compiles a strict allowlist `seccomp-bpf` filter for `(arch, profile, default_action)`.
+///
+/// Rejects [`SeccompDefaultAction::Errno(0)`] because Linux `SECCOMP_RET_ERRNO | 0`
+/// skips the denied syscall and returns fake success (`0`) instead of failing closed.
 pub fn compile_seccomp_filter(
     arch: SeccompArch,
     profile: SeccompProfile,
     default_action: SeccompDefaultAction,
 ) -> Result<CompiledSeccompFilter, SandboxError> {
+    if matches!(default_action, SeccompDefaultAction::Errno(0)) {
+        return Err(SandboxError::InvalidPolicy(
+            "SeccompDefaultAction::Errno(0) is forbidden because Linux SECCOMP_RET_ERRNO | 0 returns fake success (0) instead of failing closed".to_owned(),
+        ));
+    }
     let deny_ret = default_action.to_ret_code();
     let mut insns = Vec::with_capacity(128);
 
@@ -1068,47 +1100,92 @@ pub fn is_seccomp_supported() -> bool {
     }
 }
 
-/// Converts a validated [`CompiledSeccompFilter`] into kernel `libc::sock_filter` instructions
-/// prior to `fork()` / `pre_exec` so filter installation performs zero heap allocation.
-#[cfg(target_os = "linux")]
-pub(crate) fn to_libc_sock_filters(
-    filter: &CompiledSeccompFilter,
-) -> Result<Vec<libc::sock_filter>, SandboxError> {
-    filter.validate()?;
-    if SeccompArch::host() != Some(filter.arch()) {
-        return Err(SandboxError::InvalidPolicy(format!(
-            "cannot install {:?} seccomp filter on host architecture {:?}",
-            filter.arch(),
-            SeccompArch::host()
-        )));
+/// Zero-allocation structural validator for classic BPF instruction slices.
+///
+/// Used on async-signal-safe post-`fork()` paths where constructing formatted
+/// [`SandboxError`] strings is forbidden.
+#[cfg(any(target_os = "linux", test))]
+fn validate_bpf_program_noalloc(instructions: &[BpfInstruction]) -> Result<(), i32> {
+    const EINVAL_RAW: i32 = 22;
+
+    if instructions.is_empty() || instructions.len() > BPF_MAXINSNS {
+        return Err(EINVAL_RAW);
     }
-    let _len_u16 = u16::try_from(filter.instructions().len()).map_err(|_| {
-        SandboxError::InvalidPolicy("seccomp filter length exceeds u16 sock_fprog::len".to_owned())
-    })?;
-    Ok(filter
-        .instructions()
-        .iter()
-        .map(|insn| libc::sock_filter {
-            code: insn.code,
-            jt: insn.jt,
-            jf: insn.jf,
-            k: insn.k,
-        })
-        .collect())
+    let Some(last) = instructions.last() else {
+        return Err(EINVAL_RAW);
+    };
+    if last.code != BPF_OP_RET_K {
+        return Err(EINVAL_RAW);
+    }
+    let len = instructions.len();
+    for (pc, insn) in instructions.iter().enumerate() {
+        match insn.code {
+            BPF_OP_LD_W_ABS => {
+                if insn.k % 4 != 0 || insn.k >= SECCOMP_DATA_SIZE_BYTES {
+                    return Err(EINVAL_RAW);
+                }
+            }
+            BPF_OP_JMP_JEQ_K | BPF_OP_JMP_JSET_K => {
+                let target_t = pc
+                    .checked_add(1)
+                    .and_then(|v| v.checked_add(usize::from(insn.jt)));
+                let target_f = pc
+                    .checked_add(1)
+                    .and_then(|v| v.checked_add(usize::from(insn.jf)));
+                if !matches!(target_t, Some(t) if t < len)
+                    || !matches!(target_f, Some(f) if f < len)
+                {
+                    return Err(EINVAL_RAW);
+                }
+            }
+            BPF_OP_RET_K => {}
+            _ => return Err(EINVAL_RAW),
+        }
+    }
+    Ok(())
+}
+
+/// Async-signal-safe, zero-allocation `seccomp-bpf` installer returning raw `errno` on failure.
+///
+/// Safe to invoke after `fork()` in multithreaded processes (zero heap allocations on both
+/// success and error paths). On non-Linux hosts, returns `Err(38)` (`ENOSYS`).
+pub fn install_seccomp_filter_raw(filter: &CompiledSeccompFilter) -> Result<(), i32> {
+    #[cfg(target_os = "linux")]
+    {
+        validate_bpf_program_noalloc(filter.instructions())?;
+        if SeccompArch::host() != Some(filter.arch()) {
+            return Err(libc::EINVAL);
+        }
+        install_bpf_instructions_raw(filter.instructions())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = filter;
+        Err(38) // ENOSYS
+    }
 }
 
 /// Installs `filter` into the calling Linux thread/process via `PR_SET_NO_NEW_PRIVS`
 /// and `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &sock_fprog)`.
 ///
-/// Fails closed with [`SandboxError::SpawnFailed`] if the kernel rejects the filter.
-/// On non-Linux targets, validates `filter` and returns [`SandboxError::UnsupportedPlatform`].
+/// Performs zero heap allocation on the happy path by passing the layout-verified
+/// `#[repr(C)]` [`BpfInstruction`] slice directly to the kernel. Fails closed with
+/// [`SandboxError::SpawnFailed`] if the kernel rejects the filter. On non-Linux targets,
+/// validates `filter` and returns [`SandboxError::UnsupportedPlatform`].
 pub fn install_seccomp_filter(filter: &CompiledSeccompFilter) -> Result<(), SandboxError> {
     filter.validate()?;
 
     #[cfg(target_os = "linux")]
     {
-        let raw_filters = to_libc_sock_filters(filter)?;
-        install_sock_filters_raw(&raw_filters).map_err(|errno| {
+        if SeccompArch::host() != Some(filter.arch()) {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "cannot install {:?} seccomp filter on host architecture {:?}",
+                filter.arch(),
+                SeccompArch::host()
+            )));
+        }
+        install_bpf_instructions_raw(filter.instructions()).map_err(|errno| {
             let os_err = std::io::Error::from_raw_os_error(errno);
             SandboxError::SpawnFailed(format!("failed to install seccomp-bpf filter: {os_err}"))
         })
@@ -1124,23 +1201,26 @@ pub fn install_seccomp_filter(filter: &CompiledSeccompFilter) -> Result<(), Sand
 
 /// Async-signal-safe `seccomp-bpf` installer for `pre_exec` and direct kernel calls.
 ///
-/// Performs zero heap allocation and returns raw `errno` on failure.
+/// Performs zero heap allocation by reinterpreting the `#[repr(C)]` layout-verified
+/// [`BpfInstruction`] slice directly as `libc::sock_filter` and returns raw `errno` on failure.
 #[cfg(target_os = "linux")]
-pub(crate) fn install_sock_filters_raw(filters: &[libc::sock_filter]) -> Result<(), i32> {
-    if filters.is_empty() || filters.len() > BPF_MAXINSNS {
+pub(crate) fn install_bpf_instructions_raw(instructions: &[BpfInstruction]) -> Result<(), i32> {
+    if instructions.is_empty() || instructions.len() > BPF_MAXINSNS {
         return Err(libc::EINVAL);
     }
-    let Ok(len) = u16::try_from(filters.len()) else {
+    let Ok(len) = u16::try_from(instructions.len()) else {
         return Err(libc::EINVAL);
     };
 
     set_no_new_privs_raw()?;
 
-    // The Linux kernel only reads `sock_fprog.filter` (never mutates user memory);
-    // `libc::sock_fprog` takes `*mut libc::sock_filter` due to the C header definition.
+    // `BpfInstruction` is `#[repr(C)]` with compile-time verified identical size,
+    // alignment, and field offsets to `libc::sock_filter`. The Linux kernel only reads
+    // `sock_fprog.filter` (never mutates user memory); `libc::sock_fprog` uses
+    // `*mut libc::sock_filter` solely due to the C header definition.
     let fprog = libc::sock_fprog {
         len,
-        filter: filters.as_ptr().cast_mut(),
+        filter: instructions.as_ptr().cast::<libc::sock_filter>().cast_mut(),
     };
     prctl_set_seccomp_filter_raw(&fprog)
 }
@@ -1148,9 +1228,18 @@ pub(crate) fn install_sock_filters_raw(filters: &[libc::sock_filter]) -> Result<
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn set_no_new_privs_raw() -> Result<(), i32> {
-    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe, takes only
-    // integer arguments, and prevents privilege escalation prior to installing seccomp.
-    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe, passes all
+    // 5 arguments with explicit `c_ulong` variadic widths, and prevents privilege escalation
+    // prior to installing seccomp.
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_SET_NO_NEW_PRIVS,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     if rc != 0 {
         return Err(last_errno_raw());
     }
@@ -1162,9 +1251,18 @@ fn set_no_new_privs_raw() -> Result<(), i32> {
 fn prctl_set_seccomp_filter_raw(fprog: &libc::sock_fprog) -> Result<(), i32> {
     let fprog_ptr = core::ptr::from_ref(fprog);
     // SAFETY: `fprog` is a valid, stack-allocated `libc::sock_fprog` pointing to a live
-    // slice of `fprog.len` validated `libc::sock_filter` instructions for the duration
-    // of the synchronous `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)` syscall.
-    let rc = unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, fprog_ptr) };
+    // slice of `fprog.len` validated `libc::sock_filter`-compatible instructions for the
+    // duration of the synchronous 5-argument `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)`
+    // syscall with properly typed `c_ulong` variadic arguments.
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::c_ulong::from(libc::SECCOMP_MODE_FILTER),
+            fprog_ptr,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     if rc != 0 {
         return Err(last_errno_raw());
     }
@@ -1317,5 +1415,46 @@ mod tests {
                 SECCOMP_RET_KILL_PROCESS
             );
         }
+    }
+
+    #[test]
+    fn compile_seccomp_filter_rejects_errno_zero_fake_success() {
+        for arch in [SeccompArch::X86_64, SeccompArch::Aarch64] {
+            for profile in [
+                SeccompProfile::StrictWorker,
+                SeccompProfile::PreExecLauncher,
+            ] {
+                let err = compile_seccomp_filter(arch, profile, SeccompDefaultAction::Errno(0))
+                    .expect_err("Errno(0) must be rejected");
+                assert!(matches!(err, SandboxError::InvalidPolicy(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn noalloc_bpf_validator_rejects_malformed_programs() {
+        assert!(validate_bpf_program_noalloc(&[]).is_err());
+        assert!(validate_bpf_program_noalloc(&[BpfInstruction::ld_w_abs(0)]).is_err());
+        assert!(
+            validate_bpf_program_noalloc(&[
+                BpfInstruction::ld_w_abs(1),
+                BpfInstruction::ret_k(SECCOMP_RET_ALLOW),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_bpf_program_noalloc(&[
+                BpfInstruction::jmp_jeq_k(0, 5, 0),
+                BpfInstruction::ret_k(SECCOMP_RET_ALLOW),
+            ])
+            .is_err()
+        );
+        let valid = compile_seccomp_filter(
+            SeccompArch::X86_64,
+            SeccompProfile::StrictWorker,
+            SeccompDefaultAction::Errno(LINUX_EPERM),
+        )
+        .expect("compile");
+        assert!(validate_bpf_program_noalloc(valid.instructions()).is_ok());
     }
 }

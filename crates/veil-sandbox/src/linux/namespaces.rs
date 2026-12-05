@@ -5,31 +5,38 @@
 //!
 //! # Async-Signal-Safety Invariant
 //! Rust test binaries and desktop apps are multithreaded. Every `CString`, `uid_map` /
-//! `gid_map` buffer, `statvfs` preserved mount flag, `readonly_mounts` target path, and
-//! compiled `Vec<libc::sock_filter>` is pre-allocated in the parent process **before**
-//! `Command::spawn()`. Inside `pre_exec` (and inside the lightweight forked capability
-//! probe), only async-signal-safe raw syscalls are invoked — zero heap allocations,
-//! zero mutexes, and zero `std::fs` calls.
+//! `gid_map` buffer, pre-fork `cgroup.procs` path, `statvfs` preserved mount flag,
+//! `readonly_mounts` target path, and compiled `Vec<BpfInstruction>` is pre-allocated in
+//! the parent process **before** `Command::spawn()`. Inside `pre_exec` (and inside the
+//! lightweight forked capability probe), only async-signal-safe raw syscalls are invoked —
+//! zero heap allocations, zero mutexes, and zero `std::fs` calls.
 //!
 //! # `CLONE_NEWPID` Double-Fork Supervisor Architecture
 //! `unshare(CLONE_NEWPID)` places only *subsequent* child processes in the new PID
 //! namespace. Inside `pre_exec`:
 //! 1. `Child A` (outer supervisor) configures `PR_SET_PDEATHSIG(SIGKILL)`, `RLIMIT_CORE=0`,
+//!    attaches itself to the pre-created cgroups v2 scope by writing `"0"` to `cgroup.procs`
+//!    **before** `unshare(CLONE_NEWUSER)` and **before** `fork()` so `Child B` atomically
+//!    inherits all cgroups v2 limits from birth, then calls
 //!    `unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET)`, writes
 //!    `setgroups`/`uid_map`/`gid_map`, sets `PR_SET_DUMPABLE=0`, creates an `O_CLOEXEC`
 //!    sync pipe, and calls `fork()`.
 //! 2. `Child A` closes `sync_r` AND closes every file descriptor other than `sync_w`
 //!    (including `stdin`, `stdout`, `stderr`, and Rust's hidden `CLOEXEC` exec-error
 //!    pipe) so `Command::spawn()` never deadlocks, then waits on `Child B` and forwards
-//!    its exit status.
+//!    its exit status (wrapping signal termination as standard POSIX `128 + sig` exit code).
 //! 3. `Child B` (PID 1 in the new PID namespace) sets `PR_SET_PDEATHSIG(SIGKILL)`,
 //!    checks `poll(sync_r, POLLIN, 0)` for `POLLHUP` (closing the fork-to-prctl race
 //!    window without relying on `getppid()`, which is `0` in a new PID namespace),
+//!    marks all inherited FDs `>= 3` as `FD_CLOEXEC` (`SYS_close_range` + `fcntl` fallback),
 //!    builds a minimal read-only `pivot_root` filesystem, mounts a fresh `/proc`,
-//!    re-applies `RLIMIT_CORE=0` / `PR_SET_DUMPABLE=0` / `PR_SET_NO_NEW_PRIVS=1`,
-//!    installs the pre-compiled `seccomp-bpf` filter fail-closed, and returns `Ok(())`
-//!    so Rust executes `execve("/veil-worker", ...)` with stdio pipes attached directly
-//!    to `Child B`.
+//!    drops **all** user-namespace Linux capabilities (`CapBnd`, `CapAmb`, `CapEff`,
+//!    `CapPrm`, `CapInh`), re-applies `RLIMIT_CORE=0` / `PR_SET_DUMPABLE=0` /
+//!    `PR_SET_NO_NEW_PRIVS=1`, installs the pre-compiled `PreExecLauncher` `seccomp-bpf`
+//!    filter fail-closed, and returns `Ok(())` so Rust executes `execve("/veil-worker", ...)`
+//!    with stdio pipes attached directly to `Child B`. Veil worker binaries should
+//!    subsequently stack [`crate::linux::SeccompProfile::StrictWorker`] immediately after
+//!    startup to permanently block post-launch `execve`.
 
 use core::fmt;
 use std::path::PathBuf;
@@ -45,7 +52,9 @@ use crate::executor::{
 };
 use crate::ipc::MemoryPipeChannel;
 use crate::linux::cgroups::{CgroupEnforcementMode, CgroupV2Limits, probe_cgroup_v2_capabilities};
-use crate::linux::seccomp::{SeccompConfig, is_seccomp_supported};
+use crate::linux::seccomp::{
+    SeccompConfig, SeccompDefaultAction, SeccompProfile, is_seccomp_supported,
+};
 use crate::policy::{SandboxPolicy, SandboxSpawnSpec};
 
 /// Default ephemeral `/tmp` `tmpfs` size cap inside the isolated mount namespace (16 MiB).
@@ -175,6 +184,18 @@ impl LinuxNamespaceConfig {
                     .to_owned(),
             ));
         }
+        if let Some(seccomp_cfg) = self.seccomp {
+            if seccomp_cfg.profile == SeccompProfile::StrictWorker {
+                return Err(SandboxError::InvalidPolicy(
+                    "LinuxNamespaceConfig::seccomp cannot use SeccompProfile::StrictWorker inside pre_exec because it blocks execve(\"/veil-worker\"); use SeccompProfile::PreExecLauncher and stack StrictWorker inside the worker after startup".to_owned(),
+                ));
+            }
+            if matches!(seccomp_cfg.default_action, SeccompDefaultAction::Errno(0)) {
+                return Err(SandboxError::InvalidPolicy(
+                    "LinuxNamespaceConfig::seccomp forbids SeccompDefaultAction::Errno(0) because Linux SECCOMP_RET_ERRNO | 0 returns fake success (0)".to_owned(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -205,7 +226,24 @@ pub fn probe_linux_namespace_capabilities() -> LinuxNamespaceCapabilities {
 
 /// Linux [`SandboxExecutor`] isolating child workers inside unprivileged user, mount
 /// (`pivot_root` read-only rootfs + optional `tmpfs`), PID, and empty network namespaces,
-/// paired with cgroups v2 limits and `seccomp-bpf` syscall filtering.
+/// paired with pre-fork cgroups v2 limits, full user-namespace capability dropping,
+/// inherited-FD `FD_CLOEXEC` sanitization, and `seccomp-bpf` syscall filtering.
+///
+/// # Linux `PR_SET_PDEATHSIG` Thread-Lifetime Warning
+/// On Linux, [`LinuxNamespaceSandboxExecutor::spawn`] configures `PR_SET_PDEATHSIG(SIGKILL)`
+/// in the child's `pre_exec` hook. The Linux kernel delivers `PDEATHSIG` when the **spawning
+/// OS thread** terminates — not only when the entire parent process exits. Callers (such as
+/// `veil-desktop` or async runtimes) MUST NOT call `spawn()` from ephemeral worker threads
+/// (for example `tokio::task::spawn_blocking`) that exit while the isolated worker should
+/// remain running.
+///
+/// # Two-Stage `seccomp-bpf` Stacking & Signal Wrapping
+/// Because classic `seccomp-bpf` is stateless, `pre_exec` installs
+/// [`SeccompProfile::PreExecLauncher`] so the kernel permits `execve("/veil-worker")`.
+/// Veil worker binaries should immediately stack [`SeccompProfile::StrictWorker`] after
+/// startup to permanently block post-launch `execve`. If the PID 1 worker (`Child B`) is
+/// terminated by a signal (such as `SIGSYS`), the outer supervisor (`Child A`) forwards
+/// standard POSIX shell status `128 + sig` (`SandboxExitStatus::code == Some(128 + sig)`).
 #[derive(Debug, Clone)]
 pub struct LinuxNamespaceSandboxExecutor {
     config: LinuxNamespaceConfig,
@@ -332,7 +370,7 @@ pub struct LinuxNamespaceProcess {
     #[cfg(target_os = "linux")]
     inner: linux_impl::LinuxProcessInner,
     #[cfg(not(target_os = "linux"))]
-    _never: core::convert::Infallible,
+    never: core::convert::Infallible,
 }
 
 impl fmt::Debug for LinuxNamespaceProcess {
@@ -343,7 +381,8 @@ impl fmt::Debug for LinuxNamespaceProcess {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            match self._never {}
+            let _ = f;
+            match self.never {}
         }
     }
 }
@@ -356,7 +395,7 @@ impl SandboxProcess for LinuxNamespaceProcess {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            match self._never {}
+            match self.never {}
         }
     }
 
@@ -367,7 +406,7 @@ impl SandboxProcess for LinuxNamespaceProcess {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            match self._never {}
+            match self.never {}
         }
     }
 
@@ -378,7 +417,7 @@ impl SandboxProcess for LinuxNamespaceProcess {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            match self._never {}
+            match self.never {}
         }
     }
 
@@ -389,7 +428,7 @@ impl SandboxProcess for LinuxNamespaceProcess {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            match self._never {}
+            match self.never {}
         }
     }
 
@@ -400,7 +439,7 @@ impl SandboxProcess for LinuxNamespaceProcess {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            match self._never {}
+            match self.never {}
         }
     }
 }
@@ -418,6 +457,7 @@ mod linux_impl {
     use core::fmt;
     use core::mem::MaybeUninit;
     use core::ptr;
+    use std::collections::HashSet;
     use std::ffi::{CString, OsStr};
     use std::fs;
     use std::io;
@@ -437,7 +477,7 @@ mod linux_impl {
         CgroupEnforcementMode, CgroupV2Guard, CgroupV2Limits, probe_cgroup_v2_capabilities,
     };
     use crate::linux::seccomp::{
-        SeccompArch, compile_seccomp_filter, install_sock_filters_raw, to_libc_sock_filters,
+        BpfInstruction, SeccompArch, compile_seccomp_filter, install_bpf_instructions_raw,
     };
     use crate::policy::{SandboxPolicy, SandboxSpawnSpec};
 
@@ -447,6 +487,22 @@ mod linux_impl {
     const PROBE_ERR_GID_MAP: i32 = 13;
 
     const STAGING_TMPFS_OPTS: &str = "size=4194304,mode=0755";
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const CLOSE_RANGE_CLOEXEC_FLAG: c_uint = 1 << 2;
+
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
 
     pub(super) struct LinuxProcessInner {
         pub(super) label: String,
@@ -770,10 +826,11 @@ mod linux_impl {
         remount_flags: c_ulong,
     }
 
-    struct PreExecPlan {
+    pub(super) struct PreExecPlan {
         outer_parent_pid: libc::pid_t,
         disable_core_dumps: bool,
         no_new_privileges: bool,
+        pub(super) cgroup_procs_path: Option<CString>,
         setgroups_path: CString,
         uid_map_path: CString,
         gid_map_path: CString,
@@ -801,7 +858,7 @@ mod linux_impl {
         policy_mounts: Vec<PolicyRoMountPlan>,
         ephemeral_tmpfs_opts: Option<CString>,
         working_dir: Option<CString>,
-        seccomp_filters: Option<Vec<libc::sock_filter>>,
+        seccomp_instructions: Option<Vec<BpfInstruction>>,
     }
 
     fn path_to_cstring(path: &Path) -> Result<CString, SandboxError> {
@@ -821,6 +878,59 @@ mod linux_impl {
         })
     }
 
+    pub(super) fn normalize_lexical_absolute(path: &Path) -> Result<PathBuf, SandboxError> {
+        if !path.is_absolute() {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "readonly_mounts path `{}` must be absolute",
+                path.display()
+            )));
+        }
+        let mut out = PathBuf::from("/");
+        for comp in path.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Normal(part) => out.push(part),
+                Component::Prefix(_) => {
+                    return Err(SandboxError::InvalidPolicy(format!(
+                        "readonly_mounts path `{}` contains unsupported path prefix",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn is_reserved_sandbox_mount_path(path: &Path, mount_tmpfs_enabled: bool) -> bool {
+        const RESERVED_PREFIXES: &[&str] = &[
+            "/proc",
+            "/sys",
+            "/dev",
+            "/veil-worker",
+            "/home",
+            "/root",
+            "/usr",
+            "/bin",
+            "/lib",
+            "/lib64",
+            "/sbin",
+            "/etc/ld.so.cache",
+        ];
+
+        if path == Path::new("/") {
+            return true;
+        }
+        if mount_tmpfs_enabled && path == Path::new("/tmp") {
+            return true;
+        }
+        RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| path == Path::new(prefix) || path.starts_with(prefix))
+    }
+
     fn pick_staging_mountpoint(
         canonical_program: &Path,
         policy_mounts: &[PathBuf],
@@ -831,13 +941,20 @@ mod linux_impl {
             if !cand_path.is_dir() {
                 continue;
             }
+            let canonical_cand =
+                fs::canonicalize(cand_path).unwrap_or_else(|_| cand_path.to_path_buf());
             let conflicts = canonical_program.starts_with(cand_path)
+                || canonical_program.starts_with(&canonical_cand)
                 || policy_mounts.iter().any(|p| {
+                    let canonical_p = fs::canonicalize(p).ok();
                     p.starts_with(cand_path)
-                        || fs::canonicalize(p).is_ok_and(|c| c.starts_with(cand_path))
+                        || p.starts_with(&canonical_cand)
+                        || canonical_p.as_deref().is_some_and(|c| {
+                            c.starts_with(cand_path) || c.starts_with(&canonical_cand)
+                        })
                 });
             if !conflicts {
-                return Ok(cand_path.to_path_buf());
+                return Ok(canonical_cand);
             }
         }
         Err(SandboxError::SpawnFailed(
@@ -846,10 +963,11 @@ mod linux_impl {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn build_pre_exec_plan(
+    pub(super) fn build_pre_exec_plan(
         executor: &LinuxNamespaceSandboxExecutor,
         spec: &SandboxSpawnSpec,
         policy: &SandboxPolicy,
+        cgroup_procs_path: Option<&Path>,
     ) -> Result<PreExecPlan, SandboxError> {
         if !Path::new("/usr").is_dir() {
             return Err(SandboxError::SpawnFailed(
@@ -984,23 +1102,35 @@ mod linux_impl {
         };
 
         // Plan explicit `policy.readonly_mounts` safely inside `<newroot>/...`.
+        let mount_tmpfs_enabled = executor.config.mount_tmpfs.is_some();
         let mut policy_mounts = Vec::with_capacity(policy.readonly_mounts.len());
+        let mut seen_targets: HashSet<PathBuf> =
+            HashSet::with_capacity(policy.readonly_mounts.len());
         for mount_path in &policy.readonly_mounts {
+            let normalized_mount = normalize_lexical_absolute(mount_path)?;
+            if is_reserved_sandbox_mount_path(&normalized_mount, mount_tmpfs_enabled) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "readonly_mounts target `{}` conflicts with reserved or sensitive sandbox path",
+                    mount_path.display()
+                )));
+            }
             let canonical_mount = fs::canonicalize(mount_path).map_err(|err| {
                 SandboxError::InvalidPolicy(format!(
                     "readonly_mounts path `{}` does not exist: {err}",
                     mount_path.display()
                 ))
             })?;
-            // Reject reserved sandbox root/proc/worker targets.
-            if mount_path == Path::new("/")
-                || mount_path == Path::new("/proc")
-                || mount_path == Path::new("/veil-worker")
-                || mount_path.starts_with("/proc/")
-            {
+            if is_reserved_sandbox_mount_path(&canonical_mount, mount_tmpfs_enabled) {
                 return Err(SandboxError::InvalidPolicy(format!(
-                    "readonly_mounts target `{}` conflicts with reserved sandbox mountpoint",
-                    mount_path.display()
+                    "readonly_mounts target `{}` resolves to forbidden host path `{}`",
+                    mount_path.display(),
+                    canonical_mount.display()
+                )));
+            }
+            if !seen_targets.insert(normalized_mount.clone()) {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "readonly_mounts contains duplicate target `{}`",
+                    normalized_mount.display()
                 )));
             }
             let meta = fs::metadata(&canonical_mount).map_err(|err| {
@@ -1009,10 +1139,16 @@ mod linux_impl {
                     canonical_mount.display()
                 ))
             })?;
+            if !meta.is_file() && !meta.is_dir() {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "readonly_mounts path `{}` must be a regular file or directory (special files are forbidden)",
+                    mount_path.display()
+                )));
+            }
             let is_dir = meta.is_dir();
 
             let mut rel_parts: Vec<&OsStr> = Vec::new();
-            for comp in mount_path.components() {
+            for comp in normalized_mount.components() {
                 if let Component::Normal(part) = comp {
                     rel_parts.push(part);
                 }
@@ -1058,7 +1194,7 @@ mod linux_impl {
             None => None,
         };
 
-        let seccomp_filters = match executor.config.seccomp {
+        let seccomp_instructions = match executor.config.seccomp {
             Some(seccomp_cfg) => {
                 let arch = SeccompArch::host().ok_or_else(|| {
                     SandboxError::UnsupportedPlatform(
@@ -1067,8 +1203,13 @@ mod linux_impl {
                 })?;
                 let compiled =
                     compile_seccomp_filter(arch, seccomp_cfg.profile, seccomp_cfg.default_action)?;
-                Some(to_libc_sock_filters(&compiled)?)
+                Some(compiled.instructions().to_vec())
             }
+            None => None,
+        };
+
+        let cgroup_procs_cstr = match cgroup_procs_path {
+            Some(p) => Some(path_to_cstring(p)?),
             None => None,
         };
 
@@ -1077,6 +1218,7 @@ mod linux_impl {
             disable_core_dumps: policy.mitigations.disable_core_dumps,
             no_new_privileges: policy.mitigations.no_new_privileges
                 || executor.config.seccomp.is_some(),
+            cgroup_procs_path: cgroup_procs_cstr,
             setgroups_path: str_to_cstring("/proc/self/setgroups")?,
             uid_map_path: str_to_cstring("/proc/self/uid_map")?,
             gid_map_path: str_to_cstring("/proc/self/gid_map")?,
@@ -1104,7 +1246,7 @@ mod linux_impl {
             policy_mounts,
             ephemeral_tmpfs_opts,
             working_dir,
-            seccomp_filters,
+            seccomp_instructions,
         })
     }
 
@@ -1124,7 +1266,39 @@ mod linux_impl {
 
         // Resolve cgroups v2 parent before spawning so `Required` fails fast and cleanly.
         let cgroup_parent_dir = resolve_cgroup_parent(executor)?;
-        let plan = build_pre_exec_plan(executor, &spec, policy)?;
+        let mut plan = build_pre_exec_plan(executor, &spec, policy, None)?;
+
+        // Pre-create the cgroups v2 scope BEFORE `cmd.spawn()` so `Child A` writes `"0"` to
+        // `cgroup.procs` prior to `unshare(CLONE_NEWUSER)` and `fork()` of `Child B`,
+        // guaranteeing `Child B` atomically inherits all cgroups v2 limits from birth.
+        // Account for the idle `Child A` supervisor in `pids.max` (`pids_max.saturating_add(1)`).
+        let effective_limits = limits.for_double_fork_supervisor();
+        let mut cgroup_guard = match (&cgroup_parent_dir, executor.config.cgroup_mode) {
+            (Some(parent_dir), _) => {
+                let scope_name = CgroupV2Guard::unique_scope_name(&spec.label);
+                match CgroupV2Guard::create_and_attach(
+                    parent_dir,
+                    &scope_name,
+                    &effective_limits,
+                    None,
+                ) {
+                    Ok(guard) => Some(guard),
+                    Err(err) if executor.config.cgroup_mode == CgroupEnforcementMode::Required => {
+                        return Err(err);
+                    }
+                    Err(_) => None,
+                }
+            }
+            (None, CgroupEnforcementMode::Required) => {
+                return Err(SandboxError::SpawnFailed(
+                    "cgroups v2 enforcement is Required, but no delegated writable cgroup v2 parent is available".to_owned(),
+                ));
+            }
+            (None, CgroupEnforcementMode::BestEffort) => None,
+        };
+        if let Some(guard) = &cgroup_guard {
+            plan.cgroup_procs_path = Some(path_to_cstring(&guard.path().join("cgroup.procs"))?);
+        }
 
         let shm = SharedMemoryRegion::allocate(executor.shared_memory_bytes)?;
         let shared_memory = shm.register_with_purge_registry(purge_registry);
@@ -1144,41 +1318,22 @@ mod linux_impl {
 
         register_pre_exec(&mut cmd, plan);
 
-        let mut child = cmd.spawn().map_err(|err| {
-            shared_memory.with_lock(SharedMemoryRegion::scrub);
-            SandboxError::SpawnFailed(format!(
-                "failed to spawn Linux namespaced worker `{}`: {err}",
-                spec.label
-            ))
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                drop(cgroup_guard);
+                shared_memory.with_lock(SharedMemoryRegion::scrub);
+                return Err(SandboxError::SpawnFailed(format!(
+                    "failed to spawn Linux namespaced worker `{}`: {err}",
+                    spec.label
+                )));
+            }
+        };
 
         let pid = child.id();
-
-        // Attach cgroups v2 limits if delegated (or fail closed when `Required`).
-        let cgroup_guard = match (&cgroup_parent_dir, executor.config.cgroup_mode) {
-            (Some(parent_dir), _) => {
-                let scope_name = CgroupV2Guard::unique_scope_name(&spec.label);
-                match CgroupV2Guard::create_and_attach(parent_dir, &scope_name, limits, Some(pid)) {
-                    Ok(guard) => Some(guard),
-                    Err(err) if executor.config.cgroup_mode == CgroupEnforcementMode::Required => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        shared_memory.with_lock(SharedMemoryRegion::scrub);
-                        return Err(err);
-                    }
-                    Err(_) => None,
-                }
-            }
-            (None, CgroupEnforcementMode::Required) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                shared_memory.with_lock(SharedMemoryRegion::scrub);
-                return Err(SandboxError::SpawnFailed(
-                    "cgroups v2 enforcement is Required, but no delegated writable cgroup v2 parent is available".to_owned(),
-                ));
-            }
-            (None, CgroupEnforcementMode::BestEffort) => None,
-        };
+        if let Some(guard) = cgroup_guard.as_mut() {
+            guard.record_attached_pid(pid);
+        }
 
         let Some(stdin) = child.stdin.take() else {
             let _ = child.kill();
@@ -1249,7 +1404,7 @@ mod linux_impl {
         executor: &LinuxNamespaceSandboxExecutor,
     ) -> Result<Option<PathBuf>, SandboxError> {
         let caps = probe_cgroup_v2_capabilities(executor.config.cgroup_parent.as_deref());
-        if caps.delegated_writable {
+        if caps.can_enforce_limits() {
             return Ok(caps.parent_dir);
         }
         if executor.config.cgroup_mode == CgroupEnforcementMode::Required {
@@ -1281,12 +1436,19 @@ mod linux_impl {
             os_setrlimit_core_zero()?;
         }
 
-        // 2. Unshare user, mount, PID, and empty network namespaces.
+        // 2. Pre-fork cgroups v2 attachment in Child A (while still in the host user and mount
+        //    namespaces). Writing `"0"` moves Child A into the pre-created cgroup scope before
+        //    `fork()`, so Child B atomically inherits all cgroups v2 limits from birth.
+        if let Some(cgroup_procs_path) = &plan.cgroup_procs_path {
+            write_proc_file_raw(cgroup_procs_path, b"0")?;
+        }
+
+        // 3. Unshare user, mount, PID, and empty network namespaces.
         os_unshare(
             libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWNET,
         )?;
 
-        // 3. Map uid/gid inside new user namespace BEFORE setting PR_SET_DUMPABLE=0
+        // 4. Map uid/gid inside new user namespace BEFORE setting PR_SET_DUMPABLE=0
         //    (otherwise `/proc/self/uid_map` becomes root-owned and returns EACCES).
         write_proc_file_raw(&plan.setgroups_path, b"deny")?;
         write_proc_file_raw(&plan.uid_map_path, &plan.uid_map_bytes)?;
@@ -1296,7 +1458,7 @@ mod linux_impl {
             os_prctl_dumpable_zero()?;
         }
 
-        // 4. Create private O_CLOEXEC sync pipe and fork Child B into the new PID namespace (PID 1).
+        // 5. Create private O_CLOEXEC sync pipe and fork Child B into the new PID namespace (PID 1).
         let (sync_r, sync_w) = os_pipe2_cloexec()?;
         let child_b = os_fork();
         if child_b < 0 {
@@ -1338,10 +1500,20 @@ mod linux_impl {
         }
         let _ = os_close(sync_r);
 
-        // 5. Build isolated read-only rootfs via `pivot_root`.
+        // 6. Mark ALL inherited parent file descriptors `>= 3` as `FD_CLOEXEC` so zero
+        //    non-`O_CLOEXEC` host file/directory FDs survive `execve("/veil-worker")`, while
+        //    preserving `0..=2` (stdio pipes) and Rust's `O_CLOEXEC` exec-error pipe.
+        os_cloexec_range_from(3);
+
+        // 7. Build isolated read-only rootfs via `pivot_root`.
         setup_mount_namespace_pivot_root(plan)?;
 
-        // 6. Final process hardening in Child B prior to `execve("/veil-worker")`.
+        // 8. Drop ALL user-namespace capabilities (bounding, ambient, effective, permitted,
+        //    inheritable) immediately after `pivot_root` so UID 0 in the user namespace
+        //    retains zero capabilities across `execve("/veil-worker")`.
+        drop_all_capabilities_raw()?;
+
+        // 9. Final process hardening in Child B prior to `execve("/veil-worker")`.
         if plan.disable_core_dumps {
             os_setrlimit_core_zero()?;
             os_prctl_dumpable_zero()?;
@@ -1349,8 +1521,8 @@ mod linux_impl {
         if plan.no_new_privileges {
             os_prctl_no_new_privs()?;
         }
-        if let Some(filters) = &plan.seccomp_filters {
-            install_sock_filters_raw(filters).map_err(io::Error::from_raw_os_error)?;
+        if let Some(instructions) = &plan.seccomp_instructions {
+            install_bpf_instructions_raw(instructions).map_err(io::Error::from_raw_os_error)?;
         }
 
         Ok(())
@@ -1367,8 +1539,12 @@ mod linux_impl {
             None,
         )?;
 
-        // Mount private staging tmpfs over `/tmp` (hides host `/tmp`), create `/tmp/newroot`,
-        // and mount a dedicated tmpfs at `/tmp/newroot` so `pivot_root(".", ".")` has its own mountpoint.
+        // Mount a private staging `tmpfs` over the dynamically selected non-conflicting host
+        // staging directory (chosen from `["/mnt", "/media", "/srv", "/var/tmp", "/tmp"]`),
+        // create `<staging>/newroot`, and mount a dedicated `tmpfs` there so
+        // `pivot_root(".", ".")` operates on its own mountpoint.
+        // Note: Linux `mount(2)` applies `MS_BIND | MS_REMOUNT | MS_RDONLY` to the target
+        // mountpoint only (not recursively to nested submounts beneath a recursive bind).
         os_mount_raw(
             Some(&plan.tmpfs_fs),
             &plan.staging_tmp,
@@ -1514,11 +1690,33 @@ mod linux_impl {
         Ok(())
     }
 
-    fn write_proc_file_raw(path: &CString, data: &[u8]) -> io::Result<()> {
+    pub(super) fn write_proc_file_raw(path: &CString, data: &[u8]) -> io::Result<()> {
         let fd = os_open_wronly_raw(path)?;
         let res = os_write_all_raw(fd, data);
         let _ = os_close(fd);
         res
+    }
+
+    fn drop_all_capabilities_raw() -> io::Result<()> {
+        // 1. Drop every capability from the bounding set (`CapBnd`) while we still hold
+        //    `CAP_SETPCAP` inside the user namespace.
+        for cap in 0..=63u32 {
+            match os_prctl_capbset_drop(c_ulong::from(cap)) {
+                Ok(()) => {}
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => break,
+                Err(err) => return Err(err),
+            }
+        }
+
+        // 2. Clear all ambient capabilities (`CapAmb`), ignoring EINVAL if unsupported.
+        match os_prctl_cap_ambient_clear_all() {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(err) => return Err(err),
+        }
+
+        // 3. Clear effective, permitted, and inheritable sets (`CapEff`, `CapPrm`, `CapInh`).
+        os_capset_clear_all()
     }
 
     fn os_mkdir_ignore_eexist(path: &CString, mode: libc::mode_t) -> io::Result<()> {
@@ -1674,6 +1872,43 @@ mod linux_impl {
         for fd in first_fd..max_fd {
             let _ = os_close(fd);
         }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_cloexec_range_from(first_fd: c_int) {
+        if first_fd < 0 {
+            return;
+        }
+        let first_u = c_uint::try_from(first_fd).unwrap_or(0);
+        // SAFETY: `SYS_close_range(first, u32::MAX, CLOSE_RANGE_CLOEXEC)` is an
+        // async-signal-safe Linux syscall marking all open descriptors `>= first_u`
+        // close-on-exec without closing Rust's `O_CLOEXEC` exec-error pipe prior to `execve`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first_u,
+                u32::MAX,
+                CLOSE_RANGE_CLOEXEC_FLAG,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        // Fallback when `close_range(..., CLOSE_RANGE_CLOEXEC)` returns ENOSYS/EINVAL.
+        let max_fd = os_nofile_soft_limit().min(65_536);
+        for fd in first_fd..max_fd {
+            let _ = os_set_fd_cloexec(fd);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_set_fd_cloexec(fd: c_int) -> io::Result<()> {
+        // SAFETY: `fcntl(fd, F_SETFD, FD_CLOEXEC)` is async-signal-safe; invalid descriptors
+        // return `EBADF` without side effects.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     #[allow(unsafe_code)]
@@ -1835,8 +2070,19 @@ mod linux_impl {
 
     #[allow(unsafe_code)]
     fn os_prctl_pdeathsig_sigkill() -> io::Result<()> {
-        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe with integer arguments.
-        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+        let sig = c_ulong::try_from(libc::SIGKILL).unwrap_or(9);
+        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0)` is async-signal-safe and passes
+        // all 5 arguments with explicit `c_ulong` variadic widths.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                sig,
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -1844,8 +2090,18 @@ mod linux_impl {
 
     #[allow(unsafe_code)]
     fn os_prctl_dumpable_zero() -> io::Result<()> {
-        // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` is async-signal-safe with integer arguments.
-        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is async-signal-safe and passes
+        // all 5 arguments with explicit `c_ulong` variadic widths.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -1853,8 +2109,79 @@ mod linux_impl {
 
     #[allow(unsafe_code)]
     fn os_prctl_no_new_privs() -> io::Result<()> {
-        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1)` is async-signal-safe with integer arguments.
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe and passes
+        // all 5 arguments with explicit `c_ulong` variadic widths.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_prctl_capbset_drop(cap: c_ulong) -> io::Result<()> {
+        // SAFETY: `prctl(PR_CAPBSET_DROP, cap, 0, 0, 0)` is async-signal-safe and passes
+        // all 5 arguments with explicit `c_ulong` variadic widths.
+        if unsafe {
+            libc::prctl(
+                libc::PR_CAPBSET_DROP,
+                cap,
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_prctl_cap_ambient_clear_all() -> io::Result<()> {
+        let clear_all = c_ulong::try_from(libc::PR_CAP_AMBIENT_CLEAR_ALL).unwrap_or(4);
+        // SAFETY: `prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)` is
+        // async-signal-safe and passes all 5 arguments with explicit `c_ulong` variadic widths.
+        if unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                clear_all,
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_capset_clear_all() -> io::Result<()> {
+        let hdr = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [CapUserData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }; 2];
+        let hdr_ptr = ptr::from_ref(&hdr);
+        let data_ptr = data.as_ptr();
+        // SAFETY: `hdr_ptr` points to a valid `CapUserHeader` with `_LINUX_CAPABILITY_VERSION_3`
+        // and `data_ptr` points to a valid 2-element `[CapUserData; 2]` array as required by
+        // Linux `capset(2)` v3; `SYS_capset` is async-signal-safe.
+        if unsafe { libc::syscall(libc::SYS_capset, hdr_ptr, data_ptr) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -1915,9 +2242,25 @@ mod tests {
             Err(SandboxError::InvalidPolicy(_))
         ));
 
-        let zero_tmpfs = valid.with_mount_tmpfs(Some(0));
+        let zero_tmpfs = valid.clone().with_mount_tmpfs(Some(0));
         assert!(matches!(
             zero_tmpfs.validate(),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+
+        let strict_pre_exec = valid
+            .clone()
+            .with_seccomp(Some(SeccompConfig::strict_worker()));
+        assert!(matches!(
+            strict_pre_exec.validate(),
+            Err(SandboxError::InvalidPolicy(_))
+        ));
+
+        let errno_zero = valid.with_seccomp(Some(
+            SeccompConfig::pre_exec_launcher().with_default_action(SeccompDefaultAction::Errno(0)),
+        ));
+        assert!(matches!(
+            errno_zero.validate(),
             Err(SandboxError::InvalidPolicy(_))
         ));
     }
@@ -1937,5 +2280,110 @@ mod tests {
             .spawn(spec, &bad_policy, &registry)
             .expect_err("network-enabled policy must be rejected");
         assert!(matches!(err, SandboxError::InvalidPolicy(_)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pre_fork_cgroup_plan_attaches_zero_and_cleans_up_guard_on_error() {
+        use crate::linux::cgroups::CgroupV2Guard;
+        use std::fs;
+
+        let temp_parent = tempfile::tempdir().expect("tempdir");
+        let mut policy = SandboxPolicy::hardened_default();
+        policy.max_pids = 1;
+        let base_limits = CgroupV2Limits::from_policy(&policy).expect("valid limits");
+        let effective_limits = base_limits.for_double_fork_supervisor();
+        assert_eq!(effective_limits.pids_max, 2);
+
+        let scope_dir;
+        {
+            let guard = CgroupV2Guard::create_and_attach(
+                temp_parent.path(),
+                "veil-prefork-unit-scope",
+                &effective_limits,
+                None,
+            )
+            .expect("create simulated cgroup guard");
+            scope_dir = guard.path().to_path_buf();
+            let procs_path = scope_dir.join("cgroup.procs");
+            // Create empty `cgroup.procs` placeholder (on real cgroup2fs the kernel provides it).
+            fs::write(&procs_path, "").expect("seed cgroup.procs");
+
+            let exec = LinuxNamespaceSandboxExecutor::default();
+            let spec = SandboxSpawnSpec::new("/bin/sh", "prefork-plan-test");
+            let plan = linux_impl::build_pre_exec_plan(&exec, &spec, &policy, Some(&procs_path))
+                .expect("build pre_exec plan");
+            let cgroup_cstr = plan
+                .cgroup_procs_path
+                .as_ref()
+                .expect("cgroup_procs_path must be populated");
+            linux_impl::write_proc_file_raw(cgroup_cstr, b"0")
+                .expect("pre-fork write of `0` to cgroup.procs");
+
+            assert_eq!(
+                fs::read_to_string(&procs_path).expect("read cgroup.procs"),
+                "0"
+            );
+            assert_eq!(
+                fs::read_to_string(scope_dir.join("pids.max")).expect("read pids.max"),
+                "2"
+            );
+        }
+        assert!(
+            !scope_dir.exists(),
+            "dropping pre-created CgroupV2Guard on spawn error must remove scope directory"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reserved_mount_path_classifier_rejects_sensitive_paths_and_allows_tmp_subpaths() {
+        use std::path::Path;
+
+        for forbidden in [
+            "/",
+            "/proc",
+            "/proc/self",
+            "/sys",
+            "/sys/fs/cgroup",
+            "/dev",
+            "/dev/null",
+            "/veil-worker",
+            "/veil-worker/sub",
+            "/home",
+            "/home/user",
+            "/root",
+            "/root/.ssh",
+            "/usr",
+            "/usr/bin/env",
+            "/bin",
+            "/bin/sh",
+            "/lib",
+            "/lib64",
+            "/sbin",
+            "/etc/ld.so.cache",
+        ] {
+            assert!(
+                linux_impl::is_reserved_sandbox_mount_path(Path::new(forbidden), true),
+                "`{forbidden}` must be rejected"
+            );
+        }
+
+        assert!(linux_impl::is_reserved_sandbox_mount_path(
+            Path::new("/tmp"),
+            true
+        ));
+        assert!(!linux_impl::is_reserved_sandbox_mount_path(
+            Path::new("/tmp"),
+            false
+        ));
+        assert!(!linux_impl::is_reserved_sandbox_mount_path(
+            Path::new("/tmp/veil-fixture/doc.txt"),
+            true
+        ));
+        assert_eq!(
+            linux_impl::normalize_lexical_absolute(Path::new("/tmp/../proc/.")).expect("norm"),
+            Path::new("/proc")
+        );
     }
 }

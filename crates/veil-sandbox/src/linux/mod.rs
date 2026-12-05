@@ -27,5 +27,6 @@ pub use seccomp::{
     FORBIDDEN_OPEN_FLAGS_MASK, LINUX_EPERM, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
     SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SeccompArch, SeccompConfig, SeccompData,
     SeccompDefaultAction, SeccompProfile, X32_SYSCALL_BIT, compile_seccomp_filter,
-    evaluate_seccomp_program, install_seccomp_filter, is_seccomp_supported, validate_bpf_program,
+    evaluate_seccomp_program, install_seccomp_filter, install_seccomp_filter_raw,
+    is_seccomp_supported, validate_bpf_program,
 };

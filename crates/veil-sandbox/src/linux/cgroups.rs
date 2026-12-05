@@ -21,6 +21,10 @@ use crate::policy::SandboxPolicy;
 /// Default Linux cgroups v2 unified hierarchy mount point.
 pub const DEFAULT_CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
 
+/// Linux `CGROUP2_SUPER_MAGIC` filesystem magic number returned by `statfs(2)`.
+#[cfg(target_os = "linux")]
+const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+
 /// Default `cpu.max` period in microseconds (100 ms).
 pub const DEFAULT_CPU_PERIOD_US: u64 = 100_000;
 
@@ -147,18 +151,30 @@ impl CgroupV2Limits {
     pub fn render_pids_max(&self) -> String {
         self.pids_max.to_string()
     }
+
+    /// Returns a copy of these limits adjusted for `LinuxNamespaceSandboxExecutor`'s
+    /// double-fork supervisor architecture (`Child A` supervisor + `Child B` PID 1 worker),
+    /// adding 1 PID slot via saturating arithmetic so `policy.max_pids == 1` never breaks
+    /// `Child A`'s `fork()` of `Child B`.
+    #[must_use]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn for_double_fork_supervisor(&self) -> Self {
+        let mut adjusted = self.clone();
+        adjusted.pids_max = self.pids_max.saturating_add(1);
+        adjusted
+    }
 }
 
 /// Runtime cgroups v2 capability probe result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CgroupV2Capabilities {
-    /// `true` if the unified cgroups v2 hierarchy is mounted at `/sys/fs/cgroup`.
+    /// `true` if a unified cgroups v2 (`cgroup2fs`) hierarchy is mounted.
     pub unified_v2_mounted: bool,
-    /// Controllers advertised by `cgroup.controllers` in the target subtree.
+    /// Child-enforceable controllers advertised by `cgroup.subtree_control` in the target subtree.
     pub available_controllers: Vec<String>,
     /// Current process's unified cgroup relative path parsed from `/proc/self/cgroup`.
     pub current_cgroup_relpath: Option<String>,
-    /// `true` if the current user can create and remove child cgroups under `parent_dir`.
+    /// `true` if `parent_dir` is backed by `cgroup2fs` and the current user can create and remove child cgroups under it.
     pub delegated_writable: bool,
     /// Resolved parent cgroup directory evaluated by the probe.
     pub parent_dir: Option<PathBuf>,
@@ -228,8 +244,8 @@ pub fn probe_cgroup_v2_capabilities(parent_override: Option<&Path>) -> CgroupV2C
 #[cfg(target_os = "linux")]
 fn probe_cgroup_v2_linux(parent_override: Option<&Path>) -> CgroupV2Capabilities {
     let root = Path::new(DEFAULT_CGROUP_V2_ROOT);
-    let root_controllers_path = root.join("cgroup.controllers");
-    let unified_v2_mounted = root_controllers_path.is_file();
+    let root_is_cgroup2 = is_cgroup2fs_dir(root);
+    let unified_v2_mounted = root_is_cgroup2 || parent_override.is_some_and(is_cgroup2fs_dir);
 
     let current_cgroup_relpath = fs::read_to_string("/proc/self/cgroup")
         .ok()
@@ -237,7 +253,7 @@ fn probe_cgroup_v2_linux(parent_override: Option<&Path>) -> CgroupV2Capabilities
 
     let parent_dir = if let Some(override_dir) = parent_override {
         Some(override_dir.to_path_buf())
-    } else if unified_v2_mounted {
+    } else if root_is_cgroup2 {
         Some(match current_cgroup_relpath.as_deref() {
             Some("") | None => root.to_path_buf(),
             Some(rel) => root.join(rel),
@@ -246,16 +262,10 @@ fn probe_cgroup_v2_linux(parent_override: Option<&Path>) -> CgroupV2Capabilities
         None
     };
 
-    let available_controllers = parent_dir
-        .as_deref()
-        .and_then(|dir| read_controllers_file(&dir.join("cgroup.controllers")))
-        .or_else(|| read_controllers_file(&root_controllers_path))
-        .unwrap_or_default();
-
     if !unified_v2_mounted && parent_override.is_none() {
         return CgroupV2Capabilities {
             unified_v2_mounted: false,
-            available_controllers,
+            available_controllers: Vec::new(),
             current_cgroup_relpath,
             delegated_writable: false,
             parent_dir,
@@ -263,14 +273,35 @@ fn probe_cgroup_v2_linux(parent_override: Option<&Path>) -> CgroupV2Capabilities
         };
     }
 
+    let parent_is_cgroup2 = parent_dir.as_deref().is_some_and(is_cgroup2fs_dir);
+
+    // Read `cgroup.subtree_control` (controllers actually enabled for child scopes).
+    // Never fall back to `/sys/fs/cgroup/cgroup.controllers`, especially when `parent_override`
+    // is explicitly specified.
+    let available_controllers = if parent_is_cgroup2 {
+        parent_dir
+            .as_deref()
+            .and_then(|dir| read_controllers_file(&dir.join("cgroup.subtree_control")))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let (delegated_writable, write_detail) = match parent_dir.as_deref() {
+        Some(dir) if !parent_is_cgroup2 => (
+            false,
+            format!(
+                "parent directory `{}` is not backed by cgroup2fs (CGROUP2_SUPER_MAGIC + cgroup.controllers required)",
+                dir.display()
+            ),
+        ),
         Some(dir) => probe_cgroup_dir_writable(dir),
         None => (false, "no cgroup v2 parent directory resolved".to_owned()),
     };
 
     let detail = if delegated_writable {
         format!(
-            "cgroups v2 delegated subtree writable (controllers: {})",
+            "cgroups v2 delegated subtree writable (subtree_control: {})",
             if available_controllers.is_empty() {
                 "none".to_owned()
             } else {
@@ -301,6 +332,32 @@ pub(crate) fn parse_proc_self_cgroup_v2(content: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn is_cgroup2fs_dir(dir: &Path) -> bool {
+    use core::mem::MaybeUninit;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !dir.is_dir() || !dir.join("cgroup.controllers").is_file() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat_buf = MaybeUninit::<libc::statfs>::zeroed();
+    let path_ptr = c_path.as_ptr();
+    let buf_ptr = stat_buf.as_mut_ptr();
+    // SAFETY: `path_ptr` is a valid NUL-terminated C string and `buf_ptr` points to
+    // writable stack storage for `libc::statfs`.
+    if unsafe { libc::statfs(path_ptr, buf_ptr) } != 0 {
+        return false;
+    }
+    // SAFETY: `libc::statfs` returned `0`, so `stat_buf` is fully initialized.
+    let fs_info = unsafe { stat_buf.assume_init() };
+    u64::try_from(fs_info.f_type).ok() == Some(CGROUP2_SUPER_MAGIC)
 }
 
 #[cfg(target_os = "linux")]
@@ -416,6 +473,13 @@ impl CgroupV2Guard {
         write_cgroup_file(&self.cgroup_dir, "cgroup.procs", &pid.to_string())?;
         self.attached_pid = Some(pid);
         Ok(())
+    }
+
+    /// Records the PID of a process that attached itself pre-fork by writing `"0"` to
+    /// `cgroup.procs` inside `pre_exec`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) const fn record_attached_pid(&mut self, pid: u32) {
+        self.attached_pid = Some(pid);
     }
 
     /// Generates a unique, validated scope name safe for cgroup directory creation.
@@ -645,5 +709,42 @@ mod tests {
         let err = CgroupV2Guard::create_and_attach(&missing, "veil-fail", &limits, None)
             .expect_err("missing parent must fail");
         assert!(matches!(err, SandboxError::SpawnFailed(_)));
+    }
+
+    #[test]
+    fn double_fork_supervisor_accounting_adjusts_pids_max_without_overflow() {
+        let mut policy = SandboxPolicy::hardened_default();
+        policy.max_pids = 1;
+        let limits = CgroupV2Limits::from_policy(&policy).expect("valid");
+        let adjusted = limits.for_double_fork_supervisor();
+        assert_eq!(adjusted.pids_max, 2);
+        assert_eq!(adjusted.memory_max_bytes, limits.memory_max_bytes);
+        assert_eq!(adjusted.memory_swap_max_bytes, limits.memory_swap_max_bytes);
+        assert_eq!(adjusted.cpu_quota_us, limits.cpu_quota_us);
+        assert_eq!(adjusted.cpu_period_us, limits.cpu_period_us);
+
+        let mut max_limits = limits;
+        max_limits.pids_max = u32::MAX;
+        assert_eq!(max_limits.for_double_fork_supervisor().pids_max, u32::MAX);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_cgroup_v2_rejects_regular_non_cgroup2fs_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Even if fake controller files exist inside a regular tmpfs/ext4 dir,
+        // `statfs` `CGROUP2_SUPER_MAGIC` verification must reject it.
+        fs::write(dir.path().join("cgroup.controllers"), "memory cpu pids\n").expect("write");
+        fs::write(
+            dir.path().join("cgroup.subtree_control"),
+            "memory cpu pids\n",
+        )
+        .expect("write");
+
+        let caps = probe_cgroup_v2_capabilities(Some(dir.path()));
+        assert!(!caps.delegated_writable);
+        assert!(!caps.can_enforce_limits());
+        assert_eq!(caps.available_controllers, Vec::<String>::new());
+        assert!(caps.detail.contains("cgroup2fs"));
     }
 }
