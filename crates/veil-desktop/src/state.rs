@@ -573,26 +573,17 @@ impl DesktopAppState {
                 let totp_enrolled = local_session.totp_enrolled;
                 let access_expires_at = local_session.access_expires_at;
                 let active_device_id = local_session.active_device_id.clone();
-                let handle = self.session_registry.register_secret(local_session);
 
-                // Atomically transition `session` and drain any prior open documents.
-                let drained = {
-                    let mut slot = lock_unpoisoned(&self.session);
-                    slot.purge_handle_if_present();
-                    *slot = SessionSlot::PendingTotp {
-                        handle,
-                        user_id: user_id.clone(),
-                        username,
-                        session_id,
-                        role,
-                        totp_enrolled,
-                        access_expires_at,
-                        active_device_id,
-                    };
-                    let mut docs = lock_unpoisoned(&self.active_documents);
-                    drain_active_documents_locked(&mut docs)
-                };
-                let _ = purge_drained_documents(drained);
+                self.commit_login_session_slot(local_session, |handle| SessionSlot::PendingTotp {
+                    handle,
+                    user_id: user_id.clone(),
+                    username,
+                    session_id,
+                    role,
+                    totp_enrolled,
+                    access_expires_at,
+                    active_device_id,
+                });
 
                 tracing::info!(
                     user_id = %user_id,
@@ -614,28 +605,19 @@ impl DesktopAppState {
         let access_expires_at = local_session.access_expires_at;
         let step_up_expires_at = local_session.step_up_expires_at;
         let active_device_id = local_session.active_device_id.clone();
-        let handle = self.session_registry.register_secret(local_session);
 
-        // Atomically transition `session` and drain any prior open documents.
-        let drained = {
-            let mut slot = lock_unpoisoned(&self.session);
-            slot.purge_handle_if_present();
-            *slot = SessionSlot::Authenticated {
-                handle,
-                user_id: user_id.clone(),
-                username,
-                session_id,
-                role,
-                totp_enrolled,
-                totp_verified,
-                access_expires_at,
-                step_up_expires_at,
-                active_device_id,
-            };
-            let mut docs = lock_unpoisoned(&self.active_documents);
-            drain_active_documents_locked(&mut docs)
-        };
-        let _ = purge_drained_documents(drained);
+        self.commit_login_session_slot(local_session, |handle| SessionSlot::Authenticated {
+            handle,
+            user_id: user_id.clone(),
+            username,
+            session_id,
+            role,
+            totp_enrolled,
+            totp_verified,
+            access_expires_at,
+            step_up_expires_at,
+            active_device_id,
+        });
 
         tracing::info!(
             user_id = %user_id,
@@ -1584,6 +1566,146 @@ impl DesktopAppState {
     }
 
     // -----------------------------------------------------------------------
+    // Editor Runtime Access Helpers (#36)
+    // -----------------------------------------------------------------------
+
+    /// Returns the active authenticated server `session_id`, failing closed if the
+    /// desktop session is unauthenticated, awaiting TOTP MFA, or locked.
+    pub fn current_authenticated_session_id(&self) -> Result<Uuid, DesktopError> {
+        let slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
+                "no active desktop session; log in first".to_owned(),
+            )),
+            SessionSlot::PendingTotp { .. } => Err(DesktopError::TotpRequired(
+                "complete TOTP verification before accessing editor sessions".to_owned(),
+            )),
+            SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
+                "desktop session is locked; re-authenticate to continue".to_owned(),
+            )),
+            SessionSlot::Authenticated { session_id, .. } => Ok(*session_id),
+        }
+    }
+
+    /// Verifies that `expected_session_id` still matches the active authenticated
+    /// session (and optionally that `document_session_id` remains open with
+    /// [`veil_cli::CapabilityAccessMode::Editable`]), preserving canonical lock
+    /// order (`session` -> `active_documents`).
+    pub fn verify_authenticated_session_continuity(
+        &self,
+        expected_session_id: Uuid,
+        document_session_id: Option<Uuid>,
+    ) -> Result<(), DesktopError> {
+        let slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "no active desktop session; log in first".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "complete TOTP verification before accessing editor sessions".to_owned(),
+                ));
+            }
+            SessionSlot::Locked { .. } => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session is locked; re-authenticate to continue".to_owned(),
+                ));
+            }
+            SessionSlot::Authenticated { session_id, .. } if *session_id != expected_session_id => {
+                return Err(DesktopError::SessionLocked(
+                    "active session changed; editor session continuity invalidated".to_owned(),
+                ));
+            }
+            SessionSlot::Authenticated { .. } => {}
+        }
+
+        if let Some(doc_id) = document_session_id {
+            let docs = lock_unpoisoned(&self.active_documents);
+            let Some(doc) = docs.get(&doc_id) else {
+                return Err(DesktopError::DocumentSessionNotFound(doc_id));
+            };
+            if doc.summary.access_mode != veil_cli::CapabilityAccessMode::Editable {
+                return Err(DesktopError::CapabilityDenied(
+                    "document session is view-only; editable capability required".to_owned(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Grants scoped, read-only Rust-side access to the decrypted plaintext bytes of
+    /// an active [`veil_cli::CapabilityAccessMode::Editable`] document session after
+    /// verifying authentication and optional `expected_session_id` continuity under
+    /// canonical lock order (`session` -> `active_documents`).
+    ///
+    /// Returns the document summary, authenticated `session_id`, per-document
+    /// [`PurgeRegistry`], and closure result while releasing all [`DesktopAppState`]
+    /// locks before returning to the caller.
+    #[allow(clippy::used_underscore_binding)]
+    pub fn with_editable_document_plaintext<R, F>(
+        &self,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        f: F,
+    ) -> Result<(OpenDocumentSessionDto, Uuid, PurgeRegistry, R), DesktopError>
+    where
+        F: FnOnce(&OpenDocumentSessionDto, &[u8]) -> Result<R, DesktopError>,
+    {
+        let slot = lock_unpoisoned(&self.session);
+        let active_session_id = match &*slot {
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "no active desktop session; log in first".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "complete TOTP verification before opening an editable document".to_owned(),
+                ));
+            }
+            SessionSlot::Locked { .. } => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session is locked; re-authenticate to continue".to_owned(),
+                ));
+            }
+            SessionSlot::Authenticated { session_id, .. } => {
+                if let Some(expected) = expected_session_id
+                    && *session_id != expected
+                {
+                    return Err(DesktopError::SessionLocked(
+                        "session changed or invalidated before opening editor session".to_owned(),
+                    ));
+                }
+                *session_id
+            }
+        };
+
+        let docs = lock_unpoisoned(&self.active_documents);
+        let Some(doc) = docs.get(&document_session_id) else {
+            return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        };
+
+        if doc.summary.access_mode != veil_cli::CapabilityAccessMode::Editable {
+            return Err(DesktopError::CapabilityDenied(
+                "document session is view-only; editable capability required for embedded editor"
+                    .to_owned(),
+            ));
+        }
+
+        let summary = doc.summary.clone();
+        let doc_registry = doc.doc_registry.clone();
+        let result = doc._plaintext_handle.with_lock(|pt| {
+            let slice = pt.try_as_slice().map_err(DesktopError::from)?;
+            f(&summary, slice)
+        })?;
+
+        Ok((summary, active_session_id, doc_registry, result))
+    }
+
+    // -----------------------------------------------------------------------
     // Internal Helpers
     // -----------------------------------------------------------------------
 
@@ -1592,6 +1714,38 @@ impl DesktopAppState {
             *lock_unpoisoned(&self.session),
             SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
         )
+    }
+
+    /// Atomically clears any prior session/documents and triggers session purge hooks
+    /// (stopping prior-user subsystems such as the embedded editor backend) BEFORE
+    /// registering the replacement `local_session` handle in `session_registry`.
+    fn commit_login_session_slot(
+        &self,
+        local_session: LocalSession,
+        build_slot: impl FnOnce(SharedSecretHandle<LocalSession>) -> SessionSlot,
+    ) {
+        let (had_prior_session, prior_docs) = {
+            let mut slot = lock_unpoisoned(&self.session);
+            let had_prior = !matches!(*slot, SessionSlot::Unauthenticated);
+            slot.purge_handle_if_present();
+            *slot = SessionSlot::Unauthenticated;
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            (had_prior, drain_active_documents_locked(&mut docs))
+        };
+        let _ = purge_drained_documents(prior_docs);
+        if had_prior_session {
+            let _ = self.session_registry.on_file_close();
+        }
+
+        let handle = self.session_registry.register_secret(local_session);
+        let racing_docs = {
+            let mut slot = lock_unpoisoned(&self.session);
+            slot.purge_handle_if_present();
+            *slot = build_slot(handle);
+            let mut docs = lock_unpoisoned(&self.active_documents);
+            drain_active_documents_locked(&mut docs)
+        };
+        let _ = purge_drained_documents(racing_docs);
     }
 
     /// Discovers a non-secret `active_device_id` hint for `user_id` without ever

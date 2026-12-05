@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod editor_runtime;
 pub mod error;
 pub mod ipc;
 pub mod security;
@@ -31,6 +32,16 @@ use std::sync::Arc;
 use tauri::webview::NewWindowResponse;
 use tauri::{Emitter as _, RunEvent, WebviewWindowBuilder, WindowEvent};
 
+pub use crate::editor_runtime::{
+    DocxDocument, EditableDocumentContent, EditableDocumentFormat, EditorApplyEditRequest,
+    EditorBackendStatus, EditorBindConfig, EditorBindEndpoint, EditorBufferDto,
+    EditorCloseSessionRequest, EditorCloseSessionResponseDto, EditorEditOperation,
+    EditorGetBufferRequest, EditorHealthDto, EditorOpenSessionRequest, EditorRuntimeBackend,
+    EditorRuntimeConfig, EditorRuntimeHealth, EditorRuntimeManager, EditorTeardownSummary,
+    LocalHeadlessEditorBackend, LocalHeadlessEditorConfig, PptxDocument, PptxSlide,
+    SimulatedBackendMetrics, SimulatedEditorBackend, XlsxDocument, XlsxSheet, parse_document_bytes,
+    serialize_document_content,
+};
 pub use crate::error::{DesktopError, IpcErrorDto};
 pub use crate::ipc::{
     AppStatusDto, CloseDocumentSessionRequest, CloseDocumentSessionResponseDto,
@@ -58,11 +69,14 @@ pub use crate::watermark::{
     WatermarkSpecDto, WatermarkState,
 };
 
-/// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, typed IPC handlers,
-/// top-level navigation + popup lockdown, and window-close zeroization hooks.
+/// Builds the hardened Tauri v2 [`tauri::App`] wired to `state`, the managed
+/// [`EditorRuntimeManager`], typed IPC handlers, top-level navigation + popup
+/// lockdown, and window-close zeroization hooks.
 pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError> {
     validate_embedded_security_configs()?;
 
+    let editor_manager = Arc::new(EditorRuntimeManager::new_default()?);
+    let _editor_purge_hook_id = editor_manager.attach_to_desktop_state(&state);
     let window_state = Arc::clone(&state);
     let viewer_state = Arc::new(ViewerState::new());
     let _viewer_purge_hook = attach_viewer_purge_hook(&state, &viewer_state);
@@ -77,6 +91,7 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
     tauri::Builder::default()
         .plugin(nav_guard_plugin)
         .manage(state)
+        .manage(editor_manager)
         .manage(viewer_state)
         .manage(watermark_state)
         .setup(|app| {
@@ -113,6 +128,12 @@ pub fn build_app(state: Arc<DesktopAppState>) -> Result<tauri::App, DesktopError
             ipc::list_workspace_entries,
             ipc::open_document_session,
             ipc::close_document_session,
+            // Editor runtime (#36)
+            editor_runtime::editor_open_session,
+            editor_runtime::editor_health,
+            editor_runtime::editor_get_buffer,
+            editor_runtime::editor_apply_edit,
+            editor_runtime::editor_close_session,
             // View-only renderer (#40/#41)
             viewer::open_view_only_descriptor,
             viewer::fetch_view_only_payload,
