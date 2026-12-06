@@ -613,26 +613,52 @@ pub(crate) fn claim_private_ipc_stdout() -> LokResult<File> {
             // SAFETY: `_open_osfhandle` failed, so ownership of `nul_raw` was not
             // transferred; reclaim it so the Win32 handle is closed cleanly.
             let _reclaimed = unsafe { File::from_raw_handle(nul_raw) };
-            return Err(LokError::Io(std::io::Error::last_os_error()));
+            let err = std::io::Error::last_os_error();
+            let err = if err.raw_os_error() == Some(0) {
+                std::io::Error::other("Windows CRT _open_osfhandle(NUL) failed")
+            } else {
+                err
+            };
+            return Err(LokError::Io(err));
         }
 
-        // SAFETY: `nul_fd` is a valid CRT descriptor for `NUL` and `1` is CRT stdout;
-        // `_dup2` redirects CRT FD 1 to `NUL` and closes FD 1's old pipe handle so
-        // `sofficeapp.dll` C/C++ stdout cannot corrupt `"VSPC"` binary IPC frames.
-        let dup2_rc = unsafe { _dup2(nul_fd, 1) };
-        // SAFETY: `nul_fd` is a temporary CRT descriptor that must always be closed
-        // after `_dup2` (closing its handle while CRT FD 1 retains its own duplicate).
-        let _ = unsafe { _close(nul_fd) };
-        if dup2_rc != 0 {
-            return Err(LokError::Io(std::io::Error::last_os_error()));
+        // Only duplicate & close when `_open_osfhandle` did not itself allocate
+        // CRT FD 1 (e.g. if FD 1 was previously closed); if `nul_fd == 1`, CRT
+        // FD 1 already owns the `NUL` handle and closing it would invalidate FD 1.
+        if nul_fd != 1 {
+            // SAFETY: `nul_fd` is a valid CRT descriptor for `NUL` and `1` is CRT stdout;
+            // `_dup2` redirects CRT FD 1 to `NUL` and closes FD 1's old pipe handle so
+            // `sofficeapp.dll` C/C++ stdout cannot corrupt `"VSPC"` binary IPC frames.
+            let dup2_rc = unsafe { _dup2(nul_fd, 1) };
+            // Capture any OS error BEFORE `_close(nul_fd)` can clobber errno/GetLastError.
+            let dup2_err = (dup2_rc != 0).then(|| {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(0) {
+                    std::io::Error::other("Windows CRT _dup2(nul_fd, 1) failed")
+                } else {
+                    err
+                }
+            });
+            // SAFETY: `nul_fd` is a temporary CRT descriptor (`!= 1`) that must always be
+            // closed after `_dup2` (closing its handle while CRT FD 1 retains its duplicate).
+            let _ = unsafe { _close(nul_fd) };
+            if let Some(err) = dup2_err {
+                return Err(LokError::Io(err));
+            }
         }
 
-        // SAFETY: CRT FD 1 is open to `NUL` after `_dup2(nul_fd, 1)` succeeded;
-        // `_get_osfhandle(1)` borrows the live Win32 handle owned by CRT FD 1.
+        // SAFETY: CRT FD 1 is open to `NUL`; `_get_osfhandle(1)` borrows the live
+        // Win32 handle owned by CRT FD 1.
         let fd1_osf = unsafe { _get_osfhandle(1) };
         let fd1_handle: HANDLE = fd1_osf as HANDLE;
         if fd1_handle.is_null() || fd1_handle == INVALID_HANDLE_VALUE {
-            return Err(LokError::Io(std::io::Error::last_os_error()));
+            let err = std::io::Error::last_os_error();
+            let err = if err.raw_os_error() == Some(0) {
+                std::io::Error::other("Windows CRT _get_osfhandle(1) failed")
+            } else {
+                err
+            };
+            return Err(LokError::Io(err));
         }
         // SAFETY: `fd1_handle` is the live `NUL` Win32 handle owned by CRT FD 1 for
         // process lifetime; updating `STD_OUTPUT_HANDLE` keeps Win32 and CRT stdout
@@ -737,7 +763,10 @@ fn verify_linux_single_threaded() -> LokResult<()> {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn verify_macos_single_threaded() -> LokResult<()> {
+    // `libc::mach_task_self` is marked deprecated in `libc` 0.2 in favor of `mach2`,
+    // which we intentionally avoid adding as a new dependency for this single call.
     // SAFETY: `mach_task_self()` returns the calling process's Mach task send right.
+    #[allow(deprecated)]
     let task = unsafe { libc::mach_task_self() };
     let mut thread_list: libc::thread_act_array_t = ptr::null_mut();
     let mut thread_count: libc::mach_msg_type_number_t = 0;

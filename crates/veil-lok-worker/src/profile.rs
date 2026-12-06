@@ -586,13 +586,21 @@ fn resolve_safe_linux_shm_mount(
 
     let target_meta = fs::symlink_metadata(&lexical_target).ok()?;
     let uid = target_meta.uid();
-    let sticky = (target_meta.mode() & 0o1000) != 0;
     let euid = crate::ffi::current_effective_uid();
-    if uid != 0 && uid != euid && !sticky {
+    if !is_safe_linux_shm_target_owner_and_mode(uid, euid, target_meta.mode()) {
         return None;
     }
 
     Some(lexical_target)
+}
+
+#[cfg(target_os = "linux")]
+const fn is_safe_linux_shm_target_owner_and_mode(uid: u32, euid: u32, mode: u32) -> bool {
+    if uid != 0 && uid != euid {
+        return false;
+    }
+    let sticky = (mode & 0o1000) != 0;
+    (mode & 0o002) == 0 || sticky
 }
 
 #[cfg(target_os = "linux")]
@@ -865,6 +873,11 @@ const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
 const WIN_FILE_READ_WRITE_ATTRIBUTES: u32 = 0x0080 | 0x0100;
 
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT`: set on symlinks, NTFS junctions, and
+/// mount points; checked on the opened handle before mutating attributes or data.
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
 fn zero_overwrite_file(path: &Path) -> std::io::Result<()> {
     static ZERO_CHUNK: [u8; ZERO_OVERWRITE_CHUNK_BYTES] = [0u8; ZERO_OVERWRITE_CHUNK_BYTES];
     let mut opts = OpenOptions::new();
@@ -872,7 +885,7 @@ fn zero_overwrite_file(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -882,7 +895,14 @@ fn zero_overwrite_file(path: &Path) -> std::io::Result<()> {
     let mut file = opts.open(path)?;
     let meta = file.metadata()?;
     let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_file() {
+    #[cfg(windows)]
+    let is_reparse_point = {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let is_reparse_point = false;
+    if ft.is_symlink() || is_reparse_point || !ft.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "refusing to zero-overwrite non-regular file",
@@ -909,7 +929,7 @@ fn make_owner_writable(path: &Path, is_dir: bool) {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
         let mut flags = WIN_FILE_FLAG_OPEN_REPARSE_POINT;
         if is_dir {
@@ -921,6 +941,7 @@ fn make_owner_writable(path: &Path, is_dir: bool) {
         if let Ok(file) = opts.open(path)
             && let Ok(meta) = file.metadata()
             && !meta.file_type().is_symlink()
+            && (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) == 0
         {
             let mut perms = meta.permissions();
             if perms.readonly() {
@@ -1259,5 +1280,31 @@ mod tests {
         );
         assert!(matches!(chained_res, Err(LokError::InvalidPath(_))));
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shm_target_owner_and_mode_enforces_owner_and_sticky_bit() {
+        let euid = 1000;
+        let other_uid = 2000;
+
+        // Root-owned + sticky (standard `/run/shm` 0o1777) -> PASS
+        assert!(is_safe_linux_shm_target_owner_and_mode(0, euid, 0o1777));
+        // Root-owned + world-writable WITHOUT sticky (0o777) -> REJECT
+        assert!(!is_safe_linux_shm_target_owner_and_mode(0, euid, 0o777));
+        // Unrelated user + sticky (0o1777) -> REJECT
+        assert!(!is_safe_linux_shm_target_owner_and_mode(
+            other_uid, euid, 0o1777
+        ));
+        // Unrelated user + owner-only (0o700) -> REJECT
+        assert!(!is_safe_linux_shm_target_owner_and_mode(
+            other_uid, euid, 0o700
+        ));
+        // Current user + owner-only (0o700) -> PASS
+        assert!(is_safe_linux_shm_target_owner_and_mode(euid, euid, 0o700));
+        // Current user + sticky (0o1777) -> PASS
+        assert!(is_safe_linux_shm_target_owner_and_mode(euid, euid, 0o1777));
+        // Current user + world-writable WITHOUT sticky (0o777) -> REJECT
+        assert!(!is_safe_linux_shm_target_owner_and_mode(euid, euid, 0o777));
     }
 }

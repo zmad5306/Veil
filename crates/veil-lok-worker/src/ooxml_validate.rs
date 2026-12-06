@@ -293,17 +293,29 @@ pub fn validate_ooxml_archive(format: LokDocumentFormat, bytes: &[u8]) -> LokRes
     // content type in `[Content_Types].xml`, targeted by an XML relationship in
     // `*.rels`, or targeted internally by `*.rels` with XML/DTD content.
     for entry in unchecked_entries {
-        let name_lower = entry.name.to_ascii_lowercase();
-        let ext_lower = part_extension_lower(entry.name);
-        let must_be_xml = xml_content_type_parts.contains(&name_lower)
+        let Some(name_key) = normalize_zip_entry_match_key(entry.name) else {
+            continue;
+        };
+        let ext_lower = part_extension_lower(&name_key);
+        let must_be_xml = xml_content_type_parts.contains(&name_key)
             || ext_lower
                 .as_deref()
                 .is_some_and(|ext| xml_default_extensions.contains(ext))
-            || rels_xml_targets.contains(&name_lower);
-        let is_rels_referenced = rels_internal_targets.contains(&name_lower);
+            || rels_xml_targets.contains(&name_key);
+        let is_rels_referenced = rels_internal_targets.contains(&name_key);
 
         if !must_be_xml && !is_rels_referenced {
             continue;
+        }
+
+        if !must_be_xml {
+            // Sniff only the leading 512 bytes before deciding whether to buffer
+            // and run full XML validation, avoiding unnecessary buffering or false
+            // rejection of large binary media parts (> MAX_VALIDATED_XML_BYTES).
+            let prefix = sniff_entry_prefix(entry.method, entry.compressed_slice)?;
+            if !looks_like_xml_or_dtd(prefix.as_slice()) {
+                continue;
+            }
         }
 
         let captured = verify_entry_payload(
@@ -320,9 +332,7 @@ pub fn validate_ooxml_archive(format: LokDocumentFormat, bytes: &[u8]) -> LokRes
                 entry.name
             ))
         })?;
-        if must_be_xml || looks_like_xml_or_dtd(payload.as_slice()) {
-            validate_xml_well_formed(entry.name, payload.as_slice())?;
-        }
+        validate_xml_well_formed(entry.name, payload.as_slice())?;
         drop(payload);
     }
 
@@ -790,8 +800,8 @@ fn collect_xml_content_types(
                     let part_name = xml_attr_string(&e, b"PartName")?;
                     let content_type = xml_attr_string(&e, b"ContentType")?;
                     if let (Some(part), Some(ct)) = (part_name, content_type)
+                        && let Some(norm) = normalize_opc_part_path(&part)?
                         && is_xml_content_type(&ct)
-                        && let Some(norm) = normalize_opc_part_path(&part)
                     {
                         xml_parts.insert(norm);
                     }
@@ -845,7 +855,7 @@ fn collect_rels_internal_targets(
                     let target = xml_attr_string(&e, b"Target")?;
                     let rel_type = xml_attr_string(&e, b"Type")?;
                     if let Some(target_raw) = target
-                        && let Some(resolved) = resolve_opc_rel_target(&base_dir, &target_raw)
+                        && let Some(resolved) = resolve_opc_rel_target(&base_dir, &target_raw)?
                     {
                         if rel_type.as_deref().is_some_and(is_xml_relationship_type) {
                             xml_targets.insert(resolved.clone());
@@ -978,28 +988,38 @@ fn rels_source_directory(rels_part_name: &str) -> String {
     }
 }
 
-fn resolve_opc_rel_target(base_dir: &str, raw_target: &str) -> Option<String> {
-    let stripped = raw_target
-        .trim()
-        .split(['#', '?'])
-        .next()
-        .unwrap_or("")
-        .replace('\\', "/");
+/// Leading bytes sniffed from `.rels`-referenced non-XML entries in Pass 2
+/// before deciding whether to buffer and full-validate as XML.
+const XML_SNIFF_PREFIX_BYTES: usize = 512;
+
+fn resolve_opc_rel_target(base_dir: &str, raw_target: &str) -> LokResult<Option<String>> {
+    let stripped = raw_target.trim().split(['#', '?']).next().unwrap_or("");
     if stripped.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let combined = if let Some(abs) = stripped.strip_prefix('/') {
+    let decoded = percent_decode_opc_uri(stripped)?;
+    let normalized_sep = decoded.replace('\\', "/");
+    let combined = if let Some(abs) = normalized_sep.strip_prefix('/') {
         abs.to_owned()
     } else if base_dir.is_empty() {
-        stripped
+        normalized_sep
     } else {
-        format!("{base_dir}/{stripped}")
+        format!("{base_dir}/{normalized_sep}")
     };
-    normalize_opc_part_path(&combined)
+    Ok(normalize_opc_segments(&combined))
 }
 
-fn normalize_opc_part_path(raw: &str) -> Option<String> {
-    let normalized = raw.trim().replace('\\', "/");
+fn normalize_opc_part_path(raw: &str) -> LokResult<Option<String>> {
+    let decoded = percent_decode_opc_uri(raw.trim())?;
+    let normalized = decoded.replace('\\', "/");
+    Ok(normalize_opc_segments(&normalized))
+}
+
+fn normalize_zip_entry_match_key(name: &str) -> Option<String> {
+    normalize_opc_segments(name)
+}
+
+fn normalize_opc_segments(normalized: &str) -> Option<String> {
     let mut stack: Vec<&str> = Vec::new();
     for seg in normalized.split('/') {
         match seg {
@@ -1014,6 +1034,75 @@ fn normalize_opc_part_path(raw: &str) -> Option<String> {
         None
     } else {
         Some(stack.join("/").to_ascii_lowercase())
+    }
+}
+
+fn percent_decode_opc_uri(raw: &str) -> LokResult<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(LokError::InvalidArgument(
+                    "truncated percent-escape in OPC URI".to_owned(),
+                ));
+            }
+            let Some(hi) = decode_ascii_hex_nibble(bytes[i + 1]) else {
+                return Err(LokError::InvalidArgument(
+                    "invalid hex digit in OPC URI percent-escape".to_owned(),
+                ));
+            };
+            let Some(lo) = decode_ascii_hex_nibble(bytes[i + 2]) else {
+                return Err(LokError::InvalidArgument(
+                    "invalid hex digit in OPC URI percent-escape".to_owned(),
+                ));
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 || decoded < 0x20 || decoded == 0x7F {
+                return Err(LokError::InvalidArgument(
+                    "forbidden NUL or control character in OPC URI percent-escape".to_owned(),
+                ));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        LokError::InvalidArgument("OPC URI percent-decoding produced invalid UTF-8".to_owned())
+    })
+}
+
+const fn decode_ascii_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn sniff_entry_prefix(method: u16, compressed_slice: &[u8]) -> LokResult<Zeroizing<Vec<u8>>> {
+    match method {
+        ZIP_METHOD_STORED => {
+            let len = compressed_slice.len().min(XML_SNIFF_PREFIX_BYTES);
+            Ok(Zeroizing::new(compressed_slice[..len].to_vec()))
+        }
+        ZIP_METHOD_DEFLATE => {
+            let mut decoder =
+                DeflateDecoder::new(compressed_slice).take(XML_SNIFF_PREFIX_BYTES as u64);
+            let mut prefix = Zeroizing::new(Vec::with_capacity(XML_SNIFF_PREFIX_BYTES));
+            decoder.read_to_end(&mut prefix).map_err(|err| {
+                LokError::InvalidArgument(format!("corrupt Deflate stream in ZIP entry: {err}"))
+            })?;
+            Ok(prefix)
+        }
+        other => Err(LokError::InvalidArgument(format!(
+            "unsupported ZIP compression method {other}"
+        ))),
     }
 }
 
@@ -1724,6 +1813,109 @@ mod tests {
             false,
         )?;
         validate_ooxml_archive(LokDocumentFormat::Docx, &archive_valid_png)?;
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_percent_encoded_opc_targets_dot_slash_entries_and_sniffs_binary_prefix_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let valid_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let valid_root = br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+        let xxe_payload =
+            br#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>"#;
+        let ct_binary = br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="dat" ContentType="application/octet-stream"/><Default Extension="bin" ContentType="application/octet-stream"/></Types>"#;
+
+        // 1. Percent-encoded `.rels` target (`sub%2Fhidden%2Edat`) targeting a `./`-prefixed
+        //    ZIP entry (`./word/sub/hidden.dat`) with XXE MUST fail closed.
+        let doc_rels_encoded = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://example.com/custom" Target="sub%2Fhidden%2Edat"/></Relationships>"#;
+        let archive_encoded_rels = build_zip(
+            &[
+                ("[Content_Types].xml", ct_binary),
+                ("_rels/.rels", valid_rels),
+                ("word/document.xml", valid_root),
+                ("word/_rels/document.xml.rels", doc_rels_encoded),
+                ("./word/sub/hidden.dat", xxe_payload),
+            ],
+            ZIP_METHOD_DEFLATE,
+            false,
+        )?;
+        assert!(
+            matches!(
+                validate_ooxml_archive(LokDocumentFormat::Docx, &archive_encoded_rels),
+                Err(LokError::InvalidArgument(_))
+            ),
+            "percent-encoded .rels target matching ./ ZIP entry with XXE must be rejected"
+        );
+
+        // 2. Percent-encoded `[Content_Types].xml` Override PartName (`%2Fword%2Foverride%2Edat`)
+        //    matching `./word/override.dat` with XXE MUST fail closed.
+        let ct_encoded = br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="%2Fword%2Foverride%2Edat" ContentType="application/xml"/></Types>"#;
+        let archive_encoded_ct = build_zip(
+            &[
+                ("[Content_Types].xml", ct_encoded),
+                ("_rels/.rels", valid_rels),
+                ("word/document.xml", valid_root),
+                ("./word/override.dat", xxe_payload),
+            ],
+            ZIP_METHOD_DEFLATE,
+            false,
+        )?;
+        assert!(
+            matches!(
+                validate_ooxml_archive(LokDocumentFormat::Docx, &archive_encoded_ct),
+                Err(LokError::InvalidArgument(_))
+            ),
+            "percent-encoded [Content_Types].xml PartName with XXE must be rejected"
+        );
+
+        // 3. Invalid or NUL percent-escapes in `.rels` Target MUST fail closed.
+        for bad_target in ["bad%00.dat", "bad%ZZ.dat", "truncated%2"] {
+            let bad_rels = format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{bad_target}"/></Relationships>"#
+            );
+            let archive_bad = build_zip(
+                &[
+                    ("[Content_Types].xml", ct_binary),
+                    ("_rels/.rels", valid_rels),
+                    ("word/document.xml", valid_root),
+                    ("word/_rels/document.xml.rels", bad_rels.as_bytes()),
+                ],
+                ZIP_METHOD_DEFLATE,
+                false,
+            )?;
+            assert!(
+                matches!(
+                    validate_ooxml_archive(LokDocumentFormat::Docx, &archive_bad),
+                    Err(LokError::InvalidArgument(_))
+                ),
+                "invalid OPC percent-escape `{bad_target}` must be rejected"
+            );
+        }
+
+        // 4. Non-XML binary `.rels` target (with `./` entry) passes via prefix-only sniff,
+        //    and `sniff_entry_prefix` caps output strictly to `XML_SNIFF_PREFIX_BYTES` (512).
+        let doc_rels_bin = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media%2Fblob%2Ebin"/></Relationships>"#;
+        let mut binary_blob = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        binary_blob.extend(std::iter::repeat_n(0xABu8, 8192));
+        let archive_bin = build_zip(
+            &[
+                ("[Content_Types].xml", ct_binary),
+                ("_rels/.rels", valid_rels),
+                ("word/document.xml", valid_root),
+                ("word/_rels/document.xml.rels", doc_rels_bin),
+                ("./word/media/blob.bin", &binary_blob),
+            ],
+            ZIP_METHOD_DEFLATE,
+            false,
+        )?;
+        validate_ooxml_archive(LokDocumentFormat::Docx, &archive_bin)?;
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&binary_blob)?;
+        let deflated = encoder.finish()?;
+        let sniffed = sniff_entry_prefix(ZIP_METHOD_DEFLATE, &deflated)?;
+        assert_eq!(sniffed.len(), XML_SNIFF_PREFIX_BYTES);
+        assert!(!looks_like_xml_or_dtd(sniffed.as_slice()));
         Ok(())
     }
 }
