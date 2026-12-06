@@ -378,7 +378,7 @@ pub(crate) fn reserialize_document_content_preserving_package(
             archive.serialize()
         }
         EditableDocumentContent::Xlsx(wb) => {
-            patch_xlsx_package(&mut archive, wb)?;
+            patch_xlsx_package(&mut archive, wb, max_total_bytes)?;
             archive.serialize()
         }
         EditableDocumentContent::Pptx(deck) => {
@@ -1317,7 +1317,9 @@ fn patch_xlsx_worksheet_xml(
     orig_xml: &str,
     new_rows: &[Vec<String>],
     shared_strings: &[String],
-) -> Zeroizing<String> {
+    total_expanded_bytes: &mut usize,
+    max_document_bytes: usize,
+) -> Result<Zeroizing<String>, DesktopError> {
     // Detect worksheet namespace prefix (`""` or `"x:"`) from `<sheetData>` or `<worksheet>`.
     let sd_qspan = find_non_overlapping_element_spans_by_local_name(orig_xml, "sheetData")
         .into_iter()
@@ -1379,8 +1381,13 @@ fn patch_xlsx_worksheet_xml(
             next_auto_col = col_idx.saturating_add(1);
 
             let cell_type = extract_xml_attr(c_open_tag, "t").unwrap_or("");
-            let parsed_val =
-                Zeroizing::new(extract_xlsx_cell_value(cell_type, c_body, shared_strings));
+            let parsed_val = Zeroizing::new(extract_xlsx_cell_value_bounded(
+                cell_type,
+                c_body,
+                shared_strings,
+                total_expanded_bytes,
+                max_document_bytes,
+            )?);
             // ECMA-376 ST_UnsignedInt: strictly parse `s` as `u32` so untrusted single-quoted
             // or malformed `s` attributes can never inject arbitrary XML attributes.
             let style_idx =
@@ -1491,7 +1498,7 @@ fn patch_xlsx_worksheet_xml(
         let _ = write!(&mut *rebuilt_sheet_data, "</{ws_prefix}sheetData>");
     }
 
-    if let Some(sd) = sd_qspan {
+    let patched = if let Some(sd) = sd_qspan {
         let mut out = Zeroizing::new(String::with_capacity(
             orig_xml.len() + rebuilt_sheet_data.len(),
         ));
@@ -1507,7 +1514,8 @@ fn patch_xlsx_worksheet_xml(
         Zeroizing::new(updated)
     } else {
         build_fresh_worksheet_xml(new_rows)
-    }
+    };
+    Ok(patched)
 }
 
 const OPC_RELATIONSHIPS_XMLNS: &str =
@@ -1773,6 +1781,7 @@ fn read_optional_utf8_archive_entry(
 fn patch_xlsx_package(
     archive: &mut ParsedZipArchive,
     wb: &XlsxDocument,
+    max_document_bytes: usize,
 ) -> Result<(), DesktopError> {
     let wb_xml_orig = Zeroizing::new(
         archive
@@ -1796,6 +1805,7 @@ fn patch_xlsx_package(
 
     let orig_sheets = resolve_xlsx_sheet_parts(&wb_xml_orig, archive);
     let preferred_method = archive.preferred_method();
+    let mut total_expanded_bytes = 0usize;
 
     for (idx, orig_part) in orig_sheets.iter().enumerate() {
         if let Some(sheet) = wb.sheets.get(idx) {
@@ -1811,7 +1821,13 @@ fn patch_xlsx_package(
                         ))
                     })?,
             );
-            let patched_ws = patch_xlsx_worksheet_xml(&orig_ws_xml, &sheet.rows, &shared_strings.0);
+            let patched_ws = patch_xlsx_worksheet_xml(
+                &orig_ws_xml,
+                &sheet.rows,
+                &shared_strings.0,
+                &mut total_expanded_bytes,
+                max_document_bytes,
+            )?;
             archive.set_or_insert(
                 orig_part.part_path.clone(),
                 preferred_method,
@@ -2565,31 +2581,6 @@ fn account_xlsx_expanded_bytes(
     }
     *total_expanded_bytes = next;
     Ok(())
-}
-
-fn extract_xlsx_cell_value(cell_type: &str, cell_body: &str, shared_strings: &[String]) -> String {
-    if cell_type == "inlineStr" {
-        let mut text = String::new();
-        for t in extract_element_blocks_by_local_name(cell_body, "t") {
-            let decoded = Zeroizing::new(unescape_xml(t));
-            text.push_str(&decoded);
-        }
-        text
-    } else if cell_type == "s" {
-        extract_element_blocks_by_local_name(cell_body, "v")
-            .into_iter()
-            .next()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .and_then(|idx| shared_strings.get(idx))
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        extract_element_blocks_by_local_name(cell_body, "v")
-            .into_iter()
-            .next()
-            .map(unescape_xml)
-            .unwrap_or_default()
-    }
 }
 
 fn extract_xlsx_cell_value_bounded(

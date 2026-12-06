@@ -2310,10 +2310,43 @@ impl DesktopAppState {
             }
         };
 
-        // Atomically verify exact session continuity (`session_id == expected_session_id`),
-        // strict access-token & capability-claim expiry, unconditional display-protection
-        // purge & failure epoch continuity, AND workspace-switch epoch/scope validity, then
-        // insert `active_doc` in canonical lock order (`session` -> `active_documents`).
+        self.commit_opened_document_session(
+            expected_session_id,
+            &core_ws_id,
+            initial_switch_epoch,
+            initial_display_purge_epoch,
+            initial_display_guard.as_ref(),
+            commit_display_guard.as_ref(),
+            active_doc,
+        )?;
+
+        tracing::info!(
+            document_session_id = %summary.document_session_id,
+            workspace_id = %summary.workspace_id,
+            resource_id = %summary.resource_id,
+            access_mode = %summary.access_mode,
+            "opened verified Rust-side in-memory document session"
+        );
+        Ok(summary)
+    }
+
+    /// Atomically verifies exact session continuity (`session_id == expected_session_id`),
+    /// strict access-token & capability-claim expiry, unconditional display-protection
+    /// purge & failure epoch continuity, and workspace-switch epoch/scope validity, then
+    /// inserts `active_doc` in canonical lock order (`session` -> `active_documents`),
+    /// deterministically purging rejected or expired buffers from RAM on any failure.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_opened_document_session(
+        &self,
+        expected_session_id: Uuid,
+        core_ws_id: &WorkspaceId,
+        initial_switch_epoch: u64,
+        initial_display_purge_epoch: u64,
+        initial_display_guard: Option<&(Arc<DisplayProtectionManager>, u64)>,
+        commit_display_guard: Option<&(Arc<DisplayProtectionManager>, u64)>,
+        active_doc: ActiveDocumentSession,
+    ) -> Result<(), DesktopError> {
+        let document_session_id = active_doc.summary.document_session_id;
         let commit_now = self.now();
         let mut expired_drained: Option<Vec<ActiveDocumentSession>> = None;
         let rejection: Option<(ActiveDocumentSession, DesktopError)> = {
@@ -2346,12 +2379,10 @@ impl DesktopAppState {
                         let display_purge_unchanged = docs_state.display_protection_purge_epoch
                             == initial_display_purge_epoch;
                         let initial_failure_epoch_unchanged = initial_display_guard
-                            .as_ref()
                             .is_none_or(|(mgr, initial_epoch)| {
                                 mgr.failure_epoch() == *initial_epoch
                             });
                         let commit_failure_epoch_unchanged = commit_display_guard
-                            .as_ref()
                             .is_none_or(|(mgr, commit_epoch)| {
                                 mgr.failure_epoch() == *commit_epoch
                             });
@@ -2403,15 +2434,7 @@ impl DesktopAppState {
             drop(rejected_doc);
             return Err(err);
         }
-
-        tracing::info!(
-            document_session_id = %summary.document_session_id,
-            workspace_id = %summary.workspace_id,
-            resource_id = %summary.resource_id,
-            access_mode = %summary.access_mode,
-            "opened verified Rust-side in-memory document session"
-        );
-        Ok(summary)
+        Ok(())
     }
 
     /// Closes a single open Rust-side document session and immediately calls
@@ -5776,6 +5799,170 @@ mod tests {
             assert!(matches!(err, DesktopError::CapabilityDenied(_)));
             assert_eq!(state.open_document_session_count(), 0);
             assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn open_document_session_commit_rejects_and_purges_on_mid_open_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base = DateTime::<Utc>::from_timestamp(1_760_000_000, 0).unwrap();
+        let ws_id = WorkspaceId::new("ws_unit_1").unwrap();
+
+        let make_candidate_doc = |claim_expires_at: DateTime<Utc>| -> (
+            ActiveDocumentSession,
+            SharedSecretHandle<ZeroizingPlaintext>,
+            Arc<AtomicUsize>,
+        ) {
+            let doc_id = Uuid::new_v4();
+            let doc_registry = PurgeRegistry::new();
+            let doc_purge_hits = Arc::new(AtomicUsize::new(0));
+            let doc_purge_ref = Arc::clone(&doc_purge_hits);
+            doc_registry.register_hook(move |_| {
+                doc_purge_ref.fetch_add(1, Ordering::SeqCst);
+            });
+            let meta = DocumentMetadata::new(
+                "mid_open.md".to_owned(),
+                "/Docs/mid_open.md".to_owned(),
+                "text/markdown".to_owned(),
+                1,
+                base,
+                base,
+            )
+            .unwrap();
+            let plaintext = ZeroizingPlaintext::with_policy(
+                b"NEWLY_DOWNLOADED_MID_OPEN_SECRET",
+                MemoryLockPolicy::BestEffort,
+            )
+            .unwrap();
+            let meta_handle = doc_registry.register_secret(meta);
+            let pt_handle = doc_registry.register_secret(plaintext);
+            let pt_probe = pt_handle.clone();
+            let summary = OpenDocumentSessionDto {
+                document_session_id: doc_id,
+                workspace_id: "ws_unit_1".to_owned(),
+                resource_id: "res_mid_open".to_owned(),
+                opaque_blob_id: "blob_mid_open".to_owned(),
+                key_version: 1,
+                cipher_suite: "aes-256-gcm".to_owned(),
+                claim_id: Uuid::new_v4(),
+                server_key_id: "kid_1".to_owned(),
+                access_mode: CapabilityAccessMode::Editable,
+                watermark_required: false,
+                watermark_label: None,
+                original_filename: "mid_open.md".to_owned(),
+                virtual_path: "/Docs/mid_open.md".to_owned(),
+                mime_hint: "text/markdown".to_owned(),
+                document_version: 1,
+                plaintext_bytes: 32,
+                plaintext_sha256: "33".repeat(32),
+                created_at: base,
+                modified_at: base,
+                opened_at: base,
+                claim_expires_at,
+            };
+            let candidate = ActiveDocumentSession {
+                summary,
+                blob_version: VersionToken::new("v1").unwrap(),
+                doc_registry,
+                _metadata_handle: meta_handle,
+                _plaintext_handle: pt_handle,
+            };
+            (candidate, pt_probe, doc_purge_hits)
+        };
+
+        // 1. Mid-open access token expiry: rejects insertion, locks session, purges BOTH
+        //    previously open documents AND the newly downloaded candidate document's plaintext.
+        {
+            let (_tmp, state, clock, sid, _existing_doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 300);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            let display_epoch =
+                lock_unpoisoned(&state.active_documents).display_protection_purge_epoch;
+            let (candidate, pt_probe, candidate_purge_hits) =
+                make_candidate_doc(base + chrono::Duration::seconds(300));
+
+            // Advance clock to exact access_expires_at while the open was in flight.
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+
+            let err = state
+                .commit_opened_document_session(
+                    sid,
+                    &ws_id,
+                    switch_epoch,
+                    display_epoch,
+                    None,
+                    None,
+                    candidate,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, DesktopError::SessionLocked(_)),
+                "mid-open access expiry must fail closed with SessionLocked, got: {err:?}"
+            );
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+            assert!(
+                candidate_purge_hits.load(Ordering::SeqCst) >= 1,
+                "newly downloaded document PurgeRegistry must fire on commit-time rejection"
+            );
+            pt_probe.with_lock(|pt| {
+                assert!(
+                    pt.try_as_slice().is_err(),
+                    "newly downloaded plaintext buffer must be zeroized/purged on mid-open expiry"
+                );
+            });
+        }
+
+        // 2. Mid-open capability claim expiry (while session remains valid): rejects insertion
+        //    with CapabilityDenied, purges the newly downloaded document, and leaves the active
+        //    session + existing non-expired document intact.
+        {
+            let (_tmp, state, clock, sid, _existing_doc_id, _sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 3600, 300);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            let display_epoch =
+                lock_unpoisoned(&state.active_documents).display_protection_purge_epoch;
+            let (candidate, pt_probe, candidate_purge_hits) =
+                make_candidate_doc(base + chrono::Duration::seconds(30));
+
+            // Advance clock to exact candidate claim_expires_at (before access_expires_at).
+            clock.store(base.timestamp() + 30, Ordering::SeqCst);
+
+            let err = state
+                .commit_opened_document_session(
+                    sid,
+                    &ws_id,
+                    switch_epoch,
+                    display_epoch,
+                    None,
+                    None,
+                    candidate,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, DesktopError::CapabilityDenied(_)),
+                "mid-open claim expiry must fail closed with CapabilityDenied, got: {err:?}"
+            );
+            assert_eq!(state.open_document_session_count(), 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 0);
+            assert!(state.is_authenticated_session_active(sid));
+            assert!(
+                candidate_purge_hits.load(Ordering::SeqCst) >= 1,
+                "expired candidate document PurgeRegistry must fire on commit-time rejection"
+            );
+            pt_probe.with_lock(|pt| {
+                assert!(
+                    pt.try_as_slice().is_err(),
+                    "expired candidate plaintext buffer must be zeroized/purged on rejection"
+                );
+            });
         }
     }
 }

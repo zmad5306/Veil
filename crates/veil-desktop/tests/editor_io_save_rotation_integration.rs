@@ -53,6 +53,8 @@ use chrono::Utc;
 use clap::Parser as _;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use totp_rs::{Algorithm, Secret, TOTP};
@@ -64,6 +66,8 @@ use veil_cli::{
 use veil_crypto::{
     HEADER_LEN, KdfParams, METADATA_MAGIC, NONCE_LEN, SEALED_BLOB_MAGIC, StreamHeader,
 };
+#[cfg(unix)]
+use veil_desktop::stream_through_anonymous_stdio_pipe_with_executor;
 use veil_desktop::{
     DesktopAppState, DesktopError, DesktopRuntimeConfig, DocxDocument, EditableDocumentContent,
     EditorApplyEditRequest, EditorEditOperation, EditorIoCloseRequest, EditorIoOpenRequest,
@@ -75,6 +79,8 @@ use veil_desktop::{
     report_watermark_fail_closed_inner, serialize_document_content,
     stream_through_anonymous_stdio_pipe,
 };
+#[cfg(unix)]
+use veil_sandbox::OsPipeSandboxExecutor;
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
     InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore, STEP_UP_HEADER,
@@ -788,10 +794,38 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
         &unique_doc_name,
     );
 
-    // 1e. Verify real OS anonymous stdio pipe (`Stdio::piped()`) strips ambient env vars (`env_clear()`),
-    // enforces all persistence hardening vars, and leaves explicit monitored temp/home/appdata dirs empty.
+    // 1e. Verify real OS anonymous stdio pipe (`Stdio::piped()`) under BOTH:
+    //   (i) native `SandboxPostureManager::from_env()` (Linux namespaces/seccomp, macOS Seatbelt)
+    //       using a single self-contained executable (`/bin/cat`, no child `exec` or `fork`), and
+    //   (ii) `OsPipeSandboxExecutor` with `/bin/sh -c` to verify `env_clear()`, persistence
+    //        hardening env vars, and zero writes in explicit monitored temp/home/appdata dirs.
     #[cfg(unix)]
     {
+        let cat_path = if Path::new("/bin/cat").exists() {
+            PathBuf::from("/bin/cat")
+        } else {
+            PathBuf::from("/usr/bin/cat")
+        };
+        if cat_path.exists() {
+            let sandboxed_pipe_out = stream_through_anonymous_stdio_pipe(
+                &cat_path,
+                &[],
+                &EditorPersistenceHardening::hardened(),
+                edited_sentinel,
+                4096,
+            )
+            .await
+            .unwrap();
+            assert_eq!(sandboxed_pipe_out.as_slice(), edited_sentinel);
+            assert_zero_plaintext_fragments_on_disk(&all_scan_dirs, &sentinels);
+            assert_no_new_temp_dir_leaks(
+                &real_sys_temp,
+                &sys_temp_before,
+                &sentinels[..3],
+                &unique_doc_name,
+            );
+        }
+
         let sh_path = if Path::new("/bin/sh").exists() {
             PathBuf::from("/bin/sh")
         } else {
@@ -802,7 +836,7 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
             let monitored_home = tempfile::tempdir().unwrap();
             let monitored_appdata = tempfile::tempdir().unwrap();
             let probe_script = "test -z \"$TMPDIR\" && test -z \"$HOME\" && test -z \"$XDG_CONFIG_HOME\" && test -z \"$XDG_CACHE_HOME\" && test \"$VEIL_EDITOR_DISK_PERSISTENCE\" = \"0\" && test \"$SAL_DISABLE_RECOVERY\" = \"1\" && test \"$SAL_ENABLE_FILE_LOCKING\" = \"0\" && exec cat";
-            let pipe_out = stream_through_anonymous_stdio_pipe(
+            let pipe_out = stream_through_anonymous_stdio_pipe_with_executor(
                 &sh_path,
                 &[
                     "-c".to_owned(),
@@ -815,6 +849,8 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
                 &EditorPersistenceHardening::hardened(),
                 edited_sentinel,
                 4096,
+                Duration::from_secs(15),
+                Arc::new(OsPipeSandboxExecutor::new().with_io_timeout(Duration::from_secs(15))),
             )
             .await
             .unwrap();

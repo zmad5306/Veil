@@ -2340,7 +2340,11 @@ async function closeOrphanedLokOnFailure(
   }
   destroyWatermarkForDocument(docId);
   lokController.purgeLocalOnly("open_ui_failed");
-  await refreshSnapshot();
+  try {
+    await refreshSnapshot();
+  } catch {
+    // Preserve original open error if snapshot refresh also fails during cleanup.
+  }
 }
 
 async function openOfficeDocumentInLok(
