@@ -415,8 +415,6 @@ fn spawn_os_child_and_channel(
         unix_kill_process_group(pid);
         let _ = child.kill();
         let _ = child.wait();
-        #[cfg(unix)]
-        unix_kill_process_group(pid);
         return Err(SandboxError::SpawnFailed(
             "child stdin pipe unavailable".to_owned(),
         ));
@@ -426,8 +424,6 @@ fn spawn_os_child_and_channel(
         unix_kill_process_group(pid);
         let _ = child.kill();
         let _ = child.wait();
-        #[cfg(unix)]
-        unix_kill_process_group(pid);
         return Err(SandboxError::SpawnFailed(
             "child stdout pipe unavailable".to_owned(),
         ));
@@ -440,8 +436,6 @@ fn spawn_os_child_and_channel(
             unix_kill_process_group(pid);
             let _ = child.kill();
             let _ = child.wait();
-            #[cfg(unix)]
-            unix_kill_process_group(pid);
             return Err(err);
         }
     };
@@ -522,13 +516,34 @@ impl SandboxProcess for OsPipeProcess {
         if guard.exit_status.is_some() {
             return Ok(false);
         }
+        #[cfg(unix)]
+        let pid = guard.pid;
+        if guard.child.is_none() {
+            return Ok(false);
+        }
+
+        #[cfg(unix)]
+        {
+            // Peek child exit state with `WNOHANG | WNOWAIT` so the zombie leader
+            // PID remains pinned in the kernel process table while we signal its
+            // process group, eliminating any post-reap `killpg` PID-reuse window.
+            let exited_unreaped = unix_child_exited_without_reaping(pid).map_err(|err| {
+                SandboxError::ProcessTerminationFailed(format!(
+                    "waitid(WNOWAIT) failed for pid {}: {err}",
+                    self.pid
+                ))
+            })?;
+            if !exited_unreaped {
+                return Ok(true);
+            }
+            unix_kill_process_group(pid);
+        }
+
         let Some(child) = guard.child.as_mut() else {
             return Ok(false);
         };
         match child.try_wait() {
             Ok(Some(status)) => {
-                #[cfg(unix)]
-                unix_kill_process_group(guard.pid);
                 guard.exit_status = Some(SandboxExitStatus::from_os_status(status, false));
                 guard.child = None;
                 #[cfg(windows)]
@@ -600,9 +615,26 @@ fn reap_os_child_locked(
         return Ok(status);
     };
 
-    if let Ok(Some(exited)) = child.try_wait() {
-        #[cfg(unix)]
+    // Check if the child has already exited without introducing a post-reap
+    // `killpg` PID-reuse race on Unix: peek with `WNOWAIT`, kill any lingering
+    // process-group descendants while the zombie leader PID is still pinned,
+    // and only THEN reap the leader with `wait()`.
+    #[cfg(unix)]
+    if unix_child_exited_without_reaping(state.pid).unwrap_or(false) {
         unix_kill_process_group(state.pid);
+        let exited = child.wait().map_err(|err| {
+            SandboxError::ProcessTerminationFailed(format!(
+                "wait failed for exited pid {}: {err}",
+                state.pid
+            ))
+        })?;
+        let status = SandboxExitStatus::from_os_status(exited, false);
+        state.exit_status = Some(status);
+        return Ok(status);
+    }
+
+    #[cfg(not(unix))]
+    if let Ok(Some(exited)) = child.try_wait() {
         #[cfg(windows)]
         if let Some(job) = state.job_object.as_ref() {
             job.terminate();
@@ -616,6 +648,8 @@ fn reap_os_child_locked(
 
     let mut forced = false;
     if force_kill {
+        // Signal the entire process group / Windows job BEFORE reaping the
+        // child leader PID so the PID cannot be recycled between reap and killpg.
         #[cfg(unix)]
         let tree_signaled = unix_kill_process_group(state.pid);
         #[cfg(windows)]
@@ -631,8 +665,6 @@ fn reap_os_child_locked(
             }
             Err(err) => {
                 if let Ok(Some(exited)) = child.try_wait() {
-                    #[cfg(unix)]
-                    let _ = unix_kill_process_group(state.pid);
                     #[cfg(windows)]
                     drop(state.job_object.take());
                     let status = SandboxExitStatus::from_os_status(exited, tree_signaled);
@@ -642,14 +674,12 @@ fn reap_os_child_locked(
                 if err.kind() == io::ErrorKind::InvalidInput
                     || err.kind() == io::ErrorKind::PermissionDenied
                 {
-                    // Child may have exited concurrently between `try_wait()` and `kill()`
+                    // Child may have exited concurrently between peek and `kill()`
                     // (or was just terminated by `killpg` / `TerminateJobObject` above).
                     // Proceed to `child.wait()` so the exit status is reaped and cached.
                     forced = tree_signaled;
                 } else {
                     let _ = child.wait();
-                    #[cfg(unix)]
-                    let _ = unix_kill_process_group(state.pid);
                     #[cfg(windows)]
                     drop(state.job_object.take());
                     return Err(SandboxError::ProcessTerminationFailed(format!(
@@ -660,16 +690,16 @@ fn reap_os_child_locked(
             }
         }
     }
+    #[cfg(unix)]
+    if !force_kill && unix_wait_child_without_reaping(state.pid).is_ok() {
+        unix_kill_process_group(state.pid);
+    }
 
     let waited = child.wait().map_err(|err| {
-        #[cfg(unix)]
-        unix_kill_process_group(state.pid);
         #[cfg(windows)]
         drop(state.job_object.take());
         SandboxError::ProcessTerminationFailed(format!("wait failed for pid {}: {err}", state.pid))
     })?;
-    #[cfg(unix)]
-    unix_kill_process_group(state.pid);
     #[cfg(windows)]
     drop(state.job_object.take());
     let status = SandboxExitStatus::from_os_status(waited, forced);
@@ -718,6 +748,65 @@ fn unix_enter_new_process_group() -> io::Result<()> {
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
+fn unix_child_exited_without_reaping(pid: u32) -> io::Result<bool> {
+    if pid <= 1 {
+        return Ok(false);
+    }
+    let id: libc::id_t = pid;
+    loop {
+        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let info_ptr = info.as_mut_ptr();
+        // SAFETY: `info_ptr` points to zero-initialized `libc::siginfo_t` storage
+        // and `WEXITED | WNOHANG | WNOWAIT` inspects child exit status without
+        // reaping the zombie leader PID.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                info_ptr,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: `info` was zero-initialized before `waitid` returned success.
+            let info = unsafe { info.assume_init() };
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn unix_wait_child_without_reaping(pid: u32) -> io::Result<()> {
+    if pid <= 1 {
+        return Ok(());
+    }
+    let id: libc::id_t = pid;
+    loop {
+        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let info_ptr = info.as_mut_ptr();
+        // SAFETY: `info_ptr` points to zero-initialized `libc::siginfo_t` storage
+        // and `WEXITED | WNOWAIT` waits until child exits while leaving the
+        // zombie leader PID pinned for pre-reap `killpg` cleanup.
+        let rc = unsafe { libc::waitid(libc::P_PID, id, info_ptr, libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
 fn unix_kill_process_group(pid: u32) -> bool {
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -727,8 +816,9 @@ fn unix_kill_process_group(pid: u32) -> bool {
         return false;
     }
     // SAFETY: `raw_pid > 1` is the dedicated PGID established via `setpgid(0, 0)` in
-    // `pre_exec`; `libc::killpg(raw_pid, SIGKILL)` terminates the child and all descendant
-    // processes in that process group without signaling the parent process group.
+    // `pre_exec`, and callers invoke this strictly BEFORE reaping `raw_pid` so the
+    // PID/PGID cannot have been recycled; `libc::killpg(raw_pid, SIGKILL)` terminates
+    // the child and all descendant processes in that process group.
     unsafe { libc::killpg(raw_pid, libc::SIGKILL) == 0 }
 }
 
@@ -1227,5 +1317,135 @@ impl SandboxProcess for MockSandboxProcess {
 impl Drop for MockSandboxProcess {
     fn drop(&mut self) {
         let _ = self.terminate_and_reap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::policy::SandboxPolicy;
+
+    #[allow(unsafe_code)]
+    fn pid_is_alive(pid: libc::pid_t) -> bool {
+        // SAFETY: `kill(pid, 0)` is a standard POSIX existence probe with no side effects.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    fn wait_until_pid_dead(pid: libc::pid_t, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !pid_is_alive(pid)
+    }
+
+    #[test]
+    fn is_alive_signals_process_group_before_reaping_exited_leader()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pid_file = std::env::temp_dir().join(format!(
+            "veil-executor-grandchild-is-alive-{}-{}.pid",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let script = format!("sleep 30 & echo $! > '{}' ; exit 0", pid_file.display());
+
+        let executor = OsPipeSandboxExecutor::new();
+        let policy = SandboxPolicy::default();
+        let purge = PurgeRegistry::new();
+        let spec =
+            SandboxSpawnSpec::new("/bin/sh", "grandchild-is-alive-test").with_args(["-c", &script]);
+        let mut proc = executor.spawn(spec, &policy, &purge)?;
+
+        // Wait until the child has written the grandchild PID and exited.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut grandchild_pid: Option<libc::pid_t> = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<libc::pid_t>()
+                && parsed > 1
+            {
+                grandchild_pid = Some(parsed);
+            }
+            if grandchild_pid.is_some() && !proc.is_alive()? {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = std::fs::remove_file(&pid_file);
+        let gc_pid = grandchild_pid.ok_or("grandchild PID was never recorded")?;
+        assert!(
+            !proc.is_alive()?,
+            "child leader should have exited and been reaped by is_alive()"
+        );
+        assert!(
+            wait_until_pid_dead(gc_pid, Duration::from_secs(3)),
+            "orphaned grandchild pid {gc_pid} must be terminated before leader reap"
+        );
+
+        let exit = proc.terminate_and_reap()?;
+        assert!(exit.reaped);
+        assert_eq!(exit.code, Some(0));
+        assert!(!exit.forced_termination);
+        Ok(())
+    }
+
+    #[test]
+    fn terminate_and_reap_signals_process_group_before_reaping_exited_leader()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pid_file = std::env::temp_dir().join(format!(
+            "veil-executor-grandchild-reap-{}-{}.pid",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let script = format!("sleep 30 & echo $! > '{}' ; exit 0", pid_file.display());
+
+        let executor = OsPipeSandboxExecutor::new();
+        let policy = SandboxPolicy::default();
+        let purge = PurgeRegistry::new();
+        let spec =
+            SandboxSpawnSpec::new("/bin/sh", "grandchild-reap-test").with_args(["-c", &script]);
+        let mut proc = executor.spawn(spec, &policy, &purge)?;
+        let leader_pid = proc.pid().ok_or("missing leader pid")?;
+
+        // Wait until the child leader is an unreaped zombie (confirmed via WNOWAIT)
+        // and the grandchild PID file is populated, WITHOUT calling is_alive().
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut grandchild_pid: Option<libc::pid_t> = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<libc::pid_t>()
+                && parsed > 1
+            {
+                grandchild_pid = Some(parsed);
+            }
+            if grandchild_pid.is_some()
+                && unix_child_exited_without_reaping(leader_pid).unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = std::fs::remove_file(&pid_file);
+        let gc_pid = grandchild_pid.ok_or("grandchild PID was never recorded")?;
+        let exit = proc.terminate_and_reap()?;
+        assert!(exit.reaped);
+        assert_eq!(exit.code, Some(0));
+        assert!(!exit.forced_termination);
+        assert!(
+            wait_until_pid_dead(gc_pid, Duration::from_secs(3)),
+            "orphaned grandchild pid {gc_pid} must be terminated before leader reap"
+        );
+        Ok(())
     }
 }

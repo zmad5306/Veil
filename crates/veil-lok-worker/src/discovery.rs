@@ -251,8 +251,38 @@ pub fn discover_libreoffice_program_path_with_env(
     ))
 }
 
-/// Validates that `path` is non-empty, absolute, free of `..` traversal, and
-/// free of ASCII control characters / NUL bytes.
+/// Returns `true` if `raw` begins with a Windows UNC network prefix (`\\server\share`,
+/// `\\?\UNC\...`), Windows device namespace prefix (`\\.\...`, `\\?\GLOBALROOT\...`,
+/// `\\?\pipe\...`), or forward/mixed-slash equivalents (`//server/share`, `//./...`,
+/// `//?/UNC/...`, `/\...`, `\/...`).
+///
+/// Only canonical local Windows extended-length drive paths (`\\?\C:\...`) are exempt.
+pub(crate) fn is_unc_or_windows_device_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let first_is_sep = matches!(bytes[0], b'\\' | b'/');
+    let second_is_sep = matches!(bytes[1], b'\\' | b'/');
+    if !first_is_sep || !second_is_sep {
+        return false;
+    }
+
+    // Permit ONLY canonical Windows local extended-length drive paths of the
+    // exact form `\\?\<ASCII-drive>:\...` (never `\\?\UNC\...`, `\\.\...`,
+    // `\\?\GLOBALROOT\...`, or `//...`).
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let rb = rest.as_bytes();
+        let is_local_drive =
+            rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == b'\\';
+        return !is_local_drive;
+    }
+
+    true
+}
+
+/// Validates that `path` is non-empty, absolute, free of Windows UNC/device
+/// prefixes, free of `..` traversal, and free of ASCII control characters / NUL bytes.
 pub(crate) fn validate_safe_absolute_dir_path(path: &Path) -> LokResult<()> {
     let raw = path
         .to_str()
@@ -265,14 +295,33 @@ pub(crate) fn validate_safe_absolute_dir_path(path: &Path) -> LokResult<()> {
             "directory path contains control or NUL characters".to_owned(),
         ));
     }
+    if is_unc_or_windows_device_path(raw) {
+        return Err(LokError::InvalidPath(
+            "UNC network and Windows device paths are not permitted".to_owned(),
+        ));
+    }
     if !path.is_absolute() {
         return Err(LokError::InvalidPath(
             "directory path must be absolute".to_owned(),
         ));
     }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        for component in path.components() {
+            if let Component::Prefix(prefix) = component
+                && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            {
+                return Err(LokError::InvalidPath(
+                    "UNC network and Windows device paths are not permitted".to_owned(),
+                ));
+            }
+        }
+    }
     if path
         .components()
         .any(|component| matches!(component, Component::ParentDir))
+        || raw.split(['/', '\\']).any(|segment| segment == "..")
     {
         return Err(LokError::InvalidPath(
             "directory path must not contain parent traversal (`..`)".to_owned(),
@@ -291,6 +340,64 @@ mod tests {
         assert!(validate_libreoffice_program_dir(Path::new("/usr/lib/../bin")).is_err());
         assert!(validate_libreoffice_program_dir(Path::new("/usr/lib/bad\npath")).is_err());
         assert!(validate_libreoffice_program_dir(Path::new("/usr/lib/bad\0path")).is_err());
+    }
+
+    #[test]
+    fn rejects_windows_unc_and_device_paths_on_all_platforms() {
+        let forbidden_paths = [
+            r"\\attacker\share\libreoffice\program",
+            r"\\192.0.2.10\share\program",
+            r"\\?\UNC\attacker\share\program",
+            r"\\?\unc\attacker\share\program",
+            r"\\.\C:\Program Files\LibreOffice\program",
+            r"\\.\pipe\evil",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\program",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\program",
+            "//attacker/share/libreoffice/program",
+            "//./pipe/evil",
+            "//?/UNC/attacker/share/program",
+            "//?/C:/Program Files/LibreOffice/program",
+            r"/\attacker\share\program",
+            r"\/attacker/share/program",
+        ];
+
+        for raw in forbidden_paths {
+            assert!(
+                is_unc_or_windows_device_path(raw),
+                "expected UNC/device detector to match `{raw}`"
+            );
+            let dir_err = validate_safe_absolute_dir_path(Path::new(raw));
+            assert!(
+                matches!(
+                    dir_err,
+                    Err(LokError::InvalidPath(ref msg)) if msg.contains("UNC")
+                ),
+                "expected InvalidPath(UNC/device) for `{raw}`, got {dir_err:?}"
+            );
+            let prog_err = validate_libreoffice_program_dir(Path::new(raw));
+            assert!(
+                matches!(prog_err, Err(LokError::InvalidPath(_))),
+                "validate_libreoffice_program_dir must reject `{raw}`, got {prog_err:?}"
+            );
+            let disc_err = discover_libreoffice_program_path_with_env(Some(Path::new(raw)), None);
+            assert!(
+                matches!(disc_err, Err(LokError::InvalidPath(_))),
+                "discover_libreoffice_program_path_with_env must reject `{raw}`, got {disc_err:?}"
+            );
+        }
+
+        // Canonical local Windows extended-length drive path is NOT a UNC/device path.
+        assert!(!is_unc_or_windows_device_path(
+            r"\\?\C:\Program Files\LibreOffice\program"
+        ));
+        // Standard local paths are NOT UNC/device paths.
+        assert!(!is_unc_or_windows_device_path(
+            "/usr/lib/libreoffice/program"
+        ));
+        assert!(!is_unc_or_windows_device_path(
+            r"C:\Program Files\LibreOffice\program"
+        ));
     }
 
     #[test]

@@ -53,8 +53,9 @@ pub use ooxml_validate::{
     MAX_TOTAL_UNCOMPRESSED_BYTES, MAX_ZIP_ENTRIES, expected_ooxml_root_part, validate_ooxml_archive,
 };
 pub use profile::{
-    EphemeralLokWorkspace, HARDENED_LOK_REGISTRY_XCU, VEIL_LOK_SCRATCH_DIR_ENV, path_to_file_uri,
-    scrub_and_unlink_file, wipe_and_remove_ephemeral_dir,
+    EphemeralLokWorkspace, HARDENED_LOK_REGISTRY_XCU, VEIL_LOK_ALLOW_DISK_SCRATCH_ENV,
+    VEIL_LOK_SCRATCH_DIR_ENV, path_to_file_uri, scrub_and_unlink_file,
+    wipe_and_remove_ephemeral_dir,
 };
 pub use protocol::{
     DocumentMetadata, LOK_IPC_MAX_FRAME_BYTES, LokCallbackEvent, LokDocumentFormat,

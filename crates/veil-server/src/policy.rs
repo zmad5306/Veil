@@ -359,6 +359,11 @@ impl IpCidr {
     }
 
     /// Constructs a canonicalized IPv6 CIDR block.
+    ///
+    /// IPv4-mapped IPv6 CIDRs inside `::ffff:0:0/96` with `prefix_len >= 96`
+    /// (e.g. `::ffff:10.0.0.0/104`, `::ffff:192.0.2.1/128`, `::ffff:0:0/96`)
+    /// are canonicalized to [`Self::V4`] so trusted-proxy and ABAC CIDR checks
+    /// match canonicalized `IpAddr::V4` addresses consistently.
     pub fn new_v6(addr: Ipv6Addr, prefix_len: u8) -> Result<Self, ServerError> {
         if prefix_len > 128 {
             return Err(ServerError::BadRequest {
@@ -368,6 +373,11 @@ impl IpCidr {
         }
         let mask = ipv6_mask(prefix_len);
         let network = Ipv6Addr::from(u128::from(addr) & mask);
+        if prefix_len >= 96
+            && let Some(v4) = network.to_ipv4_mapped()
+        {
+            return Self::new_v4(v4, prefix_len - 96);
+        }
         Ok(Self::V6 {
             network,
             prefix_len,
@@ -389,6 +399,16 @@ impl IpCidr {
                 (u32::from(candidate) & mask) == u32::from(network)
             }
             (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V6(candidate),
+            ) => candidate.to_ipv4_mapped().is_some_and(|v4| {
+                let mask = ipv4_mask(prefix_len);
+                (u32::from(v4) & mask) == u32::from(network)
+            }),
+            (
                 Self::V6 {
                     network,
                     prefix_len,
@@ -398,7 +418,7 @@ impl IpCidr {
                 let mask = ipv6_mask(prefix_len);
                 (u128::from(candidate) & mask) == u128::from(network)
             }
-            _ => false,
+            (Self::V6 { .. }, IpAddr::V4(_)) => false,
         }
     }
 }
@@ -1944,5 +1964,88 @@ mod tests {
                 matched_rule_ids: vec![deny_id],
             }
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_cidrs_canonicalize_to_v4_and_match_v4_and_mapped_v6()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mapped_net: IpCidr = "::ffff:10.1.2.3/104".parse()?;
+        assert_eq!(
+            mapped_net,
+            IpCidr::V4 {
+                network: Ipv4Addr::new(10, 0, 0, 0),
+                prefix_len: 8,
+            }
+        );
+        assert_eq!(mapped_net.to_string(), "10.0.0.0/8");
+        assert!(mapped_net.contains("10.20.30.40".parse()?));
+        assert!(mapped_net.contains("::ffff:10.20.30.40".parse()?));
+        assert!(!mapped_net.contains("192.168.1.1".parse()?));
+        assert!(!mapped_net.contains("::ffff:192.168.1.1".parse()?));
+
+        let mapped_host: IpCidr = "::ffff:127.0.0.1".parse()?;
+        assert_eq!(
+            mapped_host,
+            IpCidr::V4 {
+                network: Ipv4Addr::LOCALHOST,
+                prefix_len: 32,
+            }
+        );
+        assert!(mapped_host.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        let mapped_all_v4: IpCidr = "::ffff:0:0/96".parse()?;
+        assert_eq!(
+            mapped_all_v4,
+            IpCidr::V4 {
+                network: Ipv4Addr::UNSPECIFIED,
+                prefix_len: 0,
+            }
+        );
+
+        // Prefix < 96 spans beyond `::ffff:0:0/96`, so it remains IPv6.
+        let broad_v6: IpCidr = "::ffff:10.0.0.0/64".parse()?;
+        assert!(matches!(broad_v6, IpCidr::V6 { prefix_len: 64, .. }));
+
+        // ABAC `IpInCidrs` configured with `::ffff:10.0.0.0/104` matches canonicalized IPv4 client_ip.
+        let now = ts(2026, 6, 3, 14, 0);
+        let p = principal("user_mapped_v4", AccountStatus::Active);
+        let scope = PolicyScope::Workspace {
+            workspace_id: WorkspaceId::new("ws_mapped_v4")?,
+        };
+        let bindings = vec![role_binding(
+            "ws_mapped_v4",
+            None,
+            "user_mapped_v4",
+            WorkspaceRole::Viewer,
+        )];
+        let allow_mapped = make_rule(
+            "ws_mapped_v4",
+            None,
+            AbacEffect::Allow,
+            10,
+            AbacCondition::IpInCidrs {
+                cidrs: vec!["::ffff:10.0.0.0/104".parse()?],
+            },
+            None,
+        );
+        let rule_id = allow_mapped.rule_id;
+        let mut ctx = base_context(now);
+        ctx.client_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7)));
+        let decision = evaluate_policy(
+            &p,
+            &ctx,
+            PolicyAction::WorkspaceRead,
+            &scope,
+            &bindings,
+            &[allow_mapped],
+        );
+        assert!(matches!(
+            decision,
+            PolicyDecision::Allow {
+                ref matched_rule_ids,
+                ..
+            } if matched_rule_ids == &[rule_id]
+        ));
+        Ok(())
     }
 }

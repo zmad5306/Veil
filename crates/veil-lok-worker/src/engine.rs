@@ -6,7 +6,7 @@ use core::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -184,7 +184,7 @@ struct ActiveRealDocument {
 // 3. `workspace` (`EphemeralLokWorkspace::drop` -> zero-overwrite & remove vlok-*)
 struct OrderedRealLokState {
     active: Option<ActiveRealDocument>,
-    instance: Option<LokInstance>,
+    instance: Option<Arc<LokInstance>>,
     workspace: EphemeralLokWorkspace,
 }
 
@@ -231,7 +231,10 @@ impl RealLokEngine {
         let env_vars = workspace.isolated_env_vars();
         apply_single_threaded_process_env(&env_vars)?;
 
-        let instance = LokInstance::init(&discovery.program_dir, workspace.user_profile_uri())?;
+        let instance = Arc::new(LokInstance::init(
+            &discovery.program_dir,
+            workspace.user_profile_uri(),
+        )?);
         Ok(Self {
             discovery,
             state: Mutex::new(OrderedRealLokState {
