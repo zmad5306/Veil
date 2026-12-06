@@ -62,7 +62,7 @@ use veil_crypto::{
 use veil_sandbox::{
     DEFAULT_IPC_MAX_FRAME_BYTES, DEFAULT_IPC_QUEUE_DEPTH, IPC_FLAG_CONTROL, IPC_FLAG_END_OF_STREAM,
     IPC_FLAG_SENSITIVE_PAYLOAD, IpcFrame, MemoryPipeChannel, MemoryPipeConfig, MemoryPipePair,
-    OsPipeSandboxExecutor, SandboxError, SandboxExecutor, SandboxPolicy, SandboxSpawnSpec,
+    SandboxError, SandboxExecutor, SandboxPolicy, SandboxSpawnSpec,
 };
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, StorageError, WriteCondition};
 use zeroize::Zeroizing;
@@ -72,6 +72,7 @@ use crate::editor_runtime::{
 };
 use crate::error::DesktopError;
 use crate::ipc::{OpenDocumentSessionDto, OpenDocumentSessionRequest};
+use crate::sandbox_posture::SandboxPostureManager;
 use crate::state::{DesktopAppState, SavedDocumentCommit};
 use crate::watermark::{GetDocumentWatermarkSpecRequest, WatermarkSpecDto};
 
@@ -380,9 +381,10 @@ pub async fn stream_bytes_via_memory_pipe(
 }
 
 /// Streams `plaintext` strictly through OS anonymous stdin/stdout pipes managed by
-/// `veil_sandbox::OsPipeSandboxExecutor` into a sanitized, persistence-hardened external
-/// helper executable and captures its output strictly into a bounded [`Zeroizing<Vec<u8>>`]
-/// buffer with zero temporary files on disk and deterministic process-tree reaping.
+/// the host's configured [`SandboxPostureManager`] / [`SandboxExecutor`] into a sanitized,
+/// persistence-hardened external helper executable and captures its output strictly into a
+/// bounded [`Zeroizing<Vec<u8>>`] buffer with zero temporary files on disk and deterministic
+/// process-tree reaping.
 pub async fn stream_through_anonymous_stdio_pipe(
     executable: &Path,
     args: &[String],
@@ -413,10 +415,9 @@ impl Drop for CancelledPurgeGuard {
     }
 }
 
-/// Streams `plaintext` strictly through OS anonymous pipes managed by
-/// `veil_sandbox::OsPipeSandboxExecutor` with an explicit bounded execution timeout and
-/// unconditional [`PurgeRegistry`] RAII cancellation/reaping on drop or timeout.
-#[allow(clippy::too_many_lines)]
+/// Streams `plaintext` strictly through OS anonymous pipes managed by the environment-configured
+/// [`SandboxPostureManager`] / [`SandboxExecutor`] with an explicit bounded execution timeout
+/// and unconditional [`PurgeRegistry`] RAII cancellation/reaping on drop or timeout.
 pub async fn stream_through_anonymous_stdio_pipe_with_timeout(
     executable: &Path,
     args: &[String],
@@ -424,6 +425,57 @@ pub async fn stream_through_anonymous_stdio_pipe_with_timeout(
     plaintext: &[u8],
     max_output_bytes: usize,
     timeout: Duration,
+) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+    let posture = SandboxPostureManager::from_env()?;
+    stream_through_anonymous_stdio_pipe_with_posture(
+        executable,
+        args,
+        hardening,
+        plaintext,
+        max_output_bytes,
+        timeout,
+        &posture,
+    )
+    .await
+}
+
+/// Streams `plaintext` strictly through OS anonymous pipes governed by `sandbox_posture`,
+/// enforcing configured `StrictFailClosed` / `PlatformAdaptive` sandbox compliance before
+/// spawning the helper executable.
+pub async fn stream_through_anonymous_stdio_pipe_with_posture(
+    executable: &Path,
+    args: &[String],
+    hardening: &EditorPersistenceHardening,
+    plaintext: &[u8],
+    max_output_bytes: usize,
+    timeout: Duration,
+    sandbox_posture: &SandboxPostureManager,
+) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+    let executor = sandbox_posture.executor()?;
+    stream_through_anonymous_stdio_pipe_with_executor(
+        executable,
+        args,
+        hardening,
+        plaintext,
+        max_output_bytes,
+        timeout,
+        executor,
+    )
+    .await
+}
+
+/// Streams `plaintext` strictly through OS anonymous pipes managed by the supplied
+/// [`SandboxExecutor`] with an explicit bounded execution timeout, hardened [`SandboxPolicy`],
+/// and unconditional [`PurgeRegistry`] RAII cancellation/reaping on drop or timeout.
+#[allow(clippy::too_many_lines)]
+pub async fn stream_through_anonymous_stdio_pipe_with_executor(
+    executable: &Path,
+    args: &[String],
+    hardening: &EditorPersistenceHardening,
+    plaintext: &[u8],
+    max_output_bytes: usize,
+    timeout: Duration,
+    executor: Arc<dyn SandboxExecutor>,
 ) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
     hardening.validate()?;
     if !executable.is_absolute() {
@@ -451,10 +503,7 @@ pub async fn stream_through_anonymous_stdio_pipe_with_timeout(
         }
     }
 
-    let mut policy = SandboxPolicy::hardened_default();
-    // Allow shell/wrapper helper probes (e.g., `/bin/sh -c "... && cat"`) while enforcing
-    // full child+grandchild process-tree reaping via Unix `killpg` and Windows Job Object.
-    policy.mitigations.disallow_child_process_creation = false;
+    let policy = SandboxPolicy::hardened_default();
 
     let transfer_token = generate_symmetric_key(MemoryLockPolicy::NoLock)?;
     let token_arr = Zeroizing::new(*transfer_token.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()?);
@@ -480,12 +529,12 @@ pub async fn stream_through_anonymous_stdio_pipe_with_timeout(
             ));
         }
 
-        let executor = OsPipeSandboxExecutor::new().with_io_timeout(timeout);
         let mut proc_handle = executor
             .spawn(spec, &policy, &blocking_registry)
             .map_err(|err| {
                 DesktopError::Runtime(format!(
-                    "failed to spawn sandboxed anonymous-pipe editor helper process: {err}"
+                    "failed to spawn sandboxed anonymous-pipe editor helper process via `{}`: {err}",
+                    executor.name()
                 ))
             })?;
 
@@ -2936,6 +2985,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn anonymous_stdio_pipe_timeout_and_drop_kill_spawned_child_process() {
         let sh_path = if Path::new("/bin/sh").exists() {
             Path::new("/bin/sh")
@@ -2947,19 +2997,24 @@ mod tests {
         }
         let pid_dir = tempfile::tempdir().unwrap();
 
-        // 1. Timeout must abort and reap the hanging helper child process.
+        // 1. Timeout must abort and reap the hanging helper child process (using explicit
+        //    `OsPipeSandboxExecutor` here so the test helper can write its host PID probe file).
         let timeout_pid_file = pid_dir.path().join("timeout.pid");
         let timeout_script = format!(
             "echo $$ > \"{}\"; exec sleep 30",
             timeout_pid_file.display()
         );
-        let timeout_err = stream_through_anonymous_stdio_pipe_with_timeout(
+        let timeout_exec: Arc<dyn SandboxExecutor> = Arc::new(
+            veil_sandbox::OsPipeSandboxExecutor::new().with_io_timeout(Duration::from_millis(200)),
+        );
+        let timeout_err = stream_through_anonymous_stdio_pipe_with_executor(
             sh_path,
             &["-c".to_owned(), timeout_script],
             &EditorPersistenceHardening::hardened(),
             b"secret-payload",
             1024,
             Duration::from_millis(200),
+            timeout_exec,
         )
         .await
         .unwrap_err();
@@ -2992,13 +3047,17 @@ mod tests {
         let cancel_script = format!("echo $$ > \"{}\"; exec sleep 30", cancel_pid_file.display());
         let cancel_args = ["-c".to_owned(), cancel_script];
         let hardened = EditorPersistenceHardening::hardened();
-        let mut fut = Box::pin(stream_through_anonymous_stdio_pipe_with_timeout(
+        let cancel_exec: Arc<dyn SandboxExecutor> = Arc::new(
+            veil_sandbox::OsPipeSandboxExecutor::new().with_io_timeout(Duration::from_secs(30)),
+        );
+        let mut fut = Box::pin(stream_through_anonymous_stdio_pipe_with_executor(
             sh_path,
             &cancel_args,
             &hardened,
             b"secret-payload",
             1024,
             Duration::from_secs(30),
+            cancel_exec,
         ));
 
         let mut spawned_pid = None;
@@ -3074,13 +3133,17 @@ mod tests {
                 p = pid_file.display()
             );
             let args = ["-c".to_owned(), script];
-            let mut fut = Box::pin(stream_through_anonymous_stdio_pipe_with_timeout(
+            let race_exec: Arc<dyn SandboxExecutor> = Arc::new(
+                veil_sandbox::OsPipeSandboxExecutor::new().with_io_timeout(Duration::from_secs(15)),
+            );
+            let mut fut = Box::pin(stream_through_anonymous_stdio_pipe_with_executor(
                 sh_path,
                 &args,
                 &hardened,
                 b"secret-payload",
                 1024,
                 Duration::from_secs(15),
+                race_exec,
             ));
 
             let mut cx = Context::from_waker(waker);
@@ -3120,5 +3183,145 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn anonymous_stdio_pipe_routes_through_configured_sandbox_executor_and_enforces_posture()
+    {
+        use std::sync::atomic::AtomicUsize;
+        use veil_sandbox::{
+            HardwareAttestationReport, HardwareIsolationPosture, MockSandboxExecutor,
+            SandboxCapabilities, SandboxConfinementTier, SandboxEnforcementMode,
+            SandboxHostPosture, SandboxPlatform, SandboxProcess,
+        };
+
+        #[derive(Debug)]
+        struct SpySandboxExecutor {
+            inner: MockSandboxExecutor,
+            spawn_calls: AtomicUsize,
+            saw_disallow_child_process: AtomicBool,
+        }
+
+        impl SandboxExecutor for SpySandboxExecutor {
+            fn name(&self) -> &'static str {
+                "spy-sandbox-executor"
+            }
+
+            fn platform(&self) -> SandboxPlatform {
+                SandboxPlatform::Mock
+            }
+
+            fn capabilities(&self) -> SandboxCapabilities {
+                self.inner.capabilities()
+            }
+
+            fn spawn(
+                &self,
+                spec: SandboxSpawnSpec,
+                policy: &SandboxPolicy,
+                purge_registry: &PurgeRegistry,
+            ) -> Result<Box<dyn SandboxProcess>, SandboxError> {
+                self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+                if policy.mitigations.disallow_child_process_creation {
+                    self.saw_disallow_child_process
+                        .store(true, Ordering::SeqCst);
+                }
+                self.inner.spawn(spec, policy, purge_registry)
+            }
+        }
+
+        let spy = Arc::new(SpySandboxExecutor {
+            inner: MockSandboxExecutor::new_echo(),
+            spawn_calls: AtomicUsize::new(0),
+            saw_disallow_child_process: AtomicBool::new(false),
+        });
+        let spy_exec: Arc<dyn SandboxExecutor> = Arc::clone(&spy) as Arc<dyn SandboxExecutor>;
+
+        let compliant_posture = SandboxHostPosture {
+            platform: SandboxPlatform::Mock,
+            os_sandbox_available: true,
+            active_tier: SandboxConfinementTier::LinuxNamespaces,
+            active_executor_name: "spy-sandbox-executor".to_owned(),
+            capabilities: spy.capabilities(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::SoftwareOnly,
+                verified: false,
+                platform: "mock".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "test".to_owned(),
+            },
+            details: "compliant test sandbox".to_owned(),
+        };
+        let posture_mgr = SandboxPostureManager::with_posture_and_executor(
+            crate::sandbox_posture::SandboxSecurityConfig {
+                enforcement: SandboxEnforcementMode::StrictFailClosed,
+            },
+            compliant_posture,
+            Some(spy_exec),
+        );
+
+        let synth_abs_bin = std::env::temp_dir().join("veil-mock-pipe-helper");
+        let payload = b"SAND_BOXED_STDIO_PIPE_ROUTING_VERIFIED";
+        let out = stream_through_anonymous_stdio_pipe_with_posture(
+            &synth_abs_bin,
+            &[],
+            &EditorPersistenceHardening::hardened(),
+            payload,
+            1024,
+            Duration::from_secs(5),
+            &posture_mgr,
+        )
+        .await
+        .expect("configured SandboxExecutor via SandboxPostureManager must handle pipe stream");
+        assert_eq!(out.as_slice(), payload);
+        assert_eq!(
+            spy.spawn_calls.load(Ordering::SeqCst),
+            1,
+            "stream_through_anonymous_stdio_pipe_with_posture MUST invoke configured SandboxExecutor"
+        );
+        assert!(
+            spy.saw_disallow_child_process.load(Ordering::SeqCst),
+            "hardened SandboxPolicy must retain disallow_child_process_creation = true"
+        );
+
+        // Non-compliant StrictFailClosed posture MUST fail closed without spawning anything.
+        let degraded_posture = SandboxHostPosture {
+            platform: SandboxPlatform::Linux,
+            os_sandbox_available: false,
+            active_tier: SandboxConfinementTier::OsPipeOnly,
+            active_executor_name: "os-anonymous-pipe".to_owned(),
+            capabilities: SandboxCapabilities::default(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::SoftwareOnly,
+                verified: false,
+                platform: "linux".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "test".to_owned(),
+            },
+            details: "native sandbox unavailable".to_owned(),
+        };
+        let strict_denied_mgr = SandboxPostureManager::with_posture_and_executor(
+            crate::sandbox_posture::SandboxSecurityConfig {
+                enforcement: SandboxEnforcementMode::StrictFailClosed,
+            },
+            degraded_posture,
+            None,
+        );
+        let denied_err = stream_through_anonymous_stdio_pipe_with_posture(
+            &synth_abs_bin,
+            &[],
+            &EditorPersistenceHardening::hardened(),
+            payload,
+            1024,
+            Duration::from_secs(5),
+            &strict_denied_mgr,
+        )
+        .await
+        .expect_err("StrictFailClosed posture without native OS sandbox must fail closed");
+        assert!(
+            matches!(denied_err, DesktopError::SecurityPolicyViolation(_)),
+            "expected SecurityPolicyViolation, got: {denied_err:?}"
+        );
     }
 }

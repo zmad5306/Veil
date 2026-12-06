@@ -300,7 +300,7 @@ impl WatermarkState {
         lock_unpoisoned(&self.inner).cache.is_some()
     }
 
-    fn fail_closed_reason(&self, document_session_id: Uuid) -> Option<String> {
+    pub(crate) fn fail_closed_reason(&self, document_session_id: Uuid) -> Option<String> {
         lock_unpoisoned(&self.inner)
             .fail_closed_documents
             .get(&document_session_id)

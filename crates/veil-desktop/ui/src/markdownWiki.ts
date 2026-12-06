@@ -1752,10 +1752,17 @@ export class MarkdownWikiController {
       this.renderPromptBar();
     };
 
-    if (this.isDirty && previewPlan.requiresPromotion) {
+    if (this.isDirty) {
+      const targetLabel = previewPlan.requiresPromotion
+        ? `promote "${previewPlan.promoteSourceVirtualPath ?? parentVirtualPath}" and create subpage`
+        : mode === "subpage"
+          ? `create subpage under "${parentVirtualPath}"`
+          : suggestedTitle
+            ? `create page "${suggestedTitle}"`
+            : `create new page in ${folderPath ? `/${folderPath}` : "/"}`;
       this.pendingPrompt = {
         kind: "unsaved_confirm",
-        targetLabel: `promote "${previewPlan.promoteSourceVirtualPath ?? parentVirtualPath}" and create subpage`,
+        targetLabel,
         onProceed: openForm,
       };
       this.renderPromptBar();

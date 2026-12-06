@@ -2310,69 +2310,15 @@ impl DesktopAppState {
             }
         };
 
-        // Atomically verify exact session continuity (`session_id == expected_session_id`),
-        // unconditional display-protection purge & failure epoch continuity, AND
-        // workspace-switch epoch/scope validity, then insert `active_doc` in canonical
-        // lock order (`session` -> `active_documents`).
-        let rejection: Option<(ActiveDocumentSession, DesktopError)> = {
-            let slot = lock_unpoisoned(&self.session);
-            let matches_expected = matches!(
-                *slot,
-                SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
-            );
-            if matches_expected {
-                let mut docs_state = lock_unpoisoned(&self.active_documents);
-                let display_purge_unchanged =
-                    docs_state.display_protection_purge_epoch == initial_display_purge_epoch;
-                let initial_failure_epoch_unchanged = initial_display_guard
-                    .as_ref()
-                    .is_none_or(|(mgr, initial_epoch)| mgr.failure_epoch() == *initial_epoch);
-                let commit_failure_epoch_unchanged = commit_display_guard
-                    .as_ref()
-                    .is_none_or(|(mgr, commit_epoch)| mgr.failure_epoch() == *commit_epoch);
-                let workspace_still_valid = docs_state.workspace_switch_epoch
-                    == initial_switch_epoch
-                    || docs_state.active_workspace_scope.as_deref() == Some(core_ws_id.as_str());
-
-                if !display_purge_unchanged
-                    || !initial_failure_epoch_unchanged
-                    || !commit_failure_epoch_unchanged
-                {
-                    Some((
-                        active_doc,
-                        DesktopError::SecurityPolicyViolation(
-                            "display capture protection degraded or purged while opening document; buffers purged"
-                                .to_owned(),
-                        ),
-                    ))
-                } else if workspace_still_valid {
-                    docs_state.docs.insert(document_session_id, active_doc);
-                    None
-                } else {
-                    Some((
-                        active_doc,
-                        DesktopError::SessionLocked(
-                            "workspace switched or purged while opening document; buffers purged"
-                                .to_owned(),
-                        ),
-                    ))
-                }
-            } else {
-                Some((
-                    active_doc,
-                    DesktopError::SessionLocked(
-                        "session changed, locked, or logged out while opening document; buffers purged"
-                            .to_owned(),
-                    ),
-                ))
-            }
-        };
-
-        if let Some((rejected_doc, err)) = rejection {
-            let _ = rejected_doc.purge_and_close();
-            drop(rejected_doc);
-            return Err(err);
-        }
+        self.commit_opened_document_session(
+            expected_session_id,
+            &core_ws_id,
+            initial_switch_epoch,
+            initial_display_purge_epoch,
+            initial_display_guard.as_ref(),
+            commit_display_guard.as_ref(),
+            active_doc,
+        )?;
 
         tracing::info!(
             document_session_id = %summary.document_session_id,
@@ -2382,6 +2328,113 @@ impl DesktopAppState {
             "opened verified Rust-side in-memory document session"
         );
         Ok(summary)
+    }
+
+    /// Atomically verifies exact session continuity (`session_id == expected_session_id`),
+    /// strict access-token & capability-claim expiry, unconditional display-protection
+    /// purge & failure epoch continuity, and workspace-switch epoch/scope validity, then
+    /// inserts `active_doc` in canonical lock order (`session` -> `active_documents`),
+    /// deterministically purging rejected or expired buffers from RAM on any failure.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_opened_document_session(
+        &self,
+        expected_session_id: Uuid,
+        core_ws_id: &WorkspaceId,
+        initial_switch_epoch: u64,
+        initial_display_purge_epoch: u64,
+        initial_display_guard: Option<&(Arc<DisplayProtectionManager>, u64)>,
+        commit_display_guard: Option<&(Arc<DisplayProtectionManager>, u64)>,
+        active_doc: ActiveDocumentSession,
+    ) -> Result<(), DesktopError> {
+        let document_session_id = active_doc.summary.document_session_id;
+        let commit_now = self.now();
+        let mut expired_drained: Option<Vec<ActiveDocumentSession>> = None;
+        let rejection: Option<(ActiveDocumentSession, DesktopError)> = {
+            let mut slot = lock_unpoisoned(&self.session);
+            match &*slot {
+                SessionSlot::Authenticated {
+                    session_id,
+                    access_expires_at,
+                    ..
+                } if *session_id == expected_session_id => {
+                    if commit_now >= *access_expires_at {
+                        expired_drained = Some(self.transition_expired_session_locked(&mut slot));
+                        Some((
+                            active_doc,
+                            DesktopError::SessionLocked(
+                                "desktop session access token expired while opening document; buffers purged"
+                                    .to_owned(),
+                            ),
+                        ))
+                    } else if commit_now >= active_doc.summary.claim_expires_at {
+                        Some((
+                            active_doc,
+                            DesktopError::CapabilityDenied(
+                                "document capability claim expired before commit; buffers purged"
+                                    .to_owned(),
+                            ),
+                        ))
+                    } else {
+                        let mut docs_state = lock_unpoisoned(&self.active_documents);
+                        let display_purge_unchanged = docs_state.display_protection_purge_epoch
+                            == initial_display_purge_epoch;
+                        let initial_failure_epoch_unchanged = initial_display_guard
+                            .is_none_or(|(mgr, initial_epoch)| {
+                                mgr.failure_epoch() == *initial_epoch
+                            });
+                        let commit_failure_epoch_unchanged = commit_display_guard
+                            .is_none_or(|(mgr, commit_epoch)| {
+                                mgr.failure_epoch() == *commit_epoch
+                            });
+                        let workspace_still_valid = docs_state.workspace_switch_epoch
+                            == initial_switch_epoch
+                            || docs_state.active_workspace_scope.as_deref()
+                                == Some(core_ws_id.as_str());
+
+                        if !display_purge_unchanged
+                            || !initial_failure_epoch_unchanged
+                            || !commit_failure_epoch_unchanged
+                        {
+                            Some((
+                                active_doc,
+                                DesktopError::SecurityPolicyViolation(
+                                    "display capture protection degraded or purged while opening document; buffers purged"
+                                        .to_owned(),
+                                ),
+                            ))
+                        } else if workspace_still_valid {
+                            docs_state.docs.insert(document_session_id, active_doc);
+                            None
+                        } else {
+                            Some((
+                                active_doc,
+                                DesktopError::SessionLocked(
+                                    "workspace switched or purged while opening document; buffers purged"
+                                        .to_owned(),
+                                ),
+                            ))
+                        }
+                    }
+                }
+                _ => Some((
+                    active_doc,
+                    DesktopError::SessionLocked(
+                        "session changed, locked, or logged out while opening document; buffers purged"
+                            .to_owned(),
+                    ),
+                )),
+            }
+        };
+
+        if let Some(drained) = expired_drained {
+            self.finalize_expired_session_purge(drained);
+        }
+        if let Some((rejected_doc, err)) = rejection {
+            let _ = rejected_doc.purge_and_close();
+            drop(rejected_doc);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Closes a single open Rust-side document session and immediately calls
@@ -2517,7 +2570,7 @@ impl DesktopAppState {
         self.ensure_display_capture_protection_for_document_access()?;
 
         let now = self.now();
-        let slot = lock_unpoisoned(&self.session);
+        let mut slot = lock_unpoisoned(&self.session);
         let active_session_id = match &*slot {
             SessionSlot::Unauthenticated => {
                 return Err(DesktopError::NotAuthenticated(
@@ -2547,6 +2600,9 @@ impl DesktopAppState {
                     ));
                 }
                 if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
                     return Err(DesktopError::SessionLocked(
                         "desktop session access token expired; re-authenticate to continue"
                             .to_owned(),
@@ -2556,11 +2612,19 @@ impl DesktopAppState {
             }
         };
 
-        let docs = lock_unpoisoned(&self.active_documents);
+        let mut docs = lock_unpoisoned(&self.active_documents);
         let Some(doc) = docs.docs.get(&document_session_id) else {
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
         if now >= doc.summary.claim_expires_at {
+            let expired_doc = docs.docs.remove(&document_session_id);
+            drop(docs);
+            drop(slot);
+            if let Some(doc_session) = expired_doc {
+                let _ = doc_session.purge_and_close();
+                drop(doc_session);
+                let _ = self.notify_document_closed(document_session_id);
+            }
             return Err(DesktopError::CapabilityDenied(
                 "document capability claim has expired; re-open the document".to_owned(),
             ));
@@ -2628,14 +2692,16 @@ impl DesktopAppState {
 
     /// Returns the active authenticated `session_id` and non-secret [`OpenDocumentSessionDto`]
     /// summary for `doc_id`, acquiring locks strictly in canonical order
-    /// (`session` -> `active_documents`).
+    /// (`session` -> `active_documents`), enforcing access-token and capability-claim
+    /// expiration with deterministic RAM purge on expiry.
     pub fn document_session_summary(
         &self,
         doc_id: Uuid,
     ) -> Result<(Uuid, OpenDocumentSessionDto), DesktopError> {
         self.ensure_display_capture_protection_for_document_access()?;
 
-        let slot = lock_unpoisoned(&self.session);
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
         let session_id = match &*slot {
             SessionSlot::Unauthenticated => {
                 return Err(DesktopError::NotAuthenticated(
@@ -2653,32 +2719,72 @@ impl DesktopAppState {
                     "desktop session is locked; re-authenticate to continue".to_owned(),
                 ));
             }
-            SessionSlot::Authenticated { session_id, .. } => *session_id,
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+                *session_id
+            }
         };
 
-        let docs = lock_unpoisoned(&self.active_documents);
-        let summary = docs
-            .docs
-            .get(&doc_id)
-            .map(|doc| doc.summary.clone())
-            .ok_or(DesktopError::DocumentSessionNotFound(doc_id))?;
-        Ok((session_id, summary))
+        let mut docs = lock_unpoisoned(&self.active_documents);
+        let Some(doc) = docs.docs.get(&doc_id) else {
+            return Err(DesktopError::DocumentSessionNotFound(doc_id));
+        };
+        if now >= doc.summary.claim_expires_at {
+            let expired_doc = docs.docs.remove(&doc_id);
+            drop(docs);
+            drop(slot);
+            if let Some(doc_session) = expired_doc {
+                let _ = doc_session.purge_and_close();
+                drop(doc_session);
+                let _ = self.notify_document_closed(doc_id);
+            }
+            return Err(DesktopError::CapabilityDenied(
+                "document capability claim has expired; re-open the document".to_owned(),
+            ));
+        }
+        Ok((session_id, doc.summary.clone()))
     }
 
-    /// Returns `(user_id, username)` for the active authenticated session if and only if
-    /// its `session_id` matches `expected_session_id`.
+    /// Returns `(user_id, username)` for the active non-expired authenticated session if
+    /// and only if its `session_id` matches `expected_session_id`, purging expired sessions
+    /// deterministically from RAM.
     pub(crate) fn authenticated_session_identity(
         &self,
         expected_session_id: Uuid,
     ) -> Result<(String, String), DesktopError> {
-        let slot = lock_unpoisoned(&self.session);
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Authenticated {
                 session_id,
                 user_id,
                 username,
+                access_expires_at,
                 ..
-            } if *session_id == expected_session_id => Ok((user_id.clone(), username.clone())),
+            } if *session_id == expected_session_id => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+                Ok((user_id.clone(), username.clone()))
+            }
             SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
                 "no active desktop session; log in first".to_owned(),
             )),
@@ -3290,10 +3396,25 @@ impl DesktopAppState {
     }
 
     fn is_authenticated_session(&self, expected_session_id: Uuid) -> bool {
-        matches!(
-            *lock_unpoisoned(&self.session),
-            SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
-        )
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } if *session_id == expected_session_id => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Atomically clears any prior session/documents and triggers session purge hooks
@@ -3369,7 +3490,8 @@ impl DesktopAppState {
         &self,
         op_registry: &PurgeRegistry,
     ) -> Result<(SharedSecretHandle<LocalSession>, Uuid), DesktopError> {
-        let slot = lock_unpoisoned(&self.session);
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
                 "no active desktop session; log in first".to_owned(),
@@ -3381,8 +3503,20 @@ impl DesktopAppState {
                 "desktop session is locked; re-authenticate to continue".to_owned(),
             )),
             SessionSlot::Authenticated {
-                handle, session_id, ..
+                handle,
+                session_id,
+                access_expires_at,
+                ..
             } => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
                 let copy = handle.with_lock(|v| v.clone());
                 Ok((op_registry.register_secret(copy), *session_id))
             }
@@ -3394,7 +3528,8 @@ impl DesktopAppState {
         op_registry: &PurgeRegistry,
     ) -> Result<(SharedSecretHandle<LocalSession>, Uuid, u64, u64), DesktopError> {
         // Canonical lock order: `session` -> `active_documents`.
-        let slot = lock_unpoisoned(&self.session);
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
                 "no active desktop session; log in first".to_owned(),
@@ -3406,8 +3541,20 @@ impl DesktopAppState {
                 "desktop session is locked; re-authenticate to continue".to_owned(),
             )),
             SessionSlot::Authenticated {
-                handle, session_id, ..
+                handle,
+                session_id,
+                access_expires_at,
+                ..
             } => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
                 let docs = lock_unpoisoned(&self.active_documents);
                 let initial_switch_epoch = docs.workspace_switch_epoch;
                 let initial_display_purge_epoch = docs.display_protection_purge_epoch;
@@ -3541,7 +3688,7 @@ impl DesktopAppState {
         self.ensure_display_capture_protection_for_document_access()?;
 
         let now = self.now();
-        let slot = lock_unpoisoned(&self.session);
+        let mut slot = lock_unpoisoned(&self.session);
         let (session_handle, active_session_id) = match &*slot {
             SessionSlot::Unauthenticated => {
                 return Err(DesktopError::NotAuthenticated(
@@ -3572,6 +3719,9 @@ impl DesktopAppState {
                     ));
                 }
                 if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
                     return Err(DesktopError::SessionLocked(
                         "desktop session access token expired; re-authenticate to save".to_owned(),
                     ));
@@ -3581,7 +3731,7 @@ impl DesktopAppState {
             }
         };
 
-        let docs_state = lock_unpoisoned(&self.active_documents);
+        let mut docs_state = lock_unpoisoned(&self.active_documents);
         let Some(doc) = docs_state.docs.get(&document_session_id) else {
             session_handle.purge_now();
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
@@ -3595,6 +3745,14 @@ impl DesktopAppState {
         }
         if now >= doc.summary.claim_expires_at {
             session_handle.purge_now();
+            let expired_doc = docs_state.docs.remove(&document_session_id);
+            drop(docs_state);
+            drop(slot);
+            if let Some(doc_session) = expired_doc {
+                let _ = doc_session.purge_and_close();
+                drop(doc_session);
+                let _ = self.notify_document_closed(document_session_id);
+            }
             return Err(DesktopError::CapabilityDenied(
                 "document capability claim has expired; re-open the document before saving"
                     .to_owned(),
@@ -3630,9 +3788,10 @@ impl DesktopAppState {
         Ok((device_id, keypair_handle))
     }
 
-    /// Re-verifies exact `expected_session_id`, workspace-switch epoch, active document
-    /// presence, and `CapabilityAccessMode::Editable` continuity across `.await` boundaries
-    /// strictly in canonical lock order (`session` -> `active_documents`).
+    /// Re-verifies exact `expected_session_id`, access-token expiry, workspace-switch epoch,
+    /// active document presence, capability-claim expiry, and `CapabilityAccessMode::Editable`
+    /// continuity across `.await` boundaries strictly in canonical lock order
+    /// (`session` -> `active_documents`), purging expired sessions/documents from RAM.
     pub(crate) fn verify_save_session_continuity(
         &self,
         expected_session_id: Uuid,
@@ -3642,7 +3801,7 @@ impl DesktopAppState {
         self.ensure_display_capture_protection_for_document_access()?;
 
         let now = self.now();
-        let slot = lock_unpoisoned(&self.session);
+        let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => {
                 return Err(DesktopError::NotAuthenticated(
@@ -3670,6 +3829,9 @@ impl DesktopAppState {
                     ));
                 }
                 if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
                     return Err(DesktopError::SessionLocked(
                         "desktop session expired while saving document".to_owned(),
                     ));
@@ -3677,7 +3839,7 @@ impl DesktopAppState {
             }
         }
 
-        let docs_state = lock_unpoisoned(&self.active_documents);
+        let mut docs_state = lock_unpoisoned(&self.active_documents);
         if docs_state.workspace_switch_epoch != initial_switch_epoch {
             return Err(DesktopError::SessionLocked(
                 "workspace switched or purged while saving document".to_owned(),
@@ -3686,6 +3848,19 @@ impl DesktopAppState {
         let Some(doc) = docs_state.docs.get(&document_session_id) else {
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
+        if now >= doc.summary.claim_expires_at {
+            let expired_doc = docs_state.docs.remove(&document_session_id);
+            drop(docs_state);
+            drop(slot);
+            if let Some(doc_session) = expired_doc {
+                let _ = doc_session.purge_and_close();
+                drop(doc_session);
+                let _ = self.notify_document_closed(document_session_id);
+            }
+            return Err(DesktopError::CapabilityDenied(
+                "document capability claim expired while saving document".to_owned(),
+            ));
+        }
         if doc.summary.access_mode != CapabilityAccessMode::Editable {
             return Err(DesktopError::CapabilityDenied(
                 "document session is view-only; save rejected".to_owned(),
@@ -3884,16 +4059,30 @@ impl DesktopAppState {
             return Err(err);
         }
 
-        let slot = lock_unpoisoned(&self.session);
-        let session_matches = matches!(
-            *slot,
-            SessionSlot::Authenticated { session_id, .. } if session_id == expected_session_id
-        );
-        if !session_matches {
-            commit.plaintext.purge();
-            return Err(DesktopError::SessionLocked(
-                "session changed or locked before committing saved document state".to_owned(),
-            ));
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } if *session_id == expected_session_id => {
+                if now >= *access_expires_at {
+                    commit.plaintext.purge();
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session expired before committing saved document state".to_owned(),
+                    ));
+                }
+            }
+            _ => {
+                commit.plaintext.purge();
+                return Err(DesktopError::SessionLocked(
+                    "session changed or locked before committing saved document state".to_owned(),
+                ));
+            }
         }
 
         let mut docs_state = lock_unpoisoned(&self.active_documents);
@@ -3907,6 +4096,21 @@ impl DesktopAppState {
             commit.plaintext.purge();
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
+        if now >= doc.summary.claim_expires_at || now >= commit.claim_expires_at {
+            commit.plaintext.purge();
+            let expired_doc = docs_state.docs.remove(&document_session_id);
+            drop(docs_state);
+            drop(slot);
+            if let Some(doc_session) = expired_doc {
+                let _ = doc_session.purge_and_close();
+                drop(doc_session);
+                let _ = self.notify_document_closed(document_session_id);
+            }
+            return Err(DesktopError::CapabilityDenied(
+                "document capability claim expired before committing saved document state"
+                    .to_owned(),
+            ));
+        }
 
         doc.blob_version = commit.blob_version;
         doc.summary.opaque_blob_id = commit.opaque_blob_id;
@@ -5191,5 +5395,574 @@ mod tests {
             tmp.path().join("cfg-good-pem"),
         );
         assert!(ok.is_ok(), "expected valid PEM markers to succeed: {ok:?}");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_seeded_desktop_state(
+        base_time: DateTime<Utc>,
+        access_ttl_secs: i64,
+        claim_ttl_secs: i64,
+    ) -> (
+        tempfile::TempDir,
+        DesktopAppState,
+        Arc<std::sync::atomic::AtomicI64>,
+        Uuid,
+        Uuid,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clock_unix = Arc::new(AtomicI64::new(base_time.timestamp()));
+        let clock_ref = Arc::clone(&clock_unix);
+        let clock: CliClock = Arc::new(move || {
+            DateTime::<Utc>::from_timestamp(clock_ref.load(Ordering::SeqCst), 0).unwrap()
+        });
+
+        let cfg = DesktopRuntimeConfig {
+            server_url: "http://127.0.0.1:18080".to_owned(),
+            nextcloud_url: "http://127.0.0.1:18088".to_owned(),
+            config_dir: tmp.path().join("cfg"),
+            sync_root: Some(tmp.path().join("sync")),
+            storage_backend: StorageBackendConfig::default(),
+            sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            pinned_capability_key_fingerprint: None,
+            kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+        };
+        let state = DesktopAppState::with_clock(cfg, clock).unwrap();
+
+        let session_id = Uuid::new_v4();
+        let access_expires_at = base_time + chrono::Duration::seconds(access_ttl_secs);
+        let local_session = LocalSession {
+            version: 1,
+            server_url: "http://127.0.0.1:18080".to_owned(),
+            user_id: "usr_expiry_test".to_owned(),
+            username: "expiry@veil.test".to_owned(),
+            session_id,
+            role: "user".to_owned(),
+            access_token: SecretText::new("access-secret-token".to_owned()),
+            refresh_token: SecretText::new("refresh-secret-token".to_owned()),
+            access_expires_at,
+            refresh_expires_at: access_expires_at + chrono::Duration::seconds(3600),
+            totp_enrolled: true,
+            step_up_token: Some(SecretText::new("step-up-secret".to_owned())),
+            step_up_verified_at: Some(base_time),
+            step_up_expires_at: Some(access_expires_at),
+            active_device_id: Some("dev_expiry_test".to_owned()),
+        };
+        let session_handle = state.session_registry.register_secret(local_session);
+        *lock_unpoisoned(&state.session) = SessionSlot::Authenticated {
+            handle: session_handle,
+            user_id: "usr_expiry_test".to_owned(),
+            username: "expiry@veil.test".to_owned(),
+            session_id,
+            role: "user".to_owned(),
+            totp_enrolled: true,
+            totp_verified: true,
+            access_expires_at,
+            step_up_expires_at: Some(access_expires_at),
+            active_device_id: Some("dev_expiry_test".to_owned()),
+        };
+
+        let doc_id = Uuid::new_v4();
+        let claim_expires_at = base_time + chrono::Duration::seconds(claim_ttl_secs);
+        let doc_registry = PurgeRegistry::new();
+        let meta = DocumentMetadata::new(
+            "secret.md".to_owned(),
+            "/Docs/secret.md".to_owned(),
+            "text/markdown".to_owned(),
+            1,
+            base_time,
+            base_time,
+        )
+        .unwrap();
+        let plaintext = ZeroizingPlaintext::with_policy(
+            b"CONFIDENTIAL_PLAINTEXT_SENTINEL",
+            MemoryLockPolicy::BestEffort,
+        )
+        .unwrap();
+        let meta_handle = doc_registry.register_secret(meta);
+        let pt_handle = doc_registry.register_secret(plaintext);
+        let summary = OpenDocumentSessionDto {
+            document_session_id: doc_id,
+            workspace_id: "ws_expiry_test".to_owned(),
+            resource_id: "res_expiry_test".to_owned(),
+            opaque_blob_id: "blob_expiry_test".to_owned(),
+            key_version: 1,
+            cipher_suite: "aes-256-gcm".to_owned(),
+            claim_id: Uuid::new_v4(),
+            server_key_id: "kid_1".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            watermark_required: false,
+            watermark_label: None,
+            original_filename: "secret.md".to_owned(),
+            virtual_path: "/Docs/secret.md".to_owned(),
+            mime_hint: "text/markdown".to_owned(),
+            document_version: 1,
+            plaintext_bytes: 31,
+            plaintext_sha256: "00".repeat(32),
+            created_at: base_time,
+            modified_at: base_time,
+            opened_at: base_time,
+            claim_expires_at,
+        };
+        let active_doc = ActiveDocumentSession {
+            summary,
+            blob_version: VersionToken::new("v1").unwrap(),
+            doc_registry,
+            _metadata_handle: meta_handle,
+            _plaintext_handle: pt_handle,
+        };
+        lock_unpoisoned(&state.active_documents)
+            .docs
+            .insert(doc_id, active_doc);
+
+        let session_purge_hits = Arc::new(AtomicUsize::new(0));
+        let sp_clone = Arc::clone(&session_purge_hits);
+        let _ = state
+            .session_purge_registry()
+            .register_hook(move |_reason| {
+                sp_clone.fetch_add(1, Ordering::SeqCst);
+            });
+
+        let doc_close_hits = Arc::new(AtomicUsize::new(0));
+        let dc_clone = Arc::clone(&doc_close_hits);
+        state.register_document_close_hook(move |closed_id| {
+            if closed_id == doc_id {
+                dc_clone.fetch_add(1, Ordering::SeqCst);
+            }
+            1
+        });
+
+        (
+            tmp,
+            state,
+            clock_unix,
+            session_id,
+            doc_id,
+            session_purge_hits,
+            doc_close_hits,
+        )
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn expired_access_token_enforces_and_purges_ram_across_all_session_accessors() {
+        use std::sync::atomic::Ordering;
+
+        let base = DateTime::<Utc>::from_timestamp(1_760_000_000, 0).unwrap();
+
+        // 1. `with_active_document_plaintext` purges expired session + active docs.
+        {
+            let (_tmp, state, clock, sid, doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 120);
+            assert!(state.is_authenticated_session_active(sid));
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+            let err = state
+                .with_active_document_plaintext(doc_id, Some(sid), |_, _, _| Ok(()))
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 2. `document_session_summary` purges expired session + active docs.
+        {
+            let (_tmp, state, clock, _sid, doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 120);
+            clock.store(base.timestamp() + 61, Ordering::SeqCst);
+            let err = state.document_session_summary(doc_id).unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 3. `authenticated_session_identity` purges expired session + active docs.
+        {
+            let (_tmp, state, clock, sid, _doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 120);
+            assert!(state.authenticated_session_identity(sid).is_ok());
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+            let err = state.authenticated_session_identity(sid).unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 4. `is_authenticated_session` / `is_authenticated_session_active` returns false and purges.
+        {
+            let (_tmp, state, clock, sid, _doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 120);
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+            assert!(!state.is_authenticated_session_active(sid));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 5. `clone_authenticated_session` purges expired session + active docs.
+        {
+            let (_tmp, state, clock, _sid, _doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 120);
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+            let op_reg = PurgeRegistry::new();
+            let err = state.clone_authenticated_session(&op_reg).unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 6. `clone_authenticated_session_with_epochs` purges expired session + active docs.
+        {
+            let (_tmp, state, clock, _sid, _doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 120);
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+            let op_reg = PurgeRegistry::new();
+            let err = state
+                .clone_authenticated_session_with_epochs(&op_reg)
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 7. `verify_save_session_continuity` purges expired session + active docs.
+        {
+            let (_tmp, state, clock, sid, doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 120);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+            let err = state
+                .verify_save_session_continuity(sid, doc_id, switch_epoch)
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 8. `commit_saved_document_state` purges expired session + active docs.
+        {
+            let (_tmp, state, clock, sid, doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 120);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+            let commit = SavedDocumentCommit {
+                opaque_blob_id: "blob_v2".to_owned(),
+                blob_version: VersionToken::new("v2").unwrap(),
+                key_version: 2,
+                cipher_suite: "aes-256-gcm".to_owned(),
+                metadata: DocumentMetadata::new(
+                    "secret.md".to_owned(),
+                    "/Docs/secret.md".to_owned(),
+                    "text/markdown".to_owned(),
+                    2,
+                    base,
+                    base,
+                )
+                .unwrap(),
+                plaintext: ZeroizingPlaintext::with_policy(
+                    b"NEW_PLAINTEXT",
+                    MemoryLockPolicy::BestEffort,
+                )
+                .unwrap(),
+                plaintext_bytes: 13,
+                plaintext_sha256: "11".repeat(32),
+                claim_expires_at: base + chrono::Duration::seconds(300),
+            };
+            let err = state
+                .commit_saved_document_state(sid, doc_id, switch_epoch, commit)
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn expired_claim_enforces_and_purges_document_from_ram_deterministically() {
+        use std::sync::atomic::Ordering;
+
+        let base = DateTime::<Utc>::from_timestamp(1_760_000_000, 0).unwrap();
+
+        // 1. `with_active_document_plaintext` removes & purges expired doc while keeping session active.
+        {
+            let (_tmp, state, clock, sid, doc_id, _sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 3600, 30);
+            clock.store(base.timestamp() + 30, Ordering::SeqCst);
+            let err = state
+                .with_active_document_plaintext(doc_id, Some(sid), |_, _, _| Ok(()))
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::CapabilityDenied(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+            assert!(state.is_authenticated_session_active(sid));
+        }
+
+        // 2. `document_session_summary` removes & purges expired doc.
+        {
+            let (_tmp, state, clock, sid, doc_id, _sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 3600, 30);
+            clock.store(base.timestamp() + 30, Ordering::SeqCst);
+            let err = state.document_session_summary(doc_id).unwrap_err();
+            assert!(matches!(err, DesktopError::CapabilityDenied(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+            assert!(state.is_authenticated_session_active(sid));
+        }
+
+        // 3. `verify_save_session_continuity` removes & purges expired doc.
+        {
+            let (_tmp, state, clock, sid, doc_id, _sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 3600, 30);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            clock.store(base.timestamp() + 30, Ordering::SeqCst);
+            let err = state
+                .verify_save_session_continuity(sid, doc_id, switch_epoch)
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::CapabilityDenied(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 4. `commit_saved_document_state` removes & purges doc on expired existing claim OR expired commit claim.
+        for (doc_claim_ttl, commit_claim_offset) in [(30, 300), (300, 30)] {
+            let (_tmp, state, clock, sid, doc_id, _sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 3600, doc_claim_ttl);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            clock.store(base.timestamp() + 45, Ordering::SeqCst);
+            let commit = SavedDocumentCommit {
+                opaque_blob_id: "blob_v2".to_owned(),
+                blob_version: VersionToken::new("v2").unwrap(),
+                key_version: 2,
+                cipher_suite: "aes-256-gcm".to_owned(),
+                metadata: DocumentMetadata::new(
+                    "secret.md".to_owned(),
+                    "/Docs/secret.md".to_owned(),
+                    "text/markdown".to_owned(),
+                    2,
+                    base,
+                    base,
+                )
+                .unwrap(),
+                plaintext: ZeroizingPlaintext::with_policy(
+                    b"NEW_PLAINTEXT",
+                    MemoryLockPolicy::BestEffort,
+                )
+                .unwrap(),
+                plaintext_bytes: 13,
+                plaintext_sha256: "22".repeat(32),
+                claim_expires_at: base + chrono::Duration::seconds(commit_claim_offset),
+            };
+            let err = state
+                .commit_saved_document_state(sid, doc_id, switch_epoch, commit)
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::CapabilityDenied(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn open_document_session_commit_rejects_and_purges_on_mid_open_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base = DateTime::<Utc>::from_timestamp(1_760_000_000, 0).unwrap();
+        let ws_id = WorkspaceId::new("ws_unit_1").unwrap();
+
+        let make_candidate_doc = |claim_expires_at: DateTime<Utc>| -> (
+            ActiveDocumentSession,
+            SharedSecretHandle<ZeroizingPlaintext>,
+            Arc<AtomicUsize>,
+        ) {
+            let doc_id = Uuid::new_v4();
+            let doc_registry = PurgeRegistry::new();
+            let doc_purge_hits = Arc::new(AtomicUsize::new(0));
+            let doc_purge_ref = Arc::clone(&doc_purge_hits);
+            doc_registry.register_hook(move |_| {
+                doc_purge_ref.fetch_add(1, Ordering::SeqCst);
+            });
+            let meta = DocumentMetadata::new(
+                "mid_open.md".to_owned(),
+                "/Docs/mid_open.md".to_owned(),
+                "text/markdown".to_owned(),
+                1,
+                base,
+                base,
+            )
+            .unwrap();
+            let plaintext = ZeroizingPlaintext::with_policy(
+                b"NEWLY_DOWNLOADED_MID_OPEN_SECRET",
+                MemoryLockPolicy::BestEffort,
+            )
+            .unwrap();
+            let meta_handle = doc_registry.register_secret(meta);
+            let pt_handle = doc_registry.register_secret(plaintext);
+            let pt_probe = pt_handle.clone();
+            let summary = OpenDocumentSessionDto {
+                document_session_id: doc_id,
+                workspace_id: "ws_unit_1".to_owned(),
+                resource_id: "res_mid_open".to_owned(),
+                opaque_blob_id: "blob_mid_open".to_owned(),
+                key_version: 1,
+                cipher_suite: "aes-256-gcm".to_owned(),
+                claim_id: Uuid::new_v4(),
+                server_key_id: "kid_1".to_owned(),
+                access_mode: CapabilityAccessMode::Editable,
+                watermark_required: false,
+                watermark_label: None,
+                original_filename: "mid_open.md".to_owned(),
+                virtual_path: "/Docs/mid_open.md".to_owned(),
+                mime_hint: "text/markdown".to_owned(),
+                document_version: 1,
+                plaintext_bytes: 32,
+                plaintext_sha256: "33".repeat(32),
+                created_at: base,
+                modified_at: base,
+                opened_at: base,
+                claim_expires_at,
+            };
+            let candidate = ActiveDocumentSession {
+                summary,
+                blob_version: VersionToken::new("v1").unwrap(),
+                doc_registry,
+                _metadata_handle: meta_handle,
+                _plaintext_handle: pt_handle,
+            };
+            (candidate, pt_probe, doc_purge_hits)
+        };
+
+        // 1. Mid-open access token expiry: rejects insertion, locks session, purges BOTH
+        //    previously open documents AND the newly downloaded candidate document's plaintext.
+        {
+            let (_tmp, state, clock, sid, _existing_doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 300);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            let display_epoch =
+                lock_unpoisoned(&state.active_documents).display_protection_purge_epoch;
+            let (candidate, pt_probe, candidate_purge_hits) =
+                make_candidate_doc(base + chrono::Duration::seconds(300));
+
+            // Advance clock to exact access_expires_at while the open was in flight.
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+
+            let err = state
+                .commit_opened_document_session(
+                    sid,
+                    &ws_id,
+                    switch_epoch,
+                    display_epoch,
+                    None,
+                    None,
+                    candidate,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, DesktopError::SessionLocked(_)),
+                "mid-open access expiry must fail closed with SessionLocked, got: {err:?}"
+            );
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(matches!(
+                *lock_unpoisoned(&state.session),
+                SessionSlot::Locked { .. }
+            ));
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+            assert!(
+                candidate_purge_hits.load(Ordering::SeqCst) >= 1,
+                "newly downloaded document PurgeRegistry must fire on commit-time rejection"
+            );
+            pt_probe.with_lock(|pt| {
+                assert!(
+                    pt.try_as_slice().is_err(),
+                    "newly downloaded plaintext buffer must be zeroized/purged on mid-open expiry"
+                );
+            });
+        }
+
+        // 2. Mid-open capability claim expiry (while session remains valid): rejects insertion
+        //    with CapabilityDenied, purges the newly downloaded document, and leaves the active
+        //    session + existing non-expired document intact.
+        {
+            let (_tmp, state, clock, sid, _existing_doc_id, _sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 3600, 300);
+            let switch_epoch = lock_unpoisoned(&state.active_documents).workspace_switch_epoch;
+            let display_epoch =
+                lock_unpoisoned(&state.active_documents).display_protection_purge_epoch;
+            let (candidate, pt_probe, candidate_purge_hits) =
+                make_candidate_doc(base + chrono::Duration::seconds(30));
+
+            // Advance clock to exact candidate claim_expires_at (before access_expires_at).
+            clock.store(base.timestamp() + 30, Ordering::SeqCst);
+
+            let err = state
+                .commit_opened_document_session(
+                    sid,
+                    &ws_id,
+                    switch_epoch,
+                    display_epoch,
+                    None,
+                    None,
+                    candidate,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, DesktopError::CapabilityDenied(_)),
+                "mid-open claim expiry must fail closed with CapabilityDenied, got: {err:?}"
+            );
+            assert_eq!(state.open_document_session_count(), 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 0);
+            assert!(state.is_authenticated_session_active(sid));
+            assert!(
+                candidate_purge_hits.load(Ordering::SeqCst) >= 1,
+                "expired candidate document PurgeRegistry must fire on commit-time rejection"
+            );
+            pt_probe.with_lock(|pt| {
+                assert!(
+                    pt.try_as_slice().is_err(),
+                    "expired candidate plaintext buffer must be zeroized/purged on rejection"
+                );
+            });
+        }
     }
 }

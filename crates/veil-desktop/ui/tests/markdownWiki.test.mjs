@@ -1535,13 +1535,24 @@ test("MarkdownWikiController handles mid-flight ViewOnly close, pageMetadataCach
       "dirty leaf promotion must warn via unsaved_confirm before discarding edits",
     );
 
-    // 6. M2 + device_id: In-flight wikiCreatePage forwards device_id and cancels on purgeLocalOnly!
+    // 6. M2 + device_id: Dirty `+ New Page` triggers unsaved_confirm; after confirming,
+    //    in-flight wikiCreatePage forwards device_id and cancels on purgeLocalOnly!
     const newPageBtn = findAll(
       controller.getElement(),
       (n) => n.tagName === "BUTTON" && n.textContent === "+ New Page",
     )[0];
     assert.ok(newPageBtn);
     newPageBtn.click();
+    assert.ok(
+      controller.getElement().textContent.includes("Discard unsaved changes"),
+      "dirty + New Page must warn via unsaved_confirm before opening create form",
+    );
+    const discardBtn = findAll(
+      controller.getElement(),
+      (n) => n.tagName === "BUTTON" && n.textContent === "Discard & Navigate",
+    )[0];
+    assert.ok(discardBtn, "Discard & Navigate button must appear in unsaved_confirm");
+    discardBtn.click();
     const titleInput = findAll(
       controller.getElement(),
       (n) => n.tagName === "INPUT" && n.name === "wiki_new_page_title",
@@ -1801,4 +1812,178 @@ test("parseMarkdownDocument never spins or truncates on non-ASCII/tab-prefixed b
   assert.equal(rootIdxPlan.promoteTargetVirtualPath, "/index/Readme.md");
   assert.equal(rootIdxPlan.targetVirtualPath, "/index/Root Child.md");
 });
+
+test("[PR2 Item 6] Unsaved wiki edits trigger unsaved_confirm before + New Page, unresolved [[wikilink]], and + New Subpage on Readme.md", async () => {
+  await withMockDom(async () => {
+    const tree = makeSampleWorkspaceTree("editable");
+
+    const controller = new MarkdownWikiController({
+      getDeviceId: () => "dev-wiki-dirty",
+      ipc: {
+        editorApplyEdit: async () => ({}),
+        editorSaveDocument: async () => ({}),
+        editorIoCloseDocument: async () => ({}),
+        openViewOnlyDescriptor: async () => ({}),
+        fetchViewOnlyPayload: async () => new Uint8Array(),
+        closeViewOnlyDocument: async () => ({}),
+        wikiCreatePage: async () => ({}),
+        wikiCreateSubpage: async () => ({}),
+      },
+    });
+
+    controller.openEditableBuffer(
+      {
+        document: {
+          document_session_id: "doc-readme-dirty",
+          workspace_id: tree.workspace_id,
+          resource_id: "res_root_readme",
+          opaque_blob_id: "blob_res_root_readme",
+          key_version: 1,
+          cipher_suite: "aes-256-gcm",
+          claim_id: "claim-1",
+          server_key_id: "kid-1",
+          access_mode: "editable",
+          watermark_required: false,
+          original_filename: "Readme.md",
+          virtual_path: "/Readme.md",
+          mime_hint: "text/markdown",
+          document_version: 1,
+          plaintext_bytes: 40,
+          plaintext_sha256: "abc",
+          created_at: "2026-01-01T00:00:00Z",
+          modified_at: "2026-01-01T00:00:00Z",
+          claim_expires_at: "2099-01-01T00:00:00Z",
+        },
+        buffer: {
+          document_session_id: "doc-readme-dirty",
+          workspace_id: tree.workspace_id,
+          resource_id: "res_root_readme",
+          original_filename: "Readme.md",
+          virtual_path: "/Readme.md",
+          format: "markdown",
+          revision: 1,
+          dirty: false,
+          plaintext_bytes: 40,
+          plaintext_sha256: "abc",
+          opened_at: "2026-01-01T00:00:00Z",
+          modified_at: "2026-01-01T00:00:00Z",
+          runtime: {
+            backend_kind: "embedded",
+            health: "healthy",
+            external_network_disabled: true,
+            disk_persistence_disabled: true,
+            restart_count: 0,
+            max_restarts: 3,
+            active_editor_sessions: 1,
+            detail: "ok",
+          },
+          content: {
+            format: "markdown",
+            text: "# Root Landing\nSee [[Missing Page]] for details.\n",
+          },
+        },
+      },
+      tree,
+      "sess-dirty",
+    );
+
+    // Edit the Readme.md landing page so `isDirty === true` (while `requiresPromotion === false`).
+    const textarea = findAll(
+      controller.getElement(),
+      (n) => n.tagName === "TEXTAREA",
+    )[0];
+    assert.ok(textarea);
+    textarea.value = "# Subfolder Landing\nUnsaved edits + [[Missing Page]]\n";
+    textarea.dispatchEvent({ type: "input" });
+
+    const assertUnsavedConfirmGuard = (triggerFn, label) => {
+      triggerFn();
+      assert.ok(
+        controller.getElement().textContent.includes("Discard unsaved changes"),
+        `${label} MUST show unsaved_confirm prompt before discarding edits`,
+      );
+      assert.equal(
+        findAll(
+          controller.getElement(),
+          (n) => n.tagName === "INPUT" && n.name === "wiki_new_page_title",
+        ).length,
+        0,
+        `${label} MUST NOT render create_page form before user confirms`,
+      );
+
+      // Clicking Cancel dismisses prompt and preserves unsaved edits!
+      const cancelBtn = findAll(
+        controller.getElement(),
+        (n) => n.tagName === "BUTTON" && n.textContent === "Cancel",
+      )[0];
+      assert.ok(cancelBtn, `${label} must provide Cancel button`);
+      cancelBtn.click();
+      assert.equal(
+        controller.getElement().textContent.includes("Discard unsaved changes"),
+        false,
+      );
+      assert.ok(
+        textarea.value.includes("Unsaved edits"),
+        `${label} Cancel must preserve unsaved edits`,
+      );
+
+      // Triggering again and clicking Discard & Navigate opens the create form!
+      triggerFn();
+      const discardBtn = findAll(
+        controller.getElement(),
+        (n) => n.tagName === "BUTTON" && n.textContent === "Discard & Navigate",
+      )[0];
+      assert.ok(discardBtn, `${label} must provide Discard & Navigate button`);
+      discardBtn.click();
+      const titleInput = findAll(
+        controller.getElement(),
+        (n) => n.tagName === "INPUT" && n.name === "wiki_new_page_title",
+      )[0];
+      assert.ok(
+        titleInput,
+        `${label} must open create_page form after Discard & Navigate`,
+      );
+      // Dismiss create form via Cancel so next trigger starts clean.
+      const cancelCreateBtn = findAll(
+        controller.getElement(),
+        (n) => n.tagName === "BUTTON" && n.textContent === "Cancel",
+      )[0];
+      cancelCreateBtn.click();
+    };
+
+    // Case A: `+ New Page`
+    assertUnsavedConfirmGuard(() => {
+      const btn = findAll(
+        controller.getElement(),
+        (n) => n.tagName === "BUTTON" && n.textContent === "+ New Page",
+      )[0];
+      assert.ok(btn);
+      btn.click();
+    }, "+ New Page");
+
+    // Case B: `+ New Subpage` on a `Readme.md` landing page (`requiresPromotion === false`)
+    assertUnsavedConfirmGuard(() => {
+      const btn = findAll(
+        controller.getElement(),
+        (n) => n.tagName === "BUTTON" && n.textContent === "+ New Subpage",
+      )[0];
+      assert.ok(btn);
+      btn.click();
+    }, "+ New Subpage on Readme.md");
+
+    // Case C: clicking an unresolved `[[Missing Page]]` wikilink in the preview pane
+    assertUnsavedConfirmGuard(() => {
+      const linkBtn = findAll(
+        controller.getElement(),
+        (n) =>
+          n.tagName === "BUTTON" &&
+          n.className.includes("wiki-wikilink-btn") &&
+          n.textContent.includes("Missing Page"),
+      )[0];
+      assert.ok(linkBtn, "unresolved wikilink button must be rendered");
+      linkBtn.click();
+    }, "unresolved [[wikilink]]");
+  });
+});
+
 

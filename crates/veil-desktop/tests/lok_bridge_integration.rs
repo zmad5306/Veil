@@ -67,7 +67,7 @@ use veil_cli::{
 use veil_crypto::KdfParams;
 use veil_desktop::{
     ChannelLokEventSink, DesktopAppState, DesktopError, DesktopRuntimeConfig,
-    EVENT_LOK_CELL_ADDRESS, EVENT_LOK_CELL_FORMULA, EVENT_LOK_PARTS_CHANGED,
+    EVENT_LOK_CELL_ADDRESS, EVENT_LOK_CELL_FORMULA, EVENT_LOK_CURSOR, EVENT_LOK_PARTS_CHANGED,
     EVENT_LOK_STATE_CHANGED, EditorIoCloseRequest, EditorIoService, EditorSaveDocumentRequest,
     LOK_TILE_BINARY_HEADER_BYTES, LoginRequest, LokBridgeConfig, LokBridgeManager,
     LokDocumentSessionRefRequest, LokOpenDocumentRequest, LokPostKeyRequest, LokPostMouseRequest,
@@ -3135,5 +3135,156 @@ async fn lok_real_libreofficekit_ospipe_async_cancellation_mid_spawn_zero_leak()
         tmp_before,
         snapshot_ephemeral_lok_entries(&tmp_dir),
         "cancelled real-LOK open_document under OsPipeOnly MUST leave zero vh-*/vlok-* entries in temp_dir"
+    );
+}
+
+#[tokio::test]
+async fn lok_open_document_returns_initial_events_for_writer_and_calc() {
+    let h = LokIntegrationHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice_cfg = h.work_dir.path().join("alice_initial_events_cfg");
+    fs::create_dir_all(&alice_cfg).unwrap();
+
+    let (alice_id, alice_totp) = h
+        .provision_user(
+            &alice_cfg,
+            "alice-init-ev@veil.test",
+            "AliceInitEv!99",
+            "dev_init_ev",
+            "init-ev-ks-99",
+        )
+        .await;
+    let ws_id = h
+        .create_workspace(
+            &mut admin,
+            &alice_id,
+            &alice_cfg,
+            &alice_totp,
+            "LokInitEventsWS",
+        )
+        .await;
+
+    let (docx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "init-ev-ks-99",
+            &alice_totp,
+            "init.docx",
+            "init/init.docx",
+            &build_real_docx_fixture("Initial Event Writer Paragraph"),
+        )
+        .await;
+    let (xlsx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "init-ev-ks-99",
+            &alice_totp,
+            "init.xlsx",
+            "init/init.xlsx",
+            &build_real_xlsx_fixture("Q4"),
+        )
+        .await;
+
+    let state = h.desktop_state(&alice_cfg);
+    let session_id = h
+        .login_desktop(
+            &state,
+            "alice-init-ev@veil.test",
+            "AliceInitEv!99",
+            &alice_totp,
+        )
+        .await;
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+    let lok_bridge = Arc::new(LokBridgeManager::with_config(
+        LokBridgeConfig {
+            launch_mode: LokWorkerLaunchMode::InProcessMockPipe,
+            ..LokBridgeConfig::default()
+        },
+        state.sandbox_posture_manager(),
+    ));
+    let _lok_hook = lok_bridge.attach_to_desktop_state(&state, &editor_io);
+    let sink = NoopLokEventSink;
+
+    // 1. Writer open must include initial cursor event in `LokOpenDocumentResponseDto.initial_events`.
+    let docx_open = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &sink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(docx_res),
+                device_id: None,
+                passphrase: Some(SecretText::new("init-ev-ks-99")),
+                expected_session_id: Some(session_id),
+                close_previous_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let docx_id_str = docx_open.document.document_session_id.to_string();
+    assert!(
+        !docx_open.initial_events.is_empty(),
+        "Writer lok_open_document response MUST include captured initial_events"
+    );
+    assert!(
+        docx_open.initial_events.iter().any(|ev| {
+            ev.event == EVENT_LOK_CURSOR
+                && ev
+                    .payload
+                    .get("document_session_id")
+                    .and_then(Value::as_str)
+                    == Some(docx_id_str.as_str())
+        }),
+        "Writer initial_events must include veil://lok-cursor scoped to opened doc, got: {:?}",
+        docx_open.initial_events
+    );
+
+    // 2. Calc open must include initial cursor + cell formula/address events.
+    let xlsx_open = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &sink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id),
+                resource_id: Some(xlsx_res),
+                device_id: None,
+                passphrase: Some(SecretText::new("init-ev-ks-99")),
+                expected_session_id: Some(session_id),
+                close_previous_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let xlsx_id_str = xlsx_open.document.document_session_id.to_string();
+    assert!(
+        xlsx_open.initial_events.iter().any(|ev| {
+            ev.event == EVENT_LOK_CURSOR
+                && ev
+                    .payload
+                    .get("document_session_id")
+                    .and_then(Value::as_str)
+                    == Some(xlsx_id_str.as_str())
+        }),
+        "Calc initial_events must include veil://lok-cursor, got: {:?}",
+        xlsx_open.initial_events
+    );
+    assert!(
+        xlsx_open.initial_events.iter().any(|ev| {
+            (ev.event == EVENT_LOK_CELL_FORMULA || ev.event == EVENT_LOK_CELL_ADDRESS)
+                && ev
+                    .payload
+                    .get("document_session_id")
+                    .and_then(Value::as_str)
+                    == Some(xlsx_id_str.as_str())
+        }),
+        "Calc initial_events must include initial A1 cell formula/address event, got: {:?}",
+        xlsx_open.initial_events
     );
 }
