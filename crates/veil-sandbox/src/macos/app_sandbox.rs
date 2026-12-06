@@ -1918,8 +1918,9 @@ pub struct MacOsSandboxEnvironment {
     /// `true` when the current process is verified to run inside an active macOS App Sandbox container.
     pub inside_app_sandbox: bool,
     /// `true` when the current process is kernel-verified via both `Security.framework` `SecTask`
-    /// entitlements (`com.apple.security.app-sandbox = true`, with `network.client`,
-    /// `network.server`, and `temporary-exception.sbpl` all absent or explicitly `false`) **and**
+    /// entitlements (`com.apple.security.app-sandbox = true`, with `com.apple.security.inherit`,
+    /// `network.client`, `network.server`, and `temporary-exception.sbpl` all absent or explicitly
+    /// `false`) **and**
     /// `sandbox_check(getpid(), "network-outbound", SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT) > 0`
     /// to strictly deny outbound networking.
     pub parent_denies_outbound_network: bool,

@@ -1099,12 +1099,13 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
         }
     }
 
-    let has_bound_supervisor_transitions = supervisor_type_transitions.iter().any(|subj| {
-        supervisor_process_transitions.contains(subj)
-            && supervisor_process2_perms
-                .get(subj)
-                .is_some_and(|&(has_nnp, has_nosuid)| has_nnp && has_nosuid)
-    });
+    let has_bound_supervisor_transitions = !supervisor_type_transitions.is_empty()
+        && supervisor_type_transitions.iter().all(|subj| {
+            supervisor_process_transitions.contains(subj)
+                && supervisor_process2_perms
+                    .get(subj)
+                    .is_some_and(|&(has_nnp, has_nosuid)| has_nnp && has_nosuid)
+        });
 
     let te_requirements: &[(&str, bool)] = &[
         ("policy_module(veil_worker, ...)", has_policy_module),
@@ -1375,6 +1376,7 @@ fn validate_selinux_role_stmt(stmt: &str) -> Result<(), SandboxError> {
         || types_set.negated
         || types_set.wildcard
         || !types_set.excluded.is_empty()
+        || types_set.items.is_empty()
     {
         return Err(SandboxError::InvalidPolicy(format!(
             "SELinux .te contains invalid or trailing tokens in role statement `{stmt}`"
@@ -1426,6 +1428,7 @@ fn validate_selinux_type_transition(
     }
     let targets_process = classes.negated
         || classes.wildcard
+        || classes.items.is_empty()
         || classes.items.contains(&"process")
         || classes.items.contains(&"process2");
     if selinux_subject_matches_worker(&subjects)
@@ -1437,23 +1440,28 @@ fn validate_selinux_type_transition(
         )));
     }
 
-    if default_type == "veil_worker_t"
-        && !subjects.negated
-        && !subjects.wildcard
-        && subjects.excluded.is_empty()
-        && !targets.negated
-        && !targets.wildcard
-        && targets.excluded.is_empty()
-        && targets.items.contains(&"veil_worker_exec_t")
-        && !classes.negated
-        && !classes.wildcard
-        && classes.excluded.is_empty()
-        && classes.items == ["process"]
-    {
+    if default_type == "veil_worker_t" && targets_process {
+        if subjects.negated
+            || subjects.wildcard
+            || !subjects.excluded.is_empty()
+            || subjects.items.is_empty()
+            || subjects.items.contains(&"domain")
+            || subjects.items.contains(&"veil_worker_t")
+            || targets.negated
+            || targets.wildcard
+            || !targets.excluded.is_empty()
+            || targets.items != ["veil_worker_exec_t"]
+            || classes.negated
+            || classes.wildcard
+            || !classes.excluded.is_empty()
+            || classes.items != ["process"]
+        {
+            return Err(SandboxError::InvalidPolicy(format!(
+                "SELinux .te contains invalid process type_transition into `veil_worker_t`: `{stmt}`"
+            )));
+        }
         for &subj in &subjects.items {
-            if subj != "veil_worker_t" && subj != "domain" {
-                supervisor_type_transitions.insert(subj.to_owned());
-            }
+            supervisor_type_transitions.insert(subj.to_owned());
         }
     }
 
@@ -1984,7 +1992,7 @@ fn take_selinux_token_set(input: &str, stop_at_colon: bool) -> Option<(SelinuxTo
                 return None;
             }
         }
-        if next_is_excluded || (items.is_empty() && excluded.is_empty()) {
+        if next_is_excluded || items.is_empty() {
             return None;
         }
         return Some((
@@ -2044,6 +2052,11 @@ fn parse_selinux_av_rule(stmt: &str) -> Option<SelinuxAvRule<'_>> {
 }
 
 fn selinux_subject_matches_worker(subjects: &SelinuxTokenSet<'_>) -> bool {
+    // Defense-in-depth fail-closed guard: an empty positive item list (such as an exclusion-only
+    // braced set `{ -unconfined_t }`) must never silently bypass worker rule validation.
+    if subjects.items.is_empty() {
+        return true;
+    }
     if subjects.negated {
         // Fail closed on double negation (`~{ ... -item }`, e.g. `~{ veil_worker_t -veil_worker_t }`
         // or `~{ * -veil_worker_t }`); otherwise set complement `~{ ... }` applies to `veil_worker_t`
@@ -3801,8 +3814,115 @@ neverallow veil_worker_t file_type:file ~{ write create unlink };
             "allow unconfined_t veil_worker_t:{ process process2 } { transition nnp_transition nosuid_transition };",
         );
         assert!(
-            validate_selinux_policy(&cross_class_mixed, SELINUX_VEIL_WORKER_FC).is_err(),
+            matches!(
+                validate_selinux_policy(&cross_class_mixed, SELINUX_VEIL_WORKER_FC),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
             "cross-class {{ process process2 }} allow rule must fail closed"
+        );
+    }
+
+    #[test]
+    fn selinux_validator_blocks_decoy_supervisor_and_exclusion_only_bypasses() {
+        // SE_C1: Decoy supervisor with full transition + process2 MUST NOT mask another
+        // declared supervisor (`unconfined_t`) that is missing `process2`.
+        let decoy_partial_coverage = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+            "type_transition decoy_t veil_worker_exec_t:process veil_worker_t;\n\
+             allow decoy_t veil_worker_t:process transition;\n\
+             allow decoy_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+        );
+        assert!(
+            matches!(
+                validate_selinux_policy(&decoy_partial_coverage, SELINUX_VEIL_WORKER_FC),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
+            "SE_C1: decoy supervisor must not mask unconfined_t missing process2"
+        );
+
+        // SE_C2: Braced multi-supervisor `type_transition { unconfined_t decoy_t }` where
+        // only `decoy_t` carries `process:transition` + `process2` MUST fail closed.
+        let braced_partial_coverage = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process transition;\n\
+allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };\n\
+type_transition unconfined_t veil_worker_exec_t:process veil_worker_t;",
+            "type_transition { unconfined_t decoy_t } veil_worker_exec_t:process veil_worker_t;\n\
+allow decoy_t veil_worker_t:process transition;\n\
+allow decoy_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+        );
+        assert!(
+            matches!(
+                validate_selinux_policy(&braced_partial_coverage, SELINUX_VEIL_WORKER_FC),
+                Err(SandboxError::InvalidPolicy(_))
+            ),
+            "SE_C2: braced multi-supervisor type_transition with partial coverage must fail closed"
+        );
+
+        // Legitimate multi-supervisor policy where EVERY declared supervisor carries full
+        // `process:transition` + `process2:{nnp_transition, nosuid_transition}` MUST pass.
+        let valid_multi_supervisor = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process transition;\n\
+allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };\n\
+type_transition unconfined_t veil_worker_exec_t:process veil_worker_t;",
+            "type_transition { unconfined_t veil_desktop_t } veil_worker_exec_t:process veil_worker_t;\n\
+allow { unconfined_t veil_desktop_t } veil_worker_t:process transition;\n\
+allow { unconfined_t veil_desktop_t } veil_worker_t:process2 { nnp_transition nosuid_transition };",
+        );
+        validate_selinux_policy(&valid_multi_supervisor, SELINUX_VEIL_WORKER_FC)
+            .expect("legitimate multi-supervisor policy with complete process2 coverage must pass");
+
+        // SE_D7: Exclusion-only braced subject sets (`{ -unconfined_t }`) MUST fail closed in
+        // both AV allow rules and `type_transition` rules, plus defense-in-depth in
+        // `selinux_subject_matches_worker`.
+        for (label, snippet) in [
+            (
+                "SE_D7_allow_exclusion_only_subject",
+                "allow { -unconfined_t } self:tcp_socket create;",
+            ),
+            (
+                "SE_D7_allow_spaced_exclusion_only_subject",
+                "allow { - unconfined_t } self:tcp_socket create;",
+            ),
+            (
+                "SE_D7_type_transition_exclusion_only_subject",
+                "type_transition { -unconfined_t } lib_t:process unconfined_t;",
+            ),
+            (
+                "decoy_bypass_excluded_type_transition_into_worker",
+                "type_transition { extra_sup_t -foo_t } veil_worker_exec_t:process veil_worker_t;",
+            ),
+            (
+                "decoy_bypass_wildcard_type_transition_into_worker",
+                "type_transition * veil_worker_exec_t:process veil_worker_t;",
+            ),
+            (
+                "decoy_bypass_domain_type_transition_into_worker",
+                "type_transition domain veil_worker_exec_t:process veil_worker_t;",
+            ),
+        ] {
+            let injected = format!("{}\n{snippet}\n", normalize_lf(SELINUX_VEIL_WORKER_TE));
+            assert!(
+                matches!(
+                    validate_selinux_policy(&injected, SELINUX_VEIL_WORKER_FC),
+                    Err(SandboxError::InvalidPolicy(_))
+                ),
+                "SELinux bypass `{label}` must return Err(SandboxError::InvalidPolicy(_))"
+            );
+        }
+
+        // Direct defense-in-depth check on `selinux_subject_matches_worker` with empty `items`.
+        let empty_items_set = SelinuxTokenSet {
+            negated: false,
+            wildcard: false,
+            items: Vec::new(),
+            excluded: vec!["unconfined_t"],
+        };
+        assert!(
+            selinux_subject_matches_worker(&empty_items_set),
+            "selinux_subject_matches_worker must fail closed (return true) when items is empty"
         );
     }
 
