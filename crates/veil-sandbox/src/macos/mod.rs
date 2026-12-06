@@ -10,7 +10,8 @@ pub use app_sandbox::{
     EntitlementsRole, MacOsAppSandboxExecutor, MacOsSandboxEnvironment, MacOsSandboxMode,
     ParentEntitlementState, SeatbeltProfileBuilder, audit_entitlements_xml, is_inside_app_sandbox,
     parent_entitlements_deny_outbound_network, parse_entitlements_plist, validate_entitlements,
-    validate_sbpl_path, validate_seatbelt_profile, verify_binary_entitlements_via_codesign,
+    validate_sbpl_path, validate_seatbelt_profile, validate_seatbelt_target_executable,
+    verify_binary_entitlements_via_codesign,
 };
 pub use secure_enclave::{
     AppleSecureEnclaveProvider, AuthenticatedEphemeralExchange, MAX_ATTESTATION_REFERENCE_LEN,

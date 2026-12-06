@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -66,9 +66,9 @@ use veil_crypto::{
 };
 use veil_desktop::{
     DesktopAppState, DesktopError, DesktopRuntimeConfig, DocxDocument, EditableDocumentContent,
-    EditorApplyEditRequest, EditorBindEndpoint, EditorEditOperation, EditorIoCloseRequest,
-    EditorIoOpenRequest, EditorIoService, EditorPersistenceHardening, EditorRuntimeBackend,
-    EditorRuntimeConfig, EditorRuntimeManager, EditorSaveDocumentRequest, EditorSavePolicy,
+    EditorApplyEditRequest, EditorEditOperation, EditorIoCloseRequest, EditorIoOpenRequest,
+    EditorIoService, EditorPersistenceHardening, EditorRuntimeBackend, EditorRuntimeConfig,
+    EditorRuntimeManager, EditorSaveDocumentRequest, EditorSavePolicy,
     GetDocumentWatermarkSpecRequest, ListWorkspaceEntriesRequest, LocalHeadlessEditorBackend,
     LoginRequest, MemoryTransportKind, OpenDocumentSessionRequest,
     ReportWatermarkFailClosedRequest, SimulatedEditorBackend, VerifyTotpRequest,
@@ -441,6 +441,8 @@ impl EditorIoHarness {
                     nextcloud_url: "http://127.0.0.1:8088".to_owned(),
                     config_dir: config_dir.to_path_buf(),
                     sync_root: Some(self.sync_root.path().to_path_buf()),
+                    storage_backend: veil_desktop::StorageBackendConfig::default(),
+                    sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
                 },
@@ -674,7 +676,7 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
         .await
         .unwrap();
 
-    assert_eq!(opened.transport_kind, MemoryTransportKind::TokioDuplexPipe);
+    assert_eq!(opened.transport_kind, MemoryTransportKind::OsMemoryPipe);
     assert_eq!(
         opened.persistence_hardening,
         EditorPersistenceHardening::hardened()
@@ -875,10 +877,7 @@ async fn scenario_2_persistence_hardening_enforced_on_local_and_mock_backends() 
         ),
     ];
 
-    let endpoint = EditorBindEndpoint::LoopbackTcp {
-        bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        port: 0,
-    };
+    let profile_uri = "file:///dev/shm/veil-lo-profile-test";
 
     for (label, bad_hardening) in invalid_configs {
         assert!(
@@ -917,8 +916,7 @@ async fn scenario_2_persistence_hardening_enforced_on_local_and_mock_backends() 
 
         assert!(matches!(
             LocalHeadlessEditorBackend::build_libreoffice_hardening_args(
-                &endpoint,
-                45000,
+                profile_uri,
                 &bad_hardening,
             ),
             Err(DesktopError::SecurityPolicyViolation(_))
@@ -954,13 +952,18 @@ async fn scenario_2_persistence_hardening_enforced_on_local_and_mock_backends() 
     assert_eq!(env_map.get("SAL_ENABLE_FILE_LOCKING"), Some(&"0"));
 
     let lo_args =
-        LocalHeadlessEditorBackend::build_libreoffice_hardening_args(&endpoint, 45123, &hardened)
+        LocalHeadlessEditorBackend::build_libreoffice_hardening_args(profile_uri, &hardened)
             .unwrap();
     assert!(lo_args.contains(&"--norestore".to_owned()));
     assert!(lo_args.contains(&"--nolockcheck".to_owned()));
     assert!(lo_args.contains(&"--nodefault".to_owned()));
     assert!(lo_args.contains(&"-env:SAL_ENABLE_FILE_LOCKING=0".to_owned()));
     assert!(lo_args.contains(&"-env:SAL_DISABLE_RECOVERY=1".to_owned()));
+    assert!(lo_args.contains(&format!("-env:UserInstallation={profile_uri}")));
+    assert!(
+        !lo_args.iter().any(|arg| arg.contains("--accept=socket")),
+        "unauthenticated loopback UNO TCP socket must never be passed"
+    );
 
     let mock_backend = Arc::new(SimulatedEditorBackend::new());
     let mgr = EditorRuntimeManager::new(
@@ -3451,6 +3454,8 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 nextcloud_url: "http://127.0.0.1:8088".to_owned(),
                 config_dir: alice_cfg.clone(),
                 sync_root: Some(harness.sync_root.path().to_path_buf()),
+                storage_backend: veil_desktop::StorageBackendConfig::default(),
+                sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
             },

@@ -402,6 +402,8 @@ impl EditorTestHarness {
                 nextcloud_url: "http://127.0.0.1:8088".to_owned(),
                 config_dir: config_dir.to_path_buf(),
                 sync_root: Some(self.sync_root.path().to_path_buf()),
+                storage_backend: veil_desktop::StorageBackendConfig::default(),
+                sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
             },
@@ -1275,14 +1277,9 @@ fn local_headless_backend_binds_real_loopback_and_supervises_subprocess_lifecycl
         {
             std::env::var_os("SYSTEMROOT")
                 .map(PathBuf::from)
-                .map(|root| root.join("System32").join("PING.EXE"))
+                .map(|root| root.join("System32").join("sort.exe"))
                 .filter(|p| p.exists())
-                .map(|p| {
-                    (
-                        p,
-                        vec!["-n".to_owned(), "30".to_owned(), "127.0.0.1".to_owned()],
-                    )
-                })
+                .map(|p| (p, Vec::new()))
         }
     };
 
@@ -1306,7 +1303,8 @@ fn local_headless_backend_binds_real_loopback_and_supervises_subprocess_lifecycl
                 .bound_endpoint
                 .as_deref()
                 .unwrap()
-                .starts_with("127.0.0.1:")
+                .starts_with("sandbox-pipe://"),
+            "external worker must use sandbox pipe endpoint with zero loopback TCP port"
         );
 
         // Live health probe confirms process is running
@@ -1323,32 +1321,20 @@ fn local_headless_backend_binds_real_loopback_and_supervises_subprocess_lifecycl
         assert_eq!(after.bound_endpoint, None);
     }
 
-    // 7d. Verify hardened LibreOffice CLI flags disable disk persistence & bind loopback/IPC only
-    let lo_tcp_args = LocalHeadlessEditorBackend::build_libreoffice_args(
-        &EditorBindEndpoint::LoopbackTcp {
-            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-        },
-        45123,
-    );
-    assert!(lo_tcp_args.contains(&"--headless".to_owned()));
-    assert!(lo_tcp_args.contains(&"--norestore".to_owned()));
-    assert!(lo_tcp_args.contains(&"--nolockcheck".to_owned()));
-    assert!(lo_tcp_args.contains(&"--nofirststartwizard".to_owned()));
-    assert!(lo_tcp_args
-        .iter()
-        .any(|a| a == "--accept=socket,host=127.0.0.1,port=45123;urp;StarOffice.ServiceManager"));
-
-    let lo_ipc_args = LocalHeadlessEditorBackend::build_libreoffice_args(
-        &EditorBindEndpoint::OsIpcChannel {
-            name: "veil_lo_pipe".to_owned(),
-        },
-        0,
-    );
+    // 7d. Verify hardened LibreOffice CLI flags disable disk persistence, use ephemeral
+    // `-env:UserInstallation=file://...`, and NEVER open unauthenticated loopback UNO TCP ports.
+    let profile_uri = "file:///dev/shm/veil-lo-profile-verify";
+    let lo_args = LocalHeadlessEditorBackend::build_libreoffice_args(profile_uri);
+    assert!(lo_args.contains(&"--headless".to_owned()));
+    assert!(lo_args.contains(&"--norestore".to_owned()));
+    assert!(lo_args.contains(&"--nolockcheck".to_owned()));
+    assert!(lo_args.contains(&"--nofirststartwizard".to_owned()));
+    assert!(lo_args.contains(&"-env:SAL_ENABLE_FILE_LOCKING=0".to_owned()));
+    assert!(lo_args.contains(&"-env:SAL_DISABLE_RECOVERY=1".to_owned()));
+    assert!(lo_args.contains(&format!("-env:UserInstallation={profile_uri}")));
     assert!(
-        lo_ipc_args
-            .iter()
-            .any(|a| a == "--accept=pipe,name=veil_lo_pipe;urp;StarOffice.ServiceManager")
+        !lo_args.iter().any(|a| a.contains("--accept=socket")),
+        "unauthenticated loopback UNO TCP socket must never be emitted"
     );
 }
 
@@ -1581,14 +1567,9 @@ fn find_benign_sleep_command() -> Option<(PathBuf, Vec<String>)> {
     {
         std::env::var_os("SYSTEMROOT")
             .map(PathBuf::from)
-            .map(|root| root.join("System32").join("PING.EXE"))
+            .map(|root| root.join("System32").join("sort.exe"))
             .filter(|p| p.exists())
-            .map(|p| {
-                (
-                    p,
-                    vec!["-n".to_owned(), "30".to_owned(), "127.0.0.1".to_owned()],
-                )
-            })
+            .map(|p| (p, Vec::new()))
     }
 }
 
@@ -1690,11 +1671,16 @@ fn concurrent_ensure_healthy_and_recovery_vs_purge_never_leak_or_resurrect_child
 }
 
 #[test]
-fn local_headless_backend_releases_loopback_port_before_child_spawn_no_eaddrinuse() {
+fn local_headless_backend_uses_sandbox_pipe_ephemeral_profile_and_kills_grandchild_tree() {
     if let Some((exe, args)) = find_benign_sleep_command() {
-        // 1) `use_libreoffice_flags: false` external executable mode
+        // 1) `use_libreoffice_flags: false` external executable mode uses `sandbox-pipe://`
+        //    with zero loopback TCP sockets bound.
+        #[cfg(unix)]
+        let first_exe = exe.clone();
+        #[cfg(not(unix))]
+        let first_exe = exe;
         let backend = Arc::new(LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
-            executable: Some(exe.clone()),
+            executable: Some(first_exe),
             extra_args: args,
             use_libreoffice_flags: false,
         }));
@@ -1704,31 +1690,35 @@ fn local_headless_backend_releases_loopback_port_before_child_spawn_no_eaddrinus
         );
         let started = mgr.ensure_healthy().unwrap();
         assert_eq!(started.health, EditorRuntimeHealth::Healthy);
-        let addr: SocketAddr = started.bound_endpoint.as_deref().unwrap().parse().unwrap();
-        assert!(addr.ip().is_loopback());
-        assert_ne!(addr.port(), 0);
-
-        // Parent MUST have dropped its probe TcpListener before spawning so the child
-        // process can bind `addr` without EADDRINUSE.
-        let child_bind_check = std::net::TcpListener::bind(addr);
+        let ep = started.bound_endpoint.as_deref().unwrap();
         assert!(
-            child_bind_check.is_ok(),
-            "parent still holds loopback port {addr} open (EADDRINUSE): {child_bind_check:?}"
+            ep.starts_with("sandbox-pipe://"),
+            "external headless worker must not bind loopback TCP port; got `{ep}`"
         );
-        drop(child_bind_check);
-        let _ = mgr.shutdown_all_for_purge("port_check_done");
+        let _ = mgr.shutdown_all_for_purge("sandbox_pipe_check_done");
 
-        // 2) `use_libreoffice_flags: true` mode on Unix with a benign helper script that ignores
-        //    LibreOffice CLI flags and sleeps, proving `resolved_port` is free for `soffice --accept=...`.
+        // 2) `use_libreoffice_flags: true` mode on Unix: verify `-env:UserInstallation=file://...`,
+        //    ZERO `--accept=socket`, hardened `user/registrymodifications.xcu`, grandchild process
+        //    termination on teardown, and complete ephemeral profile removal after teardown.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
 
             let tmp_dir = tempfile::tempdir().unwrap();
+            let args_log = tmp_dir.path().join("argv.log");
+            let home_log = tmp_dir.path().join("home.log");
+            let grandchild_pid_file = tmp_dir.path().join("grandchild.pid");
             let script_path = tmp_dir.path().join("mock_soffice.sh");
             fs::write(
                 &script_path,
-                format!("#!/bin/sh\nexec {} 30\n", exe.display()),
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$HOME\" > '{}'\n{} 30 & echo $! > '{}'\nexec {} 30\n",
+                    args_log.display(),
+                    home_log.display(),
+                    exe.display(),
+                    grandchild_pid_file.display(),
+                    exe.display(),
+                ),
             )
             .unwrap();
             fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1745,19 +1735,75 @@ fn local_headless_backend_releases_loopback_port_before_child_spawn_no_eaddrinus
             .unwrap();
             let lo_started = lo_mgr.ensure_healthy().unwrap();
             assert_eq!(lo_started.health, EditorRuntimeHealth::Healthy);
-            let lo_addr: SocketAddr = lo_started
-                .bound_endpoint
-                .as_deref()
-                .unwrap()
-                .parse()
-                .unwrap();
-            let lo_bind = std::net::TcpListener::bind(lo_addr);
             assert!(
-                lo_bind.is_ok(),
-                "parent held loopback port {lo_addr} open in use_libreoffice_flags=true mode: {lo_bind:?}"
+                lo_started
+                    .bound_endpoint
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("sandbox-pipe://")
             );
-            drop(lo_bind);
-            let _ = lo_mgr.shutdown_all_for_purge("lo_port_check_done");
+
+            // Wait for mock soffice script to record argv, HOME, and grandchild PID.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut grandchild_pid = None;
+            while std::time::Instant::now() < deadline {
+                if let Ok(raw) = fs::read_to_string(&grandchild_pid_file)
+                    && let Ok(pid) = raw.trim().parse::<u32>()
+                    && pid > 1
+                {
+                    grandchild_pid = Some(pid);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let grandchild_pid = grandchild_pid.expect("mock soffice must spawn grandchild");
+
+            let recorded_args = fs::read_to_string(&args_log).unwrap();
+            assert!(
+                !recorded_args.contains("--accept=socket"),
+                "loopback UNO TCP socket flag must never be passed: {recorded_args}"
+            );
+            assert!(
+                recorded_args.contains("-env:UserInstallation=file:///"),
+                "ephemeral UserInstallation file:// URI must be passed: {recorded_args}"
+            );
+            let profile_home = PathBuf::from(fs::read_to_string(&home_log).unwrap().trim());
+            assert!(
+                profile_home
+                    .join("user")
+                    .join("registrymodifications.xcu")
+                    .is_file(),
+                "hardened registrymodifications.xcu must be seeded inside ephemeral profile"
+            );
+
+            // Teardown must kill both child AND grandchild AND delete the ephemeral profile.
+            let _ = lo_mgr.shutdown_all_for_purge("lo_teardown_verified");
+
+            assert!(
+                !profile_home.exists(),
+                "ephemeral LibreOffice profile `{}` must be wiped and removed on teardown",
+                profile_home.display()
+            );
+
+            // Verify grandchild PID is no longer alive.
+            let mut grandchild_dead = false;
+            for _ in 0..40 {
+                let alive = std::process::Command::new("/bin/sh")
+                    .args(["-c", &format!("kill -0 {grandchild_pid}")])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !alive {
+                    grandchild_dead = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(
+                grandchild_dead,
+                "grandchild PID {grandchild_pid} must be terminated on teardown"
+            );
         }
     }
 }
@@ -2650,4 +2696,296 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
     );
     assert_eq!(desktop.open_document_session_count(), 0);
     assert_eq!(mgr.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn strict_sandbox_posture_fails_closed_and_deflate_docx_preserves_formatting_e2e() {
+    use std::io::Write as _;
+    use veil_sandbox::SandboxExecutor as _;
+
+    let harness = EditorTestHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_prc_cfg");
+    let alice_email = "alice-prc@veil.local";
+    let alice_pw = "AlicePass!91";
+    let alice_pass = "AliceStrictSandbox!91";
+    let alice_dev = "dev_alice_pr_c";
+
+    let (alice_id, alice_totp) = harness
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+    let ws_id = format!("ws_{}", Uuid::new_v4());
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "PrC_Workspace",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut create_stdin,
+        )
+        .await;
+
+    // Build a real Deflate-compressed (Method 8) `.docx` containing styles, theme, media,
+    // styled `<w:pPr>`/`<w:rPr>`, and `<w:sectPr>`.
+    let styles_xml = b"<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"paragraph\" w:styleId=\"Heading1\"/></w:styles>";
+    let theme_xml = b"<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"ExecutiveTheme\"/>";
+    let media_png = b"\x89PNG\r\n\x1a\nVEIL_LOGO_BYTES";
+    let doc_xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
+        "<w:body>",
+        "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Original Heading</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>Preserved Body</w:t></w:r></w:p>",
+        "<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/></w:sectPr>",
+        "</w:body></w:document>"
+    );
+
+    let deflate_docx_bytes = {
+        let entries: &[(&str, &[u8])] = &[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/styles.xml", styles_xml),
+            ("word/theme/theme1.xml", theme_xml),
+            ("word/media/image1.png", media_png),
+        ];
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        let count = u16::try_from(entries.len()).unwrap();
+        for &(name, raw) in entries {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(raw).unwrap();
+            let comp = enc.finish().unwrap();
+            let crc = crc32fast::hash(raw);
+            let comp_len = u32::try_from(comp.len()).unwrap();
+            let uncomp_len = u32::try_from(raw.len()).unwrap();
+            let name_len = u16::try_from(name.len()).unwrap();
+            let offset = u32::try_from(out.len()).unwrap();
+
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes()); // Deflate method 8
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&comp_len.to_le_bytes());
+            out.extend_from_slice(&uncomp_len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&comp);
+
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&comp_len.to_le_bytes());
+            cd.extend_from_slice(&uncomp_len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        let cd_size = u32::try_from(cd.len()).unwrap();
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    };
+
+    let res_docx = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "board-deflate.docx",
+            "/reports/board-deflate.docx",
+            &deflate_docx_bytes,
+        )
+        .await;
+
+    let desktop = Arc::new(harness.desktop_state(&alice_cfg));
+    let _ = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw),
+            totp_code: None,
+        })
+        .await
+        .unwrap();
+    harness.advance_totp_window();
+    let totp = harness.generate_totp_code(&alice_totp);
+    let sess = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(totp),
+        })
+        .await
+        .unwrap();
+    let session_id = sess.session_id.unwrap();
+
+    // 1. Inspect unified security posture DTO (non-secret, honest host posture).
+    let posture = desktop.security_posture();
+    assert!(posture.csp_enforced);
+    assert!(posture.sandbox_compliant);
+    assert!(posture.sandbox_capabilities.anonymous_memory_pipe);
+
+    // 2. Attach StrictFailClosed posture with unavailable OS sandbox -> document open &
+    //    LocalHeadlessEditorBackend start MUST both fail closed.
+    let unavailable_posture = veil_sandbox::SandboxHostPosture {
+        platform: veil_sandbox::SandboxPlatform::current(),
+        os_sandbox_available: false,
+        active_tier: veil_sandbox::SandboxConfinementTier::OsPipeOnly,
+        active_executor_name: "os-anonymous-pipe".to_owned(),
+        capabilities: veil_sandbox::OsPipeSandboxExecutor::new().capabilities(),
+        hardware_attestation: veil_sandbox::HardwareAttestationReport {
+            posture: veil_sandbox::HardwareIsolationPosture::SoftwareOnly,
+            verified: false,
+            platform: std::env::consts::OS.to_owned(),
+            key_algorithm: "x25519".to_owned(),
+            details: "simulated unavailable OS sandbox".to_owned(),
+        },
+        details: "native OS sandbox disabled for strict test".to_owned(),
+    };
+    let strict_denied = Arc::new(
+        veil_desktop::SandboxPostureManager::with_posture_and_executor(
+            veil_desktop::SandboxSecurityConfig {
+                enforcement: veil_sandbox::SandboxEnforcementMode::StrictFailClosed,
+            },
+            unavailable_posture,
+            None,
+        ),
+    );
+    desktop.attach_sandbox_posture(Arc::clone(&strict_denied));
+    let strict_dto = desktop.security_posture();
+    assert!(!strict_dto.sandbox_compliant);
+    assert!(strict_dto.sandbox_denial_reason.is_some());
+
+    let denied_open = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_docx.clone(),
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denied_open,
+        DesktopError::SecurityPolicyViolation(_)
+    ));
+
+    let strict_backend = LocalHeadlessEditorBackend::with_sandbox_posture(
+        LocalHeadlessEditorConfig::default(),
+        Arc::clone(&strict_denied),
+    );
+    assert!(matches!(
+        strict_backend.start(&EditorRuntimeConfig::default()),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+
+    // 3. Restore compliant posture and open/edit the real Deflate `.docx`, verifying
+    //    formatting & untouched archive entries survive round-trip editing in memory.
+    desktop.attach_sandbox_posture(Arc::new(veil_desktop::SandboxPostureManager::new(
+        veil_desktop::SandboxSecurityConfig::default(),
+    )));
+    let doc = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_docx,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+
+    let mgr = Arc::new(
+        EditorRuntimeManager::new_with_sandbox_posture(desktop.sandbox_posture_manager()).unwrap(),
+    );
+    let opened = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc.document_session_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        opened.content,
+        EditableDocumentContent::Docx(DocxDocument {
+            paragraphs: vec!["Original Heading".to_owned(), "Preserved Body".to_owned(),],
+        })
+    );
+
+    let edited = mgr
+        .apply_edit(
+            &desktop,
+            EditorApplyEditRequest {
+                document_session_id: doc.document_session_id,
+                operation: EditorEditOperation::SetDocxParagraphs {
+                    paragraphs: vec!["Revised Heading".to_owned(), "Preserved Body".to_owned()],
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(edited.revision, 2);
+
+    let (saved_bytes, _rev, _owner) = mgr
+        .snapshot_plaintext_bytes_with_revision(&desktop, doc.document_session_id, Some(session_id))
+        .unwrap();
+    // Re-parse edited Deflate `.docx` and verify styles/theme/media/formatting survived!
+    let reparsed = parse_document_bytes(EditableDocumentFormat::Docx, &saved_bytes).unwrap();
+    assert_eq!(
+        reparsed,
+        EditableDocumentContent::Docx(DocxDocument {
+            paragraphs: vec!["Revised Heading".to_owned(), "Preserved Body".to_owned()],
+        })
+    );
+    // Verify the edited ZIP archive still contains untouched entries (`word/styles.xml`,
+    // `word/theme/theme1.xml`, `word/media/image1.png`) in its central directory!
+    assert!(saved_bytes.windows(15).any(|w| w == b"word/styles.xml"));
+    assert!(
+        saved_bytes
+            .windows(21)
+            .any(|w| w == b"word/theme/theme1.xml")
+    );
+    assert!(
+        saved_bytes
+            .windows(21)
+            .any(|w| w == b"word/media/image1.png")
+    );
+
+    let _ = mgr.shutdown_all_for_purge("test_complete");
 }

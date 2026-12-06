@@ -1036,6 +1036,41 @@ fn validate_sbpl_posix_path_str(raw: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
+/// Validates that a target executable path exists, resolves to a regular file, and (on Unix)
+/// has at least one execute permission bit set before wrapping it inside `/usr/bin/sandbox-exec`.
+///
+/// Because `/usr/bin/sandbox-exec` itself exists on macOS, `Command::spawn` succeeds
+/// synchronously even when the wrapped target binary is missing or non-executable, allowing
+/// callers to observe a transient live wrapper process before `sandbox-exec` fails its
+/// internal `execve`. Failing closed here guarantees synchronous [`SandboxError::SpawnFailed`]
+/// behavior matching direct `execve` / `CreateProcessW` executors.
+pub fn validate_seatbelt_target_executable(path: &Path) -> Result<(), SandboxError> {
+    let metadata = std::fs::metadata(path).map_err(|err| {
+        SandboxError::SpawnFailed(format!(
+            "target executable `{}` is not accessible: {err}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(SandboxError::SpawnFailed(format!(
+            "target executable `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(SandboxError::SpawnFailed(format!(
+                "target executable `{}` does not have execute permission bits set",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Builder for hardened per-spawn macOS Seatbelt (SBPL) profiles.
 #[derive(Debug, Clone, Default)]
 pub struct SeatbeltProfileBuilder;
@@ -2182,6 +2217,7 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
 
             match effective_mode {
                 MacOsSandboxMode::AppSandboxInherit => {
+                    validate_seatbelt_target_executable(&spec.program)?;
                     pipe_executor.spawn(spec, policy, purge_registry)
                 }
                 MacOsSandboxMode::SeatbeltProfile | MacOsSandboxMode::Auto => {
@@ -2196,6 +2232,7 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
                                 .to_owned(),
                         ));
                     }
+                    validate_seatbelt_target_executable(&spec.program)?;
 
                     // `program_str` is guaranteed to begin with `/` so it can never be parsed
                     // as a `sandbox-exec` option flag; omit `--` to avoid macOS `sandbox-exec`

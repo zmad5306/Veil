@@ -43,5 +43,6 @@ pub use policy::{
 };
 pub use posture::{
     HardwareAttestationReport, HardwareIsolationPosture, HardwareKeyHandle, HardwareKeyProvider,
-    MockHardwareKeyProvider,
+    MockHardwareKeyProvider, SandboxConfinementTier, SandboxEnforcementMode, SandboxHostPosture,
+    create_platform_sandbox_executor, probe_platform_sandbox_posture,
 };

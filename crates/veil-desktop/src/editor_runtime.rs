@@ -21,13 +21,16 @@
 //! - Lock ordering invariant: `DesktopAppState` mutexes are NEVER held across `.await`
 //!   and NEVER held while locking `EditorRuntimeManager` internal state.
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -36,9 +39,17 @@ use sha2::{Digest as _, Sha256};
 use tauri::State;
 use uuid::Uuid;
 use veil_crypto::{MemoryLockPolicy, PurgeRegistry, SecretBuffer, SharedSecretHandle};
+use veil_sandbox::{
+    OsPipeSandboxExecutor, SandboxEnforcementMode, SandboxExecutor, SandboxPlatform, SandboxPolicy,
+    SandboxProcess, SandboxSpawnSpec,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::DesktopError;
+use crate::ooxml::{
+    self, MAX_XLSX_COLS, MAX_XLSX_ROWS, MAX_XLSX_TOTAL_CELLS, MAX_ZIP_ENTRIES, OoxmlPatchHint,
+};
+use crate::sandbox_posture::{SandboxPostureManager, SandboxSecurityConfig};
 use crate::state::DesktopAppState;
 
 /// Default maximum editable document payload size (32 MiB).
@@ -50,30 +61,12 @@ pub const DEFAULT_MAX_EDITOR_RESTARTS: u32 = 3;
 /// Default base backoff delay in milliseconds between crash recovery attempts.
 pub const DEFAULT_RESTART_BACKOFF_MS: u64 = 25;
 
-/// Maximum permitted ZIP archive entry count for OOXML documents (zip-bomb guard).
-const MAX_ZIP_ENTRIES: usize = 256;
-
 /// Maximum permitted worksheet or slide parts in a single OOXML archive
 /// (reserves 4 entries for `[Content_Types].xml`, `_rels/.rels`, main XML, and part `.rels`).
 const MAX_OOXML_PARTS_PER_ARCHIVE: usize = MAX_ZIP_ENTRIES - 4;
 
-/// Maximum permitted rows per `.xlsx` worksheet (`DoS` / memory-amplification guard).
-const MAX_XLSX_ROWS: usize = 10_000;
-
-/// Maximum permitted columns per `.xlsx` worksheet row (`DoS` / memory-amplification guard).
-const MAX_XLSX_COLS: usize = 256;
-
-/// Maximum cumulative cells permitted across all worksheets in a single `.xlsx` workbook.
-const MAX_XLSX_TOTAL_CELLS: usize = 200_000;
-
 /// Maximum permitted length for an OS IPC channel name.
 const MAX_IPC_CHANNEL_NAME_LEN: usize = 128;
-
-// ZIP format signatures & compression method constants.
-const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
-const ZIP_CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
-const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
-const ZIP_METHOD_STORE: u16 = 0;
 
 // ---------------------------------------------------------------------------
 // Bind Configuration & Fail-Closed Transport Validation
@@ -977,7 +970,531 @@ pub trait EditorRuntimeBackend: Send + Sync + fmt::Debug {
 }
 
 // ---------------------------------------------------------------------------
-// LocalHeadlessEditorBackend (Real Loopback Binding + Child Process Supervision)
+// Hardened Ephemeral LibreOffice Profile & Cross-Platform `file://` URI
+// ---------------------------------------------------------------------------
+
+/// Locked-down `LibreOffice` `user/registrymodifications.xcu` configuration seeded into every
+/// per-session ephemeral `-env:UserInstallation` profile (Story #91 AC4).
+///
+/// Disables `AutoRecovery`, `AutoSave`, `.bak` backups, MRU/`PickList` history, macro execution,
+/// online update checks, usage telemetry, crash reporting, lockfiles, and external link updates.
+pub const HARDENED_LIBREOFFICE_REGISTRY_XCU: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <item oor:path="/org.openoffice.Office.Recovery/AutoSave"><prop oor:name="Enabled" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Recovery/AutoSave"><prop oor:name="UserAutoSaveEnabled" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Recovery/RecoveryInfo"><prop oor:name="Enabled" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Recovery/RecoveryInfo"><prop oor:name="SessionData" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="AutoSave" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="AutoSavePrompt" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="CreateBackup" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/History"><prop oor:name="PickListSize" oor:op="fuse"><value>0</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/History"><prop oor:name="Size" oor:op="fuse"><value>0</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Jobs/Jobs/org.openoffice.Office.Jobs:Job['UpdateCheck']/Arguments"><prop oor:name="AutoCheckEnabled" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="CollectUsageInformation" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="CrashReport" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="UseLocking" oor:op="fuse"><value>false</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+</oor:items>
+"#;
+
+/// Formats an absolute OS filesystem path as an RFC 3986 / RFC 8089 `file://` URI suitable for
+/// `LibreOffice` `-env:UserInstallation=<file://...>`, handling Unix paths, Windows drive
+/// letters (`C:\...`), Windows extended-length prefixes (`\\?\C:\...`), and percent-encoding.
+pub fn path_to_file_uri(path: &Path) -> Result<String, DesktopError> {
+    let raw = path.to_str().ok_or_else(|| {
+        DesktopError::InvalidInput("ephemeral profile path is not valid UTF-8".to_owned())
+    })?;
+    format_absolute_path_str_to_file_uri(raw)
+}
+
+fn is_windows_absolute_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+}
+
+fn is_windows_drive_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn push_percent_encoded_uri_segment(encoded: &mut String, seg: &str, allow_drive_colon: bool) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in seg.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            || (allow_drive_colon && byte == b':');
+        if unreserved {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+}
+
+fn format_unc_str_to_file_uri(unc_rest: &str, raw: &str) -> Result<String, DesktopError> {
+    let normalized = unc_rest.replace('\\', "/");
+    let Some((host, path_part)) = normalized.split_once('/') else {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "ephemeral profile UNC path `{raw}` must specify both server and share"
+        )));
+    };
+    if host.is_empty()
+        || host == "."
+        || host == ".."
+        || !host.bytes().any(|b| b.is_ascii_alphanumeric())
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "ephemeral profile UNC path `{raw}` has an invalid host"
+        )));
+    }
+    let first_share_seg = path_part.split('/').next().unwrap_or("");
+    if first_share_seg.is_empty() {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "ephemeral profile UNC path `{raw}` must include a non-empty share name"
+        )));
+    }
+
+    let mut encoded = String::with_capacity(7 + host.len() + path_part.len() + 16);
+    encoded.push_str("file://");
+    encoded.push_str(host);
+    for seg in path_part.split('/') {
+        encoded.push('/');
+        if !seg.is_empty() {
+            push_percent_encoded_uri_segment(&mut encoded, seg, false);
+        }
+    }
+    Ok(encoded)
+}
+
+fn format_absolute_path_str_to_file_uri(raw: &str) -> Result<String, DesktopError> {
+    if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(DesktopError::InvalidInput(
+            "ephemeral profile path must be non-empty and free of ASCII control characters"
+                .to_owned(),
+        ));
+    }
+
+    let (is_windows_drive, slash_prefixed) = if let Some(after_ext) = raw.strip_prefix(r"\\?\") {
+        if after_ext.as_bytes().get(..4).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case(br"UNC\") || prefix.eq_ignore_ascii_case(b"UNC/")
+        }) {
+            return format_unc_str_to_file_uri(&after_ext[4..], raw);
+        }
+        let normalized = after_ext.replace('\\', "/");
+        if is_windows_absolute_drive_path(&normalized) {
+            (true, format!("/{normalized}"))
+        } else {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "ephemeral profile path `{raw}` must be absolute"
+            )));
+        }
+    } else if let Some(after_unc) = raw.strip_prefix(r"\\") {
+        return format_unc_str_to_file_uri(after_unc, raw);
+    } else if let Some(after_slash) = raw.strip_prefix('/') {
+        if after_slash.starts_with('/') {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "ephemeral profile path `{raw}` must not start with `//`"
+            )));
+        }
+        (is_windows_absolute_drive_path(after_slash), raw.to_owned())
+    } else {
+        let normalized = raw.replace('\\', "/");
+        if is_windows_absolute_drive_path(&normalized) {
+            (true, format!("/{normalized}"))
+        } else {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "ephemeral profile path `{raw}` must be absolute"
+            )));
+        }
+    };
+
+    let mut encoded = String::from("file://");
+    let mut non_empty_segment_index = 0usize;
+    for (idx, seg) in slash_prefixed.split('/').enumerate() {
+        if idx > 0 {
+            encoded.push('/');
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        let allow_drive_colon =
+            is_windows_drive && non_empty_segment_index == 0 && is_windows_drive_segment(seg);
+        non_empty_segment_index += 1;
+        push_percent_encoded_uri_segment(&mut encoded, seg, allow_drive_colon);
+    }
+
+    Ok(encoded)
+}
+
+fn create_owner_only_dir(path: &Path) -> Result<(), DesktopError> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|err| {
+        DesktopError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to create owner-only ephemeral profile directory `{}`: {err}",
+                path.display()
+            ),
+        ))
+    })?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "ephemeral profile path `{}` is not a real directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn write_owner_only_file(path: &Path, contents: &[u8]) -> Result<(), DesktopError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(contents)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn make_real_dir_owner_writable(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    // NEVER follow or modify permissions through symlinks.
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            // On Windows, `set_readonly(false)` clears only the DOS `FILE_ATTRIBUTE_READONLY`
+            // attribute on this ephemeral profile directory so recursive cleanup can remove it;
+            // it does not grant world-writable ACLs. Unix platforms explicitly enforce
+            // owner-only `0o700` modes via `PermissionsExt` above.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn make_real_file_owner_writable(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    // NEVER follow or modify permissions through symlinks.
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            // On Windows, `set_readonly(false)` clears only the DOS `FILE_ATTRIBUTE_READONLY`
+            // attribute on this ephemeral profile file so zero-overwrite and unlink can proceed;
+            // it does not grant world-writable ACLs. Unix platforms explicitly enforce
+            // owner-only `0o600` modes via `PermissionsExt` above.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn zero_overwrite_file(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return;
+    }
+    make_real_file_owner_writable(path);
+    let len = meta.len();
+    if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+        let zeros = vec![0u8; 64 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk_len =
+                usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
+            if file.write_all(&zeros[..chunk_len]).is_err() {
+                break;
+            }
+            remaining = remaining.saturating_sub(chunk_len as u64);
+        }
+        let _ = file.flush();
+    }
+}
+
+fn wipe_and_remove_ephemeral_dir(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let _ = fs::remove_file(dir);
+        return;
+    }
+    if file_type.is_file() {
+        zero_overwrite_file(dir);
+        let _ = fs::remove_file(dir);
+        return;
+    }
+    if file_type.is_dir() {
+        make_real_dir_owner_writable(dir);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let child_path = entry.path();
+                if let Ok(child_meta) = fs::symlink_metadata(&child_path) {
+                    let child_type = child_meta.file_type();
+                    if child_type.is_symlink() {
+                        let _ = fs::remove_file(&child_path);
+                    } else if child_type.is_dir() {
+                        wipe_and_remove_ephemeral_dir(&child_path);
+                    } else if child_type.is_file() {
+                        zero_overwrite_file(&child_path);
+                        let _ = fs::remove_file(&child_path);
+                    } else {
+                        // Unlink special files (e.g., LibreOffice `OSL_PIPE_*` Unix domain
+                        // sockets or FIFOs) without opening or blocking on them.
+                        let _ = fs::remove_file(&child_path);
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    } else {
+        // Fallback for non-regular special files at top level (sockets, FIFOs).
+        let _ = fs::remove_file(dir);
+    }
+}
+
+fn select_ephemeral_profile_base_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let dev_shm = Path::new("/dev/shm");
+        if dev_shm.is_dir()
+            && fs::symlink_metadata(dev_shm).is_ok_and(|m| !m.file_type().is_symlink())
+        {
+            return dev_shm.to_path_buf();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, `std::env::temp_dir()` is `/var/folders/<2>/<30+>/T/` (~50 bytes), leaving
+        // insufficient headroom beneath `SUN_LEN` (104 bytes) for LibreOffice's
+        // `OSL_PIPE_<uid>_SingleOfficeIPC_<32-hex>` Unix domain socket inside `<root>/tmp`.
+        // Prefer the real `/private/tmp` directory (12 bytes, non-symlink) while still
+        // enforcing atomic owner-only `0o700` creation in `create_owner_only_dir`.
+        let private_tmp = Path::new("/private/tmp");
+        if private_tmp.is_dir()
+            && fs::symlink_metadata(private_tmp).is_ok_and(|m| !m.file_type().is_symlink())
+        {
+            return private_tmp.to_path_buf();
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Ephemeral per-session `-env:UserInstallation` profile directory for external
+/// headless editor workers (`VEIL_EDITOR_BINARY`), seeded with locked-down
+/// `user/registrymodifications.xcu` and zero-overwritten + removed recursively on `Drop`.
+#[derive(Debug)]
+pub struct EphemeralLibreOfficeProfile {
+    root: PathBuf,
+    user_dir: PathBuf,
+    tmp_dir: PathBuf,
+    cache_dir: PathBuf,
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    file_uri: String,
+}
+
+impl EphemeralLibreOfficeProfile {
+    /// Provisions a unique owner-only ephemeral profile directory, preferring `/dev/shm`
+    /// `tmpfs` on Linux, `/private/tmp` on macOS (to keep `OSL_PIPE_*` sockets beneath
+    /// `SUN_LEN = 104`), and falling back to the OS temporary directory.
+    pub fn create() -> Result<Self, DesktopError> {
+        let preferred = select_ephemeral_profile_base_dir();
+        match Self::create_in_base(&preferred) {
+            Ok(profile) => Ok(profile),
+            Err(primary_err) => {
+                let fallback = std::env::temp_dir();
+                if fallback == preferred {
+                    Err(primary_err)
+                } else {
+                    Self::create_in_base(&fallback)
+                }
+            }
+        }
+    }
+
+    /// Provisions a unique owner-only ephemeral profile inside `base_dir`.
+    pub fn create_in_base(base_dir: &Path) -> Result<Self, DesktopError> {
+        if !base_dir.is_absolute() {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "ephemeral profile base directory `{}` must be absolute",
+                base_dir.display()
+            )));
+        }
+        // Keep the directory name compact (`vlo-<16-hex>`, 20 bytes, 64 pure CSPRNG bits
+        // from non-version/variant UUIDv4 bytes) so LibreOffice's
+        // `<root>/tmp/OSL_PIPE_<uid>_SingleOfficeIPC_<32-hex>` Unix domain socket stays
+        // beneath `SUN_LEN` on both macOS (104 bytes: 33 + 5 + 61 = 99 bytes) and Linux
+        // (108 bytes: 29 + 5 + 62 = 96 bytes).
+        let uuid_bytes = Uuid::new_v4().into_bytes();
+        let rand_u64 = u64::from_be_bytes([
+            uuid_bytes[0],
+            uuid_bytes[1],
+            uuid_bytes[2],
+            uuid_bytes[3],
+            uuid_bytes[4],
+            uuid_bytes[5],
+            uuid_bytes[9],
+            uuid_bytes[10],
+        ]);
+        let root = base_dir.join(format!("vlo-{rand_u64:016x}"));
+        create_owner_only_dir(&root)?;
+
+        let user_dir = root.join("user");
+        let tmp_dir = root.join("tmp");
+        let cache_dir = root.join("cache");
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+
+        let init_res = (|| -> Result<String, DesktopError> {
+            for sub in [&user_dir, &tmp_dir, &cache_dir, &config_dir, &data_dir] {
+                create_owner_only_dir(sub)?;
+            }
+            let xcu_path = user_dir.join("registrymodifications.xcu");
+            write_owner_only_file(&xcu_path, HARDENED_LIBREOFFICE_REGISTRY_XCU.as_bytes())?;
+            path_to_file_uri(&root)
+        })();
+
+        match init_res {
+            Ok(file_uri) => Ok(Self {
+                root,
+                user_dir,
+                tmp_dir,
+                cache_dir,
+                config_dir,
+                data_dir,
+                file_uri,
+            }),
+            Err(err) => {
+                wipe_and_remove_ephemeral_dir(&root);
+                Err(err)
+            }
+        }
+    }
+
+    /// Returns the absolute root directory of this ephemeral profile.
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the path to the seeded hardened `user/registrymodifications.xcu`.
+    #[must_use]
+    pub fn registry_xcu_path(&self) -> PathBuf {
+        self.user_dir.join("registrymodifications.xcu")
+    }
+
+    /// Returns the RFC 8089 `file://...` URI for `-env:UserInstallation=...`.
+    #[must_use]
+    pub fn file_uri(&self) -> &str {
+        &self.file_uri
+    }
+
+    /// Returns isolated `HOME`, `XDG_*`, and temporary directory environment variables pointing
+    /// strictly inside this ephemeral profile so the child never touches user home directories.
+    #[must_use]
+    pub fn isolated_env_vars(&self) -> Vec<(String, String)> {
+        #[allow(unused_mut)]
+        let mut vars = vec![
+            ("HOME".to_owned(), self.root.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                self.config_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                self.cache_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_DATA_HOME".to_owned(),
+                self.data_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "TMPDIR".to_owned(),
+                self.tmp_dir.to_string_lossy().into_owned(),
+            ),
+        ];
+        #[cfg(windows)]
+        {
+            vars.push((
+                "TEMP".to_owned(),
+                self.tmp_dir.to_string_lossy().into_owned(),
+            ));
+            vars.push((
+                "TMP".to_owned(),
+                self.tmp_dir.to_string_lossy().into_owned(),
+            ));
+            vars.push((
+                "USERPROFILE".to_owned(),
+                self.root.to_string_lossy().into_owned(),
+            ));
+            vars.push((
+                "APPDATA".to_owned(),
+                self.config_dir.to_string_lossy().into_owned(),
+            ));
+            vars.push((
+                "LOCALAPPDATA".to_owned(),
+                self.cache_dir.to_string_lossy().into_owned(),
+            ));
+        }
+        vars
+    }
+}
+
+impl Drop for EphemeralLibreOfficeProfile {
+    fn drop(&mut self) {
+        wipe_and_remove_ephemeral_dir(&self.root);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LocalHeadlessEditorBackend (veil-sandbox Executor + Persistent Supervisor)
 // ---------------------------------------------------------------------------
 
 /// Configuration for [`LocalHeadlessEditorBackend`].
@@ -991,13 +1508,15 @@ pub struct LocalHeadlessEditorConfig {
     pub extra_args: Vec<String>,
     /// When `true` (default for `LibreOffice` `soffice`), passes hardened headless flags
     /// (`--headless --norestore --nolockcheck --nodefault --nofirststartwizard --nologo`
-    /// plus `--accept=...`) to disable disk persistence and restrict IPC to loopback/pipe.
+    /// plus `-env:UserInstallation=file://...`) with zero unauthenticated UNO TCP ports.
     pub use_libreoffice_flags: bool,
 }
 
 impl LocalHeadlessEditorConfig {
     /// Validates that any configured external editor binary path is strictly absolute
-    /// (failing closed on relative paths per ADR-001 §4).
+    /// (failing closed on relative paths per ADR-001 §4) and that `extra_args` cannot
+    /// inject `--accept` UNO ports or override `-env:UserInstallation` when `LibreOffice`
+    /// hardening flags are enabled.
     pub fn validate(&self) -> Result<(), DesktopError> {
         if let Some(exe) = &self.executable
             && !exe.is_absolute()
@@ -1006,6 +1525,21 @@ impl LocalHeadlessEditorConfig {
                 "editor executable path `{}` must be an absolute path",
                 exe.display()
             )));
+        }
+        if self.use_libreoffice_flags {
+            for arg in &self.extra_args {
+                let lower = arg.trim().to_ascii_lowercase();
+                if lower.starts_with("--accept")
+                    || lower.starts_with("-accept")
+                    || lower.starts_with("-env:userinstallation")
+                    || lower.starts_with("--env:userinstallation")
+                {
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "extra_args may not supply `--accept` or `-env:UserInstallation` when LibreOffice hardening is enabled"
+                            .to_owned(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1024,11 +1558,303 @@ impl Default for LocalHeadlessEditorConfig {
     }
 }
 
+struct SupervisorSpawnRequest {
+    executor: Arc<dyn SandboxExecutor>,
+    adaptive_fallback_allowed: bool,
+    spec: SandboxSpawnSpec,
+    policy: SandboxPolicy,
+    purge_registry: PurgeRegistry,
+    reply: mpsc::Sender<Result<Option<u32>, DesktopError>>,
+}
+
+enum SupervisorCommand {
+    Spawn(Box<SupervisorSpawnRequest>),
+    HealthCheck {
+        reply: mpsc::Sender<(bool, Option<u32>, Option<String>)>,
+    },
+    Stop {
+        reply: mpsc::Sender<()>,
+    },
+    Shutdown,
+}
+
+/// Persistent supervisor thread that owns `Box<dyn SandboxProcess>` so Linux
+/// `PR_SET_PDEATHSIG(SIGKILL)` never kills a running editor worker when a short-lived
+/// caller thread (such as a Tokio blocking-pool thread or concurrent test thread) exits.
+struct SandboxProcessSupervisor {
+    tx: mpsc::Sender<SupervisorCommand>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl SandboxProcessSupervisor {
+    fn start() -> Result<Self, DesktopError> {
+        let (tx, rx) = mpsc::channel::<SupervisorCommand>();
+        let join = thread::Builder::new()
+            .name("veil-editor-sandbox-supervisor".to_owned())
+            .spawn(move || {
+                let mut active_process: Option<Box<dyn SandboxProcess>> = None;
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        SupervisorCommand::Spawn(req) => {
+                            let SupervisorSpawnRequest {
+                                executor,
+                                adaptive_fallback_allowed,
+                                spec,
+                                policy,
+                                purge_registry,
+                                reply,
+                            } = *req;
+                            if let Some(mut old) = active_process.take() {
+                                let _ = old.terminate_and_reap();
+                            }
+                            let spawn_result = spawn_sandboxed_editor_worker(
+                                &executor,
+                                adaptive_fallback_allowed,
+                                spec,
+                                &policy,
+                                &purge_registry,
+                            );
+                            match spawn_result {
+                                Ok(proc_handle) => {
+                                    let pid = proc_handle.pid();
+                                    active_process = Some(proc_handle);
+                                    let _ = reply.send(Ok(pid));
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err));
+                                }
+                            }
+                        }
+                        SupervisorCommand::HealthCheck { reply } => {
+                            let res = if let Some(proc_handle) = active_process.as_mut() {
+                                match proc_handle.is_alive() {
+                                    Ok(true) => (true, proc_handle.pid(), None),
+                                    Ok(false) => {
+                                        let _ = proc_handle.terminate_and_reap();
+                                        active_process = None;
+                                        (
+                                            false,
+                                            None,
+                                            Some(
+                                                "sandboxed headless editor worker exited unexpectedly"
+                                                    .to_owned(),
+                                            ),
+                                        )
+                                    }
+                                    Err(err) => (
+                                        false,
+                                        proc_handle.pid(),
+                                        Some(format!(
+                                            "sandboxed headless editor process probe failed: {err}"
+                                        )),
+                                    ),
+                                }
+                            } else {
+                                (false, None, None)
+                            };
+                            let _ = reply.send(res);
+                        }
+                        SupervisorCommand::Stop { reply } => {
+                            if let Some(mut proc_handle) = active_process.take() {
+                                let _ = proc_handle.terminate_and_reap();
+                            }
+                            let _ = reply.send(());
+                        }
+                        SupervisorCommand::Shutdown => {
+                            if let Some(mut proc_handle) = active_process.take() {
+                                let _ = proc_handle.terminate_and_reap();
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(mut proc_handle) = active_process.take() {
+                    let _ = proc_handle.terminate_and_reap();
+                }
+            })
+            .map_err(|err| {
+                DesktopError::Runtime(format!(
+                    "failed to spawn editor sandbox supervisor thread: {err}"
+                ))
+            })?;
+        Ok(Self {
+            tx,
+            join: Some(join),
+        })
+    }
+
+    fn spawn_worker(
+        &self,
+        executor: Arc<dyn SandboxExecutor>,
+        adaptive_fallback_allowed: bool,
+        spec: SandboxSpawnSpec,
+        policy: SandboxPolicy,
+        purge_registry: PurgeRegistry,
+    ) -> Result<Option<u32>, DesktopError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(SupervisorCommand::Spawn(Box::new(SupervisorSpawnRequest {
+                executor,
+                adaptive_fallback_allowed,
+                spec,
+                policy,
+                purge_registry,
+                reply: reply_tx,
+            })))
+            .map_err(|_| {
+                DesktopError::Runtime("editor sandbox supervisor thread is unavailable".to_owned())
+            })?;
+        reply_rx.recv().map_err(|_| {
+            DesktopError::Runtime("editor sandbox supervisor dropped spawn reply".to_owned())
+        })?
+    }
+
+    fn health_check(&self) -> (bool, Option<u32>, Option<String>) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(SupervisorCommand::HealthCheck { reply: reply_tx })
+            .is_err()
+        {
+            return (
+                false,
+                None,
+                Some("editor sandbox supervisor thread unavailable".to_owned()),
+            );
+        }
+        reply_rx.recv().unwrap_or_else(|_| {
+            (
+                false,
+                None,
+                Some("editor sandbox supervisor dropped health reply".to_owned()),
+            )
+        })
+    }
+
+    fn stop_worker(&self) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(SupervisorCommand::Stop { reply: reply_tx })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
+        }
+    }
+}
+
+impl Drop for SandboxProcessSupervisor {
+    fn drop(&mut self) {
+        let _ = self.tx.send(SupervisorCommand::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Validates that a configured absolute external editor executable exists, resolves to a
+/// regular file, and (on Unix) carries at least one execute permission bit before invoking
+/// any real OS sandbox executor (including wrapper launchers such as macOS
+/// `/usr/bin/sandbox-exec`).
+fn validate_external_editor_executable(exe: &Path) -> Result<(), DesktopError> {
+    let metadata = fs::metadata(exe).map_err(|err| {
+        DesktopError::Runtime(format!(
+            "configured headless editor executable `{}` is not accessible: {err}",
+            exe.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(DesktopError::Runtime(format!(
+            "configured headless editor executable `{}` is not a regular file",
+            exe.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(DesktopError::Runtime(format!(
+                "configured headless editor executable `{}` does not have execute permission bits set",
+                exe.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn spawn_sandboxed_editor_worker(
+    executor: &Arc<dyn SandboxExecutor>,
+    adaptive_fallback_allowed: bool,
+    spec: SandboxSpawnSpec,
+    policy: &SandboxPolicy,
+    purge_registry: &PurgeRegistry,
+) -> Result<Box<dyn SandboxProcess>, DesktopError> {
+    let try_spawn = |exec: &dyn SandboxExecutor,
+                     spawn_spec: SandboxSpawnSpec|
+     -> Result<Box<dyn SandboxProcess>, DesktopError> {
+        let mut proc_handle = exec
+            .spawn(spawn_spec, policy, purge_registry)
+            .map_err(|err| {
+                DesktopError::Runtime(format!(
+                    "failed to spawn sandboxed headless editor process via `{}`: {err}",
+                    exec.name()
+                ))
+            })?;
+        match proc_handle.is_alive() {
+            Ok(true) => Ok(proc_handle),
+            Ok(false) => {
+                let _ = proc_handle.terminate_and_reap();
+                Err(DesktopError::Runtime(
+                    "sandboxed headless editor process exited immediately after launch".to_owned(),
+                ))
+            }
+            Err(err) => {
+                let _ = proc_handle.terminate_and_reap();
+                Err(DesktopError::Runtime(format!(
+                    "failed to probe sandboxed headless editor process liveness: {err}"
+                )))
+            }
+        }
+    };
+
+    match try_spawn(executor.as_ref(), spec.clone()) {
+        Ok(proc_handle) => Ok(proc_handle),
+        Err(primary_err) if adaptive_fallback_allowed && executor.name() != "os-anonymous-pipe" => {
+            tracing::warn!(
+                primary_executor = executor.name(),
+                error = %primary_err,
+                "native OS sandbox could not execute external headless binary in PlatformAdaptive mode; falling back to veil-sandbox OsPipeSandboxExecutor"
+            );
+            let pipe_exec = OsPipeSandboxExecutor::new();
+            try_spawn(&pipe_exec, spec)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+enum ExecutorSource {
+    Posture(Arc<SandboxPostureManager>),
+    Explicit(Arc<dyn SandboxExecutor>),
+}
+
+impl fmt::Debug for ExecutorSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Posture(p) => f.debug_tuple("Posture").field(p).finish(),
+            Self::Explicit(e) => f.debug_tuple("Explicit").field(&e.name()).finish(),
+        }
+    }
+}
+
 struct LocalHeadlessState {
     health: EditorRuntimeHealth,
     listener: Option<TcpListener>,
     bound_endpoint: Option<String>,
-    child: Option<Child>,
+    pid: Option<u32>,
+    has_external_worker: bool,
+    ephemeral_profile: Option<EphemeralLibreOfficeProfile>,
+    worker_purge_registry: Option<PurgeRegistry>,
     detail: String,
 }
 
@@ -1038,30 +1864,30 @@ impl LocalHeadlessState {
             health: EditorRuntimeHealth::Stopped,
             listener: None,
             bound_endpoint: None,
-            child: None,
+            pid: None,
+            has_external_worker: false,
+            ephemeral_profile: None,
+            worker_purge_registry: None,
             detail: detail.into(),
         }
     }
 }
 
-fn reap_child(slot: &mut Option<Child>) {
-    if let Some(mut child) = slot.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
 /// Real local headless editor runtime adapter supporting:
-/// - Fail-closed loopback TCP socket reservation (`std::net::TcpListener::bind`) or
-///   validated OS IPC channel naming,
-/// - Sanitized child process spawning (`Command::env_clear()`, null stdio, `LibreOffice`
-///   no-disk-persistence flags),
-/// - Process liveness monitoring (`Child::try_wait()`), and
-/// - Deterministic forced `kill()` + `wait()` reaping on teardown, preemption, and `Drop`.
+/// - Sandboxed external worker execution strictly via `veil-sandbox::SandboxExecutor`
+///   (zero raw unsandboxed `Command::new` spawns, zero unauthenticated loopback UNO TCP ports),
+/// - Per-session ephemeral `-env:UserInstallation=file://...` profile with hardened
+///   `user/registrymodifications.xcu` zero-overwritten and removed on teardown,
+/// - Persistent supervisor thread preserving Linux `PR_SET_PDEATHSIG(SIGKILL)` semantics
+///   across short-lived caller threads, and
+/// - Deterministic child + grandchild process-tree teardown (cgroups / `killpg` on Unix,
+///   Job Object `TerminateJobObject` + `KILL_ON_JOB_CLOSE` on Windows).
 pub struct LocalHeadlessEditorBackend {
     cfg: LocalHeadlessEditorConfig,
+    executor_source: ExecutorSource,
     lifecycle_lock: Mutex<()>,
     stop_epoch: AtomicU64,
+    supervisor: Mutex<Option<SandboxProcessSupervisor>>,
     state: Mutex<LocalHeadlessState>,
 }
 
@@ -1073,19 +1899,50 @@ impl fmt::Debug for LocalHeadlessEditorBackend {
             .field("use_libreoffice_flags", &self.cfg.use_libreoffice_flags)
             .field("health", &guard.health)
             .field("bound_endpoint", &guard.bound_endpoint)
-            .field("pid", &guard.child.as_ref().map(Child::id))
+            .field("pid", &guard.pid)
             .finish_non_exhaustive()
     }
 }
 
 impl LocalHeadlessEditorBackend {
-    /// Creates a new [`LocalHeadlessEditorBackend`] from `cfg`.
+    /// Creates a new [`LocalHeadlessEditorBackend`] from `cfg` using the default
+    /// platform-adaptive [`SandboxPostureManager`].
     #[must_use]
     pub fn new(cfg: LocalHeadlessEditorConfig) -> Self {
+        let posture = Arc::new(SandboxPostureManager::new(SandboxSecurityConfig::default()));
+        Self::with_sandbox_posture(cfg, posture)
+    }
+
+    /// Creates a new [`LocalHeadlessEditorBackend`] governed by an explicit
+    /// [`SandboxPostureManager`] (enforcing `StrictFailClosed` vs `PlatformAdaptive`).
+    #[must_use]
+    pub fn with_sandbox_posture(
+        cfg: LocalHeadlessEditorConfig,
+        posture: Arc<SandboxPostureManager>,
+    ) -> Self {
         Self {
             cfg,
+            executor_source: ExecutorSource::Posture(posture),
             lifecycle_lock: Mutex::new(()),
             stop_epoch: AtomicU64::new(0),
+            supervisor: Mutex::new(None),
+            state: Mutex::new(LocalHeadlessState::stopped("initialized (not started)")),
+        }
+    }
+
+    /// Creates a new [`LocalHeadlessEditorBackend`] using an explicit `veil-sandbox`
+    /// [`SandboxExecutor`] (useful for deterministic testing or custom confinement policies).
+    #[must_use]
+    pub fn with_sandbox_executor(
+        cfg: LocalHeadlessEditorConfig,
+        executor: Arc<dyn SandboxExecutor>,
+    ) -> Self {
+        Self {
+            cfg,
+            executor_source: ExecutorSource::Explicit(executor),
+            lifecycle_lock: Mutex::new(()),
+            stop_epoch: AtomicU64::new(0),
+            supervisor: Mutex::new(None),
             state: Mutex::new(LocalHeadlessState::stopped("initialized (not started)")),
         }
     }
@@ -1101,23 +1958,10 @@ impl LocalHeadlessEditorBackend {
         })
     }
 
-    /// Builds hardened command-line arguments for a `LibreOffice` headless invocation
-    /// given the resolved loopback/IPC endpoint.
+    /// Builds hardened command-line arguments for a `LibreOffice` headless invocation using
+    /// an ephemeral `-env:UserInstallation=<file://...>` profile and ZERO loopback UNO TCP ports.
     #[must_use]
-    pub fn build_libreoffice_args(
-        endpoint: &EditorBindEndpoint,
-        resolved_port: u16,
-    ) -> Vec<String> {
-        let accept = match endpoint {
-            EditorBindEndpoint::LoopbackTcp { bind_addr, .. } => {
-                format!(
-                    "--accept=socket,host={bind_addr},port={resolved_port};urp;StarOffice.ServiceManager"
-                )
-            }
-            EditorBindEndpoint::OsIpcChannel { name } => {
-                format!("--accept=pipe,name={name};urp;StarOffice.ServiceManager")
-            }
-        };
+    pub fn build_libreoffice_args(user_installation_uri: &str) -> Vec<String> {
         vec![
             "--headless".to_owned(),
             "--invisible".to_owned(),
@@ -1128,19 +1972,71 @@ impl LocalHeadlessEditorBackend {
             "--nologo".to_owned(),
             "-env:SAL_ENABLE_FILE_LOCKING=0".to_owned(),
             "-env:SAL_DISABLE_RECOVERY=1".to_owned(),
-            accept,
+            format!("-env:UserInstallation={user_installation_uri}"),
         ]
     }
 
-    /// Validates `hardening` fail-closed and builds hardened `LibreOffice` CLI arguments
-    /// that disable auto-save, lockfiles, crash-recovery dumps, backups, and recent files.
+    /// Validates `hardening` and `user_installation_uri` fail-closed, then builds hardened
+    /// `LibreOffice` CLI arguments that disable auto-save, lockfiles, crash-recovery dumps,
+    /// backups, recent files, and unauthenticated loopback UNO sockets.
     pub fn build_libreoffice_hardening_args(
-        endpoint: &EditorBindEndpoint,
-        resolved_port: u16,
+        user_installation_uri: &str,
         hardening: &EditorPersistenceHardening,
     ) -> Result<Vec<String>, DesktopError> {
         hardening.validate()?;
-        Ok(Self::build_libreoffice_args(endpoint, resolved_port))
+        if !user_installation_uri.starts_with("file://")
+            || user_installation_uri
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "LibreOffice UserInstallation must be a valid whitespace-free `file://` URI"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self::build_libreoffice_args(user_installation_uri))
+    }
+
+    fn resolve_executor(&self) -> Result<(Arc<dyn SandboxExecutor>, bool), DesktopError> {
+        match &self.executor_source {
+            ExecutorSource::Posture(posture) => {
+                let exec = posture.executor()?;
+                let adaptive =
+                    posture.config().enforcement == SandboxEnforcementMode::PlatformAdaptive;
+                if adaptive && self.cfg.use_libreoffice_flags {
+                    // Legacy external `soffice` requires writable access to its ephemeral
+                    // `-env:UserInstallation` profile and spawns `soffice.bin`, which strict
+                    // single-process read-only OS sandboxes (`linux-namespaces`, `macos-app-sandbox`,
+                    // `windows-appcontainer`) forbid. In `PlatformAdaptive` mode run it via
+                    // `veil-sandbox::OsPipeSandboxExecutor` (retaining `env_clear`, `RLIMIT_CORE=0`,
+                    // `PR_SET_PDEATHSIG`, Unix `setpgid`+`killpg`, and Win32 Job Object teardown).
+                    // `StrictFailClosed` NEVER degrades and keeps `exec` unmodified.
+                    return Ok((Arc::new(OsPipeSandboxExecutor::new()), false));
+                }
+                Ok((exec, adaptive))
+            }
+            ExecutorSource::Explicit(exec) => Ok((Arc::clone(exec), false)),
+        }
+    }
+
+    fn stop_active_worker_and_profile(&self) {
+        if let Some(sup) = lock_unpoisoned(&self.supervisor).as_ref() {
+            sup.stop_worker();
+        }
+        let (purge_reg, profile) = {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.pid = None;
+            guard.has_external_worker = false;
+            (
+                guard.worker_purge_registry.take(),
+                guard.ephemeral_profile.take(),
+            )
+        };
+        if let Some(reg) = purge_reg {
+            let _ = reg.on_file_close();
+        }
+        // Drop and zero-wipe ephemeral profile strictly AFTER child+grandchild process tree is reaped.
+        drop(profile);
     }
 }
 
@@ -1158,16 +2054,18 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
         config.validate()?;
         self.cfg.validate()?;
 
+        // Enforce sandbox posture policy before starting external or embedded runtime.
+        let (executor, adaptive_fallback_allowed) = self.resolve_executor()?;
+
         // Serialize `start()` and `stop()` transitions so concurrent starts never
-        // overwrite or orphan a live `Child` handle.
+        // overwrite or orphan a live sandboxed worker.
         let _lifecycle = lock_unpoisoned(&self.lifecycle_lock);
         let start_stop_epoch = self.stop_epoch.load(Ordering::SeqCst);
 
-        // Deterministically reap any prior child process and drop any prior listener
-        // before binding anew.
+        // Deterministically reap any prior worker and wipe prior ephemeral profile first.
+        self.stop_active_worker_and_profile();
         {
             let mut guard = lock_unpoisoned(&self.state);
-            reap_child(&mut guard.child);
             guard.listener = None;
             guard.bound_endpoint = None;
             guard.health = EditorRuntimeHealth::Starting;
@@ -1183,104 +2081,126 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
             ));
         }
 
-        let (listener, bound_endpoint, resolved_port) = match &config.bind.endpoint {
-            EditorBindEndpoint::LoopbackTcp { bind_addr, port } => {
-                let probe_listener = TcpListener::bind((*bind_addr, *port)).map_err(|err| {
-                    DesktopError::Runtime(format!(
-                        "failed to bind editor loopback socket on {bind_addr}:{port}: {err}"
-                    ))
-                })?;
-                let local_addr = probe_listener.local_addr().map_err(|err| {
-                    DesktopError::Runtime(format!(
-                        "failed to inspect bound editor loopback socket: {err}"
-                    ))
-                })?;
-                if !local_addr.ip().is_loopback() {
-                    return Err(DesktopError::SecurityPolicyViolation(format!(
-                        "OS bound non-loopback address `{local_addr}` for editor runtime"
-                    )));
+        let (listener, bound_endpoint) = if self.cfg.executable.is_some() {
+            // External worker mode NEVER opens an unauthenticated loopback TCP port or
+            // performs a bind-then-drop TOCTOU port probe (Story #91 AC4 + Comment #1).
+            let endpoint = match &config.bind.endpoint {
+                EditorBindEndpoint::OsIpcChannel { name } => format!("ipc://{name}"),
+                EditorBindEndpoint::LoopbackTcp { .. } => {
+                    format!("sandbox-pipe://veil-editor-{}", Uuid::new_v4().simple())
                 }
-                // Keep `TcpListener` bound ONLY in embedded-only mode (`executable.is_none()`).
-                // When launching an external process (`soffice` / helper), drop the probe
-                // socket BEFORE `cmd.spawn()` so the child can bind `resolved_port` without
-                // hitting `EADDRINUSE`.
-                let retained_listener = if self.cfg.executable.is_some() {
-                    drop(probe_listener);
-                    None
-                } else {
-                    Some(probe_listener)
-                };
-                (retained_listener, local_addr.to_string(), local_addr.port())
+            };
+            (None, endpoint)
+        } else {
+            match &config.bind.endpoint {
+                EditorBindEndpoint::LoopbackTcp { bind_addr, port } => {
+                    let probe_listener = TcpListener::bind((*bind_addr, *port)).map_err(|err| {
+                        DesktopError::Runtime(format!(
+                            "failed to bind editor loopback socket on {bind_addr}:{port}: {err}"
+                        ))
+                    })?;
+                    let local_addr = probe_listener.local_addr().map_err(|err| {
+                        DesktopError::Runtime(format!(
+                            "failed to inspect bound editor loopback socket: {err}"
+                        ))
+                    })?;
+                    if !local_addr.ip().is_loopback() {
+                        return Err(DesktopError::SecurityPolicyViolation(format!(
+                            "OS bound non-loopback address `{local_addr}` for editor runtime"
+                        )));
+                    }
+                    (Some(probe_listener), local_addr.to_string())
+                }
+                EditorBindEndpoint::OsIpcChannel { name } => (None, format!("ipc://{name}")),
             }
-            EditorBindEndpoint::OsIpcChannel { name } => (None, format!("ipc://{name}"), 0),
         };
 
-        let mut spawned_child: Option<Child> = None;
+        let mut spawned_pid: Option<u32> = None;
+        let mut ephemeral_profile: Option<EphemeralLibreOfficeProfile> = None;
+        let mut worker_purge_registry: Option<PurgeRegistry> = None;
+
         if let Some(exe) = &self.cfg.executable {
-            let mut cmd = Command::new(exe);
-            // Strip all ambient environment variables (proxies, tokens, cloud creds).
-            cmd.env_clear();
-            cmd.env("VEIL_EDITOR_NETWORK_DISABLED", "1");
-            for (k, v) in config.persistence_hardening.env_vars() {
-                cmd.env(k, v);
+            if executor.platform() != SandboxPlatform::Mock {
+                validate_external_editor_executable(exe)?;
             }
-            cmd.env("VEIL_EDITOR_ENDPOINT", &bound_endpoint);
+            let profile = EphemeralLibreOfficeProfile::create()?;
+            let mut args: Vec<String> = Vec::new();
+            if self.cfg.use_libreoffice_flags {
+                let lo_args = Self::build_libreoffice_hardening_args(
+                    profile.file_uri(),
+                    &config.persistence_hardening,
+                )?;
+                args.extend(lo_args);
+            }
+            if !self.cfg.extra_args.is_empty() {
+                args.extend(self.cfg.extra_args.iter().cloned());
+            }
+
+            let mut spec = SandboxSpawnSpec::new(exe.clone(), "veil-headless-editor")
+                .with_args(args)
+                .with_env("VEIL_EDITOR_NETWORK_DISABLED", "1")
+                .with_env("VEIL_EDITOR_ENDPOINT", &bound_endpoint);
+            for (k, v) in config.persistence_hardening.env_vars() {
+                spec = spec.with_env(k, v);
+            }
+            for (k, v) in profile.isolated_env_vars() {
+                spec = spec.with_env(k, v);
+            }
             #[cfg(windows)]
             {
                 if let Some(sysroot) = std::env::var_os("SYSTEMROOT") {
-                    cmd.env("SYSTEMROOT", sysroot);
+                    spec = spec.with_env("SYSTEMROOT", sysroot.to_string_lossy().into_owned());
                 }
             }
+
+            let mut policy = SandboxPolicy::hardened_default();
             if self.cfg.use_libreoffice_flags {
-                let lo_args = Self::build_libreoffice_hardening_args(
-                    &config.bind.endpoint,
-                    resolved_port,
-                    &config.persistence_hardening,
-                )?;
-                cmd.args(lo_args);
+                // `soffice` launcher spawns grandchild `soffice.bin`; deterministic teardown
+                // is enforced via Unix process-group `killpg`/cgroups and Windows Job Object.
+                policy.mitigations.disallow_child_process_creation = false;
             }
-            if !self.cfg.extra_args.is_empty() {
-                cmd.args(&self.cfg.extra_args);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
 
-            let mut child = cmd.spawn().map_err(|err| {
-                DesktopError::Runtime(format!(
-                    "failed to spawn local headless editor process: {err}"
-                ))
-            })?;
+            let purge_reg = PurgeRegistry::new();
+            let pid = {
+                let mut sup_slot = lock_unpoisoned(&self.supervisor);
+                if sup_slot.is_none() {
+                    *sup_slot = Some(SandboxProcessSupervisor::start()?);
+                }
+                let sup = sup_slot.as_ref().ok_or_else(|| {
+                    DesktopError::Runtime("editor sandbox supervisor unavailable".to_owned())
+                })?;
+                sup.spawn_worker(
+                    executor,
+                    adaptive_fallback_allowed,
+                    spec,
+                    policy,
+                    purge_reg.clone(),
+                )?
+            };
 
-            // Immediate liveness probe: fail fast if child died immediately upon launch,
-            // and always kill+wait if `try_wait()` itself fails so zero child leaks.
-            match child.try_wait() {
-                Ok(None) => {}
-                Ok(Some(exit_status)) => {
-                    return Err(DesktopError::Runtime(format!(
-                        "local headless editor process exited immediately with status `{exit_status}`"
-                    )));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(DesktopError::Runtime(format!(
-                        "failed to probe local headless editor process liveness: {err}"
-                    )));
-                }
-            }
-            spawned_child = Some(child);
+            spawned_pid = pid;
+            ephemeral_profile = Some(profile);
+            worker_purge_registry = Some(purge_reg);
         }
 
         // If `stop()` arrived while binding/spawning, immediately kill+reap the newly
-        // spawned child and drop the listener without ever marking `Healthy`.
+        // spawned process tree and zero-wipe the ephemeral profile without marking `Healthy`.
         if self.stop_epoch.load(Ordering::SeqCst) != start_stop_epoch {
-            reap_child(&mut spawned_child);
+            if let Some(sup) = lock_unpoisoned(&self.supervisor).as_ref() {
+                sup.stop_worker();
+            }
+            if let Some(reg) = worker_purge_registry {
+                let _ = reg.on_file_close();
+            }
+            drop(ephemeral_profile);
             drop(listener);
             let mut guard = lock_unpoisoned(&self.state);
-            reap_child(&mut guard.child);
             guard.listener = None;
             guard.bound_endpoint = None;
+            guard.pid = None;
+            guard.has_external_worker = false;
+            guard.ephemeral_profile = None;
+            guard.worker_purge_registry = None;
             guard.health = EditorRuntimeHealth::Stopped;
             "start preempted by stop".clone_into(&mut guard.detail);
             return Err(DesktopError::SessionLocked(
@@ -1288,20 +2208,21 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
             ));
         }
 
-        let pid = spawned_child.as_ref().map(Child::id);
-        let detail = if pid.is_some() {
-            format!("local headless process active on {bound_endpoint} (network disabled)")
+        let has_external_worker = self.cfg.executable.is_some();
+        let detail = if has_external_worker {
+            format!("sandboxed headless process active on {bound_endpoint} (network disabled)")
         } else {
             format!("in-memory embedded engine bound to {bound_endpoint} (network disabled)")
         };
 
         let mut guard = lock_unpoisoned(&self.state);
-        // Defense in depth: never overwrite an existing `Child` handle without reaping it.
-        reap_child(&mut guard.child);
         guard.health = EditorRuntimeHealth::Healthy;
         guard.listener = listener;
         guard.bound_endpoint = Some(bound_endpoint.clone());
-        guard.child = spawned_child;
+        guard.pid = spawned_pid;
+        guard.has_external_worker = has_external_worker;
+        guard.ephemeral_profile = ephemeral_profile;
+        guard.worker_purge_registry = worker_purge_registry;
         guard.detail.clone_from(&detail);
         drop(guard);
 
@@ -1309,46 +2230,58 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
             backend_kind: self.backend_kind().to_owned(),
             health: EditorRuntimeHealth::Healthy,
             bound_endpoint: Some(bound_endpoint),
-            pid,
+            pid: spawned_pid,
             external_network_disabled: true,
             detail,
         })
     }
 
     fn health_check(&self) -> EditorBackendStatus {
-        let mut guard = lock_unpoisoned(&self.state);
-        if guard.health == EditorRuntimeHealth::Stopped {
-            return EditorBackendStatus {
-                backend_kind: self.backend_kind().to_owned(),
-                health: EditorRuntimeHealth::Stopped,
-                bound_endpoint: None,
-                pid: None,
-                external_network_disabled: true,
-                detail: guard.detail.clone(),
-            };
-        }
+        let should_probe_worker = {
+            let guard = lock_unpoisoned(&self.state);
+            if guard.health == EditorRuntimeHealth::Stopped {
+                return EditorBackendStatus {
+                    backend_kind: self.backend_kind().to_owned(),
+                    health: EditorRuntimeHealth::Stopped,
+                    bound_endpoint: None,
+                    pid: None,
+                    external_network_disabled: true,
+                    detail: guard.detail.clone(),
+                };
+            }
+            guard.has_external_worker
+        };
 
-        if let Some(child) = guard.child.as_mut() {
-            match child.try_wait() {
-                Ok(None) => {}
-                Ok(Some(status)) => {
-                    guard.child = None;
-                    guard.health = EditorRuntimeHealth::Degraded;
-                    guard.detail = format!("headless editor worker exited unexpectedly ({status})");
-                }
-                Err(err) => {
-                    guard.health = EditorRuntimeHealth::Degraded;
-                    guard.detail = format!("headless editor process probe failed: {err}");
+        if should_probe_worker {
+            let probe = {
+                let sup_guard = lock_unpoisoned(&self.supervisor);
+                sup_guard
+                    .as_ref()
+                    .map(SandboxProcessSupervisor::health_check)
+            };
+            if let Some((alive, pid, err_detail)) = probe {
+                let mut guard = lock_unpoisoned(&self.state);
+                if guard.health != EditorRuntimeHealth::Stopped {
+                    if alive {
+                        guard.pid = pid;
+                    } else {
+                        guard.pid = None;
+                        guard.has_external_worker = false;
+                        guard.health = EditorRuntimeHealth::Degraded;
+                        guard.detail = err_detail.unwrap_or_else(|| {
+                            "sandboxed headless editor worker exited unexpectedly".to_owned()
+                        });
+                    }
                 }
             }
         }
 
-        let pid = guard.child.as_ref().map(Child::id);
+        let guard = lock_unpoisoned(&self.state);
         EditorBackendStatus {
             backend_kind: self.backend_kind().to_owned(),
             health: guard.health,
             bound_endpoint: guard.bound_endpoint.clone(),
-            pid,
+            pid: guard.pid,
             external_network_disabled: true,
             detail: guard.detail.clone(),
         }
@@ -1356,11 +2289,11 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
 
     fn stop(&self, reason: &str) -> Result<(), DesktopError> {
         // Bump `stop_epoch` BEFORE acquiring `lifecycle_lock` so any in-flight `start()`
-        // immediately observes preemption and reaps its child before releasing the lock.
+        // immediately observes preemption and reaps its worker before releasing the lock.
         self.stop_epoch.fetch_add(1, Ordering::SeqCst);
         let _lifecycle = lock_unpoisoned(&self.lifecycle_lock);
+        self.stop_active_worker_and_profile();
         let mut guard = lock_unpoisoned(&self.state);
-        reap_child(&mut guard.child);
         guard.listener = None;
         guard.bound_endpoint = None;
         guard.health = EditorRuntimeHealth::Stopped;
@@ -1372,6 +2305,8 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
 impl Drop for LocalHeadlessEditorBackend {
     fn drop(&mut self) {
         let _ = self.stop("drop");
+        // Drop supervisor thread cleanly after reaping active worker.
+        drop(lock_unpoisoned(&self.supervisor).take());
     }
 }
 
@@ -1845,12 +2780,24 @@ impl EditorRuntimeManager {
     }
 
     /// Constructs the default production [`EditorRuntimeManager`] using
-    /// [`LocalHeadlessEditorBackend`] bound to ephemeral loopback (`127.0.0.1:0`).
+    /// [`LocalHeadlessEditorBackend`] governed by the default [`SandboxPostureManager`].
     pub fn new_default() -> Result<Self, DesktopError> {
+        let posture = Arc::new(SandboxPostureManager::new(SandboxSecurityConfig::default()));
+        Self::new_with_sandbox_posture(posture)
+    }
+
+    /// Constructs the production [`EditorRuntimeManager`] governed by `sandbox_posture`
+    /// so strict OS sandbox enforcement applies uniformly to external editor workers.
+    pub fn new_with_sandbox_posture(
+        sandbox_posture: Arc<SandboxPostureManager>,
+    ) -> Result<Self, DesktopError> {
         let config = EditorRuntimeConfig::default();
         let local_cfg = LocalHeadlessEditorConfig::default();
         local_cfg.validate()?;
-        let backend = Arc::new(LocalHeadlessEditorBackend::new(local_cfg));
+        let backend = Arc::new(LocalHeadlessEditorBackend::with_sandbox_posture(
+            local_cfg,
+            sandbox_posture,
+        ));
         Self::new(config, backend)
     }
 
@@ -2209,6 +3156,7 @@ impl EditorRuntimeManager {
             Some(precheck_session_id),
             true,
         )?;
+        state.ensure_sandbox_allowed()?;
 
         let (summary, owner_session_id, doc_registry, (format, staged_bytes)) = state
             .with_editable_document_plaintext(
@@ -2391,6 +3339,7 @@ impl EditorRuntimeManager {
 
     /// Applies a typed structured edit to an open in-memory editor session (`editor_apply_edit`),
     /// re-serializing valid `.txt`/OOXML bytes strictly in memory with zero disk writes.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_edit(
         &self,
         state: &DesktopAppState,
@@ -2418,8 +3367,9 @@ impl EditorRuntimeManager {
         // Step 2: Ensure supervised editor runtime is healthy (triggers bounded recovery if crashed).
         let runtime_health = self.ensure_healthy_internal(start_epoch, Some(owner_session_id))?;
 
-        // Step 3: Clone content, apply mutation, and re-serialize strictly in memory.
-        let mut next_content = {
+        // Step 3: Clone content + scoped original archive bytes, apply mutation, and
+        // re-serialize strictly in memory while preserving untouched OOXML parts & formatting.
+        let (mut next_content, original_archive_snapshot) = {
             let guard = lock_unpoisoned(&self.inner);
             if guard.teardown_epoch != start_epoch {
                 return Err(DesktopError::SessionLocked(
@@ -2429,11 +3379,40 @@ impl EditorRuntimeManager {
             let Some(session) = guard.sessions.get(&doc_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(doc_id));
             };
-            session.content.clone()
+            let orig_bytes = if session.format == EditableDocumentFormat::Txt {
+                None
+            } else {
+                let raw = session.plaintext_handle.with_lock(|buf| {
+                    buf.try_as_slice()
+                        .map(|slice| Zeroizing::new(slice.to_vec()))
+                        .map_err(DesktopError::from)
+                })?;
+                Some(raw)
+            };
+            (session.content.clone(), orig_bytes)
         };
 
+        let patch_hint = match &request.operation {
+            EditorEditOperation::DeleteDocxParagraph { index } => {
+                Some(OoxmlPatchHint::DeleteDocxParagraph(*index))
+            }
+            EditorEditOperation::DeletePptxSlide { slide_index } => {
+                Some(OoxmlPatchHint::DeletePptxSlide(*slide_index))
+            }
+            _ => None,
+        };
         apply_edit_operation(&mut next_content, request.operation)?;
-        let serialized = serialize_document_content(&next_content)?;
+        let serialized = if let Some(orig_bytes) = original_archive_snapshot.as_ref() {
+            ooxml::reserialize_document_content_preserving_package(
+                orig_bytes,
+                &next_content,
+                patch_hint,
+                self.config.max_document_bytes,
+            )?
+        } else {
+            serialize_document_content(&next_content)?
+        };
+        drop(original_archive_snapshot);
 
         if serialized.len() > self.config.max_document_bytes {
             return Err(DesktopError::InvalidInput(format!(
@@ -2507,6 +3486,7 @@ impl EditorRuntimeManager {
         streamed_plaintext: Zeroizing<Vec<u8>>,
     ) -> Result<EditorBufferDto, DesktopError> {
         let start_epoch = lock_unpoisoned(&self.inner).teardown_epoch;
+        state.ensure_sandbox_allowed()?;
 
         let (summary, owner_session_id, doc_registry, format) = state
             .with_editable_document_plaintext(
@@ -3118,7 +4098,7 @@ fn apply_pptx_edit(
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Safe In-Memory OOXML (ZIP + XML) Parser & Serializer
+// Pure-Safe In-Memory OOXML (ZIP Store + Deflate + XML) Delegation
 // ---------------------------------------------------------------------------
 
 /// Serializes an [`EditableDocumentContent`] strictly in memory into UTF-8 bytes (`.txt`)
@@ -3127,103 +4107,32 @@ fn apply_pptx_edit(
 pub fn serialize_document_content(
     content: &EditableDocumentContent,
 ) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
-    match content {
-        EditableDocumentContent::Txt { text } => Ok(Zeroizing::new(text.as_bytes().to_vec())),
-        EditableDocumentContent::Docx(doc) => serialize_docx(doc),
-        EditableDocumentContent::Xlsx(wb) => serialize_xlsx(wb),
-        EditableDocumentContent::Pptx(deck) => serialize_pptx(deck),
-    }
+    ooxml::serialize_document_content(content)
 }
 
-/// Parses raw plaintext bytes strictly in memory according to `format`, validating
-/// UTF-8 or ZIP/OOXML structure and rejecting disguised binary formats fail-closed.
+/// Re-serializes an edited [`EditableDocumentContent`] while preserving all untouched archive
+/// entries, original compression methods (Deflate Method 8 or Store Method 0), styles, themes,
+/// relationships, media, and XML formatting from `original_bytes`.
+pub fn reserialize_document_content_preserving_package(
+    original_bytes: &[u8],
+    content: &EditableDocumentContent,
+    max_total_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+    ooxml::reserialize_document_content_preserving_package(
+        original_bytes,
+        content,
+        None,
+        max_total_bytes,
+    )
+}
+
+/// Parses raw plaintext bytes strictly in memory according to `format`, supporting both
+/// Stored (Method 0) and Deflate (Method 8) OOXML archives with decompression-bomb bounds.
 pub fn parse_document_bytes(
     format: EditableDocumentFormat,
     bytes: &[u8],
 ) -> Result<EditableDocumentContent, DesktopError> {
-    parse_document_bytes_with_limit(format, bytes, DEFAULT_MAX_EDITOR_DOCUMENT_BYTES)
-}
-
-fn parse_document_bytes_with_limit(
-    format: EditableDocumentFormat,
-    bytes: &[u8],
-    max_total_bytes: usize,
-) -> Result<EditableDocumentContent, DesktopError> {
-    match format {
-        EditableDocumentFormat::Txt => {
-            let text = std::str::from_utf8(bytes).map_err(|_| {
-                DesktopError::InvalidInput("plain-text document is not valid UTF-8".to_owned())
-            })?;
-            Ok(EditableDocumentContent::Txt {
-                text: text.to_owned(),
-            })
-        }
-        EditableDocumentFormat::Docx => {
-            if bytes.is_empty() {
-                return Ok(EditableDocumentContent::Docx(DocxDocument {
-                    paragraphs: vec![String::new()],
-                }));
-            }
-            let entries = parse_zip_entries(bytes, max_total_bytes)?;
-            let doc_xml = entries.get("word/document.xml").ok_or_else(|| {
-                DesktopError::InvalidInput(
-                    "`.docx` archive missing required `word/document.xml` entry".to_owned(),
-                )
-            })?;
-            let xml_str = std::str::from_utf8(doc_xml).map_err(|_| {
-                DesktopError::InvalidInput("`word/document.xml` is not valid UTF-8".to_owned())
-            })?;
-            Ok(EditableDocumentContent::Docx(parse_docx_xml(xml_str)))
-        }
-        EditableDocumentFormat::Xlsx => {
-            if bytes.is_empty() {
-                return Ok(EditableDocumentContent::Xlsx(XlsxDocument {
-                    sheets: vec![XlsxSheet {
-                        name: "Sheet1".to_owned(),
-                        rows: vec![vec![String::new()]],
-                    }],
-                }));
-            }
-            let entries = parse_zip_entries(bytes, max_total_bytes)?;
-            let wb_xml = entries.get("xl/workbook.xml").ok_or_else(|| {
-                DesktopError::InvalidInput(
-                    "`.xlsx` archive missing required `xl/workbook.xml` entry".to_owned(),
-                )
-            })?;
-            let wb_str = std::str::from_utf8(wb_xml).map_err(|_| {
-                DesktopError::InvalidInput("`xl/workbook.xml` is not valid UTF-8".to_owned())
-            })?;
-            let shared_strings = ZeroizingStringVec(
-                entries
-                    .get("xl/sharedStrings.xml")
-                    .and_then(|raw| std::str::from_utf8(raw).ok())
-                    .map(parse_xlsx_shared_strings)
-                    .unwrap_or_default(),
-            );
-            Ok(EditableDocumentContent::Xlsx(parse_xlsx_entries(
-                wb_str,
-                &entries,
-                &shared_strings.0,
-            )?))
-        }
-        EditableDocumentFormat::Pptx => {
-            if bytes.is_empty() {
-                return Ok(EditableDocumentContent::Pptx(PptxDocument {
-                    slides: vec![PptxSlide {
-                        title: String::new(),
-                        body: String::new(),
-                    }],
-                }));
-            }
-            let entries = parse_zip_entries(bytes, max_total_bytes)?;
-            if !entries.contains_key("ppt/presentation.xml") {
-                return Err(DesktopError::InvalidInput(
-                    "`.pptx` archive missing required `ppt/presentation.xml` entry".to_owned(),
-                ));
-            }
-            Ok(EditableDocumentContent::Pptx(parse_pptx_entries(&entries)?))
-        }
-    }
+    ooxml::parse_document_bytes_with_limit(format, bytes, DEFAULT_MAX_EDITOR_DOCUMENT_BYTES)
 }
 
 fn parse_and_canonicalize_with_limit(
@@ -3231,1048 +4140,7 @@ fn parse_and_canonicalize_with_limit(
     bytes: &[u8],
     max_total_bytes: usize,
 ) -> Result<(EditableDocumentContent, Zeroizing<Vec<u8>>), DesktopError> {
-    let content = parse_document_bytes_with_limit(format, bytes, max_total_bytes)?;
-    let canonical = if bytes.is_empty() {
-        serialize_document_content(&content)?
-    } else {
-        Zeroizing::new(bytes.to_vec())
-    };
-    Ok((content, canonical))
-}
-
-struct ZeroizingStringVec(Vec<String>);
-
-impl Drop for ZeroizingStringVec {
-    fn drop(&mut self) {
-        for s in &mut self.0 {
-            s.zeroize();
-        }
-        self.0.clear();
-    }
-}
-
-fn serialize_docx(doc: &DocxDocument) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
-    let mut body = Zeroizing::new(String::new());
-    for para in &doc.paragraphs {
-        body.push_str("<w:p><w:r><w:t xml:space=\"preserve\">");
-        push_xml_escaped(&mut body, para);
-        body.push_str("</w:t></w:r></w:p>");
-    }
-    let document_xml = Zeroizing::new(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
-         <w:body>{}</w:body></w:document>",
-        body.as_str()
-    ));
-    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-        <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
-        <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
-        <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
-        <Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
-        </Types>";
-    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\
-        </Relationships>";
-
-    build_zip_archive(&[
-        ("[Content_Types].xml", content_types.as_bytes()),
-        ("_rels/.rels", rels.as_bytes()),
-        ("word/document.xml", document_xml.as_bytes()),
-    ])
-}
-
-fn serialize_xlsx(wb: &XlsxDocument) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
-    let fallback_sheet;
-    let sheets: &[XlsxSheet] = if wb.sheets.is_empty() {
-        fallback_sheet = [XlsxSheet {
-            name: "Sheet1".to_owned(),
-            rows: Vec::new(),
-        }];
-        &fallback_sheet
-    } else {
-        &wb.sheets
-    };
-
-    let mut content_overrides = String::new();
-    let mut wb_sheets_xml = Zeroizing::new(String::new());
-    let mut wb_rels_xml = String::new();
-    let mut owned_entries: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::with_capacity(sheets.len());
-
-    for (idx, sheet) in sheets.iter().enumerate() {
-        let sheet_num = idx + 1;
-        let part_path = format!("xl/worksheets/sheet{sheet_num}.xml");
-        let _ = write!(
-            content_overrides,
-            "<Override PartName=\"/{part_path}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
-        );
-        let mut escaped_name = Zeroizing::new(String::new());
-        push_xml_escaped(&mut escaped_name, &sheet.name);
-        let _ = write!(
-            &mut *wb_sheets_xml,
-            "<sheet name=\"{}\" sheetId=\"{sheet_num}\" r:id=\"rId{sheet_num}\"/>",
-            escaped_name.as_str()
-        );
-        let _ = write!(
-            wb_rels_xml,
-            "<Relationship Id=\"rId{sheet_num}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{sheet_num}.xml\"/>"
-        );
-
-        let mut rows_xml = Zeroizing::new(String::new());
-        for (row_idx, row) in sheet.rows.iter().enumerate() {
-            let row_num = row_idx + 1;
-            let _ = write!(&mut *rows_xml, "<row r=\"{row_num}\">");
-            for (col_idx, cell) in row.iter().enumerate() {
-                let col_ref = format!("{}{row_num}", column_index_to_letters(col_idx));
-                let _ = write!(
-                    &mut *rows_xml,
-                    "<c r=\"{col_ref}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">"
-                );
-                push_xml_escaped(&mut rows_xml, cell);
-                rows_xml.push_str("</t></is></c>");
-            }
-            rows_xml.push_str("</row>");
-        }
-        let sheet_xml = Zeroizing::new(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-             <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
-             <sheetData>{}</sheetData></worksheet>",
-            rows_xml.as_str()
-        ));
-        owned_entries.push((part_path, Zeroizing::new(sheet_xml.as_bytes().to_vec())));
-    }
-
-    let content_types = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
-         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
-         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
-         <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
-         {content_overrides}</Types>"
-    );
-    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
-        </Relationships>";
-    let workbook_xml = Zeroizing::new(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
-         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
-         <sheets>{}</sheets></workbook>",
-        wb_sheets_xml.as_str()
-    ));
-    let workbook_rels = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-         {wb_rels_xml}</Relationships>"
-    );
-
-    let mut entries: Vec<(&str, &[u8])> = vec![
-        ("[Content_Types].xml", content_types.as_bytes()),
-        ("_rels/.rels", root_rels.as_bytes()),
-        ("xl/workbook.xml", workbook_xml.as_bytes()),
-        ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
-    ];
-    for (path, data) in &owned_entries {
-        entries.push((path.as_str(), data.as_slice()));
-    }
-    build_zip_archive(&entries)
-}
-
-fn serialize_pptx(deck: &PptxDocument) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
-    let mut content_overrides = String::new();
-    let mut sld_id_list = String::new();
-    let mut pres_rels = String::new();
-    let mut owned_slides: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::with_capacity(deck.slides.len());
-
-    for (idx, slide) in deck.slides.iter().enumerate() {
-        let slide_num = idx + 1;
-        let slide_id = 256 + idx;
-        let part_path = format!("ppt/slides/slide{slide_num}.xml");
-        let _ = write!(
-            content_overrides,
-            "<Override PartName=\"/{part_path}\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
-        );
-        let _ = write!(
-            sld_id_list,
-            "<p:sldId id=\"{slide_id}\" r:id=\"rId{slide_num}\"/>"
-        );
-        let _ = write!(
-            pres_rels,
-            "<Relationship Id=\"rId{slide_num}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide{slide_num}.xml\"/>"
-        );
-
-        let mut title_escaped = Zeroizing::new(String::new());
-        push_xml_escaped(&mut title_escaped, &slide.title);
-        let mut body_paragraphs = Zeroizing::new(String::new());
-        for line in slide.body.split('\n') {
-            body_paragraphs.push_str("<a:p><a:r><a:t>");
-            push_xml_escaped(&mut body_paragraphs, line);
-            body_paragraphs.push_str("</a:t></a:r></a:p>");
-        }
-        let slide_xml = Zeroizing::new(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-             <p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
-             xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\
-             <p:cSld><p:spTree>\
-             <p:sp><p:txBody><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>\
-             <p:sp><p:txBody>{}</p:txBody></p:sp>\
-             </p:spTree></p:cSld></p:sld>",
-            title_escaped.as_str(),
-            body_paragraphs.as_str()
-        ));
-        owned_slides.push((part_path, Zeroizing::new(slide_xml.as_bytes().to_vec())));
-    }
-
-    let content_types = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
-         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
-         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
-         <Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
-         {content_overrides}</Types>"
-    );
-    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>\
-        </Relationships>";
-    let presentation_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
-         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
-         <p:sldIdLst>{sld_id_list}</p:sldIdLst></p:presentation>"
-    );
-    let presentation_rels = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-         {pres_rels}</Relationships>"
-    );
-
-    let mut entries: Vec<(&str, &[u8])> = vec![
-        ("[Content_Types].xml", content_types.as_bytes()),
-        ("_rels/.rels", root_rels.as_bytes()),
-        ("ppt/presentation.xml", presentation_xml.as_bytes()),
-        (
-            "ppt/_rels/presentation.xml.rels",
-            presentation_rels.as_bytes(),
-        ),
-    ];
-    for (path, data) in &owned_slides {
-        entries.push((path.as_str(), data.as_slice()));
-    }
-    build_zip_archive(&entries)
-}
-
-fn parse_docx_xml(xml: &str) -> DocxDocument {
-    let mut paragraphs = Vec::new();
-    for para_block in extract_element_blocks(xml, "w:p") {
-        let mut combined = String::new();
-        for run_text in extract_element_blocks(para_block, "w:t") {
-            let decoded = Zeroizing::new(unescape_xml(run_text));
-            combined.push_str(&decoded);
-        }
-        paragraphs.push(combined);
-    }
-    DocxDocument { paragraphs }
-}
-
-fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
-    let mut strings = Vec::new();
-    for si in extract_element_blocks(xml, "si") {
-        let mut combined = String::new();
-        for t in extract_element_blocks(si, "t") {
-            let decoded = Zeroizing::new(unescape_xml(t));
-            combined.push_str(&decoded);
-        }
-        strings.push(combined);
-    }
-    strings
-}
-
-fn parse_xlsx_entries(
-    workbook_xml: &str,
-    entries: &BTreeMap<String, &[u8]>,
-    shared_strings: &[String],
-) -> Result<XlsxDocument, DesktopError> {
-    let mut sheet_names = ZeroizingStringVec(Vec::new());
-    let mut rest = workbook_xml;
-    while let Some(pos) = rest.find("<sheet") {
-        let after = &rest[pos..];
-        let next_byte = after.as_bytes().get(6).copied();
-        if !matches!(next_byte, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-            rest = &after[6..];
-            continue;
-        }
-        let Some(end) = after.find('>') else {
-            break;
-        };
-        let tag = &after[..=end];
-        if let Some(name) = extract_xml_attr(tag, "name") {
-            sheet_names.0.push(unescape_xml(name));
-        }
-        rest = &after[end + 1..];
-    }
-
-    let mut numbered_sheets: Vec<(usize, &[u8])> = entries
-        .iter()
-        .filter_map(|(path, bytes)| {
-            let suffix = path.strip_prefix("xl/worksheets/sheet")?;
-            let num_str = suffix.strip_suffix(".xml")?;
-            let num = num_str.parse::<usize>().ok()?;
-            Some((num, *bytes))
-        })
-        .collect();
-    numbered_sheets.sort_by_key(|(num, _)| *num);
-
-    if numbered_sheets.is_empty() {
-        return Err(DesktopError::InvalidInput(
-            "`.xlsx` archive contains no worksheet XML entries under `xl/worksheets/`".to_owned(),
-        ));
-    }
-
-    let mut total_cells: usize = 0;
-    let mut sheets = Vec::with_capacity(numbered_sheets.len());
-    for (idx, (_, raw_xml)) in numbered_sheets.into_iter().enumerate() {
-        let xml_str = std::str::from_utf8(raw_xml).map_err(|_| {
-            DesktopError::InvalidInput("`.xlsx` worksheet XML is not valid UTF-8".to_owned())
-        })?;
-        let name = sheet_names
-            .0
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(|| format!("Sheet{}", idx + 1));
-        let rows = parse_xlsx_worksheet_rows(xml_str, shared_strings, &mut total_cells)?;
-        sheets.push(XlsxSheet { name, rows });
-    }
-
-    Ok(XlsxDocument { sheets })
-}
-
-#[allow(clippy::too_many_lines)]
-fn parse_xlsx_worksheet_rows(
-    xml: &str,
-    shared_strings: &[String],
-    total_cells: &mut usize,
-) -> Result<Vec<Vec<String>>, DesktopError> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    for row_block in extract_element_blocks(xml, "row") {
-        if rows.len() >= MAX_XLSX_ROWS {
-            return Err(DesktopError::SecurityPolicyViolation(format!(
-                "`.xlsx` worksheet row count exceeds safety limit ({MAX_XLSX_ROWS})"
-            )));
-        }
-        let mut current_row: Vec<String> = Vec::new();
-        let mut scan = row_block;
-        while let Some(c_pos) = scan.find("<c") {
-            let after_c = &scan[c_pos..];
-            let next_char = after_c.as_bytes().get(2).copied();
-            if !matches!(next_char, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-                scan = &after_c[2..];
-                continue;
-            }
-            let Some(open_end) = after_c.find('>') else {
-                break;
-            };
-            let open_tag = &after_c[..=open_end];
-            let is_self_closing = open_tag.ends_with("/>");
-            let cell_body = if is_self_closing {
-                scan = &after_c[open_end + 1..];
-                ""
-            } else if let Some(close_rel) = after_c[open_end + 1..].find("</c>") {
-                let body = &after_c[open_end + 1..open_end + 1 + close_rel];
-                scan = &after_c[open_end + 1 + close_rel + 4..];
-                body
-            } else {
-                break;
-            };
-
-            let cell_type = extract_xml_attr(open_tag, "t").unwrap_or("");
-            let value = if cell_type == "inlineStr" {
-                let mut text = String::new();
-                for t in extract_element_blocks(cell_body, "t") {
-                    let decoded = Zeroizing::new(unescape_xml(t));
-                    text.push_str(&decoded);
-                }
-                text
-            } else if cell_type == "s" {
-                extract_element_blocks(cell_body, "v")
-                    .into_iter()
-                    .next()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .and_then(|idx| shared_strings.get(idx))
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                extract_element_blocks(cell_body, "v")
-                    .into_iter()
-                    .next()
-                    .map(unescape_xml)
-                    .unwrap_or_default()
-            };
-
-            if let Some(cell_ref) = extract_xml_attr(open_tag, "r") {
-                let Some(col_idx) = parse_cell_ref_col(cell_ref) else {
-                    return Err(DesktopError::InvalidInput(format!(
-                        "invalid `.xlsx` cell reference `{cell_ref}`"
-                    )));
-                };
-                if col_idx >= MAX_XLSX_COLS {
-                    return Err(DesktopError::SecurityPolicyViolation(format!(
-                        "`.xlsx` column index {col_idx} exceeds safety limit ({MAX_XLSX_COLS})"
-                    )));
-                }
-                let added = (col_idx + 1).saturating_sub(current_row.len());
-                *total_cells = total_cells.checked_add(added).ok_or_else(|| {
-                    DesktopError::SecurityPolicyViolation(
-                        "`.xlsx` workbook total cell count overflow".to_owned(),
-                    )
-                })?;
-                if *total_cells > MAX_XLSX_TOTAL_CELLS {
-                    return Err(DesktopError::SecurityPolicyViolation(format!(
-                        "`.xlsx` workbook cumulative cell count exceeds safety limit ({MAX_XLSX_TOTAL_CELLS})"
-                    )));
-                }
-                if current_row.len() <= col_idx {
-                    current_row.resize_with(col_idx + 1, String::new);
-                }
-                current_row[col_idx] = value;
-            } else {
-                if current_row.len() >= MAX_XLSX_COLS {
-                    return Err(DesktopError::SecurityPolicyViolation(format!(
-                        "`.xlsx` row column count exceeds safety limit ({MAX_XLSX_COLS})"
-                    )));
-                }
-                *total_cells = total_cells.checked_add(1).ok_or_else(|| {
-                    DesktopError::SecurityPolicyViolation(
-                        "`.xlsx` workbook total cell count overflow".to_owned(),
-                    )
-                })?;
-                if *total_cells > MAX_XLSX_TOTAL_CELLS {
-                    return Err(DesktopError::SecurityPolicyViolation(format!(
-                        "`.xlsx` workbook cumulative cell count exceeds safety limit ({MAX_XLSX_TOTAL_CELLS})"
-                    )));
-                }
-                current_row.push(value);
-            }
-        }
-        rows.push(current_row);
-    }
-    Ok(rows)
-}
-
-fn parse_pptx_entries(entries: &BTreeMap<String, &[u8]>) -> Result<PptxDocument, DesktopError> {
-    let mut numbered_slides: Vec<(usize, &[u8])> = entries
-        .iter()
-        .filter_map(|(path, bytes)| {
-            let suffix = path.strip_prefix("ppt/slides/slide")?;
-            let num_str = suffix.strip_suffix(".xml")?;
-            let num = num_str.parse::<usize>().ok()?;
-            Some((num, *bytes))
-        })
-        .collect();
-    numbered_slides.sort_by_key(|(num, _)| *num);
-
-    let mut slides = Vec::with_capacity(numbered_slides.len());
-    for (_, raw_xml) in numbered_slides {
-        let xml_str = std::str::from_utf8(raw_xml).map_err(|_| {
-            DesktopError::InvalidInput("`.pptx` slide XML is not valid UTF-8".to_owned())
-        })?;
-        let mut paragraphs = ZeroizingStringVec(Vec::new());
-        for p_block in extract_element_blocks(xml_str, "a:p") {
-            let mut line = String::new();
-            for t in extract_element_blocks(p_block, "a:t") {
-                let decoded = Zeroizing::new(unescape_xml(t));
-                line.push_str(&decoded);
-            }
-            paragraphs.0.push(line);
-        }
-        let mut iter = std::mem::take(&mut paragraphs.0).into_iter();
-        let title = iter.next().unwrap_or_default();
-        let body_parts = ZeroizingStringVec(iter.collect());
-        let body = body_parts.0.join("\n");
-        slides.push(PptxSlide { title, body });
-    }
-
-    Ok(PptxDocument { slides })
-}
-
-fn column_index_to_letters(mut index: usize) -> String {
-    let mut chars = Vec::new();
-    loop {
-        let rem = u8::try_from(index % 26).unwrap_or(0);
-        chars.push((b'A' + rem) as char);
-        if index < 26 {
-            break;
-        }
-        index = (index / 26) - 1;
-    }
-    chars.reverse();
-    chars.into_iter().collect()
-}
-
-fn parse_cell_ref_col(cell_ref: &str) -> Option<usize> {
-    let letters: String = cell_ref
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect();
-    if letters.is_empty() {
-        return None;
-    }
-    let mut acc: usize = 0;
-    for ch in letters.bytes() {
-        let upper = ch.to_ascii_uppercase();
-        if !upper.is_ascii_uppercase() {
-            return None;
-        }
-        let val = usize::from(upper - b'A') + 1;
-        acc = acc.checked_mul(26)?.checked_add(val)?;
-    }
-    acc.checked_sub(1)
-}
-
-fn extract_element_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find(&open_prefix) {
-        let after_prefix = &rest[start + open_prefix.len()..];
-        let next = after_prefix.as_bytes().first().copied();
-        if !matches!(next, Some(b'>' | b' ' | b'/' | b'\t' | b'\r' | b'\n')) {
-            rest = after_prefix;
-            continue;
-        }
-        let Some(open_end) = after_prefix.find('>') else {
-            break;
-        };
-        if after_prefix[..open_end].ends_with('/') {
-            rest = &after_prefix[open_end + 1..];
-            continue;
-        }
-        let body_start = &after_prefix[open_end + 1..];
-        let Some(close_pos) = body_start.find(&close_tag) else {
-            break;
-        };
-        out.push(&body_start[..close_pos]);
-        rest = &body_start[close_pos + close_tag.len()..];
-    }
-    out
-}
-
-/// Extracts an exact XML attribute value from an open tag (`<elem ...>`),
-/// requiring ASCII XML whitespace before every attribute name and supporting
-/// both double-quoted (`attr="..."`) and single-quoted (`attr='...'`) values.
-fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    if attr.is_empty() {
-        return None;
-    }
-    let bytes = tag.as_bytes();
-    let mut i = 0usize;
-    // Advance past `<tagName` to the first ASCII XML whitespace.
-    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-        }
-        if i >= bytes.len() || matches!(bytes[i], b'>' | b'/') {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'>' | b'/')
-        {
-            i += 1;
-        }
-        let name = &tag[name_start..i];
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-        }
-        let Some(&quote) = bytes.get(i) else {
-            break;
-        };
-        if !matches!(quote, b'"' | b'\'') {
-            continue;
-        }
-        i += 1;
-        let val_start = i;
-        while i < bytes.len() && bytes[i] != quote {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let val = &tag[val_start..i];
-        i += 1;
-        if name == attr {
-            return Some(val);
-        }
-    }
-    None
-}
-
-const fn is_valid_xml_1_0_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
-    )
-}
-
-fn push_xml_escaped(out: &mut String, raw: &str) {
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other if is_valid_xml_1_0_char(other) => out.push(other),
-            _ => {}
-        }
-    }
-}
-
-fn decode_xml_entity(entity: &str) -> Option<char> {
-    match entity {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => {
-            let codepoint = if let Some(hex) = entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-            {
-                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return None;
-                }
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                let dec = entity.strip_prefix('#')?;
-                if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                dec.parse::<u32>().ok()?
-            };
-            char::from_u32(codepoint).filter(|&ch| is_valid_xml_1_0_char(ch))
-        }
-    }
-}
-
-fn unescape_xml(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
-            if let Some(decoded) = decode_xml_entity(entity) {
-                out.push(decoded);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-// ---------------------------------------------------------------------------
-// Pure-Safe ZIP Reader & Writer (STORE Method 0 + IEEE 802.3 CRC-32)
-// ---------------------------------------------------------------------------
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
-
-fn build_zip_archive(entries: &[(&str, &[u8])]) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
-    let mut out = Zeroizing::new(Vec::new());
-    let mut central_dir = Zeroizing::new(Vec::new());
-    let entry_count = u16::try_from(entries.len()).map_err(|_| {
-        DesktopError::InvalidInput("OOXML archive contains too many entries".to_owned())
-    })?;
-
-    for &(name, data) in entries {
-        let name_bytes = name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
-            DesktopError::InvalidInput("OOXML entry name exceeds ZIP limit".to_owned())
-        })?;
-        let data_len = u32::try_from(data.len()).map_err(|_| {
-            DesktopError::InvalidInput("OOXML entry payload exceeds ZIP32 limit".to_owned())
-        })?;
-        let local_offset = u32::try_from(out.len()).map_err(|_| {
-            DesktopError::InvalidInput("OOXML archive exceeds ZIP32 size limit".to_owned())
-        })?;
-        let crc = crc32_ieee(data);
-
-        // Local File Header (30 bytes + name + data)
-        out.extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&ZIP_METHOD_STORE.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
-
-        // Central Directory File Header (46 bytes + name)
-        central_dir.extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes());
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // flags
-        central_dir.extend_from_slice(&ZIP_METHOD_STORE.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        central_dir.extend_from_slice(&crc.to_le_bytes());
-        central_dir.extend_from_slice(&data_len.to_le_bytes());
-        central_dir.extend_from_slice(&data_len.to_le_bytes());
-        central_dir.extend_from_slice(&name_len.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central_dir.extend_from_slice(&local_offset.to_le_bytes());
-        central_dir.extend_from_slice(name_bytes);
-    }
-
-    let cd_offset = u32::try_from(out.len()).map_err(|_| {
-        DesktopError::InvalidInput("OOXML archive exceeds ZIP32 offset limit".to_owned())
-    })?;
-    let cd_size = u32::try_from(central_dir.len()).map_err(|_| {
-        DesktopError::InvalidInput("OOXML central directory exceeds ZIP32 limit".to_owned())
-    })?;
-    out.extend_from_slice(&central_dir);
-
-    // End of Central Directory Record (22 bytes)
-    out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    out.extend_from_slice(&0u16.to_le_bytes()); // start disk
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-
-    Ok(out)
-}
-
-struct ParsedZipEntry<'a> {
-    name: String,
-    data: &'a [u8],
-    expected_crc: u32,
-    local_range: (usize, usize),
-    next_cursor: usize,
-}
-
-fn parse_zip_entries<'a>(
-    bytes: &'a [u8],
-    max_total_bytes: usize,
-) -> Result<BTreeMap<String, &'a [u8]>, DesktopError> {
-    let (entry_count, cd_offset, cd_end) = locate_zip_central_directory(bytes)?;
-    let mut entries: BTreeMap<String, &'a [u8]> = BTreeMap::new();
-    let mut occupied_ranges: Vec<(usize, usize)> = Vec::with_capacity(entry_count);
-    let mut total_entry_bytes: usize = 0;
-    let mut cursor = cd_offset;
-
-    for _ in 0..entry_count {
-        let parsed = parse_single_zip_entry(bytes, cursor, cd_offset, cd_end)?;
-        if entries.contains_key(&parsed.name) {
-            return Err(DesktopError::SecurityPolicyViolation(format!(
-                "OOXML archive contains duplicate ZIP entry `{}`",
-                parsed.name
-            )));
-        }
-        let (range_start, range_end) = parsed.local_range;
-        if occupied_ranges
-            .iter()
-            .any(|&(prev_start, prev_end)| range_start < prev_end && prev_start < range_end)
-        {
-            return Err(DesktopError::SecurityPolicyViolation(
-                "OOXML archive contains overlapping ZIP local entry ranges".to_owned(),
-            ));
-        }
-        total_entry_bytes = total_entry_bytes
-            .checked_add(parsed.data.len())
-            .ok_or_else(|| {
-                DesktopError::SecurityPolicyViolation(
-                    "OOXML archive cumulative extracted size overflow".to_owned(),
-                )
-            })?;
-        if total_entry_bytes > bytes.len() || total_entry_bytes > max_total_bytes {
-            return Err(DesktopError::SecurityPolicyViolation(
-                "OOXML archive cumulative extracted size exceeds safety limit".to_owned(),
-            ));
-        }
-        if crc32_ieee(parsed.data) != parsed.expected_crc {
-            return Err(DesktopError::InvalidInput(format!(
-                "OOXML entry `{}` failed CRC-32 integrity check",
-                parsed.name
-            )));
-        }
-        occupied_ranges.push((range_start, range_end));
-        entries.insert(parsed.name, parsed.data);
-        cursor = parsed.next_cursor;
-    }
-    Ok(entries)
-}
-
-fn locate_zip_central_directory(bytes: &[u8]) -> Result<(usize, usize, usize), DesktopError> {
-    if bytes.len() < 22 || read_u32_le(bytes, 0)? != ZIP_LOCAL_FILE_HEADER_SIG {
-        return Err(DesktopError::InvalidInput(
-            "OOXML payload does not start with a valid ZIP local file header (`PK\\x03\\x04`)"
-                .to_owned(),
-        ));
-    }
-
-    let search_floor = bytes.len().saturating_sub(22 + 65_535);
-    let mut eocd_pos = None;
-    for pos in (search_floor..=bytes.len() - 22).rev() {
-        if read_u32_le(bytes, pos)? == ZIP_EOCD_SIG {
-            let comment_len = usize::from(read_u16_le(bytes, pos + 20)?);
-            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(bytes.len()) {
-                eocd_pos = Some(pos);
-                break;
-            }
-        }
-    }
-    let eocd_offset = eocd_pos.ok_or_else(|| {
-        DesktopError::InvalidInput("OOXML archive missing ZIP End of Central Directory".to_owned())
-    })?;
-
-    let disk_num = read_u16_le(bytes, eocd_offset + 4)?;
-    let cd_start_disk = read_u16_le(bytes, eocd_offset + 6)?;
-    let disk_entries = read_u16_le(bytes, eocd_offset + 8)?;
-    let total_entries = read_u16_le(bytes, eocd_offset + 10)?;
-    if disk_num != 0 || cd_start_disk != 0 || disk_entries != total_entries {
-        return Err(DesktopError::InvalidInput(
-            "multi-disk OOXML ZIP archives are not supported".to_owned(),
-        ));
-    }
-
-    let entry_count = usize::from(total_entries);
-    if entry_count > MAX_ZIP_ENTRIES {
-        return Err(DesktopError::SecurityPolicyViolation(format!(
-            "OOXML archive entry count {entry_count} exceeds safety limit ({MAX_ZIP_ENTRIES})"
-        )));
-    }
-    let cd_size = usize::try_from(read_u32_le(bytes, eocd_offset + 12)?).map_err(|_| {
-        DesktopError::InvalidInput("OOXML central directory size overflow".to_owned())
-    })?;
-    let cd_offset = usize::try_from(read_u32_le(bytes, eocd_offset + 16)?).map_err(|_| {
-        DesktopError::InvalidInput("OOXML central directory offset overflow".to_owned())
-    })?;
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .filter(|&end| end <= eocd_offset)
-        .ok_or_else(|| {
-            DesktopError::InvalidInput("OOXML central directory bounds invalid".to_owned())
-        })?;
-    Ok((entry_count, cd_offset, cd_end))
-}
-
-fn parse_single_zip_entry(
-    bytes: &[u8],
-    cursor: usize,
-    cd_offset: usize,
-    cd_end: usize,
-) -> Result<ParsedZipEntry<'_>, DesktopError> {
-    if cursor.checked_add(46).is_none_or(|end| end > cd_end) {
-        return Err(DesktopError::InvalidInput(
-            "truncated OOXML central directory header".to_owned(),
-        ));
-    }
-    if read_u32_le(bytes, cursor)? != ZIP_CENTRAL_DIR_HEADER_SIG {
-        return Err(DesktopError::InvalidInput(
-            "invalid OOXML central directory header signature".to_owned(),
-        ));
-    }
-    let method = read_u16_le(bytes, cursor + 10)?;
-    let expected_crc = read_u32_le(bytes, cursor + 16)?;
-    let comp_size = usize::try_from(read_u32_le(bytes, cursor + 20)?)
-        .map_err(|_| DesktopError::InvalidInput("ZIP compressed size overflow".to_owned()))?;
-    let uncomp_size = usize::try_from(read_u32_le(bytes, cursor + 24)?)
-        .map_err(|_| DesktopError::InvalidInput("ZIP uncompressed size overflow".to_owned()))?;
-    let name_len = usize::from(read_u16_le(bytes, cursor + 28)?);
-    let extra_len = usize::from(read_u16_le(bytes, cursor + 30)?);
-    let comment_len = usize::from(read_u16_le(bytes, cursor + 32)?);
-    let local_offset = usize::try_from(read_u32_le(bytes, cursor + 42)?)
-        .map_err(|_| DesktopError::InvalidInput("ZIP local header offset overflow".to_owned()))?;
-
-    let name_start = cursor + 46;
-    let name_end = name_start
-        .checked_add(name_len)
-        .filter(|&end| end <= cd_end)
-        .ok_or_else(|| DesktopError::InvalidInput("truncated OOXML entry filename".to_owned()))?;
-    let name = std::str::from_utf8(&bytes[name_start..name_end])
-        .map_err(|_| DesktopError::InvalidInput("OOXML entry name is not UTF-8".to_owned()))?;
-
-    if name.is_empty()
-        || name.contains("..")
-        || name.starts_with('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        return Err(DesktopError::SecurityPolicyViolation(
-            "OOXML archive contains unsafe path traversal or malformed entry name".to_owned(),
-        ));
-    }
-    if method != ZIP_METHOD_STORE {
-        return Err(DesktopError::InvalidInput(format!(
-            "unsupported ZIP compression method `{method}` in pure-safe in-memory OOXML parser (only STORE method 0 is supported without external decompression)"
-        )));
-    }
-    if comp_size != uncomp_size {
-        return Err(DesktopError::InvalidInput(
-            "STORED OOXML ZIP entry has mismatched compressed/uncompressed lengths".to_owned(),
-        ));
-    }
-
-    let (entry_data, data_end) = extract_stored_local_entry(
-        bytes,
-        local_offset,
-        cd_offset,
-        name,
-        method,
-        expected_crc,
-        comp_size,
-        uncomp_size,
-    )?;
-
-    let next_cursor = name_end
-        .checked_add(extra_len)
-        .and_then(|v| v.checked_add(comment_len))
-        .ok_or_else(|| {
-            DesktopError::InvalidInput("OOXML central directory cursor overflow".to_owned())
-        })?;
-    Ok(ParsedZipEntry {
-        name: name.to_owned(),
-        data: entry_data,
-        expected_crc,
-        local_range: (local_offset, data_end),
-        next_cursor,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_stored_local_entry<'a>(
-    bytes: &'a [u8],
-    local_offset: usize,
-    cd_offset: usize,
-    expected_name: &str,
-    expected_method: u16,
-    expected_crc: u32,
-    expected_comp_size: usize,
-    expected_uncomp_size: usize,
-) -> Result<(&'a [u8], usize), DesktopError> {
-    if local_offset
-        .checked_add(30)
-        .is_none_or(|end| end > cd_offset)
-    {
-        return Err(DesktopError::InvalidInput(
-            "OOXML local file header offset out of bounds".to_owned(),
-        ));
-    }
-    if read_u32_le(bytes, local_offset)? != ZIP_LOCAL_FILE_HEADER_SIG {
-        return Err(DesktopError::InvalidInput(
-            "invalid OOXML local file header signature".to_owned(),
-        ));
-    }
-    let local_method = read_u16_le(bytes, local_offset + 8)?;
-    let local_crc = read_u32_le(bytes, local_offset + 14)?;
-    let local_comp_size = usize::try_from(read_u32_le(bytes, local_offset + 18)?)
-        .map_err(|_| DesktopError::InvalidInput("ZIP local compressed size overflow".to_owned()))?;
-    let local_uncomp_size =
-        usize::try_from(read_u32_le(bytes, local_offset + 22)?).map_err(|_| {
-            DesktopError::InvalidInput("ZIP local uncompressed size overflow".to_owned())
-        })?;
-    if local_method != expected_method
-        || local_comp_size != expected_comp_size
-        || local_uncomp_size != expected_uncomp_size
-        || local_crc != expected_crc
-    {
-        return Err(DesktopError::SecurityPolicyViolation(
-            "OOXML local file header metadata does not match central directory".to_owned(),
-        ));
-    }
-    let local_name_len = usize::from(read_u16_le(bytes, local_offset + 26)?);
-    let local_extra_len = usize::from(read_u16_le(bytes, local_offset + 28)?);
-    let local_name_start = local_offset + 30;
-    let local_name_end = local_name_start
-        .checked_add(local_name_len)
-        .filter(|&end| end <= cd_offset)
-        .ok_or_else(|| {
-            DesktopError::InvalidInput("OOXML local header filename out of bounds".to_owned())
-        })?;
-    if &bytes[local_name_start..local_name_end] != expected_name.as_bytes() {
-        return Err(DesktopError::SecurityPolicyViolation(
-            "OOXML local file header filename does not match central directory".to_owned(),
-        ));
-    }
-    let data_start = local_name_end.checked_add(local_extra_len).ok_or_else(|| {
-        DesktopError::InvalidInput("OOXML local header length overflow".to_owned())
-    })?;
-    let data_end = data_start
-        .checked_add(expected_comp_size)
-        .filter(|&end| end <= cd_offset)
-        .ok_or_else(|| {
-            DesktopError::InvalidInput("OOXML entry data exceeds archive bounds".to_owned())
-        })?;
-    Ok((&bytes[data_start..data_end], data_end))
-}
-
-fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, DesktopError> {
-    let end = offset
-        .checked_add(2)
-        .ok_or_else(|| DesktopError::InvalidInput("ZIP u16 offset overflow".to_owned()))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| DesktopError::InvalidInput("unexpected EOF reading ZIP u16".to_owned()))?;
-    let arr: [u8; 2] = slice
-        .try_into()
-        .map_err(|_| DesktopError::InvalidInput("invalid ZIP u16 slice".to_owned()))?;
-    Ok(u16::from_le_bytes(arr))
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, DesktopError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| DesktopError::InvalidInput("ZIP u32 offset overflow".to_owned()))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| DesktopError::InvalidInput("unexpected EOF reading ZIP u32".to_owned()))?;
-    let arr: [u8; 4] = slice
-        .try_into()
-        .map_err(|_| DesktopError::InvalidInput("invalid ZIP u32 slice".to_owned()))?;
-    Ok(u32::from_le_bytes(arr))
+    ooxml::parse_and_canonicalize_with_limit(format, bytes, max_total_bytes)
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -4301,6 +4169,11 @@ where
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::ooxml::{
+        ZIP_CENTRAL_DIR_HEADER_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_FILE_HEADER_SIG, ZIP_METHOD_STORE,
+        build_zip_archive, crc32_ieee, parse_zip_archive as parse_zip_entries, read_u16_le,
+        read_u32_le,
+    };
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -5051,5 +4924,379 @@ mod tests {
             backend.start(&EditorRuntimeConfig::default()),
             Err(DesktopError::SecurityPolicyViolation(_))
         ));
+    }
+
+    #[test]
+    fn path_to_file_uri_handles_unix_windows_extended_prefix_and_percent_encoding() {
+        assert_eq!(
+            format_absolute_path_str_to_file_uri("/dev/shm/veil-lo-profile-123").unwrap(),
+            "file:///dev/shm/veil-lo-profile-123"
+        );
+        assert_eq!(
+            format_absolute_path_str_to_file_uri("/tmp/My Profile #1/a%b?c;d").unwrap(),
+            "file:///tmp/My%20Profile%20%231/a%25b%3Fc%3Bd"
+        );
+        assert_eq!(
+            format_absolute_path_str_to_file_uri(r"C:\Users\Alice Smith\AppData\Local\Temp\p1")
+                .unwrap(),
+            "file:///C:/Users/Alice%20Smith/AppData/Local/Temp/p1"
+        );
+        assert_eq!(
+            format_absolute_path_str_to_file_uri(r"\\?\C:\Temp\veil profile").unwrap(),
+            "file:///C:/Temp/veil%20profile"
+        );
+        assert!(matches!(
+            format_absolute_path_str_to_file_uri("relative/path"),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+        // Windows drive-relative (non-absolute) paths must be rejected fail-closed.
+        for non_abs in [r"C:relative\dir", "C:", r"\\?\C:relative", r"\\?\C:"] {
+            assert!(
+                matches!(
+                    format_absolute_path_str_to_file_uri(non_abs),
+                    Err(DesktopError::SecurityPolicyViolation(_))
+                ),
+                "expected drive-relative path `{non_abs}` to be rejected"
+            );
+        }
+        // Windows UNC and extended UNC paths must format as RFC 8089 `file://server/share/...`.
+        assert_eq!(
+            format_absolute_path_str_to_file_uri(r"\\server\share\dir").unwrap(),
+            "file://server/share/dir"
+        );
+        assert_eq!(
+            format_absolute_path_str_to_file_uri(r"\\server\share\my dir").unwrap(),
+            "file://server/share/my%20dir"
+        );
+        assert_eq!(
+            format_absolute_path_str_to_file_uri(r"\\?\UNC\server\share\dir").unwrap(),
+            "file://server/share/dir"
+        );
+        assert!(matches!(
+            format_absolute_path_str_to_file_uri(r"\\server"),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+    }
+
+    #[test]
+    fn ephemeral_libreoffice_profile_seeds_hardened_xcu_and_wipes_safely_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_file = tmp.path().join("outside-do-not-delete.txt");
+        fs::write(&outside_file, b"KEEP_ME_INTACT").unwrap();
+
+        let profile_root;
+        let xcu_path;
+        let readonly_subdir;
+        let readonly_file;
+        {
+            let profile = EphemeralLibreOfficeProfile::create_in_base(tmp.path()).unwrap();
+            profile_root = profile.root_dir().to_path_buf();
+            xcu_path = profile.registry_xcu_path();
+
+            assert!(profile.file_uri().starts_with("file:///"));
+            let xcu = fs::read_to_string(&xcu_path).unwrap();
+            assert!(xcu.contains("/org.openoffice.Office.Recovery/AutoSave"));
+            assert!(xcu.contains("CreateBackup"));
+            assert!(xcu.contains("PickListSize"));
+            assert!(xcu.contains("MacroSecurityLevel"));
+            assert!(xcu.contains("DisableMacrosExecution"));
+            assert!(xcu.contains("AutoCheckEnabled"));
+            assert!(xcu.contains("CrashReport"));
+            assert!(xcu.contains("UseLocking"));
+
+            // Verify hardened CLI args never include `--accept=socket` and include `-env:UserInstallation=...`.
+            let args = LocalHeadlessEditorBackend::build_libreoffice_hardening_args(
+                profile.file_uri(),
+                &EditorPersistenceHardening::hardened(),
+            )
+            .unwrap();
+            assert!(
+                !args.iter().any(|a| a.contains("--accept=socket")),
+                "loopback UNO TCP accept flag must be completely eliminated"
+            );
+            assert!(
+                args.iter()
+                    .any(|a| a == &format!("-env:UserInstallation={}", profile.file_uri()))
+            );
+
+            // Plant a read-only subdirectory (`0o500`) and read-only file (`0o400`) inside the
+            // profile to verify `Drop` restores owner permissions, zero-overwrites, and deletes
+            // them deterministically while still leaving external symlink targets untouched.
+            readonly_subdir = profile_root.join("tmp").join("ro_subdir");
+            fs::create_dir(&readonly_subdir).unwrap();
+            readonly_file = readonly_subdir.join("ro_secret.dat");
+            fs::write(&readonly_file, b"SECRET_READONLY_PLAIN").unwrap();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{PermissionsExt as _, symlink};
+                fs::set_permissions(&readonly_file, fs::Permissions::from_mode(0o400)).unwrap();
+                fs::set_permissions(&readonly_subdir, fs::Permissions::from_mode(0o500)).unwrap();
+                symlink(&outside_file, profile_root.join("tmp").join("escape_link")).unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = fs::metadata(&readonly_file).unwrap().permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(&readonly_file, perms).unwrap();
+            }
+        }
+
+        assert!(
+            !readonly_file.exists(),
+            "read-only file inside ephemeral profile must be zeroed and removed on Drop"
+        );
+        assert!(
+            !readonly_subdir.exists(),
+            "read-only subdir inside ephemeral profile must be removed on Drop"
+        );
+        assert!(
+            !profile_root.exists(),
+            "ephemeral profile root must be removed on Drop"
+        );
+        assert!(
+            !xcu_path.exists(),
+            "registrymodifications.xcu must be removed on Drop"
+        );
+        assert_eq!(
+            fs::read(&outside_file).unwrap(),
+            b"KEEP_ME_INTACT",
+            "symlink target outside profile must never be overwritten or removed"
+        );
+    }
+
+    #[test]
+    fn path_to_file_uri_rejects_non_ascii_extended_prefix_relative_backslash_double_slash_and_controls()
+     {
+        // Multi-byte UTF-8 after `\\?\` must return Err without panicking on a char boundary.
+        assert!(matches!(
+            path_to_file_uri(Path::new(r"\\?\ab日本")),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+        assert!(matches!(
+            path_to_file_uri(Path::new(r"\\?\日本語")),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+        // Backslash-prefixed relative / drive-relative paths must be rejected fail-closed.
+        assert!(matches!(
+            path_to_file_uri(Path::new(r"\foo\bar")),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+        // Double-slash paths must not emit `file:////...`.
+        assert!(matches!(
+            path_to_file_uri(Path::new("//server/share")),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+        // Win32 device namespace / dot-only UNC hosts must fail closed.
+        for bad_unc in [
+            r"\\.\C:\foo",
+            r"\\..\share\dir",
+            r"\\?\UNC\.\share\dir",
+            r"\\?\UNC\..\share\dir",
+            r"\\...\share\dir",
+        ] {
+            assert!(
+                matches!(
+                    path_to_file_uri(Path::new(bad_unc)),
+                    Err(DesktopError::SecurityPolicyViolation(_))
+                ),
+                "expected dot-only UNC path `{bad_unc}` to be rejected"
+            );
+        }
+        // ASCII control characters must be rejected fail-closed.
+        for ctrl in [
+            "/tmp/foo\nbar",
+            "/tmp/foo\rbar",
+            "/tmp/foo\tbar",
+            "/tmp/foo\x7fbar",
+            "/tmp/foo\0bar",
+        ] {
+            assert!(
+                matches!(
+                    path_to_file_uri(Path::new(ctrl)),
+                    Err(DesktopError::InvalidInput(_))
+                ),
+                "expected control-char path `{ctrl:?}` to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_libreoffice_profile_drop_unlinks_unix_domain_socket_and_removes_root() {
+        use std::os::unix::net::UnixListener;
+
+        // Use a short base directory on Unix (`/tmp`, falling back to `tempdir()` only if
+        // `/tmp` is unavailable) and a short socket filename (`OSL_PIPE_test`) so the full
+        // socket path stays comfortably `< 80` bytes (well beneath macOS `SUN_LEN = 104`),
+        // even under `/private/tmp` (`23 + 21 + 18 = 62` bytes).
+        let tmp = tempfile::tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let profile_root;
+        let sock_path;
+        {
+            let profile = EphemeralLibreOfficeProfile::create_in_base(tmp.path()).unwrap();
+            profile_root = profile.root_dir().to_path_buf();
+            sock_path = profile_root.join("tmp").join("OSL_PIPE_test");
+            if tmp.path().starts_with("/tmp") {
+                assert!(
+                    sock_path.as_os_str().len() < 80,
+                    "Unix domain socket path `{}` ({} bytes) must stay comfortably under macOS SUN_LEN (104)",
+                    sock_path.display(),
+                    sock_path.as_os_str().len()
+                );
+            }
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            drop(listener);
+            assert!(fs::symlink_metadata(&sock_path).is_ok());
+        }
+
+        assert!(
+            fs::symlink_metadata(&sock_path).is_err(),
+            "Unix domain socket inside ephemeral profile tmp/ must be unlinked on Drop"
+        );
+        assert!(
+            !profile_root.exists(),
+            "ephemeral profile root must be completely removed on Drop even after socket residue"
+        );
+    }
+
+    #[test]
+    fn local_headless_editor_config_validate_rejects_libreoffice_hardening_overrides() {
+        let exe = if cfg!(windows) {
+            PathBuf::from(r"C:\Program Files\LibreOffice\program\soffice.exe")
+        } else {
+            PathBuf::from("/usr/bin/soffice")
+        };
+
+        for forbidden_arg in [
+            "--accept=socket,host=127.0.0.1,port=2002;urp;",
+            "-ACCEPT=socket,host=127.0.0.1,port=2002;urp;",
+            "  --Accept=pipe,name=evil;urp;",
+            "-env:UserInstallation=file:///tmp/evil-profile",
+            "-ENV:USERINSTALLATION=file:///tmp/evil-profile",
+            "--env:UserInstallation=file:///tmp/evil-profile",
+        ] {
+            let cfg = LocalHeadlessEditorConfig {
+                executable: Some(exe.clone()),
+                extra_args: vec![forbidden_arg.to_owned()],
+                use_libreoffice_flags: true,
+            };
+            assert!(
+                matches!(
+                    cfg.validate(),
+                    Err(DesktopError::SecurityPolicyViolation(_))
+                ),
+                "expected forbidden extra_arg `{forbidden_arg}` to be rejected"
+            );
+        }
+
+        // Benign extra args with `use_libreoffice_flags == true` remain allowed.
+        let benign = LocalHeadlessEditorConfig {
+            executable: Some(exe.clone()),
+            extra_args: vec!["--invisible".to_owned()],
+            use_libreoffice_flags: true,
+        };
+        assert!(benign.validate().is_ok());
+
+        // Non-LibreOffice test helpers (`use_libreoffice_flags == false`) are unaffected.
+        let helper = LocalHeadlessEditorConfig {
+            executable: Some(exe),
+            extra_args: vec!["--accept=custom".to_owned()],
+            use_libreoffice_flags: false,
+        };
+        assert!(helper.validate().is_ok());
+    }
+
+    #[test]
+    fn local_headless_backend_pre_spawn_validates_executable_and_allows_mock_executor() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Missing binary fails closed with `DesktopError::Runtime`.
+        let missing = tmp.path().join("veil-missing-editor-binary");
+        let missing_backend = LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+            executable: Some(missing.clone()),
+            extra_args: Vec::new(),
+            use_libreoffice_flags: false,
+        });
+        assert!(matches!(
+            missing_backend.start(&EditorRuntimeConfig::default()),
+            Err(DesktopError::Runtime(_))
+        ));
+        assert!(matches!(
+            validate_external_editor_executable(&missing),
+            Err(DesktopError::Runtime(_))
+        ));
+
+        // 2. Directory path fails closed with `DesktopError::Runtime`.
+        let dir_backend = LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+            executable: Some(tmp.path().to_path_buf()),
+            extra_args: Vec::new(),
+            use_libreoffice_flags: false,
+        });
+        assert!(matches!(
+            dir_backend.start(&EditorRuntimeConfig::default()),
+            Err(DesktopError::Runtime(_))
+        ));
+
+        // 3. Regular file permissions & symlink handling.
+        let candidate = tmp.path().join("editor_helper");
+        fs::write(&candidate, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)).unwrap();
+            let non_exec_backend = LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+                executable: Some(candidate.clone()),
+                extra_args: Vec::new(),
+                use_libreoffice_flags: false,
+            });
+            assert!(matches!(
+                non_exec_backend.start(&EditorRuntimeConfig::default()),
+                Err(DesktopError::Runtime(_))
+            ));
+
+            let dangling = tmp.path().join("dangling_editor_link");
+            symlink(&missing, &dangling).unwrap();
+            assert!(matches!(
+                validate_external_editor_executable(&dangling),
+                Err(DesktopError::Runtime(_))
+            ));
+
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(validate_external_editor_executable(&candidate).is_ok());
+
+            let valid_link = tmp.path().join("valid_editor_link");
+            symlink(&candidate, &valid_link).unwrap();
+            assert!(validate_external_editor_executable(&valid_link).is_ok());
+        }
+
+        #[cfg(not(unix))]
+        {
+            assert!(validate_external_editor_executable(&candidate).is_ok());
+        }
+
+        // 4. Explicit `MockSandboxExecutor` remains usable with synthetic absolute paths.
+        let synthetic_exe = if cfg!(windows) {
+            PathBuf::from(r"C:\mock\veil-synthetic-editor.exe")
+        } else {
+            PathBuf::from("/mock/veil-synthetic-editor")
+        };
+        let mock_exec = Arc::new(veil_sandbox::MockSandboxExecutor::new_echo());
+        let mock_backend = LocalHeadlessEditorBackend::with_sandbox_executor(
+            LocalHeadlessEditorConfig {
+                executable: Some(synthetic_exe),
+                extra_args: Vec::new(),
+                use_libreoffice_flags: false,
+            },
+            mock_exec,
+        );
+        let status = mock_backend.start(&EditorRuntimeConfig::default()).unwrap();
+        assert_eq!(status.health, EditorRuntimeHealth::Healthy);
+        assert!(status.pid.is_some());
+        mock_backend.stop("mock_done").unwrap();
     }
 }

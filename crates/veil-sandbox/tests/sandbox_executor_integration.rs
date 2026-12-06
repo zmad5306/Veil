@@ -971,3 +971,108 @@ fn hardware_isolation_posture_mock_provider_and_display_capture_stub() {
         serde_json::from_str(&status_json).expect("deserialize DisplayCaptureStatus");
     assert_eq!(status_parsed, sample_status);
 }
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn unix_pid_is_alive(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs only an existence/permission probe without delivering a signal.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> u32 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if let Ok(pid) = trimmed.parse::<u32>()
+                && pid > 1
+            {
+                return pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for grandchild pid file {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !unix_pid_is_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    !unix_pid_is_alive(pid)
+}
+
+#[cfg(unix)]
+#[test]
+fn os_pipe_executor_kills_child_and_grandchild_process_tree_on_terminate_and_drop() {
+    let temp = tempfile::tempdir().expect("create tempdir for grandchild pid files");
+    let executor = OsPipeSandboxExecutor::new();
+    let mut policy = SandboxPolicy::hardened_default();
+    policy.mitigations.disallow_child_process_creation = false;
+
+    for explicit_terminate in [true, false] {
+        let pid_file = temp.path().join(if explicit_terminate {
+            "grandchild-explicit.pid"
+        } else {
+            "grandchild-drop.pid"
+        });
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; exec sleep 30",
+            pid_file.display()
+        );
+        let spec = SandboxSpawnSpec::new("/bin/sh", "grandchild-tree-worker")
+            .with_args(["-c", &script])
+            .with_env("PATH", "/usr/bin:/bin");
+        let registry = PurgeRegistry::new();
+        let mut proc = executor
+            .spawn(spec, &policy, &registry)
+            .expect("spawn sh worker with sleep grandchild");
+
+        let child_pid = proc.pid().expect("child pid present");
+        let grandchild_pid = wait_for_pid_file(&pid_file, Duration::from_secs(5));
+        assert_ne!(child_pid, grandchild_pid);
+        assert!(
+            unix_pid_is_alive(grandchild_pid),
+            "grandchild pid {grandchild_pid} should be running before teardown"
+        );
+
+        if explicit_terminate {
+            let status = proc
+                .terminate_and_reap()
+                .expect("terminate_and_reap succeeds");
+            assert!(status.reaped);
+            assert!(status.forced_termination);
+        } else {
+            drop(proc);
+        }
+
+        assert!(
+            wait_for_pid_exit(child_pid, Duration::from_secs(3)),
+            "child pid {child_pid} must be terminated (explicit={explicit_terminate})"
+        );
+        assert!(
+            wait_for_pid_exit(grandchild_pid, Duration::from_secs(3)),
+            "grandchild pid {grandchild_pid} must NOT survive teardown (explicit={explicit_terminate})"
+        );
+    }
+}

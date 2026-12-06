@@ -10,6 +10,7 @@ use uuid::Uuid;
 use veil_cli::CliError;
 use veil_core::CoreError;
 use veil_crypto::CryptoError;
+use veil_sandbox::SandboxError;
 use veil_storage::StorageError;
 
 /// Top-level error type for `veil-desktop` runtime and IPC command handlers.
@@ -87,6 +88,10 @@ pub enum DesktopError {
     /// Core domain identifier or configuration validation failure.
     #[error("validation error: {0}")]
     Core(#[from] CoreError),
+
+    /// OS sandbox execution, IPC pipe, or posture enforcement failure.
+    #[error("sandbox error: {0}")]
+    Sandbox(#[from] SandboxError),
 
     /// Tauri desktop runtime initialization or event loop failure.
     #[error("desktop runtime error: {0}")]
@@ -167,6 +172,7 @@ impl DesktopError {
             Self::Conflict(_) | Self::Storage(StorageError::Conflict { .. }) => "storage_conflict",
             Self::Storage(_) => "storage_error",
             Self::Core(_) => "validation_error",
+            Self::Sandbox(_) => "sandbox_error",
             Self::Runtime(_) => "runtime_error",
         }
     }

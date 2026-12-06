@@ -359,6 +359,9 @@ fn spawn_os_child_and_channel(
     };
 
     let Some(stdout) = child.stdout.take() else {
+        if let Some(job) = job_object.as_ref() {
+            job.terminate();
+        }
         let _ = child.kill();
         let _ = child.wait();
         drop(job_object);
@@ -375,6 +378,9 @@ fn spawn_os_child_and_channel(
     ) {
         Ok(ch) => ch,
         Err(err) => {
+            if let Some(job) = job_object.as_ref() {
+                job.terminate();
+            }
             let _ = child.kill();
             let _ = child.wait();
             drop(job_object);
@@ -401,17 +407,27 @@ fn spawn_os_child_and_channel(
     let mut child = cmd.spawn().map_err(|err| {
         SandboxError::SpawnFailed(format!("failed to spawn `{}`: {err}", spec.label))
     })?;
+    #[cfg(unix)]
+    let pid = child.id();
 
     let Some(stdin) = child.stdin.take() else {
+        #[cfg(unix)]
+        unix_kill_process_group(pid);
         let _ = child.kill();
         let _ = child.wait();
+        #[cfg(unix)]
+        unix_kill_process_group(pid);
         return Err(SandboxError::SpawnFailed(
             "child stdin pipe unavailable".to_owned(),
         ));
     };
     let Some(stdout) = child.stdout.take() else {
+        #[cfg(unix)]
+        unix_kill_process_group(pid);
         let _ = child.kill();
         let _ = child.wait();
+        #[cfg(unix)]
+        unix_kill_process_group(pid);
         return Err(SandboxError::SpawnFailed(
             "child stdout pipe unavailable".to_owned(),
         ));
@@ -420,8 +436,12 @@ fn spawn_os_child_and_channel(
     let channel = match MemoryPipeChannel::from_child_stdio(stdin, stdout, pipe_config) {
         Ok(ch) => ch,
         Err(err) => {
+            #[cfg(unix)]
+            unix_kill_process_group(pid);
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(unix)]
+            unix_kill_process_group(pid);
             return Err(err);
         }
     };
@@ -507,8 +527,14 @@ impl SandboxProcess for OsPipeProcess {
         };
         match child.try_wait() {
             Ok(Some(status)) => {
+                #[cfg(unix)]
+                unix_kill_process_group(guard.pid);
                 guard.exit_status = Some(SandboxExitStatus::from_os_status(status, false));
                 guard.child = None;
+                #[cfg(windows)]
+                if let Some(job) = guard.job_object.as_ref() {
+                    job.terminate();
+                }
                 #[cfg(windows)]
                 drop(guard.job_object.take());
                 drop(guard);
@@ -575,6 +601,12 @@ fn reap_os_child_locked(
     };
 
     if let Ok(Some(exited)) = child.try_wait() {
+        #[cfg(unix)]
+        unix_kill_process_group(state.pid);
+        #[cfg(windows)]
+        if let Some(job) = state.job_object.as_ref() {
+            job.terminate();
+        }
         #[cfg(windows)]
         drop(state.job_object.take());
         let status = SandboxExitStatus::from_os_status(exited, false);
@@ -584,15 +616,26 @@ fn reap_os_child_locked(
 
     let mut forced = false;
     if force_kill {
+        #[cfg(unix)]
+        let tree_signaled = unix_kill_process_group(state.pid);
+        #[cfg(windows)]
+        let tree_signaled = state
+            .job_object
+            .as_ref()
+            .is_some_and(windows_job::WindowsKillOnCloseJob::terminate);
+        #[cfg(not(any(unix, windows)))]
+        let tree_signaled = false;
         match child.kill() {
             Ok(()) => {
                 forced = true;
             }
             Err(err) => {
                 if let Ok(Some(exited)) = child.try_wait() {
+                    #[cfg(unix)]
+                    let _ = unix_kill_process_group(state.pid);
                     #[cfg(windows)]
                     drop(state.job_object.take());
-                    let status = SandboxExitStatus::from_os_status(exited, false);
+                    let status = SandboxExitStatus::from_os_status(exited, tree_signaled);
                     state.exit_status = Some(status);
                     return Ok(status);
                 }
@@ -600,12 +643,13 @@ fn reap_os_child_locked(
                     || err.kind() == io::ErrorKind::PermissionDenied
                 {
                     // Child may have exited concurrently between `try_wait()` and `kill()`
-                    // (Windows `TerminateProcess` returns `ERROR_ACCESS_DENIED` / `PermissionDenied`
-                    // and Unix `kill` returns `InvalidInput` on an already-exited child).
+                    // (or was just terminated by `killpg` / `TerminateJobObject` above).
                     // Proceed to `child.wait()` so the exit status is reaped and cached.
-                    forced = false;
+                    forced = tree_signaled;
                 } else {
                     let _ = child.wait();
+                    #[cfg(unix)]
+                    let _ = unix_kill_process_group(state.pid);
                     #[cfg(windows)]
                     drop(state.job_object.take());
                     return Err(SandboxError::ProcessTerminationFailed(format!(
@@ -618,10 +662,14 @@ fn reap_os_child_locked(
     }
 
     let waited = child.wait().map_err(|err| {
+        #[cfg(unix)]
+        unix_kill_process_group(state.pid);
         #[cfg(windows)]
         drop(state.job_object.take());
         SandboxError::ProcessTerminationFailed(format!("wait failed for pid {}: {err}", state.pid))
     })?;
+    #[cfg(unix)]
+    unix_kill_process_group(state.pid);
     #[cfg(windows)]
     drop(state.job_object.take());
     let status = SandboxExitStatus::from_os_status(waited, forced);
@@ -641,10 +689,11 @@ fn configure_os_child_hardening(cmd: &mut Command, policy: &SandboxPolicy) {
     let disable_core_dumps = policy.mitigations.disable_core_dumps;
 
     // SAFETY: The closure runs in the forked child before `exec` and invokes strictly
-    // async-signal-safe syscalls (`setrlimit`, and on Linux `prctl`, `getppid`, `_exit`)
-    // with zero heap allocations or Rust mutexes.
+    // async-signal-safe syscalls (`setpgid`, `setrlimit`, and on Linux `prctl`, `getppid`,
+    // `_exit`) with zero heap allocations or Rust mutexes.
     unsafe {
         cmd.pre_exec(move || {
+            unix_enter_new_process_group()?;
             #[cfg(target_os = "linux")]
             linux_child_pre_exec(parent_pid, no_new_privs, disable_core_dumps)?;
             if disable_core_dumps {
@@ -653,6 +702,34 @@ fn configure_os_child_hardening(cmd: &mut Command, policy: &SandboxPolicy) {
             Ok(())
         });
     }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn unix_enter_new_process_group() -> io::Result<()> {
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe (POSIX.1-2008) and places the freshly
+    // forked child into its own process group (`PGID == child PID`) prior to `exec` so
+    // `killpg` can deterministically terminate the entire child+grandchild process tree.
+    if unsafe { libc::setpgid(0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn unix_kill_process_group(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Guard strictly against `0` (caller's process group), `1` (init), or negative values.
+    if raw_pid <= 1 {
+        return false;
+    }
+    // SAFETY: `raw_pid > 1` is the dedicated PGID established via `setpgid(0, 0)` in
+    // `pre_exec`; `libc::killpg(raw_pid, SIGKILL)` terminates the child and all descendant
+    // processes in that process group without signaling the parent process group.
+    unsafe { libc::killpg(raw_pid, libc::SIGKILL) == 0 }
 }
 
 #[cfg(unix)]
@@ -758,20 +835,32 @@ mod windows_job {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        SetInformationJobObject, TerminateJobObject,
     };
 
     use crate::error::SandboxError;
 
     /// Owned Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so
-    /// child processes terminate deterministically if the parent crashes or drops the job.
+    /// child and grandchild processes terminate deterministically on explicit teardown
+    /// or if the parent crashes or drops the job.
     #[derive(Debug)]
     pub(super) struct WindowsKillOnCloseJob {
         handle: Option<OwnedHandle>,
     }
 
+    impl WindowsKillOnCloseJob {
+        pub(super) fn terminate(&self) -> bool {
+            if let Some(handle) = self.handle.as_ref() {
+                let job_ptr: HANDLE = handle.as_raw_handle().cast();
+                return os_terminate_job_object(job_ptr);
+            }
+            false
+        }
+    }
+
     impl Drop for WindowsKillOnCloseJob {
         fn drop(&mut self) {
+            let _ = self.terminate();
             drop(self.handle.take());
         }
     }
@@ -856,6 +945,13 @@ mod windows_job {
             )));
         }
         Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_terminate_job_object(job: HANDLE) -> bool {
+        // SAFETY: `job` is a live owned Win32 Job Object handle; terminating it with exit
+        // code `1` deterministically kills the child and all descendant processes in the job.
+        unsafe { TerminateJobObject(job, 1) != 0 }
     }
 }
 

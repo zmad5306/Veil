@@ -1523,6 +1523,8 @@ mod tests {
             nextcloud_url: "http://127.0.0.1:8081".to_owned(),
             config_dir: dir.path().to_path_buf(),
             sync_root: None,
+            storage_backend: crate::state::StorageBackendConfig::default(),
+            sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
             pinned_capability_key_fingerprint: None,
             kdf_params: veil_crypto::KdfParams::new(1024, 1, 1).expect("kdf params"),
         };

@@ -32,7 +32,10 @@ veil-sandbox.workspace = true
 veil-storage.workspace = true
 
 chrono.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
 hex.workspace = true
+quick-xml.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true

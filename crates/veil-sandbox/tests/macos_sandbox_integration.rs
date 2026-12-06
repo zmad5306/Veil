@@ -28,7 +28,8 @@ use veil_sandbox::macos::{
     audit_entitlements_xml, build_attestation_reference, is_inside_app_sandbox,
     parse_entitlements_plist, probe_hardware_secure_enclave, validate_attestation_reference,
     validate_entitlements, validate_p256_uncompressed_public_key, validate_sbpl_path,
-    validate_seatbelt_profile, verify_binary_entitlements_via_codesign,
+    validate_seatbelt_profile, validate_seatbelt_target_executable,
+    verify_binary_entitlements_via_codesign,
 };
 use veil_sandbox::{
     HardwareAttestationReport, HardwareIsolationPosture, HardwareKeyProvider, SandboxError,
@@ -1679,6 +1680,118 @@ fn macos_seatbelt_executor_spawns_isolated_child_with_memory_pipe_and_denies_wri
     assert!(
         !forbidden_target.exists(),
         "Seatbelt (deny file-write*) MUST prevent executor child from creating files"
+    );
+}
+
+#[test]
+fn validate_seatbelt_target_executable_fails_closed_for_missing_dir_and_non_exec() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let missing = tmp.path().join("veil-seatbelt-missing-binary");
+    assert!(
+        matches!(
+            validate_seatbelt_target_executable(&missing),
+            Err(SandboxError::SpawnFailed(_))
+        ),
+        "missing binary must fail closed with SpawnFailed"
+    );
+
+    assert!(
+        matches!(
+            validate_seatbelt_target_executable(tmp.path()),
+            Err(SandboxError::SpawnFailed(_))
+        ),
+        "directory path must fail closed with SpawnFailed"
+    );
+
+    let file_path = tmp.path().join("helper_target");
+    std::fs::write(&file_path, b"#!/bin/sh\nexit 0\n").expect("write helper file");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        assert!(
+            matches!(
+                validate_seatbelt_target_executable(&file_path),
+                Err(SandboxError::SpawnFailed(_))
+            ),
+            "regular file without execute bit must fail closed with SpawnFailed"
+        );
+
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+        validate_seatbelt_target_executable(&file_path)
+            .expect("executable regular file must be accepted");
+
+        let valid_link = tmp.path().join("helper_link");
+        symlink(&file_path, &valid_link).expect("create symlink to executable");
+        validate_seatbelt_target_executable(&valid_link)
+            .expect("symlink resolving to executable regular file must be accepted");
+
+        let dangling_link = tmp.path().join("dangling_link");
+        symlink(&missing, &dangling_link).expect("create dangling symlink");
+        assert!(
+            matches!(
+                validate_seatbelt_target_executable(&dangling_link),
+                Err(SandboxError::SpawnFailed(_))
+            ),
+            "dangling symlink must fail closed with SpawnFailed"
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        validate_seatbelt_target_executable(&file_path)
+            .expect("existing regular file must be accepted on non-Unix");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_executor_fails_closed_synchronously_for_missing_dir_and_non_exec() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let registry = PurgeRegistry::new();
+    let executor = MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::SeatbeltProfile)
+        .with_shared_memory_bytes(4096);
+    let policy = SandboxPolicy::hardened_default();
+
+    let missing_spec = SandboxSpawnSpec::new(
+        "/nonexistent/veil-seatbelt-missing-binary",
+        "seatbelt-missing",
+    );
+    assert!(
+        matches!(
+            executor.spawn(missing_spec, &policy, &registry),
+            Err(SandboxError::SpawnFailed(_))
+        ),
+        "MacOsAppSandboxExecutor::spawn must fail closed synchronously for missing binaries"
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir_spec = SandboxSpawnSpec::new(tmp.path(), "seatbelt-dir");
+    assert!(
+        matches!(
+            executor.spawn(dir_spec, &policy, &registry),
+            Err(SandboxError::SpawnFailed(_))
+        ),
+        "MacOsAppSandboxExecutor::spawn must fail closed synchronously for directories"
+    );
+
+    let non_exec = tmp.path().join("non_exec_helper");
+    std::fs::write(&non_exec, b"#!/bin/sh\nexit 0\n").expect("write non-exec file");
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod 0644");
+    let non_exec_spec = SandboxSpawnSpec::new(non_exec, "seatbelt-non-exec");
+    assert!(
+        matches!(
+            executor.spawn(non_exec_spec, &policy, &registry),
+            Err(SandboxError::SpawnFailed(_))
+        ),
+        "MacOsAppSandboxExecutor::spawn must fail closed synchronously for non-executable files"
     );
 }
 

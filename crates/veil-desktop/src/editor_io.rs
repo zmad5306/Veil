@@ -4,16 +4,18 @@
 //!
 //! # Security & Zero-Knowledge Guarantees (HLR §4, §6, §7)
 //! - Strictly `#![forbid(unsafe_code)]` (inherited from crate root) and compatible
-//!   with workspace MSRV Rust `1.85` (uses pure-safe `tokio::io::duplex` and
-//!   `Stdio::piped()` anonymous pipes; zero plaintext temp files on disk).
+//!   with workspace MSRV Rust `1.85` (uses real OS anonymous pipes via
+//!   `veil_sandbox::MemoryPipePair` / `MemoryPipeChannel` and `veil_sandbox::OsPipeSandboxExecutor`;
+//!   zero plaintext temp files on disk).
 //! - Every open and save operation enforces pinned Ed25519 `SignedCapabilityClaim`
 //!   verification (`CapabilityAccessMode::Editable`), editable format allowlisting
 //!   (rejecting `.pdf` and images fail-closed), and exact `expected_session_id` +
 //!   workspace-switch epoch continuity across every `.await` boundary.
-//! - Plaintext bytes are streamed strictly in RAM through authenticated in-memory
-//!   duplex pipes (`VMEM` framing + 256-bit CSPRNG per-channel token verified in
-//!   constant time) into swap-pinned / page-isolated [`SecretBuffer`] /
-//!   [`ZeroizingPlaintext`] containers tracked by [`PurgeRegistry`].
+//! - Plaintext bytes are streamed strictly in RAM through real OS anonymous pipes
+//!   (`veil_sandbox::MemoryPipeChannel` with `VMEM` control header + 256-bit CSPRNG
+//!   per-channel token verified in constant time + bounded 64 KiB sensitive payload frames)
+//!   into swap-pinned / page-isolated [`SecretBuffer`] / [`ZeroizingPlaintext`] containers
+//!   tracked by [`PurgeRegistry`].
 //! - Standard saves re-encrypt with fresh 96-bit CSPRNG metadata and stream nonces
 //!   and commit atomically via [`StorageBackend::put_blob_atomic`] with
 //!   [`WriteCondition::IfMatch`] optimistic concurrency so concurrent remote edits
@@ -27,22 +29,22 @@
 //!   encrypted [`WorkspaceManifest`] with `IfMatch` retry, and delete the superseded
 //!   old blob only after commit succeeds.
 //! - Close, document switch, workspace switch, session lock, logout, window close,
-//!   and application exit unconditionally scrub all plaintext buffers, in-memory
-//!   pipe tokens, staging buffers, and unwrapped keys via [`PurgeRegistry::on_file_close()`].
+//!   and application exit unconditionally scrub all plaintext buffers, close live OS
+//!   pipe handles, zeroize per-channel pipe tokens, staging buffers, and unwrapped keys
+//!   via [`PurgeRegistry::on_file_close()`].
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::Path;
-use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest as _, Sha256};
 use tauri::State;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
     WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, decode_x25519_public_key_b64,
@@ -57,8 +59,13 @@ use veil_crypto::{
     OpaqueBlobName, PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle, WorkspaceManifest,
     X25519PublicKey, ZeroizingPlaintext, generate_symmetric_key, seal_blob_stream,
 };
+use veil_sandbox::{
+    DEFAULT_IPC_MAX_FRAME_BYTES, DEFAULT_IPC_QUEUE_DEPTH, IPC_FLAG_CONTROL, IPC_FLAG_END_OF_STREAM,
+    IPC_FLAG_SENSITIVE_PAYLOAD, IpcFrame, MemoryPipeChannel, MemoryPipeConfig, MemoryPipePair,
+    OsPipeSandboxExecutor, SandboxError, SandboxExecutor, SandboxPolicy, SandboxSpawnSpec,
+};
 use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, StorageError, WriteCondition};
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::editor_runtime::{
     EditableDocumentFormat, EditorBufferDto, EditorPersistenceHardening, EditorRuntimeManager,
@@ -68,17 +75,25 @@ use crate::ipc::{OpenDocumentSessionDto, OpenDocumentSessionRequest};
 use crate::state::{DesktopAppState, SavedDocumentCommit};
 use crate::watermark::{GetDocumentWatermarkSpecRequest, WatermarkSpecDto};
 
-/// Wire magic prefix for authenticated in-memory duplex pipe frames.
+/// Wire magic prefix for authenticated in-memory pipe header frames.
 const MEMORY_PIPE_MAGIC: [u8; 4] = *b"VMEM";
 
 /// Fixed length (bytes) of per-channel CSPRNG authentication tokens.
 const MEMORY_PIPE_AUTH_TOKEN_LEN: usize = 32;
 
-/// Ring-buffer capacity (bytes) for `tokio::io::duplex` in-memory streams.
-const MEMORY_PIPE_DUPLEX_CAPACITY: usize = 64 * 1024;
+/// Fixed byte length of the `IPC_FLAG_CONTROL` transfer header (`VMEM` + 32B token + 8B BE len).
+const MEMORY_PIPE_HEADER_LEN: usize = 4 + MEMORY_PIPE_AUTH_TOKEN_LEN + 8;
 
-/// Bounded chunk size (bytes) used while pumping plaintext across in-memory pipes.
-const MEMORY_PIPE_CHUNK_BYTES: usize = 16 * 1024;
+/// Bounded chunk size (64 KiB) used while streaming sensitive plaintext across OS
+/// `MemoryPipeChannel` pipes (well within `DEFAULT_IPC_MAX_FRAME_BYTES` = 4 MiB).
+const OS_MEMORY_PIPE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Bounded chunk size (4 KiB) for request/response interleaved streaming over a single
+/// bidirectional sandboxed worker stdio pipe (safely below macOS/Linux/Windows pipe buffers).
+const ANONYMOUS_STDIO_PIPE_CHUNK_BYTES: usize = 4 * 1024;
+
+/// Default per-transfer I/O timeout for OS anonymous pipe streaming.
+const OS_MEMORY_PIPE_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum optimistic-concurrency retries when updating `EncryptedWorkspaceManifest`.
 const MAX_MANIFEST_UPDATE_RETRIES: usize = 4;
@@ -107,18 +122,27 @@ impl Drop for ScopedPurgeGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Safe In-Memory Pipe Transport (Zero Disk I/O, Zero `unsafe`)
+// Real OS Anonymous Pipe / `veil-sandbox::MemoryPipeChannel` Transport
 // ---------------------------------------------------------------------------
 
-/// Memory-backed transport mechanism used to stream plaintext between Rust core
-/// and the embedded editor runtime without touching persistent block storage.
+/// Memory-backed OS transport mechanism used to stream plaintext between Rust core
+/// and the editor runtime / sandboxed worker without touching persistent block storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryTransportKind {
-    /// Authenticated pure-safe `tokio::io::duplex` in-memory pipe stream.
-    TokioDuplexPipe,
-    /// OS anonymous stdin/stdout pipe (`Stdio::piped()`) with persistence-hardened env.
+    /// Real OS anonymous pipe pair (`AF_UNIX` `socketpair` on Unix, owner-only overlapped
+    /// local named pipe on Windows) framed via `veil_sandbox::MemoryPipeChannel`.
+    OsMemoryPipe,
+    /// Sandboxed worker OS anonymous stdin/stdout pipe (`SandboxProcess::channel()`).
     AnonymousStdioPipe,
+}
+
+fn default_os_memory_pipe_config() -> MemoryPipeConfig {
+    MemoryPipeConfig {
+        max_frame_bytes: DEFAULT_IPC_MAX_FRAME_BYTES,
+        queue_depth: DEFAULT_IPC_QUEUE_DEPTH,
+        io_timeout: OS_MEMORY_PIPE_IO_TIMEOUT,
+    }
 }
 
 /// Constant-time comparison for fixed-size per-channel authentication tokens.
@@ -133,10 +157,203 @@ fn constant_time_eq_32(lhs: &[u8; MEMORY_PIPE_AUTH_TOKEN_LEN], rhs: &[u8]) -> bo
     diff == 0
 }
 
-/// Streams `plaintext` strictly through an in-memory `tokio::io::duplex` channel
-/// authenticated by a 256-bit CSPRNG per-transfer token, returning a [`Zeroizing<Vec<u8>>`]
-/// buffer while zeroizing every intermediate chunk buffer and never touching disk.
-pub async fn stream_bytes_via_memory_duplex(
+fn build_transfer_header_frame(
+    auth_token: &[u8; MEMORY_PIPE_AUTH_TOKEN_LEN],
+    payload_len: usize,
+) -> Result<IpcFrame, DesktopError> {
+    let payload_len_u64 = u64::try_from(payload_len).map_err(|_| {
+        DesktopError::InvalidInput("plaintext payload length overflows u64".to_owned())
+    })?;
+    let mut header = Zeroizing::new(Vec::with_capacity(MEMORY_PIPE_HEADER_LEN));
+    header.extend_from_slice(&MEMORY_PIPE_MAGIC);
+    header.extend_from_slice(auth_token);
+    header.extend_from_slice(&payload_len_u64.to_be_bytes());
+    Ok(IpcFrame::control(header.as_slice().to_vec()))
+}
+
+fn parse_and_verify_transfer_header_frame(
+    frame: &IpcFrame,
+    expected_token: &[u8; MEMORY_PIPE_AUTH_TOKEN_LEN],
+    max_bytes: usize,
+) -> Result<usize, DesktopError> {
+    if frame.flags() != IPC_FLAG_CONTROL {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "expected control header frame on OS memory pipe".to_owned(),
+        ));
+    }
+    let payload = frame.payload();
+    if payload.len() != MEMORY_PIPE_HEADER_LEN {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "OS memory pipe control header frame has invalid length".to_owned(),
+        ));
+    }
+    if payload[..4] != MEMORY_PIPE_MAGIC {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "OS memory pipe frame magic mismatch".to_owned(),
+        ));
+    }
+    if !constant_time_eq_32(expected_token, &payload[4..36]) {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "OS memory pipe authentication token mismatch".to_owned(),
+        ));
+    }
+    let len_bytes: [u8; 8] = payload[36..44].try_into().map_err(|_| {
+        DesktopError::InvalidInput("invalid OS memory pipe length field".to_owned())
+    })?;
+    let declared_len_u64 = u64::from_be_bytes(len_bytes);
+    let declared_len = usize::try_from(declared_len_u64).map_err(|_| {
+        DesktopError::InvalidInput("OS memory pipe payload length overflows usize".to_owned())
+    })?;
+    if declared_len > max_bytes {
+        return Err(DesktopError::InvalidInput(format!(
+            "OS memory pipe frame declares {declared_len} bytes exceeding max {max_bytes}"
+        )));
+    }
+    Ok(declared_len)
+}
+
+/// Sends `plaintext` across a real `veil_sandbox::MemoryPipeChannel` using a framed
+/// control header (`VMEM` + 32-byte CSPRNG auth token + length), bounded 64 KiB
+/// `IPC_FLAG_SENSITIVE_PAYLOAD` chunks, and `IPC_FLAG_END_OF_STREAM`.
+pub(crate) fn send_chunked_payload_over_pipe(
+    channel: &mut MemoryPipeChannel,
+    auth_token: &[u8; MEMORY_PIPE_AUTH_TOKEN_LEN],
+    plaintext: &[u8],
+    max_bytes: usize,
+) -> Result<(), DesktopError> {
+    if plaintext.len() > max_bytes {
+        return Err(DesktopError::InvalidInput(format!(
+            "plaintext payload of {} bytes exceeds memory pipe limit of {max_bytes} bytes",
+            plaintext.len()
+        )));
+    }
+    let header_frame = build_transfer_header_frame(auth_token, plaintext.len())?;
+    channel.send_frame(&header_frame)?;
+
+    for chunk in plaintext.chunks(OS_MEMORY_PIPE_CHUNK_BYTES) {
+        let data_frame = IpcFrame::sensitive_data(chunk.to_vec());
+        channel.send_frame(&data_frame)?;
+    }
+
+    let eos_frame = IpcFrame::end_of_stream();
+    channel.send_frame(&eos_frame)?;
+    Ok(())
+}
+
+/// Receives and authenticates a chunked payload from a real `veil_sandbox::MemoryPipeChannel`,
+/// enforcing the 32-byte CSPRNG auth token in constant time, exact declared length, and
+/// `max_bytes` bounds while zeroizing all intermediate frames.
+pub(crate) fn recv_chunked_payload_from_pipe(
+    channel: &mut MemoryPipeChannel,
+    expected_token: &[u8; MEMORY_PIPE_AUTH_TOKEN_LEN],
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+    let header_frame = channel.recv_frame()?;
+    let declared_len =
+        parse_and_verify_transfer_header_frame(&header_frame, expected_token, max_bytes)?;
+    drop(header_frame);
+
+    let mut received = Zeroizing::new(Vec::with_capacity(declared_len.min(256 * 1024)));
+    loop {
+        let frame = channel.recv_frame()?;
+        match frame.flags() {
+            IPC_FLAG_SENSITIVE_PAYLOAD => {
+                let chunk = frame.payload();
+                if chunk.is_empty() {
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "unexpected empty payload chunk on OS memory pipe".to_owned(),
+                    ));
+                }
+                let next_len = received.len().checked_add(chunk.len()).ok_or_else(|| {
+                    DesktopError::SecurityPolicyViolation(
+                        "OS memory pipe payload length overflow".to_owned(),
+                    )
+                })?;
+                if next_len > declared_len {
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "OS memory pipe payload exceeded declared length".to_owned(),
+                    ));
+                }
+                received.extend_from_slice(chunk);
+            }
+            IPC_FLAG_END_OF_STREAM => {
+                if !frame.payload().is_empty() {
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "OS memory pipe end-of-stream frame must have empty payload".to_owned(),
+                    ));
+                }
+                if received.len() != declared_len {
+                    return Err(DesktopError::SecurityPolicyViolation(format!(
+                        "OS memory pipe stream ended after {} bytes (expected {declared_len})",
+                        received.len()
+                    )));
+                }
+                break;
+            }
+            _ => {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "unexpected IPC frame flag on OS memory pipe".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(received)
+}
+
+/// Transfers `plaintext` concurrently across both ends of a live OS [`MemoryPipePair`]
+/// using `std::thread::scope` so multi-megabyte payloads (exceeding OS pipe buffers and
+/// `MemoryPipeConfig::queue_depth`) never deadlock on Linux, macOS, or Windows.
+fn transfer_over_memory_pipe_pair(
+    pair: &mut MemoryPipePair,
+    parent_to_child: bool,
+    plaintext: &[u8],
+    auth_token: &[u8; MEMORY_PIPE_AUTH_TOKEN_LEN],
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+    if plaintext.len() > max_bytes {
+        return Err(DesktopError::InvalidInput(format!(
+            "plaintext payload of {} bytes exceeds memory pipe limit of {max_bytes} bytes",
+            plaintext.len()
+        )));
+    }
+    let (sender, receiver) = if parent_to_child {
+        (&mut pair.parent, &mut pair.child)
+    } else {
+        (&mut pair.child, &mut pair.parent)
+    };
+
+    std::thread::scope(|scope| {
+        let send_handle = scope.spawn(move || {
+            let res = send_chunked_payload_over_pipe(sender, auth_token, plaintext, max_bytes);
+            if res.is_err() {
+                sender.close();
+            }
+            res
+        });
+
+        let recv_res = recv_chunked_payload_from_pipe(receiver, auth_token, max_bytes);
+        if recv_res.is_err() {
+            receiver.close();
+        }
+
+        let send_res = send_handle.join().map_err(|_| {
+            DesktopError::Runtime("OS memory pipe sender thread panicked".to_owned())
+        })?;
+
+        match (send_res, recv_res) {
+            (Ok(()), Ok(bytes)) => Ok(bytes),
+            (Err(send_err), _) => Err(send_err),
+            (Ok(()), Err(recv_err)) => Err(recv_err),
+        }
+    })
+}
+
+/// Streams `plaintext` strictly through a real OS anonymous pipe pair
+/// (`veil_sandbox::MemoryPipePair::new_os_pair`: `AF_UNIX` `socketpair` on Unix,
+/// private owner-only overlapped named pipes on Windows) authenticated by a 256-bit
+/// CSPRNG per-transfer token, returning a [`Zeroizing<Vec<u8>>`] buffer while zeroizing
+/// every intermediate frame and never touching disk.
+pub async fn stream_bytes_via_memory_pipe(
     plaintext: &[u8],
     auth_token: &SecretBuffer,
     max_bytes: usize,
@@ -147,95 +364,25 @@ pub async fn stream_bytes_via_memory_duplex(
             plaintext.len()
         )));
     }
-    let token_arr = auth_token.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()?;
-    let expected_token = Zeroizing::new(*token_arr);
-    let send_token = Zeroizing::new(*token_arr);
-    let payload_len_u64 = u64::try_from(plaintext.len()).map_err(|_| {
-        DesktopError::InvalidInput("plaintext payload length overflows u64".to_owned())
-    })?;
+    let token_arr = Zeroizing::new(*auth_token.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()?);
+    let owned_payload = Zeroizing::new(plaintext.to_vec());
 
-    let (mut writer, mut reader) = tokio::io::duplex(MEMORY_PIPE_DUPLEX_CAPACITY);
-
-    let write_fut = async move {
-        writer.write_all(&MEMORY_PIPE_MAGIC).await?;
-        writer.write_all(&*send_token).await?;
-        writer.write_all(&payload_len_u64.to_be_bytes()).await?;
-        for chunk in plaintext.chunks(MEMORY_PIPE_CHUNK_BYTES) {
-            writer.write_all(chunk).await?;
-        }
-        writer.flush().await?;
-        writer.shutdown().await?;
-        Ok::<(), DesktopError>(())
-    };
-
-    let read_fut = async move {
-        let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic).await?;
-        if magic != MEMORY_PIPE_MAGIC {
-            return Err(DesktopError::SecurityPolicyViolation(
-                "in-memory editor pipe frame magic mismatch".to_owned(),
-            ));
-        }
-
-        let mut received_token = Zeroizing::new([0u8; MEMORY_PIPE_AUTH_TOKEN_LEN]);
-        reader.read_exact(&mut *received_token).await?;
-        if !constant_time_eq_32(&expected_token, &*received_token) {
-            return Err(DesktopError::SecurityPolicyViolation(
-                "in-memory editor pipe authentication token mismatch".to_owned(),
-            ));
-        }
-        drop(received_token);
-
-        let mut len_buf = [0u8; 8];
-        reader.read_exact(&mut len_buf).await?;
-        let declared_len_u64 = u64::from_be_bytes(len_buf);
-        let declared_len = usize::try_from(declared_len_u64).map_err(|_| {
-            DesktopError::InvalidInput("memory pipe payload length overflows usize".to_owned())
-        })?;
-        if declared_len > max_bytes {
-            return Err(DesktopError::InvalidInput(format!(
-                "memory pipe frame declares {declared_len} bytes exceeding max {max_bytes}"
-            )));
-        }
-
-        let mut received = Zeroizing::new(Vec::with_capacity(declared_len));
-        let mut chunk_buf = Zeroizing::new(vec![0u8; MEMORY_PIPE_CHUNK_BYTES]);
-        let mut remaining = declared_len;
-        while remaining > 0 {
-            let to_read = remaining.min(chunk_buf.len());
-            let read_n = reader.read(&mut chunk_buf[..to_read]).await?;
-            if read_n == 0 {
-                return Err(DesktopError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "in-memory editor pipe closed prematurely before payload completed",
-                )));
-            }
-            received.extend_from_slice(&chunk_buf[..read_n]);
-            chunk_buf[..read_n].zeroize();
-            remaining -= read_n;
-        }
-
-        // Reject any unexpected trailing bytes after declared payload length.
-        let mut trailing = [0u8; 1];
-        if reader.read(&mut trailing).await? != 0 {
-            trailing.zeroize();
-            return Err(DesktopError::SecurityPolicyViolation(
-                "unexpected trailing bytes on in-memory editor pipe".to_owned(),
-            ));
-        }
-
-        Ok::<Zeroizing<Vec<u8>>, DesktopError>(received)
-    };
-
-    let ((), received) = tokio::try_join!(write_fut, read_fut)?;
-    Ok(received)
+    tokio::task::spawn_blocking(move || {
+        let mut pair = MemoryPipePair::new_os_pair(default_os_memory_pipe_config())?;
+        let res =
+            transfer_over_memory_pipe_pair(&mut pair, true, &owned_payload, &token_arr, max_bytes);
+        pair.parent.close();
+        pair.child.close();
+        res
+    })
+    .await
+    .map_err(|err| DesktopError::Runtime(format!("OS memory pipe transfer task failed: {err}")))?
 }
 
-/// Streams `plaintext` strictly through OS anonymous pipes (`Stdio::piped()`) into a
-/// sanitized, persistence-hardened external helper executable (`Command::env_clear()`)
-/// and captures its stdout strictly into a bounded [`Zeroizing<Vec<u8>>`] buffer with
-/// zero temporary files on disk, `kill_on_drop(true)`, bounded timeout, and deterministic
-/// child reaping on error or timeout.
+/// Streams `plaintext` strictly through OS anonymous stdin/stdout pipes managed by
+/// `veil_sandbox::OsPipeSandboxExecutor` into a sanitized, persistence-hardened external
+/// helper executable and captures its output strictly into a bounded [`Zeroizing<Vec<u8>>`]
+/// buffer with zero temporary files on disk and deterministic process-tree reaping.
 pub async fn stream_through_anonymous_stdio_pipe(
     executable: &Path,
     args: &[String],
@@ -254,8 +401,21 @@ pub async fn stream_through_anonymous_stdio_pipe(
     .await
 }
 
-/// Streams `plaintext` strictly through OS anonymous pipes (`Stdio::piped()`) with an
-/// explicit bounded execution timeout and unconditional `kill_on_drop(true)` reaping.
+struct CancelledPurgeGuard {
+    cancelled: Arc<AtomicBool>,
+    registry: PurgeRegistry,
+}
+
+impl Drop for CancelledPurgeGuard {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let _ = self.registry.on_file_close();
+    }
+}
+
+/// Streams `plaintext` strictly through OS anonymous pipes managed by
+/// `veil_sandbox::OsPipeSandboxExecutor` with an explicit bounded execution timeout and
+/// unconditional [`PurgeRegistry`] RAII cancellation/reaping on drop or timeout.
 #[allow(clippy::too_many_lines)]
 pub async fn stream_through_anonymous_stdio_pipe_with_timeout(
     executable: &Path,
@@ -272,102 +432,162 @@ pub async fn stream_through_anonymous_stdio_pipe_with_timeout(
             executable.display()
         )));
     }
+    if timeout.is_zero() {
+        return Err(DesktopError::InvalidInput(
+            "anonymous pipe timeout must be greater than zero".to_owned(),
+        ));
+    }
 
-    let mut cmd = tokio::process::Command::new(executable);
-    cmd.env_clear();
-    cmd.env("VEIL_EDITOR_NETWORK_DISABLED", "1");
+    let mut spec = SandboxSpawnSpec::new(executable.to_path_buf(), "veil-anonymous-pipe-helper")
+        .with_args(args.iter().cloned())
+        .with_env("VEIL_EDITOR_NETWORK_DISABLED", "1");
     for (k, v) in hardening.env_vars() {
-        cmd.env(k, v);
+        spec = spec.with_env(k, v);
     }
     #[cfg(windows)]
     {
         if let Some(sysroot) = std::env::var_os("SYSTEMROOT") {
-            cmd.env("SYSTEMROOT", sysroot);
+            spec = spec.with_env("SYSTEMROOT", sysroot.to_string_lossy().into_owned());
         }
     }
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|err| {
-        DesktopError::Runtime(format!(
-            "failed to spawn anonymous-pipe editor helper process: {err}"
-        ))
-    })?;
+    let mut policy = SandboxPolicy::hardened_default();
+    // Allow shell/wrapper helper probes (e.g., `/bin/sh -c "... && cat"`) while enforcing
+    // full child+grandchild process-tree reaping via Unix `killpg` and Windows Job Object.
+    policy.mitigations.disallow_child_process_creation = false;
 
-    let Some(mut child_stdin) = child.stdin.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(DesktopError::Runtime(
-            "failed to acquire anonymous stdin pipe for editor helper".to_owned(),
-        ));
+    let transfer_token = generate_symmetric_key(MemoryLockPolicy::NoLock)?;
+    let token_arr = Zeroizing::new(*transfer_token.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()?);
+    let owned_payload = Zeroizing::new(plaintext.to_vec());
+
+    // RAII `CancelledPurgeGuard` lives on the async future itself: if this future is cancelled
+    // or dropped mid-flight (even before `spawn_blocking` finishes registering its purge hook),
+    // setting `cancelled` BEFORE `on_file_close()` closes the race window so `spawn_blocking`
+    // either aborts without spawning or immediately terminates & reaps the newly spawned tree.
+    let worker_registry = PurgeRegistry::new();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _future_drop_guard = CancelledPurgeGuard {
+        cancelled: Arc::clone(&cancelled),
+        registry: worker_registry.clone(),
     };
-    let Some(mut child_stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(DesktopError::Runtime(
-            "failed to acquire anonymous stdout pipe for editor helper".to_owned(),
-        ));
-    };
+    let blocking_registry = worker_registry.clone();
+    let blocking_cancelled = Arc::clone(&cancelled);
 
-    let write_fut = async move {
-        for chunk in plaintext.chunks(MEMORY_PIPE_CHUNK_BYTES) {
-            child_stdin.write_all(chunk).await?;
+    let blocking_handle = tokio::task::spawn_blocking(move || {
+        if blocking_cancelled.load(Ordering::SeqCst) {
+            return Err(DesktopError::Runtime(
+                "anonymous-pipe editor helper cancelled before spawn".to_owned(),
+            ));
         }
-        child_stdin.flush().await?;
-        child_stdin.shutdown().await?;
-        drop(child_stdin);
-        Ok::<(), DesktopError>(())
-    };
 
-    let read_fut = async move {
-        let mut out = Zeroizing::new(Vec::new());
-        let mut chunk_buf = Zeroizing::new(vec![0u8; MEMORY_PIPE_CHUNK_BYTES]);
-        loop {
-            let n = child_stdout.read(&mut chunk_buf).await?;
-            if n == 0 {
-                break;
+        let executor = OsPipeSandboxExecutor::new().with_io_timeout(timeout);
+        let mut proc_handle = executor
+            .spawn(spec, &policy, &blocking_registry)
+            .map_err(|err| {
+                DesktopError::Runtime(format!(
+                    "failed to spawn sandboxed anonymous-pipe editor helper process: {err}"
+                ))
+            })?;
+
+        if blocking_cancelled.load(Ordering::SeqCst) {
+            let _ = proc_handle.terminate_and_reap();
+            return Err(DesktopError::Runtime(
+                "anonymous-pipe editor helper cancelled during spawn".to_owned(),
+            ));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let exchange_res = (|| -> Result<Zeroizing<Vec<u8>>, DesktopError> {
+            let header = build_transfer_header_frame(&token_arr, owned_payload.len())?;
+            proc_handle.channel().send_frame(&header)?;
+            let resp_header = proc_handle.channel().recv_frame()?;
+            let declared_len =
+                parse_and_verify_transfer_header_frame(&resp_header, &token_arr, max_output_bytes)?;
+            drop(resp_header);
+
+            let mut out = Zeroizing::new(Vec::with_capacity(declared_len.min(64 * 1024)));
+            for chunk in owned_payload.chunks(ANONYMOUS_STDIO_PIPE_CHUNK_BYTES) {
+                let data_frame = IpcFrame::sensitive_data(chunk.to_vec());
+                proc_handle.channel().send_frame(&data_frame)?;
+
+                let resp_frame = proc_handle.channel().recv_frame()?;
+                if resp_frame.flags() != IPC_FLAG_SENSITIVE_PAYLOAD {
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "unexpected non-payload frame from anonymous-pipe helper".to_owned(),
+                    ));
+                }
+                let echoed = resp_frame.payload();
+                if out.len().saturating_add(echoed.len()) > max_output_bytes {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "anonymous pipe editor output exceeded max limit of {max_output_bytes} bytes"
+                    )));
+                }
+                out.extend_from_slice(echoed);
             }
-            if out.len().saturating_add(n) > max_output_bytes {
-                chunk_buf.zeroize();
-                return Err(DesktopError::InvalidInput(format!(
-                    "anonymous pipe editor output exceeded max limit of {max_output_bytes} bytes"
+
+            let eos = IpcFrame::end_of_stream();
+            proc_handle.channel().send_frame(&eos)?;
+            let resp_eos = proc_handle.channel().recv_frame()?;
+            if resp_eos.flags() != IPC_FLAG_END_OF_STREAM || !resp_eos.payload().is_empty() {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "invalid end-of-stream frame from anonymous-pipe helper".to_owned(),
+                ));
+            }
+            if out.len() != declared_len {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "anonymous pipe helper returned {} bytes (expected {declared_len})",
+                    out.len()
                 )));
             }
-            out.extend_from_slice(&chunk_buf[..n]);
-            chunk_buf[..n].zeroize();
-        }
-        Ok::<Zeroizing<Vec<u8>>, DesktopError>(out)
-    };
 
-    let timed = tokio::time::timeout(timeout, async {
-        let ((), output) = tokio::try_join!(write_fut, read_fut)?;
-        let status = child.wait().await.map_err(|err| {
-            DesktopError::Runtime(format!(
-                "failed while waiting for anonymous-pipe editor helper: {err}"
-            ))
-        })?;
-        if !status.success() {
-            return Err(DesktopError::Runtime(format!(
-                "anonymous-pipe editor helper exited with non-zero status `{status}`"
-            )));
-        }
-        Ok::<Zeroizing<Vec<u8>>, DesktopError>(output)
-    })
-    .await;
+            // Close stdin/stdout channel so EOF-driven helpers (e.g., `cat`) exit cleanly.
+            proc_handle.channel().close();
+            let grace_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+            while Instant::now() < grace_deadline {
+                if !proc_handle.is_alive()? {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let status = proc_handle.terminate_and_reap()?;
+            if status.forced_termination || status.code != Some(0) {
+                return Err(DesktopError::Runtime(format!(
+                    "anonymous-pipe editor helper exited with non-zero status (code={:?}, signal={:?})",
+                    status.code, status.terminated_by_signal
+                )));
+            }
+            Ok(out)
+        })();
 
-    match timed {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(err)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(err)
+        match exchange_res {
+            Ok(bytes) => Ok(bytes),
+            Err(err) => {
+                let _ = proc_handle.terminate_and_reap();
+                match err {
+                    DesktopError::Sandbox(SandboxError::IpcBackpressureTimeout { .. }) => {
+                        Err(DesktopError::Runtime(format!(
+                            "anonymous-pipe editor helper timed out after {} ms",
+                            timeout.as_millis()
+                        )))
+                    }
+                    other => Err(other),
+                }
+            }
+        }
+    });
+
+    match tokio::time::timeout(timeout, blocking_handle).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(join_err)) => {
+            cancelled.store(true, Ordering::SeqCst);
+            let _ = worker_registry.on_file_close();
+            Err(DesktopError::Runtime(format!(
+                "anonymous-pipe editor helper task failed: {join_err}"
+            )))
         }
         Err(_elapsed) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            cancelled.store(true, Ordering::SeqCst);
+            let _ = worker_registry.on_file_close();
             Err(DesktopError::Runtime(format!(
                 "anonymous-pipe editor helper timed out after {} ms",
                 timeout.as_millis()
@@ -454,7 +674,7 @@ pub struct EditorIoOpenResponseDto {
     pub buffer: EditorBufferDto,
     /// Unique identifier for the authenticated in-memory I/O channel.
     pub channel_id: Uuid,
-    /// Memory-backed transport mechanism used (`tokio_duplex_pipe`).
+    /// Memory-backed transport mechanism used (`os_memory_pipe` via `MemoryPipeChannel`).
     pub transport_kind: MemoryTransportKind,
     /// Enforced persistence hardening configuration disabling disk writes.
     pub persistence_hardening: EditorPersistenceHardening,
@@ -591,19 +811,20 @@ pub struct EditorIoCloseResponseDto {
 }
 
 /// Secret-free observer handle allowing integration tests to verify that a closed
-/// channel's authentication token [`SecretBuffer`] was deterministically scrubbed
-/// (`is_purged() == true`) without retaining any plaintext copies or exposing raw bytes.
+/// channel's authentication token [`SecretBuffer`] AND live OS anonymous pipe handles
+/// were deterministically scrubbed and closed without retaining any plaintext copies.
 #[derive(Clone)]
 pub struct ChannelPurgeObserver {
     auth_token: SharedSecretHandle<SecretBuffer>,
+    pipe_closed: Arc<AtomicBool>,
 }
 
 impl ChannelPurgeObserver {
     /// Returns `true` when the per-channel CSPRNG authentication token has been
-    /// scrubbed and unmapped via [`PurgeRegistry::on_file_close()`].
+    /// scrubbed via [`PurgeRegistry::on_file_close()`] AND the OS anonymous pipe pair closed.
     #[must_use]
     pub fn is_fully_purged(&self) -> bool {
-        self.auth_token.is_purged()
+        self.auth_token.is_purged() && self.pipe_closed.load(Ordering::SeqCst)
     }
 }
 
@@ -611,6 +832,7 @@ impl fmt::Debug for ChannelPurgeObserver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChannelPurgeObserver")
             .field("auth_token_purged", &self.auth_token.is_purged())
+            .field("pipe_closed", &self.pipe_closed.load(Ordering::SeqCst))
             .finish()
     }
 }
@@ -625,25 +847,33 @@ struct ActiveIoChannel {
     transport_kind: MemoryTransportKind,
     channel_registry: PurgeRegistry,
     auth_token_handle: SharedSecretHandle<SecretBuffer>,
+    pipe_pair: Arc<Mutex<Option<MemoryPipePair>>>,
+    pipe_closed: Arc<AtomicBool>,
     bytes_streamed_in: u64,
     bytes_streamed_out: u64,
 }
 
 impl ActiveIoChannel {
     fn purge_and_close(&self) -> usize {
+        self.pipe_closed.store(true, Ordering::SeqCst);
+        if let Some(mut pair) = lock_unpoisoned(&self.pipe_pair).take() {
+            pair.parent.close();
+            pair.child.close();
+        }
         self.channel_registry.on_file_close().purged_targets
     }
 
     fn observer(&self) -> ChannelPurgeObserver {
         ChannelPurgeObserver {
             auth_token: self.auth_token_handle.clone(),
+            pipe_closed: Arc::clone(&self.pipe_closed),
         }
     }
 }
 
 impl Drop for ActiveIoChannel {
     fn drop(&mut self) {
-        let _ = self.channel_registry.on_file_close();
+        let _ = self.purge_and_close();
     }
 }
 
@@ -676,7 +906,7 @@ impl Default for EditorIoService {
 pub struct EditorIoChannelMetricsDto {
     /// Unique authenticated in-memory channel identifier.
     pub channel_id: Uuid,
-    /// Memory transport kind (`tokio_duplex_pipe` or `anonymous_stdio_pipe`).
+    /// Memory transport kind (`os_memory_pipe` or `anonymous_stdio_pipe`).
     pub transport_kind: MemoryTransportKind,
     /// Cumulative decrypted bytes streamed into the editor strictly in memory.
     pub bytes_streamed_in: u64,
@@ -801,7 +1031,7 @@ impl EditorIoService {
 
     /// Opens an editable document via verified Ed25519 capability (`CapabilityAccessMode::Editable`),
     /// decrypts strictly into swap-pinned `ZeroizingPlaintext`, streams plaintext exclusively over
-    /// an authenticated in-memory duplex pipe (`tokio::io::duplex`) into [`EditorRuntimeManager`]
+    /// an authenticated OS anonymous pipe (`veil_sandbox::MemoryPipeChannel`) into [`EditorRuntimeManager`]
     /// with zero plaintext files on disk, and registers per-document + session purge hooks (`#37`).
     #[allow(clippy::too_many_lines)]
     pub async fn open_editable_document(
@@ -893,7 +1123,8 @@ impl EditorIoService {
         }
 
         // Step 2: Copy decrypted plaintext out of DesktopAppState's swap-pinned ZeroizingPlaintext
-        // and stream strictly through an authenticated in-memory duplex pipe into EditorRuntimeManager.
+        // and stream strictly through an authenticated OS anonymous memory pipe (`MemoryPipeChannel`)
+        // into EditorRuntimeManager.
         let max_bytes = editor.config().max_document_bytes;
         let (_summary, owner_session_id, doc_registry, staged_plaintext) = match state
             .with_editable_document_plaintext(doc_id, Some(active_session_id), |_, plaintext| {
@@ -921,8 +1152,11 @@ impl EditorIoService {
         };
         let auth_token_handle = channel_registry.register_secret(auth_token);
 
-        let delivered_plaintext = {
-            let token_copy = match auth_token_handle.with_lock(|t| t.try_clone()) {
+        let (delivered_plaintext, live_pipe_pair) = {
+            let token_arr = match auth_token_handle.with_lock(|t| {
+                t.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()
+                    .map(|arr| Zeroizing::new(*arr))
+            }) {
                 Ok(tok) => tok,
                 Err(err) => {
                     let _ = channel_registry.on_file_close();
@@ -930,13 +1164,31 @@ impl EditorIoService {
                     return Err(err.into());
                 }
             };
-            let stream_res =
-                stream_bytes_via_memory_duplex(&staged_plaintext, &token_copy, max_bytes).await;
-            drop(token_copy);
-            drop(staged_plaintext);
+            let stream_res = tokio::task::spawn_blocking(move || {
+                let mut pair = MemoryPipePair::new_os_pair(default_os_memory_pipe_config())?;
+                match transfer_over_memory_pipe_pair(
+                    &mut pair,
+                    true,
+                    &staged_plaintext,
+                    &token_arr,
+                    max_bytes,
+                ) {
+                    Ok(bytes) => Ok((bytes, pair)),
+                    Err(err) => {
+                        pair.parent.close();
+                        pair.child.close();
+                        Err(err)
+                    }
+                }
+            })
+            .await
+            .map_err(|err| {
+                DesktopError::Runtime(format!("OS memory pipe open transfer failed: {err}"))
+            });
+
             match stream_res {
-                Ok(bytes) => bytes,
-                Err(err) => {
+                Ok(Ok((bytes, pair))) => (bytes, pair),
+                Ok(Err(err)) | Err(err) => {
                     let _ = channel_registry.on_file_close();
                     let _ = state.close_document_session(doc_id);
                     return Err(err);
@@ -946,11 +1198,14 @@ impl EditorIoService {
 
         let bytes_streamed = u64::try_from(delivered_plaintext.len()).unwrap_or(u64::MAX);
 
-        // Re-verify session continuity after async duplex streaming.
+        // Re-verify session continuity after async OS pipe streaming.
         if let Err(err) =
             state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
         {
             drop(delivered_plaintext);
+            let mut pair = live_pipe_pair;
+            pair.parent.close();
+            pair.child.close();
             let _ = channel_registry.on_file_close();
             let _ = state.close_document_session(doc_id);
             return Err(err);
@@ -966,6 +1221,9 @@ impl EditorIoService {
         ) {
             Ok(buf) => buf,
             Err(err) => {
+                let mut pair = live_pipe_pair;
+                pair.parent.close();
+                pair.child.close();
                 let _ = channel_registry.on_file_close();
                 let _ = state.close_document_session(doc_id);
                 return Err(err);
@@ -990,15 +1248,28 @@ impl EditorIoService {
             buffer.runtime.active_editor_sessions = editor.active_session_count();
         }
 
-        // Step 4: Register active I/O channel (tracking only channel metadata + 32-byte auth
-        // token in `PurgeRegistry`, zero duplicate plaintext copies) and attach per-document hook.
+        // Step 4: Register active I/O channel owning the live OS `MemoryPipePair` + 32-byte auth
+        // token in `PurgeRegistry` (zero duplicate plaintext copies) and attach teardown hooks.
         let channel_id = Uuid::new_v4();
+        let pipe_pair = Arc::new(Mutex::new(Some(live_pipe_pair)));
+        let pipe_closed = Arc::new(AtomicBool::new(false));
+        let hook_pipe = Arc::clone(&pipe_pair);
+        let hook_closed = Arc::clone(&pipe_closed);
+        channel_registry.register_hook(move |_reason| {
+            hook_closed.store(true, Ordering::SeqCst);
+            if let Some(mut pair) = lock_unpoisoned(&hook_pipe).take() {
+                pair.parent.close();
+                pair.child.close();
+            }
+        });
         let active_channel = ActiveIoChannel {
             channel_id,
             owner_session_id,
-            transport_kind: MemoryTransportKind::TokioDuplexPipe,
+            transport_kind: MemoryTransportKind::OsMemoryPipe,
             channel_registry,
             auth_token_handle,
+            pipe_pair,
+            pipe_closed,
             bytes_streamed_in: bytes_streamed,
             bytes_streamed_out: 0,
         };
@@ -1031,14 +1302,14 @@ impl EditorIoService {
             document_session_id = %doc_id,
             channel_id = %channel_id,
             bytes_streamed = bytes_streamed,
-            "opened editable document strictly via authenticated in-memory duplex pipe"
+            "opened editable document strictly via authenticated OS anonymous memory pipe"
         );
 
         Ok(EditorIoOpenResponseDto {
             document: doc_summary,
             buffer,
             channel_id,
-            transport_kind: MemoryTransportKind::TokioDuplexPipe,
+            transport_kind: MemoryTransportKind::OsMemoryPipe,
             persistence_hardening: editor.config().persistence_hardening.clone(),
             bytes_streamed,
             purged_previous_sessions,
@@ -1046,7 +1317,8 @@ impl EditorIoService {
         })
     }
 
-    /// Intercepts the modified editor buffer strictly in memory via an authenticated duplex pipe,
+    /// Intercepts the modified editor buffer strictly in memory via an authenticated OS memory
+    /// pipe (`os_memory_pipe` / `MemoryPipeChannel`),
     /// verifies `CapabilityAccessMode::Editable` + `expected_session_id` continuity across every
     /// `.await`, re-encrypts with freshly generated CSPRNG nonces (and optional/policy-triggered
     /// crash-safe DEK + opaque blob rotation via `POST /v1/keys/rotate` with rollback on server
@@ -1063,8 +1335,9 @@ impl EditorIoService {
         let _purge_guard = ScopedPurgeGuard::new(op_registry.clone());
         let passphrase_handle = op_registry.register_secret(request.passphrase);
 
-        // Enforce runtime persistence-hardening policy before handling any plaintext.
+        // Enforce runtime persistence-hardening & OS sandbox posture before handling plaintext.
         editor.config().validate()?;
+        state.ensure_sandbox_allowed()?;
 
         let doc_id = request.document_session_id;
         let save_ctx = state.prepare_editable_document_for_save(
@@ -1094,22 +1367,79 @@ impl EditorIoService {
         let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
         let resource_id = ResourceId::new(&save_ctx.summary.resource_id)?;
 
-        // Step 1: Capture modified editor buffer strictly in memory and stream it through an
-        // authenticated in-memory duplex pipe into a page-isolated SecretBuffer.
+        // Step 1: Capture modified editor buffer strictly in memory and stream it back
+        // (`child -> parent`) across the active OS anonymous `MemoryPipePair` (or a fresh OS
+        // pipe pair if no channel was registered) into a page-isolated `ZeroizingPlaintext`.
         let (raw_editor_bytes, saved_editor_revision, _owner_id) = editor
             .snapshot_plaintext_bytes_with_revision(state, doc_id, Some(expected_session_id))?;
         let max_bytes = editor.config().max_document_bytes;
 
         let transfer_token = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
         let transfer_token_handle = op_registry.register_secret(transfer_token);
-        let streamed_plaintext = {
-            let tok = transfer_token_handle.with_lock(|t| t.try_clone())?;
-            let res = stream_bytes_via_memory_duplex(&raw_editor_bytes, &tok, max_bytes).await;
-            drop(tok);
-            drop(raw_editor_bytes);
-            res?
+        let borrowed_pipe: Option<MemoryPipePair> = {
+            let channels = lock_unpoisoned(&self.channels);
+            channels
+                .get(&doc_id)
+                .filter(|ch| ch.owner_session_id == expected_session_id)
+                .and_then(|ch| lock_unpoisoned(&ch.pipe_pair).take())
+        };
+        let reused_channel_pipe = borrowed_pipe.is_some();
+
+        let (streamed_plaintext, returned_pipe) = {
+            let tok_arr = transfer_token_handle.with_lock(|t| {
+                t.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()
+                    .map(|arr| Zeroizing::new(*arr))
+            })?;
+            let transfer_res = tokio::task::spawn_blocking(move || {
+                let mut pair = match borrowed_pipe {
+                    Some(existing) => existing,
+                    None => MemoryPipePair::new_os_pair(default_os_memory_pipe_config())?,
+                };
+                match transfer_over_memory_pipe_pair(
+                    &mut pair,
+                    false,
+                    &raw_editor_bytes,
+                    &tok_arr,
+                    max_bytes,
+                ) {
+                    Ok(bytes) => Ok((bytes, pair)),
+                    Err(err) => {
+                        pair.parent.close();
+                        pair.child.close();
+                        Err(err)
+                    }
+                }
+            })
+            .await
+            .map_err(|err| {
+                DesktopError::Runtime(format!("OS memory pipe save transfer failed: {err}"))
+            })?;
+            transfer_res?
         };
         transfer_token_handle.purge_now();
+
+        // Return the live OS pipe pair to `ActiveIoChannel` only if it came from the channel
+        // and the channel is still open for the same owner session; otherwise close immediately.
+        if reused_channel_pipe {
+            let mut returned_slot = Some(returned_pipe);
+            {
+                let channels = lock_unpoisoned(&self.channels);
+                if let Some(ch) = channels.get(&doc_id)
+                    && ch.owner_session_id == expected_session_id
+                    && !ch.pipe_closed.load(Ordering::SeqCst)
+                {
+                    *lock_unpoisoned(&ch.pipe_pair) = returned_slot.take();
+                }
+            }
+            if let Some(mut orphaned) = returned_slot {
+                orphaned.parent.close();
+                orphaned.child.close();
+            }
+        } else {
+            let mut ephemeral = returned_pipe;
+            ephemeral.parent.close();
+            ephemeral.child.close();
+        }
 
         let plaintext_len_u64 = u64::try_from(streamed_plaintext.len()).unwrap_or(u64::MAX);
         let plaintext_sha256 = hex::encode(Sha256::digest(&streamed_plaintext));
@@ -2220,7 +2550,8 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------
 
 /// Opens an editable document via capability verification, swap-pinned decryption,
-/// and authenticated in-memory duplex pipe delivery into the embedded editor runtime (`#37`).
+/// and authenticated OS anonymous memory pipe (`os_memory_pipe` / `MemoryPipeChannel`)
+/// delivery into the embedded editor runtime (`#37`).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub async fn editor_io_open_document(
@@ -2267,18 +2598,61 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn memory_duplex_pipe_roundtrips_and_rejects_oversized_payload() {
+    async fn os_memory_pipe_roundtrips_small_empty_and_multimegabyte_payloads_and_rejects_oversized()
+     {
         let token = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
-        let payload = b"Strictly in-memory plaintext stream via tokio::io::duplex\nLine 2.";
-        let delivered = stream_bytes_via_memory_duplex(payload, &token, 4096)
+
+        // Empty payload
+        let empty = stream_bytes_via_memory_pipe(b"", &token, 4096)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Standard small payload
+        let payload =
+            b"Strictly in-memory plaintext stream via OS anonymous MemoryPipeChannel\nLine 2.";
+        let delivered = stream_bytes_via_memory_pipe(payload, &token, 4096)
             .await
             .unwrap();
         assert_eq!(delivered.as_slice(), payload);
 
-        let err = stream_bytes_via_memory_duplex(payload, &token, 8)
+        // Multi-megabyte payload (2 MiB = 32 frames > DEFAULT_IPC_QUEUE_DEPTH=16 and >> macOS 8 KiB socket buffer)
+        let large_payload: Vec<u8> = (0..(2 * 1024 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let delivered_large = stream_bytes_via_memory_pipe(&large_payload, &token, 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(delivered_large.as_slice(), large_payload.as_slice());
+
+        // Oversized payload fails closed
+        let err = stream_bytes_via_memory_pipe(payload, &token, 8)
             .await
             .unwrap_err();
         assert!(matches!(err, DesktopError::InvalidInput(_)));
+
+        // Mismatched auth token on OS MemoryPipePair fails closed immediately without hanging
+        let wrong_token = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+        let send_arr = *token.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>().unwrap();
+        let recv_arr = *wrong_token
+            .try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()
+            .unwrap();
+        let pair = MemoryPipePair::new_os_pair(default_os_memory_pipe_config()).unwrap();
+        let auth_err = std::thread::scope(|s| {
+            let mut parent = pair.parent;
+            let mut child = pair.child;
+            let h = s.spawn(move || {
+                let r = send_chunked_payload_over_pipe(&mut parent, &send_arr, b"secret", 1024);
+                parent.close();
+                r
+            });
+            let r = recv_chunked_payload_from_pipe(&mut child, &recv_arr, 1024);
+            child.close();
+            let _ = h.join();
+            r
+        })
+        .unwrap_err();
+        assert!(matches!(auth_err, DesktopError::SecurityPolicyViolation(_)));
     }
 
     #[test]
@@ -2403,8 +2777,8 @@ mod tests {
                 for _ in 0..30 {
                     let status = std::process::Command::new(sh_path)
                         .args(["-c", &format!("kill -0 {pid}")])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
                         .status();
                     if status.is_ok_and(|s| !s.success()) {
                         alive = false;
@@ -2459,8 +2833,8 @@ mod tests {
                 // so a child already killed by `kill_on_drop(true)` is reaped out of zombie state.
                 let status = tokio::process::Command::new(sh_path)
                     .args(["-c", &format!("kill -0 {pid}")])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .status()
                     .await;
                 if status.is_ok_and(|s| !s.success()) {
@@ -2473,6 +2847,81 @@ mod tests {
                 !alive,
                 "cancelled/dropped anonymous-pipe child PID {pid} must be terminated by kill_on_drop(true)"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anonymous_stdio_pipe_poll_once_then_drop_leaks_zero_processes() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let sh_path = if Path::new("/bin/sh").exists() {
+            Path::new("/bin/sh")
+        } else {
+            Path::new("/usr/bin/sh")
+        };
+        if !sh_path.exists() {
+            return;
+        }
+
+        let pid_dir = tempfile::tempdir().unwrap();
+        let hardened = EditorPersistenceHardening::hardened();
+        let waker = Waker::noop();
+
+        for iter in 0..5 {
+            let pid_file = pid_dir.path().join(format!("race_{iter}.pids"));
+            // Spawn a 3-level process tree (shell -> subshell -> sleep 30) recording all PIDs.
+            let script = format!(
+                "echo $$ >> \"{p}\"; (sleep 30 & echo $! >> \"{p}\"; wait) & echo $! >> \"{p}\"; wait",
+                p = pid_file.display()
+            );
+            let args = ["-c".to_owned(), script];
+            let mut fut = Box::pin(stream_through_anonymous_stdio_pipe_with_timeout(
+                sh_path,
+                &args,
+                &hardened,
+                b"secret-payload",
+                1024,
+                Duration::from_secs(15),
+            ));
+
+            let mut cx = Context::from_waker(waker);
+            let _ = fut.as_mut().poll(&mut cx);
+            // Drop immediately after the first poll (racing against `spawn_blocking` + `executor.spawn`).
+            drop(fut);
+
+            // Give the blocking thread a brief moment to either abort before spawn or
+            // observe `cancelled` immediately after spawn and reap the entire process group.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            if let Ok(contents) = std::fs::read_to_string(&pid_file) {
+                let pids: Vec<&str> = contents
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                for pid in pids {
+                    let mut alive = true;
+                    for _ in 0..40 {
+                        let status = tokio::process::Command::new(sh_path)
+                            .args(["-c", &format!("kill -0 {pid}")])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .await;
+                        if status.is_ok_and(|s| !s.success()) {
+                            alive = false;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    assert!(
+                        !alive,
+                        "iteration {iter}: leaked process PID {pid} survived poll-once-then-drop"
+                    );
+                }
+            }
         }
     }
 }

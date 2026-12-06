@@ -1109,6 +1109,8 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
         nextcloud_url: "http://127.0.0.1:8088".to_owned(),
         config_dir: alice_cli_cfg.path().to_path_buf(),
         sync_root: Some(harness.sync_root.path().to_path_buf()),
+        storage_backend: veil_desktop::StorageBackendConfig::default(),
+        sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
         pinned_capability_key_fingerprint: None,
         kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
     };
@@ -1543,6 +1545,8 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
         nextcloud_url: "http://127.0.0.1:8088".to_owned(),
         config_dir: alice_cli_cfg.path().to_path_buf(),
         sync_root: Some(harness.sync_root.path().to_path_buf()),
+        storage_backend: veil_desktop::StorageBackendConfig::default(),
+        sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
         pinned_capability_key_fingerprint: None,
         kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
     };
@@ -1746,6 +1750,8 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
         nextcloud_url: "http://127.0.0.1:8088".to_owned(),
         config_dir: alice_cli_cfg.path().to_path_buf(),
         sync_root: Some(harness.sync_root.path().to_path_buf()),
+        storage_backend: veil_desktop::StorageBackendConfig::default(),
+        sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
         pinned_capability_key_fingerprint: None,
         kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
     };

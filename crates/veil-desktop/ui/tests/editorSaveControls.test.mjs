@@ -389,7 +389,7 @@ function sampleOpenResponse(docId, filename, text, purgedPrev = 0) {
       content: { format: "txt", text },
     },
     channel_id: `chan-${docId}`,
-    transport_kind: "tokio_duplex_pipe",
+    transport_kind: "os_memory_pipe",
     persistence_hardening: {
       disable_autosave: true,
       disable_backups: true,
