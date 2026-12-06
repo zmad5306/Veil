@@ -3613,16 +3613,22 @@ mod tests {
                 Err(DesktopError::InvalidInput(_))
             ));
 
-            // Non-UTF-8 executable filename rejected
+            // Non-UTF-8 executable filename rejected.
+            // macOS APFS rejects non-UTF-8 filenames at the kernel level (EILSEQ / errno 92),
+            // so materialize the on-disk executable only on Linux while asserting fail-closed
+            // UTF-8 rejection in `validate_worker_binary_path` across all Unix targets.
             let mut non_utf8_bytes = real_dir.as_os_str().as_encoded_bytes().to_vec();
             non_utf8_bytes.extend_from_slice(b"/worker_\xff_bad");
             let non_utf8_path = PathBuf::from(OsString::from_vec(non_utf8_bytes));
-            fs::write(&non_utf8_path, b"#!/bin/sh\nexit 0\n").expect("write non-utf8");
-            fs::set_permissions(&non_utf8_path, fs::Permissions::from_mode(0o755))
-                .expect("chmod non-utf8");
+            #[cfg(target_os = "linux")]
+            {
+                fs::write(&non_utf8_path, b"#!/bin/sh\nexit 0\n").expect("write non-utf8");
+                fs::set_permissions(&non_utf8_path, fs::Permissions::from_mode(0o755))
+                    .expect("chmod non-utf8");
+            }
             assert!(matches!(
                 validate_worker_binary_path(&non_utf8_path),
-                Err(DesktopError::InvalidInput(_))
+                Err(DesktopError::InvalidInput(msg)) if msg.contains("UTF-8")
             ));
         }
     }

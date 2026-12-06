@@ -98,6 +98,24 @@ use veil_storage::{
 };
 
 const BOOTSTRAP_SECRET: &str = "veil-lok-bridge-it-bootstrap-secret-2026";
+
+/// Process-wide async lock serializing every test in this binary that spawns an external
+/// `veil-lok-worker` (or fake worker) process or snapshots/polls global ephemeral scratch
+/// directories (`/dev/shm`, `/private/tmp`, `std::env::temp_dir()`) for `vh-*` / `vlok-*`
+/// entries. Held from before initial snapshots through full worker teardown, leak
+/// assertions, and `LokBridgeManager` drop so concurrent tests never cross-contaminate
+/// global host scratch directory snapshots.
+static EPHEMERAL_SCRATCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(target_os = "macos")]
+fn primary_ephemeral_scratch_dir() -> &'static Path {
+    Path::new("/private/tmp")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn primary_ephemeral_scratch_dir() -> &'static Path {
+    Path::new("/dev/shm")
+}
 const REQUIRE_REAL_ENV: &str = "VEIL_LOK_REQUIRE_REAL";
 
 struct AdminActor {
@@ -1922,6 +1940,8 @@ async fn lok_sandboxed_mock_binary_process_spawn_and_reap() {
         return;
     };
 
+    let _scratch_lock = EPHEMERAL_SCRATCH_TEST_LOCK.lock().await;
+
     let h = LokIntegrationHarness::spawn().await;
     let mut admin = h.bootstrap_admin().await;
     let alice_cfg = h.work_dir.path().join("alice-bin");
@@ -2059,6 +2079,8 @@ async fn lok_real_libreofficekit_docx_xlsx_pptx_end_to_end_render_edit_save_tear
     let worker_bin = discover_worker_binary(None, None).expect(
         "veil-lok-worker binary must be built (`cargo build -p veil-lok-worker --bins`) for real LOK test",
     );
+
+    let _scratch_lock = EPHEMERAL_SCRATCH_TEST_LOCK.lock().await;
 
     let h = LokIntegrationHarness::spawn().await;
     let mut admin = h.bootstrap_admin().await;
@@ -2522,6 +2544,8 @@ async fn lok_real_libreofficekit_ospipe_fallback_zero_host_plaintext_leak_on_clo
         "veil-lok-worker binary must be built (`cargo build -p veil-lok-worker --bins`) for real LOK test",
     );
 
+    let _scratch_lock = EPHEMERAL_SCRATCH_TEST_LOCK.lock().await;
+
     let h = LokIntegrationHarness::spawn().await;
     let mut admin = h.bootstrap_admin().await;
     let alice_cfg = h.work_dir.path().join("alice-ospipe-real-lok");
@@ -2612,7 +2636,7 @@ async fn lok_real_libreofficekit_ospipe_fallback_zero_host_plaintext_leak_on_clo
     let _lok_hook = lok_bridge.attach_to_desktop_state(&state, &editor_io);
     let (sink, _event_rx) = ChannelLokEventSink::pair();
 
-    let shm_dir = Path::new("/dev/shm");
+    let shm_dir = primary_ephemeral_scratch_dir();
     let tmp_dir = std::env::temp_dir();
     let shm_before = snapshot_ephemeral_lok_entries(shm_dir);
     let tmp_before = snapshot_ephemeral_lok_entries(&tmp_dir);
@@ -2730,6 +2754,8 @@ async fn lok_real_libreofficekit_ospipe_fallback_zero_host_plaintext_leak_on_clo
 
 #[tokio::test]
 async fn lok_open_document_async_cancellation_closes_fresh_session_and_wipes_scratch() {
+    let _scratch_lock = EPHEMERAL_SCRATCH_TEST_LOCK.lock().await;
+
     let h = LokIntegrationHarness::spawn().await;
     let mut admin = h.bootstrap_admin().await;
     let alice_cfg = h.work_dir.path().join("alice-cancel-mock");
@@ -2824,7 +2850,7 @@ async fn lok_open_document_async_cancellation_closes_fresh_session_and_wipes_scr
                 io_timeout: std::time::Duration::from_secs(2),
                 ..LokBridgeConfig::default()
             },
-            Path::new("/dev/shm"),
+            primary_ephemeral_scratch_dir(),
         )
     };
 
@@ -2834,7 +2860,7 @@ async fn lok_open_document_async_cancellation_closes_fresh_session_and_wipes_scr
             launch_mode: LokWorkerLaunchMode::InProcessMockPipe,
             ..LokBridgeConfig::default()
         },
-        Path::new("/dev/shm"),
+        primary_ephemeral_scratch_dir(),
     );
 
     let lok_bridge = Arc::new(LokBridgeManager::with_config(lok_cfg, ospipe_posture));
@@ -2945,6 +2971,8 @@ async fn lok_real_libreofficekit_ospipe_async_cancellation_mid_spawn_zero_leak()
         "veil-lok-worker binary must be built (`cargo build -p veil-lok-worker --bins`) for real LOK test",
     );
 
+    let _scratch_lock = EPHEMERAL_SCRATCH_TEST_LOCK.lock().await;
+
     let h = LokIntegrationHarness::spawn().await;
     let mut admin = h.bootstrap_admin().await;
     let alice_cfg = h.work_dir.path().join("alice-ospipe-cancel-real");
@@ -3029,7 +3057,7 @@ async fn lok_real_libreofficekit_ospipe_async_cancellation_mid_spawn_zero_leak()
     let _lok_hook = lok_bridge.attach_to_desktop_state(&state, &editor_io);
     let (sink, _event_rx) = ChannelLokEventSink::pair();
 
-    let shm_dir = Path::new("/dev/shm");
+    let shm_dir = primary_ephemeral_scratch_dir();
     let tmp_dir = std::env::temp_dir();
     let shm_before = snapshot_ephemeral_lok_entries(shm_dir);
     let tmp_before = snapshot_ephemeral_lok_entries(&tmp_dir);
