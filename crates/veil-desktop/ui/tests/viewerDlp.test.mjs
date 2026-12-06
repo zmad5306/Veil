@@ -1778,6 +1778,8 @@ test("isSupportedViewOnlyDocument enforces exact extension-to-MIME pairing and r
 test("built UI bundle and TypeScript sources comply strictly with Veil CSP (zero CDN, zero createObjectURL, zero inline styles, zero Date.now in watermark, bundled offline Standard-14 fonts, @media print present)", () => {
   const srcDir = path.join(UI_ROOT, "src");
   for (const name of [
+    "ipc.ts",
+    "desktopSecurityGuards.ts",
     "viewerIpc.ts",
     "viewerDlp.ts",
     "viewerPanel.ts",
@@ -1806,7 +1808,8 @@ test("built UI bundle and TypeScript sources comply strictly with Veil CSP (zero
     if (
       name === "watermarkIpc.ts" ||
       name === "watermarkOverlay.ts" ||
-      name === "editorViewport.ts"
+      name === "editorViewport.ts" ||
+      name === "desktopSecurityGuards.ts"
     ) {
       assert.equal(
         /\bDate\.now\s*\(/.test(codeOnly),
@@ -2576,7 +2579,7 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
             document_session_id: "doc-close-a",
             content: { format: "txt", text: "Doc Close A" },
           }),
-        editorCloseSession: () =>
+        editorIoCloseDocument: () =>
           new Promise((_, reject) => {
             rejectCloseA = reject;
           }),
@@ -2629,7 +2632,7 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
             document_session_id: "doc-close-b2",
             content: { format: "txt", text: "Doc Close B2" },
           }),
-        editorCloseSession: () =>
+        editorIoCloseDocument: () =>
           new Promise((resolve) => {
             resolveCloseB = resolve;
           }),
@@ -2658,9 +2661,11 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
 
     resolveCloseB({
       document_session_id: "doc-close-b2",
-      closed: true,
+      editor_session_closed: true,
+      io_channel_closed: true,
+      document_session_closed: true,
       purged_targets: 1,
-      remaining_editor_sessions: 0,
+      remaining_io_channels: 0,
     });
     await new Promise((r) => setTimeout(r, 0));
 

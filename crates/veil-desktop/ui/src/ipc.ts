@@ -153,8 +153,48 @@ export interface SessionPurgeEventDto {
   purged_secret_targets: number;
 }
 
+export type DisplayCaptureMode =
+  | "allow_capture"
+  | "exclude_from_capture"
+  | "monitor_only";
+
+export type DisplayCaptureStatus =
+  | {
+      status: "protected";
+      mode: DisplayCaptureMode;
+      verified_readback: boolean;
+    }
+  | { status: "unprotected" }
+  | { status: "unsupported_on_platform"; platform: string };
+
+export type DisplayProtectionEnforcement =
+  | "platform_adaptive"
+  | "strict_fail_closed";
+
+export interface WindowDisplayProtectionDto {
+  window_label: string;
+  status: DisplayCaptureStatus | null;
+  compliant: boolean;
+  last_trigger: string;
+  apply_count: number;
+  verified_apply_count: number;
+  last_error?: string;
+  updated_at: string;
+}
+
+export interface DisplayProtectionSnapshotDto {
+  configured_mode: DisplayCaptureMode;
+  enforcement: DisplayProtectionEnforcement;
+  host_platform: string;
+  sensitive_documents_allowed: boolean;
+  denial_reason?: string;
+  windows: WindowDisplayProtectionDto[];
+}
+
 export const EVENT_SESSION_LOCKED = "veil://session-locked";
 export const EVENT_SESSION_PURGED = "veil://session-purged";
+export const EVENT_DISPLAY_PROTECTION_STATUS =
+  "veil://display-protection-status";
 
 export function appStatus(): Promise<AppStatusDto> {
   return invoke<AppStatusDto>("app_status");
@@ -214,6 +254,25 @@ export function onSessionPurged(
   return listen<SessionPurgeEventDto>(EVENT_SESSION_PURGED, (event) => {
     handler(event.payload);
   });
+}
+
+export function getDisplayProtectionStatus(): Promise<DisplayProtectionSnapshotDto> {
+  return invoke<DisplayProtectionSnapshotDto>("get_display_protection_status");
+}
+
+export function verifyDisplayProtection(): Promise<DisplayProtectionSnapshotDto> {
+  return invoke<DisplayProtectionSnapshotDto>("verify_display_protection");
+}
+
+export function onDisplayProtectionStatus(
+  handler: (payload: DisplayProtectionSnapshotDto) => void,
+): Promise<UnlistenFn> {
+  return listen<DisplayProtectionSnapshotDto>(
+    EVENT_DISPLAY_PROTECTION_STATUS,
+    (event) => {
+      handler(event.payload);
+    },
+  );
 }
 
 export function formatIpcError(err: unknown): string {

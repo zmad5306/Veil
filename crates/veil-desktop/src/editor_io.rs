@@ -66,6 +66,7 @@ use crate::editor_runtime::{
 use crate::error::DesktopError;
 use crate::ipc::{OpenDocumentSessionDto, OpenDocumentSessionRequest};
 use crate::state::{DesktopAppState, SavedDocumentCommit};
+use crate::watermark::{GetDocumentWatermarkSpecRequest, WatermarkSpecDto};
 
 /// Wire magic prefix for authenticated in-memory duplex pipe frames.
 const MEMORY_PIPE_MAGIC: [u8; 4] = *b"VMEM";
@@ -461,6 +462,9 @@ pub struct EditorIoOpenResponseDto {
     pub bytes_streamed: u64,
     /// Number of prior editor sessions purged due to document switch.
     pub purged_previous_sessions: usize,
+    /// Server-verified `#44` watermark specification assembled in Rust before plaintext transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_spec: Option<WatermarkSpecDto>,
 }
 
 /// Request payload for `editor_io_save_document` (`Deserialize` ONLY — NEVER `Serialize`).
@@ -851,6 +855,43 @@ impl EditorIoService {
             return Err(err);
         }
 
+        // Step 1b: Enforce mandatory `#44` watermark verification BEFORE any plaintext
+        // is copied, streamed over the memory pipe, or returned over IPC.
+        let watermark_spec = match state
+            .watermark_state()
+            .build_document_watermark_spec(
+                state,
+                GetDocumentWatermarkSpecRequest {
+                    document_session_id: doc_id,
+                    force_refresh: false,
+                },
+            )
+            .await
+        {
+            Ok(spec) => {
+                if doc_summary.watermark_required && !spec.server_verified {
+                    let _ = state.close_document_session(doc_id);
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "mandatory watermark verification did not complete against server; aborting editable document open"
+                            .to_owned(),
+                    ));
+                }
+                spec
+            }
+            Err(err) => {
+                let _ = state.close_document_session(doc_id);
+                return Err(err);
+            }
+        };
+
+        // Re-verify session continuity after async watermark verification.
+        if let Err(err) =
+            state.verify_authenticated_session_continuity(active_session_id, Some(doc_id))
+        {
+            let _ = state.close_document_session(doc_id);
+            return Err(err);
+        }
+
         // Step 2: Copy decrypted plaintext out of DesktopAppState's swap-pinned ZeroizingPlaintext
         // and stream strictly through an authenticated in-memory duplex pipe into EditorRuntimeManager.
         let max_bytes = editor.config().max_document_bytes;
@@ -1001,6 +1042,7 @@ impl EditorIoService {
             persistence_hardening: editor.config().persistence_hardening.clone(),
             bytes_streamed,
             purged_previous_sessions,
+            watermark_spec: Some(watermark_spec),
         })
     }
 
@@ -1032,6 +1074,15 @@ impl EditorIoService {
         )?;
         let expected_session_id = save_ctx.expected_session_id;
         let initial_switch_epoch = save_ctx.initial_switch_epoch;
+
+        // Enforce `#44` watermark verification and fail-closed latch before reading,
+        // re-encrypting, or committing modified plaintext.
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            doc_id,
+            Some(expected_session_id),
+            false,
+        )?;
 
         // Defense-in-depth format check: reject view-only formats (.pdf, images) fail-closed.
         let _format = EditableDocumentFormat::detect(
@@ -1351,6 +1402,12 @@ impl EditorIoService {
                 doc_id,
                 initial_switch_epoch,
             )?;
+            state.watermark_state().ensure_document_watermark_verified(
+                state,
+                doc_id,
+                Some(expected_session_id),
+                false,
+            )?;
 
             // Step A1: Commit new encrypted blob atomically under fresh opaque ID.
             let committed_meta = backend
@@ -1394,11 +1451,17 @@ impl EditorIoService {
                     return Err(DesktopError::Storage(err));
                 }
             };
-            if let Err(err) = state.verify_save_session_continuity(
-                expected_session_id,
-                doc_id,
-                initial_switch_epoch,
-            ) {
+            if let Err(err) = state
+                .verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)
+                .and_then(|()| {
+                    state.watermark_state().ensure_document_watermark_verified(
+                        state,
+                        doc_id,
+                        Some(expected_session_id),
+                        false,
+                    )
+                })
+            {
                 rollback_uncommitted_blob(
                     backend.as_ref(),
                     &new_blob_addr,
@@ -1598,6 +1661,12 @@ impl EditorIoService {
                 doc_id,
                 initial_switch_epoch,
             )?;
+            state.watermark_state().ensure_document_watermark_verified(
+                state,
+                doc_id,
+                Some(expected_session_id),
+                false,
+            )?;
 
             let committed_meta = backend
                 .put_blob_atomic(
@@ -1732,6 +1801,7 @@ impl EditorIoService {
             match state.close_document_session(doc_id) {
                 Ok(resp) => {
                     purged_targets = purged_targets.saturating_add(resp.purged_targets);
+                    let _ = state.watermark_state().clear_document(doc_id);
                     true
                 }
                 Err(DesktopError::DocumentSessionNotFound(_)) => false,
@@ -2100,10 +2170,8 @@ async fn collect_target_device_pubkeys(
                     surviving_collaborators.insert(user_id.as_str().to_owned());
                 }
             }
-            Err(veil_cli::CliError::Server {
-                status: 403 | 404, ..
-            }) => {
-                // Collaborator lost access; prune cleanly during key rotation.
+            Err(veil_cli::CliError::Server { status: 404, .. }) => {
+                // Collaborator removed or no longer in workspace; prune cleanly during key rotation.
             }
             Err(err) => return Err(err.into()),
         }

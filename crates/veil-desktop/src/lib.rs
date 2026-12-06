@@ -39,6 +39,7 @@ pub use crate::display_protection::{
     DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT, DisplayProtectionConfig, DisplayProtectionEnforcement,
     DisplayProtectionManager, DisplayProtectionSnapshotDto, ENV_DISPLAY_CAPTURE_ENFORCEMENT,
     ENV_DISPLAY_CAPTURE_MODE, EVENT_DISPLAY_PROTECTION_STATUS, WindowDisplayProtectionDto,
+    handle_display_protection_loss,
 };
 pub use crate::editor_io::{
     ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
@@ -81,8 +82,9 @@ pub use crate::viewer::{
     open_view_only_descriptor_inner,
 };
 pub use crate::watermark::{
-    DEFAULT_WATERMARK_CACHE_TTL, GetDocumentWatermarkSpecRequest, UNAVAILABLE_CLIENT_IP_LABEL,
-    WatermarkSpecDto, WatermarkState,
+    DEFAULT_WATERMARK_CACHE_TTL, GetDocumentWatermarkSpecRequest, ReportWatermarkFailClosedRequest,
+    UNAVAILABLE_CLIENT_IP_LABEL, WatermarkSpecDto, WatermarkState,
+    report_watermark_fail_closed_inner,
 };
 pub use crate::workspace_browser::{
     BrowseWorkspaceRequest, ChannelSyncEventSink, ConflictDetailDto, DiscoveredWorkspaceDto,
@@ -119,13 +121,12 @@ pub fn build_app_with_display_protection(
     let sync_manager = Arc::new(WorkspaceSyncManager::new());
     let _sync_purge_hook_id = sync_manager.attach_purge_hook(&state);
     let window_state = Arc::clone(&state);
+    let setup_state = Arc::clone(&state);
     let setup_display_protection = Arc::clone(&display_protection);
     let event_display_protection = Arc::clone(&display_protection);
     let viewer_state = Arc::new(ViewerState::new());
     let _viewer_purge_hook = attach_viewer_purge_hook(&state, &viewer_state);
-    let watermark_state = Arc::new(WatermarkState::new());
-    let _watermark_purge_hook_id =
-        watermark_state.register_purge_hook(&state.session_purge_registry());
+    let watermark_state = state.watermark_state();
 
     let nav_guard_plugin = tauri::plugin::Builder::<tauri::Wry, ()>::new("veil-nav-guard")
         .on_navigation(|_webview, url| is_allowed_navigation_url(url))
@@ -170,6 +171,21 @@ pub fn build_app_with_display_protection(
                     error = %err,
                     "initial OS display-capture protection failed; sensitive document access will fail closed"
                 );
+                if setup_display_protection
+                    .ensure_sensitive_document_access_allowed()
+                    .is_err()
+                {
+                    let _summary = display_protection::handle_display_protection_loss(
+                        &setup_state,
+                        &setup_display_protection,
+                        |snapshot, purge_evt| {
+                            let _ = window
+                                .app_handle()
+                                .emit(EVENT_DISPLAY_PROTECTION_STATUS, snapshot);
+                            let _ = window.app_handle().emit(EVENT_SESSION_PURGED, purge_evt);
+                        },
+                    );
+                }
             }
 
             Ok(())
@@ -207,6 +223,7 @@ pub fn build_app_with_display_protection(
             viewer::close_view_only_document,
             // Watermark (#44)
             watermark::get_document_watermark_spec,
+            watermark::report_watermark_fail_closed,
             // OS display-capture protection (#46/#47)
             display_protection::get_display_protection_status,
             display_protection::verify_display_protection,
@@ -251,17 +268,16 @@ pub fn build_app_with_display_protection(
                         error = %err,
                         "OS display-capture re-verification failed; purging active document sessions"
                     );
-                    let summary = window_state.purge_documents_for_display_protection_loss();
-                    if summary.purged_document_sessions > 0 || summary.purged_secret_targets > 0 {
-                        let _ = window.app_handle().emit(
-                            EVENT_SESSION_PURGED,
-                            SessionPurgeEventDto {
-                                reason: "display_protection_failed".to_owned(),
-                                purged_document_sessions: summary.purged_document_sessions,
-                                purged_secret_targets: summary.purged_secret_targets,
-                            },
-                        );
-                    }
+                    let _summary = display_protection::handle_display_protection_loss(
+                        &window_state,
+                        &event_display_protection,
+                        |snapshot, purge_evt| {
+                            let _ = window
+                                .app_handle()
+                                .emit(EVENT_DISPLAY_PROTECTION_STATUS, snapshot);
+                            let _ = window.app_handle().emit(EVENT_SESSION_PURGED, purge_evt);
+                        },
+                    );
                 }
             }
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {

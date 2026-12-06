@@ -18,6 +18,7 @@
 //!   immediately wipe cached identity and IP metadata.
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -52,6 +53,16 @@ pub struct GetDocumentWatermarkSpecRequest {
     /// Optional flag to bypass the per-session verified cache and re-query `GET /v1/auth/me`.
     #[serde(default)]
     pub force_refresh: bool,
+}
+
+/// Request payload for `report_watermark_fail_closed`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReportWatermarkFailClosedRequest {
+    /// Active Rust-side document session identifier whose runtime watermark failed closed.
+    pub document_session_id: Uuid,
+    /// Non-secret diagnostic reason describing why the runtime watermark failed closed.
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// Immutable, Rust-assembled and server-verified watermark specification serialized
@@ -122,20 +133,55 @@ impl Drop for CachedWatermarkContext {
     }
 }
 
+/// Per-document server-verified watermark attestation anchored to Rust's monotonic [`Instant`].
+struct VerifiedDocumentWatermark {
+    session_id: Uuid,
+    claim_id: Uuid,
+    user_id: String,
+    username: String,
+    server_time_utc: DateTime<Utc>,
+    session_expires_at: DateTime<Utc>,
+    claim_expires_at: DateTime<Utc>,
+    anchored_at: Instant,
+    purge_epoch: u64,
+    server_verified: bool,
+}
+
+impl Drop for VerifiedDocumentWatermark {
+    fn drop(&mut self) {
+        self.user_id.zeroize();
+        self.username.zeroize();
+    }
+}
+
+#[derive(Default)]
+struct WatermarkStateInner {
+    cache: Option<CachedWatermarkContext>,
+    verified_documents: BTreeMap<Uuid, VerifiedDocumentWatermark>,
+    fail_closed_documents: BTreeMap<Uuid, String>,
+}
+
 /// Managed Rust-side state caching server-verified watermark profile baselines
-/// strictly per `session_id` and purging immediately on [`PurgeRegistry`] triggers.
+/// and per-document verification attestations strictly per `session_id`, purging
+/// immediately on [`PurgeRegistry`] triggers and enforcing fail-closed latches.
 pub struct WatermarkState {
-    cache: Mutex<Option<CachedWatermarkContext>>,
+    inner: Mutex<WatermarkStateInner>,
     cache_ttl: Duration,
     purge_epoch: AtomicU64,
 }
 
 impl fmt::Debug for WatermarkState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cached_session = lock_unpoisoned(&self.cache).as_ref().map(|c| c.session_id);
+        let inner = lock_unpoisoned(&self.inner);
+        let cached_session = inner.cache.as_ref().map(|c| c.session_id);
+        let verified_count = inner.verified_documents.len();
+        let fail_closed_count = inner.fail_closed_documents.len();
+        drop(inner);
         f.debug_struct("WatermarkState")
             .field("cache_ttl", &self.cache_ttl)
             .field("cached_session_id", &cached_session)
+            .field("verified_documents", &verified_count)
+            .field("fail_closed_documents", &fail_closed_count)
             .field("purge_epoch", &self.purge_epoch.load(Ordering::Relaxed))
             .finish()
     }
@@ -158,7 +204,7 @@ impl WatermarkState {
     #[must_use]
     pub fn with_cache_ttl(cache_ttl: Duration) -> Self {
         Self {
-            cache: Mutex::new(None),
+            inner: Mutex::new(WatermarkStateInner::default()),
             cache_ttl,
             purge_epoch: AtomicU64::new(0),
         }
@@ -177,18 +223,206 @@ impl WatermarkState {
         })
     }
 
-    /// Immediately clears and zeroizes any cached watermark profile context and
-    /// advances the purge epoch so in-flight fetches cannot repopulate stale data.
+    /// Immediately clears and zeroizes any cached watermark profile context,
+    /// per-document attestations, and fail-closed latches, advancing the purge epoch
+    /// so in-flight fetches cannot repopulate stale data.
     pub fn purge(&self) {
         self.purge_epoch.fetch_add(1, Ordering::SeqCst);
-        let mut guard = lock_unpoisoned(&self.cache);
-        let _ = guard.take();
+        let mut guard = lock_unpoisoned(&self.inner);
+        let _ = guard.cache.take();
+        guard.verified_documents.clear();
+        guard.fail_closed_documents.clear();
+    }
+
+    /// Clears per-document watermark verification and fail-closed state when a single
+    /// document session is closed or purged.
+    pub fn clear_document(&self, document_session_id: Uuid) -> bool {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let removed_verified = guard
+            .verified_documents
+            .remove(&document_session_id)
+            .is_some();
+        let removed_fail_closed = guard
+            .fail_closed_documents
+            .remove(&document_session_id)
+            .is_some();
+        removed_verified || removed_fail_closed
+    }
+
+    /// Permanently latches `document_session_id` into fail-closed mode until the
+    /// document session is closed or purged, revoking any verified attestation.
+    pub fn mark_document_fail_closed(&self, document_session_id: Uuid, reason: impl Into<String>) {
+        let sanitized = sanitize_fail_closed_reason(&reason.into());
+        let mut guard = lock_unpoisoned(&self.inner);
+        let _ = guard.verified_documents.remove(&document_session_id);
+        guard
+            .fail_closed_documents
+            .insert(document_session_id, sanitized);
+    }
+
+    /// Returns `true` if `document_session_id` has been latched fail-closed.
+    #[must_use]
+    pub fn is_document_fail_closed(&self, document_session_id: Uuid) -> bool {
+        lock_unpoisoned(&self.inner)
+            .fail_closed_documents
+            .contains_key(&document_session_id)
     }
 
     /// Returns `true` if a verified session baseline is currently cached in memory.
     #[must_use]
     pub fn has_cached_context(&self) -> bool {
-        lock_unpoisoned(&self.cache).is_some()
+        lock_unpoisoned(&self.inner).cache.is_some()
+    }
+
+    fn fail_closed_reason(&self, document_session_id: Uuid) -> Option<String> {
+        lock_unpoisoned(&self.inner)
+            .fail_closed_documents
+            .get(&document_session_id)
+            .cloned()
+    }
+
+    /// Leaf-lock synchronous verification gate checking that `summary` is permitted
+    /// to release plaintext under `#44` mandatory watermark and fail-closed policy.
+    ///
+    /// Safe to invoke inside `DesktopAppState::with_active_document_plaintext` because
+    /// it acquires ONLY `WatermarkState::inner` (leaf lock) and never calls back into
+    /// `DesktopAppState`.
+    pub fn ensure_document_watermark_verified_for_summary(
+        &self,
+        auth_session_id: Uuid,
+        summary: &OpenDocumentSessionDto,
+        now: DateTime<Utc>,
+        require_fresh_ttl: bool,
+    ) -> Result<(), DesktopError> {
+        self.ensure_document_watermark_verified_internal(
+            auth_session_id,
+            summary,
+            None,
+            now,
+            require_fresh_ttl,
+        )
+    }
+
+    /// Standalone synchronous verification gate for editable runtime operations
+    /// (`editor_open_session`, `editor_get_buffer`, `editor_apply_edit`).
+    ///
+    /// Acquires `DesktopAppState` locks first and releases them BEFORE acquiring the
+    /// leaf `WatermarkState::inner` mutex (strictly acyclic lock order).
+    pub fn ensure_document_watermark_verified(
+        &self,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+        require_fresh_ttl: bool,
+    ) -> Result<(), DesktopError> {
+        let (active_session_id, summary) = state.document_session_summary(document_session_id)?;
+        if let Some(expected) = expected_session_id
+            && active_session_id != expected
+        {
+            return Err(DesktopError::SessionLocked(
+                "active session changed; watermark verification invalidated".to_owned(),
+            ));
+        }
+        let expected_identity = state.authenticated_session_identity(active_session_id)?;
+        self.ensure_document_watermark_verified_internal(
+            active_session_id,
+            &summary,
+            Some((expected_identity.0.as_str(), expected_identity.1.as_str())),
+            state.now(),
+            require_fresh_ttl,
+        )
+    }
+
+    fn ensure_document_watermark_verified_internal(
+        &self,
+        auth_session_id: Uuid,
+        summary: &OpenDocumentSessionDto,
+        expected_identity: Option<(&str, &str)>,
+        now: DateTime<Utc>,
+        require_fresh_ttl: bool,
+    ) -> Result<(), DesktopError> {
+        let doc_id = summary.document_session_id;
+        let current_epoch = self.purge_epoch.load(Ordering::SeqCst);
+        let mut inner = lock_unpoisoned(&self.inner);
+
+        if let Some(reason) = inner.fail_closed_documents.get(&doc_id) {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
+
+        if !summary.watermark_required {
+            return Ok(());
+        }
+
+        if let Some(cached) = inner.cache.as_ref()
+            && cached.session_id != auth_session_id
+        {
+            let _ = inner.cache.take();
+            inner.verified_documents.clear();
+            return Err(DesktopError::SecurityPolicyViolation(
+                "mandatory watermark session cache belonged to another session; re-verify watermark"
+                    .to_owned(),
+            ));
+        }
+
+        let Some(entry) = inner.verified_documents.get(&doc_id) else {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "mandatory watermark verification is missing; verify watermark before accessing plaintext"
+                    .to_owned(),
+            ));
+        };
+
+        let identity_matches = expected_identity
+            .is_none_or(|(uid, uname)| entry.user_id == uid && entry.username == uname);
+        if !entry.server_verified
+            || entry.session_id != auth_session_id
+            || entry.claim_id != summary.claim_id
+            || entry.purge_epoch != current_epoch
+            || !identity_matches
+        {
+            let _ = inner.verified_documents.remove(&doc_id);
+            return Err(DesktopError::SecurityPolicyViolation(
+                "mandatory watermark verification is no longer valid for active session or claim"
+                    .to_owned(),
+            ));
+        }
+
+        let elapsed = entry.anchored_at.elapsed();
+        if require_fresh_ttl && elapsed >= self.cache_ttl {
+            let _ = inner.verified_documents.remove(&doc_id);
+            return Err(DesktopError::SecurityPolicyViolation(
+                "mandatory watermark verification is stale; refresh watermark before accessing plaintext"
+                    .to_owned(),
+            ));
+        }
+
+        let Ok(delta) = chrono::Duration::from_std(elapsed) else {
+            let _ = inner.verified_documents.remove(&doc_id);
+            return Err(DesktopError::SecurityPolicyViolation(
+                "mandatory watermark monotonic clock delta overflowed; refresh watermark"
+                    .to_owned(),
+            ));
+        };
+        let adjusted_utc = entry.server_time_utc + delta;
+        if adjusted_utc >= entry.session_expires_at || now >= entry.session_expires_at {
+            let _ = inner.verified_documents.remove(&doc_id);
+            return Err(DesktopError::SecurityPolicyViolation(
+                "mandatory watermark session baseline expired; re-authenticate and refresh watermark"
+                    .to_owned(),
+            ));
+        }
+        if adjusted_utc >= summary.claim_expires_at
+            || adjusted_utc >= entry.claim_expires_at
+            || now >= summary.claim_expires_at
+        {
+            let _ = inner.verified_documents.remove(&doc_id);
+            return Err(DesktopError::CapabilityDenied(
+                "document capability claim has expired; re-open document".to_owned(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Builds an immutable, Rust-verified [`WatermarkSpecDto`] for the open document
@@ -206,6 +440,12 @@ impl WatermarkState {
             state.document_session_summary(request.document_session_id)?;
         let (expected_user_id, expected_username) =
             state.authenticated_session_identity(expected_session_id)?;
+
+        if let Some(reason) = self.fail_closed_reason(request.document_session_id) {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
 
         // Fast path: reuse a fresh, same-session server-verified baseline with Rust
         // monotonic `Instant::elapsed()` offset when `force_refresh` is not set.
@@ -279,7 +519,7 @@ impl WatermarkState {
         Ok(verified_doc)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn handle_verified_profile(
         &self,
         state: &DesktopAppState,
@@ -327,6 +567,11 @@ impl WatermarkState {
                 ));
             }
 
+            if let Some(reason) = self.fail_closed_reason(document_session_id) {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "watermark fail-closed tripped for document: {reason}"
+                )));
+            }
             if self.purge_epoch.load(Ordering::SeqCst) != start_epoch {
                 self.purge();
                 return Err(DesktopError::SessionLocked(
@@ -356,16 +601,23 @@ impl WatermarkState {
 
         ensure_claim_not_expired(&post_doc_summary, server_time_utc)?;
 
-        // Atomically verify no purge occurred mid-flight before populating the cache.
+        // Atomically verify no purge or fail-closed latch occurred mid-flight before
+        // populating both the session cache and the per-document verification record.
         {
-            let mut guard = lock_unpoisoned(&self.cache);
+            let mut guard = lock_unpoisoned(&self.inner);
+            if let Some(reason) = guard.fail_closed_documents.get(&document_session_id) {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "watermark fail-closed tripped for document: {reason}"
+                )));
+            }
             if self.purge_epoch.load(Ordering::SeqCst) != start_epoch {
-                let _ = guard.take();
+                let _ = guard.cache.take();
+                guard.verified_documents.clear();
                 return Err(DesktopError::SessionLocked(
                     "session purged while verifying watermark profile".to_owned(),
                 ));
             }
-            *guard = Some(CachedWatermarkContext {
+            guard.cache = Some(CachedWatermarkContext {
                 session_id: expected_session_id,
                 user_id: profile.user_id.clone(),
                 username: profile.username.clone(),
@@ -374,17 +626,45 @@ impl WatermarkState {
                 session_expires_at: profile.expires_at,
                 anchored_at,
             });
+            guard.verified_documents.insert(
+                document_session_id,
+                VerifiedDocumentWatermark {
+                    session_id: expected_session_id,
+                    claim_id: post_doc_summary.claim_id,
+                    user_id: profile.user_id.clone(),
+                    username: profile.username.clone(),
+                    server_time_utc,
+                    session_expires_at: profile.expires_at,
+                    claim_expires_at: post_doc_summary.claim_expires_at,
+                    anchored_at,
+                    purge_epoch: start_epoch,
+                    server_verified: true,
+                },
+            );
         }
 
-        // Final continuity check in case lock/logout/login swap raced immediately after caching.
-        let final_doc_summary = self.verify_post_cache_document_session(
+        // Final continuity check in case lock/logout/login swap or close raced immediately after caching.
+        let final_doc_summary = match self.verify_post_cache_document_session(
             state,
             document_session_id,
             expected_session_id,
             start_epoch,
             "session purged or changed while finalizing watermark specification",
-        )?;
-        ensure_claim_not_expired(&final_doc_summary, server_time_utc)?;
+        ) {
+            Ok(doc) => doc,
+            Err(err) => {
+                let _ = lock_unpoisoned(&self.inner)
+                    .verified_documents
+                    .remove(&document_session_id);
+                return Err(err);
+            }
+        };
+        if let Err(err) = ensure_claim_not_expired(&final_doc_summary, server_time_utc) {
+            let _ = lock_unpoisoned(&self.inner)
+                .verified_documents
+                .remove(&document_session_id);
+            return Err(err);
+        }
 
         Ok(assemble_spec(
             &final_doc_summary,
@@ -474,6 +754,11 @@ impl WatermarkState {
         };
         let fallback_utc = state.now();
         ensure_claim_not_expired(&post_doc_summary, fallback_utc)?;
+        if let Some(reason) = self.fail_closed_reason(document_session_id) {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
         Ok(assemble_spec(
             &post_doc_summary,
             expected_session_id,
@@ -486,6 +771,7 @@ impl WatermarkState {
         ))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn try_build_from_cache(
         &self,
         state: &DesktopAppState,
@@ -495,9 +781,18 @@ impl WatermarkState {
         expected_username: &str,
         start_epoch: u64,
     ) -> Result<Option<WatermarkSpecDto>, DesktopError> {
+        let now = state.now();
         let snapshot = {
-            let mut guard = lock_unpoisoned(&self.cache);
-            match guard.as_ref() {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if let Some(reason) = guard
+                .fail_closed_documents
+                .get(&doc_summary.document_session_id)
+            {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "watermark fail-closed tripped for document: {reason}"
+                )));
+            }
+            match guard.cache.as_ref() {
                 Some(cached) if cached.session_id == expected_session_id => {
                     let elapsed = cached.anchored_at.elapsed();
                     if elapsed < self.cache_ttl
@@ -506,37 +801,65 @@ impl WatermarkState {
                     {
                         if let Ok(delta) = chrono::Duration::from_std(elapsed) {
                             let adjusted_utc = cached.server_time_utc + delta;
-                            if adjusted_utc >= cached.session_expires_at {
+                            if adjusted_utc >= cached.session_expires_at
+                                || now >= cached.session_expires_at
+                            {
                                 // Cached server access token has expired: evict & force refresh.
-                                let _ = guard.take();
+                                let _ = guard.cache.take();
+                                guard.verified_documents.clear();
+                                None
+                            } else if adjusted_utc >= doc_summary.claim_expires_at
+                                || now >= doc_summary.claim_expires_at
+                            {
+                                // Document capability claim has reached expiry according to either
+                                // server-anchored UTC or local clock: evict per-doc attestation
+                                // and force `/v1/auth/me` verification (or reject cleanly).
+                                let _ = guard
+                                    .verified_documents
+                                    .remove(&doc_summary.document_session_id);
                                 None
                             } else {
                                 Some((
                                     cached.user_id.clone(),
                                     cached.username.clone(),
                                     cached.observed_client_ip.clone(),
+                                    cached.server_time_utc,
+                                    cached.session_expires_at,
+                                    cached.anchored_at,
                                     adjusted_utc,
                                 ))
                             }
                         } else {
-                            let _ = guard.take();
+                            let _ = guard.cache.take();
+                            guard.verified_documents.clear();
                             None
                         }
                     } else {
-                        let _ = guard.take();
+                        let _ = guard.cache.take();
+                        guard.verified_documents.clear();
                         None
                     }
                 }
                 Some(_) => {
                     // Evict any cached context belonging to a prior session immediately.
-                    let _ = guard.take();
+                    let _ = guard.cache.take();
+                    guard.verified_documents.clear();
                     None
                 }
                 None => None,
             }
         };
 
-        let Some((user_id, username, observed_client_ip, adjusted_utc)) = snapshot else {
+        let Some((
+            user_id,
+            username,
+            observed_client_ip,
+            cached_server_time_utc,
+            cached_session_expires_at,
+            cached_anchored_at,
+            adjusted_utc,
+        )) = snapshot
+        else {
             return Ok(None);
         };
 
@@ -547,14 +870,84 @@ impl WatermarkState {
             start_epoch,
             "session changed or purged while reading cached watermark context",
         )?;
-        ensure_claim_not_expired(&verified_doc, adjusted_utc)?;
+        if let Err(err) = ensure_claim_not_expired(&verified_doc, adjusted_utc)
+            .and_then(|()| ensure_claim_not_expired(&verified_doc, now))
+        {
+            let _ = lock_unpoisoned(&self.inner)
+                .verified_documents
+                .remove(&verified_doc.document_session_id);
+            return Err(err);
+        }
+
+        // Record per-document verification attestation on the cache-hit path too so a
+        // second document opened under the same verified session passes Rust plaintext gates.
+        {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if let Some(reason) = guard
+                .fail_closed_documents
+                .get(&verified_doc.document_session_id)
+            {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "watermark fail-closed tripped for document: {reason}"
+                )));
+            }
+            if self.purge_epoch.load(Ordering::SeqCst) != start_epoch {
+                let _ = guard.cache.take();
+                guard.verified_documents.clear();
+                return Err(DesktopError::SessionLocked(
+                    "session changed or purged while recording cached watermark verification"
+                        .to_owned(),
+                ));
+            }
+            guard.verified_documents.insert(
+                verified_doc.document_session_id,
+                VerifiedDocumentWatermark {
+                    session_id: expected_session_id,
+                    claim_id: verified_doc.claim_id,
+                    user_id: user_id.clone(),
+                    username: username.clone(),
+                    server_time_utc: cached_server_time_utc,
+                    session_expires_at: cached_session_expires_at,
+                    claim_expires_at: verified_doc.claim_expires_at,
+                    anchored_at: cached_anchored_at,
+                    purge_epoch: start_epoch,
+                    server_verified: true,
+                },
+            );
+        }
+
+        // Final continuity check in case close/lock/logout/login swap raced immediately after insert.
+        let final_doc_summary = match self.verify_post_cache_document_session(
+            state,
+            verified_doc.document_session_id,
+            expected_session_id,
+            start_epoch,
+            "session purged or changed while finalizing cached watermark specification",
+        ) {
+            Ok(doc) => doc,
+            Err(err) => {
+                let _ = lock_unpoisoned(&self.inner)
+                    .verified_documents
+                    .remove(&verified_doc.document_session_id);
+                return Err(err);
+            }
+        };
+        let final_now = state.now();
+        if let Err(err) = ensure_claim_not_expired(&final_doc_summary, adjusted_utc)
+            .and_then(|()| ensure_claim_not_expired(&final_doc_summary, final_now))
+        {
+            let _ = lock_unpoisoned(&self.inner)
+                .verified_documents
+                .remove(&verified_doc.document_session_id);
+            return Err(err);
+        }
 
         let client_ip = observed_client_ip
             .clone()
             .unwrap_or_else(|| UNAVAILABLE_CLIENT_IP_LABEL.to_owned());
 
         Ok(Some(assemble_spec(
-            &verified_doc,
+            &final_doc_summary,
             expected_session_id,
             user_id,
             username,
@@ -564,6 +957,23 @@ impl WatermarkState {
             true,
         )))
     }
+}
+
+/// Latches a document session into fail-closed watermark state in Rust after a runtime
+/// DOM tamper / overlay failure is detected by the `WebView`, preventing any subsequent
+/// plaintext fetches or edits for that document until reopened.
+pub fn report_watermark_fail_closed_inner(
+    state: &DesktopAppState,
+    watermark_state: &WatermarkState,
+    request: &ReportWatermarkFailClosedRequest,
+) -> Result<(), DesktopError> {
+    let _ = state.document_session_summary(request.document_session_id)?;
+    watermark_state.mark_document_fail_closed(request.document_session_id, request.reason.clone());
+    tracing::warn!(
+        document_session_id = %request.document_session_id,
+        "latched document into fail-closed watermark state after runtime failure report"
+    );
+    Ok(())
 }
 
 /// Returns a server-verified, Rust-assembled [`WatermarkSpecDto`] for an active
@@ -578,6 +988,17 @@ pub async fn get_document_watermark_spec(
     watermark_state
         .build_document_watermark_spec(&state, request)
         .await
+}
+
+/// Latches an active document session into fail-closed watermark state (`report_watermark_fail_closed`).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn report_watermark_fail_closed(
+    state: State<'_, Arc<DesktopAppState>>,
+    watermark_state: State<'_, Arc<WatermarkState>>,
+    request: ReportWatermarkFailClosedRequest,
+) -> Result<(), DesktopError> {
+    report_watermark_fail_closed_inner(&state, &watermark_state, &request)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -633,6 +1054,14 @@ fn normalize_observed_ip(raw: Option<&str>) -> Option<String> {
         .map(|ip| ip.to_string())
 }
 
+fn sanitize_fail_closed_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "runtime_watermark_fail_closed".to_owned();
+    }
+    trimmed.chars().take(256).collect()
+}
+
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
@@ -665,11 +1094,12 @@ mod tests {
         let registry = PurgeRegistry::new();
         let watermark_state = Arc::new(WatermarkState::new());
         let _hook_id = watermark_state.register_purge_hook(&registry);
+        let doc_id = Uuid::new_v4();
 
         {
-            let mut guard = lock_unpoisoned(&watermark_state.cache);
+            let mut guard = lock_unpoisoned(&watermark_state.inner);
             let now = Utc::now();
-            *guard = Some(CachedWatermarkContext {
+            guard.cache = Some(CachedWatermarkContext {
                 session_id: Uuid::new_v4(),
                 user_id: "usr_test".to_owned(),
                 username: "alice@veil.test".to_owned(),
@@ -678,10 +1108,15 @@ mod tests {
                 session_expires_at: now + chrono::Duration::seconds(3600),
                 anchored_at: Instant::now(),
             });
+            guard
+                .fail_closed_documents
+                .insert(doc_id, "tamper_detected".to_owned());
         }
         assert!(watermark_state.has_cached_context());
+        assert!(watermark_state.is_document_fail_closed(doc_id));
 
         let _ = registry.on_file_close();
         assert!(!watermark_state.has_cached_context());
+        assert!(!watermark_state.is_document_fail_closed(doc_id));
     }
 }

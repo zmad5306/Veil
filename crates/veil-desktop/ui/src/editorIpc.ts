@@ -133,14 +133,33 @@ export interface EditorCloseSessionResponseDto {
   remaining_editor_sessions: number;
 }
 
-const EDITABLE_EXTENSIONS = new Set(["txt", "docx", "xlsx", "pptx"]);
+const EDITABLE_EXTENSIONS = new Set([
+  "txt",
+  "md",
+  "csv",
+  "json",
+  "docx",
+  "xlsx",
+  "pptx",
+]);
 
 export function isEditableDocumentFilename(filename: string): boolean {
-  const lastDot = filename.lastIndexOf(".");
-  if (lastDot < 0 || lastDot === filename.length - 1) {
+  if (/[\u0000-\u001F\u007F-\u009F]/.test(filename)) {
     return false;
   }
-  const ext = filename.slice(lastDot + 1).toLowerCase();
+  const trimmed = filename.trim();
+  const baseName = trimmed
+    .slice(Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1)
+    .trim();
+  const lastDot = baseName.lastIndexOf(".");
+  if (lastDot <= 0 || lastDot === baseName.length - 1) {
+    return false;
+  }
+  const stem = baseName.slice(0, lastDot);
+  if (stem.replace(/[\s.]/g, "").length === 0) {
+    return false;
+  }
+  const ext = baseName.slice(lastDot + 1).toLowerCase();
   return EDITABLE_EXTENSIONS.has(ext);
 }
 

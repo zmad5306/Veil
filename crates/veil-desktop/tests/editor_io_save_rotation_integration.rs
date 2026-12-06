@@ -69,9 +69,11 @@ use veil_desktop::{
     EditorApplyEditRequest, EditorBindEndpoint, EditorEditOperation, EditorIoCloseRequest,
     EditorIoOpenRequest, EditorIoService, EditorPersistenceHardening, EditorRuntimeBackend,
     EditorRuntimeConfig, EditorRuntimeManager, EditorSaveDocumentRequest, EditorSavePolicy,
-    ListWorkspaceEntriesRequest, LocalHeadlessEditorBackend, LoginRequest, MemoryTransportKind,
-    OpenDocumentSessionRequest, SimulatedEditorBackend, VerifyTotpRequest,
-    serialize_document_content, stream_through_anonymous_stdio_pipe,
+    GetDocumentWatermarkSpecRequest, ListWorkspaceEntriesRequest, LocalHeadlessEditorBackend,
+    LoginRequest, MemoryTransportKind, OpenDocumentSessionRequest,
+    ReportWatermarkFailClosedRequest, SimulatedEditorBackend, VerifyTotpRequest,
+    report_watermark_fail_closed_inner, serialize_document_content,
+    stream_through_anonymous_stdio_pipe,
 };
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
@@ -4017,5 +4019,1483 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
     assert!(
         shares_after.contains(&alice_id) && shares_after.contains(&bob_id),
         "WorkspaceManifest shares:<res_id> MUST retain active recipients Alice and Bob, got: {shares_after:?}"
+    );
+}
+
+#[derive(Clone)]
+struct DeviceKeyFaultProxyState {
+    upstream: String,
+    client: Client,
+    fail_path_contains: String,
+    fail_status: AxumStatusCode,
+    enabled: Arc<AtomicBool>,
+    rotate_attempts: Arc<AtomicUsize>,
+}
+
+async fn device_key_fault_proxy_handler(
+    AxumState(proxy): AxumState<DeviceKeyFaultProxyState>,
+    req: Request,
+) -> Response {
+    let method = req.method().clone();
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+
+    if method == axum::http::Method::POST && path_and_query.starts_with("/v1/keys/rotate") {
+        proxy.rotate_attempts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    if proxy.enabled.load(Ordering::SeqCst) && path_and_query.contains(&proxy.fail_path_contains) {
+        return (
+            proxy.fail_status,
+            axum::Json(json!({
+                "error": "injected_fault",
+                "message": format!("injected {} for {}", proxy.fail_status.as_u16(), path_and_query)
+            })),
+        )
+            .into_response();
+    }
+
+    let url = format!("{}{}", proxy.upstream, path_and_query);
+    let mut out = proxy.client.request(method, url);
+    for (name, val) in req.headers() {
+        if name != axum::http::header::HOST && name != axum::http::header::CONTENT_LENGTH {
+            out = out.header(name, val);
+        }
+    }
+    let body_bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    if !body_bytes.is_empty() {
+        out = out.body(body_bytes);
+    }
+    let upstream_resp = out.send().await.unwrap();
+    let status = upstream_resp.status();
+    let headers = upstream_resp.headers().clone();
+    let resp_bytes = upstream_resp.bytes().await.unwrap();
+    let mut builder = Response::builder().status(status);
+    for (name, val) in &headers {
+        if name != axum::http::header::TRANSFER_ENCODING
+            && name != axum::http::header::CONTENT_LENGTH
+        {
+            builder = builder.header(name, val);
+        }
+    }
+    builder.body(Body::from(resp_bytes)).unwrap()
+}
+
+async fn spawn_fault_proxy(
+    upstream: String,
+    fail_path_contains: String,
+    fail_status: AxumStatusCode,
+    enabled: Arc<AtomicBool>,
+    rotate_attempts: Arc<AtomicUsize>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let state = DeviceKeyFaultProxyState {
+        upstream,
+        client: Client::new(),
+        fail_path_contains,
+        fail_status,
+        enabled,
+        rotate_attempts,
+    };
+    let app = Router::new()
+        .fallback(any(device_key_fault_proxy_handler))
+        .with_state(state);
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_on_404() {
+    let harness = EditorIoHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_s13");
+    let bob_cfg = harness.work_dir.path().join("bob_s13");
+    let charlie_cfg = harness.work_dir.path().join("charlie_s13");
+    let dave_cfg = harness.work_dir.path().join("dave_s13");
+
+    let alice_pass = "AliceS13Keystore!2026";
+    let bob_pass = "BobS13Keystore!2026";
+    let charlie_pass = "CharlieS13Keystore!2026";
+    let dave_pass = "DaveS13Keystore!2026";
+
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s13@veil.test",
+            "AliceS13Pass!2026",
+            "dev_alice_s13",
+            alice_pass,
+        )
+        .await;
+    let (bob_id, bob_totp) = harness
+        .provision_user(
+            &bob_cfg,
+            "bob-s13@veil.test",
+            "BobS13Pass!2026",
+            "dev_bob_s13",
+            bob_pass,
+        )
+        .await;
+    let (charlie_id, _charlie_totp) = harness
+        .provision_user(
+            &charlie_cfg,
+            "charlie-s13@veil.test",
+            "CharlieS13Pass!2026",
+            "dev_charlie_s13",
+            charlie_pass,
+        )
+        .await;
+    let (dave_id, dave_totp) = harness
+        .provision_user(
+            &dave_cfg,
+            "dave-s13@veil.test",
+            "DaveS13Pass!2026",
+            "dev_dave_s13",
+            dave_pass,
+        )
+        .await;
+
+    let ws_id = format!("ws_{}", Uuid::new_v4());
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &bob_id, "admin")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &charlie_id, "viewer")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &dave_id, "editor")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Rotate_403_vs_404_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    let (res_id, initial_blob_id) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "Secret.txt",
+            "/Confidential/Secret.txt",
+            b"Initial v1 content for 403/404 rotation test.",
+        )
+        .await;
+
+    for target_user in [&bob_id, &charlie_id, &dave_id] {
+        harness.advance_totp_window();
+        let sc1 = harness.generate_totp_code(&alice_totp);
+        let mut s1 = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc1]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "share",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    "res_workspace_manifest",
+                    "--recipient-user",
+                    target_user,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut s1,
+            )
+            .await;
+
+        harness.advance_totp_window();
+        let sc2 = harness.generate_totp_code(&alice_totp);
+        let mut s2 = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc2]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "share",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    &res_id,
+                    "--recipient-user",
+                    target_user,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut s2,
+            )
+            .await;
+    }
+
+    let shares_before = read_manifest_shares_for_resource(
+        &harness,
+        &alice_cfg,
+        &ws_id,
+        "dev_alice_s13",
+        alice_pass,
+        &alice_totp,
+        &res_id,
+    )
+    .await;
+    assert!(
+        shares_before.contains(&bob_id)
+            && shares_before.contains(&charlie_id)
+            && shares_before.contains(&dave_id),
+        "expected initial manifest shares to contain Bob, Charlie, and Dave, got: {shares_before:?}"
+    );
+
+    // Subcase A: Real RBAC HTTP 403 — Dave (`editor`, lacks `KeyShare`) attempts key-rotating save -> MUST fail closed with 403!
+    let dave_state = harness.desktop_state(&dave_cfg);
+    let dave_sess = harness
+        .login_desktop(
+            &dave_state,
+            "dave-s13@veil.test",
+            "DaveS13Pass!2026",
+            &dave_totp,
+        )
+        .await;
+    let dave_editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _dave_ed_hook = dave_editor.attach_to_desktop_state(&dave_state);
+    let dave_io = Arc::new(EditorIoService::new());
+    let _dave_io_hook = dave_io.attach_to_desktop_state(&dave_state);
+
+    let dave_open = dave_io
+        .open_editable_document(
+            &dave_state,
+            &dave_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_dave_s13".to_owned()),
+                passphrase: SecretText::new(dave_pass),
+                expected_session_id: Some(dave_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = dave_editor
+        .apply_edit(
+            &dave_state,
+            EditorApplyEditRequest {
+                document_session_id: dave_open.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Dave unauthorized rotation attempt".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    let dave_err = dave_io
+        .save_document(
+            &dave_state,
+            &dave_editor,
+            EditorSaveDocumentRequest {
+                document_session_id: dave_open.document.document_session_id,
+                passphrase: SecretText::new(dave_pass),
+                device_id: Some("dev_dave_s13".to_owned()),
+                expected_session_id: Some(dave_sess),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(dave_err, DesktopError::Server { status: 403, .. }),
+        "editor lacking KeyShare must fail closed with HTTP 403 on rotate_key, got: {dave_err:?}"
+    );
+    let _ = dave_io.close_document(
+        &dave_state,
+        &dave_editor,
+        EditorIoCloseRequest {
+            document_session_id: dave_open.document.document_session_id,
+            close_document_session: true,
+        },
+    );
+
+    // Subcase B: FaultProxy HTTP 403 on GET /v1/users/{alice_id}/device-keys for admin Bob ->
+    // MUST abort BEFORE POST /v1/keys/rotate, preserving blob, key_version == 1, and ALL manifest shares!
+    let fault_403_enabled = Arc::new(AtomicBool::new(true));
+    let rotate_attempts_403 = Arc::new(AtomicUsize::new(0));
+    let (proxy_403_url, _proxy_403_handle) = spawn_fault_proxy(
+        harness.server_url.clone(),
+        format!("/v1/users/{alice_id}/devices/public-keys"),
+        AxumStatusCode::FORBIDDEN,
+        Arc::clone(&fault_403_enabled),
+        Arc::clone(&rotate_attempts_403),
+    )
+    .await;
+
+    let bob_403_state = harness.desktop_state_with_server_url(&bob_cfg, &proxy_403_url);
+    let bob_403_sess = harness
+        .login_desktop(
+            &bob_403_state,
+            "bob-s13@veil.test",
+            "BobS13Pass!2026",
+            &bob_totp,
+        )
+        .await;
+    let bob_403_editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _bob_403_ed_hook = bob_403_editor.attach_to_desktop_state(&bob_403_state);
+    let bob_403_io = Arc::new(EditorIoService::new());
+    let _bob_403_io_hook = bob_403_io.attach_to_desktop_state(&bob_403_state);
+
+    let bob_open = bob_403_io
+        .open_editable_document(
+            &bob_403_state,
+            &bob_403_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_bob_s13".to_owned()),
+                passphrase: SecretText::new(bob_pass),
+                expected_session_id: Some(bob_403_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = bob_403_editor
+        .apply_edit(
+            &bob_403_state,
+            EditorApplyEditRequest {
+                document_session_id: bob_open.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Bob edit blocked by 403 device-keys lookup".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    let bob_403_err = bob_403_io
+        .save_document(
+            &bob_403_state,
+            &bob_403_editor,
+            EditorSaveDocumentRequest {
+                document_session_id: bob_open.document.document_session_id,
+                passphrase: SecretText::new(bob_pass),
+                device_id: Some("dev_bob_s13".to_owned()),
+                expected_session_id: Some(bob_403_sess),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bob_403_err, DesktopError::Server { status: 403, .. }),
+        "HTTP 403 on collaborator device-key lookup MUST fail closed, got: {bob_403_err:?}"
+    );
+    assert_eq!(
+        rotate_attempts_403.load(Ordering::SeqCst),
+        0,
+        "HTTP 403 MUST abort before calling POST /v1/keys/rotate"
+    );
+
+    // Verify manifest shares & original blob/key_version remain completely untouched!
+    let shares_after_403 = read_manifest_shares_for_resource(
+        &harness,
+        &alice_cfg,
+        &ws_id,
+        "dev_alice_s13",
+        alice_pass,
+        &alice_totp,
+        &res_id,
+    )
+    .await;
+    assert_eq!(
+        shares_after_403, shares_before,
+        "HTTP 403 must NOT mutate manifest shares"
+    );
+
+    let alice_check_state = harness.desktop_state(&alice_cfg);
+    let _alice_check_sess = harness
+        .login_desktop(
+            &alice_check_state,
+            "alice-s13@veil.test",
+            "AliceS13Pass!2026",
+            &alice_totp,
+        )
+        .await;
+    let alice_doc_still_v1 = alice_check_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_id.clone(),
+            device_id: Some("dev_alice_s13".to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_doc_still_v1.key_version, 1);
+    assert_eq!(alice_doc_still_v1.opaque_blob_id, initial_blob_id);
+    let _ = alice_check_state.close_document_session(alice_doc_still_v1.document_session_id);
+
+    // Subcase C: HTTP 404 on removed collaborator Charlie's device-key lookup ->
+    // MUST cleanly prune ONLY Charlie while rotating v1 -> v2 for Alice, Bob, and Dave!
+    let fault_404_enabled = Arc::new(AtomicBool::new(true));
+    let rotate_attempts_404 = Arc::new(AtomicUsize::new(0));
+    let (proxy_404_url, _proxy_404_handle) = spawn_fault_proxy(
+        harness.server_url.clone(),
+        format!("/v1/users/{charlie_id}/devices/public-keys"),
+        AxumStatusCode::NOT_FOUND,
+        Arc::clone(&fault_404_enabled),
+        Arc::clone(&rotate_attempts_404),
+    )
+    .await;
+
+    let bob_404_state = harness.desktop_state_with_server_url(&bob_cfg, &proxy_404_url);
+    let bob_404_sess = harness
+        .login_desktop(
+            &bob_404_state,
+            "bob-s13@veil.test",
+            "BobS13Pass!2026",
+            &bob_totp,
+        )
+        .await;
+    let bob_404_editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _bob_404_ed_hook = bob_404_editor.attach_to_desktop_state(&bob_404_state);
+    let bob_404_io = Arc::new(EditorIoService::new());
+    let _bob_404_io_hook = bob_404_io.attach_to_desktop_state(&bob_404_state);
+
+    let bob_404_open = bob_404_io
+        .open_editable_document(
+            &bob_404_state,
+            &bob_404_editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_id.clone(),
+                device_id: Some("dev_bob_s13".to_owned()),
+                passphrase: SecretText::new(bob_pass),
+                expected_session_id: Some(bob_404_sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = bob_404_editor
+        .apply_edit(
+            &bob_404_state,
+            EditorApplyEditRequest {
+                document_session_id: bob_404_open.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Rotated v2 content after Charlie 404 prune".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    let rot_res = bob_404_io
+        .save_document(
+            &bob_404_state,
+            &bob_404_editor,
+            EditorSaveDocumentRequest {
+                document_session_id: bob_404_open.document.document_session_id,
+                passphrase: SecretText::new(bob_pass),
+                device_id: Some("dev_bob_s13".to_owned()),
+                expected_session_id: Some(bob_404_sess),
+                rotate_key: true,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(rot_res.rotated);
+    assert_eq!(rot_res.key_version, 2);
+    assert_eq!(rot_res.stored_new_envelopes, 3); // Alice + Bob + Dave (Charlie pruned on 404)
+    assert_eq!(rotate_attempts_404.load(Ordering::SeqCst), 1);
+
+    let shares_after_404 = read_manifest_shares_for_resource(
+        &harness,
+        &alice_cfg,
+        &ws_id,
+        "dev_alice_s13",
+        alice_pass,
+        &alice_totp,
+        &res_id,
+    )
+    .await;
+    assert!(
+        !shares_after_404.contains(&charlie_id),
+        "404 collaborator Charlie MUST be pruned from manifest shares, got: {shares_after_404:?}"
+    );
+    assert!(
+        shares_after_404.contains(&alice_id)
+            && shares_after_404.contains(&bob_id)
+            && shares_after_404.contains(&dave_id),
+        "surviving collaborators Alice, Bob, and Dave MUST remain in manifest shares, got: {shares_after_404:?}"
+    );
+}
+
+#[tokio::test]
+async fn scenario_14_editor_io_open_enforces_mandatory_watermark_before_plaintext_transfer() {
+    let harness = EditorIoHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_s14");
+    let alice_pass = "AliceS14Keystore!2026";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s14@veil.test",
+            "AliceS14Pass!2026",
+            "dev_alice_s14",
+            alice_pass,
+        )
+        .await;
+
+    let ws_id = format!("ws_{}", Uuid::new_v4());
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Watermark_EditorIo_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    // Install mandatory watermark ABAC policy rule (`watermark_required: true`, `access_mode: editable`).
+    harness.advance_totp_window();
+    let admin_code = harness.generate_totp_code(&admin.totp_secret);
+    let step: Value = harness
+        .http
+        .post(harness.url("/v1/auth/totp/verify"))
+        .bearer_auth(&admin.access_token)
+        .json(&json!({ "code": admin_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let step_up = step["step_up_token"].as_str().unwrap();
+    let rule_resp = harness
+        .http
+        .post(harness.url(&format!("/v1/policies/{ws_id}/rules")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 100,
+            "condition": { "type": "always" },
+            "capabilities": {
+                "access_mode": "editable",
+                "watermark_required": true,
+                "watermark_label": "EDITOR-IO-STRICT",
+                "max_session_ttl_secs": 120
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rule_resp.status(), StatusCode::CREATED);
+
+    let (res_a, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "DocA.txt",
+            "/Team/DocA.txt",
+            b"Doc A verified editable content.",
+        )
+        .await;
+    let (res_b, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "DocB.txt",
+            "/Team/DocB.txt",
+            b"Doc B blocked when /v1/auth/me returns 503.",
+        )
+        .await;
+
+    let fail_auth_me = Arc::new(AtomicBool::new(false));
+    let rotate_counter = Arc::new(AtomicUsize::new(0));
+    let (proxy_url, _proxy_handle) = spawn_fault_proxy(
+        harness.server_url.clone(),
+        "/v1/auth/me".to_owned(),
+        AxumStatusCode::SERVICE_UNAVAILABLE,
+        Arc::clone(&fail_auth_me),
+        Arc::clone(&rotate_counter),
+    )
+    .await;
+
+    let state = harness.desktop_state_with_server_url(&alice_cfg, &proxy_url);
+    let sess = harness
+        .login_desktop(
+            &state,
+            "alice-s14@veil.test",
+            "AliceS14Pass!2026",
+            &alice_totp,
+        )
+        .await;
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&state);
+    let io = Arc::new(EditorIoService::new());
+    let _io_hook = io.attach_to_desktop_state(&state);
+
+    // 1. Healthy /v1/auth/me: open_editable_document succeeds and returns server-verified watermark_spec!
+    let opened_a = io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: res_a,
+                device_id: Some("dev_alice_s14".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap();
+    let wm_a = opened_a
+        .watermark_spec
+        .as_ref()
+        .expect("open_editable_document must return server-verified watermark_spec");
+    assert!(wm_a.watermark_required);
+    assert!(wm_a.server_verified);
+    assert_eq!(
+        wm_a.document_session_id,
+        opened_a.document.document_session_id
+    );
+    assert_eq!(state.open_document_session_count(), 1);
+    assert_eq!(editor.active_session_count(), 1);
+    assert_eq!(io.active_channel_count(), 1);
+
+    // 2. Outage on GET /v1/auth/me (503) + cleared watermark cache: opening Doc B MUST fail closed
+    //    BEFORE streaming plaintext, leave ZERO orphaned Doc B sessions/channels, and preserve Doc A!
+    state.watermark_state().purge();
+    fail_auth_me.store(true, Ordering::SeqCst);
+    let err_b = io
+        .open_editable_document(
+            &state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id,
+                resource_id: res_b,
+                device_id: Some("dev_alice_s14".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                expected_session_id: Some(sess),
+                close_previous_editor_sessions: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_b, DesktopError::Server { status: 503, .. }),
+        "expected HTTP 503 fail-closed when mandatory watermark verification fails, got: {err_b:?}"
+    );
+    assert_eq!(
+        state.open_document_session_count(),
+        1,
+        "failed Doc B open must not leak an orphaned document session and must preserve Doc A"
+    );
+    assert_eq!(editor.active_session_count(), 1);
+    assert_eq!(io.active_channel_count(), 1);
+
+    // 3. Re-enable /v1/auth/me, re-verify Doc A watermark, apply edit, then latch fail-closed
+    //    via `report_watermark_fail_closed_inner`: BOTH `snapshot_plaintext_bytes` AND
+    //    `save_document` MUST fail closed with `SecurityPolicyViolation` without mutating storage!
+    fail_auth_me.store(false, Ordering::SeqCst);
+    let _ = state
+        .watermark_state()
+        .build_document_watermark_spec(
+            &state,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: opened_a.document.document_session_id,
+                force_refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+    let edited_a = editor
+        .apply_edit(
+            &state,
+            EditorApplyEditRequest {
+                document_session_id: opened_a.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Tampered edit attempt.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(edited_a.revision, 2);
+
+    report_watermark_fail_closed_inner(
+        &state,
+        &state.watermark_state(),
+        &ReportWatermarkFailClosedRequest {
+            document_session_id: opened_a.document.document_session_id,
+            reason: "runtime_overlay_tamper".to_owned(),
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(
+        editor.snapshot_plaintext_bytes(&state, opened_a.document.document_session_id),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    let save_err = io
+        .save_document(
+            &state,
+            &editor,
+            EditorSaveDocumentRequest {
+                document_session_id: opened_a.document.document_session_id,
+                expected_session_id: Some(sess),
+                device_id: Some("dev_alice_s14".to_owned()),
+                passphrase: SecretText::new(alice_pass),
+                rotate_key: false,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(save_err, DesktopError::SecurityPolicyViolation(_)),
+        "save_document MUST fail closed after watermark fail-closed latch, got: {save_err:?}"
+    );
+}
+
+// Proxy that can hold GET /v1/auth/me on a Notify barrier and then either return 503
+// or strip `server_time_utc` from the 200 JSON body to test both mid-flight fail_closed races.
+#[derive(Clone)]
+struct AuthMeRaceProxy {
+    upstream: String,
+    client: Client,
+    mode: Arc<AtomicUsize>, // 0 = passthrough, 1 = hold+503, 2 = hold+strip server_time_utc
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+async fn handle_auth_me_race(
+    AxumState(proxy): AxumState<AuthMeRaceProxy>,
+    req: Request,
+) -> Response {
+    let method = req.method().clone();
+    let pq = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), ToString::to_string);
+    let headers = req.headers().clone();
+    let body_bytes = axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024)
+        .await
+        .unwrap();
+    let mode = if pq == "/v1/auth/me" {
+        proxy.mode.load(Ordering::SeqCst)
+    } else {
+        0
+    };
+    if mode == 1 {
+        proxy.entered.notify_one();
+        proxy.release.notified().await;
+        return (AxumStatusCode::SERVICE_UNAVAILABLE, "injected 503").into_response();
+    }
+    if mode == 2 {
+        proxy.entered.notify_one();
+        proxy.release.notified().await;
+    }
+    let target = format!("{}{}", proxy.upstream, pq);
+    let mut out = proxy.client.request(method, target).body(body_bytes);
+    for (name, val) in &headers {
+        if name != axum::http::header::HOST {
+            out = out.header(name, val);
+        }
+    }
+    let resp = out.send().await.unwrap();
+    let status = resp.status();
+    let mut resp_bytes = resp.bytes().await.unwrap().to_vec();
+    if mode == 2
+        && status.is_success()
+        && let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes)
+        && let Some(obj) = parsed.as_object_mut()
+    {
+        obj.remove("server_time_utc");
+        resp_bytes = serde_json::to_vec(&parsed).unwrap();
+    }
+    let mut builder = Response::builder().status(status);
+    builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+    builder.body(Body::from(resp_bytes)).unwrap()
+}
+
+#[tokio::test]
+async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fallback_race() {
+    // Spawn a server whose access_token_ttl_secs (600) is shorter than capability_claim_ttl_secs (900)
+    // so we can test the exact `state.now() == access_expires_at` boundary while the claim is still valid.
+    let clock = Arc::new(TestClock::new(Utc::now()));
+    let identity_store = Arc::new(InMemoryIdentityStore::new());
+    let policy_store = Arc::new(InMemoryPolicyStore::new());
+    let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+
+    let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x5a; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+    config.access_token_ttl_secs = 600;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 900;
+
+    let app_state = AppState::with_stores(
+        Arc::new(config),
+        identity_store,
+        policy_store,
+        key_vault,
+        audit_store,
+        Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+    )
+    .unwrap();
+    let router = build_router(app_state);
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let harness = EditorIoHarness {
+        server_url: server_url.clone(),
+        clock: clock.clone(),
+        http: Client::builder().no_proxy().build().unwrap(),
+        sync_root: TempDir::new().unwrap(),
+        work_dir: TempDir::new().unwrap(),
+        _server_handle: server_handle,
+    };
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_s15");
+    let alice_pass = "AliceS15Keystore!2026";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s15@veil.test",
+            "AliceS15Pass!2026",
+            "dev_alice_s15",
+            alice_pass,
+        )
+        .await;
+
+    let ws_id = format!("ws_{}", Uuid::new_v4());
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Watermark_Boundary_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    let (res_opt, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "Optional.txt",
+            "/Team/Optional.txt",
+            b"Optional watermark content.",
+        )
+        .await;
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let proxy_state = AuthMeRaceProxy {
+        upstream: harness.server_url.clone(),
+        client: Client::builder().no_proxy().build().unwrap(),
+        mode: Arc::clone(&mode),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+    let proxy_router = Router::new()
+        .fallback(any(handle_auth_me_race))
+        .with_state(proxy_state);
+    let proxy_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let _proxy_handle = tokio::spawn(async move {
+        axum::serve(proxy_listener, proxy_router).await.unwrap();
+    });
+
+    // Part A: Mid-flight fail_closed latch during 503 offline fallback AND missing server_time_utc fallback.
+    let state_opt = Arc::new(harness.desktop_state_with_server_url(&alice_cfg, &proxy_url));
+    let _sess_opt = harness
+        .login_desktop(
+            &state_opt,
+            "alice-s15@veil.test",
+            "AliceS15Pass!2026",
+            &alice_totp,
+        )
+        .await;
+    let doc_503 = state_opt
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_opt.clone(),
+            device_id: Some("dev_alice_s15".to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    assert!(!doc_503.watermark_required);
+
+    mode.store(1, Ordering::SeqCst);
+    let st_clone = Arc::clone(&state_opt);
+    let wm_task_503 = tokio::spawn(async move {
+        st_clone
+            .watermark_state()
+            .build_document_watermark_spec(
+                &st_clone,
+                GetDocumentWatermarkSpecRequest {
+                    document_session_id: doc_503.document_session_id,
+                    force_refresh: true,
+                },
+            )
+            .await
+    });
+    entered.notified().await;
+    report_watermark_fail_closed_inner(
+        &state_opt,
+        &state_opt.watermark_state(),
+        &ReportWatermarkFailClosedRequest {
+            document_session_id: doc_503.document_session_id,
+            reason: "midflight_503_tamper".to_owned(),
+        },
+    )
+    .unwrap();
+    release.notify_one();
+    let res_503 = wm_task_503.await.unwrap();
+    assert!(
+        matches!(res_503, Err(DesktopError::SecurityPolicyViolation(_))),
+        "mid-flight fail_closed MUST block 503 offline fallback, got: {res_503:?}"
+    );
+
+    // Now test missing `server_time_utc` fallback with mid-flight fail_closed latch.
+    let doc_no_ts = state_opt
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_opt.clone(),
+            device_id: Some("dev_alice_s15".to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    mode.store(2, Ordering::SeqCst);
+    let st_clone2 = Arc::clone(&state_opt);
+    let wm_task_no_ts = tokio::spawn(async move {
+        st_clone2
+            .watermark_state()
+            .build_document_watermark_spec(
+                &st_clone2,
+                GetDocumentWatermarkSpecRequest {
+                    document_session_id: doc_no_ts.document_session_id,
+                    force_refresh: true,
+                },
+            )
+            .await
+    });
+    entered.notified().await;
+    report_watermark_fail_closed_inner(
+        &state_opt,
+        &state_opt.watermark_state(),
+        &ReportWatermarkFailClosedRequest {
+            document_session_id: doc_no_ts.document_session_id,
+            reason: "midflight_missing_ts_tamper".to_owned(),
+        },
+    )
+    .unwrap();
+    release.notify_one();
+    let res_no_ts = wm_task_no_ts.await.unwrap();
+    assert!(
+        matches!(res_no_ts, Err(DesktopError::SecurityPolicyViolation(_))),
+        "mid-flight fail_closed MUST block missing-server_time_utc fallback, got: {res_no_ts:?}"
+    );
+
+    // Part B: Exact `state.now() == access_expires_at` boundary on mandatory watermark cache & gate!
+    mode.store(0, Ordering::SeqCst);
+    harness.advance_totp_window();
+    let admin_code = harness.generate_totp_code(&admin.totp_secret);
+    let step: Value = harness
+        .http
+        .post(harness.url("/v1/auth/totp/verify"))
+        .bearer_auth(&admin.access_token)
+        .json(&json!({ "code": admin_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let step_up = step["step_up_token"].as_str().unwrap();
+    let rule_resp = harness
+        .http
+        .post(harness.url(&format!("/v1/policies/{ws_id}/rules")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 100,
+            "condition": { "type": "always" },
+            "capabilities": {
+                "access_mode": "editable",
+                "watermark_required": true,
+                "watermark_label": "EXACT-EXPIRY-CHECK",
+                "max_session_ttl_secs": 900
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rule_resp.status(), StatusCode::CREATED);
+
+    let state_req = harness.desktop_state_with_server_url(&alice_cfg, &proxy_url);
+    harness.advance_totp_window();
+    let single_step_totp = harness.generate_totp_code(&alice_totp);
+    let sess_dto = state_req
+        .login(LoginRequest {
+            email: "alice-s15@veil.test".to_owned(),
+            password: SecretText::new("AliceS15Pass!2026"),
+            totp_code: Some(SecretText::new(single_step_totp)),
+        })
+        .await
+        .unwrap();
+    let sess_req = sess_dto.session_id.unwrap();
+    let doc_req = state_req
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_opt,
+            device_id: Some("dev_alice_s15".to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    assert!(doc_req.watermark_required);
+
+    let wm_spec = state_req
+        .watermark_state()
+        .build_document_watermark_spec(
+            &state_req,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_req.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(wm_spec.server_verified);
+
+    // At `access_expires_at - 1s`, cached watermark verification still succeeds.
+    harness.clock.advance_secs(599);
+    state_req
+        .watermark_state()
+        .ensure_document_watermark_verified(
+            &state_req,
+            doc_req.document_session_id,
+            Some(sess_req),
+            false,
+        )
+        .unwrap();
+
+    // Advance 1s to EXACT `state.now() == access_expires_at` while strictly before `claim_expires_at`!
+    harness.clock.advance_secs(1);
+    assert!(
+        harness.clock.now() < doc_req.claim_expires_at,
+        "claim must still be valid while access token is at exact expiration boundary"
+    );
+
+    // `ensure_document_watermark_verified` MUST reject immediately at exact `now >= session_expires_at`!
+    let ensure_err = state_req
+        .watermark_state()
+        .ensure_document_watermark_verified(
+            &state_req,
+            doc_req.document_session_id,
+            Some(sess_req),
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(ensure_err, DesktopError::SecurityPolicyViolation(_)),
+        "ensure_document_watermark_verified must fail closed at exact access_expires_at, got: {ensure_err:?}"
+    );
+
+    // `build_document_watermark_spec(force_refresh: false)` MUST evict cache & fail closed (never cache hit!).
+    let build_err = state_req
+        .watermark_state()
+        .build_document_watermark_spec(
+            &state_req,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_req.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            build_err,
+            DesktopError::Server {
+                status: 401 | 403,
+                ..
+            } | DesktopError::SessionLocked(_)
+                | DesktopError::NotAuthenticated(_)
+                | DesktopError::SecurityPolicyViolation(_)
+        ),
+        "cached watermark spec must NOT return Ok at exact access_expires_at, got: {build_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
+    // Production TTL ordering: capability_claim_ttl_secs (300) < access_token_ttl_secs (900).
+    // Advancing TestClock to exact `state.now() == claim_expires_at` (while Instant elapsed is ~ms)
+    // MUST fail closed on BOTH `build_document_watermark_spec(force_refresh: false)` AND
+    // `ensure_document_watermark_verified` without returning a cached `Ok(server_verified: true)`.
+    let clock = Arc::new(TestClock::new(Utc::now()));
+    let identity_store = Arc::new(InMemoryIdentityStore::new());
+    let policy_store = Arc::new(InMemoryPolicyStore::new());
+    let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+
+    let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x6b; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+    config.access_token_ttl_secs = 900;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 300;
+
+    let app_state = AppState::with_stores(
+        Arc::new(config),
+        identity_store,
+        policy_store,
+        key_vault,
+        audit_store,
+        Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+    )
+    .unwrap();
+    let router = build_router(app_state);
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let harness = EditorIoHarness {
+        server_url,
+        clock: clock.clone(),
+        http: Client::builder().no_proxy().build().unwrap(),
+        sync_root: TempDir::new().unwrap(),
+        work_dir: TempDir::new().unwrap(),
+        _server_handle: server_handle,
+    };
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_s16");
+    let alice_pass = "AliceS16Keystore!2026";
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-s16@veil.test",
+            "AliceS16Pass!2026",
+            "dev_alice_s16",
+            alice_pass,
+        )
+        .await;
+
+    let ws_id = format!("ws_{}", Uuid::new_v4());
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Claim_Expiry_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+
+    let (res_id, _) = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "ClaimBound.txt",
+            "/Team/ClaimBound.txt",
+            b"Exact claim_expires_at boundary content.",
+        )
+        .await;
+
+    harness.advance_totp_window();
+    let admin_code = harness.generate_totp_code(&admin.totp_secret);
+    let step: Value = harness
+        .http
+        .post(harness.url("/v1/auth/totp/verify"))
+        .bearer_auth(&admin.access_token)
+        .json(&json!({ "code": admin_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let step_up = step["step_up_token"].as_str().unwrap();
+    let rule_resp = harness
+        .http
+        .post(harness.url(&format!("/v1/policies/{ws_id}/rules")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 100,
+            "condition": { "type": "always" },
+            "capabilities": {
+                "access_mode": "editable",
+                "watermark_required": true,
+                "watermark_label": "CLAIM-BOUNDARY",
+                "max_session_ttl_secs": 300
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rule_resp.status(), StatusCode::CREATED);
+
+    let state = harness.desktop_state(&alice_cfg);
+    harness.advance_totp_window();
+    let login_totp = harness.generate_totp_code(&alice_totp);
+    let sess_dto = state
+        .login(LoginRequest {
+            email: "alice-s16@veil.test".to_owned(),
+            password: SecretText::new("AliceS16Pass!2026"),
+            totp_code: Some(SecretText::new(login_totp)),
+        })
+        .await
+        .unwrap();
+    let sess_id = sess_dto.session_id.unwrap();
+    let access_expires_at = sess_dto.access_expires_at.unwrap();
+
+    let doc_a = state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_id.clone(),
+            device_id: Some("dev_alice_s16".to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    let doc_b = state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_id,
+            device_id: Some("dev_alice_s16".to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    assert!(doc_a.watermark_required && doc_b.watermark_required);
+    assert_eq!(doc_a.claim_expires_at, doc_b.claim_expires_at);
+    assert!(
+        doc_a.claim_expires_at < access_expires_at,
+        "test requires claim_expires_at ({}) < access_expires_at ({})",
+        doc_a.claim_expires_at,
+        access_expires_at
+    );
+
+    for doc_id in [doc_a.document_session_id, doc_b.document_session_id] {
+        let wm_spec = state
+            .watermark_state()
+            .build_document_watermark_spec(
+                &state,
+                GetDocumentWatermarkSpecRequest {
+                    document_session_id: doc_id,
+                    force_refresh: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(wm_spec.server_verified);
+    }
+
+    // At `claim_expires_at - 1s`, both cached spec and gate still succeed.
+    let secs_to_before_expiry = (doc_a.claim_expires_at - harness.clock.now()).num_seconds() - 1;
+    assert!(secs_to_before_expiry > 0);
+    harness.clock.advance_secs(secs_to_before_expiry);
+    for doc_id in [doc_a.document_session_id, doc_b.document_session_id] {
+        state
+            .watermark_state()
+            .ensure_document_watermark_verified(&state, doc_id, Some(sess_id), false)
+            .unwrap();
+        let still_valid_spec = state
+            .watermark_state()
+            .build_document_watermark_spec(
+                &state,
+                GetDocumentWatermarkSpecRequest {
+                    document_session_id: doc_id,
+                    force_refresh: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(still_valid_spec.server_verified);
+    }
+
+    // Advance 1s to EXACT `state.now() == claim_expires_at` while access token is still valid!
+    harness.clock.advance_secs(1);
+    assert_eq!(harness.clock.now(), doc_a.claim_expires_at);
+    assert!(harness.clock.now() < access_expires_at);
+
+    // Order A (`doc_a`): `ensure_document_watermark_verified` FIRST, then `build_document_watermark_spec(force_refresh: false)`.
+    let ensure_a_err = state
+        .watermark_state()
+        .ensure_document_watermark_verified(&state, doc_a.document_session_id, Some(sess_id), false)
+        .unwrap_err();
+    assert!(
+        matches!(ensure_a_err, DesktopError::CapabilityDenied(_)),
+        "ensure_document_watermark_verified must fail closed with CapabilityDenied at exact claim_expires_at, got: {ensure_a_err:?}"
+    );
+    let build_a_err = state
+        .watermark_state()
+        .build_document_watermark_spec(
+            &state,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_a.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(build_a_err, DesktopError::CapabilityDenied(_)),
+        "build_document_watermark_spec(force_refresh: false) must fail closed with CapabilityDenied at exact claim_expires_at, got: {build_a_err:?}"
+    );
+
+    // Order B (`doc_b`): `build_document_watermark_spec(force_refresh: false)` FIRST while cache
+    // and verified_documents entry are still hot — MUST evict & fail closed (never cache hit!),
+    // leaving subsequent `ensure_document_watermark_verified` also failing closed.
+    let build_b_err = state
+        .watermark_state()
+        .build_document_watermark_spec(
+            &state,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_b.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(build_b_err, DesktopError::CapabilityDenied(_)),
+        "cached build_document_watermark_spec(force_refresh: false) must fail closed with CapabilityDenied at exact claim_expires_at, got: {build_b_err:?}"
+    );
+    let ensure_b_err = state
+        .watermark_state()
+        .ensure_document_watermark_verified(&state, doc_b.document_session_id, Some(sess_id), false)
+        .unwrap_err();
+    assert!(
+        matches!(
+            ensure_b_err,
+            DesktopError::CapabilityDenied(_) | DesktopError::SecurityPolicyViolation(_)
+        ),
+        "post-eviction ensure_document_watermark_verified must fail closed at exact claim_expires_at, got: {ensure_b_err:?}"
     );
 }

@@ -144,13 +144,20 @@ pub fn classify_virtual_file(
 }
 
 fn extract_lowercase_extension(virtual_path: &str) -> Option<String> {
+    if virtual_path.chars().any(char::is_control) {
+        return None;
+    }
     let (_, leaf) = split_virtual_path(virtual_path);
-    let trimmed = leaf.trim();
-    if trimmed.chars().any(char::is_control) {
+    let trimmed = leaf.rsplit(['/', '\\']).next().unwrap_or(&leaf).trim();
+    if trimmed.is_empty() {
         return None;
     }
     let (stem, ext) = trimmed.rsplit_once('.')?;
-    if stem.is_empty() || stem.trim_matches('.').is_empty() || ext.is_empty() {
+    if stem
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .is_empty()
+        || ext.is_empty()
+    {
         return None;
     }
     Some(ext.to_ascii_lowercase())
@@ -1486,10 +1493,17 @@ impl WorkspaceSyncManager {
                 }
                 maybe_item = stream.next_event() => {
                     let Some(item) = maybe_item else {
-                        let mut guard = lock_unpoisoned(&self.inner);
-                        if guard.generation == my_generation {
-                            guard.watcher_task = None;
-                            guard.cancel_tx = None;
+                        if !app_state.is_authenticated_session_active(expected_session_id) {
+                            self.stop_if_generation(my_generation);
+                            break;
+                        }
+                        if let Some(dto) = self.record_watcher_eof(
+                            my_generation,
+                            expected_session_id,
+                            &workspace_id,
+                        ) && app_state.is_authenticated_session_active(expected_session_id)
+                        {
+                            sink.emit_sync_event(dto);
                         }
                         break;
                     };
@@ -1582,6 +1596,36 @@ impl WorkspaceSyncManager {
             guard.cancel_tx = None;
         }
         Some((dto, should_break))
+    }
+
+    fn record_watcher_eof(
+        &self,
+        my_generation: u64,
+        expected_session_id: Uuid,
+        workspace_id: &str,
+    ) -> Option<WorkspaceSyncEventDto> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if guard.generation != my_generation || guard.active_session_id != Some(expected_session_id)
+        {
+            return None;
+        }
+        let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+        let seq = guard.last_sequence.saturating_add(1);
+        let dto = WorkspaceSyncEventDto {
+            workspace_id: workspace_id.to_owned(),
+            blob_id: None,
+            state: guard.state,
+            watching: false,
+            error_message: guard.error_message.clone(),
+            version: None,
+            conflict: None,
+            sequence: seq,
+            timestamp_ms: now_ms,
+        };
+        guard.apply_event(&dto);
+        guard.watcher_task = None;
+        guard.cancel_tx = None;
+        Some(dto)
     }
 
     fn claim_generation_for_session(

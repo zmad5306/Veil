@@ -2250,6 +2250,42 @@ async fn terminal_sync_stream_error_clears_watching_and_degraded_offline_persist
 
     let manager_offline = sync_manager.snapshot_for_session(session_id);
     assert_eq!(manager_offline, offline_tree.sync_snapshot);
+
+    // Part C (Low #11b): Clean SyncEventStream `None` EOF MUST emit `watching: false`
+    // and transition `WorkspaceSyncManager` out of active watching state cleanly.
+    let (eof_tx, eof_rx) = tokio::sync::mpsc::unbounded_channel();
+    controlled.set_next_watch(WatchBehavior::CustomStream(eof_rx));
+    let eof_tree = sync_manager
+        .browse_workspace_tree(
+            &desktop,
+            BrowseWorkspaceRequest {
+                workspace_id: ws_id.clone(),
+                device_id: None,
+                passphrase: SecretText::new(passphrase),
+            },
+            Arc::clone(&sink_dyn),
+        )
+        .await
+        .unwrap();
+    assert!(eof_tree.sync_snapshot.watching);
+    assert!(sync_manager.is_watching());
+
+    drop(eof_tx);
+    let eof_evt = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(eof_evt.workspace_id, ws_id);
+    assert!(!eof_evt.watching);
+    assert_eq!(eof_evt.state, SyncStatusKind::Synced);
+    assert!(eof_evt.error_message.is_none());
+    assert!(eof_evt.sequence >= 1);
+
+    assert!(!sync_manager.is_watching());
+    let snap_after_eof = sync_manager.snapshot_for_session(session_id);
+    assert!(!snap_after_eof.watching);
+    assert_eq!(snap_after_eof.state, SyncStatusKind::Synced);
+    assert!(snap_after_eof.error_message.is_none());
 }
 
 #[tokio::test]
