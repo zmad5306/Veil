@@ -43,22 +43,89 @@ from typing import Optional
 audited_files = set(sys.argv[1:])
 
 UNSAFE_TOKEN_RE = re.compile(r"\bunsafe\b")
-UNSAFE_ATTR_RE = re.compile(r"\b(?:allow|expect|warn)\s*\([^)]*\bunsafe_code\b", re.DOTALL)
+UNSAFE_ATTR_RE = re.compile(
+    r"\b(?:r#)?(?:allow|expect|warn)\s*\([^)]*\b(?:r#)?unsafe_code\b", re.DOTALL
+)
 HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 SIMPLE_CHAR_ESCAPES = frozenset(("n", "r", "t", "\\", "0", "'", '"'))
+# Rust's immutable non-ASCII Pattern_White_Space codepoints (rustc_lexer::is_whitespace).
+NON_ASCII_WHITESPACE = frozenset(("\u0085", "\u200e", "\u200f", "\u2028", "\u2029"))
+ASCII_WHITESPACE = frozenset((" ", "\t", "\n", "\r", "\x0b", "\x0c"))
+RUST_WHITESPACE = ASCII_WHITESPACE | NON_ASCII_WHITESPACE
 CRATES_DIR = "./crates"
 
 
 def is_ident_start(ch: str) -> bool:
     if ch.isascii():
         return ch == "_" or ch.isalpha()
-    return ch.isidentifier()
+    # Outside comments/literals, all Rust punctuation, delimiters, operators, and
+    # string/char prefixes are strictly ASCII; treating every non-ASCII, non-whitespace
+    # codepoint as identifier-capable is immune to Python-vs-rustc Unicode version skew.
+    return ch not in NON_ASCII_WHITESPACE
 
 
 def is_ident_continue(ch: str) -> bool:
     if ch.isascii():
         return ch == "_" or ch.isalnum()
-    return ("a" + ch).isidentifier()
+    return ch not in NON_ASCII_WHITESPACE
+
+
+def find_shebang_end(src: str, start: int) -> Optional[int]:
+    """Match rustc_lexer::strip_shebang: if src[start:] begins with `#!` that is NOT
+    followed (after trivial whitespace/non-doc comments) by `[`, return the index of
+    the first `\\n` (or len(src) if EOF); otherwise return None."""
+    n = len(src)
+    if not src.startswith("#!", start):
+        return None
+
+    j = start + 2
+    while j < n:
+        ch = src[j]
+        if ch in RUST_WHITESPACE:
+            j += 1
+            continue
+        # Non-doc line comment: // not followed by ! and not /// followed by non-/
+        if ch == "/" and j + 1 < n and src[j + 1] == "/":
+            if j + 2 < n and src[j + 2] == "!":
+                break
+            if j + 2 < n and src[j + 2] == "/" and (j + 3 >= n or src[j + 3] != "/"):
+                break
+            j += 2
+            while j < n and src[j] != "\n":
+                j += 1
+            continue
+        # Non-doc terminated nested block comment: /* not /*! and not /** (unless /**/ or /***)
+        if ch == "/" and j + 1 < n and src[j + 1] == "*":
+            if j + 2 < n and src[j + 2] == "!":
+                break
+            if (
+                j + 2 < n
+                and src[j + 2] == "*"
+                and j + 3 < n
+                and src[j + 3] not in ("*", "/")
+            ):
+                break
+            depth = 1
+            j += 2
+            while j < n and depth > 0:
+                if src[j] == "/" and j + 1 < n and src[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif src[j] == "*" and j + 1 < n and src[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth > 0:
+                break
+            continue
+        break
+
+    if j < n and src[j] == "[":
+        return None
+
+    nl = src.find("\n", start + 2)
+    return n if nl == -1 else nl
 
 
 def consume_literal_suffix(src: str, idx: int) -> int:
@@ -119,6 +186,17 @@ def strip_rust_comments_and_literals(src: str) -> str:
     out = []
     n = len(src)
     i = 0
+
+    # Strip optional leading UTF-8 BOM (\ufeff) just like rustc.
+    if src.startswith("\ufeff"):
+        out.append(" ")
+        i = 1
+
+    # Strip optional Rust shebang line (#!...) without breaking #![...] inner attributes.
+    shebang_end = find_shebang_end(src, i)
+    if shebang_end is not None:
+        out.append(" ")
+        i = shebang_end
 
     while i < n:
         ch = src[i]
@@ -267,7 +345,14 @@ def strip_rust_comments_and_literals(src: str) -> str:
             i = end_idx
             continue
 
-        # 10. Plain identifier (consumed atomically so `foor"..."` never mislexes `r"..."`)
+        # 10. Non-ASCII Rust Pattern_White_Space (normalized to ASCII space while
+        #     preserving \n line counts so regex \s matches uniformly)
+        if ch in NON_ASCII_WHITESPACE:
+            out.append(" ")
+            i += 1
+            continue
+
+        # 11. Plain identifier (consumed atomically so `foor"..."` never mislexes `r"..."`)
         if is_ident_start(ch):
             end_idx = i + 1
             while end_idx < n and is_ident_continue(src[end_idx]):
@@ -276,7 +361,7 @@ def strip_rust_comments_and_literals(src: str) -> str:
             i = end_idx
             continue
 
-        # 11. Any other character (punctuation, whitespace, newlines, etc.)
+        # 12. Any other character (punctuation, whitespace, newlines, etc.)
         out.append(ch)
         i += 1
 
@@ -285,7 +370,7 @@ def strip_rust_comments_and_literals(src: str) -> str:
 
 def find_violations(src: str) -> list[tuple[int, str]]:
     cleaned = strip_rust_comments_and_literals(src)
-    orig_lines = src.splitlines()
+    orig_lines = [line.rstrip("\r") for line in src.split("\n")]
     hits: dict[int, str] = {}
 
     for pattern in (UNSAFE_TOKEN_RE, UNSAFE_ATTR_RE):
@@ -331,7 +416,7 @@ for root, dirs, files in os.walk(CRATES_DIR, onerror=on_walk_error):
             continue
 
         try:
-            with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
+            with open(full_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
                 content = fh.read()
         except OSError as err:
             print(
