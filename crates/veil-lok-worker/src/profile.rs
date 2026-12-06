@@ -601,7 +601,12 @@ pub fn wipe_and_remove_ephemeral_dir(dir: &Path) -> LokResult<()> {
 
                 let ft = entry_meta.file_type();
                 if ft.is_symlink() {
-                    if let Err(err) = fs::remove_file(&entry_path)
+                    #[cfg(windows)]
+                    let unlink_res =
+                        fs::remove_file(&entry_path).or_else(|_| fs::remove_dir(&entry_path));
+                    #[cfg(not(windows))]
+                    let unlink_res = fs::remove_file(&entry_path);
+                    if let Err(err) = unlink_res
                         && err.kind() != std::io::ErrorKind::NotFound
                     {
                         record_err(LokError::Io(err));

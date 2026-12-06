@@ -959,6 +959,57 @@ impl EditorIoService {
         lock_unpoisoned(&self.channels).len()
     }
 
+    /// Returns the document session IDs of all currently active in-memory I/O channels.
+    #[must_use]
+    pub(crate) fn active_channel_ids(&self) -> Vec<Uuid> {
+        lock_unpoisoned(&self.channels).keys().copied().collect()
+    }
+
+    /// Registers an externally managed `MemoryPipeChannel` session (such as a sandboxed
+    /// `veil-lok-worker` IPC session) for unified channel telemetry and [`PurgeRegistry`]
+    /// teardown tracking.
+    pub(crate) fn register_external_channel(
+        self: &Arc<Self>,
+        doc_id: Uuid,
+        owner_session_id: Uuid,
+        doc_registry: &PurgeRegistry,
+        bytes_streamed_in: u64,
+    ) -> Result<Uuid, DesktopError> {
+        let channel_registry = PurgeRegistry::new();
+        let auth_token = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
+        let auth_token_handle = channel_registry.register_secret(auth_token);
+        let channel_id = Uuid::new_v4();
+        let pipe_closed = Arc::new(AtomicBool::new(false));
+        let hook_closed = Arc::clone(&pipe_closed);
+        channel_registry.register_hook(move |_reason| {
+            hook_closed.store(true, Ordering::SeqCst);
+        });
+        let active_channel = ActiveIoChannel {
+            channel_id,
+            owner_session_id,
+            transport_kind: MemoryTransportKind::OsMemoryPipe,
+            channel_registry,
+            auth_token_handle,
+            pipe_pair: Arc::new(Mutex::new(None)),
+            pipe_closed,
+            bytes_streamed_in,
+            bytes_streamed_out: 0,
+        };
+        {
+            let mut guard = lock_unpoisoned(&self.channels);
+            if let Some(prev) = guard.insert(doc_id, active_channel) {
+                let _ = prev.purge_and_close();
+            }
+        }
+        let weak_svc = Arc::downgrade(self);
+        doc_registry.register_hook(move |_reason| {
+            if let Some(svc) = weak_svc.upgrade() {
+                let _ = svc.close_channel(doc_id);
+            }
+        });
+        Ok(channel_id)
+    }
+
     /// Returns non-secret telemetry metrics for an active in-memory I/O channel.
     #[must_use]
     pub fn channel_metrics(&self, document_session_id: Uuid) -> Option<EditorIoChannelMetricsDto> {
@@ -1324,19 +1375,81 @@ impl EditorIoService {
     /// crash-safe DEK + opaque blob rotation via `POST /v1/keys/rotate` with rollback on server
     /// failure), commits atomically via [`StorageBackend::put_blob_atomic`] with optimistic
     /// concurrency, and optionally closes & zeroizes all buffers (`#38`).
-    #[allow(clippy::too_many_lines)]
     pub async fn save_document(
         self: &Arc<Self>,
         state: &DesktopAppState,
         editor: &Arc<EditorRuntimeManager>,
         request: EditorSaveDocumentRequest,
     ) -> Result<EditorSaveDocumentResponseDto, DesktopError> {
+        // Enforce runtime persistence-hardening & OS sandbox posture before handling plaintext.
+        editor.config().validate()?;
+        state.ensure_sandbox_allowed()?;
+
+        let doc_id = request.document_session_id;
+        let expected_session_id = if let Some(expected) = request.expected_session_id {
+            state.verify_authenticated_session_continuity(expected, Some(doc_id))?;
+            expected
+        } else {
+            let active_id = state.current_authenticated_session_id()?;
+            state.verify_authenticated_session_continuity(active_id, Some(doc_id))?;
+            active_id
+        };
+
+        // Enforce `#44` watermark verification and fail-closed latch before reading
+        // modified plaintext from the editor runtime.
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            doc_id,
+            Some(expected_session_id),
+            false,
+        )?;
+
+        // Defense-in-depth format check: reject view-only formats (.pdf, images) fail-closed
+        // before attempting to snapshot an embedded editor buffer.
+        let (_sess_id, summary) = state.document_session_summary(doc_id)?;
+        let _format =
+            EditableDocumentFormat::detect(&summary.original_filename, &summary.mime_hint)?;
+
+        let (raw_editor_bytes, saved_editor_revision, _owner_id) = editor
+            .snapshot_plaintext_bytes_with_revision(state, doc_id, Some(expected_session_id))?;
+        let max_bytes = editor.config().max_document_bytes;
+
+        self.save_plaintext_bytes(
+            state,
+            request,
+            raw_editor_bytes,
+            max_bytes,
+            true,
+            Some((editor, saved_editor_revision)),
+        )
+        .await
+    }
+
+    /// Shared audited save pipeline used by both `editor_io_save_document` (embedded editor
+    /// buffers streamed over `ActiveIoChannel`) and `lok_save_document` (in-memory saved bytes
+    /// streamed from the sandboxed `veil-lok-worker` over `MemoryPipeChannel`).
+    ///
+    /// Preserves 100% of Veil's zero-knowledge save invariants:
+    /// - OS sandbox posture + display-capture protection + session/claim expiry + `Editable` check
+    /// - Mandatory `#44` watermark verification & fail-closed latch check before & across awaits
+    /// - Fresh CSPRNG nonces on every save (`seal_blob_stream`)
+    /// - Atomic `WriteCondition::IfMatch` / `WriteCondition::IfNotExists` commits
+    /// - Crash-safe DEK rotation + rollback on server failure
+    /// - Collaborator envelope pruning ONLY on HTTP `404`; fail-closed save abort on HTTP `403`
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn save_plaintext_bytes(
+        self: &Arc<Self>,
+        state: &DesktopAppState,
+        request: EditorSaveDocumentRequest,
+        raw_plaintext_bytes: Zeroizing<Vec<u8>>,
+        max_bytes: usize,
+        stream_through_local_pipe: bool,
+        editor_sync: Option<(&Arc<EditorRuntimeManager>, u64)>,
+    ) -> Result<EditorSaveDocumentResponseDto, DesktopError> {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedPurgeGuard::new(op_registry.clone());
         let passphrase_handle = op_registry.register_secret(request.passphrase);
 
-        // Enforce runtime persistence-hardening & OS sandbox posture before handling plaintext.
-        editor.config().validate()?;
         state.ensure_sandbox_allowed()?;
 
         let doc_id = request.document_session_id;
@@ -1363,83 +1476,91 @@ impl EditorIoService {
             &save_ctx.summary.mime_hint,
         )?;
 
+        if raw_plaintext_bytes.len() > max_bytes {
+            return Err(DesktopError::InvalidInput(format!(
+                "document plaintext size ({} bytes) exceeds maximum allowed limit ({max_bytes} bytes)",
+                raw_plaintext_bytes.len()
+            )));
+        }
+
         let crypto_ws_id = veil_crypto::WorkspaceId::parse(&save_ctx.summary.workspace_id)?;
         let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
         let resource_id = ResourceId::new(&save_ctx.summary.resource_id)?;
 
-        // Step 1: Capture modified editor buffer strictly in memory and stream it back
-        // (`child -> parent`) across the active OS anonymous `MemoryPipePair` (or a fresh OS
-        // pipe pair if no channel was registered) into a page-isolated `ZeroizingPlaintext`.
-        let (raw_editor_bytes, saved_editor_revision, _owner_id) = editor
-            .snapshot_plaintext_bytes_with_revision(state, doc_id, Some(expected_session_id))?;
-        let max_bytes = editor.config().max_document_bytes;
+        // Step 1: When saving from the in-process embedded editor, stream bytes back
+        // (`child -> parent`) across the active OS anonymous `MemoryPipePair`. For LOK saves,
+        // bytes were already streamed over the sandboxed worker's `MemoryPipeChannel`.
+        let streamed_plaintext = if stream_through_local_pipe {
+            let transfer_token = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
+            let transfer_token_handle = op_registry.register_secret(transfer_token);
+            let borrowed_pipe: Option<MemoryPipePair> = {
+                let channels = lock_unpoisoned(&self.channels);
+                channels
+                    .get(&doc_id)
+                    .filter(|ch| ch.owner_session_id == expected_session_id)
+                    .and_then(|ch| lock_unpoisoned(&ch.pipe_pair).take())
+            };
+            let reused_channel_pipe = borrowed_pipe.is_some();
 
-        let transfer_token = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
-        let transfer_token_handle = op_registry.register_secret(transfer_token);
-        let borrowed_pipe: Option<MemoryPipePair> = {
-            let channels = lock_unpoisoned(&self.channels);
-            channels
-                .get(&doc_id)
-                .filter(|ch| ch.owner_session_id == expected_session_id)
-                .and_then(|ch| lock_unpoisoned(&ch.pipe_pair).take())
-        };
-        let reused_channel_pipe = borrowed_pipe.is_some();
+            let (streamed, returned_pipe) = {
+                let tok_arr = transfer_token_handle.with_lock(|t| {
+                    t.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()
+                        .map(|arr| Zeroizing::new(*arr))
+                })?;
+                let transfer_res = tokio::task::spawn_blocking(move || {
+                    let mut pair = match borrowed_pipe {
+                        Some(existing) => existing,
+                        None => MemoryPipePair::new_os_pair(default_os_memory_pipe_config())?,
+                    };
+                    match transfer_over_memory_pipe_pair(
+                        &mut pair,
+                        false,
+                        &raw_plaintext_bytes,
+                        &tok_arr,
+                        max_bytes,
+                    ) {
+                        Ok(bytes) => Ok((bytes, pair)),
+                        Err(err) => {
+                            pair.parent.close();
+                            pair.child.close();
+                            Err(err)
+                        }
+                    }
+                })
+                .await
+                .map_err(|err| {
+                    DesktopError::Runtime(format!("OS memory pipe save transfer failed: {err}"))
+                })?;
+                transfer_res?
+            };
+            transfer_token_handle.purge_now();
 
-        let (streamed_plaintext, returned_pipe) = {
-            let tok_arr = transfer_token_handle.with_lock(|t| {
-                t.try_as_array::<MEMORY_PIPE_AUTH_TOKEN_LEN>()
-                    .map(|arr| Zeroizing::new(*arr))
-            })?;
-            let transfer_res = tokio::task::spawn_blocking(move || {
-                let mut pair = match borrowed_pipe {
-                    Some(existing) => existing,
-                    None => MemoryPipePair::new_os_pair(default_os_memory_pipe_config())?,
-                };
-                match transfer_over_memory_pipe_pair(
-                    &mut pair,
-                    false,
-                    &raw_editor_bytes,
-                    &tok_arr,
-                    max_bytes,
-                ) {
-                    Ok(bytes) => Ok((bytes, pair)),
-                    Err(err) => {
-                        pair.parent.close();
-                        pair.child.close();
-                        Err(err)
+            // Return the live OS pipe pair to `ActiveIoChannel` only if it came from the channel
+            // and the channel is still open for the same owner session; otherwise close immediately.
+            if reused_channel_pipe {
+                let mut returned_slot = Some(returned_pipe);
+                {
+                    let channels = lock_unpoisoned(&self.channels);
+                    if let Some(ch) = channels.get(&doc_id)
+                        && ch.owner_session_id == expected_session_id
+                        && !ch.pipe_closed.load(Ordering::SeqCst)
+                    {
+                        *lock_unpoisoned(&ch.pipe_pair) = returned_slot.take();
                     }
                 }
-            })
-            .await
-            .map_err(|err| {
-                DesktopError::Runtime(format!("OS memory pipe save transfer failed: {err}"))
-            })?;
-            transfer_res?
-        };
-        transfer_token_handle.purge_now();
-
-        // Return the live OS pipe pair to `ActiveIoChannel` only if it came from the channel
-        // and the channel is still open for the same owner session; otherwise close immediately.
-        if reused_channel_pipe {
-            let mut returned_slot = Some(returned_pipe);
-            {
-                let channels = lock_unpoisoned(&self.channels);
-                if let Some(ch) = channels.get(&doc_id)
-                    && ch.owner_session_id == expected_session_id
-                    && !ch.pipe_closed.load(Ordering::SeqCst)
-                {
-                    *lock_unpoisoned(&ch.pipe_pair) = returned_slot.take();
+                if let Some(mut orphaned) = returned_slot {
+                    orphaned.parent.close();
+                    orphaned.child.close();
                 }
+            } else {
+                let mut ephemeral = returned_pipe;
+                ephemeral.parent.close();
+                ephemeral.child.close();
             }
-            if let Some(mut orphaned) = returned_slot {
-                orphaned.parent.close();
-                orphaned.child.close();
-            }
+            streamed
         } else {
-            let mut ephemeral = returned_pipe;
-            ephemeral.parent.close();
-            ephemeral.child.close();
-        }
+            raw_plaintext_bytes
+        };
 
         let plaintext_len_u64 = u64::try_from(streamed_plaintext.len()).unwrap_or(u64::MAX);
         let plaintext_sha256 = hex::encode(Sha256::digest(&streamed_plaintext));
@@ -1888,7 +2009,9 @@ impl EditorIoService {
                     Ok(rev) => Some(rev),
                     Err(manifest_err) => {
                         if request.close_after_save {
-                            let _ = editor.close_session(doc_id);
+                            if let Some((editor, _)) = editor_sync {
+                                let _ = editor.close_session(doc_id);
+                            }
                             let _ = self.close_channel(doc_id);
                             let _ = state.close_document_session(doc_id);
                         } else if let Ok(next_plaintext) =
@@ -1911,12 +2034,14 @@ impl EditorIoService {
                                     claim_expires_at: retrieved.capability_claim.claims.expires_at,
                                 },
                             );
-                            let _ = editor.mark_session_saved(
-                                doc_id,
-                                expected_session_id,
-                                saved_editor_revision,
-                                updated_modified_at,
-                            );
+                            if let Some((editor, saved_editor_revision)) = editor_sync {
+                                let _ = editor.mark_session_saved(
+                                    doc_id,
+                                    expected_session_id,
+                                    saved_editor_revision,
+                                    updated_modified_at,
+                                );
+                            }
                         }
                         tracing::warn!(
                             workspace_id = %core_ws_id,
@@ -2026,7 +2151,9 @@ impl EditorIoService {
                 doc_id,
                 initial_switch_epoch,
             );
-            if let Ok(ed_close) = editor.close_session(doc_id) {
+            if let Some((editor, _)) = editor_sync
+                && let Ok(ed_close) = editor.close_session(doc_id)
+            {
                 purged_targets = purged_targets.saturating_add(ed_close.purged_targets);
             }
             let (_, ch_purged, _) = self.close_channel(doc_id);
@@ -2055,12 +2182,14 @@ impl EditorIoService {
                 },
             )?;
 
-            let _ = editor.mark_session_saved(
-                doc_id,
-                expected_session_id,
-                saved_editor_revision,
-                updated_modified_at,
-            )?;
+            if let Some((editor, saved_editor_revision)) = editor_sync {
+                let _ = editor.mark_session_saved(
+                    doc_id,
+                    expected_session_id,
+                    saved_editor_revision,
+                    updated_modified_at,
+                )?;
+            }
         }
 
         // Explicitly purge op-scoped secrets before returning (also guaranteed by ScopedPurgeGuard).

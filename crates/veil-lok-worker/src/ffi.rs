@@ -28,14 +28,14 @@ use core::mem::{offset_of, size_of};
 use core::ptr;
 use std::collections::VecDeque;
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use crate::discovery::{MERGED_LIB_STUB_MAX_BYTES, platform_lok_library_names};
+use crate::discovery::validate_libreoffice_program_dir;
 use crate::error::{LokError, LokResult};
 
 // --- Verified LibreOfficeKit Enums (LO 6.0 through 26.2+) ---
@@ -496,7 +496,7 @@ fn all_env_vars_already_set(vars: &[(String, String)]) -> bool {
 
 #[cfg(target_os = "linux")]
 fn verify_linux_single_threaded() -> LokResult<()> {
-    let status = fs::read_to_string("/proc/self/status").map_err(|err| {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|err| {
         LokError::InitializationFailed(format!(
             "cannot verify single-threaded startup via /proc/self/status: {err}"
         ))
@@ -572,27 +572,7 @@ fn load_or_get_lok_library(program_dir: &Path) -> LokResult<&'static LoadedLokLi
 }
 
 fn select_library_candidate(program_dir: &Path) -> LokResult<PathBuf> {
-    let (primary_name, merged_name) = platform_lok_library_names();
-    let primary_path = program_dir.join(primary_name);
-    if let Ok(meta) = fs::metadata(&primary_path)
-        && meta.is_file()
-        && meta.len() > MERGED_LIB_STUB_MAX_BYTES
-    {
-        return Ok(primary_path);
-    }
-
-    let merged_path = program_dir.join(merged_name);
-    if let Ok(meta) = fs::metadata(&merged_path)
-        && meta.is_file()
-        && meta.len() > MERGED_LIB_STUB_MAX_BYTES
-    {
-        return Ok(merged_path);
-    }
-
-    Err(LokError::RuntimeUnavailable(format!(
-        "neither {primary_name} nor {merged_name} (> {MERGED_LIB_STUB_MAX_BYTES}B) found in {}",
-        program_dir.display()
-    )))
+    validate_libreoffice_program_dir(program_dir)
 }
 
 #[cfg(unix)]
@@ -1751,5 +1731,26 @@ mod tests {
         let drained = queue.drain();
         assert_eq!(drained.len(), 1);
         assert!(drained[0].payload.contains(".uno:Bold"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn select_library_candidate_rejects_symlinked_primary_even_with_real_merged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let outside = root.path().join("outside");
+        let mixed_dir = root.path().join("mixed_program");
+        std::fs::create_dir_all(&outside)?;
+        std::fs::create_dir_all(&mixed_dir)?;
+
+        let (primary_name, merged_name) = crate::discovery::platform_lok_library_names();
+        let outside_so = outside.join("evil_sentinel.so");
+        std::fs::write(&outside_so, vec![0x7Fu8; 512])?;
+        std::fs::write(mixed_dir.join(merged_name), vec![0x00u8; 512])?;
+        std::os::unix::fs::symlink(&outside_so, mixed_dir.join(primary_name))?;
+
+        let err = select_library_candidate(&mixed_dir);
+        assert!(matches!(err, Err(LokError::InvalidPath(_))));
+        Ok(())
     }
 }

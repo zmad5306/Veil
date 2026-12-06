@@ -84,43 +84,104 @@ pub fn verified_system_program_paths() -> &'static [&'static str] {
     }
 }
 
-/// Validates that `dir` is an absolute, non-traversal directory without control
-/// characters, and resolves the platform LOK shared library inside it.
+#[cfg(target_os = "macos")]
+fn is_macos_root_compat_symlink(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+fn reject_program_dir_symlinks(dir: &Path) -> LokResult<()> {
+    let mut current = PathBuf::new();
+    for component in dir.components() {
+        current.push(component);
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(LokError::InvalidPath(
+                    "directory path must not contain parent traversal (`..`)".to_owned(),
+                ));
+            }
+            Component::Normal(_) => {
+                let meta = fs::symlink_metadata(&current).map_err(|err| {
+                    LokError::InvalidPath(format!(
+                        "LibreOffice program path component is inaccessible ({}): {err}",
+                        current.display()
+                    ))
+                })?;
+                if meta.file_type().is_symlink() {
+                    #[cfg(target_os = "macos")]
+                    if current != dir && is_macos_root_compat_symlink(&current) {
+                        continue;
+                    }
+                    return Err(LokError::InvalidPath(format!(
+                        "LibreOffice program path must not traverse or point to a symlink: {}",
+                        current.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `dir` is an absolute, non-traversal, non-symlink directory
+/// without control characters or symlinked ancestors, and resolves a real
+/// (non-symlink) platform LOK shared library inside it.
 pub fn validate_libreoffice_program_dir(dir: &Path) -> LokResult<PathBuf> {
     validate_safe_absolute_dir_path(dir)?;
+    reject_program_dir_symlinks(dir)?;
 
-    let metadata = fs::metadata(dir).map_err(|err| {
+    let metadata = fs::symlink_metadata(dir).map_err(|err| {
         LokError::InvalidPath(format!(
             "LibreOffice program directory is inaccessible ({}): {err}",
             dir.display()
         ))
     })?;
-    if !metadata.is_dir() {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(LokError::InvalidPath(format!(
-            "LibreOffice program path is not a directory: {}",
+            "LibreOffice program path must be a real non-symlink directory: {}",
             dir.display()
         )));
     }
 
     let (primary_name, merged_name) = platform_lok_library_names();
     let primary_path = dir.join(primary_name);
-    if let Ok(primary_meta) = fs::metadata(&primary_path)
-        && primary_meta.is_file()
-        && primary_meta.len() > MERGED_LIB_STUB_MAX_BYTES
+    let primary_meta = fs::symlink_metadata(&primary_path).ok();
+    if let Some(ref meta) = primary_meta
+        && meta.file_type().is_symlink()
+    {
+        return Err(LokError::InvalidPath(format!(
+            "LibreOfficeKit shared library must not be a symlink: {}",
+            primary_path.display()
+        )));
+    }
+
+    let merged_path = dir.join(merged_name);
+    let merged_meta = fs::symlink_metadata(&merged_path).ok();
+    if let Some(ref meta) = merged_meta
+        && meta.file_type().is_symlink()
+    {
+        return Err(LokError::InvalidPath(format!(
+            "LibreOfficeKit shared library must not be a symlink: {}",
+            merged_path.display()
+        )));
+    }
+
+    if let Some(meta) = primary_meta
+        && meta.file_type().is_file()
+        && meta.len() > MERGED_LIB_STUB_MAX_BYTES
     {
         return Ok(primary_path);
     }
 
-    let merged_path = dir.join(merged_name);
-    if let Ok(merged_meta) = fs::metadata(&merged_path)
-        && merged_meta.is_file()
-        && merged_meta.len() > MERGED_LIB_STUB_MAX_BYTES
+    if let Some(meta) = merged_meta
+        && meta.file_type().is_file()
+        && meta.len() > MERGED_LIB_STUB_MAX_BYTES
     {
         return Ok(merged_path);
     }
 
     Err(LokError::RuntimeUnavailable(format!(
-        "neither {primary_name} nor {merged_name} found in {}",
+        "neither non-symlink {primary_name} nor {merged_name} found in {}",
         dir.display()
     )))
 }
@@ -287,6 +348,88 @@ mod tests {
             Some(bundled_root.path()),
         );
         assert!(err.is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_program_dir_ancestor_dir_and_shared_library()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let real_root = root.path().join("real_lo");
+        let real_program = real_root.join("program");
+        fs::create_dir_all(&real_program)?;
+
+        let (primary_name, merged_name) = platform_lok_library_names();
+        let real_lib = real_program.join(merged_name);
+        fs::write(&real_lib, vec![0x7Fu8; 512])?;
+
+        // Sanity check: real non-symlink directory + real library succeeds.
+        assert_eq!(validate_libreoffice_program_dir(&real_program)?, real_lib);
+
+        // 1. Symlinked program directory itself must be rejected.
+        let sym_program = root.path().join("sym_program");
+        std::os::unix::fs::symlink(&real_program, &sym_program)?;
+        assert!(matches!(
+            validate_libreoffice_program_dir(&sym_program),
+            Err(LokError::InvalidPath(_))
+        ));
+
+        // 2. Symlinked parent/ancestor directory must be rejected.
+        let sym_parent = root.path().join("sym_parent");
+        std::os::unix::fs::symlink(&real_root, &sym_parent)?;
+        assert!(matches!(
+            validate_libreoffice_program_dir(&sym_parent.join("program")),
+            Err(LokError::InvalidPath(_))
+        ));
+
+        // 3. Real directory containing a symlinked shared library file must be rejected fail-closed.
+        let sym_lib_dir = root.path().join("sym_lib_dir");
+        fs::create_dir_all(&sym_lib_dir)?;
+        std::os::unix::fs::symlink(&real_lib, sym_lib_dir.join(primary_name))?;
+        assert!(matches!(
+            validate_libreoffice_program_dir(&sym_lib_dir),
+            Err(LokError::InvalidPath(_))
+        ));
+
+        // 4. Real directory containing BOTH a real non-symlink `libmergedlo.*` (>100B) AND
+        // a symlinked `libsofficeapp.*` MUST fail closed immediately without falling through!
+        let mixed_dir = root.path().join("mixed_symlink_primary");
+        fs::create_dir_all(&mixed_dir)?;
+        fs::write(mixed_dir.join(merged_name), vec![0x00u8; 512])?;
+        std::os::unix::fs::symlink(&real_lib, mixed_dir.join(primary_name))?;
+        assert!(matches!(
+            validate_libreoffice_program_dir(&mixed_dir),
+            Err(LokError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            discover_libreoffice_program_path_with_env(Some(&mixed_dir), None),
+            Err(LokError::InvalidPath(_))
+        ));
+
+        // 5. Real directory containing a real `libsofficeapp.*` (>100B) AND a symlinked
+        // `libmergedlo.*` MUST also fail closed immediately.
+        let mixed_merged_dir = root.path().join("mixed_symlink_merged");
+        fs::create_dir_all(&mixed_merged_dir)?;
+        fs::write(mixed_merged_dir.join(primary_name), vec![0x7Fu8; 512])?;
+        std::os::unix::fs::symlink(&real_lib, mixed_merged_dir.join(merged_name))?;
+        assert!(matches!(
+            validate_libreoffice_program_dir(&mixed_merged_dir),
+            Err(LokError::InvalidPath(_))
+        ));
+
+        // 6. Env override pointing to symlinked dir must fail closed without falling back.
+        let bundled_root = tempfile::tempdir()?;
+        let bundled_prog = bundled_root.path().join("libreoffice").join("program");
+        fs::create_dir_all(&bundled_prog)?;
+        fs::write(bundled_prog.join(merged_name), vec![0x7Fu8; 512])?;
+        assert!(
+            discover_libreoffice_program_path_with_env(
+                Some(&sym_program),
+                Some(bundled_root.path()),
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

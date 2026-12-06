@@ -1,0 +1,477 @@
+/* Veil WYSIWYG LibreOfficeKit Tiled Canvas Office Editor (Story #97)
+ * Strict CSP compliance: zero inline styles anywhere; all layout & print suppression
+ * live exclusively in this static bundled stylesheet.
+ */
+
+.lok-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.lok-card-hidden,
+.lok-hidden {
+  display: none !important;
+}
+
+.lok-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.6rem;
+}
+
+.lok-card-header-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.lok-card-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.lok-format-pill {
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--accent);
+}
+
+.lok-sandbox-pill {
+  background: rgba(34, 197, 94, 0.16);
+  color: var(--ok);
+}
+
+.lok-watermark-pill {
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+}
+
+.lok-dirty-pill {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--muted);
+}
+
+.lok-dirty-pill-unsaved {
+  background: rgba(245, 158, 11, 0.2);
+  color: var(--warn);
+}
+
+.lok-save-controls-host {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface-alt);
+}
+
+.lok-save-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.lok-passphrase-input {
+  flex: 1 1 220px;
+  min-width: 180px;
+  padding: 0.4rem 0.6rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.lok-save-status {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.lok-fallback-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--warn);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.lok-fallback-text {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.4;
+  flex: 1 1 320px;
+}
+
+.lok-ribbon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface-alt);
+}
+
+.lok-ribbon-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  padding-right: 0.5rem;
+  border-right: 1px solid var(--border);
+}
+
+.lok-ribbon-group:last-child {
+  border-right: none;
+  padding-right: 0;
+}
+
+.lok-ribbon-btn {
+  min-width: 2rem;
+  padding: 0.28rem 0.55rem;
+  font-size: 0.8rem;
+}
+
+.lok-ribbon-btn-active {
+  background: var(--accent);
+  color: #0b1120;
+  border-color: var(--accent-strong);
+  font-weight: 700;
+}
+
+.lok-ribbon-select {
+  padding: 0.28rem 0.45rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
+.lok-ribbon-select-sm {
+  width: 4.1rem;
+}
+
+.lok-color-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.18rem 0.4rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.lok-color-input {
+  width: 1.35rem;
+  height: 1.35rem;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+.lok-zoom-readout,
+.lok-page-indicator {
+  font-size: 0.78rem;
+  color: var(--muted);
+  padding: 0 0.25rem;
+}
+
+.lok-inline-prompt-host {
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.45rem;
+  border: 1px solid var(--accent);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.lok-inline-prompt-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.lok-inline-prompt-label {
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.lok-inline-prompt-hint {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.lok-inline-prompt-input {
+  padding: 0.3rem 0.5rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.84rem;
+}
+
+.lok-inline-prompt-num {
+  width: 4.2rem;
+}
+
+.lok-dlp-alert {
+  padding: 0.45rem 0.75rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--warn);
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--text);
+  font-size: 0.82rem;
+}
+
+/* Two-Layer #44 Watermark Host */
+.lok-stage-frame {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: #0f172a;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lok-stage-content {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 540px;
+}
+
+/* Calc Formula Bar */
+.lok-formula-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.65rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.lok-cell-address-input {
+  width: 5.5rem;
+  padding: 0.3rem 0.45rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.84rem;
+  text-align: center;
+}
+
+.lok-fx-badge {
+  font-weight: 700;
+  color: var(--accent);
+  padding: 0 0.2rem;
+}
+
+.lok-formula-input {
+  flex: 1 1 auto;
+  padding: 0.3rem 0.55rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.lok-workspace-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 480px;
+}
+
+/* Impress Slide Thumbnail Sidebar */
+.lok-slide-rail {
+  width: 196px;
+  flex: 0 0 196px;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  max-height: 640px;
+  overflow-y: auto;
+}
+
+.lok-slide-rail-header {
+  padding: 0.45rem 0.65rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.lok-slide-rail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.5rem;
+}
+
+.lok-slide-thumb {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.3rem;
+  padding: 0.35rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.lok-slide-thumb-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+}
+
+.lok-slide-thumb-label {
+  font-size: 0.74rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lok-slide-thumb-canvas {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: #ffffff;
+  border-radius: 0.25rem;
+}
+
+/* Tiled Canvas Viewport */
+.lok-viewport-wrap {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: 1fr 18px;
+  grid-template-rows: 1fr 18px;
+  min-height: 480px;
+  background: #1e293b;
+}
+
+.lok-canvas-viewport {
+  grid-column: 1;
+  grid-row: 1;
+  position: relative;
+  overflow: hidden;
+  min-height: 480px;
+  outline: none;
+  cursor: text;
+}
+
+.lok-canvas-viewport:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.lok-tile-canvas,
+.lok-overlay-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.lok-overlay-canvas {
+  pointer-events: none;
+}
+
+.lok-vscroll {
+  grid-column: 2;
+  grid-row: 1;
+  writing-mode: vertical-lr;
+  margin: 0;
+  width: 18px;
+  height: 100%;
+}
+
+.lok-hscroll {
+  grid-column: 1;
+  grid-row: 2;
+  margin: 0;
+  width: 100%;
+  height: 18px;
+}
+
+/* Calc Bottom Sheet Tab Bar */
+.lok-sheet-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.4rem 0.65rem;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.lok-sheet-tab-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.lok-sheet-tab {
+  padding: 0.28rem 0.7rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.lok-sheet-tab-active {
+  background: var(--accent);
+  color: #0b1120;
+  border-color: var(--accent-strong);
+  font-weight: 700;
+}
+
+.lok-sheet-tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+/* Mandatory DLP Print Suppression */
+@media print {
+  .lok-card,
+  .lok-stage-frame,
+  .lok-stage-content,
+  .lok-tile-canvas,
+  .lok-overlay-canvas,
+  .lok-slide-thumb-canvas,
+  .lok-formula-bar,
+  .lok-sheet-tabs {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+  }
+}
