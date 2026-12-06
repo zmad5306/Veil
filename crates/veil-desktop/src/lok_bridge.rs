@@ -315,6 +315,17 @@ impl fmt::Debug for LokOpenDocumentRequest {
     }
 }
 
+/// Initial `LibreOfficeKit` callback event captured during `lok_open_document` so the
+/// frontend can deterministically replay initial cursor, Calc A1 formula/cell address,
+/// and ribbon toggle states even before live `veil://lok-*` event listeners finish attaching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LokInitialEventDto {
+    /// Canonical `veil://lok-*` event name (e.g. `veil://lok-cursor`, `veil://lok-cell-formula`).
+    pub event: String,
+    /// Structured payload matching the corresponding `veil://lok-*` Tauri event schema.
+    pub payload: serde_json::Value,
+}
+
 /// Non-secret response payload returned by `lok_open_document`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LokOpenDocumentResponseDto {
@@ -332,6 +343,10 @@ pub struct LokOpenDocumentResponseDto {
     pub sandbox_tier: SandboxConfinementTier,
     /// Number of previously open LOK/editor sessions purged on document switch.
     pub purged_previous_sessions: usize,
+    /// Initial callback events captured on open so the UI never misses initial cursor,
+    /// Calc A1 formula/address, or ribbon toggle states.
+    #[serde(default)]
+    pub initial_events: Vec<LokInitialEventDto>,
 }
 
 /// Request payload for `lok_render_tile`.
@@ -2617,6 +2632,20 @@ impl LokBridgeManager {
             }
         });
 
+        // Capture initial callback events for the response payload so the UI can replay
+        // initial cursor, Calc A1 formula/address, and ribbon toggle states deterministically
+        // even if live `veil://lok-*` listeners attach after `lok_open_document` resolves.
+        let initial_event_dtos: Vec<LokInitialEventDto> = initial_events
+            .iter()
+            .map(|event| {
+                let (event_name, payload) = callback_event_to_tauri_payload(doc_id, event.clone());
+                LokInitialEventDto {
+                    event: event_name.to_owned(),
+                    payload,
+                }
+            })
+            .collect();
+
         // Final TOCTOU verification & emit initial callback events (e.g., cursor/state/formula).
         if let Err(err) = self.verify_post_op_and_emit_events(
             state,
@@ -2639,6 +2668,7 @@ impl LokBridgeManager {
             channel_id = %channel_id,
             format = ?lok_format,
             sandbox_tier = %actual_sandbox_tier,
+            initial_event_count = initial_event_dtos.len(),
             "opened Office document in sandboxed veil-lok-worker"
         );
 
@@ -2650,6 +2680,7 @@ impl LokBridgeManager {
             watermark_spec,
             sandbox_tier: actual_sandbox_tier,
             purged_previous_sessions,
+            initial_events: initial_event_dtos,
         })
     }
 

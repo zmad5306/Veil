@@ -1811,3 +1811,389 @@ async fn wiki_subpage_and_breadcrumbs_promote_demoted_index_alongside_readme() {
     );
     assert_eq!(promoted_root_index.virtual_path, "/index/Root Child.md");
 }
+
+#[tokio::test]
+async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
+    let harness = WikiTestHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("promo_revoke_alice_cfg");
+    let bob_cfg = harness.work_dir.path().join("promo_revoke_bob_cfg");
+    let charlie_cfg = harness.work_dir.path().join("promo_revoke_charlie_cfg");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    fs::create_dir_all(&bob_cfg).unwrap();
+    fs::create_dir_all(&charlie_cfg).unwrap();
+
+    let alice_pass = "AlicePromoRevoke!11";
+    let bob_pass = "BobPromoRevoke!22";
+    let charlie_pass = "CharliePromoRevoke!33";
+
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-promo-revoke@veil.test",
+            "AlicePromoAcct!11",
+            "dev_promo_alice",
+            alice_pass,
+        )
+        .await;
+    let (bob_id, bob_totp) = harness
+        .provision_user(
+            &bob_cfg,
+            "bob-promo-revoke@veil.test",
+            "BobPromoAcct!22",
+            "dev_promo_bob",
+            bob_pass,
+        )
+        .await;
+    let (charlie_id, charlie_totp) = harness
+        .provision_user(
+            &charlie_cfg,
+            "charlie-promo-revoke@veil.test",
+            "CharliePromoAcct!33",
+            "dev_promo_charlie",
+            charlie_pass,
+        )
+        .await;
+
+    let ws_id = harness
+        .create_workspace(&alice_cfg, &alice_totp, "PromoRevokeWiki")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &bob_id, "editor")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &charlie_id, "viewer")
+        .await;
+
+    let parent_res_id = harness
+        .encrypt_fixture(
+            &alice_cfg,
+            &alice_totp,
+            alice_pass,
+            &ws_id,
+            "guide.md",
+            "/Guides/Guide.md",
+            Some("text/markdown"),
+            b"# Shared Guide\nOriginal leaf page content.\n",
+        )
+        .await;
+
+    // Share manifest and parent leaf page with both Bob and Charlie so stale
+    // `WorkspaceManifest` `shares:<parent_res_id>` records both collaborators.
+    for target_user in [&bob_id, &charlie_id] {
+        for resource_id in ["res_workspace_manifest", parent_res_id.as_str()] {
+            harness.advance_totp_window();
+            let sc = harness.generate_totp_code(&alice_totp);
+            let mut input = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc]);
+            let _ = harness
+                .run_cli(
+                    &alice_cfg,
+                    &[
+                        "share",
+                        "--workspace-id",
+                        &ws_id,
+                        "--resource-id",
+                        resource_id,
+                        "--recipient-user",
+                        target_user,
+                        "--passphrase-stdin",
+                        "--totp-stdin",
+                    ],
+                    &mut input,
+                )
+                .await;
+        }
+    }
+
+    // Revoke Charlie strictly on `/Guides/Guide.md` on the server (Charlie remains
+    // in the workspace with access to other resources, and stale manifest `shares:` still lists Charlie).
+    let alice_cli_session = SessionStore::new(alice_cfg.clone())
+        .load_required()
+        .unwrap();
+    harness.advance_totp_window();
+    let revoke_totp = harness.generate_totp_code(&alice_totp);
+    let step_up: Value = harness
+        .http
+        .post(harness.url("/v1/auth/totp/verify"))
+        .bearer_auth(alice_cli_session.access_token.expose_secret())
+        .json(&json!({ "code": revoke_totp }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_step_up = step_up["step_up_token"].as_str().unwrap();
+
+    let revoke_resp = harness
+        .http
+        .post(harness.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{parent_res_id}/revoke"
+        )))
+        .bearer_auth(alice_cli_session.access_token.expose_secret())
+        .header(STEP_UP_HEADER, alice_step_up)
+        .json(&json!({
+            "recipient_user_id": charlie_id,
+            "device_id": "dev_promo_alice"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    let revoke_body: Value = revoke_resp.json().await.unwrap();
+    assert_eq!(revoke_body["revoked_envelopes"], 1);
+
+    let backend = Arc::new(
+        NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+            harness.sync_root.path().to_path_buf(),
+        ))
+        .unwrap(),
+    );
+    let (alice_state, _, _, _) = harness.build_desktop_stack(&alice_cfg, Arc::clone(&backend));
+    let (bob_state, _, _, _) = harness.build_desktop_stack(&bob_cfg, Arc::clone(&backend));
+    let (charlie_state, _, _, _) = harness.build_desktop_stack(&charlie_cfg, Arc::clone(&backend));
+
+    let alice_session_id = harness
+        .login_desktop(
+            &alice_state,
+            "alice-promo-revoke@veil.test",
+            "AlicePromoAcct!11",
+            &alice_totp,
+        )
+        .await;
+    let _bob_session_id = harness
+        .login_desktop(
+            &bob_state,
+            "bob-promo-revoke@veil.test",
+            "BobPromoAcct!22",
+            &bob_totp,
+        )
+        .await;
+    let _charlie_session_id = harness
+        .login_desktop(
+            &charlie_state,
+            "charlie-promo-revoke@veil.test",
+            "CharliePromoAcct!33",
+            &charlie_totp,
+        )
+        .await;
+
+    // Alice promotes `/Guides/Guide.md` -> `/Guides/Guide/Readme.md` + `/Guides/Guide/Secret Subpage.md`.
+    let promoted = wiki_create_subpage_inner(
+        &alice_state,
+        CreateWikiSubpageRequest {
+            workspace_id: ws_id.clone(),
+            parent_virtual_path: "/Guides/Guide.md".to_owned(),
+            subpage_title: "Secret Subpage".to_owned(),
+            initial_content: SecretText::new(
+                "# Secret Subpage\nRestricted to active recipients.\n".to_owned(),
+            ),
+            passphrase: SecretText::new(alice_pass.to_owned()),
+            device_id: Some("dev_promo_alice".to_owned()),
+            expected_session_id: Some(alice_session_id),
+            cipher_suite: None,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .expect("owner leaf promotion succeeds");
+    assert_eq!(promoted.promoted_from.as_deref(), Some("/Guides/Guide.md"));
+    assert_eq!(
+        promoted.promoted_to.as_deref(),
+        Some("/Guides/Guide/Readme.md")
+    );
+    assert_eq!(promoted.virtual_path, "/Guides/Guide/Secret Subpage.md");
+
+    // Active parent collaborator Bob MUST receive the promoted subpage's DEK and be able to open it.
+    let bob_opened = bob_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: promoted.resource_id.clone(),
+            passphrase: SecretText::new(bob_pass.to_owned()),
+            device_id: Some("dev_promo_bob".to_owned()),
+        })
+        .await
+        .expect("active collaborator Bob must be able to open promoted subpage");
+    assert_eq!(bob_opened.virtual_path, "/Guides/Guide/Secret Subpage.md");
+
+    // Revoked parent collaborator Charlie MUST NOT receive the promoted subpage's DEK!
+    let charlie_err = charlie_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: promoted.resource_id.clone(),
+            passphrase: SecretText::new(charlie_pass.to_owned()),
+            device_id: Some("dev_promo_charlie".to_owned()),
+        })
+        .await
+        .expect_err("revoked collaborator Charlie MUST NOT be resurrected on promoted subpage");
+    assert!(
+        matches!(
+            charlie_err,
+            DesktopError::Server { .. }
+                | DesktopError::CapabilityDenied(_)
+                | DesktopError::SecurityPolicyViolation(_)
+                | DesktopError::Config(_)
+        ),
+        "expected access denial for revoked collaborator Charlie, got: {charlie_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn wiki_leaf_promotion_succeeds_for_non_admin_editor_on_shared_page() {
+    let harness = WikiTestHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("promo_editor_alice_cfg");
+    let bob_cfg = harness.work_dir.path().join("promo_editor_bob_cfg");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    fs::create_dir_all(&bob_cfg).unwrap();
+
+    let alice_pass = "AliceEditorPromo!11";
+    let bob_pass = "BobEditorPromo!22";
+
+    let (alice_id, alice_totp) = harness
+        .provision_user(
+            &alice_cfg,
+            "alice-editor-promo@veil.test",
+            "AliceEdAcct!11",
+            "dev_edpromo_alice",
+            alice_pass,
+        )
+        .await;
+    let (bob_id, bob_totp) = harness
+        .provision_user(
+            &bob_cfg,
+            "bob-editor-promo@veil.test",
+            "BobEdAcct!22",
+            "dev_edpromo_bob",
+            bob_pass,
+        )
+        .await;
+
+    let ws_id = harness
+        .create_workspace(&alice_cfg, &alice_totp, "EditorPromoWiki")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &bob_id, "editor")
+        .await;
+
+    let parent_res_id = harness
+        .encrypt_fixture(
+            &alice_cfg,
+            &alice_totp,
+            alice_pass,
+            &ws_id,
+            "playbook.md",
+            "/Playbook.md",
+            Some("text/markdown"),
+            b"# Playbook\nShared leaf page editable by Bob.\n",
+        )
+        .await;
+
+    // Alice shares manifest and `/Playbook.md` with non-Admin Editor Bob.
+    for resource_id in ["res_workspace_manifest", parent_res_id.as_str()] {
+        harness.advance_totp_window();
+        let sc = harness.generate_totp_code(&alice_totp);
+        let mut input = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc]);
+        let _ = harness
+            .run_cli(
+                &alice_cfg,
+                &[
+                    "share",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    resource_id,
+                    "--recipient-user",
+                    &bob_id,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut input,
+            )
+            .await;
+    }
+
+    let backend = Arc::new(
+        NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+            harness.sync_root.path().to_path_buf(),
+        ))
+        .unwrap(),
+    );
+    let (alice_state, _, _, _) = harness.build_desktop_stack(&alice_cfg, Arc::clone(&backend));
+    let (bob_state, _, _, _) = harness.build_desktop_stack(&bob_cfg, Arc::clone(&backend));
+
+    let _alice_session_id = harness
+        .login_desktop(
+            &alice_state,
+            "alice-editor-promo@veil.test",
+            "AliceEdAcct!11",
+            &alice_totp,
+        )
+        .await;
+    let bob_session_id = harness
+        .login_desktop(
+            &bob_state,
+            "bob-editor-promo@veil.test",
+            "BobEdAcct!22",
+            &bob_totp,
+        )
+        .await;
+
+    // Non-Admin Editor Bob promotes shared leaf `/Playbook.md` -> `/Playbook/Readme.md` + `/Playbook/Checklist.md`.
+    let promoted = wiki_create_subpage_inner(
+        &bob_state,
+        CreateWikiSubpageRequest {
+            workspace_id: ws_id.clone(),
+            parent_virtual_path: "/Playbook.md".to_owned(),
+            subpage_title: "Checklist".to_owned(),
+            initial_content: SecretText::new("# Checklist\n- Step 1\n".to_owned()),
+            passphrase: SecretText::new(bob_pass.to_owned()),
+            device_id: Some("dev_edpromo_bob".to_owned()),
+            expected_session_id: Some(bob_session_id),
+            cipher_suite: None,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .expect("non-Admin Editor Bob must be able to promote a shared leaf page without 403");
+    assert_eq!(promoted.promoted_from.as_deref(), Some("/Playbook.md"));
+    assert_eq!(promoted.promoted_to.as_deref(), Some("/Playbook/Readme.md"));
+    assert_eq!(
+        promoted.promoted_resource_id.as_deref(),
+        Some(parent_res_id.as_str())
+    );
+    assert_eq!(promoted.virtual_path, "/Playbook/Checklist.md");
+
+    // Both Alice (Owner) and Bob (Editor) can open the promoted parent `/Playbook/Readme.md`,
+    // and Bob can open the newly created `/Playbook/Checklist.md`.
+    let alice_parent = alice_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: parent_res_id.clone(),
+            passphrase: SecretText::new(alice_pass.to_owned()),
+            device_id: Some("dev_edpromo_alice".to_owned()),
+        })
+        .await
+        .expect("Owner Alice retains access to promoted parent Readme.md");
+    assert_eq!(alice_parent.virtual_path, "/Playbook/Readme.md");
+    assert_eq!(alice_parent.original_filename, "Readme.md");
+
+    let bob_subpage = bob_state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: promoted.resource_id.clone(),
+            passphrase: SecretText::new(bob_pass.to_owned()),
+            device_id: Some("dev_edpromo_bob".to_owned()),
+        })
+        .await
+        .expect("Editor Bob can open newly created subpage");
+    assert_eq!(bob_subpage.virtual_path, "/Playbook/Checklist.md");
+}

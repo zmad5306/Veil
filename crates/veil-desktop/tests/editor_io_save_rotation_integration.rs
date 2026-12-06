@@ -801,7 +801,7 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
             let monitored_temp = tempfile::tempdir().unwrap();
             let monitored_home = tempfile::tempdir().unwrap();
             let monitored_appdata = tempfile::tempdir().unwrap();
-            let probe_script = "test -z \"$TMPDIR\" && test -z \"$HOME\" && test -z \"$XDG_CONFIG_HOME\" && test -z \"$XDG_CACHE_HOME\" && test \"$VEIL_EDITOR_DISK_PERSISTENCE\" = \"0\" && test \"$SAL_DISABLE_RECOVERY\" = \"1\" && test \"$SAL_ENABLE_FILE_LOCKING\" = \"0\" && cat";
+            let probe_script = "test -z \"$TMPDIR\" && test -z \"$HOME\" && test -z \"$XDG_CONFIG_HOME\" && test -z \"$XDG_CACHE_HOME\" && test \"$VEIL_EDITOR_DISK_PERSISTENCE\" = \"0\" && test \"$SAL_DISABLE_RECOVERY\" = \"1\" && test \"$SAL_ENABLE_FILE_LOCKING\" = \"0\" && exec cat";
             let pipe_out = stream_through_anonymous_stdio_pipe(
                 &sh_path,
                 &[
@@ -5196,8 +5196,16 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
         )
         .unwrap_err();
     assert!(
-        matches!(ensure_err, DesktopError::SecurityPolicyViolation(_)),
+        matches!(
+            ensure_err,
+            DesktopError::SessionLocked(_) | DesktopError::SecurityPolicyViolation(_)
+        ),
         "ensure_document_watermark_verified must fail closed at exact access_expires_at, got: {ensure_err:?}"
+    );
+    assert_eq!(
+        state_req.open_document_session_count(),
+        0,
+        "expired access token must deterministically purge open documents from RAM"
     );
 
     // `build_document_watermark_spec(force_refresh: false)` MUST evict cache & fail closed (never cache hit!).
@@ -5470,8 +5478,11 @@ async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
         .await
         .unwrap_err();
     assert!(
-        matches!(build_a_err, DesktopError::CapabilityDenied(_)),
-        "build_document_watermark_spec(force_refresh: false) must fail closed with CapabilityDenied at exact claim_expires_at, got: {build_a_err:?}"
+        matches!(
+            build_a_err,
+            DesktopError::CapabilityDenied(_) | DesktopError::DocumentSessionNotFound(_)
+        ),
+        "build_document_watermark_spec(force_refresh: false) must fail closed after claim_expires_at purge, got: {build_a_err:?}"
     );
 
     // Order B (`doc_b`): `build_document_watermark_spec(force_refresh: false)` FIRST while cache
@@ -5499,8 +5510,15 @@ async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
     assert!(
         matches!(
             ensure_b_err,
-            DesktopError::CapabilityDenied(_) | DesktopError::SecurityPolicyViolation(_)
+            DesktopError::CapabilityDenied(_)
+                | DesktopError::SecurityPolicyViolation(_)
+                | DesktopError::DocumentSessionNotFound(_)
         ),
         "post-eviction ensure_document_watermark_verified must fail closed at exact claim_expires_at, got: {ensure_b_err:?}"
+    );
+    assert_eq!(
+        state.open_document_session_count(),
+        0,
+        "expired capability claims must deterministically purge both documents from RAM"
     );
 }

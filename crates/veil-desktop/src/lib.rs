@@ -50,7 +50,9 @@ pub use crate::editor_io::{
     EditorIoCloseRequest, EditorIoCloseResponseDto, EditorIoOpenRequest, EditorIoOpenResponseDto,
     EditorIoService, EditorSaveDocumentRequest, EditorSaveDocumentResponseDto, EditorSavePolicy,
     MemoryTransportKind, parse_optional_cipher_suite, stream_bytes_via_memory_pipe,
-    stream_through_anonymous_stdio_pipe, stream_through_anonymous_stdio_pipe_with_timeout,
+    stream_through_anonymous_stdio_pipe, stream_through_anonymous_stdio_pipe_with_executor,
+    stream_through_anonymous_stdio_pipe_with_posture,
+    stream_through_anonymous_stdio_pipe_with_timeout,
 };
 pub use crate::editor_runtime::{
     DocxDocument, EditableDocumentContent, EditableDocumentFormat, EditorApplyEditRequest,
@@ -76,11 +78,11 @@ pub use crate::lok_bridge::{
     EVENT_LOK_CURSOR, EVENT_LOK_DOCUMENT_SIZE_CHANGED, EVENT_LOK_INVALIDATE_TILES,
     EVENT_LOK_PARTS_CHANGED, EVENT_LOK_SELECTION, EVENT_LOK_STATE_CHANGED,
     LOK_TILE_BINARY_HEADER_BYTES, LokBridgeConfig, LokBridgeManager, LokCommandAckDto,
-    LokDocumentSessionRefRequest, LokEventSink, LokOpenDocumentRequest, LokOpenDocumentResponseDto,
-    LokPostKeyRequest, LokPostMouseRequest, LokPostUnoCommandRequest, LokRenderPartPreviewRequest,
-    LokRenderTileRequest, LokRuntimeStatusDto, LokSelectTextRequest, LokSetCellFormulaRequest,
-    LokSetClientZoomRequest, LokSetPartRequest, LokWorkerLaunchMode, NoopLokEventSink,
-    TauriLokEventSink, VEIL_LOK_WORKER_BIN_ENV, discover_worker_binary,
+    LokDocumentSessionRefRequest, LokEventSink, LokInitialEventDto, LokOpenDocumentRequest,
+    LokOpenDocumentResponseDto, LokPostKeyRequest, LokPostMouseRequest, LokPostUnoCommandRequest,
+    LokRenderPartPreviewRequest, LokRenderTileRequest, LokRuntimeStatusDto, LokSelectTextRequest,
+    LokSetCellFormulaRequest, LokSetClientZoomRequest, LokSetPartRequest, LokWorkerLaunchMode,
+    NoopLokEventSink, TauriLokEventSink, VEIL_LOK_WORKER_BIN_ENV, discover_worker_binary,
     discover_worker_binary_with_inputs, encode_tile_binary_payload, validate_worker_binary_path,
     worker_binary_filename,
 };

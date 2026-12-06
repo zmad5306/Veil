@@ -297,6 +297,7 @@ pub(crate) fn parse_document_bytes_with_limit(
                 wb_str,
                 &archive,
                 &shared_strings.0,
+                max_total_bytes,
             )?))
         }
         EditableDocumentFormat::Pptx => {
@@ -2507,6 +2508,7 @@ fn parse_xlsx_entries(
     workbook_xml: &str,
     archive: &ParsedZipArchive,
     shared_strings: &[String],
+    max_document_bytes: usize,
 ) -> Result<XlsxDocument, DesktopError> {
     let resolved_parts = resolve_xlsx_sheet_parts(workbook_xml, archive);
     if resolved_parts.is_empty() {
@@ -2516,6 +2518,7 @@ fn parse_xlsx_entries(
     }
 
     let mut total_cells: usize = 0;
+    let mut total_expanded_bytes: usize = 0;
     let mut sheets = Vec::with_capacity(resolved_parts.len());
     for part in resolved_parts {
         let raw_xml = archive.get(&part.part_path).ok_or_else(|| {
@@ -2527,7 +2530,13 @@ fn parse_xlsx_entries(
         let xml_str = std::str::from_utf8(raw_xml).map_err(|_| {
             DesktopError::InvalidInput("`.xlsx` worksheet XML is not valid UTF-8".to_owned())
         })?;
-        let rows = parse_xlsx_worksheet_rows(xml_str, shared_strings, &mut total_cells)?;
+        let rows = parse_xlsx_worksheet_rows(
+            xml_str,
+            shared_strings,
+            &mut total_cells,
+            &mut total_expanded_bytes,
+            max_document_bytes,
+        )?;
         sheets.push(XlsxSheet {
             name: part.name,
             rows,
@@ -2535,6 +2544,27 @@ fn parse_xlsx_entries(
     }
 
     Ok(XlsxDocument { sheets })
+}
+
+fn account_xlsx_expanded_bytes(
+    total_expanded_bytes: &mut usize,
+    added_bytes: usize,
+    max_document_bytes: usize,
+) -> Result<(), DesktopError> {
+    let next = total_expanded_bytes
+        .checked_add(added_bytes)
+        .ok_or_else(|| {
+            DesktopError::SecurityPolicyViolation(
+                "`.xlsx` workbook expanded cell text byte count overflow".to_owned(),
+            )
+        })?;
+    if next > max_document_bytes {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "`.xlsx` workbook expanded cell text ({next} bytes) exceeds safety limit ({max_document_bytes} bytes)"
+        )));
+    }
+    *total_expanded_bytes = next;
+    Ok(())
 }
 
 fn extract_xlsx_cell_value(cell_type: &str, cell_body: &str, shared_strings: &[String]) -> String {
@@ -2562,11 +2592,54 @@ fn extract_xlsx_cell_value(cell_type: &str, cell_body: &str, shared_strings: &[S
     }
 }
 
+fn extract_xlsx_cell_value_bounded(
+    cell_type: &str,
+    cell_body: &str,
+    shared_strings: &[String],
+    total_expanded_bytes: &mut usize,
+    max_document_bytes: usize,
+) -> Result<String, DesktopError> {
+    if cell_type == "inlineStr" {
+        let mut text = Zeroizing::new(String::new());
+        for t in extract_element_blocks_by_local_name(cell_body, "t") {
+            let decoded = Zeroizing::new(unescape_xml(t));
+            account_xlsx_expanded_bytes(total_expanded_bytes, decoded.len(), max_document_bytes)?;
+            text.push_str(&decoded);
+        }
+        Ok(std::mem::take(&mut *text))
+    } else if cell_type == "s" {
+        let Some(shared) = extract_element_blocks_by_local_name(cell_body, "v")
+            .into_iter()
+            .next()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|idx| shared_strings.get(idx))
+        else {
+            return Ok(String::new());
+        };
+        // Check byte budget BEFORE cloning the shared string so a single large shared string
+        // referenced many times fails closed immediately without OOM amplification.
+        account_xlsx_expanded_bytes(total_expanded_bytes, shared.len(), max_document_bytes)?;
+        Ok(shared.clone())
+    } else {
+        let mut value = Zeroizing::new(
+            extract_element_blocks_by_local_name(cell_body, "v")
+                .into_iter()
+                .next()
+                .map(unescape_xml)
+                .unwrap_or_default(),
+        );
+        account_xlsx_expanded_bytes(total_expanded_bytes, value.len(), max_document_bytes)?;
+        Ok(std::mem::take(&mut *value))
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_xlsx_worksheet_rows(
     xml: &str,
     shared_strings: &[String],
     total_cells: &mut usize,
+    total_expanded_bytes: &mut usize,
+    max_document_bytes: usize,
 ) -> Result<Vec<Vec<String>>, DesktopError> {
     let mut rows = ZeroizingXlsxRows(Vec::new());
     for row_qspan in find_non_overlapping_element_spans_by_local_name(xml, "row") {
@@ -2586,11 +2659,13 @@ fn parse_xlsx_worksheet_rows(
             let cell_body = &row_body[c_span.body_start..c_span.body_end];
 
             let cell_type = extract_xml_attr(open_tag, "t").unwrap_or("");
-            let mut value = Zeroizing::new(extract_xlsx_cell_value(
+            let mut value = Zeroizing::new(extract_xlsx_cell_value_bounded(
                 cell_type,
                 cell_body,
                 shared_strings,
-            ));
+                total_expanded_bytes,
+                max_document_bytes,
+            )?);
 
             if let Some(cell_ref) = extract_xml_attr(open_tag, "r") {
                 let Some(col_idx) = parse_cell_ref_col(cell_ref) else {
@@ -6715,6 +6790,95 @@ mod tests {
         assert!(matches!(
             valid,
             EditableDocumentContent::Markdown { ref text } if text == "# Valid Markdown\n"
+        ));
+    }
+
+    #[test]
+    fn xlsx_shared_string_expansion_bomb_fails_closed_within_limit() {
+        use std::fmt::Write as _;
+
+        // Construct a small Stored `.xlsx` (~12 KiB) containing ONE 8 KiB shared string
+        // referenced 200 times across two worksheets (~1.6 MiB expanded) and verify
+        // parsing fails closed immediately when `max_document_bytes` is 64 KiB.
+        let payload_chunk = "A".repeat(8 * 1024);
+        let shared_strings_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>{payload_chunk}</t></si></sst>"#
+        );
+        let workbook_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/><sheet name="Sheet2" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+
+        let mut sheet1_rows = String::new();
+        for r in 1..=5 {
+            let _ = write!(
+                sheet1_rows,
+                r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+            );
+        }
+        let sheet1_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{sheet1_rows}</sheetData></worksheet>"#
+        );
+
+        let mut sheet2_rows = String::new();
+        for r in 1..=195 {
+            let _ = write!(
+                sheet2_rows,
+                r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+            );
+        }
+        let sheet2_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{sheet2_rows}</sheetData></worksheet>"#
+        );
+
+        let zip = build_zip_archive(&[
+            ("xl/workbook.xml", workbook_xml.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", rels_xml.as_bytes()),
+            ("xl/sharedStrings.xml", shared_strings_xml.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
+            ("xl/worksheets/sheet2.xml", sheet2_xml.as_bytes()),
+        ])
+        .unwrap();
+
+        let max_doc_bytes = 64 * 1024;
+        assert!(
+            zip.len() < max_doc_bytes,
+            "compressed/stored bomb fixture ({} bytes) must fit cleanly under max_document_bytes ({max_doc_bytes})",
+            zip.len()
+        );
+
+        // Multi-sheet bomb (5 * 8 KiB = 40 KiB in Sheet1 + 195 * 8 KiB in Sheet2) MUST fail closed
+        // on Sheet2 once cumulative expanded bytes exceed 64 KiB.
+        let err =
+            parse_document_bytes_with_limit(EditableDocumentFormat::Xlsx, &zip, max_doc_bytes)
+                .expect_err(
+                    "shared-string expansion bomb exceeding max_document_bytes must fail closed",
+                );
+        assert!(
+            matches!(
+                err,
+                DesktopError::SecurityPolicyViolation(ref msg)
+                    if msg.contains("expanded cell text")
+            ),
+            "expected SecurityPolicyViolation for expanded cell text, got: {err:?}"
+        );
+
+        // Verify a workbook within `max_document_bytes` (only Sheet1: 5 * 8 KiB = 40 KiB <= 64 KiB) succeeds.
+        let single_wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let small_zip = build_zip_archive(&[
+            ("xl/workbook.xml", single_wb_xml.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", rels_xml.as_bytes()),
+            ("xl/sharedStrings.xml", shared_strings_xml.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
+        ])
+        .unwrap();
+        let ok = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Xlsx,
+            &small_zip,
+            max_doc_bytes,
+        )
+        .expect("bounded workbook under max_document_bytes must parse cleanly");
+        assert!(matches!(
+            ok,
+            EditableDocumentContent::Xlsx(ref doc) if doc.sheets.len() == 1 && doc.sheets[0].rows.len() == 5
         ));
     }
 }

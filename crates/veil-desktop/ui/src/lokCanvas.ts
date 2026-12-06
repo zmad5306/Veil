@@ -31,8 +31,8 @@ import type {
 } from "./editorSaveControls.ts";
 import type { WatermarkSpecDto } from "./watermarkIpc.ts";
 import {
-  clampDpr,
   clampZoom,
+  computeEffectiveCanvasMetrics,
   computeFitWidthZoom,
   computeVisibleTileGrid,
   computeWriterPageIndicator,
@@ -43,16 +43,32 @@ import {
   twipRectToViewportDeviceRect,
   twipsToCssPx,
   zoomBucketKey,
+  type EffectiveCanvasMetrics,
   type TileDescriptor,
 } from "./lokCoords.ts";
 import {
   defaultLokIpcDeps,
+  EVENT_LOK_CELL_ADDRESS,
+  EVENT_LOK_CELL_FORMULA,
+  EVENT_LOK_CURSOR,
+  EVENT_LOK_DOCUMENT_SIZE_CHANGED,
+  EVENT_LOK_PARTS_CHANGED,
+  EVENT_LOK_SELECTION,
+  EVENT_LOK_STATE_CHANGED,
   isBlockedUnoCommandClient,
+  type LokCellAddressEvent,
+  type LokCellFormulaEvent,
+  type LokCursorEvent,
   type LokDocumentFormat,
   type LokDocumentMetadataDto,
+  type LokDocumentSizeChangedEvent,
+  type LokInitialEventDto,
   type LokIpcDeps,
   type LokOpenDocumentResponseDto,
+  type LokPartsChangedEvent,
   type LokRuntimeStatusDto,
+  type LokSelectionEvent,
+  type LokStateChangedEvent,
   type LokUnlistenFn,
   type PartInfo,
   type TwipRect,
@@ -632,14 +648,40 @@ export class LokEditorController {
   }
 
   /**
+   * Best-effort cleanup of an orphaned Rust `veil-lok-worker` session when
+   * `openOpenedDocument(...)` fails or aborts after `lok_open_document` succeeded.
+   * Never masks the original failure and never tears down a different active document.
+   */
+  private async closeOrphanedRustWorkerBestEffort(
+    docId: string,
+    closeDocumentSession: boolean,
+  ): Promise<void> {
+    if (this.activeDocument?.document_session_id === docId) {
+      return;
+    }
+    try {
+      await this.ipc.lokCloseDocument({
+        document_session_id: docId,
+        close_document_session: closeDocumentSession,
+      });
+    } catch {
+      // Best-effort cleanup so a close IPC failure never masks the original open error.
+    }
+  }
+
+  /**
    * Opens a verified `LokOpenDocumentResponseDto` inside the WYSIWYG tiled `<canvas>` surface.
    */
   async openOpenedDocument(
     opened: LokOpenDocumentResponseDto,
     expectedSessionId?: string,
+    options?: { closeDocumentSessionOnFailure?: boolean },
   ): Promise<boolean> {
     const doc = opened.document;
     const docId = doc.document_session_id;
+    const closeDocSessionOnFailure = Boolean(
+      options?.closeDocumentSessionOnFailure,
+    );
 
     // Enforce display-protection and mandatory `#44` watermark readiness BEFORE mutating
     // `activeDocument`, unhiding the card, writing `original_filename`, or rendering sheet/slide
@@ -653,6 +695,10 @@ export class LokEditorController {
       )
     ) {
       this.purgeLocalOnly("watermark_gate_failed");
+      await this.closeOrphanedRustWorkerBestEffort(
+        docId,
+        closeDocSessionOnFailure,
+      );
       return false;
     }
 
@@ -724,10 +770,18 @@ export class LokEditorController {
     // fail-closed purge inside `onViewportOpen` never leaves `window.print` hijacked
     // or leaks global window listeners.
     if (seq !== this.loadSequence) {
+      await this.closeOrphanedRustWorkerBestEffort(
+        docId,
+        closeDocSessionOnFailure,
+      );
       return false;
     }
     if (!this.isWatermarkGatePassing()) {
       this.purgeLocalOnly("watermark_gate_failed");
+      await this.closeOrphanedRustWorkerBestEffort(
+        docId,
+        closeDocSessionOnFailure,
+      );
       return false;
     }
 
@@ -739,16 +793,32 @@ export class LokEditorController {
         this.purgeLocalOnly("listener_attach_failed");
         this.opts.onError?.(formatIpcError(err));
       }
+      await this.closeOrphanedRustWorkerBestEffort(
+        docId,
+        closeDocSessionOnFailure,
+      );
       return false;
     }
 
     if (seq !== this.loadSequence) {
+      await this.closeOrphanedRustWorkerBestEffort(
+        docId,
+        closeDocSessionOnFailure,
+      );
       return false;
     }
     if (!this.isWatermarkGatePassing()) {
       this.purgeLocalOnly("watermark_gate_failed");
+      await this.closeOrphanedRustWorkerBestEffort(
+        docId,
+        closeDocSessionOnFailure,
+      );
       return false;
     }
+
+    // Replay initial LOK callback events captured during `lok_open_document` so
+    // initial cursor, Calc A1 formula/address, and ribbon toggle states render immediately.
+    this.replayInitialEvents(opened.initial_events, seq, docId);
 
     this.startCaretBlinkTimer();
     await this.renderVisibleTiles();
@@ -757,6 +827,13 @@ export class LokEditorController {
       this.activeDocument?.document_session_id !== docId ||
       !this.isWatermarkGatePassing()
     ) {
+      if (this.activeDocument?.document_session_id === docId) {
+        this.purgeLocalOnly("open_post_render_failed");
+      }
+      await this.closeOrphanedRustWorkerBestEffort(
+        docId,
+        closeDocSessionOnFailure,
+      );
       return false;
     }
     if (opened.metadata.doc_type === "presentation") {
@@ -767,6 +844,13 @@ export class LokEditorController {
       this.activeDocument?.document_session_id !== docId ||
       !this.isWatermarkGatePassing()
     ) {
+      if (this.activeDocument?.document_session_id === docId) {
+        this.purgeLocalOnly("open_post_preview_failed");
+      }
+      await this.closeOrphanedRustWorkerBestEffort(
+        docId,
+        closeDocSessionOnFailure,
+      );
       return false;
     }
     return true;
@@ -873,8 +957,8 @@ export class LokEditorController {
     this.paintOverlay();
 
     if (docId && this.isWatermarkGatePassing()) {
-      const dpr = clampDpr(this.getDevicePixelRatio());
-      const px = Math.round(256 * dpr);
+      const dpr = this.getEffectiveDpr();
+      const px = Math.max(1, Math.round(256 * dpr));
       const tw = cssPxToTwips(256, clamped);
       try {
         await this.ipc.lokSetClientZoom({
@@ -1059,7 +1143,7 @@ export class LokEditorController {
     const docId = this.activeDocument.document_session_id;
     this.syncViewportCanvasDimensions();
     const { width: vpW, height: vpH } = this.getViewportCssSize();
-    const dpr = clampDpr(this.getDevicePixelRatio());
+    const dpr = this.getEffectiveDpr();
     const tiles = computeVisibleTileGrid({
       part: this.activeMetadata.active_part,
       docWidthTwips: this.activeMetadata.width_twips,
@@ -1142,7 +1226,7 @@ export class LokEditorController {
         tile_height_twips: desc.tileHeightTwips,
       });
 
-      const currentDpr = clampDpr(this.getDevicePixelRatio());
+      const currentDpr = this.getEffectiveDpr();
       const currentZoomBucket = zoomBucketKey(this.zoom, currentDpr);
 
       // CRITICAL FAIL-CLOSED CHECK AFTER AWAIT:
@@ -1289,7 +1373,7 @@ export class LokEditorController {
     if (!this.isWatermarkGatePassing()) {
       return;
     }
-    const dpr = clampDpr(this.getDevicePixelRatio());
+    const dpr = this.getEffectiveDpr();
 
     // Selection highlight rectangles
     if (this.selectionRectsTwips.length > 0) {
@@ -1706,9 +1790,22 @@ export class LokEditorController {
     const rect = this.tileCanvasEl.getBoundingClientRect?.() ?? {
       left: 0,
       top: 0,
+      width: 0,
+      height: 0,
     };
-    const cssX = Math.max(0, evt.clientX - rect.left + this.scrollXCss);
-    const cssY = Math.max(0, evt.clientY - rect.top + this.scrollYCss);
+    const effectiveDpr = this.getEffectiveDpr();
+    const scaleX =
+      rect.width && rect.width > 0 && this.tileCanvasEl.width > 0
+        ? this.tileCanvasEl.width / rect.width
+        : effectiveDpr;
+    const scaleY =
+      rect.height && rect.height > 0 && this.tileCanvasEl.height > 0
+        ? this.tileCanvasEl.height / rect.height
+        : effectiveDpr;
+    const localCssX = ((evt.clientX - rect.left) * scaleX) / effectiveDpr;
+    const localCssY = ((evt.clientY - rect.top) * scaleY) / effectiveDpr;
+    const cssX = Math.max(0, localCssX + this.scrollXCss);
+    const cssY = Math.max(0, localCssY + this.scrollYCss);
     return {
       xTwips: cssPxToTwips(cssX, this.zoom),
       yTwips: cssPxToTwips(cssY, this.zoom),
@@ -1821,6 +1918,106 @@ export class LokEditorController {
         this.opts.onError?.(formatIpcError(err));
       }
     }
+  }
+
+  private replayInitialEvents(
+    events: LokInitialEventDto[] | undefined,
+    expectedSeq: number,
+    expectedDocId: string,
+  ): void {
+    if (!Array.isArray(events) || events.length === 0) {
+      return;
+    }
+    const matchesActive = (docId: unknown): boolean =>
+      expectedSeq === this.loadSequence &&
+      docId === expectedDocId &&
+      this.activeDocument?.document_session_id === expectedDocId &&
+      this.isWatermarkGatePassing();
+
+    for (const item of events) {
+      if (!item || typeof item.event !== "string" || !item.payload) {
+        continue;
+      }
+      const payload = item.payload;
+      if (!matchesActive(payload.document_session_id)) {
+        continue;
+      }
+      switch (item.event) {
+        case EVENT_LOK_CURSOR: {
+          const evt = payload as unknown as LokCursorEvent;
+          this.cursorRectTwips = evt.rect_twips ?? null;
+          this.caretVisible = true;
+          break;
+        }
+        case EVENT_LOK_SELECTION: {
+          const evt = payload as unknown as LokSelectionEvent;
+          this.selectionRectsTwips = Array.isArray(evt.rects_twips)
+            ? evt.rects_twips
+            : [];
+          break;
+        }
+        case EVENT_LOK_STATE_CHANGED: {
+          const evt = payload as unknown as LokStateChangedEvent;
+          if (typeof evt.command === "string") {
+            this.ribbon.applyStateChanged(evt.command, evt.value ?? "");
+          }
+          break;
+        }
+        case EVENT_LOK_CELL_FORMULA: {
+          const evt = payload as unknown as LokCellFormulaEvent;
+          if (evt.cell_address) {
+            this.ribbon.syncCellAddress(evt.cell_address);
+          }
+          this.ribbon.syncCellFormula(evt.formula ?? "");
+          break;
+        }
+        case EVENT_LOK_CELL_ADDRESS: {
+          const evt = payload as unknown as LokCellAddressEvent;
+          this.ribbon.syncCellAddress(evt.cell_address ?? "");
+          break;
+        }
+        case EVENT_LOK_DOCUMENT_SIZE_CHANGED: {
+          const evt = payload as unknown as LokDocumentSizeChangedEvent;
+          if (
+            this.activeMetadata &&
+            Number.isFinite(evt.width_twips) &&
+            Number.isFinite(evt.height_twips)
+          ) {
+            this.activeMetadata = {
+              ...this.activeMetadata,
+              width_twips: evt.width_twips,
+              height_twips: evt.height_twips,
+            };
+            this.updateScrollRanges();
+            this.updateWriterPageReadout();
+          }
+          break;
+        }
+        case EVENT_LOK_PARTS_CHANGED: {
+          const evt = payload as unknown as LokPartsChangedEvent;
+          if (this.activeMetadata) {
+            const nextParts: PartInfo[] = Array.isArray(evt.parts)
+              ? evt.parts
+              : this.activeMetadata.parts;
+            this.activeMetadata = {
+              ...this.activeMetadata,
+              parts: nextParts,
+              active_part: evt.active_part,
+              width_twips: evt.width_twips ?? this.activeMetadata.width_twips,
+              height_twips: evt.height_twips ?? this.activeMetadata.height_twips,
+            };
+            this.ribbon.syncParts(nextParts, evt.active_part);
+            this.updateScrollRanges();
+          }
+          break;
+        }
+        default:
+          // `veil://lok-invalidate-tiles` is satisfied by the unconditional
+          // `renderVisibleTiles()` call immediately following initial replay.
+          break;
+      }
+    }
+    this.paintOverlay();
   }
 
   private async attachLokEventListeners(expectedSeq: number): Promise<void> {
@@ -2278,11 +2475,22 @@ export class LokEditorController {
     return { width: w, height: h };
   }
 
-  private syncViewportCanvasDimensions(): void {
+  private getEffectiveCanvasMetrics(): EffectiveCanvasMetrics {
     const { width, height } = this.getViewportCssSize();
-    const dpr = clampDpr(this.getDevicePixelRatio());
-    const targetW = Math.max(1, Math.min(2048, Math.round(width * dpr)));
-    const targetH = Math.max(1, Math.min(2048, Math.round(height * dpr)));
+    return computeEffectiveCanvasMetrics(
+      width,
+      height,
+      this.getDevicePixelRatio(),
+    );
+  }
+
+  private getEffectiveDpr(): number {
+    return this.getEffectiveCanvasMetrics().effectiveDpr;
+  }
+
+  private syncViewportCanvasDimensions(): void {
+    const { backingWidth: targetW, backingHeight: targetH } =
+      this.getEffectiveCanvasMetrics();
     if (this.tileCanvasEl.width !== targetW || this.tileCanvasEl.height !== targetH) {
       this.tileCanvasEl.width = targetW;
       this.tileCanvasEl.height = targetH;

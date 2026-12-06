@@ -22,6 +22,7 @@ import {
   applyDisplayProtectionPolicySnapshot,
   DesktopWatermarkCoordinator,
   formatDisplayProtectionSummary,
+  formatSecurityPostureSummary,
   handleSessionPurgedPolicyEvent,
   validateWatermarkSpecForOpen,
 } from "../src/desktopSecurityGuards.ts";
@@ -1319,4 +1320,136 @@ test("[High #1 / Reviewer 4 BLOCKING-1] DesktopWatermarkCoordinator fails closed
   assert.equal(coord.getError("doc-opt-1"), undefined);
   assert.equal(purgedReasons.length, 3, "benign optional offline fallback must NOT trigger viewer purge");
 });
+
+test("[PR2 Item 4] Missing (undefined) mandatory watermark spec or recorded error fails closed in isDocumentWatermarkEligibleForDisplay and main.ts", () => {
+  const coord = new DesktopWatermarkCoordinator({
+    getActiveSessionId: () => "sess-wm-undef",
+    isDocumentActive: () => true,
+    getDocumentWatermarkSpec: async () => makeWatermarkSpec({ document_session_id: "doc-wm-1" }),
+    syncEditorWatermarkSpec: () => {},
+    syncEditorWatermarkError: () => {},
+    lockEditorViewportFailClosed: () => {},
+    getDisplayedViewerDocId: () => null,
+    purgeViewerLocalOnly: () => {},
+    onStateChanged: () => {},
+  });
+
+  const requiredDoc = makeDocSummary({
+    document_session_id: "doc-wm-1",
+    watermark_required: true,
+  });
+
+  // 1. Before any spec is cached, `getSpec()` returns `undefined` (never `null`) -> MUST fail closed!
+  assert.equal(coord.getSpec("doc-wm-1"), undefined);
+  assert.equal(
+    coord.isDocumentWatermarkEligibleForDisplay(requiredDoc),
+    false,
+    "missing (undefined) watermark spec for mandatory-watermark doc MUST fail closed",
+  );
+
+  // 2. Once verified spec is set -> eligible.
+  coord.setVerifiedSpec(
+    "doc-wm-1",
+    makeWatermarkSpec({ document_session_id: "doc-wm-1", watermark_required: true, server_verified: true }),
+  );
+  assert.equal(coord.isDocumentWatermarkEligibleForDisplay(requiredDoc), true);
+
+  // 3. Recorded watermark error -> fails closed.
+  coord.setError("doc-wm-1", "watermark verification failed");
+  assert.equal(coord.isDocumentWatermarkEligibleForDisplay(requiredDoc), false);
+
+  // 4. Tamper lock -> fails closed even for optional-watermark docs.
+  const optionalDoc = makeDocSummary({
+    document_session_id: "doc-wm-opt",
+    watermark_required: false,
+  });
+  assert.equal(coord.isDocumentWatermarkEligibleForDisplay(optionalDoc), true);
+  coord.markTamperLockedLocally("doc-wm-opt", "tamper_detected");
+  assert.equal(coord.isDocumentWatermarkEligibleForDisplay(optionalDoc), false);
+
+  // 5. Verify main.ts contains zero dead `getSpec(...) === null` checks.
+  const mainSrc = fs.readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8");
+  assert.equal(
+    /getSpec\([^)]*\)\s*===?\s*null/.test(mainSrc),
+    false,
+    "main.ts MUST NOT contain dead `getSpec(...) === null` checks",
+  );
+  assert.ok(
+    mainSrc.includes("watermarkCoordinator.isDocumentWatermarkEligibleForDisplay(doc)"),
+    "isWikiDocumentStillEligibleForDisplay must delegate to isDocumentWatermarkEligibleForDisplay",
+  );
+});
+
+test("[PR2 Item 8b] formatSecurityPostureSummary and main.ts surface OS sandbox posture in renderStatusCard", () => {
+  assert.equal(formatSecurityPostureSummary(null), "Probing OS sandbox…");
+  assert.equal(
+    formatSecurityPostureSummary({
+      platform: "linux",
+      enforcement_mode: "strict_fail_closed",
+      os_sandbox_available: true,
+      active_confinement_tier: "linux_namespaces",
+      active_executor_name: "linux-namespaces",
+      sandbox_capabilities: {
+        network_isolated: true,
+        filesystem_isolated: true,
+        pid_isolated: true,
+        ipc_isolated: true,
+        core_dumps_disabled: true,
+        child_process_creation_disabled: true,
+        environment_sanitized: true,
+        syscall_filtered: true,
+      },
+      hardware_attestation: {
+        posture: "linux_kernel_hardened",
+        verified: true,
+        platform: "linux",
+        key_algorithm: "x25519",
+        details: "ok",
+      },
+      sandbox_compliant: true,
+      csp_enforced: true,
+      details: "ok",
+    }),
+    "linux_namespaces (strict_fail_closed, linux-namespaces)",
+  );
+  assert.match(
+    formatSecurityPostureSummary({
+      platform: "linux",
+      enforcement_mode: "strict_fail_closed",
+      os_sandbox_available: false,
+      active_confinement_tier: "os_pipe_only",
+      active_executor_name: "os-anonymous-pipe",
+      sandbox_capabilities: {
+        network_isolated: false,
+        filesystem_isolated: false,
+        pid_isolated: false,
+        ipc_isolated: false,
+        core_dumps_disabled: true,
+        child_process_creation_disabled: false,
+        environment_sanitized: true,
+        syscall_filtered: false,
+      },
+      hardware_attestation: {
+        posture: "software_only",
+        verified: false,
+        platform: "linux",
+        key_algorithm: "x25519",
+        details: "none",
+      },
+      sandbox_compliant: false,
+      sandbox_denial_reason: "user namespaces disabled",
+      csp_enforced: true,
+      details: "denied",
+    }),
+    /BLOCKED \(Fail-Closed\) · os_pipe_only · user namespaces disabled/,
+  );
+
+  const mainSrc = fs.readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8");
+  assert.ok(mainSrc.includes("getSecurityPosture()"), "main.ts must call getSecurityPosture()");
+  assert.ok(
+    mainSrc.includes("formatSecurityPostureSummary(state.securityPosture)"),
+    "renderStatusCard must render formatSecurityPostureSummary(state.securityPosture)",
+  );
+});
+
 

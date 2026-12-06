@@ -2989,3 +2989,156 @@ async fn strict_sandbox_posture_fails_closed_and_deflate_docx_preserves_formatti
 
     let _ = mgr.shutdown_all_for_purge("test_complete");
 }
+
+#[tokio::test]
+async fn editor_runtime_attach_hooks_teardown_fail_closed_on_display_loss_and_watermark_tamper() {
+    let harness = EditorTestHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_attach_hooks_cfg");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let alice_email = "alice-attach-hooks@veil.test";
+    let alice_pw = "AliceAttachHooks!99";
+    let alice_dev = "dev_attach_hooks_1";
+    let alice_pass = "AliceKeystoreAttach!99";
+
+    let (alice_id, alice_totp) = harness
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+    let ws_id = format!("ws_{}", Uuid::new_v4());
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "AttachHooksWS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut create_stdin,
+        )
+        .await;
+
+    let res_1 = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "doc1.txt",
+            "/Team/doc1.txt",
+            b"Watermark tamper target",
+        )
+        .await;
+    let res_2 = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "doc2.txt",
+            "/Team/doc2.txt",
+            b"Display loss target",
+        )
+        .await;
+
+    let desktop = Arc::new(harness.desktop_state(&alice_cfg));
+    let mgr = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _hook = mgr.attach_to_desktop_state(&desktop);
+
+    let _ = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw),
+            totp_code: None,
+        })
+        .await
+        .unwrap();
+    harness.advance_totp_window();
+    let totp_code = harness.generate_totp_code(&alice_totp);
+    let sess = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(totp_code),
+        })
+        .await
+        .unwrap();
+    let session_id = sess.session_id.unwrap();
+
+    let doc1 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_1,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    let doc2 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_2,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+
+    let _ = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc1.document_session_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap();
+    let _ = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc2.document_session_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap();
+    assert_eq!(mgr.active_session_count(), 2);
+
+    // 1. Watermark fail-closed tamper hook must immediately close & zeroize ONLY `doc1`
+    //    in `EditorRuntimeManager` while keeping `doc2` open.
+    desktop
+        .watermark_state()
+        .mark_document_fail_closed(doc1.document_session_id, "canvas_overlay_removed");
+    assert_eq!(
+        mgr.active_session_count(),
+        1,
+        "watermark fail-closed hook MUST immediately tear down doc1 in EditorRuntimeManager"
+    );
+    assert!(
+        matches!(
+            mgr.close_session(doc1.document_session_id),
+            Err(DesktopError::DocumentSessionNotFound(_))
+        ),
+        "doc1 must already have been closed by watermark fail-closed hook"
+    );
+
+    // 2. Display-capture protection loss hook (`purge_documents_for_display_protection_loss`)
+    //    must immediately tear down all remaining editor sessions (`doc2`) while keeping
+    //    the desktop session authenticated (not logged out).
+    let loss_summary = desktop.purge_documents_for_display_protection_loss();
+    assert!(loss_summary.purged_secret_targets >= 1);
+    assert_eq!(
+        mgr.active_session_count(),
+        0,
+        "display-protection loss hook MUST tear down all remaining EditorRuntimeManager sessions"
+    );
+    assert_eq!(desktop.open_document_session_count(), 0);
+}

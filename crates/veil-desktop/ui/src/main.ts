@@ -3,6 +3,7 @@ import {
   closeDocumentSession,
   formatIpcError,
   getDisplayProtectionStatus,
+  getSecurityPosture,
   lockSession,
   login,
   logout,
@@ -13,6 +14,7 @@ import {
   sessionState,
   verifyTotp,
   type AppStatusDto,
+  type DesktopSecurityPostureDto,
   type DisplayProtectionSnapshotDto,
   type OpenDocumentSessionDto,
   type SessionStateDto,
@@ -27,6 +29,7 @@ import {
   applyDisplayProtectionPolicySnapshot,
   DesktopWatermarkCoordinator,
   formatDisplayProtectionSummary,
+  formatSecurityPostureSummary,
   handleSessionPurgedPolicyEvent,
   type DisplayProtectionUiDeps,
 } from "./desktopSecurityGuards";
@@ -87,6 +90,7 @@ interface UiState {
   status: AppStatusDto | null;
   session: SessionStateDto | null;
   displayProtection: DisplayProtectionSnapshotDto | null;
+  securityPosture: DesktopSecurityPostureDto | null;
   lokRuntime: LokRuntimeStatusDto | null;
   notice: string | null;
   error: string | null;
@@ -97,6 +101,7 @@ const state: UiState = {
   status: null,
   session: null,
   displayProtection: null,
+  securityPosture: null,
   lokRuntime: null,
   notice: null,
   error: null,
@@ -584,8 +589,12 @@ function isWikiDocumentStillEligibleForDisplay(
   }
   if (
     doc.watermark_required &&
-    watermarkCoordinator.getSpec(doc.document_session_id) === null
+    (!watermarkCoordinator.getSpec(doc.document_session_id) ||
+      Boolean(watermarkCoordinator.getError(doc.document_session_id)))
   ) {
+    return false;
+  }
+  if (!watermarkCoordinator.isDocumentWatermarkEligibleForDisplay(doc)) {
     return false;
   }
   return true;
@@ -1096,6 +1105,10 @@ function renderStatusCard(): HTMLElement {
           formatDisplayProtectionSummary(state.displayProtection),
         ],
         [
+          "OS Sandbox Posture",
+          formatSecurityPostureSummary(state.securityPosture),
+        ],
+        [
           "Office WYSIWYG (LOK)",
           state.lokRuntime === null
             ? "Probing runtime…"
@@ -1109,6 +1122,10 @@ function renderStatusCard(): HTMLElement {
         [
           "Display Protection",
           formatDisplayProtectionSummary(state.displayProtection),
+        ],
+        [
+          "OS Sandbox Posture",
+          formatSecurityPostureSummary(state.securityPosture),
         ],
       ];
 
@@ -2288,6 +2305,15 @@ async function handleOpenInSecureViewer(
   });
 }
 
+async function ensureSecurityPostureLoaded(): Promise<DesktopSecurityPostureDto | null> {
+  try {
+    state.securityPosture = await getSecurityPosture();
+    return state.securityPosture;
+  } catch {
+    return state.securityPosture;
+  }
+}
+
 async function ensureLokRuntimeStatusLoaded(): Promise<LokRuntimeStatusDto | null> {
   if (state.lokRuntime !== null) {
     return state.lokRuntime;
@@ -2298,6 +2324,23 @@ async function ensureLokRuntimeStatusLoaded(): Promise<LokRuntimeStatusDto | nul
   } catch {
     return null;
   }
+}
+
+async function closeOrphanedLokOnFailure(
+  docId: string,
+  closeDocumentSession: boolean,
+): Promise<void> {
+  try {
+    await lokCloseDocument({
+      document_session_id: docId,
+      close_document_session: closeDocumentSession,
+    });
+  } catch {
+    // Best-effort cleanup so an IPC failure never masks the original open failure.
+  }
+  destroyWatermarkForDocument(docId);
+  lokController.purgeLocalOnly("open_ui_failed");
+  await refreshSnapshot();
 }
 
 async function openOfficeDocumentInLok(
@@ -2317,33 +2360,31 @@ async function openOfficeDocumentInLok(
   });
   const doc = opened.document;
   const docId = doc.document_session_id;
-  watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec);
-  await refreshSnapshot(new Set([docId]));
-  const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
-  if (!wmGate.ok) {
-    try {
-      await lokCloseDocument({
-        document_session_id: docId,
-        close_document_session: true,
-      });
-    } catch {
-      // Best-effort close on watermark gate failure.
+  try {
+    watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec);
+    await refreshSnapshot(new Set([docId]));
+    const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
+    if (!wmGate.ok) {
+      await closeOrphanedLokOnFailure(docId, true);
+      setBanner(null, wmGate.reason);
+      return;
     }
-    destroyWatermarkForDocument(docId);
-    lokController.purgeLocalOnly("watermark_gate_failed");
-    await refreshSnapshot();
-    setBanner(null, wmGate.reason);
-    return;
-  }
-  if (prevLokDocId && prevLokDocId !== docId) {
-    destroyWatermarkForDocument(prevLokDocId);
-  }
-  const openedInUi = await lokController.openOpenedDocument(
-    opened,
-    state.session?.session_id,
-  );
-  if (!openedInUi) {
-    return;
+    if (prevLokDocId && prevLokDocId !== docId) {
+      destroyWatermarkForDocument(prevLokDocId);
+    }
+    const openedInUi = await lokController.openOpenedDocument(
+      opened,
+      state.session?.session_id,
+      { closeDocumentSessionOnFailure: true },
+    );
+    if (!openedInUi) {
+      destroyWatermarkForDocument(docId);
+      await refreshSnapshot();
+      return;
+    }
+  } catch (err) {
+    await closeOrphanedLokOnFailure(docId, true);
+    throw err;
   }
   setBanner(
     `Opened "${doc.virtual_path}" in sandboxed LibreOfficeKit WYSIWYG canvas (${opened.format.toUpperCase()}, ${opened.sandbox_tier}).`,
@@ -2370,13 +2411,21 @@ async function handleOpenExistingInLok(
       expected_session_id: state.session?.session_id,
       close_previous_sessions: false,
     });
-    watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec);
-    const openedInUi = await lokController.openOpenedDocument(
-      opened,
-      state.session?.session_id,
-    );
-    if (!openedInUi) {
-      return;
+    try {
+      watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec);
+      const openedInUi = await lokController.openOpenedDocument(
+        opened,
+        state.session?.session_id,
+        { closeDocumentSessionOnFailure: false },
+      );
+      if (!openedInUi) {
+        destroyWatermarkForDocument(docId);
+        await refreshSnapshot();
+        return;
+      }
+    } catch (err) {
+      await closeOrphanedLokOnFailure(docId, false);
+      throw err;
     }
     setBanner(
       `Opened "${doc.virtual_path}" in sandboxed LibreOfficeKit WYSIWYG canvas (${opened.format.toUpperCase()}, ${opened.sandbox_tier}).`,
@@ -2489,6 +2538,9 @@ async function bootstrap(): Promise<void> {
     await workspaceBrowser.attachSyncEventListener();
     const initialDisplayProtection = await getDisplayProtectionStatus();
     applyDisplayProtectionSnapshot(initialDisplayProtection, false);
+    void ensureSecurityPostureLoaded().then(() => {
+      render();
+    });
     void ensureLokRuntimeStatusLoaded().then(() => {
       render();
     });

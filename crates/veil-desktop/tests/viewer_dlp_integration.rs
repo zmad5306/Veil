@@ -1301,9 +1301,10 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
         open_view_only_descriptor_inner(&desktop, &viewer, &req5),
         Err(DesktopError::CapabilityDenied(_))
     ));
+    assert_eq!(desktop.open_document_session_count(), 0);
     assert!(matches!(
         fetch_view_only_payload_inner(&desktop, &viewer, &req5),
-        Err(DesktopError::CapabilityDenied(_))
+        Err(DesktopError::DocumentSessionNotFound(_) | DesktopError::CapabilityDenied(_))
     ));
     assert_eq!(viewer.active_session_count(), 0);
 }

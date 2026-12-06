@@ -32,8 +32,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::editor_io::{
     ScopedPurgeGuard, collect_target_device_pubkeys_with_guard, parse_optional_cipher_suite,
-    read_tracked_collaborators, rollback_uncommitted_blob, set_manifest_shares,
-    unlock_manifest_with_mode, update_workspace_manifest_with_retry,
+    rollback_uncommitted_blob, set_manifest_shares, unlock_manifest_with_mode,
+    update_workspace_manifest_with_retry,
 };
 use crate::editor_runtime::{
     DEFAULT_MAX_EDITOR_DOCUMENT_BYTES, EditableDocumentContent, EditableDocumentFormat,
@@ -4425,19 +4425,20 @@ pub async fn wiki_create_subpage_inner(
             })?;
             promoted_meta_handle.purge_now();
 
-            // Step C: Collect recipients for the new subpage (only if explicit recipients are given,
-            // or caller's own devices; note tracked collaborators are only queried when non-empty
-            // and fail-closed on 403 / prune on 404).
-            let mut tracked_collaborators = read_tracked_collaborators(
-                backend.as_ref(),
-                &op_registry,
-                &crypto_ws_id,
-                &mctx,
-                parent_resource_id.as_str(),
-            )
-            .await?;
-            // Include any active server recipients on parent if caller is Admin/Owner (if Editor,
-            // only wrap for caller's active devices unless explicit_recipient_users were requested).
+            // Step C: Collect recipients for the new subpage strictly from server-authoritative
+            // `parent_retrieved.active_recipient_user_ids` (never from stale `WorkspaceManifest`
+            // `shares:<parent_resource_id>`).
+            // - For Admin/Owner callers (`PolicyAction::KeyRotate` allowed), the server returns
+            //   the exact non-revoked recipient user IDs at `current_key_version`, ensuring
+            //   revoked parent collaborators are never resurrected with the new subpage's DEK.
+            // - For non-Admin Editor callers, the server returns an empty list so promotion
+            //   wraps the new subpage strictly for the caller's active devices (plus any
+            //   explicit `additional_recipient_users`) instead of failing with 403 Forbidden.
+            let mut tracked_collaborators: BTreeSet<String> = parent_retrieved
+                .active_recipient_user_ids
+                .iter()
+                .cloned()
+                .collect();
             let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
             tracked_collaborators.remove(&caller_user_id);
 

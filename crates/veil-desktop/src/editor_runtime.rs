@@ -2819,17 +2819,57 @@ impl EditorRuntimeManager {
         Self::new(config, backend)
     }
 
-    /// Attaches a `Weak` lifecycle cleanup hook to `state.session_purge_registry()` so
-    /// `lock_session`, `logout`, `WindowEvent::CloseRequested`/`Destroyed`, and
-    /// `RunEvent::ExitRequested`/`Exit` deterministically tear down the editor runtime
-    /// and zeroize all editor buffers without creating an `Arc` reference cycle.
+    /// Attaches `Weak` lifecycle cleanup hooks to ALL desktop security registries:
+    /// 1. `state.session_purge_registry()` (`lock_session`, `logout`, login switch,
+    ///    `WindowEvent::CloseRequested`/`Destroyed`, `RunEvent::ExitRequested`/`Exit`, token expiry)
+    /// 2. `state.register_document_close_hook(...)` (explicit close, workspace switch, claim expiry)
+    /// 3. `state.register_document_loss_hook(...)` (OS display-capture protection loss)
+    /// 4. `state.watermark_state().register_fail_closed_hook(...)` (`#44` watermark tamper/fail-closed)
+    ///
+    /// Deterministically tears down the editor runtime / affected session and zeroizes all
+    /// editor buffers without creating an `Arc` reference cycle.
     pub fn attach_to_desktop_state(self: &Arc<Self>, state: &DesktopAppState) -> u64 {
-        let weak = Arc::downgrade(self);
-        state.session_purge_registry().register_hook(move |reason| {
-            if let Some(manager) = weak.upgrade() {
+        let weak_session = Arc::downgrade(self);
+        let hook_id = state.session_purge_registry().register_hook(move |reason| {
+            if let Some(manager) = weak_session.upgrade() {
                 let _ = manager.shutdown_all_for_purge(&format!("session_purge:{reason:?}"));
             }
-        })
+        });
+
+        let weak_doc_close = Arc::downgrade(self);
+        state.register_document_close_hook(move |doc_id| {
+            weak_doc_close.upgrade().map_or(0, |manager| {
+                manager
+                    .close_session(doc_id)
+                    .map_or(0, |resp| resp.purged_targets)
+            })
+        });
+
+        let weak_loss = Arc::downgrade(self);
+        state.register_document_loss_hook(move || {
+            weak_loss.upgrade().map_or(0, |manager| {
+                manager
+                    .shutdown_all_for_purge("display_protection_loss")
+                    .purged_secret_targets
+            })
+        });
+
+        let weak_wm = Arc::downgrade(self);
+        state
+            .watermark_state()
+            .register_fail_closed_hook(move |doc_id, reason| {
+                if let Some(manager) = weak_wm.upgrade()
+                    && manager.close_session(doc_id).is_ok()
+                {
+                    tracing::warn!(
+                        document_session_id = %doc_id,
+                        reason = reason,
+                        "closed and zeroized embedded editor session on watermark fail-closed"
+                    );
+                }
+            });
+
+        hook_id
     }
 
     /// Returns the active [`EditorRuntimeConfig`].
@@ -3335,6 +3375,15 @@ impl EditorRuntimeManager {
         document_session_id: Uuid,
         expected_session_id: Option<Uuid>,
     ) -> Result<EditorBufferDto, DesktopError> {
+        if let Some(reason) = state
+            .watermark_state()
+            .fail_closed_reason(document_session_id)
+        {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
+
         let owner_session_id = {
             let guard = lock_unpoisoned(&self.inner);
             let Some(session) = guard.sessions.get(&document_session_id) else {
@@ -3386,6 +3435,11 @@ impl EditorRuntimeManager {
         request: EditorApplyEditRequest,
     ) -> Result<EditorBufferDto, DesktopError> {
         let doc_id = request.document_session_id;
+        if let Some(reason) = state.watermark_state().fail_closed_reason(doc_id) {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
         let (start_epoch, owner_session_id) = {
             let guard = lock_unpoisoned(&self.inner);
             let Some(session) = guard.sessions.get(&doc_id) else {
@@ -3676,6 +3730,15 @@ impl EditorRuntimeManager {
         document_session_id: Uuid,
         expected_session_id: Option<Uuid>,
     ) -> Result<(Zeroizing<Vec<u8>>, u64, Uuid), DesktopError> {
+        if let Some(reason) = state
+            .watermark_state()
+            .fail_closed_reason(document_session_id)
+        {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "watermark fail-closed tripped for document: {reason}"
+            )));
+        }
+
         let owner_session_id = {
             let guard = lock_unpoisoned(&self.inner);
             let Some(session) = guard.sessions.get(&document_session_id) else {

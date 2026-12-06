@@ -1667,8 +1667,11 @@ async fn watermark_rejects_expired_capability_claim_and_evicts_expired_session_c
         .await
         .unwrap_err();
     assert!(
-        matches!(cached_expired_err, DesktopError::CapabilityDenied(_)),
-        "expected CapabilityDenied on cached path after claim expiry, got: {cached_expired_err:?}"
+        matches!(
+            cached_expired_err,
+            DesktopError::CapabilityDenied(_) | DesktopError::DocumentSessionNotFound(_)
+        ),
+        "expected CapabilityDenied or DocumentSessionNotFound on cached path after claim expiry purge, got: {cached_expired_err:?}"
     );
 
     // Non-expired doc_b still succeeds cleanly from cache.
@@ -1742,12 +1745,13 @@ async fn watermark_rejects_expired_capability_claim_and_evicts_expired_session_c
     assert!(
         matches!(
             session_expired_err,
-            DesktopError::Server {
-                status: 401 | 403,
-                ..
-            }
+            DesktopError::SessionLocked(_)
+                | DesktopError::Server {
+                    status: 401 | 403,
+                    ..
+                }
         ),
-        "expected cached context to evict past profile.expires_at and fail with 401/403, got: {session_expired_err:?}"
+        "expected cached context to evict past profile.expires_at and fail with SessionLocked or 401/403, got: {session_expired_err:?}"
     );
     assert!(
         !watermark_state.has_cached_context(),

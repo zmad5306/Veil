@@ -94,6 +94,11 @@ export interface LokOpenDocumentRequest {
   close_previous_sessions?: boolean;
 }
 
+export interface LokInitialEventDto {
+  event: string;
+  payload: Record<string, unknown>;
+}
+
 export interface LokOpenDocumentResponseDto {
   document: OpenDocumentSessionDto;
   metadata: LokDocumentMetadataDto;
@@ -102,6 +107,7 @@ export interface LokOpenDocumentResponseDto {
   watermark_spec: WatermarkSpecDto;
   sandbox_tier: string;
   purged_previous_sessions: number;
+  initial_events?: LokInitialEventDto[];
 }
 
 export interface LokRenderTileRequest {

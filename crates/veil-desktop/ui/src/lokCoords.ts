@@ -111,8 +111,73 @@ export function clampDpr(dpr: number): number {
   return Math.min(3, Math.max(1, dpr));
 }
 
+export const MIN_EFFECTIVE_DPR = 0.25;
+
+/**
+ * Clamps an effective canvas backing-store scale factor (`backingPx / cssPx`)
+ * to `(0, 3]`, permitting sub-1.0 uniform downscaling when a viewport exceeds
+ * `MAX_LOK_TILE_DIMENSION_PX` (`2048` px) in CSS pixels.
+ */
+export function clampEffectiveDpr(scale: number): number {
+  if (!Number.isFinite(scale) || scale <= 0) {
+    return 1;
+  }
+  return Math.min(3, Math.max(MIN_EFFECTIVE_DPR, scale));
+}
+
+export interface EffectiveCanvasMetrics {
+  backingWidth: number;
+  backingHeight: number;
+  effectiveDpr: number;
+}
+
+/**
+ * Computes uniform aspect-ratio-preserving `<canvas>` backing-store dimensions
+ * and effective scale (`effectiveDpr = backingPx / cssPx`) bounded strictly by
+ * `maxBackingDimPx` (2048 px) on both axes so HiDPI viewports wider than
+ * `2048 / dpr` CSS px never distort aspect ratio, clip tiles, or offset clicks.
+ */
+export function computeEffectiveCanvasMetrics(
+  viewportWidthCss: number,
+  viewportHeightCss: number,
+  rawDpr: number,
+  maxBackingDimPx: number = MAX_LOK_TILE_DIMENSION_PX,
+): EffectiveCanvasMetrics {
+  const safeW =
+    Number.isFinite(viewportWidthCss) && viewportWidthCss > 0
+      ? viewportWidthCss
+      : 1;
+  const safeH =
+    Number.isFinite(viewportHeightCss) && viewportHeightCss > 0
+      ? viewportHeightCss
+      : 1;
+  const safeMax =
+    Number.isFinite(maxBackingDimPx) && maxBackingDimPx >= 1
+      ? Math.floor(maxBackingDimPx)
+      : MAX_LOK_TILE_DIMENSION_PX;
+  const requestedDpr = clampDpr(rawDpr);
+  const uniformScale = Math.min(requestedDpr, safeMax / safeW, safeMax / safeH);
+  const backingWidth = Math.max(
+    1,
+    Math.min(safeMax, Math.round(safeW * uniformScale)),
+  );
+  const backingHeight = Math.max(
+    1,
+    Math.min(safeMax, Math.round(safeH * uniformScale)),
+  );
+  const effectiveDpr =
+    uniformScale > 0 && Number.isFinite(uniformScale)
+      ? uniformScale
+      : backingWidth / safeW;
+  return {
+    backingWidth,
+    backingHeight,
+    effectiveDpr,
+  };
+}
+
 export function zoomBucketKey(zoom: number, dpr: number): number {
-  return Math.round(clampZoom(zoom) * clampDpr(dpr) * 100);
+  return Math.round(clampZoom(zoom) * clampEffectiveDpr(dpr) * 100);
 }
 
 export function twipsPerCssPx(zoom: number): number {
@@ -173,7 +238,7 @@ export function twipRectToViewportDeviceRect(
   zoom: number,
   dpr: number,
 ): DeviceRect {
-  const safeDpr = clampDpr(dpr);
+  const safeDpr = clampEffectiveDpr(dpr);
   const safeScrollX = Number.isFinite(scrollXCss) ? scrollXCss : 0;
   const safeScrollY = Number.isFinite(scrollYCss) ? scrollYCss : 0;
   const xCss = twipsToCssPx(rect.x, zoom) - safeScrollX;
@@ -232,7 +297,7 @@ export function computeVisibleTileGrid(
   }
 
   const zoom = clampZoom(params.zoom);
-  const dpr = clampDpr(params.dpr);
+  const dpr = clampEffectiveDpr(params.dpr);
   const safePart =
     Number.isInteger(params.part) && params.part >= 0 ? params.part : 0;
   const safeDocWidthTwips = Math.min(

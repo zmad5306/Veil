@@ -13,6 +13,7 @@
 
 import {
   formatIpcError,
+  type DesktopSecurityPostureDto,
   type DisplayProtectionSnapshotDto,
   type OpenDocumentSessionDto,
   type SessionPurgeEventDto,
@@ -150,6 +151,25 @@ export class DesktopWatermarkCoordinator {
 
   getTamperLockedReason(docId: string): string | undefined {
     return this.tamperLockedReasons.get(docId);
+  }
+
+  /**
+   * Fail-closed display eligibility check for mandatory `#44` watermarks.
+   * Note `getSpec()` returns `WatermarkSpecDto | undefined` (never `null`), so
+   * a missing (`undefined`) spec or recorded watermark error MUST fail closed.
+   */
+  isDocumentWatermarkEligibleForDisplay(doc: OpenDocumentSessionDto): boolean {
+    const docId = doc.document_session_id;
+    if (this.isTamperLocked(docId)) {
+      return false;
+    }
+    if (
+      doc.watermark_required &&
+      (!this.getSpec(docId) || Boolean(this.getError(docId)))
+    ) {
+      return false;
+    }
+    return true;
   }
 
   setVerifiedSpec(docId: string, spec: WatermarkSpecDto): void {
@@ -496,4 +516,18 @@ export function formatDisplayProtectionSummary(
   }
   const verifiedCount = snapshot.windows.filter((w) => w.compliant).length;
   return `Active (${snapshot.configured_mode}, ${snapshot.enforcement}, ${verifiedCount}/${snapshot.windows.length} window(s))`;
+}
+
+export function formatSecurityPostureSummary(
+  posture: DesktopSecurityPostureDto | null,
+): string {
+  if (!posture) {
+    return "Probing OS sandbox…";
+  }
+  if (!posture.sandbox_compliant) {
+    return posture.sandbox_denial_reason
+      ? `BLOCKED (Fail-Closed) · ${posture.active_confinement_tier} · ${posture.sandbox_denial_reason}`
+      : `BLOCKED (Fail-Closed) · ${posture.active_confinement_tier}`;
+  }
+  return `${posture.active_confinement_tier} (${posture.enforcement_mode}, ${posture.active_executor_name})`;
 }

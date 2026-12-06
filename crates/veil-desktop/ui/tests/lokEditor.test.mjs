@@ -12,7 +12,9 @@ import {
 import { LokEditorController } from "../src/lokCanvas.ts";
 import {
   clampDpr,
+  clampEffectiveDpr,
   clampZoom,
+  computeEffectiveCanvasMetrics,
   computeFitWidthZoom,
   computeVisibleTileGrid,
   computeWriterPageIndicator,
@@ -29,6 +31,10 @@ import {
 } from "../src/lokCoords.ts";
 import {
   detectLokDocumentFormat,
+  EVENT_LOK_CELL_ADDRESS,
+  EVENT_LOK_CELL_FORMULA,
+  EVENT_LOK_CURSOR,
+  EVENT_LOK_STATE_CHANGED,
   isBlockedUnoCommandClient,
   isOfficeLokFilename,
   LOK_TILE_BINARY_HEADER_BYTES,
@@ -2961,4 +2967,319 @@ test("23. N5: Detached-buffer Uint8Array and Uint8ClampedArray passed to normali
     },
   );
 });
+
+// ---------------------------------------------------------------------------
+// Area 24 (PR2 Item 5): HiDPI >2048px Backing-Store Clamp Uniform Scaling
+// ---------------------------------------------------------------------------
+
+test("24. PR2 Item 5: HiDPI windows exceeding 2048 backing px (1400x900 @ DPR 2, portrait, ultrawide) scale uniformly across tiles, overlay, and pointer-to-twips", async () => {
+  // 1. Pure math verification
+  const landscape = computeEffectiveCanvasMetrics(1400, 900, 2);
+  assert.equal(landscape.backingWidth, 2048);
+  assert.equal(landscape.backingHeight, Math.round(900 * (2048 / 1400)));
+  assert.ok(
+    Math.abs(landscape.effectiveDpr - 2048 / 1400) < 1e-6,
+    `effectiveDpr must be 2048/1400, got ${landscape.effectiveDpr}`,
+  );
+  assert.ok(
+    Math.abs(
+      landscape.backingWidth / landscape.backingHeight - 1400 / 900,
+    ) < 0.002,
+    "aspect ratio MUST be preserved uniformly when hitting 2048px width cap",
+  );
+
+  const portrait = computeEffectiveCanvasMetrics(900, 1400, 2);
+  assert.equal(portrait.backingHeight, 2048);
+  assert.equal(portrait.backingWidth, Math.round(900 * (2048 / 1400)));
+  assert.ok(Math.abs(portrait.effectiveDpr - 2048 / 1400) < 1e-6);
+
+  // Ultrawide CSS > 2048px at DPR 1 requires sub-1.0 effectiveDpr (must not clamp up to 1.0!)
+  const ultrawide = computeEffectiveCanvasMetrics(2560, 1000, 1);
+  assert.equal(ultrawide.backingWidth, 2048);
+  assert.equal(ultrawide.backingHeight, 800);
+  assert.ok(Math.abs(ultrawide.effectiveDpr - 0.8) < 1e-6);
+  assert.equal(clampEffectiveDpr(0.8), 0.8);
+
+  // 2. End-to-end LokEditorController verification at 1400x900 CSS px @ DPR 2
+  const restore = installMockDomGlobals();
+  try {
+    globalThis.window.devicePixelRatio = 2;
+    const bus = createEventBusIpcMock({ docType: "text" });
+    const controller = new LokEditorController({ ipc: bus.ipc });
+    const card = controller.getElement();
+
+    const viewportEl = card.querySelectorAll((n) =>
+      n.className.includes("lok-canvas-viewport"),
+    )[0];
+    const tileCanvas = card.querySelectorAll((n) =>
+      n.className.includes("lok-tile-canvas"),
+    )[0];
+    const overlayCanvas = card.querySelectorAll((n) =>
+      n.className.includes("lok-overlay-canvas"),
+    )[0];
+    assert.ok(viewportEl && tileCanvas && overlayCanvas);
+
+    // Override viewport CSS size to 1400x900 and backing rect to match CSS 1400x900.
+    viewportEl.clientWidth = 1400;
+    viewportEl.clientHeight = 900;
+    tileCanvas.getBoundingClientRect = () => ({
+      left: 100,
+      top: 50,
+      width: 1400,
+      height: 900,
+    });
+
+    const openResp = makeSampleOpenResponse("text", "docx", {
+      docId: "doc-hidpi-1400",
+    });
+    openResp.metadata.width_twips = 1400 * 15; // 1400 CSS px wide at zoom 1.0
+    openResp.metadata.height_twips = 900 * 15; // 900 CSS px tall at zoom 1.0
+
+    const ok = await controller.openOpenedDocument(openResp, "sess-1");
+    assert.equal(ok, true);
+
+    // Canvas backing dimensions MUST be 2048 x 1317 (NOT distorted 2048 x 1800!)
+    assert.equal(tileCanvas.width, 2048);
+    assert.equal(tileCanvas.height, landscape.backingHeight);
+    assert.equal(overlayCanvas.width, 2048);
+    assert.equal(overlayCanvas.height, landscape.backingHeight);
+
+    // Every painted tile MUST stay inside [0..2048, 0..backingHeight] without clipping off right edge!
+    const tileCtx = tileCanvas.getContext("2d");
+    assert.ok(tileCtx.putImageDataCalls.length > 0, "tiles must have been painted");
+    for (const paint of tileCtx.putImageDataCalls) {
+      assert.ok(
+        paint.dx >= 0 && paint.dx + paint.width <= tileCanvas.width + 2,
+        `painted tile X (${paint.dx} + ${paint.width}) must fit inside backingWidth=${tileCanvas.width}`,
+      );
+      assert.ok(
+        paint.dy >= 0 && paint.dy + paint.height <= tileCanvas.height + 2,
+        `painted tile Y (${paint.dy} + ${paint.height}) must fit inside backingHeight=${tileCanvas.height}`,
+      );
+    }
+
+    // Cursor overlay at twips (1200*15, 600*15) -> CSS (1200, 600) MUST paint at effectiveDpr,
+    // NOT raw DPR 2 (which would clip at X=2400 > 2048)!
+    bus.emit("cursor", {
+      document_session_id: "doc-hidpi-1400",
+      rect_twips: { x: 1200 * 15, y: 600 * 15, width: 30, height: 240 },
+    });
+    const overlayCtx = overlayCanvas.getContext("2d");
+    const lastCaret = overlayCtx.fillRectCalls.at(-1);
+    assert.ok(lastCaret, "cursor caret must be drawn on overlay canvas");
+    assert.equal(
+      lastCaret.x,
+      Math.round(1200 * landscape.effectiveDpr),
+      "cursor X must use uniform effectiveDpr (inside 2048px canvas)",
+    );
+    assert.equal(
+      lastCaret.y,
+      Math.round(600 * landscape.effectiveDpr),
+      "cursor Y must use uniform effectiveDpr",
+    );
+
+    // Clicking at CSS (1200, 600) inside canvas (clientX=1300, clientY=650) MUST map cleanly to twips (18000, 9000)!
+    tileCanvas.dispatchEvent({
+      type: "mousedown",
+      clientX: 100 + 1200,
+      clientY: 50 + 600,
+      button: 0,
+      buttons: 1,
+      detail: 1,
+      preventDefault: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const mouseCall = bus.calls.postMouse.at(-1);
+    assert.ok(mouseCall, "mousedown must dispatch lokPostMouse");
+    assert.ok(
+      Math.abs(mouseCall.x_twips - 1200 * 15) <= 15,
+      `click X twips (${mouseCall.x_twips}) must stay within 1 CSS px of ${1200 * 15}`,
+    );
+    assert.ok(
+      Math.abs(mouseCall.y_twips - 600 * 15) <= 15,
+      `click Y twips (${mouseCall.y_twips}) must stay within 1 CSS px of ${600 * 15}`,
+    );
+    controller.purgeLocalOnly("test_cleanup");
+  } finally {
+    restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Area 25 (PR2 Item 7a): Orphaned veil-lok-worker Cleanup on UI Open Failure
+// ---------------------------------------------------------------------------
+
+test("25. PR2 Item 7a: openOpenedDocument closes orphaned Rust veil-lok-worker via lokCloseDocument on every UI failure path (error-safe)", async () => {
+  const restore = installMockDomGlobals();
+  try {
+    // Case A: Pre-open mandatory watermark gate fails -> closes worker + doc session when requested
+    {
+      const bus = createEventBusIpcMock();
+      const ctrl = new LokEditorController({ ipc: bus.ipc });
+      const badOpen = makeSampleOpenResponse("text", "docx", {
+        docId: "doc-orphan-wm",
+        watermarkRequired: true,
+        serverVerified: false,
+      });
+      const ok = await ctrl.openOpenedDocument(badOpen, "sess-1", {
+        closeDocumentSessionOnFailure: true,
+      });
+      assert.equal(ok, false);
+      assert.equal(bus.calls.closeDocument.length, 1);
+      assert.deepEqual(bus.calls.closeDocument[0], {
+        document_session_id: "doc-orphan-wm",
+        close_document_session: true,
+      });
+    }
+
+    // Case B: Synchronous fail-closed purge inside onViewportOpen -> closes worker without closing pre-existing doc session when option is false
+    {
+      const bus = createEventBusIpcMock();
+      let ctrl;
+      ctrl = new LokEditorController({
+        ipc: bus.ipc,
+        onViewportOpen: () => {
+          ctrl.purgeLocalOnly("watermark_mount_failed");
+        },
+      });
+      const openResp = makeSampleOpenResponse("text", "docx", {
+        docId: "doc-orphan-viewport",
+      });
+      const ok = await ctrl.openOpenedDocument(openResp, "sess-1", {
+        closeDocumentSessionOnFailure: false,
+      });
+      assert.equal(ok, false);
+      assert.equal(bus.calls.closeDocument.length, 1);
+      assert.deepEqual(bus.calls.closeDocument[0], {
+        document_session_id: "doc-orphan-viewport",
+        close_document_session: false,
+      });
+    }
+
+    // Case C: attachLokEventListeners rejects AND lokCloseDocument itself throws -> error-safe cleanup returns false without throwing
+    {
+      const errors = [];
+      const closeAttempts = [];
+      const bus = createEventBusIpcMock({
+        ipc: {
+          listenCursor: async () => {
+            throw new Error("simulated listener attach failure");
+          },
+          lokCloseDocument: async (req) => {
+            closeAttempts.push(req);
+            throw new Error("simulated close IPC error");
+          },
+        },
+      });
+      const ctrl = new LokEditorController({
+        ipc: bus.ipc,
+        onError: (msg) => errors.push(msg),
+      });
+      const openResp = makeSampleOpenResponse("spreadsheet", "xlsx", {
+        docId: "doc-orphan-listener",
+      });
+      const ok = await ctrl.openOpenedDocument(openResp, "sess-1", {
+        closeDocumentSessionOnFailure: true,
+      });
+      assert.equal(ok, false);
+      assert.equal(closeAttempts.length, 1);
+      assert.deepEqual(closeAttempts[0], {
+        document_session_id: "doc-orphan-listener",
+        close_document_session: true,
+      });
+      assert.ok(errors.some((e) => e.includes("simulated listener attach failure")));
+    }
+  } finally {
+    restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Area 26 (PR2 Item 8a): Initial LOK Events Replay on Document Open
+// ---------------------------------------------------------------------------
+
+test("26. PR2 Item 8a: openOpenedDocument replays initial_events (cursor, Calc A1 formula/address, ribbon state) immediately without waiting for live events", async () => {
+  const restore = installMockDomGlobals();
+  let ctrl;
+  try {
+    const bus = createEventBusIpcMock({ docType: "spreadsheet" });
+    ctrl = new LokEditorController({ ipc: bus.ipc });
+    const openResp = makeSampleOpenResponse("spreadsheet", "xlsx", {
+      docId: "doc-init-events",
+    });
+    openResp.initial_events = [
+      {
+        event: EVENT_LOK_CURSOR,
+        payload: {
+          document_session_id: "doc-init-events",
+          rect_twips: { x: 300, y: 450, width: 30, height: 240 },
+        },
+      },
+      {
+        event: EVENT_LOK_CELL_ADDRESS,
+        payload: {
+          document_session_id: "doc-init-events",
+          cell_address: "C3",
+        },
+      },
+      {
+        event: EVENT_LOK_CELL_FORMULA,
+        payload: {
+          document_session_id: "doc-init-events",
+          formula: "=SUM(B1:B10)",
+        },
+      },
+      {
+        event: EVENT_LOK_STATE_CHANGED,
+        payload: {
+          document_session_id: "doc-init-events",
+          command: ".uno:Bold",
+          value: "true",
+        },
+      },
+      // Foreign document event MUST be ignored fail-closed!
+      {
+        event: EVENT_LOK_CELL_FORMULA,
+        payload: {
+          document_session_id: "doc-other-session",
+          formula: "=EXFIL()",
+        },
+      },
+    ];
+
+    const ok = await ctrl.openOpenedDocument(openResp, "sess-1");
+    assert.equal(ok, true);
+
+    const card = ctrl.getElement();
+    const cellAddrEl = card.querySelectorAll(
+      (n) => n.tagName === "INPUT" && n.className.includes("lok-cell-address-input"),
+    )[0];
+    const formulaInput = card.querySelectorAll(
+      (n) => n.tagName === "INPUT" && n.className.includes("lok-formula-input"),
+    )[0];
+    const boldBtn = card.querySelectorAll(
+      (n) => n.getAttribute("data-lok-cmd") === ".uno:Bold",
+    )[0];
+    const overlayCanvas = card.querySelectorAll((n) =>
+      n.className.includes("lok-overlay-canvas"),
+    )[0];
+
+    assert.equal(cellAddrEl?.value, "C3");
+    assert.equal(formulaInput?.value, "=SUM(B1:B10)");
+    assert.equal(
+      boldBtn?.classList.contains("lok-ribbon-btn-active"),
+      true,
+      "initial .uno:Bold=true state event must activate ribbon toggle immediately",
+    );
+    const overlayCtx = overlayCanvas.getContext("2d");
+    assert.ok(
+      overlayCtx.fillRectCalls.length > 0,
+      "initial cursor event must draw caret immediately on open",
+    );
+  } finally {
+    ctrl?.purgeLocalOnly("test_cleanup");
+    restore();
+  }
+});
+
 
