@@ -1497,6 +1497,7 @@ mod windows_live_tests {
         }
     }
 
+    #[allow(clippy::struct_excessive_bools)]
     #[derive(Debug, Serialize, Deserialize)]
     struct ChildProbeReport {
         is_appcontainer: bool,

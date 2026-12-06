@@ -62,7 +62,7 @@ bash scripts/verify-memory-scrubbing.sh
 Veil ships with a **completely isolated** Docker Compose environment (`docker-compose.yml`, project `veil-dev`) so local development never touches host databases, host Nextcloud instances, or non-loopback network interfaces:
 
 - **Dedicated Docker network (`veil-dev-net`) & project-scoped named volumes** (`veil_pg_data`, `veil_nextcloud_html`, `veil_nextcloud_data`).
-- **Loopback-only (`127.0.0.1`) port bindings** on non-default host ports (`54329` for Postgres, `8088` for Nextcloud) to prevent collisions with host services.
+- **Loopback-only (`127.0.0.1`) port bindings** on non-default host ports (`15432` for Postgres, `8088` for Nextcloud) to prevent collisions with host services and Windows Hyper-V ephemeral port exclusions.
 - **Least-privilege PostgreSQL isolation:** `docker/postgres/init-databases.sh` creates separate database roles and databases for `veil` (+ `veil_test` for integration tests) and `nextcloud`, revoking `PUBLIC` access between them.
 - **Headless Nextcloud provisioning:** `docker/nextcloud/post-installation.sh` automatically provisions a non-admin `veil_dev` account and `/Veil` WebDAV folder on first startup.
 - **Optional isolated Rust + Valgrind dev container:** `make dev-shell` launches a self-contained Rust + Valgrind shell attached directly to `veil-dev-net`.

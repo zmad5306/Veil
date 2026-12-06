@@ -13,7 +13,7 @@ use crate::secret::{SecretBytes32, SecretString};
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8443";
 
 /// Default local Docker PostgreSQL connection string for isolated development.
-pub const DEFAULT_DEV_DATABASE_URL: &str = "postgres://veil:veil_dev_db_pass@127.0.0.1:54329/veil";
+pub const DEFAULT_DEV_DATABASE_URL: &str = "postgres://veil:veil_dev_db_pass@127.0.0.1:15432/veil";
 
 /// Dev-only fallback key for encrypting TOTP seeds in local isolated dev stacks.
 /// Production deployments MUST supply `VEIL_TOTP_ENCRYPTION_KEY`.
@@ -418,7 +418,7 @@ mod tests {
     fn server_config_redacts_database_url_in_debug() {
         let cfg = ServerConfig::from_lookup(|key| match key {
             "DATABASE_URL" => {
-                Some("postgres://veil:super_secret_pw@127.0.0.1:54329/veil".to_owned())
+                Some("postgres://veil:super_secret_pw@127.0.0.1:15432/veil".to_owned())
             }
             "VEIL_TOTP_ENCRYPTION_KEY" => Some("aa".repeat(32)),
             "VEIL_CAPABILITY_SIGNING_KEY" => Some("bb".repeat(32)),

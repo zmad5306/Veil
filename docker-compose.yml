@@ -30,7 +30,7 @@ services:
       NEXTCLOUD_DB_PASSWORD: ${NEXTCLOUD_DB_PASSWORD:-veil_dev_nc_db_pass}
       NEXTCLOUD_DB_NAME: ${NEXTCLOUD_DB_NAME:-nextcloud}
     ports:
-      - "127.0.0.1:${VEIL_PG_PORT:-54329}:5432"
+      - "127.0.0.1:${VEIL_PG_PORT:-15432}:5432"
     volumes:
       - veil_pg_data:/var/lib/postgresql/data
       - ./docker/postgres/init-databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro
