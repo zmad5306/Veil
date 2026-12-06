@@ -5,7 +5,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::too_many_lines
+    clippy::too_many_lines,
+    clippy::assert_is_empty
 )]
 
 use std::collections::{BTreeMap, VecDeque};

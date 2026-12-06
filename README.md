@@ -117,6 +117,8 @@ npm --prefix crates/veil-desktop/ui run build
 cargo run -p veil-desktop
 ```
 
+See the [macOS Feature Showcase](docs/macos-showcase.md) for a visual walkthrough of Veil running locally on macOS (authentication, mandatory TOTP MFA, encrypted workspace browser, in-memory OOXML editor with DEK rotation, view-only DLP canvas rendering, dynamic watermarks, memory purge, and `NSWindowSharingNone` display-capture protection).
+
 ## Safety & Lint Policy
 
 - Workspace `[workspace.lints]` denies `unsafe_code`, `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks`, `clippy::multiple_unsafe_ops_per_block`, `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, and `clippy::dbg_macro` in production code (tests allow ergonomic assertions via `clippy.toml`).
