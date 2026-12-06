@@ -9,6 +9,7 @@ set -euo pipefail
 # Any new `unsafe` block or `allow(unsafe_code)` outside this exact list fails CI.
 AUDITED_FILES=(
   "crates/veil-crypto/src/memory.rs"
+  "crates/veil-lok-worker/src/ffi.rs"
   "crates/veil-sandbox/src/display_capture/macos.rs"
   "crates/veil-sandbox/src/display_capture/mod.rs"
   "crates/veil-sandbox/src/display_capture/windows.rs"
