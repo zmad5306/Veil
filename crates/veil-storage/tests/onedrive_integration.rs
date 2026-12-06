@@ -1186,7 +1186,7 @@ async fn onedrive_simple_upload_get_head_list_pagination_and_delete() {
     let ws = WorkspaceId::new("ws_simple_01").unwrap();
     backend.mount_workspace(&ws).await.unwrap();
 
-    assert!(backend.list_blobs(&ws).await.unwrap().is_empty());
+    assert_eq!(backend.list_blobs(&ws).await.unwrap(), Vec::new());
 
     let payloads: Vec<(&str, Vec<u8>)> = vec![
         ("blob_05", b"fifth-ciphertext".to_vec()),
@@ -1244,7 +1244,7 @@ async fn onedrive_simple_upload_get_head_list_pagination_and_delete() {
         .into_bytes()
         .await
         .unwrap();
-    assert!(fetched1.is_empty());
+    assert_eq!(fetched1, b"");
 
     backend
         .delete_blob(&addr3, Some(&versions["blob_03"]))
@@ -1699,7 +1699,7 @@ async fn onedrive_delta_sync_observation_conflicts_nameless_deletions_and_410_re
         assert!(evt.version.is_some());
     }
 
-    assert!(backend.poll_workspace_delta(&ws).await.unwrap().is_empty());
+    assert_eq!(backend.poll_workspace_delta(&ws).await.unwrap(), Vec::new());
 
     // Inject remote conflict artifacts: opaque `_conflict-` copy and OneDrive rename ` (1)`.
     server.inject_remote_blob("ws_delta_01", "blob_d1_conflict-20261204", b"branch-a");
