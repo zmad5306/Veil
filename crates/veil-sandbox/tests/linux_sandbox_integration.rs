@@ -531,6 +531,39 @@ fn linux_isolation_posture_assessment_and_lsm_detection() {
     assert!(!fallback.verified);
 }
 
+#[test]
+fn selinux_shipped_profile_declares_and_validates_process2_nnp_nosuid_transitions() {
+    assert!(
+        SELINUX_VEIL_WORKER_TE.contains("class process2 { nnp_transition nosuid_transition };"),
+        "shipped veil_worker.te must declare class process2 {{ nnp_transition nosuid_transition }} in require"
+    );
+    assert!(
+        SELINUX_VEIL_WORKER_TE.contains(
+            "allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };"
+        ),
+        "shipped veil_worker.te must allow supervisor process2 nnp_transition + nosuid_transition"
+    );
+    validate_selinux_policy(SELINUX_VEIL_WORKER_TE, SELINUX_VEIL_WORKER_FC)
+        .expect("shipped SELinux policy with process2 transition rules must validate");
+
+    let without_process2_allow = SELINUX_VEIL_WORKER_TE.replace(
+        "allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+        "",
+    );
+    assert!(
+        validate_selinux_policy(&without_process2_allow, SELINUX_VEIL_WORKER_FC).is_err(),
+        "SELinux policy omitting process2 transition rule must fail closed"
+    );
+
+    let worker_self_process2 = format!(
+        "{SELINUX_VEIL_WORKER_TE}\nallow veil_worker_t self:process2 {{ nnp_transition nosuid_transition }};\n"
+    );
+    assert!(
+        validate_selinux_policy(&worker_self_process2, SELINUX_VEIL_WORKER_FC).is_err(),
+        "SELinux policy granting process2 to veil_worker_t as subject must fail closed"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Live Linux Kernel Namespace & `seccomp-bpf` Integration Tests
 // ---------------------------------------------------------------------------
@@ -1099,6 +1132,99 @@ IFS= read -r _wait_forever
         assert!(
             matches!(shm_res, Err(SandboxError::SharedMemoryPurged)),
             "SharedMemoryRegion must be purged/scrubbed after trigger, got {shm_res:?}"
+        );
+    }
+
+    #[test]
+    fn linux_namespace_executor_recursive_ro_directory_mount_and_clean_child_b_teardown() {
+        let caps = probe_linux_namespace_capabilities();
+        if !caps.supported {
+            eprintln!(
+                "SKIPPED live recursive RO + teardown test on restricted runner: {}",
+                caps.detail
+            );
+            return;
+        }
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let ro_root = temp_dir.path().join("ro_tree");
+        let ro_nested = ro_root.join("nested");
+        fs::create_dir_all(&ro_nested).expect("create ro_tree/nested");
+        fs::write(ro_nested.join("fixture.txt"), "veil-nested-ro-ok\n")
+            .expect("write nested fixture");
+
+        // Disable seccomp so VFS EROFS on `/usr` and the recursive `readonly_mounts` directory
+        // is verified directly at the Linux VFS layer, and verify clean `terminate_and_reap`
+        // kills + reaps Child B and scrubs shared memory.
+        let config = LinuxNamespaceConfig::hardened_default().with_seccomp(None);
+        let executor =
+            LinuxNamespaceSandboxExecutor::new(config).with_io_timeout(Duration::from_secs(5));
+        let registry = PurgeRegistry::new();
+        let mut policy = SandboxPolicy::hardened_default();
+        policy.readonly_mounts.push(ro_root.clone());
+
+        let ro_nested_str = ro_nested.to_string_lossy().into_owned();
+        let script = format!(
+            r#"{POSIX_EMIT_VSPC_FRAME_FN}
+content=""
+IFS= read -r content < "{ro_nested_str}/fixture.txt"
+
+ro_write_blocked="no"
+if ! true > "{ro_nested_str}/escape.txt" 2>/dev/null; then
+  ro_write_blocked="yes"
+fi
+
+usr_write_blocked="no"
+if ! true > /usr/veil_ro_escape_probe 2>/dev/null; then
+  usr_write_blocked="yes"
+fi
+
+emit_frame "content=$content;ro_write_blocked=$ro_write_blocked;usr_write_blocked=$usr_write_blocked"
+IFS= read -r _hold_child_b_alive
+"#
+        );
+        let spec = SandboxSpawnSpec::new("/bin/sh", "linux-ns-recursive-ro-teardown")
+            .with_args(["-c", &script]);
+
+        let mut proc = executor
+            .spawn(spec, &policy, &registry)
+            .expect("spawn worker with directory readonly_mount");
+
+        let frame = proc
+            .channel()
+            .recv_frame()
+            .expect("receive VSPC verification frame");
+        let payload = String::from_utf8(frame.payload().to_vec()).expect("valid utf8");
+        let kv = parse_kv_payload(&payload);
+        assert_eq!(
+            kv.get("content").map(String::as_str),
+            Some("veil-nested-ro-ok")
+        );
+        assert_eq!(kv.get("ro_write_blocked").map(String::as_str), Some("yes"));
+        assert_eq!(kv.get("usr_write_blocked").map(String::as_str), Some("yes"));
+        assert!(!ro_nested.join("escape.txt").exists());
+
+        let shm_handle = proc.shared_memory().expect("shared memory present").clone();
+        shm_handle
+            .with_lock(|region| region.write_at(0, b"SENSITIVE-TEARDOWN-CHECK"))
+            .expect("write shm");
+
+        // Explicit terminate_and_reap must terminate Child B via cgroup.kill or Child A SIGTERM
+        // handler and scrub shared memory cleanly.
+        let start = Instant::now();
+        let status = proc.terminate_and_reap().expect("terminate_and_reap");
+        assert!(status.reaped);
+        assert!(status.forced_termination);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "terminate_and_reap must complete promptly"
+        );
+        assert!(!proc.is_alive().expect("is_alive after terminate_and_reap"));
+
+        let shm_res = shm_handle.with_lock(|region| region.read_at(0, 24));
+        assert!(
+            matches!(shm_res, Err(SandboxError::SharedMemoryPurged)),
+            "SharedMemoryRegion must be scrubbed after terminate_and_reap, got {shm_res:?}"
         );
     }
 

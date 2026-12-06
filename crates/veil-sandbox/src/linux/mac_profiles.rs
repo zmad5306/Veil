@@ -956,7 +956,8 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
         ));
     }
     // 2. Validate and strip `require { ... }` blocks by balanced brace span without dropping trailing text after `}`.
-    let without_require = strip_selinux_require_blocks(&comment_free)?;
+    let mut require_summary = SelinuxRequireSummary::default();
+    let without_require = strip_selinux_require_blocks(&comment_free, &mut require_summary)?;
     // 3. Parse remaining `.te` source into complete multi-line `;`-terminated statements and `m4` macros.
     let statements = parse_selinux_statements(&without_require)?;
 
@@ -969,6 +970,8 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
     let mut has_neverallow_home_dir = false;
     let mut has_neverallow_home_file = false;
     let mut has_neverallow_file_write = false;
+    let mut supervisor_process2_perms: std::collections::BTreeMap<String, (bool, bool)> =
+        std::collections::BTreeMap::new();
 
     for stmt in &statements {
         let lower = stmt.to_ascii_lowercase();
@@ -1057,10 +1060,12 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
                 )));
             }
 
-            if rule.keyword.eq_ignore_ascii_case("allow")
-                && selinux_subject_matches_worker(&rule.subjects)
-            {
-                validate_selinux_worker_allow_rule(&rule, stmt)?;
+            if rule.keyword.eq_ignore_ascii_case("allow") {
+                if selinux_subject_matches_worker(&rule.subjects) {
+                    validate_selinux_worker_allow_rule(&rule, stmt)?;
+                } else {
+                    record_selinux_supervisor_process2_allow(&rule, &mut supervisor_process2_perms);
+                }
             }
 
             if rule.keyword.eq_ignore_ascii_case("neverallow") {
@@ -1077,10 +1082,26 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
         }
     }
 
+    let has_supervisor_process2_transitions = supervisor_process2_perms
+        .values()
+        .any(|&(has_nnp, has_nosuid)| has_nnp && has_nosuid);
+
     let te_requirements: &[(&str, bool)] = &[
         ("policy_module(veil_worker, ...)", has_policy_module),
         ("type veil_worker_t;", has_worker_type),
         ("type veil_worker_exec_t;", has_exec_type),
+        (
+            "require class process2 { nnp_transition }",
+            require_summary.has_process2_nnp_transition,
+        ),
+        (
+            "require class process2 { nosuid_transition }",
+            require_summary.has_process2_nosuid_transition,
+        ),
+        (
+            "allow <supervisor> veil_worker_t:process2 { nnp_transition nosuid_transition }",
+            has_supervisor_process2_transitions,
+        ),
         ("neverallow socket creation", has_neverallow_sockets),
         ("neverallow ptrace", has_neverallow_ptrace),
         ("neverallow mount", has_neverallow_mount),
@@ -1528,7 +1549,16 @@ fn leading_selinux_ident(s: &str) -> &str {
     &s[..end]
 }
 
-fn validate_selinux_require_entry(entry: &str) -> Result<(), SandboxError> {
+#[derive(Debug, Default)]
+struct SelinuxRequireSummary {
+    has_process2_nnp_transition: bool,
+    has_process2_nosuid_transition: bool,
+}
+
+fn validate_selinux_require_entry(
+    entry: &str,
+    summary: &mut SelinuxRequireSummary,
+) -> Result<(), SandboxError> {
     let Some(ws_idx) = entry.find(char::is_whitespace) else {
         return Err(SandboxError::InvalidPolicy(format!(
             "SELinux .te `require` block contains malformed entry `{entry}`"
@@ -1585,10 +1615,25 @@ fn validate_selinux_require_entry(entry: &str) -> Result<(), SandboxError> {
                         "SELinux .te `require` block contains invalid class permissions `{entry}`"
                     )));
                 }
+                if cls_ident == "process2" {
+                    if perms.contains(&"nnp_transition") {
+                        summary.has_process2_nnp_transition = true;
+                    }
+                    if perms.contains(&"nosuid_transition") {
+                        summary.has_process2_nosuid_transition = true;
+                    }
+                }
             } else if !is_strict_selinux_ident(perms_part) {
                 return Err(SandboxError::InvalidPolicy(format!(
                     "SELinux .te `require` block contains invalid class permission `{entry}`"
                 )));
+            } else if cls_ident == "process2" {
+                if perms_part == "nnp_transition" {
+                    summary.has_process2_nnp_transition = true;
+                }
+                if perms_part == "nosuid_transition" {
+                    summary.has_process2_nosuid_transition = true;
+                }
             }
             Ok(())
         }
@@ -1598,7 +1643,10 @@ fn validate_selinux_require_entry(entry: &str) -> Result<(), SandboxError> {
     }
 }
 
-fn validate_selinux_require_block(inner: &str) -> Result<(), SandboxError> {
+fn validate_selinux_require_block(
+    inner: &str,
+    summary: &mut SelinuxRequireSummary,
+) -> Result<(), SandboxError> {
     if inner.contains('(')
         || inner.contains(')')
         || inner.contains('`')
@@ -1644,7 +1692,7 @@ fn validate_selinux_require_block(inner: &str) -> Result<(), SandboxError> {
                         "SELinux .te `require` block contains empty statement".to_owned(),
                     ));
                 }
-                validate_selinux_require_entry(&entry)?;
+                validate_selinux_require_entry(&entry, summary)?;
                 entry_count += 1;
                 entry_start = idx + 1;
             }
@@ -1661,7 +1709,10 @@ fn validate_selinux_require_block(inner: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn strip_selinux_require_blocks(input: &str) -> Result<String, SandboxError> {
+fn strip_selinux_require_blocks(
+    input: &str,
+    summary: &mut SelinuxRequireSummary,
+) -> Result<String, SandboxError> {
     let mut out = String::with_capacity(input.len());
     let mut i: usize = 0;
     let mut prev_is_ident = false;
@@ -1706,7 +1757,7 @@ fn strip_selinux_require_blocks(input: &str) -> Result<String, SandboxError> {
                                 .to_owned(),
                         ));
                     }
-                    validate_selinux_require_block(&input[(j + 1)..(k - 1)])?;
+                    validate_selinux_require_block(&input[(j + 1)..(k - 1)], summary)?;
                     out.push(' ');
                     i = k;
                     prev_is_ident = false;
@@ -2056,6 +2107,49 @@ fn validate_selinux_worker_allow_rule(
     }
 
     Ok(())
+}
+
+fn record_selinux_supervisor_process2_allow(
+    rule: &SelinuxAvRule<'_>,
+    supervisor_perms: &mut std::collections::BTreeMap<String, (bool, bool)>,
+) {
+    // Reject negated, wildcard, or excluded sets from satisfying the mandatory supervisor
+    // NNP + MS_NOSUID domain-transition allow rule.
+    if rule.subjects.negated
+        || rule.subjects.wildcard
+        || !rule.subjects.excluded.is_empty()
+        || rule.subjects.items.is_empty()
+        || rule.targets.negated
+        || rule.targets.wildcard
+        || !rule.targets.excluded.is_empty()
+        || !rule.targets.items.contains(&"veil_worker_t")
+        || rule.classes.negated
+        || rule.classes.wildcard
+        || !rule.classes.excluded.is_empty()
+        || !rule.classes.items.contains(&"process2")
+        || rule.perms.negated
+        || rule.perms.wildcard
+        || !rule.perms.excluded.is_empty()
+    {
+        return;
+    }
+
+    let grants_nnp = rule.perms.items.contains(&"nnp_transition");
+    let grants_nosuid = rule.perms.items.contains(&"nosuid_transition");
+    if !grants_nnp && !grants_nosuid {
+        return;
+    }
+
+    for &subj in &rule.subjects.items {
+        if subj == "veil_worker_t" || subj == "domain" {
+            continue;
+        }
+        let entry = supervisor_perms
+            .entry(subj.to_owned())
+            .or_insert((false, false));
+        entry.0 |= grants_nnp;
+        entry.1 |= grants_nosuid;
+    }
 }
 
 fn record_selinux_neverallow(
@@ -3518,6 +3612,77 @@ neverallow veil_worker_t file_type:file ~{ write create unlink };
                 "SELinux Wave 5 .fc PCRE bypass `{label}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn selinux_validator_enforces_process2_nnp_and_nosuid_transitions_fail_closed() {
+        validate_selinux_policy(SELINUX_VEIL_WORKER_TE, SELINUX_VEIL_WORKER_FC)
+            .expect("shipped SELinux veil_worker.te with process2 transitions must validate");
+
+        // Missing `nnp_transition` in allow rule fails closed.
+        let missing_nnp_allow = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+            "allow unconfined_t veil_worker_t:process2 nosuid_transition;",
+        );
+        assert!(
+            validate_selinux_policy(&missing_nnp_allow, SELINUX_VEIL_WORKER_FC).is_err(),
+            "missing nnp_transition allow rule must fail closed"
+        );
+
+        // Missing `nosuid_transition` in allow rule fails closed.
+        let missing_nosuid_allow = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+            "allow unconfined_t veil_worker_t:process2 nnp_transition;",
+        );
+        assert!(
+            validate_selinux_policy(&missing_nosuid_allow, SELINUX_VEIL_WORKER_FC).is_err(),
+            "missing nosuid_transition allow rule must fail closed"
+        );
+
+        // Removing the entire `allow ... process2` rule fails closed.
+        let missing_process2_allow = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+            "",
+        );
+        assert!(
+            validate_selinux_policy(&missing_process2_allow, SELINUX_VEIL_WORKER_FC).is_err(),
+            "missing process2 allow rule must fail closed"
+        );
+
+        // Missing `class process2` in `require` fails closed.
+        let missing_process2_require = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "class process2 { nnp_transition nosuid_transition };",
+            "",
+        );
+        assert!(
+            validate_selinux_policy(&missing_process2_require, SELINUX_VEIL_WORKER_FC).is_err(),
+            "missing require class process2 must fail closed"
+        );
+
+        // Missing one permission inside `require class process2` fails closed.
+        let partial_process2_require = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "class process2 { nnp_transition nosuid_transition };",
+            "class process2 { nnp_transition };",
+        );
+        assert!(
+            validate_selinux_policy(&partial_process2_require, SELINUX_VEIL_WORKER_FC).is_err(),
+            "partial require class process2 must fail closed"
+        );
+
+        // Granting `process2` to `veil_worker_t` as subject MUST remain strictly forbidden.
+        let worker_process2_grant = format!(
+            "{}\nallow veil_worker_t self:process2 {{ nnp_transition nosuid_transition }};\n",
+            normalize_lf(SELINUX_VEIL_WORKER_TE)
+        );
+        assert!(
+            validate_selinux_policy(&worker_process2_grant, SELINUX_VEIL_WORKER_FC).is_err(),
+            "veil_worker_t must never be granted process2 permissions as subject"
+        );
     }
 
     #[test]

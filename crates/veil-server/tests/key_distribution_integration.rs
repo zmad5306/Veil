@@ -1998,8 +1998,8 @@ async fn security_review_hardening_xff_spoofing_device_binding_cross_workspace_a
     assert_eq!(spoofed_body["error"]["code"], "EXPLICIT_ABAC_DENY");
     assert!(spoofed_body.get("envelopes").is_none());
 
-    // Rightmost corporate IP or proxy-overwritten X-Real-IP succeeds.
-    let real_ip_ok =
+    // Spoofed X-Real-IP MUST NOT override proxy-appended external X-Forwarded-For!
+    let spoofed_x_real_ip =
         srv.client
             .get(srv.url(
                 "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
@@ -2011,7 +2011,38 @@ async fn security_review_hardening_xff_spoofing_device_binding_cross_workspace_a
             .send()
             .await
             .unwrap();
+    assert_eq!(spoofed_x_real_ip.status(), StatusCode::FORBIDDEN);
+    let spoofed_real_body: Value = spoofed_x_real_ip.json().await.unwrap();
+    assert_eq!(spoofed_real_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+    assert!(spoofed_real_body.get("envelopes").is_none());
+
+    // Legitimate solo X-Real-IP (no X-Forwarded-For) from trusted loopback proxy succeeds.
+    let real_ip_ok =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-real-ip", "10.0.0.42")
+            .send()
+            .await
+            .unwrap();
     assert_eq!(real_ip_ok.status(), StatusCode::OK);
+
+    // Legitimate rightmost corporate X-Forwarded-For hop from trusted loopback proxy succeeds.
+    let xff_corp_ok =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-forwarded-for", "198.51.100.77, 10.0.0.42")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(xff_corp_ok.status(), StatusCode::OK);
 
     // 3. Cross-workspace user/device enumeration via GET /v1/users/{id}/devices/public-keys is blocked
     // with a uniform 404 identical to querying a nonexistent user.

@@ -685,8 +685,19 @@ fn linux_child_pre_exec(
     no_new_privs: bool,
     disable_core_dumps: bool,
 ) -> io::Result<()> {
-    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe and takes integer arguments.
-    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+    let sigkill = libc::c_ulong::try_from(libc::SIGKILL).unwrap_or(9);
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0)` is async-signal-safe and passes all
+    // four variadic trailing arguments explicitly as `libc::c_ulong` matching the Linux C ABI.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            sigkill,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `getppid()` is async-signal-safe and detects if parent already exited before `prctl`.
@@ -696,15 +707,35 @@ fn linux_child_pre_exec(
         unsafe { libc::_exit(1) };
     }
     if no_new_privs {
-        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe.
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe and passes all
+        // four variadic trailing arguments explicitly as `libc::c_ulong`.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
     }
     if disable_core_dumps {
-        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is async-signal-safe and protects
-        // the fork-to-exec window alongside `setrlimit(RLIMIT_CORE, {0, 0})`.
-        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is async-signal-safe, passes all four
+        // variadic trailing arguments explicitly as `libc::c_ulong`, and protects the
+        // fork-to-exec window alongside `setrlimit(RLIMIT_CORE, {0, 0})`.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
     }

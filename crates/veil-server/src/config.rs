@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use veil_core::CoreError;
 
+use crate::policy::IpCidr;
 use crate::secret::{SecretBytes32, SecretString};
 
 /// Default loopback bind address for isolated local development.
@@ -159,8 +160,12 @@ pub struct ServerConfig {
     /// an in-process TLS acceptor is wired).
     pub tls: Option<TlsConfig>,
     /// Explicitly declares that a TLS-terminating reverse proxy fronts this server,
-    /// enabling `Strict-Transport-Security` response headers.
+    /// enabling `Strict-Transport-Security` response headers and trusted-proxy IP forwarding.
     pub behind_tls_proxy: bool,
+    /// Explicit allowlist of reverse-proxy peer CIDRs whose `X-Forwarded-For` / `X-Real-IP`
+    /// headers are trusted when `behind_tls_proxy` is enabled (defaults to loopback
+    /// `127.0.0.1/32, ::1/128`).
+    pub trusted_proxy_cidrs: Vec<IpCidr>,
     /// Optional 256-bit Ed25519 seed for signing capability claims (`VEIL_CAPABILITY_SIGNING_KEY`).
     /// When `None`, the server generates a fresh ephemeral Ed25519 keypair at startup.
     pub capability_signing_key: Option<SecretBytes32>,
@@ -179,6 +184,7 @@ impl ServerConfig {
     }
 
     /// Loads server configuration using a custom lookup closure for deterministic tests.
+    #[allow(clippy::too_many_lines)]
     pub fn from_lookup<F>(mut lookup: F) -> Result<Self, CoreError>
     where
         F: FnMut(&str) -> Option<String>,
@@ -256,6 +262,8 @@ impl ServerConfig {
             "VEIL_BEHIND_TLS_PROXY",
             lookup("VEIL_BEHIND_TLS_PROXY").as_deref(),
         )?;
+        let trusted_proxy_cidrs =
+            parse_trusted_proxy_cidrs(lookup("VEIL_TRUSTED_PROXY_CIDRS").as_deref())?;
 
         let capability_signing_key = lookup("VEIL_CAPABILITY_SIGNING_KEY")
             .filter(|v| !v.trim().is_empty())
@@ -286,6 +294,7 @@ impl ServerConfig {
             admin_bootstrap_token,
             tls,
             behind_tls_proxy,
+            trusted_proxy_cidrs,
             capability_signing_key,
             capability_claim_ttl_secs,
             exchange_session_ttl_secs,
@@ -383,6 +392,46 @@ fn parse_positive_u32(name: &str, raw: Option<&str>, default: u32) -> Result<u32
     Ok(parsed)
 }
 
+fn default_trusted_proxy_cidrs() -> Vec<IpCidr> {
+    vec![
+        IpCidr::V4 {
+            network: std::net::Ipv4Addr::LOCALHOST,
+            prefix_len: 32,
+        },
+        IpCidr::V6 {
+            network: std::net::Ipv6Addr::LOCALHOST,
+            prefix_len: 128,
+        },
+    ]
+}
+
+fn parse_trusted_proxy_cidrs(raw: Option<&str>) -> Result<Vec<IpCidr>, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(default_trusted_proxy_cidrs());
+    };
+    let mut cidrs = Vec::new();
+    for entry in value.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "VEIL_TRUSTED_PROXY_CIDRS must not contain empty CIDR entries".to_owned(),
+            ));
+        }
+        let parsed = trimmed.parse::<IpCidr>().map_err(|err| {
+            CoreError::InvalidConfig(format!(
+                "invalid VEIL_TRUSTED_PROXY_CIDRS entry `{trimmed}`: {err}"
+            ))
+        })?;
+        cidrs.push(parsed);
+    }
+    if cidrs.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "VEIL_TRUSTED_PROXY_CIDRS must specify at least one valid IP or CIDR".to_owned(),
+        ));
+    }
+    Ok(cidrs)
+}
+
 impl fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConfig")
@@ -402,6 +451,7 @@ impl fmt::Debug for ServerConfig {
             .field("admin_bootstrap_token", &self.admin_bootstrap_token)
             .field("tls", &self.tls)
             .field("behind_tls_proxy", &self.behind_tls_proxy)
+            .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
             .field("capability_signing_key", &self.capability_signing_key)
             .field("capability_claim_ttl_secs", &self.capability_claim_ttl_secs)
             .field("exchange_session_ttl_secs", &self.exchange_session_ttl_secs)
@@ -473,5 +523,47 @@ mod tests {
             cfg.ensure_transport_supported(),
             Err(CoreError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn server_config_parses_trusted_proxy_cidrs_and_rejects_invalid_entries() {
+        let default_cfg = ServerConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(default_cfg.trusted_proxy_cidrs.len(), 2);
+        assert!(
+            default_cfg
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|c| c.contains(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)))
+        );
+        assert!(
+            default_cfg
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|c| c.contains(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)))
+        );
+
+        let multi_cfg = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TRUSTED_PROXY_CIDRS")
+                .then(|| "127.0.0.1/32, 10.20.0.0/16, fd00::/8".to_owned())
+        })
+        .unwrap();
+        assert_eq!(multi_cfg.trusted_proxy_cidrs.len(), 3);
+        assert!(
+            multi_cfg
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|c| c.contains(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 20, 1, 5))))
+        );
+
+        for bad in ["not-a-cidr", "127.0.0.1/32,,10.0.0.1", "10.0.0.0/33", ","] {
+            let err = ServerConfig::from_lookup(|key| {
+                (key == "VEIL_TRUSTED_PROXY_CIDRS").then(|| bad.to_owned())
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidConfig(_)),
+                "invalid VEIL_TRUSTED_PROXY_CIDRS `{bad}` must fail closed"
+            );
+        }
     }
 }

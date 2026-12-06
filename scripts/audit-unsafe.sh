@@ -5,12 +5,46 @@ set -euo pipefail
 # overrides only appear inside explicitly audited FFI / memory-pinning / sandbox
 # modules (HLR §4, §5; Issue #3).
 
-AUDITED_PATH_REGEX='^(crates/veil-crypto/src/memory\.rs|crates/veil-sandbox/.*)$'
+# Explicit exact-match allowlist of audited FFI / memory-pinning / OS-sandbox files.
+# Any new `unsafe` block or `allow(unsafe_code)` outside this exact list fails CI.
+AUDITED_FILES=(
+  "crates/veil-crypto/src/memory.rs"
+  "crates/veil-sandbox/src/display_capture/macos.rs"
+  "crates/veil-sandbox/src/display_capture/mod.rs"
+  "crates/veil-sandbox/src/display_capture/windows.rs"
+  "crates/veil-sandbox/src/executor.rs"
+  "crates/veil-sandbox/src/ipc.rs"
+  "crates/veil-sandbox/src/linux/cgroups.rs"
+  "crates/veil-sandbox/src/linux/namespaces.rs"
+  "crates/veil-sandbox/src/linux/seccomp.rs"
+  "crates/veil-sandbox/src/macos/app_sandbox.rs"
+  "crates/veil-sandbox/src/macos/secure_enclave.rs"
+  "crates/veil-sandbox/src/windows/appcontainer.rs"
+  "crates/veil-sandbox/src/windows/vbs_enclave.rs"
+  "crates/veil-sandbox/src/windows/wsb.rs"
+  "crates/veil-sandbox/tests/display_capture_integration.rs"
+  "crates/veil-sandbox/tests/linux_sandbox_integration.rs"
+  "crates/veil-sandbox/tests/os_pipe_worker_harness.rs"
+  "crates/veil-sandbox/tests/sandbox_executor_integration.rs"
+  "crates/veil-sandbox/tests/windows_sandbox_integration.rs"
+)
+
+is_audited_file() {
+  local candidate="$1"
+  local allowed
+  for allowed in "${AUDITED_FILES[@]}"; do
+    if [[ "$candidate" == "$allowed" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 violations=0
 
 while IFS= read -r -d '' file; do
   rel="${file#./}"
-  if [[ "$rel" =~ $AUDITED_PATH_REGEX ]]; then
+  if is_audited_file "$rel"; then
     continue
   fi
 
@@ -30,4 +64,4 @@ if [ "$violations" -gt 0 ]; then
   exit 1
 fi
 
-echo "Unsafe-code audit passed: zero unaudited unsafe blocks or exemptions outside audited FFI modules."
+echo "Unsafe-code audit passed: zero unaudited unsafe blocks or exemptions outside explicit allowlist (${#AUDITED_FILES[@]} audited FFI files)."

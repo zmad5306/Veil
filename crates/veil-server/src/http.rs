@@ -49,7 +49,7 @@ use crate::keys::{
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
-    PolicyAction, PolicyDecision, PolicyPrincipal, PolicyScope, WorkspaceRole,
+    IpCidr, PolicyAction, PolicyDecision, PolicyPrincipal, PolicyScope, WorkspaceRole,
     WorkspaceRoleAssignment, evaluate_policy,
 };
 use crate::secret::{SecretString, constant_time_str_eq, generate_opaque_token};
@@ -275,38 +275,86 @@ impl AppState {
 
 /// Extracts the authoritative observed client IP address.
 ///
-/// When `behind_tls_proxy` is enabled, prefers the proxy-overwritten `X-Real-IP`
-/// header and otherwise takes the **rightmost** hop from `X-Forwarded-For`
-/// (appended by the trusted TLS-terminating reverse proxy), preventing clients
-/// from spoofing leftmost `X-Forwarded-For` entries to bypass IP CIDR ABAC rules.
+/// Security invariants:
+/// 1. When `behind_tls_proxy` is `false`, all forwarding headers are ignored and `peer_ip` is returned.
+/// 2. When `behind_tls_proxy` is `true`, forwarding headers are honored **only** when `peer_ip` is
+///    present and matches `trusted_proxy_cidrs`; untrusted direct peers or missing `peer_ip` fail
+///    closed to `peer_ip`.
+/// 3. If one or more `X-Forwarded-For` headers are present, every header is flattened in wire order
+///    and walked **right to left** across comma-separated hops: any non-UTF-8 header or empty/malformed
+///    token encountered before finding an untrusted client IP fails closed to `peer_ip`; the rightmost
+///    IP outside `trusted_proxy_cidrs` is returned (or the leftmost valid hop if every hop is a trusted
+///    proxy). `X-Real-IP` is ignored whenever `X-Forwarded-For` is present to prevent `X-Real-IP`
+///    header-spoofing bypasses behind proxies that only append `X-Forwarded-For`.
+/// 4. Only when no `X-Forwarded-For` header is present, a single valid `X-Real-IP` header from a
+///    trusted proxy peer is accepted (multiple or malformed `X-Real-IP` headers fail closed to `peer_ip`).
 fn extract_client_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     behind_tls_proxy: bool,
+    trusted_proxy_cidrs: &[IpCidr],
 ) -> Option<IpAddr> {
-    if behind_tls_proxy {
-        headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
+    if !behind_tls_proxy {
+        return peer_ip;
+    }
+
+    let peer = peer_ip?;
+    let is_trusted_proxy = |ip: IpAddr| trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(ip));
+    if !is_trusted_proxy(peer) {
+        return Some(peer);
+    }
+
+    let mut xff_tokens = Vec::new();
+    let mut has_xff_header = false;
+    for header_val in headers.get_all("x-forwarded-for") {
+        has_xff_header = true;
+        let Ok(raw) = header_val.to_str() else {
+            return Some(peer);
+        };
+        for part in raw.split(',') {
+            xff_tokens.push(part.trim());
+        }
+    }
+
+    if has_xff_header {
+        if xff_tokens.is_empty() {
+            return Some(peer);
+        }
+        let mut leftmost_valid_trusted: Option<IpAddr> = None;
+        for token in xff_tokens.into_iter().rev() {
+            if token.is_empty() {
+                return Some(peer);
+            }
+            let Ok(ip) = token.parse::<IpAddr>() else {
+                return Some(peer);
+            };
+            if !is_trusted_proxy(ip) {
+                return Some(ip);
+            }
+            leftmost_valid_trusted = Some(ip);
+        }
+        return leftmost_valid_trusted.or(Some(peer));
+    }
+
+    let mut real_ip_iter = headers.get_all("x-real-ip").iter();
+    if let Some(first) = real_ip_iter.next() {
+        if real_ip_iter.next().is_some() {
+            return Some(peer);
+        }
+        return first
+            .to_str()
+            .ok()
             .map(str::trim)
             .and_then(|val| val.parse::<IpAddr>().ok())
-            .or_else(|| {
-                headers
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|raw| raw.rsplit(',').next())
-                    .map(str::trim)
-                    .and_then(|rightmost| rightmost.parse::<IpAddr>().ok())
-            })
-            .or(peer_ip)
-    } else {
-        peer_ip
+            .or(Some(peer));
     }
+
+    Some(peer)
 }
 
-/// Optional observed client IP extractor supporting both direct `ConnectInfo<SocketAddr>`
-/// and trusted reverse-proxy `X-Real-IP` / rightmost `X-Forwarded-For` headers when
-/// `config.behind_tls_proxy` is enabled.
+/// Optional observed client IP extractor supporting direct `ConnectInfo<SocketAddr>` and
+/// trusted reverse-proxy `X-Forwarded-For` / `X-Real-IP` extraction when `config.behind_tls_proxy`
+/// is enabled and the immediate peer matches `config.trusted_proxy_cidrs`.
 #[derive(Debug, Clone, Copy)]
 struct ObservedClientIp(Option<IpAddr>);
 
@@ -321,7 +369,12 @@ impl FromRequestParts<AppState> for ObservedClientIp {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip());
-        let observed = extract_client_ip(&parts.headers, peer_ip, state.config.behind_tls_proxy);
+        let observed = extract_client_ip(
+            &parts.headers,
+            peer_ip,
+            state.config.behind_tls_proxy,
+            &state.config.trusted_proxy_cidrs,
+        );
         std::future::ready(Ok(Self(observed)))
     }
 }
@@ -3603,36 +3656,122 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extract_client_ip_rejects_leftmost_xff_spoofing_and_prefers_x_real_ip() {
-        let peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    fn extract_client_ip_enforces_trusted_proxies_and_blocks_xff_and_x_real_ip_spoofing() {
+        let loopback_peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let untrusted_peer = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        let loopback_only = vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()];
+        let multi_hop_proxies = vec![
+            "127.0.0.1/32".parse::<IpCidr>().unwrap(),
+            "10.0.0.0/8".parse::<IpCidr>().unwrap(),
+        ];
 
-        // Behind TLS proxy: attacker prepends spoofed 10.0.0.1 to X-Forwarded-For;
-        // trusted proxy appends real external IP 198.51.100.77 on the right.
+        // 1. Behind trusted TLS proxy: attacker prepends spoofed 10.0.0.1 to X-Forwarded-For;
+        //    trusted proxy appends real external IP 198.51.100.77 on the right.
         let mut xff_headers = HeaderMap::new();
         xff_headers.insert(
             "x-forwarded-for",
             HeaderValue::from_static("10.0.0.1, 198.51.100.77"),
         );
         assert_eq!(
-            extract_client_ip(&xff_headers, peer, true),
+            extract_client_ip(&xff_headers, loopback_peer, true, &loopback_only),
             Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
         );
 
-        // When behind_tls_proxy is false, proxy headers are completely ignored.
-        assert_eq!(extract_client_ip(&xff_headers, peer, false), peer);
-
-        // Proxy-overwritten X-Real-IP takes precedence over X-Forwarded-For.
-        let mut both_headers = xff_headers.clone();
-        both_headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.42"));
+        // 2. When behind_tls_proxy is false, ALL forwarding headers are completely ignored.
         assert_eq!(
-            extract_client_ip(&both_headers, peer, true),
+            extract_client_ip(&xff_headers, loopback_peer, false, &loopback_only),
+            loopback_peer
+        );
+
+        // 3. Untrusted direct peer sending X-Forwarded-For and X-Real-IP: headers MUST be ignored.
+        let mut untrusted_headers = xff_headers.clone();
+        untrusted_headers.insert("x-real-ip", HeaderValue::from_static("10.0.0.42"));
+        assert_eq!(
+            extract_client_ip(&untrusted_headers, untrusted_peer, true, &loopback_only),
+            untrusted_peer
+        );
+
+        // 4. Missing socket peer_ip (`None`) MUST ignore all forwarding headers even behind proxy.
+        assert_eq!(
+            extract_client_ip(&untrusted_headers, None, true, &loopback_only),
+            None
+        );
+
+        // 5. Spoofed X-Real-IP alongside proxy-appended X-Forwarded-For: X-Forwarded-For wins,
+        //    preventing callers from forging X-Real-IP behind proxies that append XFF.
+        assert_eq!(
+            extract_client_ip(&untrusted_headers, loopback_peer, true, &loopback_only),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        // 6. Legitimate solo X-Real-IP (when X-Forwarded-For is absent) from trusted proxy works.
+        let mut solo_real_ip = HeaderMap::new();
+        solo_real_ip.insert("x-real-ip", HeaderValue::from_static("203.0.113.42"));
+        assert_eq!(
+            extract_client_ip(&solo_real_ip, loopback_peer, true, &loopback_only),
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
         );
 
-        // Invalid header values fall back cleanly to peer IP.
+        // 7. Duplicate X-Real-IP headers fail closed to peer_ip.
+        let mut dup_real_ip = HeaderMap::new();
+        dup_real_ip.append("x-real-ip", HeaderValue::from_static("10.0.0.42"));
+        dup_real_ip.append("x-real-ip", HeaderValue::from_static("198.51.100.77"));
+        assert_eq!(
+            extract_client_ip(&dup_real_ip, loopback_peer, true, &loopback_only),
+            loopback_peer
+        );
+
+        // 8. Multi-hop trusted proxy chain: skips trusted internal hops (10.0.0.2) right-to-left
+        //    and returns rightmost untrusted client IP (198.51.100.77), ignoring spoofed leftmost 10.1.1.1.
+        let mut multi_hop = HeaderMap::new();
+        multi_hop.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.1.1.1, 198.51.100.77, 10.0.0.2"),
+        );
+        assert_eq!(
+            extract_client_ip(&multi_hop, loopback_peer, true, &multi_hop_proxies),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        // 9. Multiple separate X-Forwarded-For headers (header-splitting attack):
+        //    attacker sends header 1 (`10.0.0.1`), proxy appends header 2 (`198.51.100.77`).
+        let mut split_xff = HeaderMap::new();
+        split_xff.append("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
+        split_xff.append("x-forwarded-for", HeaderValue::from_static("198.51.100.77"));
+        assert_eq!(
+            extract_client_ip(&split_xff, loopback_peer, true, &loopback_only),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        // 10. All hops trusted proxies -> returns leftmost valid hop.
+        let mut all_trusted = HeaderMap::new();
+        all_trusted.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.1.2.3, 10.0.0.2"),
+        );
+        assert_eq!(
+            extract_client_ip(&all_trusted, loopback_peer, true, &multi_hop_proxies),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)))
+        );
+
+        // 11. Malformed rightmost XFF entry fails closed to peer_ip (never skips to attacker left entry).
+        let mut bad_right_xff = HeaderMap::new();
+        bad_right_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, not-an-ip"),
+        );
+        assert_eq!(
+            extract_client_ip(&bad_right_xff, loopback_peer, true, &loopback_only),
+            loopback_peer
+        );
+
+        // 12. Invalid header values fail closed cleanly to peer IP.
         let mut bad_headers = HeaderMap::new();
         bad_headers.insert("x-real-ip", HeaderValue::from_static("not-an-ip"));
         bad_headers.insert("x-forwarded-for", HeaderValue::from_static("also-bad"));
-        assert_eq!(extract_client_ip(&bad_headers, peer, true), peer);
+        assert_eq!(
+            extract_client_ip(&bad_headers, loopback_peer, true, &loopback_only),
+            loopback_peer
+        );
     }
 }

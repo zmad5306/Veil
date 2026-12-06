@@ -94,6 +94,9 @@ fn print_help() {
     println!("    VEIL_ADMIN_BOOTSTRAP_TOKEN       Optional bootstrap secret for initial admin");
     println!("    VEIL_BEHIND_TLS_PROXY            Set true when fronted by a TLS reverse proxy");
     println!(
+        "    VEIL_TRUSTED_PROXY_CIDRS         Comma-separated trusted proxy CIDRs (default: 127.0.0.1/32,::1/128)"
+    );
+    println!(
         "    VEIL_CAPABILITY_SIGNING_KEY      Optional 64-hex-char Ed25519 capability signing seed"
     );
     println!(

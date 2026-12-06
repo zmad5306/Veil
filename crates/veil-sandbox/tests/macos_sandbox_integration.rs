@@ -1204,6 +1204,100 @@ fn macos_app_sandbox_executor_enforces_hardened_policy_cross_platform() {
     }
 }
 
+#[test]
+fn macos_app_sandbox_executor_auto_mode_reports_honest_posture_and_fails_closed_on_network_inheritance()
+ {
+    use veil_sandbox::macos::MacOsSandboxEnvironment;
+
+    let registry = PurgeRegistry::new();
+    let spec = SandboxSpawnSpec::new("/bin/cat", "macos-auto-honesty");
+    let hardened_policy = SandboxPolicy::hardened_default();
+
+    // 1. Auto mode inside an App Sandbox where the parent holds `com.apple.security.network.client`
+    //    (`parent_denies_outbound_network == false`, i.e., veil-desktop.app):
+    //    MUST NOT claim `network_isolation: true` or `syscall_filtering: true`, and MUST fail
+    //    closed in `spawn()` rather than silently inheriting outbound network access.
+    let desktop_inherited =
+        MacOsAppSandboxExecutor::new().with_environment_override(MacOsSandboxEnvironment {
+            inside_app_sandbox: true,
+            parent_denies_outbound_network: false,
+        });
+    assert_eq!(
+        desktop_inherited.resolve_effective_mode(),
+        MacOsSandboxMode::AppSandboxInherit
+    );
+    let inherited_caps = desktop_inherited.capabilities();
+    assert!(!inherited_caps.network_isolation);
+    assert!(inherited_caps.filesystem_isolation);
+    assert!(!inherited_caps.syscall_filtering);
+    assert!(inherited_caps.anonymous_memory_pipe);
+
+    let spawn_err = desktop_inherited
+        .spawn(spec.clone(), &hardened_policy, &registry)
+        .expect_err("Auto inheriting network.client MUST fail closed for zero-network policy");
+    match spawn_err {
+        SandboxError::SpawnFailed(msg) => {
+            assert!(
+                msg.contains("network.client") || msg.contains("outbound networking"),
+                "unexpected fail-closed message: {msg}"
+            );
+        }
+        other => panic!("expected SandboxError::SpawnFailed, got {other:?}"),
+    }
+
+    // 2. Auto mode inside a zero-network App Sandbox (`parent_denies_outbound_network == true`):
+    //    reports `network_isolation: true`, `filesystem_isolation: true`, and honestly reports
+    //    `syscall_filtering: false` (no Seatbelt SBPL profile attached).
+    let zero_net_inherited =
+        MacOsAppSandboxExecutor::new().with_environment_override(MacOsSandboxEnvironment {
+            inside_app_sandbox: true,
+            parent_denies_outbound_network: true,
+        });
+    assert_eq!(
+        zero_net_inherited.resolve_effective_mode(),
+        MacOsSandboxMode::AppSandboxInherit
+    );
+    let zero_net_caps = zero_net_inherited.capabilities();
+    assert!(zero_net_caps.network_isolation);
+    assert!(zero_net_caps.filesystem_isolation);
+    assert!(!zero_net_caps.syscall_filtering);
+    assert!(zero_net_caps.anonymous_memory_pipe);
+
+    // 3. Auto mode outside an App Sandbox container: resolves to SeatbeltProfile with all
+    //    Seatbelt-enforced capabilities active.
+    let seatbelt_auto =
+        MacOsAppSandboxExecutor::new().with_environment_override(MacOsSandboxEnvironment {
+            inside_app_sandbox: false,
+            parent_denies_outbound_network: false,
+        });
+    assert_eq!(
+        seatbelt_auto.resolve_effective_mode(),
+        MacOsSandboxMode::SeatbeltProfile
+    );
+    let seatbelt_caps = seatbelt_auto.capabilities();
+    assert!(seatbelt_caps.network_isolation);
+    assert!(seatbelt_caps.filesystem_isolation);
+    assert!(seatbelt_caps.syscall_filtering);
+    assert!(seatbelt_caps.anonymous_memory_pipe);
+
+    // 4. Explicit AppSandboxInherit outside a container honestly reports no filesystem/network/
+    //    syscall isolation and fails closed on spawn.
+    let explicit_outside = MacOsAppSandboxExecutor::with_mode(MacOsSandboxMode::AppSandboxInherit)
+        .with_environment_override(MacOsSandboxEnvironment {
+            inside_app_sandbox: false,
+            parent_denies_outbound_network: false,
+        });
+    let outside_caps = explicit_outside.capabilities();
+    assert!(!outside_caps.network_isolation);
+    assert!(!outside_caps.filesystem_isolation);
+    assert!(!outside_caps.syscall_filtering);
+    assert!(outside_caps.anonymous_memory_pipe);
+    assert!(matches!(
+        explicit_outside.spawn(spec, &hardened_policy, &registry),
+        Err(SandboxError::SpawnFailed(_))
+    ));
+}
+
 #[cfg(target_os = "macos")]
 fn collect_seatbelt_failure_diagnostics() -> String {
     use std::process::Command;

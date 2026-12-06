@@ -33,10 +33,11 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: crates/veil-desktop/ui/package-lock.json
-      - name: Typecheck and build desktop UI frontend
+      - name: Build and test desktop UI frontend
         run: |
           npm --prefix crates/veil-desktop/ui ci
           npm --prefix crates/veil-desktop/ui run build
+          npm --prefix crates/veil-desktop/ui test
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -73,14 +74,19 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: crates/veil-desktop/ui/package-lock.json
-      - name: Typecheck and build desktop UI frontend
+      - name: Build and test desktop UI frontend
         run: |
           npm --prefix crates/veil-desktop/ui ci
           npm --prefix crates/veil-desktop/ui run build
+          npm --prefix crates/veil-desktop/ui test
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Verify cross-platform veil-core check (no OS UI deps)
         run: cargo check -p veil-core
+      - name: Run Clippy (workspace, all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build workspace
         run: cargo build --workspace
       - name: Test workspace
@@ -111,3 +117,5 @@ jobs:
           bash -n docker/nextcloud/post-installation.sh
           bash -n scripts/audit-unsafe.sh
           bash -n scripts/verify-memory-scrubbing.sh
+          bash -n scripts/verify-macos-entitlements.sh
+          bash scripts/verify-macos-entitlements.sh --manifest-only

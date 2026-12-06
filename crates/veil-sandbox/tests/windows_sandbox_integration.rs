@@ -951,6 +951,98 @@ fn wsb_fallback_invocations_only_increments_after_fallback_spawn_succeeds() {
     );
 }
 
+#[test]
+fn wsb_os_launcher_reports_honest_pipe_capability_and_fails_closed() {
+    use veil_sandbox::windows::{OsWsbLauncher, WsbLauncher};
+
+    let os_launcher = OsWsbLauncher::new();
+    assert!(
+        !os_launcher.supports_anonymous_memory_pipe(),
+        "OsWsbLauncher must report supports_anonymous_memory_pipe() == false"
+    );
+    let mock_launcher = MockWsbLauncher::new();
+    assert!(
+        mock_launcher.supports_anonymous_memory_pipe(),
+        "MockWsbLauncher must report supports_anonymous_memory_pipe() == true"
+    );
+
+    let default_exec = WindowsSandboxExecutor::new();
+    assert!(
+        !default_exec.capabilities().anonymous_memory_pipe,
+        "production WindowsSandboxExecutor using OsWsbLauncher must NOT advertise anonymous_memory_pipe == true"
+    );
+
+    let mock_exec = WindowsSandboxExecutor::new().with_launcher(Arc::new(MockWsbLauncher::new()));
+    assert!(
+        mock_exec.capabilities().anonymous_memory_pipe,
+        "WindowsSandboxExecutor with MockWsbLauncher must report anonymous_memory_pipe == true"
+    );
+
+    // Invoking WindowsSandboxExecutor with OsWsbLauncher and an Available probe MUST fail
+    // closed instead of returning a disconnected pipe and discarding SandboxSpawnSpec.
+    let manifest_dir = tempfile::tempdir().expect("temp manifest dir");
+    let available_os_exec = WindowsSandboxExecutor::new()
+        .with_probe(Arc::new(MockWsbHostProbe::available(
+            r"C:\Windows\System32\WindowsSandbox.exe",
+        )))
+        .with_manifest_dir(manifest_dir.path());
+    let registry = PurgeRegistry::new();
+    let policy = SandboxPolicy::hardened_default();
+    let spec = SandboxSpawnSpec::new(r"C:\Veil\editor.exe", "wsb-os-fail-closed");
+
+    let err = available_os_exec
+        .spawn(spec, &policy, &registry)
+        .expect_err("OsWsbLauncher must fail closed rather than returning a disconnected pipe");
+    #[cfg(target_os = "windows")]
+    assert!(
+        matches!(err, SandboxError::SpawnFailed(ref msg) if msg.contains("OsWsbLauncher")),
+        "expected SpawnFailed on Windows, got {err:?}"
+    );
+    #[cfg(not(target_os = "windows"))]
+    assert!(
+        matches!(err, SandboxError::UnsupportedPlatform(_)),
+        "expected UnsupportedPlatform on non-Windows, got {err:?}"
+    );
+    assert_eq!(available_os_exec.wsb_launches(), 0);
+}
+
+#[test]
+fn win32_vbs_enclave_backend_never_overclaims_hardware_verification() {
+    let default_backend = Win32VbsEnclaveBackend::new();
+    assert!(
+        !default_backend.is_crypto_dispatch_operational(),
+        "stubbed Win32VbsEnclaveBackend crypto dispatch must report operational == false"
+    );
+    assert!(
+        !default_backend.is_hardware_verified(),
+        "Win32VbsEnclaveBackend must NEVER claim is_hardware_verified() == true while crypto stubs return HardwareKeyUnavailable"
+    );
+    let details = default_backend.status_details();
+    assert!(
+        !details.contains("active and initialized"),
+        "status_details must not claim active verified enclave readiness: {details}"
+    );
+
+    let prod_cfg_backend = Win32VbsEnclaveBackend::with_config(VbsEnclaveConfig {
+        allow_debug: false,
+        enclave_image_path: Some(PathBuf::from(r"C:\Program Files\Veil\veil_enclave.dll")),
+        ..VbsEnclaveConfig::default()
+    });
+    assert!(!prod_cfg_backend.is_crypto_dispatch_operational());
+    assert!(!prod_cfg_backend.is_hardware_verified());
+
+    let provider = VbsEnclaveKeyProvider::system_default();
+    let report = provider.posture_report();
+    assert!(
+        !report.verified,
+        "VbsEnclaveKeyProvider::system_default() posture report must report verified == false"
+    );
+    assert_eq!(
+        provider.detect_capability(),
+        HardwareIsolationPosture::SoftwareOnly
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Story #54: Windows VBS / Enclave Key Isolation & ABAC Posture Tests
 // ---------------------------------------------------------------------------
