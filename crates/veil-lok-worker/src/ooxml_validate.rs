@@ -11,7 +11,8 @@
 //!   bytes > 128 MiB) are rejected with checked arithmetic and streaming bounds.
 //! - Required OPC `[Content_Types].xml`, `_rels/.rels`, and format-specific
 //!   OOXML root parts (`word/document.xml`, `xl/workbook.xml`, `ppt/presentation.xml`)
-//!   must exist, decompress cleanly with verified CRC-32, and pass bounded XML
+//!   must exist, and **every** `.xml` and `.rels` entry in the archive (case-insensitively)
+//!   must decompress cleanly with verified CRC-32 and pass bounded XML
 //!   well-formedness and DTD/XXE rejection checks.
 
 use std::collections::HashSet;
@@ -31,13 +32,13 @@ pub const MAX_ZIP_ENTRIES: usize = 4096;
 /// Maximum cumulative uncompressed bytes permitted across all ZIP entries (128 MiB).
 pub const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Maximum uncompressed size of any single validated core OOXML XML part (32 MiB).
+/// Maximum uncompressed size of any single validated OOXML `.xml`/`.rels` part (32 MiB).
 pub const MAX_VALIDATED_XML_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Maximum XML element nesting depth permitted in validated core OOXML XML parts.
+/// Maximum XML element nesting depth permitted in validated OOXML `.xml`/`.rels` parts.
 pub const MAX_XML_DEPTH: usize = 256;
 
-/// Maximum XML parser events permitted per validated core OOXML XML part.
+/// Maximum XML parser events permitted per validated OOXML `.xml`/`.rels` part.
 pub const MAX_XML_EVENTS: usize = 4_000_000;
 
 const ZIP_LOCAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
@@ -205,8 +206,10 @@ pub fn validate_ooxml_archive(format: LokDocumentFormat, bytes: &[u8]) -> LokRes
             comp_size,
         )?;
 
-        let needs_xml_check =
-            name == CONTENT_TYPES_PART || name == ROOT_RELS_PART || name == root_part;
+        let needs_xml_check = is_xml_or_rels_part(name)
+            || name == CONTENT_TYPES_PART
+            || name == ROOT_RELS_PART
+            || name == root_part;
         let captured_xml = verify_entry_payload(
             method,
             compressed_slice,
@@ -219,10 +222,12 @@ pub fn validate_ooxml_archive(format: LokDocumentFormat, bytes: &[u8]) -> LokRes
         if needs_xml_check {
             let xml = captured_xml.ok_or_else(|| {
                 LokError::InvalidArgument(format!(
-                    "required OOXML part `{name}` payload could not be captured for XML validation"
+                    "OOXML XML/rels part `{name}` payload could not be captured for XML validation"
                 ))
             })?;
             validate_xml_well_formed(name, xml.as_slice())?;
+            // Drop and zeroize the entry buffer immediately before moving to the next entry.
+            drop(xml);
             if name == CONTENT_TYPES_PART {
                 seen_content_types = true;
             }
@@ -448,7 +453,7 @@ fn verify_entry_payload<'a>(
 ) -> LokResult<Option<CapturedXml<'a>>> {
     if capture_xml && expected_uncomp_size > MAX_VALIDATED_XML_BYTES {
         return Err(LokError::InvalidArgument(format!(
-            "required OOXML XML part size {expected_uncomp_size} exceeds limit {MAX_VALIDATED_XML_BYTES}"
+            "OOXML XML/rels part size {expected_uncomp_size} exceeds limit {MAX_VALIDATED_XML_BYTES}"
         )));
     }
 
@@ -691,6 +696,20 @@ fn validate_xml_attributes(part_name: &str, elem: &BytesStart<'_>) -> LokResult<
         })?;
     }
     Ok(())
+}
+
+fn is_xml_or_rels_part(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    ends_with_ascii_case_insensitive(bytes, b".xml")
+        || ends_with_ascii_case_insensitive(bytes, b".rels")
+}
+
+fn ends_with_ascii_case_insensitive(haystack: &[u8], suffix_lower: &[u8]) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix_lower.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix_lower))
 }
 
 fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -1199,6 +1218,72 @@ mod tests {
             validate_ooxml_archive(LokDocumentFormat::Docx, &eocd_comment_smuggle),
             Err(LokError::InvalidArgument(_))
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_xxe_and_malformed_xml_in_secondary_xml_and_rels_parts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let valid_ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types/>"#;
+        let valid_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships/>"#;
+        let valid_root = br#"<?xml version="1.0" encoding="UTF-8"?><root/>"#;
+        let xxe_payload = br#"<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><r>&e;</r>"#;
+        let malformed_payload = br#"<?xml version="1.0"?><r><unclosed>"#;
+
+        // Secondary `.xml` and `.rels` parts across Docx, Xlsx, Pptx (including uppercase extensions).
+        let secondary_cases: &[(LokDocumentFormat, &str)] = &[
+            (LokDocumentFormat::Docx, "word/_rels/document.xml.rels"),
+            (LokDocumentFormat::Docx, "word/styles.xml"),
+            (LokDocumentFormat::Docx, "word/CUSTOM.XML"),
+            (LokDocumentFormat::Docx, "word/_rels/EXTRA.RELS"),
+            (LokDocumentFormat::Xlsx, "xl/worksheets/sheet1.xml"),
+            (LokDocumentFormat::Xlsx, "xl/sharedStrings.xml"),
+            (LokDocumentFormat::Xlsx, "xl/_rels/workbook.xml.rels"),
+            (LokDocumentFormat::Pptx, "ppt/slides/slide1.xml"),
+            (LokDocumentFormat::Pptx, "ppt/_rels/presentation.xml.rels"),
+        ];
+
+        for &(fmt, secondary_part) in secondary_cases {
+            let root_part = expected_ooxml_root_part(fmt);
+            for (kind, bad_bytes) in [
+                ("xxe", xxe_payload.as_slice()),
+                ("malformed", malformed_payload.as_slice()),
+            ] {
+                let archive = build_zip(
+                    &[
+                        ("[Content_Types].xml", valid_ct),
+                        ("_rels/.rels", valid_rels),
+                        (root_part, valid_root),
+                        (secondary_part, bad_bytes),
+                    ],
+                    ZIP_METHOD_DEFLATE,
+                    false,
+                )?;
+                assert!(
+                    matches!(
+                        validate_ooxml_archive(fmt, &archive),
+                        Err(LokError::InvalidArgument(_))
+                    ),
+                    "expected {kind} payload in secondary part `{secondary_part}` ({fmt:?}) to fail"
+                );
+            }
+        }
+
+        // Valid secondary `.xml`/`.rels` parts alongside non-UTF-8 binary media parts pass cleanly.
+        let valid_with_secondary_and_binary = build_zip(
+            &[
+                ("[Content_Types].xml", valid_ct),
+                ("_rels/.rels", valid_rels),
+                ("word/document.xml", valid_root),
+                ("word/_rels/document.xml.rels", valid_rels),
+                ("word/styles.xml", br#"<?xml version="1.0"?><styles/>"#),
+                ("word/media/image1.png", b"\x89PNG\r\n\x1a\n\xff\x00\xfe"),
+            ],
+            ZIP_METHOD_DEFLATE,
+            false,
+        )?;
+        validate_ooxml_archive(LokDocumentFormat::Docx, &valid_with_secondary_and_binary)?;
 
         Ok(())
     }

@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -155,15 +156,26 @@ pub trait LokEngine {
         self.close_document()
     }
 
+    /// Flushes any pending asynchronous input/UNO events in the underlying
+    /// engine so subsequent queries, renders, or saves observe committed state.
+    fn flush_pending_events(&mut self) -> LokResult<()> {
+        Ok(())
+    }
+
     /// Drains any pending asynchronous callback events emitted by the engine.
     fn drain_events(&mut self) -> Vec<LokCallbackEvent>;
 }
+
+/// Bounded wait timeout for `LibreOffice`'s VCL `PostUserEvent` queue drain
+/// barrier (typically completes in <5 ms on Writer/Calc/Impress).
+const VCL_EVENT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ActiveRealDocument {
     doc: LokDocument,
     open_scratch_path: PathBuf,
     doc_type: LokDocumentType,
     active_part: i32,
+    dirty_async_events: bool,
 }
 
 // Rust drops struct fields strictly in declaration order, guaranteeing:
@@ -319,6 +331,7 @@ impl LokEngine for RealLokEngine {
             open_scratch_path: scratch_path,
             doc_type,
             active_part: metadata.active_part,
+            dirty_async_events: false,
         });
 
         Ok(metadata)
@@ -343,6 +356,7 @@ impl LokEngine for RealLokEngine {
 
         let mut guard = self.lock_state()?;
         let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        flush_if_dirty(active)?;
 
         let total_parts = active.doc.get_parts()?.max(1);
         if params.part >= total_parts {
@@ -420,6 +434,7 @@ impl LokEngine for RealLokEngine {
 
         let mut guard = self.lock_state()?;
         let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        flush_if_dirty(active)?;
 
         let total_parts = active.doc.get_parts()?.max(1);
         if part >= total_parts {
@@ -497,18 +512,20 @@ impl LokEngine for RealLokEngine {
         char_code: i32,
         key_code: i32,
     ) -> LokResult<()> {
-        let guard = self.lock_state()?;
-        let active = guard.active.as_ref().ok_or(LokError::NoDocumentOpen)?;
+        let mut guard = self.lock_state()?;
+        let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
         let c_type = match event_type {
             LokKeyEventType::KeyInput => LOK_KEYEVENT_KEYINPUT,
             LokKeyEventType::KeyUp => LOK_KEYEVENT_KEYUP,
         };
-        active.doc.post_key_event(c_type, char_code, key_code)
+        active.doc.post_key_event(c_type, char_code, key_code)?;
+        active.dirty_async_events = true;
+        Ok(())
     }
 
     fn post_mouse_event(&mut self, params: MouseEventParams) -> LokResult<()> {
-        let guard = self.lock_state()?;
-        let active = guard.active.as_ref().ok_or(LokError::NoDocumentOpen)?;
+        let mut guard = self.lock_state()?;
+        let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
         let c_type = match params.event_type {
             LokMouseEventType::MouseButtonDown => LOK_MOUSEEVENT_MOUSEBUTTONDOWN,
             LokMouseEventType::MouseButtonUp => LOK_MOUSEEVENT_MOUSEBUTTONUP,
@@ -521,22 +538,27 @@ impl LokEngine for RealLokEngine {
             params.count,
             params.buttons,
             params.modifier,
-        )
+        )?;
+        active.dirty_async_events = true;
+        Ok(())
     }
 
     fn post_uno_command(&mut self, command: &str, arguments_json: Option<&str>) -> LokResult<()> {
         validate_uno_command(command, arguments_json)
             .map_err(|err| LokError::UnoCommandRejected(err.to_string()))?;
-        let guard = self.lock_state()?;
-        let active = guard.active.as_ref().ok_or(LokError::NoDocumentOpen)?;
-        active.doc.post_uno_command(command, arguments_json, true)
+        let mut guard = self.lock_state()?;
+        let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        active.doc.post_uno_command(command, arguments_json, true)?;
+        active.dirty_async_events = true;
+        Ok(())
     }
 
     fn get_command_values(&mut self, command: &str) -> LokResult<Zeroizing<String>> {
         validate_command_values_query(command)
             .map_err(|err| LokError::UnoCommandRejected(err.to_string()))?;
-        let guard = self.lock_state()?;
-        let active = guard.active.as_ref().ok_or(LokError::NoDocumentOpen)?;
+        let mut guard = self.lock_state()?;
+        let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        flush_if_dirty(active)?;
         active.doc.get_command_values(command)
     }
 
@@ -548,6 +570,7 @@ impl LokEngine for RealLokEngine {
         }
         let mut guard = self.lock_state()?;
         let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        flush_if_dirty(active)?;
         let total = active.doc.get_parts()?.max(1);
         if part >= total {
             return Err(LokError::InvalidArgument(format!(
@@ -560,8 +583,9 @@ impl LokEngine for RealLokEngine {
     }
 
     fn get_parts(&mut self) -> LokResult<(Vec<PartInfo>, i32)> {
-        let guard = self.lock_state()?;
-        let active = guard.active.as_ref().ok_or(LokError::NoDocumentOpen)?;
+        let mut guard = self.lock_state()?;
+        let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        flush_if_dirty(active)?;
         let parts = collect_parts(&active.doc)?;
         let current = active.doc.get_part().unwrap_or(active.active_part).max(0);
         Ok((parts, current))
@@ -646,12 +670,19 @@ impl LokEngine for RealLokEngine {
     }
 
     fn save_document(&mut self, target_format: LokDocumentFormat) -> LokResult<Zeroizing<Vec<u8>>> {
-        let guard = self.lock_state()?;
-        let active = guard.active.as_ref().ok_or(LokError::NoDocumentOpen)?;
+        let mut guard = self.lock_state()?;
+        let OrderedRealLokState {
+            active, workspace, ..
+        } = &mut *guard;
+        let active = active.as_mut().ok_or(LokError::NoDocumentOpen)?;
 
-        let (save_path, save_uri) = guard
-            .workspace
-            .allocate_work_target("save", target_format.extension())?;
+        // Deterministically drain LibreOffice's FIFO VCL `PostUserEvent` queue
+        // so all prior asynchronous keystrokes, mouse events, and UNO edits are
+        // committed to the document model before `saveAs` serializes to OOXML.
+        flush_if_dirty(active)?;
+
+        let (save_path, save_uri) =
+            workspace.allocate_work_target("save", target_format.extension())?;
 
         let save_res = active
             .doc
@@ -661,7 +692,7 @@ impl LokEngine for RealLokEngine {
 
         // Unconditionally zero-overwrite and unlink the saved scratch file
         // BEFORE returning bytes or propagating any error!
-        let _ = guard.workspace.scrub_and_remove_file(&save_path);
+        let _ = workspace.scrub_and_remove_file(&save_path);
 
         read_res
     }
@@ -681,6 +712,14 @@ impl LokEngine for RealLokEngine {
         let _ = guard.instance.take();
         // 3. Zero-overwrite and recursively remove the entire vlok-* workspace
         guard.workspace.cleanup()
+    }
+
+    fn flush_pending_events(&mut self) -> LokResult<()> {
+        let mut guard = self.lock_state()?;
+        if let Some(active) = guard.active.as_mut() {
+            flush_if_dirty(active)?;
+        }
+        Ok(())
     }
 
     fn drain_events(&mut self) -> Vec<LokCallbackEvent> {
@@ -711,6 +750,16 @@ impl LokEngine for RealLokEngine {
         }
         out
     }
+}
+
+fn flush_if_dirty(active: &mut ActiveRealDocument) -> LokResult<()> {
+    if active.dirty_async_events {
+        let _ = active
+            .doc
+            .flush_pending_input_events(VCL_EVENT_FLUSH_TIMEOUT)?;
+        active.dirty_async_events = false;
+    }
+    Ok(())
 }
 
 fn close_active_document_locked(guard: &mut OrderedRealLokState) {

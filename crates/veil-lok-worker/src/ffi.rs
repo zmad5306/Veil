@@ -30,7 +30,8 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
@@ -69,8 +70,17 @@ pub(crate) const LOK_CALLBACK_HYPERLINK_CLICKED: c_int = 7;
 pub(crate) const LOK_CALLBACK_STATE_CHANGED: c_int = 8;
 pub(crate) const LOK_CALLBACK_DOCUMENT_SIZE_CHANGED: c_int = 13;
 pub(crate) const LOK_CALLBACK_SET_PART: c_int = 14;
+pub(crate) const LOK_CALLBACK_UNO_COMMAND_RESULT: c_int = 16;
 pub(crate) const LOK_CALLBACK_CELL_FORMULA: c_int = 19;
 pub(crate) const LOK_CALLBACK_CELL_ADDRESS: c_int = 34;
+
+/// Benign read-only status-bar UNO command dispatched internally with
+/// `notify_when_finished = true` to drain `LibreOffice`'s FIFO VCL
+/// `PostUserEvent` queue prior to `saveAs` or state queries.
+///
+/// Intentionally NOT in `uno_guard::ALLOWED_UNO_COMMANDS`, so client commands
+/// can never emit a competing `.uno:ModifiedStatus` completion callback.
+const VCL_QUEUE_BARRIER_UNO_COMMAND: &str = ".uno:ModifiedStatus";
 
 /// Maximum buffered LOK callbacks retained before dropping oldest entries.
 const MAX_QUEUED_CALLBACKS: usize = 4096;
@@ -849,30 +859,92 @@ impl fmt::Debug for RawLokCallback {
     }
 }
 
+struct CallbackQueueState {
+    events: VecDeque<RawLokCallback>,
+    barrier_ack_seq: u64,
+}
+
 pub(crate) struct CallbackQueue {
-    events: Mutex<VecDeque<RawLokCallback>>,
+    state: Mutex<CallbackQueueState>,
+    uno_result_cv: Condvar,
+}
+
+fn is_barrier_uno_command_result(payload: &str) -> bool {
+    // LibreOffice emits JSON such as `{"commandName": ".uno:ModifiedStatus", ...}`.
+    // `.uno:ModifiedStatus` is NOT in `uno_guard::ALLOWED_UNO_COMMANDS`, so no
+    // client-supplied UNO command can emit a competing completion payload.
+    payload.contains("\".uno:ModifiedStatus\"")
 }
 
 impl CallbackQueue {
     fn new() -> Self {
         Self {
-            events: Mutex::new(VecDeque::new()),
+            state: Mutex::new(CallbackQueueState {
+                events: VecDeque::new(),
+                barrier_ack_seq: 0,
+            }),
+            uno_result_cv: Condvar::new(),
         }
     }
 
     fn push(&self, event: RawLokCallback) {
-        if let Ok(mut guard) = self.events.lock() {
-            if guard.len() >= MAX_QUEUED_CALLBACKS {
-                let _ = guard.pop_front();
+        let is_barrier_ack = event.n_type == LOK_CALLBACK_UNO_COMMAND_RESULT
+            && is_barrier_uno_command_result(event.payload.as_str());
+        if let Ok(mut guard) = self.state.lock() {
+            if is_barrier_ack {
+                guard.barrier_ack_seq = guard.barrier_ack_seq.saturating_add(1);
+            } else {
+                if guard.events.len() >= MAX_QUEUED_CALLBACKS {
+                    let _ = guard.events.pop_front();
+                }
+                guard.events.push_back(event);
             }
-            guard.push_back(event);
+        }
+        if is_barrier_ack {
+            self.uno_result_cv.notify_all();
         }
     }
 
+    fn barrier_ack_seq(&self) -> u64 {
+        match self.state.lock() {
+            Ok(guard) => guard.barrier_ack_seq,
+            Err(poisoned) => poisoned.into_inner().barrier_ack_seq,
+        }
+    }
+
+    fn wait_for_barrier_ack(&self, prev_seq: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while guard.barrier_ack_seq <= prev_seq {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            guard = match self.uno_result_cv.wait_timeout(guard, remaining) {
+                Ok((g, wait_res)) => {
+                    if g.barrier_ack_seq > prev_seq {
+                        return true;
+                    }
+                    if wait_res.timed_out() {
+                        return false;
+                    }
+                    g
+                }
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        true
+    }
+
     pub(crate) fn drain(&self) -> Vec<RawLokCallback> {
-        match self.events.lock() {
-            Ok(mut guard) => guard.drain(..).collect(),
-            Err(poisoned) => poisoned.into_inner().drain(..).collect(),
+        match self.state.lock() {
+            Ok(mut guard) => guard.events.drain(..).collect(),
+            Err(poisoned) => poisoned.into_inner().events.drain(..).collect(),
         }
     }
 }
@@ -1340,6 +1412,26 @@ impl LokDocument {
         Ok(())
     }
 
+    /// Dispatches a benign read-only UNO barrier command (`.uno:ModifiedStatus`
+    /// with `notify_when_finished = true`) and waits up to `timeout` for its
+    /// `LOK_CALLBACK_UNO_COMMAND_RESULT` notification on `LibreOffice`'s VCL
+    /// main-loop thread.
+    ///
+    /// Because `LibreOffice`'s VCL `PostUserEvent` queue is strictly FIFO and
+    /// `CallbackFlushHandler` flushes `LOK_CALLBACK_UNO_COMMAND_RESULT` on the
+    /// VCL main loop after draining user events, observing the barrier ack
+    /// guarantees all prior asynchronous `postKeyEvent`, `postMouseEvent`, and
+    /// `postUnoCommand` edits have been applied to the document model before
+    /// `saveAs` executes.
+    ///
+    /// Returns `Ok(true)` if the barrier completed within `timeout`, or
+    /// `Ok(false)` if the bounded wait elapsed (never hangs indefinitely).
+    pub(crate) fn flush_pending_input_events(&self, timeout: Duration) -> LokResult<bool> {
+        let prev_seq = self.callback_queue.barrier_ack_seq();
+        self.post_uno_command(VCL_QUEUE_BARRIER_UNO_COMMAND, None, true)?;
+        Ok(self.callback_queue.wait_for_barrier_ack(prev_seq, timeout))
+    }
+
     #[allow(unsafe_code)]
     pub(crate) fn get_command_values(&self, command: &str) -> LokResult<Zeroizing<String>> {
         let c_cmd = CString::new(command)
@@ -1546,6 +1638,7 @@ mod tests {
             offset_of!(LibreOfficeKitDocumentClass, paint_part_tile),
             33 * ptr_sz
         );
+        assert_eq!(LOK_CALLBACK_UNO_COMMAND_RESULT, 16);
         assert_eq!(LOK_CALLBACK_CELL_ADDRESS, 34);
     }
 
@@ -1619,5 +1712,44 @@ mod tests {
             Some(4)
         );
         assert_eq!(parse_proc_status_threads("Name:\tworker\n"), None);
+    }
+
+    #[test]
+    fn callback_queue_barrier_ignores_unrelated_uno_results_and_wakes_on_barrier() {
+        let queue = Arc::new(CallbackQueue::new());
+        let prev = queue.barrier_ack_seq();
+        assert_eq!(prev, 0);
+
+        // Non-barrier UNO command result must NOT satisfy the barrier wait.
+        queue.push(RawLokCallback {
+            n_type: LOK_CALLBACK_UNO_COMMAND_RESULT,
+            payload: Zeroizing::new(
+                r#"{ "commandName": ".uno:Bold", "success": true }"#.to_owned(),
+            ),
+        });
+        assert_eq!(queue.barrier_ack_seq(), 0);
+        assert!(!queue.wait_for_barrier_ack(prev, Duration::from_millis(15)));
+
+        // Barrier UNO completion arriving from a background thread wakes the waiter
+        // immediately without polluting the drained user callback queue.
+        let producer = Arc::clone(&queue);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            producer.push(RawLokCallback {
+                n_type: LOK_CALLBACK_UNO_COMMAND_RESULT,
+                payload: Zeroizing::new(
+                    r#"{ "commandName": ".uno:ModifiedStatus", "success": false, "wasModified": false }"#
+                        .to_owned(),
+                ),
+            });
+        });
+
+        assert!(queue.wait_for_barrier_ack(prev, Duration::from_secs(1)));
+        assert_eq!(queue.barrier_ack_seq(), 1);
+        assert!(handle.join().is_ok());
+
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1);
+        assert!(drained[0].payload.contains(".uno:Bold"));
     }
 }

@@ -288,7 +288,10 @@ impl<E: LokEngine> WorkerLoop<E> {
                 .engine
                 .save_document(target_format)
                 .map(|bytes| WorkerResponse::SavedDocumentBytes { bytes }),
-            WorkerRequest::PollEvents => Ok(WorkerResponse::Ack),
+            WorkerRequest::PollEvents => self
+                .engine
+                .flush_pending_events()
+                .map(|()| WorkerResponse::Ack),
             WorkerRequest::CloseDocument => {
                 self.engine.close_document().map(|()| WorkerResponse::Ack)
             }

@@ -24,7 +24,7 @@ use veil_crypto::PurgeRegistry;
 use veil_lok_worker::{
     LokCallbackEvent, LokDocumentFormat, LokDocumentType, LokError, LokKeyEventType,
     LokWorkerClient, RenderTileParams, VEIL_LOK_PROGRAM_PATH_ENV, lok_default_sandbox_policy,
-    validate_libreoffice_program_dir,
+    validate_libreoffice_program_dir, validate_ooxml_archive,
 };
 use veil_sandbox::{OsPipeSandboxExecutor, SandboxExecutor, SandboxProcess, SandboxSpawnSpec};
 
@@ -489,11 +489,29 @@ fn real_lok_end_to_end_docx_xlsx_pptx_uno_guard_and_zero_disk_leakage()
 
     let saved_docx = client.save_document(LokDocumentFormat::Docx)?;
     assert_eq!(&saved_docx[..2], b"PK", "saved .docx must be a ZIP archive");
+    validate_ooxml_archive(LokDocumentFormat::Docx, &saved_docx)?;
     let saved_doc_xml = String::from_utf8(read_zip_entry(&saved_docx, "word/document.xml")?)?;
     assert!(
         saved_doc_xml.contains("EDITED96"),
         "saved word/document.xml did not contain newly typed text; xml snippet: {}",
         &saved_doc_xml[..saved_doc_xml.len().min(600)]
+    );
+
+    // Direct keystrokes -> immediate SaveDocument (WITHOUT intermediate poll_and_drain_events)
+    // exercises RealLokEngine::save_document's VCL queue drain barrier directly.
+    for ch in "BARRIER96 ".chars() {
+        let code = i32::from(ch as u8);
+        client.post_key_event(LokKeyEventType::KeyInput, code, 0)?;
+        client.post_key_event(LokKeyEventType::KeyUp, code, 0)?;
+    }
+    let saved_docx_direct = client.save_document(LokDocumentFormat::Docx)?;
+    validate_ooxml_archive(LokDocumentFormat::Docx, &saved_docx_direct)?;
+    let saved_doc_xml_direct =
+        String::from_utf8(read_zip_entry(&saved_docx_direct, "word/document.xml")?)?;
+    assert!(
+        saved_doc_xml_direct.contains("BARRIER96"),
+        "direct post_key_event -> save_document lost typed text; xml snippet: {}",
+        &saved_doc_xml_direct[..saved_doc_xml_direct.len().min(600)]
     );
 
     // === 2. DANGEROUS UNO GUARD (tested raw against real worker!) ===
@@ -553,6 +571,7 @@ fn real_lok_end_to_end_docx_xlsx_pptx_uno_guard_and_zero_disk_leakage()
     let _calc_events = client.poll_and_drain_events()?;
     let saved_xlsx = client.save_document(LokDocumentFormat::Xlsx)?;
     assert_eq!(&saved_xlsx[..2], b"PK", "saved .xlsx must be a ZIP archive");
+    validate_ooxml_archive(LokDocumentFormat::Xlsx, &saved_xlsx)?;
     let sheet_xml = String::from_utf8(read_zip_entry(&saved_xlsx, "xl/worksheets/sheet1.xml")?)?;
     assert!(
         sheet_xml.contains("SUM(A1:A2)"),
@@ -600,6 +619,7 @@ fn real_lok_end_to_end_docx_xlsx_pptx_uno_guard_and_zero_disk_leakage()
 
     let saved_pptx = client.save_document(LokDocumentFormat::Pptx)?;
     assert_eq!(&saved_pptx[..2], b"PK", "saved .pptx must be a ZIP archive");
+    validate_ooxml_archive(LokDocumentFormat::Pptx, &saved_pptx)?;
 
     // === 4B. CORRUPT / TRUNCATED / MALFORMED-XML / XXE / ZIP-DIFF FAIL-CLOSED RESILIENCE ===
     let valid_docx_for_trunc = build_real_docx_fixture("TRUNCATION_BASE_96")?;
@@ -687,7 +707,80 @@ fn real_lok_end_to_end_docx_xlsx_pptx_uno_guard_and_zero_disk_leakage()
         &[],
     )?;
 
-    let corrupt_cases: [(&str, LokDocumentFormat, Vec<u8>); 14] = [
+    let secondary_rels_xxe_docx = build_deflate_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types/>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships/>"#,
+        ),
+        (
+            "word/document.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document/>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><!DOCTYPE rels [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Relationships>&xxe;</Relationships>"#,
+        ),
+    ])?;
+    let secondary_styles_malformed_docx = build_deflate_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types/>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships/>"#,
+        ),
+        (
+            "word/document.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document/>"#,
+        ),
+        (
+            "word/styles.xml",
+            b"<?xml version=\"1.0\"?><styles><broken>",
+        ),
+    ])?;
+    let secondary_sheet_xxe_xlsx = build_deflate_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types/>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships/>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook/>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            br#"<?xml version="1.0"?><!DOCTYPE ws [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><worksheet>&xxe;</worksheet>"#,
+        ),
+    ])?;
+    let secondary_slide_malformed_pptx = build_deflate_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types/>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships/>"#,
+        ),
+        (
+            "ppt/presentation.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><presentation/>"#,
+        ),
+        (
+            "ppt/slides/slide1.xml",
+            b"<?xml version=\"1.0\"?><sld><unclosed>",
+        ),
+    ])?;
+
+    let corrupt_cases: [(&str, LokDocumentFormat, Vec<u8>); 18] = [
         (
             "truncated_zip_header_docx",
             LokDocumentFormat::Docx,
@@ -753,6 +846,26 @@ fn real_lok_end_to_end_docx_xlsx_pptx_uno_guard_and_zero_disk_leakage()
             "zip64_gap_before_eocd_docx",
             LokDocumentFormat::Docx,
             zip64_gap_docx,
+        ),
+        (
+            "secondary_rels_xxe_docx",
+            LokDocumentFormat::Docx,
+            secondary_rels_xxe_docx,
+        ),
+        (
+            "secondary_styles_malformed_docx",
+            LokDocumentFormat::Docx,
+            secondary_styles_malformed_docx,
+        ),
+        (
+            "secondary_sheet_xxe_xlsx",
+            LokDocumentFormat::Xlsx,
+            secondary_sheet_xxe_xlsx,
+        ),
+        (
+            "secondary_slide_malformed_pptx",
+            LokDocumentFormat::Pptx,
+            secondary_slide_malformed_pptx,
         ),
     ];
 
