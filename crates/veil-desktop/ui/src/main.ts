@@ -19,6 +19,7 @@ import {
 } from "./ipc";
 import "./editorSaveControls.css";
 import "./editorViewport.css";
+import "./markdownWiki.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
 import {
@@ -28,8 +29,16 @@ import {
   handleSessionPurgedPolicyEvent,
   type DisplayProtectionUiDeps,
 } from "./desktopSecurityGuards";
-import { isEditableDocumentFilename } from "./editorIpc";
-import { editorIoCloseDocument } from "./editorSaveControls";
+import { editorOpenSession, isEditableDocumentFilename } from "./editorIpc";
+import {
+  editorIoCloseDocument,
+  editorIoOpenDocument,
+} from "./editorSaveControls";
+import { MarkdownWikiController } from "./markdownWiki";
+import {
+  isMarkdownFilename,
+  isSupportedMarkdownDocument,
+} from "./markdownWikiTree";
 import {
   destroyEditorViewportWatermark,
   getActiveEditorDocumentId,
@@ -44,7 +53,10 @@ import {
   syncEditorWatermarkSpec,
   wipeEditorViewportForPurge,
 } from "./editorViewport";
-import { isSupportedViewOnlyDocument } from "./viewerIpc";
+import {
+  closeViewOnlyDocument,
+  isSupportedViewOnlyDocument,
+} from "./viewerIpc";
 import { SecureViewerController } from "./viewerPanel";
 import {
   getDocumentWatermarkSpec,
@@ -104,6 +116,76 @@ const viewerController = new SecureViewerController({
   },
 });
 
+const wikiController = new MarkdownWikiController({
+  onStatusNotice: (message) => {
+    setBanner(message, null);
+    render();
+  },
+  onError: (message) => {
+    setBanner(null, message);
+    render();
+  },
+  onDocumentClosed: (docId) => {
+    destroyWatermarkForDocument(docId);
+    void refreshSnapshot();
+  },
+  onViewportOpen: (documentSessionId) => {
+    mountWikiWatermarkForDocument(documentSessionId);
+  },
+  onViewportPurged: () => {
+    destroyWikiWatermark(false);
+  },
+  onDocumentSaved: (res) => {
+    setBanner(
+      res.rotated
+        ? `Saved & rotated wiki page key (key_v${res.previous_key_version} -> key_v${res.key_version}, rev #${res.document_version}, blob ${res.blob_version}).`
+        : `Saved wiki page atomically with fresh CSPRNG nonces (rev #${res.document_version}, blob ${res.blob_version}).`,
+      null,
+    );
+    void refreshSnapshot();
+  },
+  onNavigateToPage: async (workspaceId, resourceId, virtualPath, passphrase) => {
+    const activeTree = workspaceBrowser.getActiveTree();
+    const entry = activeTree?.entries.find(
+      (e) => e.resource_id === resourceId || e.virtual_path === virtualPath,
+    );
+    await handleOpenDocument(
+      workspaceId,
+      resourceId,
+      workspaceBrowser.getActiveDeviceId(),
+      passphrase,
+      {
+        effectivePermission:
+          entry?.effective_permission ??
+          (activeTree?.access_mode === "editable" ? "edit" : "view_only"),
+        filename: entry?.name ?? virtualPath.split("/").pop() ?? "Page.md",
+      },
+    );
+  },
+  onPageCreated: async (resp, passphrase) => {
+    const promoNote =
+      resp.promoted_from && resp.promoted_to
+        ? ` (promoted "${resp.promoted_from}" -> "${resp.promoted_to}")`
+        : "";
+    await workspaceBrowser.reloadActiveWorkspaceTree(passphrase);
+    setBanner(
+      `Created encrypted wiki page "${resp.virtual_path}"${promoNote} (manifest rev #${resp.manifest_revision}).`,
+      null,
+    );
+    await handleOpenDocument(
+      resp.workspace_id,
+      resp.resource_id,
+      workspaceBrowser.getActiveDeviceId(),
+      passphrase,
+      {
+        effectivePermission: "edit",
+        filename: resp.virtual_path.split("/").pop() ?? "Page.md",
+      },
+    );
+  },
+  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+});
+
 const workspaceBrowser = new WorkspaceBrowserController({
   getSession: () => state.session,
   isBusy: () => state.busy,
@@ -113,6 +195,9 @@ const workspaceBrowser = new WorkspaceBrowserController({
   onWorkspacePurge: handleWorkspacePurge,
   onOpenDocument: handleOpenDocument,
   onCloseDocument: handleCloseDocument,
+  onTreeUpdated: (tree) => {
+    wikiController.setWorkspaceTree(tree);
+  },
   isDisplayProtectionBlocked: () => isDisplayProtectionBlocked(),
   requestRender: render,
 });
@@ -174,6 +259,7 @@ type PendingWatermarkMount =
 
 const watermarkControllers = new Map<string, MountedWatermarkEntry>();
 let viewerWatermark: MountedViewerWatermarkEntry | null = null;
+let wikiWatermark: MountedViewerWatermarkEntry | null = null;
 let isRendering = false;
 
 const watermarkCoordinator = new DesktopWatermarkCoordinator({
@@ -195,6 +281,17 @@ const watermarkCoordinator = new DesktopWatermarkCoordinator({
   lockEditorViewportFailClosed,
   getDisplayedViewerDocId: () => viewerController.getDisplayedDocumentSessionId(),
   purgeViewerLocalOnly: (reason) => viewerController.purgeLocalOnly(reason),
+  getDisplayedWikiDocId: () => wikiController.getDisplayedDocumentSessionId(),
+  purgeWikiLocalOnly: (reason) => wikiController.purgeLocalOnly(reason, false),
+  syncWikiWatermarkSpec: (docId, spec) => {
+    wikiController.syncWatermarkSpec(docId, spec);
+  },
+  syncWikiWatermarkError: (docId, errMsg) => {
+    wikiController.syncWatermarkError(docId, errMsg);
+  },
+  lockWikiViewportFailClosed: (docId, reason) => {
+    wikiController.lockFailClosed(docId, reason);
+  },
   onStateChanged: () => {
     render();
   },
@@ -239,6 +336,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
     wipeEditorViewportForPurge(reason);
   },
   purgeViewerLocalOnly: (reason) => viewerController.purgeLocalOnly(reason),
+  purgeWikiLocalOnly: (reason) => wikiController.purgeLocalOnly(reason, true),
   clearOpenDocumentSessions: () => {
     if (state.session) {
       state.session = {
@@ -378,8 +476,137 @@ function mountViewerWatermarkForDocument(docId: string): void {
   }
 }
 
+function destroyWikiWatermark(clearMetadata: boolean): void {
+  if (!wikiWatermark) {
+    return;
+  }
+  const entry = wikiWatermark;
+  wikiWatermark = null;
+  if (
+    !clearMetadata &&
+    entry.persistFailClosedOnRerender &&
+    entry.controller.isFailClosed()
+  ) {
+    watermarkCoordinator.markTamperLockedLocally(
+      entry.docId,
+      entry.controller.getFailClosedReason(),
+    );
+  }
+  entry.controller.destroy();
+}
+
+function isWikiDocumentStillEligibleForDisplay(
+  doc: OpenDocumentSessionDto,
+): boolean {
+  if (isDisplayProtectionBlocked()) {
+    return false;
+  }
+  if (state.session?.status !== "authenticated") {
+    return false;
+  }
+  const stillOpen = state.session.open_document_sessions.some(
+    (d) => d.document_session_id === doc.document_session_id,
+  );
+  if (!stillOpen) {
+    return false;
+  }
+  if (watermarkCoordinator.isTamperLocked(doc.document_session_id)) {
+    return false;
+  }
+  if (
+    doc.watermark_required &&
+    watermarkCoordinator.getSpec(doc.document_session_id) === null
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function mountWikiWatermarkForDocument(docId: string): void {
+  destroyWikiWatermark(false);
+  if (
+    state.session?.status !== "authenticated" ||
+    isDisplayProtectionBlocked()
+  ) {
+    wikiController.purgeLocalOnly("session_inactive", true);
+    return;
+  }
+  const hostEl = wikiController.getWatermarkHostElement();
+  const doc = state.session.open_document_sessions.find(
+    (d) => d.document_session_id === docId,
+  );
+  if (!doc) {
+    const controller = attachFailClosedGuard(
+      hostEl,
+      "Document session is no longer active. Wiki viewport blocked fail-closed.",
+    );
+    wikiWatermark = {
+      docId,
+      controller,
+      persistFailClosedOnRerender: false,
+    };
+    return;
+  }
+
+  const spec = watermarkCoordinator.getSpec(docId);
+  const wmError = watermarkCoordinator.getError(docId);
+  const isTamperLocked = watermarkCoordinator.isTamperLocked(docId);
+
+  if (isTamperLocked) {
+    const reason =
+      watermarkCoordinator.getTamperLockedReason(docId) ??
+      "Watermark integrity violation or claim expiration locked this wiki viewport fail-closed. Close and reopen the page to re-verify access.";
+    const controller = spec
+      ? attachWatermarkOverlay(hostEl, spec, {
+          initialFailClosedReason: reason,
+        })
+      : attachFailClosedGuard(hostEl, reason);
+    wikiWatermark = {
+      docId,
+      controller,
+      persistFailClosedOnRerender: true,
+    };
+    return;
+  }
+
+  if (spec) {
+    wikiController.syncWatermarkSpec(docId, spec);
+    const controller = attachWatermarkOverlay(hostEl, spec, {
+      onFailClosed: (reason) => recordRuntimeFailClosed(docId, reason),
+    });
+    wikiWatermark = {
+      docId,
+      controller,
+      persistFailClosedOnRerender: true,
+    };
+    if (controller.isFailClosed()) {
+      const reason =
+        controller.getFailClosedReason() ??
+        "Unable to initialize wiki watermark overlay. Viewport purged fail-closed.";
+      recordRuntimeFailClosed(docId, reason);
+    }
+    return;
+  }
+
+  if (doc.watermark_required || wmError) {
+    const title = wmError
+      ? "Wiki Viewport Blocked — Required Watermark Verification Failed"
+      : "Verifying Server Watermark Specification…";
+    const reason =
+      wmError ??
+      "Policy mandates a server-verified watermark before this wiki page can be displayed.";
+    const controller = attachFailClosedGuard(hostEl, reason, title);
+    wikiWatermark = {
+      docId,
+      controller,
+      persistFailClosedOnRerender: false,
+    };
+  }
+}
+
 function destroyAllWatermarks(clearMetadata: boolean): void {
   destroyViewerWatermark(clearMetadata);
+  destroyWikiWatermark(clearMetadata);
   destroyEditorViewportWatermark(clearMetadata);
   if (!clearMetadata) {
     for (const [docId, entry] of watermarkControllers.entries()) {
@@ -403,6 +630,9 @@ function destroyAllWatermarks(clearMetadata: boolean): void {
 function destroyWatermarkForDocument(documentSessionId: string): void {
   if (viewerWatermark?.docId === documentSessionId) {
     destroyViewerWatermark(true);
+  }
+  if (wikiWatermark?.docId === documentSessionId) {
+    destroyWikiWatermark(true);
   }
   if (
     getActiveEditorDocumentId() === documentSessionId ||
@@ -439,6 +669,7 @@ async function handleWorkspacePurge(
   if (preserveWorkspaceId === undefined) {
     destroyAllWatermarks(true);
     wipeEditorViewportForPurge(reason);
+    wikiController.purgeLocalOnly(reason, true);
     if (state.session) {
       state.session = {
         ...state.session,
@@ -478,6 +709,9 @@ async function handleWorkspacePurge(
   if (viewerWatermark && !preservedDocIds.has(viewerWatermark.docId)) {
     destroyViewerWatermark(true);
   }
+  if (wikiWatermark && !preservedDocIds.has(wikiWatermark.docId)) {
+    destroyWikiWatermark(true);
+  }
 
   const activeEditorDocId = getActiveEditorDocumentId();
   const pendingEditorDocId = getPendingEditorDocumentId();
@@ -488,6 +722,11 @@ async function handleWorkspacePurge(
     (blockedEditorDocId && !preservedDocIds.has(blockedEditorDocId))
   ) {
     wipeEditorViewportForPurge(reason);
+  }
+
+  const displayedWikiDocId = wikiController.getDisplayedDocumentSessionId();
+  if (displayedWikiDocId && !preservedDocIds.has(displayedWikiDocId)) {
+    wikiController.purgeLocalOnly(reason, true);
   }
 
   const displayedViewerDocId = viewerController.getDisplayedDocumentSessionId();
@@ -518,6 +757,7 @@ async function refreshSnapshot(
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
     void viewerController.purgeLocalOnly("session_inactive");
+    wikiController.purgeLocalOnly("session_inactive", true);
     wipeEditorViewportForPurge("session_inactive");
   } else {
     const activeIds = new Set(
@@ -527,6 +767,10 @@ async function refreshSnapshot(
       viewerController.getDisplayedDocumentSessionId();
     if (displayedViewerDocId && !activeIds.has(displayedViewerDocId)) {
       void viewerController.purgeLocalOnly("document_closed");
+    }
+    const displayedWikiDocId = wikiController.getDisplayedDocumentSessionId();
+    if (displayedWikiDocId && !activeIds.has(displayedWikiDocId)) {
+      wikiController.purgeLocalOnly("document_closed", false);
     }
     const activeEditorDocId = getActiveEditorDocumentId();
     const pendingEditorDocId = getPendingEditorDocumentId();
@@ -994,7 +1238,26 @@ function renderActiveDocumentsCard(
       actions.appendChild(viewBtn);
     }
 
-    if (
+    if (isSupportedMarkdownDocument(doc.original_filename, doc.mime_hint)) {
+      const wikiBtn = el(
+        "button",
+        "btn btn-primary btn-sm",
+        wikiController.getActiveDocumentSessionId() === docId
+          ? "Wiki Active"
+          : "Open in Markdown Wiki",
+      );
+      wikiBtn.type = "button";
+      wikiBtn.disabled =
+        state.busy ||
+        isTamperLocked ||
+        dpBlocked ||
+        wmInFlight ||
+        mandatoryWmNotReady;
+      wikiBtn.addEventListener("click", () => {
+        void handleOpenInMarkdownWiki(doc);
+      });
+      actions.appendChild(wikiBtn);
+    } else if (
       doc.access_mode === "editable" &&
       isEditableDocumentFilename(doc.original_filename)
     ) {
@@ -1111,6 +1374,11 @@ function renderDocumentViewportHost(): HTMLElement {
   viewerSlot.appendChild(viewerController.getElement());
   host.appendChild(viewerSlot);
 
+  const wikiSlot = el("div", "wb-viewport-slot");
+  wikiSlot.id = "veil-wiki-viewport-slot";
+  wikiSlot.appendChild(wikiController.getElement());
+  host.appendChild(wikiSlot);
+
   const editorSlot = el("div", "wb-viewport-slot");
   editorSlot.id = "veil-editor-viewport-slot";
   if (state.session?.status === "authenticated") {
@@ -1224,6 +1492,11 @@ function render(): void {
       mountViewerWatermarkForDocument(activeViewerDocId);
     }
 
+    const activeWikiDocId = wikiController.getDisplayedDocumentSessionId();
+    if (activeWikiDocId) {
+      mountWikiWatermarkForDocument(activeWikiDocId);
+    }
+
     if (state.session?.status === "authenticated") {
       mountEditorViewportWatermark();
     }
@@ -1255,6 +1528,7 @@ async function handleLogin(
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
     wipeEditorViewportForPurge("login");
+    wikiController.purgeLocalOnly("login", true);
     const viewerPurgePromise = viewerController.purgeLocalOnly("login");
     render();
     await viewerPurgePromise;
@@ -1296,6 +1570,7 @@ async function handleLock(): Promise<void> {
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("locked");
     wipeEditorViewportForPurge("lock_session");
+    wikiController.purgeLocalOnly("lock_session", true);
     const viewerPurgePromise = viewerController.purgeLocalOnly("lock_session");
     render();
     await viewerPurgePromise;
@@ -1314,6 +1589,7 @@ async function handleLogout(): Promise<void> {
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
     wipeEditorViewportForPurge("logout");
+    wikiController.purgeLocalOnly("logout", true);
     const viewerPurgePromise = viewerController.purgeLocalOnly("logout");
     render();
     await viewerPurgePromise;
@@ -1324,6 +1600,62 @@ async function handleLogout(): Promise<void> {
       null,
     );
   });
+}
+
+async function closePreviousWikiSessionIfDifferent(
+  prevDocId: string | null,
+  prevMode: "editable" | "view_only" | null,
+  nextDocId: string,
+  editorSessionsAlreadyClosed: boolean,
+): Promise<void> {
+  if (!prevDocId || prevDocId === nextDocId) {
+    return;
+  }
+  destroyWatermarkForDocument(prevDocId);
+  try {
+    if (prevMode === "view_only") {
+      await closeViewOnlyDocument({
+        document_session_id: prevDocId,
+        expected_session_id: state.session?.session_id,
+      });
+    } else if (prevMode === "editable" && !editorSessionsAlreadyClosed) {
+      await editorIoCloseDocument({
+        document_session_id: prevDocId,
+        close_document_session: true,
+      });
+    }
+  } catch {
+    // Best-effort cleanup if the prior Rust session was already closed/purged.
+  }
+}
+
+async function openExistingEditableMarkdownInWiki(
+  doc: OpenDocumentSessionDto,
+): Promise<boolean> {
+  const docId = doc.document_session_id;
+  if (
+    wikiController.getActiveDocumentSessionId() === docId &&
+    wikiController.getMode() === "editable"
+  ) {
+    return true;
+  }
+  const buffer = await editorOpenSession({
+    document_session_id: docId,
+  });
+  if (!isWikiDocumentStillEligibleForDisplay(doc)) {
+    wikiController.purgeLocalOnly("session_inactive", false);
+    return false;
+  }
+  wikiController.openEditableBuffer(
+    {
+      document: doc,
+      buffer,
+      watermark_spec: watermarkCoordinator.getSpec(docId),
+    },
+    workspaceBrowser.getActiveTree(),
+    state.session?.session_id,
+  );
+  return true;
 }
 
 async function handleOpenDocument(
@@ -1339,18 +1671,86 @@ async function handleOpenDocument(
       return;
     }
 
-    // Route editable documents directly through #37 `editor_io_open_document`
+    // Route Editable `.md`/`.markdown` directly into Collectives Markdown Wiki via
+    // #37 `editor_io_open_document` (OS memory pipe + mandatory #44 watermark enforcement).
+    if (
+      hint?.effectivePermission === "edit" &&
+      isMarkdownFilename(hint.filename)
+    ) {
+      const prevWikiDocId = wikiController.getDisplayedDocumentSessionId();
+      const prevWikiMode = wikiController.getMode();
+      const opened = await editorIoOpenDocument({
+        workspace_id: workspaceId,
+        resource_id: resourceId,
+        device_id: deviceId,
+        passphrase,
+        expected_session_id: state.session?.session_id,
+        close_previous_editor_sessions: true,
+      });
+      const doc = opened.document;
+      const docId = doc.document_session_id;
+      if (opened.watermark_spec) {
+        watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec);
+      }
+      await refreshSnapshot(new Set([docId]));
+      const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
+      if (!wmGate.ok) {
+        // Fail closed: close newly opened Rust session without exposing any unwatermarked page.
+        try {
+          await editorIoCloseDocument({
+            document_session_id: docId,
+            close_document_session: true,
+          });
+        } catch {
+          // Best-effort close on watermark gate failure.
+        }
+        destroyWatermarkForDocument(docId);
+        if (
+          prevWikiDocId &&
+          prevWikiDocId !== docId &&
+          prevWikiMode === "editable"
+        ) {
+          wikiController.purgeLocalOnly("watermark_gate_failed", false);
+          destroyWatermarkForDocument(prevWikiDocId);
+        }
+        await refreshSnapshot();
+        setBanner(null, wmGate.reason);
+        return;
+      }
+      if (prevWikiDocId && prevWikiDocId !== docId) {
+        // Synchronously scrub previous page DOM BEFORE destroying its watermark and closing Rust state.
+        wikiController.purgeLocalOnly("switch_document", false);
+        await closePreviousWikiSessionIfDifferent(
+          prevWikiDocId,
+          prevWikiMode,
+          docId,
+          true,
+        );
+        await refreshSnapshot(new Set([docId]));
+      }
+      if (!isWikiDocumentStillEligibleForDisplay(doc)) {
+        wikiController.purgeLocalOnly("session_inactive", false);
+        return;
+      }
+      wikiController.openEditableBuffer(
+        opened,
+        workspaceBrowser.getActiveTree(),
+        state.session?.session_id,
+      );
+      setBanner(
+        `Opened "${doc.virtual_path}" in Collectives Markdown Wiki (${opened.transport_kind}, ${opened.bytes_streamed} B).`,
+        null,
+      );
+      return;
+    }
+
+    // Route other editable documents directly through #37 `editor_io_open_document`
     // (authenticated in-memory duplex pipe + deterministic previous-session purge),
     // while keeping view-only .pdf/image documents routed through #40+#41 untouched.
     if (
       hint?.effectivePermission === "edit" &&
       isEditableDocumentFilename(hint.filename)
     ) {
-      // Capture ONLY the previously open editor document (never still-open #40+#41
-      // view-only viewer sessions, which Rust `editor_io_open_document` leaves open).
-      // Any other session that Rust actually closed is deterministically torn down by
-      // `refreshSnapshot(new Set([docId]))` without stripping live view-only watermarks
-      // or clearing `watermarkTamperLocked` state.
       const prevEditorDocId =
         getActiveEditorDocumentId() ??
         getBlockedEditorDocumentId() ??
@@ -1404,6 +1804,8 @@ async function handleOpenDocument(
       return;
     }
 
+    const prevWikiDocId = wikiController.getDisplayedDocumentSessionId();
+    const prevWikiMode = wikiController.getMode();
     const doc = await openDocumentSession({
       workspace_id: workspaceId,
       resource_id: resourceId,
@@ -1423,6 +1825,61 @@ async function handleOpenDocument(
     }
 
     const docId = doc.document_session_id;
+
+    if (isSupportedMarkdownDocument(doc.original_filename, doc.mime_hint)) {
+      const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
+      if (!wmGate.ok) {
+        try {
+          await closeDocumentSession({ document_session_id: docId });
+        } catch {
+          // Best-effort close on watermark gate failure.
+        }
+        destroyWatermarkForDocument(docId);
+        await refreshSnapshot();
+        setBanner(null, wmGate.reason);
+        return;
+      }
+      if (prevWikiDocId && prevWikiDocId !== docId) {
+        wikiController.purgeLocalOnly("switch_document", false);
+        await closePreviousWikiSessionIfDifferent(
+          prevWikiDocId,
+          prevWikiMode,
+          docId,
+          false,
+        );
+        await refreshSnapshot(new Set([docId]));
+      }
+      if (!isWikiDocumentStillEligibleForDisplay(doc)) {
+        wikiController.purgeLocalOnly("session_inactive", false);
+        return;
+      }
+      if (doc.access_mode === "editable") {
+        const openedEditable = await openExistingEditableMarkdownInWiki(doc);
+        if (openedEditable) {
+          setBanner(
+            `Opened "${doc.virtual_path}" in editable Collectives Markdown Wiki (${doc.access_mode}).`,
+            null,
+          );
+        }
+      } else {
+        const descriptor = await wikiController.openViewOnlyDocument(
+          docId,
+          state.session?.session_id,
+          workspaceBrowser.getActiveTree(),
+        );
+        if (descriptor && !isWikiDocumentStillEligibleForDisplay(doc)) {
+          wikiController.purgeLocalOnly("session_inactive", false);
+          return;
+        }
+        if (descriptor) {
+          setBanner(
+            `Opened "${doc.virtual_path}" in read-only Collectives Markdown Wiki (${doc.access_mode}).`,
+            null,
+          );
+        }
+      }
+      return;
+    }
 
     if (
       doc.access_mode === "editable" &&
@@ -1469,6 +1926,62 @@ async function handleOpenDocument(
   });
 }
 
+async function handleOpenInMarkdownWiki(
+  doc: OpenDocumentSessionDto,
+): Promise<void> {
+  await runAction(async () => {
+    if (isDisplayProtectionBlocked()) {
+      setBanner(null, getDisplayProtectionBlockedMessage());
+      return;
+    }
+    const docId = doc.document_session_id;
+    // Preserve active Editable or ViewOnly session if already open in the matching mode.
+    if (
+      wikiController.getActiveDocumentSessionId() === docId &&
+      ((doc.access_mode === "editable" &&
+        wikiController.getMode() === "editable") ||
+        (doc.access_mode === "view_only" &&
+          wikiController.getMode() === "view_only"))
+    ) {
+      return;
+    }
+    const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
+    if (!wmGate.ok) {
+      setBanner(null, wmGate.reason);
+      return;
+    }
+    const prevWikiDocId = wikiController.getDisplayedDocumentSessionId();
+    const prevWikiMode = wikiController.getMode();
+    if (prevWikiDocId && prevWikiDocId !== docId) {
+      wikiController.purgeLocalOnly("switch_document", false);
+      await closePreviousWikiSessionIfDifferent(
+        prevWikiDocId,
+        prevWikiMode,
+        docId,
+        false,
+      );
+      await refreshSnapshot(new Set([docId]));
+    }
+    if (!isWikiDocumentStillEligibleForDisplay(doc)) {
+      wikiController.purgeLocalOnly("session_inactive", false);
+      return;
+    }
+    if (doc.access_mode === "editable") {
+      await openExistingEditableMarkdownInWiki(doc);
+    } else {
+      const descriptor = await wikiController.openViewOnlyDocument(
+        docId,
+        state.session?.session_id,
+        workspaceBrowser.getActiveTree(),
+      );
+      if (descriptor && !isWikiDocumentStillEligibleForDisplay(doc)) {
+        wikiController.purgeLocalOnly("session_inactive", false);
+        return;
+      }
+    }
+  });
+}
+
 async function handleOpenInSecureViewer(
   documentSessionId: string,
 ): Promise<void> {
@@ -1503,6 +2016,8 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
   await runAction(async () => {
     const wasActiveInViewer =
       viewerController.getDisplayedDocumentSessionId() === documentSessionId;
+    const wasActiveInWiki =
+      wikiController.getDisplayedDocumentSessionId() === documentSessionId;
     const wasActiveInEditor =
       getActiveEditorDocumentId() === documentSessionId ||
       getPendingEditorDocumentId() === documentSessionId ||
@@ -1518,6 +2033,15 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
           (d) => d.document_session_id !== documentSessionId,
         ),
       };
+    }
+    if (wasActiveInWiki) {
+      const closePromise = wikiController.closeActiveDocument({
+        notifyRust: true,
+        reason: "close_document",
+      });
+      render();
+      await closePromise;
+      return;
     }
     if (wasActiveInViewer) {
       const closePromise = viewerController.closeActiveDocument({
@@ -1565,6 +2089,7 @@ async function bootstrap(): Promise<void> {
       workspaceBrowser.purgeUiState(true);
       clearLocalActiveSessionState("locked");
       void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
+      wikiController.purgeLocalOnly(`session_locked:${evt.reason}`, true);
       wipeEditorViewportForPurge(evt.reason);
       setBanner(
         `Session locked (${evt.reason}): purged ${evt.purged_document_sessions} document session(s).`,

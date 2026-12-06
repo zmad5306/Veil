@@ -12,7 +12,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CapabilityAccessMode } from "./ipc";
 
-export type ViewOnlyFormat = "pdf" | "png" | "jpeg" | "webp";
+export type ViewOnlyFormat = "pdf" | "png" | "jpeg" | "webp" | "markdown";
 
 export interface ViewOnlyDocumentRequest {
   document_session_id: string;
@@ -39,7 +39,7 @@ export interface ViewOnlyDocumentDescriptorDto {
   virtual_path: string;
   mime_type: string;
   format: ViewOnlyFormat;
-  renderer_kind: "pdfjs_canvas" | "webgl_canvas" | string;
+  renderer_kind: "pdfjs_canvas" | "webgl_canvas" | "markdown_wiki" | string;
   byte_length: number;
   plaintext_sha256: string;
   access_mode: CapabilityAccessMode;

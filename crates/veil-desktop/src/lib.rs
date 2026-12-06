@@ -24,6 +24,7 @@ pub mod editor_io;
 pub mod editor_runtime;
 pub mod error;
 pub mod ipc;
+pub mod markdown_wiki;
 mod ooxml;
 pub mod sandbox_posture;
 pub mod security;
@@ -68,6 +69,17 @@ pub use crate::ipc::{
     LockSessionResponseDto, LoginRequest, LogoutResponseDto, OpenDocumentSessionDto,
     OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, VerifyTotpRequest,
     WorkspaceEntriesDto, WorkspaceEntryDto,
+};
+pub use crate::markdown_wiki::{
+    BlockedUrlReason, CalloutKind, CreateWikiPageRequest, CreateWikiPageResponseDto,
+    CreateWikiSubpageRequest, MarkdownBlockDto, MarkdownFrontmatterDto, MarkdownInlineDto,
+    MarkdownListItemDto, ParseActiveWikiDocumentRequest, ParsedMarkdownDocumentDto, TableAlignment,
+    WikiBreadcrumbDto, WikiLinkResolution, WikiPageNodeDto, WikiPageRefDto, WikiTocEntryDto,
+    WorkspaceWikiTreeDto, build_wiki_tree, compute_wiki_breadcrumbs, derive_page_title_from_path,
+    extract_frontmatter_and_body, is_markdown_virtual_path, landing_page_priority,
+    parse_markdown_document, resolve_wiki_link, sanitize_subpage_segment, slugify_heading,
+    strip_markdown_extension, validate_and_normalize_wiki_path, wiki_create_page_inner,
+    wiki_create_subpage_inner, wiki_parse_active_document_inner,
 };
 pub use crate::sandbox_posture::{
     DesktopSecurityPostureDto, ENV_SANDBOX_MODE, ENV_SANDBOX_STRICT, SandboxPostureManager,
@@ -238,6 +250,10 @@ pub fn build_app_with_display_protection(
             display_protection::verify_display_protection,
             // OS sandbox & unified security posture (#91)
             sandbox_posture::get_security_posture,
+            // Collectives-compatible Markdown wiki (#98)
+            markdown_wiki::wiki_create_page,
+            markdown_wiki::wiki_create_subpage,
+            markdown_wiki::wiki_parse_active_document,
         ])
         .on_window_event(move |window, event| match event {
             WindowEvent::Focused(true)

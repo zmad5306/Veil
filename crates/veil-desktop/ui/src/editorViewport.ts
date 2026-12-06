@@ -1611,6 +1611,7 @@ export function renderEditorViewportCard(
   if (buffer && !isFailClosed) {
     switch (buffer.content.format) {
       case "txt":
+      case "markdown":
         surface.appendChild(
           renderTxtSurface(buffer, buffer.content.text, disabled, onRender),
         );

@@ -99,7 +99,7 @@ pub fn classify_virtual_file(
         Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         Some("txt") => "text/plain",
-        Some("md") => "text/markdown",
+        Some("md" | "markdown") => "text/markdown",
         Some("csv") => "text/csv",
         Some("json") => "application/json",
         Some("pdf") => "application/pdf",
@@ -118,7 +118,7 @@ pub fn classify_virtual_file(
 
     let is_editable_format = matches!(
         ext.as_deref(),
-        Some("docx" | "xlsx" | "pptx" | "txt" | "md" | "csv" | "json")
+        Some("docx" | "xlsx" | "pptx" | "txt" | "md" | "markdown" | "csv" | "json")
     );
 
     let (effective_permission, permission_reason) = match capability_access_mode {
@@ -484,6 +484,9 @@ pub struct WorkspaceTreeDto {
     pub sync_snapshot: WorkspaceSyncSnapshotDto,
     /// Number of open decrypted document sessions purged if this browse switched workspaces.
     pub purged_previous_document_sessions: usize,
+    /// Collectives-compatible in-memory Markdown wiki tree derived from decrypted entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_tree: Option<crate::markdown_wiki::WorkspaceWikiTreeDto>,
 }
 
 /// Request payload for `browse_workspace_tree` (`Deserialize` ONLY — NEVER `Serialize`).
@@ -708,6 +711,12 @@ pub fn build_workspace_tree(
     }
 
     let (nodes, total_folders, total_files, _) = root.into_nodes("/");
+    let wiki_tree = Some(crate::markdown_wiki::build_wiki_tree(
+        &listing.workspace_id,
+        &listing.display_name,
+        listing.access_mode,
+        &enriched_entries,
+    ));
 
     WorkspaceTreeDto {
         workspace_id: listing.workspace_id.clone(),
@@ -725,6 +734,7 @@ pub fn build_workspace_tree(
         unindexed_blobs: listing.unindexed_blobs.clone(),
         sync_snapshot,
         purged_previous_document_sessions,
+        wiki_tree,
     }
 }
 

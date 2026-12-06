@@ -105,12 +105,12 @@ pub const DEFAULT_ANONYMOUS_PIPE_TIMEOUT: Duration = Duration::from_secs(30);
 // RAII Purge Scope Guard
 // ---------------------------------------------------------------------------
 
-struct ScopedPurgeGuard {
+pub(crate) struct ScopedPurgeGuard {
     registry: PurgeRegistry,
 }
 
 impl ScopedPurgeGuard {
-    const fn new(registry: PurgeRegistry) -> Self {
+    pub(crate) const fn new(registry: PurgeRegistry) -> Self {
         Self { registry }
     }
 }
@@ -2175,10 +2175,10 @@ impl Drop for EditorIoService {
 // Manifest & Collaborator Helpers for Crash-Safe Key Rotation
 // ---------------------------------------------------------------------------
 
-struct UnlockedManifestContext {
-    wkek_handle: SharedSecretHandle<PayloadKey>,
-    manifest_addr: BlobAddress,
-    manifest_cipher: CipherSuite,
+pub(crate) struct UnlockedManifestContext {
+    pub(crate) wkek_handle: SharedSecretHandle<PayloadKey>,
+    pub(crate) manifest_addr: BlobAddress,
+    pub(crate) manifest_cipher: CipherSuite,
 }
 
 fn manifest_shares_attr_key(resource_id: &str) -> String {
@@ -2199,7 +2199,7 @@ fn parse_manifest_shares(manifest: &WorkspaceManifest, resource_id: &str) -> BTr
         .unwrap_or_default()
 }
 
-fn set_manifest_shares(
+pub(crate) fn set_manifest_shares(
     manifest: &mut WorkspaceManifest,
     resource_id: &str,
     collaborators: &BTreeSet<String>,
@@ -2226,6 +2226,30 @@ async fn unlock_manifest_for_rotation(
     device_id: &DeviceId,
     keypair_handle: &SharedSecretHandle<ClientKeyPair>,
 ) -> Result<Option<UnlockedManifestContext>, DesktopError> {
+    unlock_manifest_with_mode(
+        state,
+        op_registry,
+        session_handle,
+        core_ws_id,
+        storage_ws_id,
+        device_id,
+        keypair_handle,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn unlock_manifest_with_mode(
+    state: &DesktopAppState,
+    op_registry: &PurgeRegistry,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    core_ws_id: &WorkspaceId,
+    storage_ws_id: &veil_storage::WorkspaceId,
+    device_id: &DeviceId,
+    keypair_handle: &SharedSecretHandle<ClientKeyPair>,
+    requested_mode: Option<CapabilityAccessMode>,
+) -> Result<Option<UnlockedManifestContext>, DesktopError> {
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let retrieve_res = {
         let session_snapshot = session_handle.with_lock(|s| s.clone());
@@ -2237,7 +2261,7 @@ async fn unlock_manifest_for_rotation(
             core_ws_id,
             &manifest_res_id,
             device_id,
-            None,
+            requested_mode,
             state.now(),
         )
         .await;
@@ -2247,6 +2271,14 @@ async fn unlock_manifest_for_rotation(
 
     match retrieve_res {
         Ok(resp) => {
+            if requested_mode == Some(CapabilityAccessMode::Editable)
+                && resp.capability_claim.claims.access_mode != CapabilityAccessMode::Editable
+            {
+                return Err(DesktopError::CapabilityDenied(
+                    "workspace manifest capability is view-only; editable capability required"
+                        .to_owned(),
+                ));
+            }
             let manifest_env = find_active_device_envelope(
                 &resp.envelopes,
                 device_id.as_str(),
@@ -2272,11 +2304,20 @@ async fn unlock_manifest_for_rotation(
             }))
         }
         Err(veil_cli::CliError::Server { status: 404, .. }) => Ok(None),
+        Err(veil_cli::CliError::Server {
+            status: 403,
+            message,
+            ..
+        }) if requested_mode == Some(CapabilityAccessMode::Editable) => {
+            Err(DesktopError::CapabilityDenied(format!(
+                "editable workspace capability denied by server: {message}"
+            )))
+        }
         Err(err) => Err(err.into()),
     }
 }
 
-async fn read_tracked_collaborators(
+pub(crate) async fn read_tracked_collaborators(
     backend: &dyn StorageBackend,
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
@@ -2298,7 +2339,7 @@ async fn read_tracked_collaborators(
     Ok(shares)
 }
 
-async fn update_workspace_manifest_with_retry<F>(
+pub(crate) async fn update_workspace_manifest_with_retry<F>(
     backend: &dyn StorageBackend,
     registry: &PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
@@ -2360,7 +2401,7 @@ where
     ))
 }
 
-async fn rollback_uncommitted_blob(
+pub(crate) async fn rollback_uncommitted_blob(
     backend: &dyn StorageBackend,
     new_blob_addr: &BlobAddress,
     committed_version: &veil_storage::VersionToken,
@@ -2378,7 +2419,7 @@ async fn rollback_uncommitted_blob(
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn collect_target_device_pubkeys(
     state: &DesktopAppState,
     session_handle: &SharedSecretHandle<LocalSession>,
@@ -2391,13 +2432,40 @@ async fn collect_target_device_pubkeys(
     explicit_recipient_users: &[String],
     tracked_collaborators: &BTreeSet<String>,
 ) -> Result<(Vec<(String, String, X25519PublicKey)>, BTreeSet<String>), DesktopError> {
+    collect_target_device_pubkeys_with_guard(
+        state,
+        session_handle,
+        core_ws_id,
+        Some(resource_id),
+        caller_device_id,
+        explicit_recipient_users,
+        tracked_collaborators,
+        || state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) async fn collect_target_device_pubkeys_with_guard<F>(
+    state: &DesktopAppState,
+    session_handle: &SharedSecretHandle<LocalSession>,
+    core_ws_id: &WorkspaceId,
+    resource_id: Option<&ResourceId>,
+    caller_device_id: &DeviceId,
+    explicit_recipient_users: &[String],
+    tracked_collaborators: &BTreeSet<String>,
+    mut verify_continuity: F,
+) -> Result<(Vec<(String, String, X25519PublicKey)>, BTreeSet<String>), DesktopError>
+where
+    F: FnMut() -> Result<(), DesktopError>,
+{
     let mut seen_devices = BTreeSet::new();
     let mut recipients = Vec::new();
     let mut surviving_collaborators = BTreeSet::new();
 
     let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
 
-    state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+    verify_continuity()?;
     let own_devices = {
         let session_snapshot = session_handle.with_lock(|s| s.clone());
         let res = state
@@ -2415,8 +2483,8 @@ async fn collect_target_device_pubkeys(
             own_added += 1;
         }
     }
-    // Always preserve the rotating caller in `shares:<resource_id>` so alternating rotations
-    // by peers never drop the previous rotator.
+    // Always preserve the caller in `shares:<resource_id>` so alternating rotations
+    // by peers never drop the previous collaborator.
     if own_added > 0 {
         surviving_collaborators.insert(caller_user_id.clone());
     }
@@ -2428,7 +2496,7 @@ async fn collect_target_device_pubkeys(
         .collect();
 
     for raw_user_id in &explicit_set {
-        state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+        verify_continuity()?;
         let user_id = UserId::new(raw_user_id)?;
         let resp = {
             let session_snapshot = session_handle.with_lock(|s| s.clone());
@@ -2439,7 +2507,7 @@ async fn collect_target_device_pubkeys(
                     session_snapshot.step_up_token.as_ref(),
                     &user_id,
                     core_ws_id,
-                    Some(resource_id),
+                    resource_id,
                     caller_device_id,
                 )
                 .await;
@@ -2469,7 +2537,7 @@ async fn collect_target_device_pubkeys(
         let Ok(user_id) = UserId::new(raw_user_id) else {
             continue;
         };
-        state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+        verify_continuity()?;
         let lookup_res = {
             let session_snapshot = session_handle.with_lock(|s| s.clone());
             let res = state
@@ -2479,7 +2547,7 @@ async fn collect_target_device_pubkeys(
                     session_snapshot.step_up_token.as_ref(),
                     &user_id,
                     core_ws_id,
-                    Some(resource_id),
+                    resource_id,
                     caller_device_id,
                 )
                 .await;
@@ -2501,7 +2569,7 @@ async fn collect_target_device_pubkeys(
                 }
             }
             Err(veil_cli::CliError::Server { status: 404, .. }) => {
-                // Collaborator removed or no longer in workspace; prune cleanly during key rotation.
+                // Collaborator removed or no longer in workspace; prune cleanly.
             }
             Err(err) => return Err(err.into()),
         }
@@ -2509,7 +2577,7 @@ async fn collect_target_device_pubkeys(
 
     if recipients.is_empty() {
         return Err(DesktopError::Config(
-            "no active enrolled devices available to wrap rotated key envelopes".to_owned(),
+            "no active enrolled devices available to wrap key envelopes".to_owned(),
         ));
     }
 

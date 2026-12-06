@@ -228,6 +228,29 @@ pub(crate) fn parse_document_bytes_with_limit(
                 .to_owned();
             Ok(EditableDocumentContent::Txt { text })
         }
+        EditableDocumentFormat::Markdown => {
+            if bytes.len() > max_total_bytes {
+                return Err(DesktopError::InvalidInput(format!(
+                    "markdown document exceeds maximum editable size of {max_total_bytes} bytes"
+                )));
+            }
+            if bytes.contains(&0) {
+                return Err(DesktopError::InvalidInput(
+                    "markdown document cannot contain NUL bytes".to_owned(),
+                ));
+            }
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| {
+                    DesktopError::InvalidInput("markdown document is not valid UTF-8".to_owned())
+                })?
+                .to_owned();
+            if crate::viewer::detect_magic_format(bytes).is_ok() {
+                return Err(DesktopError::InvalidInput(
+                    "markdown document cannot start with a binary document magic header".to_owned(),
+                ));
+            }
+            Ok(EditableDocumentContent::Markdown { text })
+        }
         EditableDocumentFormat::Docx => {
             if bytes.is_empty() {
                 return Ok(EditableDocumentContent::Docx(DocxDocument {
@@ -317,7 +340,9 @@ pub(crate) fn serialize_document_content(
     content: &EditableDocumentContent,
 ) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
     match content {
-        EditableDocumentContent::Txt { text } => Ok(Zeroizing::new(text.as_bytes().to_vec())),
+        EditableDocumentContent::Txt { text } | EditableDocumentContent::Markdown { text } => {
+            Ok(Zeroizing::new(text.as_bytes().to_vec()))
+        }
         EditableDocumentContent::Docx(doc) => serialize_docx(doc, ZIP_METHOD_STORE),
         EditableDocumentContent::Xlsx(wb) => serialize_xlsx(wb, ZIP_METHOD_STORE),
         EditableDocumentContent::Pptx(deck) => serialize_pptx(deck, ZIP_METHOD_STORE),
@@ -333,13 +358,20 @@ pub(crate) fn reserialize_document_content_preserving_package(
     patch_hint: Option<OoxmlPatchHint>,
     max_total_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, DesktopError> {
-    if original_bytes.is_empty() || matches!(content, EditableDocumentContent::Txt { .. }) {
+    if original_bytes.is_empty()
+        || matches!(
+            content,
+            EditableDocumentContent::Txt { .. } | EditableDocumentContent::Markdown { .. }
+        )
+    {
         return serialize_document_content(content);
     }
 
     let mut archive = parse_zip_archive(original_bytes, max_total_bytes)?;
     match content {
-        EditableDocumentContent::Txt { .. } => serialize_document_content(content),
+        EditableDocumentContent::Txt { .. } | EditableDocumentContent::Markdown { .. } => {
+            serialize_document_content(content)
+        }
         EditableDocumentContent::Docx(doc) => {
             patch_docx_package(&mut archive, doc, patch_hint)?;
             archive.serialize()
@@ -6653,5 +6685,36 @@ mod tests {
             split_qualified_xml_name("ns0:sheets"),
             Some(("ns0:", "sheets"))
         );
+    }
+
+    #[test]
+    fn editable_markdown_rejects_binary_magic_headers() {
+        for payload in [
+            b"%PDF-1.4\n1 0 obj <<>> endobj\n".as_slice(),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".as_slice(),
+            b"\xff\xd8\xff\xe0fake-jpeg".as_slice(),
+            b"RIFF1234WEBPVP8 fake-webp".as_slice(),
+        ] {
+            let res = parse_document_bytes_with_limit(
+                EditableDocumentFormat::Markdown,
+                payload,
+                DEFAULT_MAX_EDITOR_DOCUMENT_BYTES,
+            );
+            assert!(
+                matches!(res, Err(DesktopError::InvalidInput(_))),
+                "expected binary magic payload to be rejected for Editable Markdown, got {res:?}"
+            );
+        }
+
+        let valid = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Markdown,
+            b"# Valid Markdown\n",
+            DEFAULT_MAX_EDITOR_DOCUMENT_BYTES,
+        )
+        .expect("valid markdown passes");
+        assert!(matches!(
+            valid,
+            EditableDocumentContent::Markdown { ref text } if text == "# Valid Markdown\n"
+        ));
     }
 }

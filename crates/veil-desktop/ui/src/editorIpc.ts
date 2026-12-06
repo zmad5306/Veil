@@ -20,7 +20,12 @@ export type EditorRuntimeHealth =
   | "recovering"
   | "failed";
 
-export type EditableDocumentFormat = "txt" | "docx" | "xlsx" | "pptx";
+export type EditableDocumentFormat =
+  | "txt"
+  | "markdown"
+  | "docx"
+  | "xlsx"
+  | "pptx";
 
 export interface EditorPersistenceHardeningDto {
   disable_autosave: boolean;
@@ -69,6 +74,7 @@ export interface PptxDocument {
 
 export type EditableDocumentContent =
   | { format: "txt"; text: string }
+  | { format: "markdown"; text: string }
   | ({ format: "docx" } & DocxDocument)
   | ({ format: "xlsx" } & XlsxDocument)
   | ({ format: "pptx" } & PptxDocument);
@@ -136,6 +142,7 @@ export interface EditorCloseSessionResponseDto {
 const EDITABLE_EXTENSIONS = new Set([
   "txt",
   "md",
+  "markdown",
   "csv",
   "json",
   "docx",

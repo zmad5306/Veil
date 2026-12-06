@@ -204,6 +204,7 @@ export interface WorkspaceBrowserHostCallbacks {
     },
   ) => Promise<void>;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
+  onTreeUpdated?: (tree: WorkspaceTreeDto | null) => void;
   isDisplayProtectionBlocked?: () => boolean;
   requestRender: () => void;
 }
@@ -323,12 +324,30 @@ export class WorkspaceBrowserController {
     return this.tree?.workspace_id ?? this.syncSnapshot.workspace_id ?? null;
   }
 
+  public getActiveTree(): WorkspaceTreeDto | null {
+    return this.tree;
+  }
+
+  public getActiveDeviceId(): string | undefined {
+    const trimmed = this.deviceIdInput.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+
+  public async reloadActiveWorkspaceTree(passphrase: string): Promise<void> {
+    const wsId = this.getActiveWorkspaceId();
+    if (!wsId) {
+      return;
+    }
+    await this.handleBrowseWorkspace(wsId, this.getActiveDeviceId(), passphrase);
+  }
+
   /**
    * Immediately scrubs all in-memory workspace browser state and live DOM
    * containers on workspace switch, session lock, logout, or purge events.
    */
   public purgeUiState(clearWorkspaceSelection = false): void {
     this.tree = null;
+    this.host.onTreeUpdated?.(null);
     this.searchQuery = "";
     this.permissionFilter = "all";
     this.expandedFolders.clear();
@@ -1143,6 +1162,7 @@ export class WorkspaceBrowserController {
       }
 
       this.tree = tree;
+      this.host.onTreeUpdated?.(tree);
       this.syncSnapshot = {
         ...tree.sync_snapshot,
         blob_states: tree.sync_snapshot.blob_states ?? {},
