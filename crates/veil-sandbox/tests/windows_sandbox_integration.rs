@@ -2031,7 +2031,7 @@ mod windows_live_tests {
     fn windows_live_vbs_and_wsb_probes_execute_cleanly() {
         let vbs_probe = probe_vbs_enclave_support();
         assert_eq!(vbs_probe.enclave_type, 16);
-        assert!(!vbs_probe.details.is_empty());
+        assert_ne!(vbs_probe.details, "");
 
         let wsb_avail = OsWsbHostProbe::new().probe();
         let _ = wsb_avail.is_available();
