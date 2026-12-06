@@ -37,8 +37,19 @@ export interface WatermarkSpecDto {
   server_verified: boolean;
 }
 
+export interface ReportWatermarkFailClosedRequest {
+  document_session_id: string;
+  reason: string;
+}
+
 export function getDocumentWatermarkSpec(
   request: GetDocumentWatermarkSpecRequest,
 ): Promise<WatermarkSpecDto> {
   return invoke<WatermarkSpecDto>("get_document_watermark_spec", { request });
+}
+
+export function reportWatermarkFailClosed(
+  request: ReportWatermarkFailClosedRequest,
+): Promise<void> {
+  return invoke<void>("report_watermark_fail_closed", { request });
 }

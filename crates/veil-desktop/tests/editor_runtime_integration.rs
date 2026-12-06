@@ -46,10 +46,11 @@ use veil_desktop::{
     DesktopAppState, DesktopError, DesktopRuntimeConfig, DocxDocument, EditableDocumentContent,
     EditableDocumentFormat, EditorApplyEditRequest, EditorBackendStatus, EditorBindConfig,
     EditorBindEndpoint, EditorEditOperation, EditorOpenSessionRequest, EditorRuntimeBackend,
-    EditorRuntimeConfig, EditorRuntimeHealth, EditorRuntimeManager, LocalHeadlessEditorBackend,
-    LocalHeadlessEditorConfig, LoginRequest, OpenDocumentSessionRequest, PptxDocument, PptxSlide,
-    SessionLifecycleStatus, SimulatedEditorBackend, VerifyTotpRequest, XlsxDocument, XlsxSheet,
-    parse_document_bytes, serialize_document_content,
+    EditorRuntimeConfig, EditorRuntimeHealth, EditorRuntimeManager,
+    GetDocumentWatermarkSpecRequest, LocalHeadlessEditorBackend, LocalHeadlessEditorConfig,
+    LoginRequest, OpenDocumentSessionRequest, PptxDocument, PptxSlide, SessionLifecycleStatus,
+    SimulatedEditorBackend, VerifyTotpRequest, XlsxDocument, XlsxSheet, parse_document_bytes,
+    serialize_document_content,
 };
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
@@ -2203,4 +2204,450 @@ fn health_status_teardown_race_does_not_resurrect_stopped_worker() {
             "concurrent health_status() vs shutdown_all_for_purge() left a resurrected worker running"
         );
     }
+}
+
+#[tokio::test]
+async fn editor_runtime_enforces_mandatory_watermark_and_fail_closed_across_open_get_and_edit() {
+    let harness = EditorTestHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_wm_ed_cfg");
+    let alice_email = "alice.wm.editor@veil.test";
+    let alice_pw = "AliceWmEdPassword!2026";
+    let alice_pass = "AliceWmEdPassphrase!2026";
+    let alice_dev = "dev_alice_wm_ed_01";
+
+    let (alice_id, alice_totp) = harness
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+    let ws_id = format!("ws_{}", Uuid::new_v4());
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Watermark_Editor_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut create_stdin,
+        )
+        .await;
+
+    // Install mandatory watermark ABAC policy rule for Editable mode.
+    harness.advance_totp_window();
+    let admin_code = harness.generate_totp_code(&admin.totp_secret);
+    let step: Value = harness
+        .http
+        .post(harness.url("/v1/auth/totp/verify"))
+        .bearer_auth(&admin.access_token)
+        .json(&json!({ "code": admin_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let step_up = step["step_up_token"].as_str().unwrap();
+    let rule_resp = harness
+        .http
+        .post(harness.url(&format!("/v1/policies/{ws_id}/rules")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 100,
+            "condition": { "type": "always" },
+            "capabilities": {
+                "access_mode": "editable",
+                "watermark_required": true,
+                "watermark_label": "EDIT-STRICT",
+                "max_session_ttl_secs": 120
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rule_resp.status(), StatusCode::CREATED);
+
+    let res_id = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "notes.txt",
+            "/Team/notes.txt",
+            b"Initial confidential editable notes.",
+        )
+        .await;
+
+    let desktop = Arc::new(harness.desktop_state(&alice_cfg));
+    let mgr = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _hook = mgr.attach_to_desktop_state(&desktop);
+
+    let _ = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw),
+            totp_code: None,
+        })
+        .await
+        .unwrap();
+    harness.advance_totp_window();
+    let login_totp = harness.generate_totp_code(&alice_totp);
+    let sess = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(login_totp),
+        })
+        .await
+        .unwrap();
+    let session_id = sess.session_id.unwrap();
+
+    let doc = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_id,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    assert!(doc.watermark_required);
+    let doc_id = doc.document_session_id;
+
+    // 1. Calling open_session BEFORE build_document_watermark_spec MUST fail closed!
+    let unverified_err = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(unverified_err, DesktopError::SecurityPolicyViolation(_)),
+        "expected SecurityPolicyViolation before watermark verification, got {unverified_err:?}"
+    );
+    assert_eq!(mgr.active_session_count(), 0);
+
+    // 2. Verify watermark -> open_session, get_buffer, and apply_edit ALL succeed!
+    let spec = desktop
+        .watermark_state()
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(spec.server_verified);
+
+    let buf = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap();
+    assert_eq!(buf.document_session_id, doc_id);
+    assert!(mgr.get_buffer(&desktop, doc_id).is_ok());
+    let edited = mgr
+        .apply_edit(
+            &desktop,
+            EditorApplyEditRequest {
+                document_session_id: doc_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Updated verified notes.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(edited.revision, 2);
+
+    // 3. Latching fail-closed immediately blocks get_buffer, apply_edit, AND snapshot_plaintext_bytes!
+    desktop
+        .watermark_state()
+        .mark_document_fail_closed(doc_id, "runtime_dom_tamper");
+    assert!(matches!(
+        mgr.get_buffer(&desktop, doc_id),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    assert!(matches!(
+        mgr.apply_edit(
+            &desktop,
+            EditorApplyEditRequest {
+                document_session_id: doc_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Should be rejected.".to_owned(),
+                },
+            },
+        ),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    assert!(matches!(
+        mgr.snapshot_plaintext_bytes(&desktop, doc_id),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    assert!(matches!(
+        mgr.snapshot_plaintext_bytes_with_revision(&desktop, doc_id, Some(session_id)),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+}
+
+#[tokio::test]
+async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_editor_runtime() {
+    let harness = EditorTestHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let alice_cfg = harness.work_dir.path().join("alice_exp_cfg");
+    let alice_email = "alice.expiry@veil.test";
+    let alice_pw = "AliceExpiryPassword!2026";
+    let alice_pass = "AliceExpiryPassphrase!2026";
+    let alice_dev = "dev_alice_exp_01";
+
+    let (alice_id, alice_totp) = harness
+        .provision_user(&alice_cfg, alice_email, alice_pw, alice_dev, alice_pass)
+        .await;
+    let ws_id = format!("ws_{}", Uuid::new_v4());
+    harness
+        .assign_role(&mut admin, &ws_id, &alice_id, "owner")
+        .await;
+
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice_totp);
+    let mut create_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Expiry_WS",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut create_stdin,
+        )
+        .await;
+
+    let res_1 = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "doc1.txt",
+            "/Team/doc1.txt",
+            b"Doc 1 plaintext",
+        )
+        .await;
+    let res_2 = harness
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            alice_pass,
+            &alice_totp,
+            "doc2.txt",
+            "/Team/doc2.txt",
+            b"Doc 2 plaintext",
+        )
+        .await;
+
+    let desktop = Arc::new(harness.desktop_state(&alice_cfg));
+    let mgr = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _hook = mgr.attach_to_desktop_state(&desktop);
+
+    let _ = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw),
+            totp_code: None,
+        })
+        .await
+        .unwrap();
+    harness.advance_totp_window();
+    let totp1 = harness.generate_totp_code(&alice_totp);
+    let sess = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(totp1),
+        })
+        .await
+        .unwrap();
+    let session_id = sess.session_id.unwrap();
+
+    // Open doc1 and doc2 (capability claim TTL is 180s; access token TTL is 3600s).
+    let doc1 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_1.clone(),
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    let doc2 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_2,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    let _ = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc1.document_session_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap();
+    let _ = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc2.document_session_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap();
+    assert_eq!(desktop.open_document_session_count(), 2);
+    assert_eq!(mgr.active_session_count(), 2);
+
+    // Part A: Advance clock +200s -> capability claims expired, access token STILL valid!
+    harness.clock.advance_secs(200);
+
+    // verify_authenticated_session_continuity purges ONLY doc1 and leaves session Authenticated + doc2 open.
+    let cont_err = desktop
+        .verify_authenticated_session_continuity(session_id, Some(doc1.document_session_id))
+        .unwrap_err();
+    assert!(matches!(cont_err, DesktopError::CapabilityDenied(_)));
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Authenticated
+    );
+    assert_eq!(desktop.open_document_session_count(), 1);
+    assert_eq!(mgr.active_session_count(), 1);
+
+    // with_editable_document_plaintext purges expired doc2 and returns CapabilityDenied.
+    let pt_err = desktop
+        .with_editable_document_plaintext(doc2.document_session_id, Some(session_id), |_, _| Ok(()))
+        .unwrap_err();
+    assert!(matches!(pt_err, DesktopError::CapabilityDenied(_)));
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Authenticated
+    );
+    assert_eq!(desktop.open_document_session_count(), 0);
+    assert_eq!(mgr.active_session_count(), 0);
+
+    // Part B: Open a fresh doc3, then advance clock +4000s past access_expires_at!
+    let doc3 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_1.clone(),
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    let _ = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc3.document_session_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap();
+    assert_eq!(desktop.open_document_session_count(), 1);
+    assert_eq!(mgr.active_session_count(), 1);
+
+    harness.clock.advance_secs(4000);
+    let expired_session_err = desktop
+        .verify_authenticated_session_continuity(session_id, Some(doc3.document_session_id))
+        .unwrap_err();
+    assert!(matches!(
+        expired_session_err,
+        DesktopError::SessionLocked(_)
+    ));
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Locked
+    );
+    assert_eq!(desktop.open_document_session_count(), 0);
+    assert_eq!(mgr.active_session_count(), 0);
+
+    // Re-login and verify with_editable_document_plaintext also locks & purges on access token expiry.
+    let _ = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_pw),
+            totp_code: None,
+        })
+        .await
+        .unwrap();
+    harness.advance_totp_window();
+    let totp2 = harness.generate_totp_code(&alice_totp);
+    let sess2 = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(totp2),
+        })
+        .await
+        .unwrap();
+    let relogin_session_id = sess2.session_id.unwrap();
+    let doc4 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id,
+            resource_id: res_1,
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    let _ = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc4.document_session_id,
+                expected_session_id: Some(relogin_session_id),
+            },
+        )
+        .unwrap();
+
+    harness.clock.advance_secs(4000);
+    let pt_expired_err = desktop
+        .with_editable_document_plaintext(
+            doc4.document_session_id,
+            Some(relogin_session_id),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+    assert!(matches!(pt_expired_err, DesktopError::SessionLocked(_)));
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Locked
+    );
+    assert_eq!(desktop.open_document_session_count(), 0);
+    assert_eq!(mgr.active_session_count(), 0);
 }

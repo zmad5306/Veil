@@ -60,6 +60,7 @@ use crate::ipc::{
     WorkspaceEntryDto,
 };
 use crate::security::validate_embedded_security_configs;
+use crate::watermark::WatermarkState;
 
 /// Session lifecycle state exposed safely to the `WebView` UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +323,11 @@ impl fmt::Debug for SessionSlot {
 /// display-capture protection loss (returning cleared subsystem record count).
 type DocumentLossHook = Arc<dyn Fn() -> usize + Send + Sync>;
 
+/// Callback invoked when a single active document session is closed or purged
+/// (single-doc close, workspace switch, expiry, or session teardown), returning
+/// the number of cleared subsystem records.
+type DocumentCloseHook = Arc<dyn Fn(Uuid) -> usize + Send + Sync>;
+
 /// Active decrypted document sessions plus monotonic workspace-switch epoch,
 /// display-protection purge epoch, and active workspace scope protected by
 /// `DesktopAppState::active_documents` (always acquired AFTER `DesktopAppState::session`
@@ -351,6 +357,8 @@ pub struct DesktopAppState {
     custom_storage_backend: Mutex<Option<Arc<dyn StorageBackend>>>,
     default_nextcloud_backend: Mutex<Option<Arc<NextcloudSyncBackend>>>,
     display_protection: Mutex<Option<Arc<DisplayProtectionManager>>>,
+    watermark_state: Mutex<Arc<WatermarkState>>,
+    document_close_hooks: Mutex<Vec<DocumentCloseHook>>,
     document_loss_hooks: Mutex<Vec<DocumentLossHook>>,
 }
 
@@ -382,6 +390,8 @@ impl DesktopAppState {
         let store = SessionStore::new(config.config_dir.clone());
         let session_registry = PurgeRegistry::new();
         let termination_guard = session_registry.termination_guard();
+        let watermark_state = Arc::new(WatermarkState::new());
+        let _watermark_purge_hook = watermark_state.register_purge_hook(&session_registry);
 
         Ok(Self {
             config,
@@ -396,8 +406,35 @@ impl DesktopAppState {
             custom_storage_backend: Mutex::new(None),
             default_nextcloud_backend: Mutex::new(None),
             display_protection: Mutex::new(None),
+            watermark_state: Mutex::new(watermark_state),
+            document_close_hooks: Mutex::new(Vec::new()),
             document_loss_hooks: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Returns the shared authoritative [`WatermarkState`] attached to this desktop state.
+    #[must_use]
+    pub fn watermark_state(&self) -> Arc<WatermarkState> {
+        Arc::clone(&lock_unpoisoned(&self.watermark_state))
+    }
+
+    /// Replaces the shared [`WatermarkState`] (for deterministic TTL testing) and registers
+    /// its [`PurgeRegistry`] cleanup hook on this state's session registry.
+    pub fn attach_watermark_state(&self, watermark: Arc<WatermarkState>) {
+        let _hook = watermark.register_purge_hook(&self.session_registry);
+        *lock_unpoisoned(&self.watermark_state) = watermark;
+    }
+
+    /// Registers a subsystem cleanup hook invoked whenever an individual active document
+    /// session is closed or purged (single-doc close, workspace switch, expiry, or teardown).
+    ///
+    /// Hooks are strictly invoked AFTER releasing `DesktopAppState::session` and
+    /// `DesktopAppState::active_documents` locks.
+    pub fn register_document_close_hook<F>(&self, hook: F)
+    where
+        F: Fn(Uuid) -> usize + Send + Sync + 'static,
+    {
+        lock_unpoisoned(&self.document_close_hooks).push(Arc::new(hook));
     }
 
     /// Returns the current UTC timestamp from the configured clock.
@@ -840,7 +877,7 @@ impl DesktopAppState {
             (extracted, had_session, drained)
         };
 
-        let doc_purge = purge_drained_documents(drained_docs);
+        let doc_purge = self.purge_drained_documents(drained_docs);
         // Immediately purge all registered session-scoped secrets and trigger subsystem
         // teardown hooks (including active sync watchers) BEFORE awaiting remote HTTP I/O.
         // `token_for_revoke` is tracked in `op_registry`, so remote revocation still runs.
@@ -939,7 +976,7 @@ impl DesktopAppState {
             (status, drained)
         };
 
-        let doc_purge = purge_drained_documents(drained_docs);
+        let doc_purge = self.purge_drained_documents(drained_docs);
         let file_close_report = self.session_registry.on_file_close();
         let idle_report = self.session_registry.on_idle_timeout();
 
@@ -1428,8 +1465,10 @@ impl DesktopAppState {
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
 
-        let purged_targets = doc_session.purge_and_close();
+        let mut purged_targets = doc_session.purge_and_close();
         drop(doc_session);
+        purged_targets =
+            purged_targets.saturating_add(self.notify_document_closed(document_session_id));
 
         tracing::info!(
             document_session_id = %document_session_id,
@@ -1470,7 +1509,7 @@ impl DesktopAppState {
             drain_active_documents_locked(&mut docs)
         };
 
-        let doc_purge = purge_drained_documents(drained_docs);
+        let doc_purge = self.purge_drained_documents(drained_docs);
         let close_report = self.session_registry.on_file_close();
         let term_report = self.session_registry.on_app_termination();
 
@@ -1496,7 +1535,7 @@ impl DesktopAppState {
     /// desktop session is unauthenticated, pending TOTP, locked, or expired.
     pub fn active_authenticated_session_id(&self) -> Result<Uuid, DesktopError> {
         let now = self.now();
-        let slot = lock_unpoisoned(&self.session);
+        let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
                 "no active desktop session; log in first".to_owned(),
@@ -1513,6 +1552,9 @@ impl DesktopAppState {
                 ..
             } => {
                 if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
                     return Err(DesktopError::SessionLocked(
                         "desktop session access token expired; re-authenticate to continue"
                             .to_owned(),
@@ -1723,9 +1765,10 @@ impl DesktopAppState {
     // -----------------------------------------------------------------------
 
     /// Returns the active authenticated server `session_id`, failing closed if the
-    /// desktop session is unauthenticated, awaiting TOTP MFA, or locked.
+    /// desktop session is unauthenticated, awaiting TOTP MFA, locked, or expired.
     pub fn current_authenticated_session_id(&self) -> Result<Uuid, DesktopError> {
-        let slot = lock_unpoisoned(&self.session);
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
                 "no active desktop session; log in first".to_owned(),
@@ -1736,14 +1779,29 @@ impl DesktopAppState {
             SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
                 "desktop session is locked; re-authenticate to continue".to_owned(),
             )),
-            SessionSlot::Authenticated { session_id, .. } => Ok(*session_id),
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+                Ok(*session_id)
+            }
         }
     }
 
-    /// Verifies that `expected_session_id` still matches the active authenticated
-    /// session (and optionally that `document_session_id` remains open with
-    /// [`veil_cli::CapabilityAccessMode::Editable`]), preserving canonical lock
-    /// order (`session` -> `active_documents`).
+    /// Verifies that `expected_session_id` still matches the active non-expired
+    /// authenticated session (and optionally that `document_session_id` remains open,
+    /// non-expired, and has [`veil_cli::CapabilityAccessMode::Editable`]), preserving
+    /// canonical lock order (`session` -> `active_documents`).
     pub fn verify_authenticated_session_continuity(
         &self,
         expected_session_id: Uuid,
@@ -1751,7 +1809,8 @@ impl DesktopAppState {
     ) -> Result<(), DesktopError> {
         self.ensure_display_capture_protection_for_document_access()?;
 
-        let slot = lock_unpoisoned(&self.session);
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => {
                 return Err(DesktopError::NotAuthenticated(
@@ -1773,14 +1832,39 @@ impl DesktopAppState {
                     "active session changed; editor session continuity invalidated".to_owned(),
                 ));
             }
-            SessionSlot::Authenticated { .. } => {}
+            SessionSlot::Authenticated {
+                access_expires_at, ..
+            } => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+            }
         }
 
         if let Some(doc_id) = document_session_id {
-            let docs = lock_unpoisoned(&self.active_documents);
+            let mut docs = lock_unpoisoned(&self.active_documents);
             let Some(doc) = docs.docs.get(&doc_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(doc_id));
             };
+            if now >= doc.summary.claim_expires_at {
+                let expired_doc = docs.docs.remove(&doc_id);
+                drop(docs);
+                drop(slot);
+                if let Some(doc_session) = expired_doc {
+                    let _ = doc_session.purge_and_close();
+                    drop(doc_session);
+                    let _ = self.notify_document_closed(doc_id);
+                }
+                return Err(DesktopError::CapabilityDenied(
+                    "document capability claim has expired; re-open the document".to_owned(),
+                ));
+            }
             if doc.summary.access_mode != veil_cli::CapabilityAccessMode::Editable {
                 return Err(DesktopError::CapabilityDenied(
                     "document session is view-only; editable capability required".to_owned(),
@@ -1793,8 +1877,9 @@ impl DesktopAppState {
 
     /// Grants scoped, read-only Rust-side access to the decrypted plaintext bytes of
     /// an active [`veil_cli::CapabilityAccessMode::Editable`] document session after
-    /// verifying authentication and optional `expected_session_id` continuity under
-    /// canonical lock order (`session` -> `active_documents`).
+    /// verifying authentication, access-token expiry, capability-claim expiry, and
+    /// optional `expected_session_id` continuity under canonical lock order
+    /// (`session` -> `active_documents`).
     ///
     /// Returns the document summary, authenticated `session_id`, per-document
     /// [`PurgeRegistry`], and closure result while releasing all [`DesktopAppState`]
@@ -1811,7 +1896,8 @@ impl DesktopAppState {
     {
         self.ensure_display_capture_protection_for_document_access()?;
 
-        let slot = lock_unpoisoned(&self.session);
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
         let active_session_id = match &*slot {
             SessionSlot::Unauthenticated => {
                 return Err(DesktopError::NotAuthenticated(
@@ -1828,7 +1914,11 @@ impl DesktopAppState {
                     "desktop session is locked; re-authenticate to continue".to_owned(),
                 ));
             }
-            SessionSlot::Authenticated { session_id, .. } => {
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } => {
                 if let Some(expected) = expected_session_id
                     && *session_id != expected
                 {
@@ -1836,14 +1926,37 @@ impl DesktopAppState {
                         "session changed or invalidated before opening editor session".to_owned(),
                     ));
                 }
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
                 *session_id
             }
         };
 
-        let docs = lock_unpoisoned(&self.active_documents);
+        let mut docs = lock_unpoisoned(&self.active_documents);
         let Some(doc) = docs.docs.get(&document_session_id) else {
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
+
+        if now >= doc.summary.claim_expires_at {
+            let expired_doc = docs.docs.remove(&document_session_id);
+            drop(docs);
+            drop(slot);
+            if let Some(doc_session) = expired_doc {
+                let _ = doc_session.purge_and_close();
+                drop(doc_session);
+                let _ = self.notify_document_closed(document_session_id);
+            }
+            return Err(DesktopError::CapabilityDenied(
+                "document capability claim has expired; re-open the document".to_owned(),
+            ));
+        }
 
         if doc.summary.access_mode != veil_cli::CapabilityAccessMode::Editable {
             return Err(DesktopError::CapabilityDenied(
@@ -1916,9 +2029,11 @@ impl DesktopAppState {
     }
 
     /// Returns the active authenticated server session identifier, or a typed
-    /// authentication/MFA/lock error when the session is not in `Authenticated` state.
+    /// authentication/MFA/lock error when the session is not in `Authenticated` state
+    /// or its access token has expired.
     pub fn authenticated_session_id(&self) -> Result<Uuid, DesktopError> {
-        let slot = lock_unpoisoned(&self.session);
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
                 "no active desktop session; log in first".to_owned(),
@@ -1929,7 +2044,22 @@ impl DesktopAppState {
             SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
                 "desktop session is locked; re-authenticate to continue".to_owned(),
             )),
-            SessionSlot::Authenticated { session_id, .. } => Ok(*session_id),
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+                Ok(*session_id)
+            }
         }
     }
 
@@ -1948,7 +2078,7 @@ impl DesktopAppState {
             let mut docs = lock_unpoisoned(&self.active_documents);
             drain_active_documents_locked(&mut docs)
         };
-        let summary = purge_drained_documents(drained);
+        let summary = self.purge_drained_documents(drained);
         tracing::info!(
             purged_document_sessions = summary.purged_document_sessions,
             purged_secret_targets = summary.purged_secret_targets,
@@ -1980,7 +2110,7 @@ impl DesktopAppState {
             let mut docs = lock_unpoisoned(&self.active_documents);
             drain_active_documents_locked(&mut docs)
         };
-        let summary = purge_drained_documents(drained);
+        let summary = self.purge_drained_documents(drained);
         tracing::info!(
             purged_document_sessions = summary.purged_document_sessions,
             purged_secret_targets = summary.purged_secret_targets,
@@ -1998,7 +2128,7 @@ impl DesktopAppState {
             let mut docs = lock_unpoisoned(&self.active_documents);
             drain_foreign_workspace_documents_locked(&mut docs, workspace_id)
         };
-        let summary = purge_drained_documents(drained);
+        let summary = self.purge_drained_documents(drained);
         if summary.purged_document_sessions > 0 {
             tracing::info!(
                 active_workspace_id = %workspace_id,
@@ -2034,7 +2164,7 @@ impl DesktopAppState {
             let mut docs = lock_unpoisoned(&self.active_documents);
             drain_foreign_workspace_documents_locked(&mut docs, target_ws_id)
         };
-        let summary = purge_drained_documents(drained);
+        let summary = self.purge_drained_documents(drained);
         if summary.purged_document_sessions > 0 {
             tracing::info!(
                 active_workspace_id = %target_ws_id,
@@ -2126,6 +2256,81 @@ impl DesktopAppState {
     // Internal Helpers
     // -----------------------------------------------------------------------
 
+    fn notify_document_closed(&self, doc_id: Uuid) -> usize {
+        // Executed strictly with ZERO `DesktopAppState` session/active_documents locks held.
+        let _ = self.watermark_state().clear_document(doc_id);
+        let hooks: Vec<DocumentCloseHook> = lock_unpoisoned(&self.document_close_hooks).clone();
+        let mut cleared = 0usize;
+        for hook in hooks {
+            cleared = cleared.saturating_add(hook(doc_id));
+        }
+        cleared
+    }
+
+    fn purge_drained_documents(&self, drained: Vec<ActiveDocumentSession>) -> PurgeSummary {
+        let purged_document_sessions = drained.len();
+        let mut purged_secret_targets = 0usize;
+        for doc in drained {
+            let doc_id = doc.summary.document_session_id;
+            purged_secret_targets = purged_secret_targets.saturating_add(doc.purge_and_close());
+            drop(doc);
+            purged_secret_targets =
+                purged_secret_targets.saturating_add(self.notify_document_closed(doc_id));
+        }
+        PurgeSummary {
+            purged_document_sessions,
+            purged_secret_targets,
+        }
+    }
+
+    /// Atomically purges an expired `SessionSlot::Authenticated` handle, transitions
+    /// the slot to `SessionSlot::Locked`, and drains all active documents under
+    /// canonical lock order (`session` -> `active_documents`).
+    ///
+    /// Caller MUST drop `slot` BEFORE calling [`Self::finalize_expired_session_purge`].
+    fn transition_expired_session_locked(
+        &self,
+        slot: &mut SessionSlot,
+    ) -> Vec<ActiveDocumentSession> {
+        let next = match &*slot {
+            SessionSlot::Authenticated {
+                handle,
+                user_id,
+                username,
+                role,
+                totp_enrolled,
+                active_device_id,
+                ..
+            } => {
+                handle.purge_now();
+                SessionSlot::Locked {
+                    user_id: user_id.clone(),
+                    username: username.clone(),
+                    role: role.clone(),
+                    totp_enrolled: *totp_enrolled,
+                    active_device_id: active_device_id.clone(),
+                }
+            }
+            _ => return Vec::new(),
+        };
+        *slot = next;
+        let mut docs = lock_unpoisoned(&self.active_documents);
+        drain_active_documents_locked(&mut docs)
+    }
+
+    /// Completes deterministic secret zeroization and subsystem hook teardown for an
+    /// expired session strictly AFTER releasing `self.session` and `self.active_documents`.
+    fn finalize_expired_session_purge(&self, drained_docs: Vec<ActiveDocumentSession>) {
+        let doc_purge = self.purge_drained_documents(drained_docs);
+        let _file_close_report = self.session_registry.on_file_close();
+        let _idle_report = self.session_registry.on_idle_timeout();
+        tracing::warn!(
+            purged_document_sessions = doc_purge.purged_document_sessions,
+            purged_secret_targets = doc_purge.purged_secret_targets,
+            "purged expired desktop session and active document sessions"
+        );
+    }
+
     fn purge_prior_session_before_login(&self) {
         let drained = {
             let mut slot = lock_unpoisoned(&self.session);
@@ -2134,7 +2339,7 @@ impl DesktopAppState {
             let mut docs = lock_unpoisoned(&self.active_documents);
             drain_active_documents_locked(&mut docs)
         };
-        let _ = purge_drained_documents(drained);
+        let _ = self.purge_drained_documents(drained);
         let _ = self.session_registry.on_file_close();
     }
 
@@ -2164,7 +2369,7 @@ impl DesktopAppState {
             let mut docs = lock_unpoisoned(&self.active_documents);
             drain_active_documents_locked(&mut docs)
         };
-        let _ = purge_drained_documents(racing_docs);
+        let _ = self.purge_drained_documents(racing_docs);
     }
 
     /// Discovers a non-secret `active_device_id` hint for `user_id` without ever
@@ -2691,7 +2896,8 @@ impl DesktopAppState {
                 docs.display_protection_purge_epoch.saturating_add(1);
             drain_active_documents_locked(&mut docs)
         };
-        let mut summary = purge_drained_documents(drained);
+        let mut summary = self.purge_drained_documents(drained);
+        self.watermark_state().purge();
 
         // Snapshot hooks and release `document_loss_hooks` before invoking them so
         // subsystem locks (e.g., `ViewerState`) never nest with `DesktopAppState` locks.
@@ -2804,19 +3010,6 @@ fn drain_foreign_workspace_documents_locked(
         }
     }
     removed
-}
-
-fn purge_drained_documents(drained: Vec<ActiveDocumentSession>) -> PurgeSummary {
-    let purged_document_sessions = drained.len();
-    let mut purged_secret_targets = 0usize;
-    for doc in drained {
-        purged_secret_targets += doc.purge_and_close();
-        drop(doc);
-    }
-    PurgeSummary {
-        purged_document_sessions,
-        purged_secret_targets,
-    }
 }
 
 fn resolve_device_id(

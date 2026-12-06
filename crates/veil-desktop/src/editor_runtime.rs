@@ -400,12 +400,7 @@ impl EditableDocumentFormat {
             )));
         }
 
-        let ext = filename
-            .rsplit('.')
-            .next()
-            .filter(|_| filename.contains('.'))
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
+        let ext = extract_editable_extension(filename).unwrap_or_default();
 
         if is_view_only_extension(&ext) {
             return Err(DesktopError::CapabilityDenied(format!(
@@ -414,32 +409,51 @@ impl EditableDocumentFormat {
         }
 
         let format = match ext.as_str() {
-            "txt" => Self::Txt,
+            "txt" | "md" | "csv" | "json" => Self::Txt,
             "docx" => Self::Docx,
             "xlsx" => Self::Xlsx,
             "pptx" => Self::Pptx,
             "" => {
                 return Err(DesktopError::InvalidInput(
-                    "document filename has no recognized editable extension (.txt, .docx, .xlsx, .pptx)"
+                    "document filename has no recognized editable extension (.txt, .md, .csv, .json, .docx, .xlsx, .pptx)"
                         .to_owned(),
                 ));
             }
             other => {
                 return Err(DesktopError::InvalidInput(format!(
-                    "unsupported editable document extension `.{other}`; supported formats are .txt, .docx, .xlsx, .pptx"
+                    "unsupported editable document extension `.{other}`; supported formats are .txt, .md, .csv, .json, .docx, .xlsx, .pptx"
                 )));
             }
         };
 
-        if !normalized_mime.is_empty() && !is_compatible_mime(format, &normalized_mime) {
+        if !normalized_mime.is_empty() && !is_compatible_mime(&ext, format, &normalized_mime) {
             return Err(DesktopError::InvalidInput(format!(
-                "MIME hint `{normalized_mime}` does not match editable format `.{}`",
-                format.extension()
+                "MIME hint `{normalized_mime}` does not match editable format `.{ext}`"
             )));
         }
 
         Ok(format)
     }
+}
+
+fn extract_editable_extension(filename: &str) -> Option<String> {
+    if filename.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = filename.trim();
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let (stem, ext) = leaf.rsplit_once('.')?;
+    if stem
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .is_empty()
+        || ext.is_empty()
+    {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
 }
 
 fn is_view_only_extension(ext: &str) -> bool {
@@ -453,12 +467,17 @@ fn is_view_only_mime(mime: &str) -> bool {
     )
 }
 
-fn is_compatible_mime(format: EditableDocumentFormat, mime: &str) -> bool {
+fn is_compatible_mime(ext: &str, format: EditableDocumentFormat, mime: &str) -> bool {
     if mime == "application/octet-stream" {
         return true;
     }
     match format {
-        EditableDocumentFormat::Txt => mime == "text/plain",
+        EditableDocumentFormat::Txt => match ext {
+            "md" => matches!(mime, "text/markdown" | "text/plain"),
+            "csv" => matches!(mime, "text/csv" | "text/plain"),
+            "json" => matches!(mime, "application/json" | "text/plain"),
+            _ => mime == "text/plain",
+        },
         EditableDocumentFormat::Docx => {
             mime == EditableDocumentFormat::Docx.canonical_mime() || mime == "application/zip"
         }
@@ -2167,9 +2186,30 @@ impl EditorRuntimeManager {
         // logout, window close, or exit invalidates this open attempt fail-closed.
         let start_epoch = lock_unpoisoned(&self.inner).teardown_epoch;
 
-        // Step 1: Verify active authenticated session, session continuity, and
-        // `CapabilityAccessMode::Editable` on `DesktopAppState`, copying plaintext
-        // into a zeroizing staging buffer before releasing `DesktopAppState` locks.
+        // Step 1: Verify display-capture protection, active authenticated session,
+        // capability continuity, editable format, AND mandatory `#44` server-verified
+        // watermark BEFORE copying any plaintext into a zeroizing staging buffer.
+        state.ensure_display_capture_protection_for_document_access()?;
+        let precheck_session_id = match request.expected_session_id {
+            Some(expected) => expected,
+            None => state.active_authenticated_session_id()?,
+        };
+        state.verify_authenticated_session_continuity(
+            precheck_session_id,
+            Some(request.document_session_id),
+        )?;
+        let (_, precheck_summary) = state.document_session_summary(request.document_session_id)?;
+        let _ = EditableDocumentFormat::detect(
+            &precheck_summary.original_filename,
+            &precheck_summary.mime_hint,
+        )?;
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            request.document_session_id,
+            Some(precheck_session_id),
+            true,
+        )?;
+
         let (summary, owner_session_id, doc_registry, (format, staged_bytes)) = state
             .with_editable_document_plaintext(
                 request.document_session_id,
@@ -2188,6 +2228,15 @@ impl EditorRuntimeManager {
                     Ok((format, Zeroizing::new(plaintext.to_vec())))
                 },
             )?;
+
+        // Re-verify mandatory `#44` server-verified watermark & fail-closed state after
+        // staging copy in case a tamper latch raced with plaintext extraction.
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            request.document_session_id,
+            Some(owner_session_id),
+            true,
+        )?;
 
         // Step 2: Parse/validate document payload strictly in memory (zero disk I/O).
         let (content, canonical_bytes) = parse_and_canonicalize_with_limit(
@@ -2210,7 +2259,7 @@ impl EditorRuntimeManager {
         // `PurgeRegistry`, register the per-document cleanup hook, and re-verify session +
         // document continuity AND `teardown_epoch` before committing to `guard.sessions`.
         let doc_purge_registry = PurgeRegistry::new();
-        let secret_buf = SecretBuffer::with_policy(&canonical_bytes, MemoryLockPolicy::BestEffort)?;
+        let secret_buf = SecretBuffer::with_policy(&canonical_bytes, MemoryLockPolicy::NoLock)?;
         let plaintext_bytes = canonical_bytes.len();
         let plaintext_sha256 = hex::encode(Sha256::digest(&canonical_bytes));
         let plaintext_handle = doc_purge_registry.register_secret(secret_buf);
@@ -2246,11 +2295,21 @@ impl EditorRuntimeManager {
             }
         });
 
-        // Re-verify `DesktopAppState` authenticated session & Editable document continuity
-        // AFTER `ensure_healthy()` and hook registration to close the TOCTOU window.
+        // Re-verify `DesktopAppState` authenticated session, Editable document continuity,
+        // and mandatory `#44` watermark state AFTER `ensure_healthy()` and hook registration
+        // to close the TOCTOU window.
         if let Err(err) =
             state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
         {
+            let _ = editor_session.purge_and_zeroize();
+            return Err(err);
+        }
+        if let Err(err) = state.watermark_state().ensure_document_watermark_verified(
+            state,
+            doc_id,
+            Some(owner_session_id),
+            true,
+        ) {
             let _ = editor_session.purge_and_zeroize();
             return Err(err);
         }
@@ -2306,10 +2365,16 @@ impl EditorRuntimeManager {
             session.owner_session_id
         };
 
-        // Verify `DesktopAppState` session continuity & document presence without holding
-        // `EditorRuntimeManager` lock (prevents lock-order inversion).
+        // Verify `DesktopAppState` session continuity, document presence, and `#44`
+        // watermark state without holding `EditorRuntimeManager` lock (prevents lock-order inversion).
         state
             .verify_authenticated_session_continuity(owner_session_id, Some(document_session_id))?;
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            document_session_id,
+            Some(owner_session_id),
+            false,
+        )?;
 
         let runtime = self.probe_health();
         let guard = lock_unpoisoned(&self.inner);
@@ -2340,8 +2405,15 @@ impl EditorRuntimeManager {
             (guard.teardown_epoch, session.owner_session_id)
         };
 
-        // Step 1: Verify active authenticated session & Editable document continuity first.
+        // Step 1: Verify active authenticated session, Editable document continuity, and
+        // `#44` watermark enforcement first.
         state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))?;
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            doc_id,
+            Some(owner_session_id),
+            false,
+        )?;
 
         // Step 2: Ensure supervised editor runtime is healthy (triggers bounded recovery if crashed).
         let runtime_health = self.ensure_healthy_internal(start_epoch, Some(owner_session_id))?;
@@ -2370,13 +2442,19 @@ impl EditorRuntimeManager {
             )));
         }
 
-        let next_secret = SecretBuffer::with_policy(&serialized, MemoryLockPolicy::BestEffort)?;
+        let next_secret = SecretBuffer::with_policy(&serialized, MemoryLockPolicy::NoLock)?;
         let next_bytes = serialized.len();
         let next_sha256 = hex::encode(Sha256::digest(&serialized));
         let now = Utc::now();
 
-        // Step 4: Re-verify session continuity before committing mutation.
+        // Step 4: Re-verify session continuity and `#44` watermark state before committing mutation.
         state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))?;
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            doc_id,
+            Some(owner_session_id),
+            false,
+        )?;
 
         let dto = {
             let mut guard = lock_unpoisoned(&self.inner);
@@ -2449,6 +2527,13 @@ impl EditorRuntimeManager {
                 },
             )?;
 
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            document_session_id,
+            Some(owner_session_id),
+            true,
+        )?;
+
         let (content, canonical_bytes) = parse_and_canonicalize_with_limit(
             format,
             &streamed_plaintext,
@@ -2466,7 +2551,7 @@ impl EditorRuntimeManager {
         let runtime_health = self.ensure_healthy_internal(start_epoch, Some(owner_session_id))?;
 
         let doc_purge_registry = PurgeRegistry::new();
-        let secret_buf = SecretBuffer::with_policy(&canonical_bytes, MemoryLockPolicy::BestEffort)?;
+        let secret_buf = SecretBuffer::with_policy(&canonical_bytes, MemoryLockPolicy::NoLock)?;
         let plaintext_bytes = canonical_bytes.len();
         let plaintext_sha256 = hex::encode(Sha256::digest(&canonical_bytes));
         let plaintext_handle = doc_purge_registry.register_secret(secret_buf);
@@ -2505,6 +2590,15 @@ impl EditorRuntimeManager {
         if let Err(err) =
             state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))
         {
+            let _ = editor_session.purge_and_zeroize();
+            return Err(err);
+        }
+        if let Err(err) = state.watermark_state().ensure_document_watermark_verified(
+            state,
+            doc_id,
+            Some(owner_session_id),
+            true,
+        ) {
             let _ = editor_session.purge_and_zeroize();
             return Err(err);
         }
@@ -2577,6 +2671,13 @@ impl EditorRuntimeManager {
 
         state
             .verify_authenticated_session_continuity(owner_session_id, Some(document_session_id))?;
+
+        state.watermark_state().ensure_document_watermark_verified(
+            state,
+            document_session_id,
+            Some(owner_session_id),
+            false,
+        )?;
 
         let guard = lock_unpoisoned(&self.inner);
         let Some(session) = guard.sessions.get(&document_session_id) else {
@@ -3051,7 +3152,7 @@ fn parse_document_bytes_with_limit(
     match format {
         EditableDocumentFormat::Txt => {
             let text = std::str::from_utf8(bytes).map_err(|_| {
-                DesktopError::InvalidInput("`.txt` document is not valid UTF-8".to_owned())
+                DesktopError::InvalidInput("plain-text document is not valid UTF-8".to_owned())
             })?;
             Ok(EditableDocumentContent::Txt {
                 text: text.to_owned(),
@@ -4309,6 +4410,148 @@ mod tests {
             EditableDocumentFormat::detect("archive.tar.gz", "application/gzip"),
             Err(DesktopError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn format_router_aligns_with_workspace_browser_edit_extensions() {
+        use crate::workspace_browser::{EffectivePermission, classify_virtual_file};
+
+        let cases = [
+            ("/Team/notes.txt", "text/plain", EditableDocumentFormat::Txt),
+            (
+                "/Docs/README.md",
+                "text/markdown",
+                EditableDocumentFormat::Txt,
+            ),
+            ("/Data/ledger.csv", "text/csv", EditableDocumentFormat::Txt),
+            (
+                "/Config/settings.json",
+                "application/json",
+                EditableDocumentFormat::Txt,
+            ),
+            (
+                "/Board/Proposal.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                EditableDocumentFormat::Docx,
+            ),
+            (
+                "/Finance/Budget.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                EditableDocumentFormat::Xlsx,
+            ),
+            (
+                "/Slides/Deck.pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                EditableDocumentFormat::Pptx,
+            ),
+        ];
+
+        for (virtual_path, mime, expected_format) in cases {
+            let class =
+                classify_virtual_file(virtual_path, veil_cli::CapabilityAccessMode::Editable);
+            assert_eq!(
+                class.effective_permission,
+                EffectivePermission::Edit,
+                "workspace_browser must classify {virtual_path} as Edit"
+            );
+            let filename = virtual_path.rsplit('/').next().unwrap();
+            assert_eq!(
+                EditableDocumentFormat::detect(filename, mime).unwrap(),
+                expected_format,
+                "EditableDocumentFormat::detect must accept {filename} ({mime})"
+            );
+        }
+
+        // Mismatched MIME hints must still fail closed.
+        assert!(matches!(
+            EditableDocumentFormat::detect("notes.txt", "application/json"),
+            Err(DesktopError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            EditableDocumentFormat::detect("README.md", "application/pdf"),
+            Err(DesktopError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            EditableDocumentFormat::detect("ledger.csv", "application/json"),
+            Err(DesktopError::InvalidInput(_))
+        ));
+
+        // 1-to-1 parity on adversarial paths: dotfiles, control chars/NUL, leading/trailing
+        // control whitespace, C1 control chars, backslash dotfiles, and whitespace-only stems
+        // MUST fail closed in both classify_virtual_file and EditableDocumentFormat::detect.
+        for bad_path in [
+            "/.md",
+            "/.txt",
+            "/.json",
+            "/.csv",
+            "/.docx",
+            "/..txt",
+            "/folder/.md",
+            "/Docs/\0notes.txt",
+            "/Board/Report.pdf\0.docx",
+            "/Docs/ .txt",
+            "/Docs/. .md",
+            "/Docs/\tnotes.txt",
+            "\tnotes.txt",
+            "notes.txt\n",
+            "\rnotes.txt",
+            "/Docs/notes.txt\t",
+            "/Docs/notes.txt\n",
+            "/Docs/notes.txt\r",
+            "/Docs/sub\\.txt",
+            "/Docs/sub\\.md",
+            "/Docs/sub\\ .txt",
+            "/Docs/notes.txt\u{0085}",
+            "/Docs/\u{0085}notes.txt",
+        ] {
+            let class = classify_virtual_file(bad_path, veil_cli::CapabilityAccessMode::Editable);
+            assert_eq!(
+                class.effective_permission,
+                EffectivePermission::ViewOnly,
+                "classify_virtual_file must treat `{bad_path}` as ViewOnly"
+            );
+            let leaf = bad_path.rsplit('/').next().unwrap();
+            assert!(
+                matches!(
+                    EditableDocumentFormat::detect(leaf, &class.mime_hint),
+                    Err(DesktopError::InvalidInput(_))
+                ),
+                "EditableDocumentFormat::detect must reject leaf `{leaf}` (mime `{}`) to match classify_virtual_file",
+                class.mime_hint
+            );
+            assert!(
+                matches!(
+                    EditableDocumentFormat::detect(bad_path, &class.mime_hint),
+                    Err(DesktopError::InvalidInput(_))
+                ),
+                "EditableDocumentFormat::detect must reject path `{bad_path}` (mime `{}`) to match classify_virtual_file",
+                class.mime_hint
+            );
+        }
+
+        // Regular ASCII spaces and valid backslash paths must match 1-to-1 (`Edit` + `Ok(Txt)`).
+        for ok_path in [
+            "/Docs/notes.txt ",
+            "/Docs/ notes.txt",
+            "/Docs/sub\\notes.txt",
+        ] {
+            let ok_class = classify_virtual_file(ok_path, veil_cli::CapabilityAccessMode::Editable);
+            assert_eq!(
+                ok_class.effective_permission,
+                EffectivePermission::Edit,
+                "classify_virtual_file must classify `{ok_path}` as Edit"
+            );
+            let leaf = ok_path.rsplit('/').next().unwrap();
+            assert_eq!(
+                EditableDocumentFormat::detect(leaf, &ok_class.mime_hint).unwrap(),
+                EditableDocumentFormat::Txt
+            );
+            assert_eq!(
+                EditableDocumentFormat::detect(ok_path, &ok_class.mime_hint).unwrap(),
+                EditableDocumentFormat::Txt
+            );
+        }
     }
 
     #[test]

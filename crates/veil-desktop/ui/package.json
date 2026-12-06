@@ -7,7 +7,8 @@
     "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "test": "node --experimental-strip-types --test tests/viewerDlp.test.mjs tests/editorSaveControls.test.mjs",
+    "pretest": "npm run build",
+    "test": "node --experimental-strip-types --test tests/viewerDlp.test.mjs tests/editorSaveControls.test.mjs tests/phase4DlpHardening.test.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

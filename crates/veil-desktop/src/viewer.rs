@@ -531,6 +531,21 @@ impl ViewerState {
 /// application exit, and display-capture protection loss automatically clear
 /// all [`ViewerState`] records.
 pub fn attach_viewer_purge_hook(state: &DesktopAppState, viewer: &Arc<ViewerState>) -> u64 {
+    let weak_viewer = Arc::downgrade(viewer);
+    state.register_document_close_hook(move |doc_id| {
+        if let Some(v) = weak_viewer.upgrade() {
+            let (was_present, _) = v.remove_session(doc_id);
+            if was_present {
+                tracing::debug!(
+                    document_session_id = %doc_id,
+                    "cleared view-only viewer session record via per-document close hook"
+                );
+                return 1;
+            }
+        }
+        0
+    });
+
     let viewer_for_display_loss = Arc::clone(viewer);
     state.register_document_loss_hook(move || {
         let cleared = viewer_for_display_loss.clear_all();
@@ -665,10 +680,22 @@ pub fn fetch_view_only_payload_with_limit_inner(
     max_bytes: usize,
 ) -> Result<tauri::ipc::Response, DesktopError> {
     let now = state.now();
+    // Clone shared `Arc<WatermarkState>` BEFORE entering `with_active_document_plaintext`
+    // so `DesktopAppState::watermark_state` lock never nests under `session`/`active_documents`.
+    let watermark = state.watermark_state();
     let (_auth_session_id, (summary, format, mut staging)) = state.with_active_document_plaintext(
         request.document_session_id,
         request.expected_session_id,
         |auth_session_id, summary, bytes| {
+            // Enforce mandatory `#44` server-verified watermark & fail-closed state
+            // BEFORE copying any plaintext bytes into a heap staging buffer.
+            watermark.ensure_document_watermark_verified_for_summary(
+                auth_session_id,
+                summary,
+                now,
+                true,
+            )?;
+
             // Validate size, metadata, and magic bytes BEFORE allocating any heap copy.
             let format = validate_view_only_payload_with_limit(
                 &summary.virtual_path,
@@ -722,12 +749,16 @@ pub fn close_view_only_document_inner(
     viewer: &ViewerState,
     request: &ViewOnlyDocumentRequest,
 ) -> Result<CloseViewOnlyDocumentResponseDto, DesktopError> {
+    // Capture whether `ViewerState` tracked this document BEFORE `close_document_session`
+    // triggers the per-document close hook that removes it.
+    let was_tracked_before_close = viewer.contains(request.document_session_id);
     // Close the Rust document session first so no concurrent `open_view_only_descriptor`
     // or `fetch_view_only_payload` can re-insert into `ViewerState`, then always clear
-    // the corresponding `ViewerState` entry before propagating any error.
+    // any remaining `ViewerState` entry before propagating any error.
     let close_result = state.close_document_session(request.document_session_id);
-    let (viewer_session_cleared, remaining_viewer_sessions) =
+    let (removed_after_close, remaining_viewer_sessions) =
         viewer.remove_session(request.document_session_id);
+    let viewer_session_cleared = was_tracked_before_close || removed_after_close;
     let close_res = close_result?;
 
     tracing::info!(

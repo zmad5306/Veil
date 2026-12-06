@@ -612,16 +612,21 @@ test("[HIGH-4] openEditableDocumentViaMemoryPipe invokes editor_io_open_document
       },
     );
 
-    // Synchronously scrubbed BEFORE Doc B IPC completes
-    assert.equal(docATextarea.value, "", "Doc A DOM textarea MUST be scrubbed on switch");
-    assert.equal(getActiveEditorDocumentId(), null);
-    assert.equal(findAll(latestCard, (n) => n.tagName === "TEXTAREA").length, 0);
+    // Low #11a: While Doc B open IPC is still in flight, Doc A stays preserved (disabled via busy)
+    // so a rejected open never destroys unsaved edits in Doc A (previous detached textarea is scrubbed on re-render).
+    assert.equal(getActiveEditorDocumentId(), "doc-a");
+    assert.equal(docATextarea.value, "", "detached prior textarea is scrubbed on re-render");
+    const busyTextareas = findAll(latestCard, (n) => n.tagName === "TEXTAREA");
+    assert.equal(busyTextareas.length, 1);
+    assert.equal(busyTextareas[0].value, "DOC_A_PLAINTEXT_SECRET");
+    assert.equal(busyTextareas[0].disabled, true);
 
     resolveDocBOpen();
     const openedB = await switchPromise;
     assert.equal(openedB.purged_previous_sessions, 1);
     assert.equal(openCalls.length, 2);
     assert.equal(openCalls[1].close_previous_editor_sessions, true);
+    assert.equal(busyTextareas[0].value, "", "in-flight busy textarea MUST be scrubbed once Doc B succeeds");
     assert.equal(getActiveEditorDocumentId(), "doc-b");
     const docBTextarea = findAll(latestCard, (n) => n.tagName === "TEXTAREA")[0];
     assert.equal(docBTextarea.value, "DOC_B_PLAINTEXT_SECRET");

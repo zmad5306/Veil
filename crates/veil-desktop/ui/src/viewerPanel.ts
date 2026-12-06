@@ -611,6 +611,9 @@ export class SecureViewerController {
     this.imageCanvasEl.classList.add("viewer-canvas-hidden");
     this.dlpAlertEl.classList.add("viewer-dlp-alert-hidden");
     this.callbacks.onViewportOpen?.(documentSessionId);
+    if (seq !== this.loadSequence) {
+      return null;
+    }
 
     let rawBytes: Uint8Array | null = null;
     try {
@@ -659,6 +662,7 @@ export class SecureViewerController {
       rawBytes = null;
 
       if (seq !== this.loadSequence || this.activeDescriptor === null) {
+        await sessionScrubber.purgeAll();
         return null;
       }
 
@@ -688,7 +692,10 @@ export class SecureViewerController {
     notifyRust?: boolean;
     reason?: string;
   }): Promise<CloseViewOnlyDocumentResponseDto | null> {
-    const activeId = this.activeDescriptor?.document_session_id ?? null;
+    const activeId =
+      this.activeDescriptor?.document_session_id ??
+      this.loadingDocumentSessionId ??
+      null;
     const notifyRust = options?.notifyRust ?? true;
     const reason = options?.reason ?? "close";
 
@@ -844,6 +851,8 @@ export class SecureViewerController {
         }
         this.unregisterPdfWorkerObserver?.();
         this.unregisterPdfWorkerObserver = null;
+        this.dlpGuard?.detach();
+        this.dlpGuard = null;
         this.replaceImageCanvasElement();
         this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
         this.imageCanvasEl.classList.add("viewer-canvas-hidden");

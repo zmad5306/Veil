@@ -204,6 +204,7 @@ export interface WorkspaceBrowserHostCallbacks {
     },
   ) => Promise<void>;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
+  isDisplayProtectionBlocked?: () => boolean;
   requestRender: () => void;
 }
 
@@ -1132,12 +1133,12 @@ export class WorkspaceBrowserController {
       }
 
       const currentSession = this.host.getSession();
-      if (
+      const sessionInvalid =
         !currentSession ||
         currentSession.status !== "authenticated" ||
-        currentSession.session_id !== expectedSessionId
-      ) {
-        this.purgeUiState(true);
+        currentSession.session_id !== expectedSessionId;
+      if (sessionInvalid || this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(sessionInvalid);
         return;
       }
 
@@ -1152,6 +1153,14 @@ export class WorkspaceBrowserController {
 
       if (tree.purged_previous_document_sessions > 0 || switchingWorkspace) {
         await this.host.refreshSnapshot();
+      }
+
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      if (this.tree !== tree) {
+        return;
       }
 
       const purgeNote =
@@ -1169,6 +1178,11 @@ export class WorkspaceBrowserController {
     const sess = this.host.getSession();
     if (!sess || sess.status !== "authenticated") {
       this.purgeUiState(true);
+      this.host.requestRender();
+      return;
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
       this.host.requestRender();
       return;
     }

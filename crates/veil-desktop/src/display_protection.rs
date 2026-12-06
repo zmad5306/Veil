@@ -38,7 +38,7 @@ use veil_sandbox::display_capture::{
 
 use crate::error::DesktopError;
 use crate::ipc::{EVENT_SESSION_PURGED, SessionPurgeEventDto};
-use crate::state::DesktopAppState;
+use crate::state::{DesktopAppState, PurgeSummary};
 
 /// Tauri event emitted whenever window display-capture protection status transitions
 /// or on explicit `window_created` / `ipc_verify` checks (strictly non-secret payload).
@@ -1262,6 +1262,29 @@ impl DisplayProtectionManager {
     }
 }
 
+/// Purges active decrypted documents on display-capture protection loss and
+/// unconditionally emits both [`EVENT_DISPLAY_PROTECTION_STATUS`] and
+/// [`EVENT_SESSION_PURGED`] (even when 0 documents are open) so `WebView` UI
+/// immediately scrubs decrypted workspace trees, viewer canvases, and editor buffers.
+pub fn handle_display_protection_loss<E>(
+    state: &DesktopAppState,
+    display_protection: &DisplayProtectionManager,
+    mut emit_events: E,
+) -> PurgeSummary
+where
+    E: FnMut(DisplayProtectionSnapshotDto, SessionPurgeEventDto),
+{
+    let summary = state.purge_documents_for_display_protection_loss();
+    let snapshot = display_protection.snapshot();
+    let purge_event = SessionPurgeEventDto {
+        reason: "display_protection_failed".to_owned(),
+        purged_document_sessions: summary.purged_document_sessions,
+        purged_secret_targets: summary.purged_secret_targets,
+    };
+    emit_events(snapshot, purge_event);
+    summary
+}
+
 /// Typed Tauri IPC command returning the current non-secret OS display-capture
 /// protection status across all tracked desktop windows.
 #[tauri::command]
@@ -1366,17 +1389,16 @@ pub async fn verify_display_protection(
             .ensure_sensitive_document_access_allowed()
             .is_err()
         {
-            let summary = state.purge_documents_for_display_protection_loss();
-            if summary.purged_document_sessions > 0 || summary.purged_secret_targets > 0 {
-                let _ = window.app_handle().emit(
-                    EVENT_SESSION_PURGED,
-                    SessionPurgeEventDto {
-                        reason: "display_protection_failed".to_owned(),
-                        purged_document_sessions: summary.purged_document_sessions,
-                        purged_secret_targets: summary.purged_secret_targets,
-                    },
-                );
-            }
+            let _summary = handle_display_protection_loss(
+                &state,
+                &display_protection,
+                |snapshot, purge_evt| {
+                    let _ = window
+                        .app_handle()
+                        .emit(EVENT_DISPLAY_PROTECTION_STATUS, snapshot);
+                    let _ = window.app_handle().emit(EVENT_SESSION_PURGED, purge_evt);
+                },
+            );
         }
         return Err(err);
     }
@@ -1491,5 +1513,59 @@ mod tests {
                 DisplayCaptureMode::MonitorOnly,
             )
         );
+    }
+
+    #[test]
+    fn handle_display_protection_loss_emits_events_even_with_zero_open_documents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = crate::state::DesktopRuntimeConfig {
+            server_url: "http://127.0.0.1:8080".to_owned(),
+            nextcloud_url: "http://127.0.0.1:8081".to_owned(),
+            config_dir: dir.path().to_path_buf(),
+            sync_root: None,
+            pinned_capability_key_fingerprint: None,
+            kdf_params: veil_crypto::KdfParams::new(1024, 1, 1).expect("kdf params"),
+        };
+        let state = Arc::new(DesktopAppState::new(cfg).expect("desktop state"));
+        assert_eq!(state.open_document_session_count(), 0);
+
+        let mock = Arc::new(MockDisplayCaptureProtector::new_failing(
+            "SetWindowDisplayAffinity failed: ERROR_ACCESS_DENIED",
+        ));
+        let mgr = Arc::new(
+            DisplayProtectionManager::with_protector(
+                DisplayProtectionConfig {
+                    mode: DisplayCaptureMode::ExcludeFromCapture,
+                    enforcement: DisplayProtectionEnforcement::StrictFailClosed,
+                    host_platform: "windows".to_owned(),
+                },
+                mock,
+            )
+            .expect("construct manager"),
+        );
+        state.attach_display_protection(Arc::clone(&mgr));
+        assert!(
+            mgr.protect_synthetic("main", "win32", "window_focused", Ok(()))
+                .is_err()
+        );
+
+        let mut emitted: Vec<(DisplayProtectionSnapshotDto, SessionPurgeEventDto)> = Vec::new();
+        let summary = handle_display_protection_loss(&state, &mgr, |snap, purge| {
+            emitted.push((snap, purge));
+        });
+
+        assert_eq!(summary.purged_document_sessions, 0);
+        assert_eq!(summary.purged_secret_targets, 0);
+        assert_eq!(
+            emitted.len(),
+            1,
+            "both display-protection and purge events must emit even when 0 documents are open"
+        );
+        let (snap, purge_evt) = &emitted[0];
+        assert!(!snap.sensitive_documents_allowed);
+        assert!(snap.denial_reason.is_some());
+        assert_eq!(purge_evt.reason, "display_protection_failed");
+        assert_eq!(purge_evt.purged_document_sessions, 0);
+        assert_eq!(purge_evt.purged_secret_targets, 0);
     }
 }

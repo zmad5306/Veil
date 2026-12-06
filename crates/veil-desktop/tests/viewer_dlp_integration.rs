@@ -31,6 +31,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
 use clap::Parser as _;
@@ -48,10 +49,12 @@ use veil_cli::{
 };
 use veil_crypto::KdfParams;
 use veil_desktop::{
-    DesktopAppState, DesktopError, DesktopRuntimeConfig, LoginRequest, OpenDocumentSessionRequest,
-    VerifyTotpRequest, ViewOnlyDlpPolicyDto, ViewOnlyDocumentRequest, ViewOnlyFormat, ViewerState,
+    DesktopAppState, DesktopError, DesktopRuntimeConfig, GetDocumentWatermarkSpecRequest,
+    LoginRequest, OpenDocumentSessionRequest, ReportWatermarkFailClosedRequest, VerifyTotpRequest,
+    ViewOnlyDlpPolicyDto, ViewOnlyDocumentRequest, ViewOnlyFormat, ViewerState, WatermarkState,
     attach_viewer_purge_hook, close_view_only_document_inner, fetch_view_only_payload_inner,
-    open_view_only_descriptor_inner, validate_embedded_security_configs,
+    open_view_only_descriptor_inner, report_watermark_fail_closed_inner,
+    validate_embedded_security_configs,
 };
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
@@ -1452,4 +1455,460 @@ async fn view_only_rejects_oversized_payload_and_keeps_viewer_state_clean_under_
         0,
         "ViewerState must never retain stale entries after concurrent lock_session"
     );
+}
+
+#[tokio::test]
+async fn mandatory_watermark_enforced_in_fetch_view_only_payload_and_fail_closed_latch() {
+    let h = ViewerTestHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cfg = h.work_dir.path().join("alice-wm-cli");
+    let alice_email = "alice-wm-viewer@veil.test";
+    let alice_password = "AliceWmViewerPassword!2026";
+    let alice_passphrase = "AliceWmViewerKeystore!2026";
+    let alice_device = "dev_alice_wm_viewer_01";
+
+    let (alice_user_id, alice_totp) = h
+        .provision_user(
+            &alice_cfg,
+            alice_email,
+            alice_password,
+            alice_device,
+            alice_passphrase,
+        )
+        .await;
+    h.advance_totp_window();
+    let ws_code = h.generate_totp_code(&alice_totp);
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let ws_out = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Watermark Viewer Vault",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+        .await;
+    let pdf_a = h
+        .encrypt_fixture(
+            &alice_cfg,
+            &alice_totp,
+            alice_passphrase,
+            &workspace_id,
+            "memo_a.pdf",
+            "/Board/Memo_A.pdf",
+            Some("application/pdf"),
+            SAMPLE_PDF_BYTES,
+        )
+        .await;
+    let pdf_b = h
+        .encrypt_fixture(
+            &alice_cfg,
+            &alice_totp,
+            alice_passphrase,
+            &workspace_id,
+            "memo_b.pdf",
+            "/Board/Memo_B.pdf",
+            Some("application/pdf"),
+            SAMPLE_PDF_BYTES,
+        )
+        .await;
+
+    // Assign viewer role and install a mandatory watermark ABAC policy rule.
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "viewer")
+        .await;
+    h.advance_totp_window();
+    let step_code = h.generate_totp_code(&admin.totp_secret);
+    let step_resp: Value = h
+        .http
+        .post(h.url("/v1/auth/totp/verify"))
+        .bearer_auth(&admin.access_token)
+        .json(&json!({ "code": step_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let step_up = step_resp["step_up_token"].as_str().unwrap();
+    let rule_resp = h
+        .http
+        .post(h.url(&format!("/v1/policies/{workspace_id}/rules")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 100,
+            "condition": { "type": "always" },
+            "capabilities": {
+                "access_mode": "view_only",
+                "watermark_required": true,
+                "watermark_label": "BOARD-STRICT",
+                "max_session_ttl_secs": 120
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rule_resp.status(), StatusCode::CREATED);
+
+    let desktop_cfg =
+        h.copy_keystore_to_clean_desktop_dir(&alice_cfg, alice_device, "desktop-wm-cfg");
+    let (desktop, viewer, _spy) = h.build_desktop_with_spy(&desktop_cfg);
+
+    h.advance_totp_window();
+    let login_totp = h.generate_totp_code(&alice_totp);
+    let session = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password),
+            totp_code: Some(SecretText::new(login_totp)),
+        })
+        .await
+        .unwrap();
+    let active_session_id = session.session_id.unwrap();
+
+    let doc_a = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: pdf_a,
+            device_id: Some(alice_device.to_owned()),
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    assert!(doc_a.watermark_required);
+
+    let doc_b = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: pdf_b,
+            device_id: Some(alice_device.to_owned()),
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    assert!(doc_b.watermark_required);
+
+    let req_a = ViewOnlyDocumentRequest {
+        document_session_id: doc_a.document_session_id,
+        expected_session_id: Some(active_session_id),
+    };
+    let req_b = ViewOnlyDocumentRequest {
+        document_session_id: doc_b.document_session_id,
+        expected_session_id: Some(active_session_id),
+    };
+
+    // 1. BEFORE build_document_watermark_spec is called, fetch_view_only_payload MUST fail closed!
+    assert!(
+        matches!(
+            fetch_view_only_payload_inner(&desktop, &viewer, &req_a),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ),
+        "expected SecurityPolicyViolation before watermark verification"
+    );
+    assert_eq!(viewer.active_session_count(), 0);
+
+    // 2. Verify watermark for doc_a (fresh /v1/auth/me) -> payload fetch succeeds!
+    let spec_a = desktop
+        .watermark_state()
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_a.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(spec_a.server_verified);
+    let payload_a = fetch_view_only_payload_inner(&desktop, &viewer, &req_a).unwrap();
+    match payload_a.body().unwrap() {
+        InvokeResponseBody::Raw(bytes) => assert_eq!(bytes.as_slice(), SAMPLE_PDF_BYTES),
+        InvokeResponseBody::Json(_) => panic!("expected Raw binary IPC response"),
+    }
+
+    // 3. Verify watermark for doc_b (hits session cache!) -> cache-hit path MUST record per-doc attestation!
+    let spec_b = desktop
+        .watermark_state()
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_b.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(spec_b.server_verified);
+    let payload_b = fetch_view_only_payload_inner(&desktop, &viewer, &req_b).unwrap();
+    match payload_b.body().unwrap() {
+        InvokeResponseBody::Raw(bytes) => assert_eq!(bytes.as_slice(), SAMPLE_PDF_BYTES),
+        InvokeResponseBody::Json(_) => panic!("expected Raw binary IPC response"),
+    }
+
+    // 4. Latched fail-closed report on doc_a blocks BOTH fetch_view_only_payload AND build_document_watermark_spec,
+    //    while leaving doc_b unaffected.
+    report_watermark_fail_closed_inner(
+        &desktop,
+        &desktop.watermark_state(),
+        &ReportWatermarkFailClosedRequest {
+            document_session_id: doc_a.document_session_id,
+            reason: "dom_overlay_tampered".to_owned(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        fetch_view_only_payload_inner(&desktop, &viewer, &req_a),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    assert!(matches!(
+        desktop
+            .watermark_state()
+            .build_document_watermark_spec(
+                &desktop,
+                GetDocumentWatermarkSpecRequest {
+                    document_session_id: doc_a.document_session_id,
+                    force_refresh: true,
+                },
+            )
+            .await,
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+    assert!(fetch_view_only_payload_inner(&desktop, &viewer, &req_b).is_ok());
+
+    // 5. Short TTL expiry on WatermarkState MUST reject stale watermark verification.
+    let short_ttl_wm = Arc::new(WatermarkState::with_cache_ttl(Duration::from_millis(25)));
+    desktop.attach_watermark_state(Arc::clone(&short_ttl_wm));
+    let _ = short_ttl_wm
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_b.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(matches!(
+        fetch_view_only_payload_inner(&desktop, &viewer, &req_b),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+
+    // 6. Re-verify then purge() -> fetch_view_only_payload fails closed immediately.
+    let fresh_wm = Arc::new(WatermarkState::new());
+    desktop.attach_watermark_state(Arc::clone(&fresh_wm));
+    let _ = fresh_wm
+        .build_document_watermark_spec(
+            &desktop,
+            GetDocumentWatermarkSpecRequest {
+                document_session_id: doc_b.document_session_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fetch_view_only_payload_inner(&desktop, &viewer, &req_b).is_ok());
+    fresh_wm.purge();
+    assert!(matches!(
+        fetch_view_only_payload_inner(&desktop, &viewer, &req_b),
+        Err(DesktopError::SecurityPolicyViolation(_))
+    ));
+}
+
+#[tokio::test]
+async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch() {
+    let h = ViewerTestHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let alice_cfg = h.work_dir.path().join("alice-cleanup-cli");
+    let alice_email = "alice-cleanup-viewer@veil.test";
+    let alice_password = "AliceCleanupPassword!2026";
+    let alice_passphrase = "AliceCleanupKeystore!2026";
+    let alice_device = "dev_alice_cleanup_01";
+
+    let (alice_user_id, alice_totp) = h
+        .provision_user(
+            &alice_cfg,
+            alice_email,
+            alice_password,
+            alice_device,
+            alice_passphrase,
+        )
+        .await;
+    h.advance_totp_window();
+    let ws1_code = h.generate_totp_code(&alice_totp);
+    let mut ws1_in = ScriptedSecretInput::from_stdin_lines([ws1_code]);
+    let ws1_out = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Cleanup Vault One",
+                "--totp-stdin",
+            ],
+            &mut ws1_in,
+        )
+        .await;
+    let ws1 = ws1_out["workspace_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &ws1, &alice_user_id, "editor")
+        .await;
+
+    h.advance_totp_window();
+    let ws2_code = h.generate_totp_code(&alice_totp);
+    let mut ws2_in = ScriptedSecretInput::from_stdin_lines([ws2_code]);
+    let ws2_out = h
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Cleanup Vault Two",
+                "--totp-stdin",
+            ],
+            &mut ws2_in,
+        )
+        .await;
+    let ws2 = ws2_out["workspace_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &ws2, &alice_user_id, "editor")
+        .await;
+
+    let pdf1 = h
+        .encrypt_fixture(
+            &alice_cfg,
+            &alice_totp,
+            alice_passphrase,
+            &ws1,
+            "one.pdf",
+            "/One.pdf",
+            Some("application/pdf"),
+            SAMPLE_PDF_BYTES,
+        )
+        .await;
+    let pdf2 = h
+        .encrypt_fixture(
+            &alice_cfg,
+            &alice_totp,
+            alice_passphrase,
+            &ws2,
+            "two.pdf",
+            "/Two.pdf",
+            Some("application/pdf"),
+            SAMPLE_PDF_BYTES,
+        )
+        .await;
+
+    h.assign_role(&mut admin, &ws1, &alice_user_id, "viewer")
+        .await;
+    h.assign_role(&mut admin, &ws2, &alice_user_id, "viewer")
+        .await;
+
+    let desktop_cfg =
+        h.copy_keystore_to_clean_desktop_dir(&alice_cfg, alice_device, "desktop-cleanup-cfg");
+    let (desktop, viewer, _spy) = h.build_desktop_with_spy(&desktop_cfg);
+
+    h.advance_totp_window();
+    let login_totp = h.generate_totp_code(&alice_totp);
+    let session = desktop
+        .login(LoginRequest {
+            email: alice_email.to_owned(),
+            password: SecretText::new(alice_password),
+            totp_code: Some(SecretText::new(login_totp)),
+        })
+        .await
+        .unwrap();
+    let active_session_id = session.session_id.unwrap();
+
+    let doc1 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws1.clone(),
+            resource_id: pdf1.clone(),
+            device_id: Some(alice_device.to_owned()),
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    let doc2 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws2.clone(),
+            resource_id: pdf2,
+            device_id: Some(alice_device.to_owned()),
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+
+    let _ = open_view_only_descriptor_inner(
+        &desktop,
+        &viewer,
+        &ViewOnlyDocumentRequest {
+            document_session_id: doc1.document_session_id,
+            expected_session_id: Some(active_session_id),
+        },
+    )
+    .unwrap();
+    let _ = open_view_only_descriptor_inner(
+        &desktop,
+        &viewer,
+        &ViewOnlyDocumentRequest {
+            document_session_id: doc2.document_session_id,
+            expected_session_id: Some(active_session_id),
+        },
+    )
+    .unwrap();
+    assert_eq!(viewer.active_session_count(), 2);
+
+    // 1. Direct `DesktopAppState::close_document_session(doc1)` MUST remove doc1 from ViewerState
+    //    while leaving doc2 tracked.
+    let _ = desktop
+        .close_document_session(doc1.document_session_id)
+        .unwrap();
+    assert!(!viewer.contains(doc1.document_session_id));
+    assert!(viewer.contains(doc2.document_session_id));
+    assert_eq!(viewer.active_session_count(), 1);
+
+    // 2. Re-open doc1 in ws1, then `purge_documents_not_in_workspace(&ws2)` MUST clear doc1 from ViewerState
+    //    while preserving doc2 in ws2.
+    let doc1_reopened = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws1,
+            resource_id: pdf1,
+            device_id: Some(alice_device.to_owned()),
+            passphrase: SecretText::new(alice_passphrase),
+        })
+        .await
+        .unwrap();
+    let _ = open_view_only_descriptor_inner(
+        &desktop,
+        &viewer,
+        &ViewOnlyDocumentRequest {
+            document_session_id: doc1_reopened.document_session_id,
+            expected_session_id: Some(active_session_id),
+        },
+    )
+    .unwrap();
+    assert_eq!(viewer.active_session_count(), 2);
+
+    let foreign_purge = desktop.purge_documents_not_in_workspace(&ws2);
+    assert_eq!(foreign_purge.purged_document_sessions, 1);
+    assert!(!viewer.contains(doc1_reopened.document_session_id));
+    assert!(viewer.contains(doc2.document_session_id));
+    assert_eq!(viewer.active_session_count(), 1);
+
+    // 3. `purge_documents_for_workspace_switch()` MUST clear all remaining ViewerState records.
+    let switch_purge = desktop.purge_documents_for_workspace_switch();
+    assert_eq!(switch_purge.purged_document_sessions, 1);
+    assert_eq!(viewer.active_session_count(), 0);
 }

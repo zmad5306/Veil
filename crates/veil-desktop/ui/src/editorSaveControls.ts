@@ -14,6 +14,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { formatIpcError, type IpcErrorDto, type OpenDocumentSessionDto } from "./ipc.ts";
 import type { EditorBufferDto } from "./editorIpc.ts";
+import type { WatermarkSpecDto } from "./watermarkIpc.ts";
 
 export interface EditorPersistenceHardeningDto {
   disable_autosave: boolean;
@@ -42,6 +43,7 @@ export interface EditorIoOpenResponseDto {
   persistence_hardening: EditorPersistenceHardeningDto;
   bytes_streamed: number;
   purged_previous_sessions: number;
+  watermark_spec?: WatermarkSpecDto;
 }
 
 export interface EditorSaveDocumentRequest {
