@@ -1,12 +1,14 @@
 # ADR-001: Embedded Document Editor Runtime Selection & Isolation Strategy
 
-- **Status:** Accepted
+- **Status:** Accepted (Extended by [ADR-002](./ADR-002-libreofficekit-tile-canvas-editor.md) — Phase 4 `#96`/`#97`)
 - **Date:** 2026-12-04
 - **Issue / Story:** `#36` (Parent Feature `#35`, Epic `#31`, Milestone #2)
 - **HLR Traceability:** HLR §5 (*OS-Level Sandbox & Isolation Requirements*), HLR §6 (*Document Handling & Editor Integration — Editable Document Formats*), HLR §7 (*Phase 2 & Phase 3 Roadmap*)
 - **Deciders:** Veil Core Desktop & Security Engineering
 
 ---
+
+> **Note (Phase 4 Extension — [ADR-002](./ADR-002-libreofficekit-tile-canvas-editor.md)):** For full WYSIWYG `.docx`, `.xlsx`, and `.pptx` editing, `ADR-002` supersedes the loopback UNO TCP daemon concept with an out-of-process sandboxed LibreOfficeKit tile-canvas worker (`crates/veil-lok-worker`) communicating exclusively over `veil-sandbox::MemoryPipeChannel` and painting RGBA tiles onto `<canvas>` via `putImageData`, while preserving `ADR-001`'s pure-Rust in-memory `.txt`/OOXML engine as a lightweight fallback and keeping `veil-desktop`'s `#![forbid(unsafe_code)]` and frozen CSP 100% intact.
 
 ## 1. Context & Requirements
 

@@ -1,0 +1,292 @@
+//! Deterministic, fail-closed `LibreOfficeKit` program directory discovery.
+//!
+//! Discovery order (matching `ADR-002` and `#96`/`#97`):
+//! 1. `VEIL_LOK_PROGRAM_PATH` environment variable
+//! 2. Bundled application resource sidecar: `<app_resources>/libreoffice/program`
+//! 3. Verified OS system install locations:
+//!    - Linux: `/usr/lib/libreoffice/program`, `/usr/lib64/libreoffice/program`
+//!    - macOS: `/Applications/LibreOffice.app/Contents/Frameworks`
+//!    - Windows: `C:\Program Files\LibreOffice\program`
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{LokError, LokResult};
+
+/// Environment variable overriding `LibreOfficeKit`'s `program` directory.
+pub const VEIL_LOK_PROGRAM_PATH_ENV: &str = "VEIL_LOK_PROGRAM_PATH";
+
+/// Maximum file size (bytes) of a linker-script stub `libsofficeapp.*`
+/// shipped in `--enable-mergedlib` builds (matching upstream `LibreOfficeKitInit.h`).
+pub(crate) const MERGED_LIB_STUB_MAX_BYTES: u64 = 100;
+
+/// Primary and merged `LibreOfficeKit` shared library filenames for the current OS.
+#[must_use]
+pub const fn platform_lok_library_names() -> (&'static str, &'static str) {
+    #[cfg(target_os = "macos")]
+    {
+        ("libsofficeapp.dylib", "libmergedlo.dylib")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ("sofficeapp.dll", "mergedlo.dll")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        ("libsofficeapp.so", "libmergedlo.so")
+    }
+}
+
+/// Source from which a `LibreOfficeKit` installation was discovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LokDiscoverySource {
+    /// Explicit `VEIL_LOK_PROGRAM_PATH` environment variable override.
+    EnvironmentVariable,
+    /// Bundled sidecar under `<app_resources>/libreoffice/program`.
+    BundledResources,
+    /// Verified OS system install location.
+    SystemInstall,
+    /// Explicit caller-provided directory path (e.g. CLI `--program-path`).
+    ExplicitPath,
+}
+
+/// Validated `LibreOfficeKit` runtime discovery result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LokRuntimeDiscovery {
+    /// Validated absolute `program` directory passed to `libreofficekit_hook_2`.
+    pub program_dir: PathBuf,
+    /// Resolved dynamic library path (`libsofficeapp.*` or `libmergedlo.*`).
+    pub library_path: PathBuf,
+    /// Which discovery tier located the runtime.
+    pub source: LokDiscoverySource,
+}
+
+/// Verified OS system install paths checked last during discovery.
+#[must_use]
+pub fn verified_system_program_paths() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &["/Applications/LibreOffice.app/Contents/Frameworks"]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &[r"C:\Program Files\LibreOffice\program"]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        &[
+            "/usr/lib/libreoffice/program",
+            "/usr/lib64/libreoffice/program",
+        ]
+    }
+}
+
+/// Validates that `dir` is an absolute, non-traversal directory without control
+/// characters, and resolves the platform LOK shared library inside it.
+pub fn validate_libreoffice_program_dir(dir: &Path) -> LokResult<PathBuf> {
+    validate_safe_absolute_dir_path(dir)?;
+
+    let metadata = fs::metadata(dir).map_err(|err| {
+        LokError::InvalidPath(format!(
+            "LibreOffice program directory is inaccessible ({}): {err}",
+            dir.display()
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(LokError::InvalidPath(format!(
+            "LibreOffice program path is not a directory: {}",
+            dir.display()
+        )));
+    }
+
+    let (primary_name, merged_name) = platform_lok_library_names();
+    let primary_path = dir.join(primary_name);
+    if let Ok(primary_meta) = fs::metadata(&primary_path)
+        && primary_meta.is_file()
+        && primary_meta.len() > MERGED_LIB_STUB_MAX_BYTES
+    {
+        return Ok(primary_path);
+    }
+
+    let merged_path = dir.join(merged_name);
+    if let Ok(merged_meta) = fs::metadata(&merged_path)
+        && merged_meta.is_file()
+        && merged_meta.len() > MERGED_LIB_STUB_MAX_BYTES
+    {
+        return Ok(merged_path);
+    }
+
+    Err(LokError::RuntimeUnavailable(format!(
+        "neither {primary_name} nor {merged_name} found in {}",
+        dir.display()
+    )))
+}
+
+/// Discovers a verified `LibreOfficeKit` installation following the exact
+/// `ADR-002` order:
+/// 1. `VEIL_LOK_PROGRAM_PATH`
+/// 2. `<app_resources_dir>/libreoffice/program`
+/// 3. Verified OS system paths
+///
+/// If `VEIL_LOK_PROGRAM_PATH` is set to a non-empty value, it is validated
+/// fail-closed (an invalid explicit override does **not** silently fall through
+/// to another path).
+pub fn discover_libreoffice_program_path(
+    app_resources_dir: Option<&Path>,
+) -> LokResult<LokRuntimeDiscovery> {
+    discover_libreoffice_program_path_with_env(
+        std::env::var_os(VEIL_LOK_PROGRAM_PATH_ENV)
+            .map(PathBuf::from)
+            .as_deref(),
+        app_resources_dir,
+    )
+}
+
+/// Testable core of [`discover_libreoffice_program_path`] accepting an explicit
+/// `env_override` instead of reading process environment variables directly.
+pub fn discover_libreoffice_program_path_with_env(
+    env_override: Option<&Path>,
+    app_resources_dir: Option<&Path>,
+) -> LokResult<LokRuntimeDiscovery> {
+    if let Some(env_path) = env_override
+        && !env_path.as_os_str().is_empty()
+    {
+        let library_path = validate_libreoffice_program_dir(env_path)?;
+        return Ok(LokRuntimeDiscovery {
+            program_dir: env_path.to_path_buf(),
+            library_path,
+            source: LokDiscoverySource::EnvironmentVariable,
+        });
+    }
+
+    if let Some(resources_dir) = app_resources_dir {
+        validate_safe_absolute_dir_path(resources_dir)?;
+        let bundled = resources_dir.join("libreoffice").join("program");
+        if let Ok(library_path) = validate_libreoffice_program_dir(&bundled) {
+            return Ok(LokRuntimeDiscovery {
+                program_dir: bundled,
+                library_path,
+                source: LokDiscoverySource::BundledResources,
+            });
+        }
+    }
+
+    for candidate in verified_system_program_paths() {
+        let candidate_path = Path::new(candidate);
+        if let Ok(library_path) = validate_libreoffice_program_dir(candidate_path) {
+            return Ok(LokRuntimeDiscovery {
+                program_dir: candidate_path.to_path_buf(),
+                library_path,
+                source: LokDiscoverySource::SystemInstall,
+            });
+        }
+    }
+
+    Err(LokError::RuntimeUnavailable(
+        "no LibreOfficeKit runtime found in VEIL_LOK_PROGRAM_PATH, bundled resources, or verified system paths".to_owned(),
+    ))
+}
+
+/// Validates that `path` is non-empty, absolute, free of `..` traversal, and
+/// free of ASCII control characters / NUL bytes.
+pub(crate) fn validate_safe_absolute_dir_path(path: &Path) -> LokResult<()> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| LokError::InvalidPath("directory path must be valid UTF-8".to_owned()))?;
+    if raw.trim().is_empty() {
+        return Err(LokError::InvalidPath("directory path is empty".to_owned()));
+    }
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(LokError::InvalidPath(
+            "directory path contains control or NUL characters".to_owned(),
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(LokError::InvalidPath(
+            "directory path must be absolute".to_owned(),
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(LokError::InvalidPath(
+            "directory path must not contain parent traversal (`..`)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_relative_traversal_and_control_char_paths() {
+        assert!(validate_libreoffice_program_dir(Path::new("relative/program")).is_err());
+        assert!(validate_libreoffice_program_dir(Path::new("/usr/lib/../bin")).is_err());
+        assert!(validate_libreoffice_program_dir(Path::new("/usr/lib/bad\npath")).is_err());
+        assert!(validate_libreoffice_program_dir(Path::new("/usr/lib/bad\0path")).is_err());
+    }
+
+    #[test]
+    fn discovers_env_override_before_bundled_resources() -> Result<(), Box<dyn std::error::Error>> {
+        let env_dir = tempfile::tempdir()?;
+        let bundled_root = tempfile::tempdir()?;
+        let bundled_prog = bundled_root.path().join("libreoffice").join("program");
+        fs::create_dir_all(&bundled_prog)?;
+
+        let (primary_name, merged_name) = platform_lok_library_names();
+        fs::write(env_dir.path().join(primary_name), vec![0x7Fu8; 256])?;
+        fs::write(bundled_prog.join(merged_name), vec![0x7Fu8; 256])?;
+
+        let found = discover_libreoffice_program_path_with_env(
+            Some(env_dir.path()),
+            Some(bundled_root.path()),
+        )?;
+        assert_eq!(found.source, LokDiscoverySource::EnvironmentVariable);
+        assert_eq!(found.program_dir, env_dir.path());
+        assert_eq!(found.library_path, env_dir.path().join(primary_name));
+
+        let found_bundled =
+            discover_libreoffice_program_path_with_env(None, Some(bundled_root.path()))?;
+        assert_eq!(found_bundled.source, LokDiscoverySource::BundledResources);
+        assert_eq!(found_bundled.program_dir, bundled_prog);
+        assert_eq!(found_bundled.library_path, bundled_prog.join(merged_name));
+        Ok(())
+    }
+
+    #[test]
+    fn skips_tiny_stub_primary_and_selects_merged_library() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let (primary_name, merged_name) = platform_lok_library_names();
+        // Simulate `--enable-mergedlib` tiny linker script stub (<= 100 bytes).
+        fs::write(dir.path().join(primary_name), b"INPUT(libmergedlo.so)")?;
+        fs::write(dir.path().join(merged_name), vec![0x42u8; 512])?;
+
+        let lib = validate_libreoffice_program_dir(dir.path())?;
+        assert_eq!(lib, dir.path().join(merged_name));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_env_override_fails_closed_without_falling_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bundled_root = tempfile::tempdir()?;
+        let bundled_prog = bundled_root.path().join("libreoffice").join("program");
+        fs::create_dir_all(&bundled_prog)?;
+        let (primary_name, _) = platform_lok_library_names();
+        fs::write(bundled_prog.join(primary_name), vec![0x7Fu8; 256])?;
+
+        let err = discover_libreoffice_program_path_with_env(
+            Some(Path::new("relative/not-allowed")),
+            Some(bundled_root.path()),
+        );
+        assert!(err.is_err());
+        Ok(())
+    }
+}

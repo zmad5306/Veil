@@ -8,6 +8,7 @@ members = [
     "crates/veil-cli",
     "crates/veil-desktop",
     "crates/veil-sandbox",
+    "crates/veil-lok-worker",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ veil-storage = { path = "crates/veil-storage" }
 veil-core = { path = "crates/veil-core" }
 veil-cli = { path = "crates/veil-cli" }
 veil-sandbox = { path = "crates/veil-sandbox" }
+veil-lok-worker = { path = "crates/veil-lok-worker" }
 
 # Desktop shell runtime (Phase 2: #33)
 tauri = { version = "2", features = [] }

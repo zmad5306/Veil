@@ -1,0 +1,46 @@
+[package]
+name = "veil-lok-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Sandboxed out-of-process LibreOfficeKit (LOK) worker, audited FFI bindings, and tile/UNO IPC protocol for Veil"
+
+[lib]
+name = "veil_lok_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "veil-lok-worker"
+path = "src/main.rs"
+
+[dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
+quick-xml.workspace = true
+veil-crypto.workspace = true
+veil-sandbox.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
