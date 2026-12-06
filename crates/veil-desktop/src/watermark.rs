@@ -161,11 +161,14 @@ struct WatermarkStateInner {
     fail_closed_documents: BTreeMap<Uuid, String>,
 }
 
+type WatermarkFailClosedHook = Arc<dyn Fn(Uuid, &str) + Send + Sync>;
+
 /// Managed Rust-side state caching server-verified watermark profile baselines
 /// and per-document verification attestations strictly per `session_id`, purging
 /// immediately on [`PurgeRegistry`] triggers and enforcing fail-closed latches.
 pub struct WatermarkState {
     inner: Mutex<WatermarkStateInner>,
+    fail_closed_hooks: Mutex<Vec<WatermarkFailClosedHook>>,
     cache_ttl: Duration,
     purge_epoch: AtomicU64,
 }
@@ -177,11 +180,13 @@ impl fmt::Debug for WatermarkState {
         let verified_count = inner.verified_documents.len();
         let fail_closed_count = inner.fail_closed_documents.len();
         drop(inner);
+        let fail_closed_hooks_count = lock_unpoisoned(&self.fail_closed_hooks).len();
         f.debug_struct("WatermarkState")
             .field("cache_ttl", &self.cache_ttl)
             .field("cached_session_id", &cached_session)
             .field("verified_documents", &verified_count)
             .field("fail_closed_documents", &fail_closed_count)
+            .field("fail_closed_hooks", &fail_closed_hooks_count)
             .field("purge_epoch", &self.purge_epoch.load(Ordering::Relaxed))
             .finish()
     }
@@ -205,9 +210,23 @@ impl WatermarkState {
     pub fn with_cache_ttl(cache_ttl: Duration) -> Self {
         Self {
             inner: Mutex::new(WatermarkStateInner::default()),
+            fail_closed_hooks: Mutex::new(Vec::new()),
             cache_ttl,
             purge_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Registers a synchronous hook invoked whenever [`Self::mark_document_fail_closed`]
+    /// latches a document into fail-closed mode (for example on runtime `#44` watermark
+    /// tamper detection), enabling immediate teardown of sandboxed document workers.
+    ///
+    /// Hooks are always invoked AFTER releasing `self.inner` to preserve strictly acyclic
+    /// lock ordering.
+    pub fn register_fail_closed_hook<F>(&self, hook: F)
+    where
+        F: Fn(Uuid, &str) + Send + Sync + 'static,
+    {
+        lock_unpoisoned(&self.fail_closed_hooks).push(Arc::new(hook));
     }
 
     /// Registers a [`PurgeRegistry`] cleanup hook using a [`std::sync::Weak`] reference
@@ -250,14 +269,21 @@ impl WatermarkState {
     }
 
     /// Permanently latches `document_session_id` into fail-closed mode until the
-    /// document session is closed or purged, revoking any verified attestation.
+    /// document session is closed or purged, revoking any verified attestation and
+    /// invoking registered fail-closed teardown hooks after releasing the state lock.
     pub fn mark_document_fail_closed(&self, document_session_id: Uuid, reason: impl Into<String>) {
         let sanitized = sanitize_fail_closed_reason(&reason.into());
-        let mut guard = lock_unpoisoned(&self.inner);
-        let _ = guard.verified_documents.remove(&document_session_id);
-        guard
-            .fail_closed_documents
-            .insert(document_session_id, sanitized);
+        {
+            let mut guard = lock_unpoisoned(&self.inner);
+            let _ = guard.verified_documents.remove(&document_session_id);
+            guard
+                .fail_closed_documents
+                .insert(document_session_id, sanitized.clone());
+        }
+        let hooks: Vec<WatermarkFailClosedHook> = lock_unpoisoned(&self.fail_closed_hooks).clone();
+        for hook in hooks {
+            hook(document_session_id, &sanitized);
+        }
     }
 
     /// Returns `true` if `document_session_id` has been latched fail-closed.

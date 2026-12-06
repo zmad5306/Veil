@@ -10,6 +10,7 @@ use uuid::Uuid;
 use veil_cli::CliError;
 use veil_core::CoreError;
 use veil_crypto::CryptoError;
+use veil_lok_worker::LokError;
 use veil_sandbox::SandboxError;
 use veil_storage::StorageError;
 
@@ -123,6 +124,38 @@ impl From<CliError> for DesktopError {
             CliError::Crypto(crypto_err) => Self::Crypto(crypto_err),
             CliError::Storage(storage_err) => Self::Storage(storage_err),
             CliError::Core(core_err) => Self::Core(core_err),
+        }
+    }
+}
+
+impl From<LokError> for DesktopError {
+    fn from(err: LokError) -> Self {
+        match err {
+            LokError::UnoCommandRejected(msg) => Self::SecurityPolicyViolation(msg),
+            LokError::InvalidArgument(msg) | LokError::InvalidPath(msg) => Self::InvalidInput(msg),
+            LokError::Sandbox(sandbox_err) => Self::Sandbox(sandbox_err),
+            LokError::Io(io_err) => Self::Io(io_err),
+            LokError::NoDocumentOpen => {
+                Self::Runtime("no LibreOfficeKit document is currently open".to_owned())
+            }
+            LokError::RuntimeUnavailable(msg) => {
+                Self::Runtime(format!("LibreOfficeKit runtime unavailable: {msg}"))
+            }
+            LokError::LibraryLoad(msg) => {
+                Self::Runtime(format!("LibreOfficeKit library load failed: {msg}"))
+            }
+            LokError::InitializationFailed(msg) => {
+                Self::Runtime(format!("LibreOfficeKit initialization failed: {msg}"))
+            }
+            LokError::UnsupportedApi(slot) => {
+                Self::Runtime(format!("LibreOfficeKit missing required API slot: {slot}"))
+            }
+            LokError::EngineFailure(msg) => {
+                Self::Runtime(format!("LibreOfficeKit engine failure: {msg}"))
+            }
+            LokError::Protocol(msg) => {
+                Self::Runtime(format!("LibreOfficeKit IPC protocol error: {msg}"))
+            }
         }
     }
 }

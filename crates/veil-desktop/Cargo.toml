@@ -28,6 +28,7 @@ custom-protocol = ["tauri/custom-protocol"]
 veil-cli.workspace = true
 veil-core.workspace = true
 veil-crypto.workspace = true
+veil-lok-worker.workspace = true
 veil-sandbox.workspace = true
 veil-storage.workspace = true
 

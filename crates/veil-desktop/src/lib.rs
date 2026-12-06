@@ -24,6 +24,7 @@ pub mod editor_io;
 pub mod editor_runtime;
 pub mod error;
 pub mod ipc;
+pub mod lok_bridge;
 pub mod markdown_wiki;
 mod ooxml;
 pub mod sandbox_posture;
@@ -69,6 +70,19 @@ pub use crate::ipc::{
     LockSessionResponseDto, LoginRequest, LogoutResponseDto, OpenDocumentSessionDto,
     OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, VerifyTotpRequest,
     WorkspaceEntriesDto, WorkspaceEntryDto,
+};
+pub use crate::lok_bridge::{
+    ChannelLokEventSink, DEFAULT_LOK_IPC_TIMEOUT, EVENT_LOK_CELL_ADDRESS, EVENT_LOK_CELL_FORMULA,
+    EVENT_LOK_CURSOR, EVENT_LOK_DOCUMENT_SIZE_CHANGED, EVENT_LOK_INVALIDATE_TILES,
+    EVENT_LOK_PARTS_CHANGED, EVENT_LOK_SELECTION, EVENT_LOK_STATE_CHANGED,
+    LOK_TILE_BINARY_HEADER_BYTES, LokBridgeConfig, LokBridgeManager, LokCommandAckDto,
+    LokDocumentSessionRefRequest, LokEventSink, LokOpenDocumentRequest, LokOpenDocumentResponseDto,
+    LokPostKeyRequest, LokPostMouseRequest, LokPostUnoCommandRequest, LokRenderPartPreviewRequest,
+    LokRenderTileRequest, LokRuntimeStatusDto, LokSelectTextRequest, LokSetCellFormulaRequest,
+    LokSetClientZoomRequest, LokSetPartRequest, LokWorkerLaunchMode, NoopLokEventSink,
+    TauriLokEventSink, VEIL_LOK_WORKER_BIN_ENV, discover_worker_binary,
+    discover_worker_binary_with_inputs, encode_tile_binary_payload, validate_worker_binary_path,
+    worker_binary_filename,
 };
 pub use crate::markdown_wiki::{
     BlockedUrlReason, CalloutKind, CreateWikiPageRequest, CreateWikiPageResponseDto,
@@ -139,6 +153,11 @@ pub fn build_app_with_display_protection(
     let _editor_purge_hook_id = editor_manager.attach_to_desktop_state(&state);
     let editor_io = Arc::new(EditorIoService::new());
     let _editor_io_purge_hook_id = editor_io.attach_to_desktop_state(&state);
+    let lok_bridge = Arc::new(LokBridgeManager::new_with_sandbox_posture(
+        state.sandbox_posture_manager(),
+    ));
+    let _lok_purge_hook_id = lok_bridge.attach_to_desktop_state(&state, &editor_io);
+    let setup_lok_bridge = Arc::clone(&lok_bridge);
     let sync_manager = Arc::new(WorkspaceSyncManager::new());
     let _sync_purge_hook_id = sync_manager.attach_purge_hook(&state);
     let window_state = Arc::clone(&state);
@@ -159,10 +178,14 @@ pub fn build_app_with_display_protection(
         .manage(display_protection)
         .manage(editor_manager)
         .manage(editor_io)
+        .manage(lok_bridge)
         .manage(sync_manager)
         .manage(viewer_state)
         .manage(watermark_state)
         .setup(move |app| {
+            if let Ok(resource_dir) = app.path().resource_dir() {
+                setup_lok_bridge.set_app_resources_dir(resource_dir);
+            }
             let main_cfg = app
                 .config()
                 .app
@@ -254,6 +277,22 @@ pub fn build_app_with_display_protection(
             markdown_wiki::wiki_create_page,
             markdown_wiki::wiki_create_subpage,
             markdown_wiki::wiki_parse_active_document,
+            // Sandboxed LibreOfficeKit WYSIWYG Office bridge (#97)
+            lok_bridge::lok_runtime_status,
+            lok_bridge::lok_open_document,
+            lok_bridge::lok_render_tile,
+            lok_bridge::lok_render_part_preview,
+            lok_bridge::lok_post_key,
+            lok_bridge::lok_post_mouse,
+            lok_bridge::lok_post_uno_command,
+            lok_bridge::lok_set_part,
+            lok_bridge::lok_set_cell_formula,
+            lok_bridge::lok_save_document,
+            lok_bridge::lok_close_document,
+            lok_bridge::lok_set_client_zoom,
+            lok_bridge::lok_select_text,
+            lok_bridge::lok_reset_selection,
+            lok_bridge::lok_poll_events,
         ])
         .on_window_event(move |window, event| match event {
             WindowEvent::Focused(true)

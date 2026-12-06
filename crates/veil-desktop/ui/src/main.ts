@@ -19,6 +19,7 @@ import {
 } from "./ipc";
 import "./editorSaveControls.css";
 import "./editorViewport.css";
+import "./lokEditor.css";
 import "./markdownWiki.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
@@ -34,6 +35,14 @@ import {
   editorIoCloseDocument,
   editorIoOpenDocument,
 } from "./editorSaveControls";
+import { LokEditorController } from "./lokCanvas";
+import {
+  isOfficeLokFilename,
+  lokCloseDocument,
+  lokOpenDocument,
+  lokRuntimeStatus,
+  type LokRuntimeStatusDto,
+} from "./lokIpc";
 import { MarkdownWikiController } from "./markdownWiki";
 import {
   isMarkdownFilename,
@@ -78,6 +87,7 @@ interface UiState {
   status: AppStatusDto | null;
   session: SessionStateDto | null;
   displayProtection: DisplayProtectionSnapshotDto | null;
+  lokRuntime: LokRuntimeStatusDto | null;
   notice: string | null;
   error: string | null;
   busy: boolean;
@@ -87,6 +97,7 @@ const state: UiState = {
   status: null,
   session: null,
   displayProtection: null,
+  lokRuntime: null,
   notice: null,
   error: null,
   busy: false,
@@ -186,6 +197,48 @@ const wikiController = new MarkdownWikiController({
   getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
 });
 
+const lokController = new LokEditorController({
+  onStatusNotice: (message) => {
+    setBanner(message, null);
+    render();
+  },
+  onError: (message) => {
+    setBanner(null, message);
+    render();
+  },
+  onDocumentClosed: (docId) => {
+    destroyWatermarkForDocument(docId);
+    void refreshSnapshot();
+  },
+  onViewportOpen: (documentSessionId) => {
+    mountLokWatermarkForDocument(documentSessionId);
+  },
+  onViewportPurged: () => {
+    destroyLokWatermark(false);
+  },
+  onDocumentSaved: (res) => {
+    setBanner(
+      res.rotated
+        ? `Saved & rotated Office document key (key_v${res.previous_key_version} -> key_v${res.key_version}, rev #${res.document_version}, blob ${res.blob_version}).`
+        : `Saved Office document atomically with fresh CSPRNG nonces (rev #${res.document_version}, blob ${res.blob_version}).`,
+      null,
+    );
+    void refreshSnapshot();
+  },
+  onRequestFallbackEditor: (doc) => {
+    if (doc) {
+      void openDocumentInEditor(doc);
+    } else {
+      setBanner(
+        "Re-open the document from the Workspace Browser to launch the pure-Rust OOXML fallback editor.",
+        null,
+      );
+      render();
+    }
+  },
+  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+});
+
 const workspaceBrowser = new WorkspaceBrowserController({
   getSession: () => state.session,
   isBusy: () => state.busy,
@@ -260,6 +313,7 @@ type PendingWatermarkMount =
 const watermarkControllers = new Map<string, MountedWatermarkEntry>();
 let viewerWatermark: MountedViewerWatermarkEntry | null = null;
 let wikiWatermark: MountedViewerWatermarkEntry | null = null;
+let lokWatermark: MountedViewerWatermarkEntry | null = null;
 let isRendering = false;
 
 const watermarkCoordinator = new DesktopWatermarkCoordinator({
@@ -291,6 +345,17 @@ const watermarkCoordinator = new DesktopWatermarkCoordinator({
   },
   lockWikiViewportFailClosed: (docId, reason) => {
     wikiController.lockFailClosed(docId, reason);
+  },
+  getDisplayedLokDocId: () => lokController.getDisplayedDocumentSessionId(),
+  purgeLokLocalOnly: (reason) => lokController.purgeLocalOnly(reason),
+  syncLokWatermarkSpec: (docId, spec) => {
+    lokController.syncWatermarkSpec(docId, spec);
+  },
+  syncLokWatermarkError: (docId, errMsg) => {
+    lokController.syncWatermarkError(docId, errMsg);
+  },
+  lockLokViewportFailClosed: (docId, reason) => {
+    lokController.lockViewportFailClosed(docId, reason);
   },
   onStateChanged: () => {
     render();
@@ -325,6 +390,9 @@ function getDisplayProtectionBlockedMessage(): string {
 const displayProtectionUiDeps: DisplayProtectionUiDeps = {
   setDisplayProtection: (snapshot) => {
     state.displayProtection = snapshot;
+    lokController.setDisplayProtectionBlocked(
+      !snapshot.sensitive_documents_allowed,
+    );
   },
   purgeWorkspaceBrowser: (clearDiscovered) => {
     workspaceBrowser.purgeUiState(clearDiscovered);
@@ -337,6 +405,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
   },
   purgeViewerLocalOnly: (reason) => viewerController.purgeLocalOnly(reason),
   purgeWikiLocalOnly: (reason) => wikiController.purgeLocalOnly(reason, true),
+  purgeLokLocalOnly: (reason) => lokController.purgeLocalOnly(reason),
   clearOpenDocumentSessions: () => {
     if (state.session) {
       state.session = {
@@ -604,9 +673,112 @@ function mountWikiWatermarkForDocument(docId: string): void {
   }
 }
 
+function destroyLokWatermark(clearMetadata: boolean): void {
+  if (!lokWatermark) {
+    return;
+  }
+  const entry = lokWatermark;
+  lokWatermark = null;
+  if (
+    !clearMetadata &&
+    entry.persistFailClosedOnRerender &&
+    entry.controller.isFailClosed()
+  ) {
+    watermarkCoordinator.markTamperLockedLocally(
+      entry.docId,
+      entry.controller.getFailClosedReason(),
+    );
+  }
+  entry.controller.destroy();
+}
+
+function mountLokWatermarkForDocument(docId: string): void {
+  destroyLokWatermark(false);
+  if (
+    state.session?.status !== "authenticated" ||
+    isDisplayProtectionBlocked()
+  ) {
+    lokController.purgeLocalOnly("session_inactive");
+    return;
+  }
+  const hostEl = lokController.getWatermarkHostElement();
+  const doc = state.session.open_document_sessions.find(
+    (d) => d.document_session_id === docId,
+  );
+  if (!doc) {
+    const controller = attachFailClosedGuard(
+      hostEl,
+      "Document session is no longer active. WYSIWYG Office viewport blocked fail-closed.",
+    );
+    lokWatermark = {
+      docId,
+      controller,
+      persistFailClosedOnRerender: false,
+    };
+    return;
+  }
+
+  const spec = watermarkCoordinator.getSpec(docId);
+  const wmError = watermarkCoordinator.getError(docId);
+  const isTamperLocked = watermarkCoordinator.isTamperLocked(docId);
+
+  if (isTamperLocked) {
+    const reason =
+      watermarkCoordinator.getTamperLockedReason(docId) ??
+      "Watermark integrity violation or claim expiration locked this Office canvas fail-closed.";
+    const controller = spec
+      ? attachWatermarkOverlay(hostEl, spec, {
+          initialFailClosedReason: reason,
+        })
+      : attachFailClosedGuard(hostEl, reason);
+    lokWatermark = {
+      docId,
+      controller,
+      persistFailClosedOnRerender: true,
+    };
+    return;
+  }
+
+  if (spec) {
+    const controller = attachWatermarkOverlay(hostEl, spec, {
+      onFailClosed: (reason) => recordRuntimeFailClosed(docId, reason),
+    });
+    lokWatermark = {
+      docId,
+      controller,
+      persistFailClosedOnRerender: true,
+    };
+    if (controller.isFailClosed()) {
+      const reason =
+        controller.getFailClosedReason() ??
+        "Unable to initialize Office canvas watermark overlay. Viewport purged fail-closed.";
+      recordRuntimeFailClosed(docId, reason);
+      return;
+    }
+    lokController.syncWatermarkSpec(docId, spec);
+    return;
+  }
+
+  if (doc.watermark_required || wmError) {
+    const title = wmError
+      ? "Office Viewport Blocked — Required Watermark Verification Failed"
+      : "Verifying Server Watermark Specification…";
+    const reason =
+      wmError ??
+      "Policy mandates a server-verified watermark before this Office document can be rendered.";
+    const controller = attachFailClosedGuard(hostEl, reason, title);
+    lokWatermark = {
+      docId,
+      controller,
+      persistFailClosedOnRerender: false,
+    };
+  }
+}
+
 function destroyAllWatermarks(clearMetadata: boolean): void {
   destroyViewerWatermark(clearMetadata);
   destroyWikiWatermark(clearMetadata);
+  destroyLokWatermark(clearMetadata);
   destroyEditorViewportWatermark(clearMetadata);
   if (!clearMetadata) {
     for (const [docId, entry] of watermarkControllers.entries()) {
@@ -633,6 +805,9 @@ function destroyWatermarkForDocument(documentSessionId: string): void {
   }
   if (wikiWatermark?.docId === documentSessionId) {
     destroyWikiWatermark(true);
+  }
+  if (lokWatermark?.docId === documentSessionId) {
+    destroyLokWatermark(true);
   }
   if (
     getActiveEditorDocumentId() === documentSessionId ||
@@ -670,6 +845,7 @@ async function handleWorkspacePurge(
     destroyAllWatermarks(true);
     wipeEditorViewportForPurge(reason);
     wikiController.purgeLocalOnly(reason, true);
+    lokController.purgeLocalOnly(reason);
     if (state.session) {
       state.session = {
         ...state.session,
@@ -712,6 +888,9 @@ async function handleWorkspacePurge(
   if (wikiWatermark && !preservedDocIds.has(wikiWatermark.docId)) {
     destroyWikiWatermark(true);
   }
+  if (lokWatermark && !preservedDocIds.has(lokWatermark.docId)) {
+    destroyLokWatermark(true);
+  }
 
   const activeEditorDocId = getActiveEditorDocumentId();
   const pendingEditorDocId = getPendingEditorDocumentId();
@@ -727,6 +906,11 @@ async function handleWorkspacePurge(
   const displayedWikiDocId = wikiController.getDisplayedDocumentSessionId();
   if (displayedWikiDocId && !preservedDocIds.has(displayedWikiDocId)) {
     wikiController.purgeLocalOnly(reason, true);
+  }
+
+  const displayedLokDocId = lokController.getDisplayedDocumentSessionId();
+  if (displayedLokDocId && !preservedDocIds.has(displayedLokDocId)) {
+    lokController.purgeLocalOnly(reason);
   }
 
   const displayedViewerDocId = viewerController.getDisplayedDocumentSessionId();
@@ -758,6 +942,7 @@ async function refreshSnapshot(
     destroyAllWatermarks(true);
     void viewerController.purgeLocalOnly("session_inactive");
     wikiController.purgeLocalOnly("session_inactive", true);
+    lokController.purgeLocalOnly("session_inactive");
     wipeEditorViewportForPurge("session_inactive");
   } else {
     const activeIds = new Set(
@@ -771,6 +956,10 @@ async function refreshSnapshot(
     const displayedWikiDocId = wikiController.getDisplayedDocumentSessionId();
     if (displayedWikiDocId && !activeIds.has(displayedWikiDocId)) {
       wikiController.purgeLocalOnly("document_closed", false);
+    }
+    const displayedLokDocId = lokController.getDisplayedDocumentSessionId();
+    if (displayedLokDocId && !activeIds.has(displayedLokDocId)) {
+      lokController.purgeLocalOnly("document_closed");
     }
     const activeEditorDocId = getActiveEditorDocumentId();
     const pendingEditorDocId = getPendingEditorDocumentId();
@@ -905,6 +1094,14 @@ function renderStatusCard(): HTMLElement {
         [
           "Display Protection",
           formatDisplayProtectionSummary(state.displayProtection),
+        ],
+        [
+          "Office WYSIWYG (LOK)",
+          state.lokRuntime === null
+            ? "Probing runtime…"
+            : state.lokRuntime.available
+              ? `Ready (${state.lokRuntime.discovery_source}, ${state.lokRuntime.sandbox_tier})`
+              : `Fallback Only (${state.lokRuntime.discovery_source})`,
         ],
       ]
     : [
@@ -1259,6 +1456,46 @@ function renderActiveDocumentsCard(
       actions.appendChild(wikiBtn);
     } else if (
       doc.access_mode === "editable" &&
+      isOfficeLokFilename(doc.original_filename)
+    ) {
+      if (state.lokRuntime?.available) {
+        const lokBtn = el(
+          "button",
+          "btn btn-primary btn-sm",
+          lokController.getActiveDocumentSessionId() === docId
+            ? "Office Canvas Active"
+            : "Open in WYSIWYG Office",
+        );
+        lokBtn.type = "button";
+        lokBtn.disabled =
+          state.busy ||
+          isTamperLocked ||
+          dpBlocked ||
+          wmInFlight ||
+          mandatoryWmNotReady;
+        lokBtn.addEventListener("click", () => {
+          void handleOpenExistingInLok(doc);
+        });
+        actions.appendChild(lokBtn);
+      }
+      const editBtn = el(
+        "button",
+        "btn btn-secondary btn-sm",
+        state.lokRuntime?.available ? "Fallback Editor" : "Open in Editor",
+      );
+      editBtn.type = "button";
+      editBtn.disabled =
+        state.busy ||
+        isTamperLocked ||
+        dpBlocked ||
+        wmInFlight ||
+        mandatoryWmNotReady;
+      editBtn.addEventListener("click", () => {
+        void openDocumentInEditor(doc);
+      });
+      actions.appendChild(editBtn);
+    } else if (
+      doc.access_mode === "editable" &&
       isEditableDocumentFilename(doc.original_filename)
     ) {
       const editBtn = el("button", "btn btn-primary btn-sm", "Open in Editor");
@@ -1379,6 +1616,11 @@ function renderDocumentViewportHost(): HTMLElement {
   wikiSlot.appendChild(wikiController.getElement());
   host.appendChild(wikiSlot);
 
+  const lokSlot = el("div", "wb-viewport-slot");
+  lokSlot.id = "veil-lok-viewport-slot";
+  lokSlot.appendChild(lokController.getElement());
+  host.appendChild(lokSlot);
+
   const editorSlot = el("div", "wb-viewport-slot");
   editorSlot.id = "veil-editor-viewport-slot";
   if (state.session?.status === "authenticated") {
@@ -1497,6 +1739,11 @@ function render(): void {
       mountWikiWatermarkForDocument(activeWikiDocId);
     }
 
+    const activeLokDocId = lokController.getDisplayedDocumentSessionId();
+    if (activeLokDocId) {
+      mountLokWatermarkForDocument(activeLokDocId);
+    }
+
     if (state.session?.status === "authenticated") {
       mountEditorViewportWatermark();
     }
@@ -1529,6 +1776,7 @@ async function handleLogin(
     clearLocalActiveSessionState("unauthenticated");
     wipeEditorViewportForPurge("login");
     wikiController.purgeLocalOnly("login", true);
+    lokController.purgeLocalOnly("login");
     const viewerPurgePromise = viewerController.purgeLocalOnly("login");
     render();
     await viewerPurgePromise;
@@ -1571,6 +1819,7 @@ async function handleLock(): Promise<void> {
     clearLocalActiveSessionState("locked");
     wipeEditorViewportForPurge("lock_session");
     wikiController.purgeLocalOnly("lock_session", true);
+    lokController.purgeLocalOnly("lock_session");
     const viewerPurgePromise = viewerController.purgeLocalOnly("lock_session");
     render();
     await viewerPurgePromise;
@@ -1590,6 +1839,7 @@ async function handleLogout(): Promise<void> {
     clearLocalActiveSessionState("unauthenticated");
     wipeEditorViewportForPurge("logout");
     wikiController.purgeLocalOnly("logout", true);
+    lokController.purgeLocalOnly("logout");
     const viewerPurgePromise = viewerController.purgeLocalOnly("logout");
     render();
     await viewerPurgePromise;
@@ -1742,6 +1992,32 @@ async function handleOpenDocument(
         null,
       );
       return;
+    }
+
+    // Route Editable `.docx`/`.xlsx`/`.pptx` into sandboxed LibreOfficeKit WYSIWYG
+    // tiled canvas when LibreOffice is installed; otherwise show clear setup guidance
+    // and fall through cleanly to the pure-Rust OOXML fallback editor below.
+    if (
+      hint?.effectivePermission === "edit" &&
+      isOfficeLokFilename(hint.filename)
+    ) {
+      const lokStatus = await ensureLokRuntimeStatusLoaded();
+      if (lokStatus?.available) {
+        await openOfficeDocumentInLok(
+          workspaceId,
+          resourceId,
+          deviceId,
+          passphrase,
+        );
+        return;
+      }
+      if (lokStatus) {
+        lokController.showRuntimeUnavailableNotice(lokStatus, {
+          workspaceId,
+          resourceId,
+          filename: hint.filename,
+        });
+      }
     }
 
     // Route other editable documents directly through #37 `editor_io_open_document`
@@ -2012,12 +2288,111 @@ async function handleOpenInSecureViewer(
   });
 }
 
+async function ensureLokRuntimeStatusLoaded(): Promise<LokRuntimeStatusDto | null> {
+  if (state.lokRuntime !== null) {
+    return state.lokRuntime;
+  }
+  try {
+    state.lokRuntime = await lokRuntimeStatus();
+    return state.lokRuntime;
+  } catch {
+    return null;
+  }
+}
+
+async function openOfficeDocumentInLok(
+  workspaceId: string,
+  resourceId: string,
+  deviceId: string | undefined,
+  passphrase: string,
+): Promise<void> {
+  const prevLokDocId = lokController.getDisplayedDocumentSessionId();
+  const opened = await lokOpenDocument({
+    workspace_id: workspaceId,
+    resource_id: resourceId,
+    device_id: deviceId,
+    passphrase,
+    expected_session_id: state.session?.session_id,
+    close_previous_sessions: true,
+  });
+  const doc = opened.document;
+  const docId = doc.document_session_id;
+  watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec);
+  await refreshSnapshot(new Set([docId]));
+  const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
+  if (!wmGate.ok) {
+    try {
+      await lokCloseDocument({
+        document_session_id: docId,
+        close_document_session: true,
+      });
+    } catch {
+      // Best-effort close on watermark gate failure.
+    }
+    destroyWatermarkForDocument(docId);
+    lokController.purgeLocalOnly("watermark_gate_failed");
+    await refreshSnapshot();
+    setBanner(null, wmGate.reason);
+    return;
+  }
+  if (prevLokDocId && prevLokDocId !== docId) {
+    destroyWatermarkForDocument(prevLokDocId);
+  }
+  const openedInUi = await lokController.openOpenedDocument(
+    opened,
+    state.session?.session_id,
+  );
+  if (!openedInUi) {
+    return;
+  }
+  setBanner(
+    `Opened "${doc.virtual_path}" in sandboxed LibreOfficeKit WYSIWYG canvas (${opened.format.toUpperCase()}, ${opened.sandbox_tier}).`,
+    null,
+  );
+}
+
+async function handleOpenExistingInLok(
+  doc: OpenDocumentSessionDto,
+): Promise<void> {
+  await runAction(async () => {
+    if (isDisplayProtectionBlocked()) {
+      setBanner(null, getDisplayProtectionBlockedMessage());
+      return;
+    }
+    const docId = doc.document_session_id;
+    const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
+    if (!wmGate.ok) {
+      setBanner(null, wmGate.reason);
+      return;
+    }
+    const opened = await lokOpenDocument({
+      document_session_id: docId,
+      expected_session_id: state.session?.session_id,
+      close_previous_sessions: false,
+    });
+    watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec);
+    const openedInUi = await lokController.openOpenedDocument(
+      opened,
+      state.session?.session_id,
+    );
+    if (!openedInUi) {
+      return;
+    }
+    setBanner(
+      `Opened "${doc.virtual_path}" in sandboxed LibreOfficeKit WYSIWYG canvas (${opened.format.toUpperCase()}, ${opened.sandbox_tier}).`,
+      null,
+    );
+  });
+}
+
 async function handleCloseDocument(documentSessionId: string): Promise<void> {
   await runAction(async () => {
     const wasActiveInViewer =
       viewerController.getDisplayedDocumentSessionId() === documentSessionId;
     const wasActiveInWiki =
       wikiController.getDisplayedDocumentSessionId() === documentSessionId;
+    const wasActiveInLok =
+      lokController.getDisplayedDocumentSessionId() === documentSessionId;
     const wasActiveInEditor =
       getActiveEditorDocumentId() === documentSessionId ||
       getPendingEditorDocumentId() === documentSessionId ||
@@ -2033,6 +2408,15 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
           (d) => d.document_session_id !== documentSessionId,
         ),
       };
+    }
+    if (wasActiveInLok) {
+      const closePromise = lokController.closeActiveDocument({
+        notifyRust: true,
+        reason: "close_document",
+      });
+      render();
+      await closePromise;
+      return;
     }
     if (wasActiveInWiki) {
       const closePromise = wikiController.closeActiveDocument({
@@ -2090,6 +2474,7 @@ async function bootstrap(): Promise<void> {
       clearLocalActiveSessionState("locked");
       void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
       wikiController.purgeLocalOnly(`session_locked:${evt.reason}`, true);
+      lokController.purgeLocalOnly(`session_locked:${evt.reason}`);
       wipeEditorViewportForPurge(evt.reason);
       setBanner(
         `Session locked (${evt.reason}): purged ${evt.purged_document_sessions} document session(s).`,
@@ -2104,6 +2489,9 @@ async function bootstrap(): Promise<void> {
     await workspaceBrowser.attachSyncEventListener();
     const initialDisplayProtection = await getDisplayProtectionStatus();
     applyDisplayProtectionSnapshot(initialDisplayProtection, false);
+    void ensureLokRuntimeStatusLoaded().then(() => {
+      render();
+    });
     await refreshSnapshot();
     if (
       state.session?.status === "authenticated" &&
