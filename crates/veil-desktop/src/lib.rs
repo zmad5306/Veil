@@ -309,10 +309,35 @@ pub fn run_with_state(state: &Arc<DesktopAppState>) -> Result<(), DesktopError> 
     Ok(())
 }
 
+#[cfg(not(feature = "custom-protocol"))]
+fn warn_if_dev_server_unreachable() {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 5173));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_err() {
+        tracing::warn!(
+            dev_url = "http://127.0.0.1:5173",
+            "veil-desktop is running without `custom-protocol` and no Vite dev server is \
+             listening on 127.0.0.1:5173 (the window will stay blank until Vite is started). \
+             Run `npm --prefix crates/veil-desktop/ui run dev`, `make desktop-dev`, or launch \
+             with default bundled assets (`cargo run -p veil-desktop`)."
+        );
+    }
+}
+
 /// Resolves runtime configuration from `VEIL_*` environment variables and starts
 /// the cross-platform Veil desktop shell.
 pub fn run() -> Result<(), DesktopError> {
+    #[cfg(not(feature = "custom-protocol"))]
+    warn_if_dev_server_unreachable();
+
     let config = DesktopRuntimeConfig::from_env()?;
     let state = Arc::new(DesktopAppState::new(config)?);
     run_with_state(&state)
+}
+
+#[cfg(all(test, feature = "custom-protocol"))]
+mod bundled_protocol_tests {
+    #[test]
+    fn custom_protocol_embeds_bundled_frontend_assets() {
+        assert!(!tauri::is_dev());
+    }
 }

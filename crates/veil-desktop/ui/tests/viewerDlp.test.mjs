@@ -18,7 +18,10 @@ import {
   ViewerMemoryScrubber,
   zeroizeBuffer,
 } from "../src/viewerDlp.ts";
-import { isSupportedViewOnlyDocument } from "../src/viewerIpc.ts";
+import {
+  isSupportedViewOnlyDocument,
+  normalizeViewOnlyPayloadBytes,
+} from "../src/viewerIpc.ts";
 import {
   ensureOfflinePdfWorkerConfigured,
   OfflineStandardFontDataFactory,
@@ -2971,5 +2974,29 @@ test("[#44 + #36] syncEditorWatermarkSpec recovery with activeBuffer === null cl
     env.restore();
   }
 });
+
+test("normalizeViewOnlyPayloadBytes handles ArrayBuffer, Uint8Array, and macOS postMessage byte arrays (zeroing transient array) while rejecting strings/objects", () => {
+  const fromU8 = normalizeViewOnlyPayloadBytes(new Uint8Array([0x25, 0x50, 0x44, 0x46]));
+  assert.deepEqual(Array.from(fromU8), [0x25, 0x50, 0x44, 0x46]);
+
+  const ab = new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer;
+  const fromAb = normalizeViewOnlyPayloadBytes(ab);
+  assert.deepEqual(Array.from(fromAb), [0x89, 0x50, 0x4e, 0x47]);
+
+  const transientArray = [0x25, 0x50, 0x44, 0x46, 0x2d];
+  const fromArr = normalizeViewOnlyPayloadBytes(transientArray);
+  assert.deepEqual(Array.from(fromArr), [0x25, 0x50, 0x44, 0x46, 0x2d]);
+  assert.deepEqual(
+    transientArray,
+    [0, 0, 0, 0, 0],
+    "transient postMessage byte array must be scrubbed immediately",
+  );
+
+  assert.throws(() => normalizeViewOnlyPayloadBytes("JVBERi0xLjQ="), /Security policy violation/);
+  assert.throws(() => normalizeViewOnlyPayloadBytes({ bytes: [1, 2] }), /Security policy violation/);
+  assert.throws(() => normalizeViewOnlyPayloadBytes([1, 256, 3]), /malformed byte element/);
+  assert.throws(() => normalizeViewOnlyPayloadBytes([-1]), /malformed byte element/);
+});
+
 
 

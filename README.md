@@ -13,10 +13,8 @@ Veil uses a multi-crate Cargo workspace that enforces zero-knowledge and memory-
 | `crates/veil-core` | Unified cross-platform Rust core (`ClientEnvironmentConfig`, opaque domain IDs, wrapped-key descriptors) — compiles cleanly on Windows, macOS, and Linux with no UI dependencies | `#![forbid(unsafe_code)]` |
 | `crates/veil-server` | Standalone Orchestration & Key Management Server (identity, TOTP MFA, RBAC/ABAC, wrapped-key vault backed by PostgreSQL) | `#![forbid(unsafe_code)]` |
 | `crates/veil-cli` | Phase 1 standalone Rust CLI for authentication, encryption, and blind storage sync | `#![forbid(unsafe_code)]` |
-
-Future crates planned for Phases 2 & 3:
-- `crates/veil-desktop` — Tauri desktop shell binding `veil-core` to the embedded editor and view-only renderer
-- `crates/veil-sandbox` — Platform-native OS sandbox primitives (Windows AppContainer/VBS, macOS App Sandbox/Secure Enclave, Linux namespaces/seccomp-bpf)
+| `crates/veil-desktop` | Cross-platform Tauri v2 desktop client shell binding `veil-core`, `veil-crypto`, `veil-storage`, and `veil-sandbox` to the embedded editor and view-only renderer | `#![forbid(unsafe_code)]` |
+| `crates/veil-sandbox` | Platform-native OS sandbox & display-capture protection primitives (Windows AppContainer/VBS, macOS App Sandbox/Secure Enclave, Linux namespaces/seccomp-bpf) | `deny(unsafe_code)` with audited OS FFI modules |
 
 ## Quick Start (Cargo Workspace)
 
@@ -89,6 +87,34 @@ make dev-shell
 # Stop containers (preserve data) or completely wipe all containers, volumes, and .dev-data/
 make dev-down
 make dev-reset
+```
+
+### Running the Server & Desktop App Locally
+
+```bash
+# 1. Start isolated PostgreSQL + Nextcloud containers
+make dev-up
+
+# 2. Start the orchestration server (127.0.0.1:8443) in one terminal
+make server-run
+
+# 3. Build the desktop UI bundle and launch the standalone Tauri desktop app
+make desktop-run
+```
+
+Alternatively, to run the desktop UI with live Vite hot-reload (`http://127.0.0.1:5173`):
+
+```bash
+make desktop-dev
+```
+
+Or run components directly with Cargo:
+
+```bash
+# Build frontend assets once before launching veil-desktop standalone (uses bundled `custom-protocol` by default)
+npm --prefix crates/veil-desktop/ui ci
+npm --prefix crates/veil-desktop/ui run build
+cargo run -p veil-desktop
 ```
 
 ## Safety & Lint Policy
