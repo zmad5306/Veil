@@ -5,6 +5,7 @@ ENV_FILE := $(if $(wildcard .env.dev),.env.dev,.env.dev.example)
 COMPOSE  := docker compose --env-file $(ENV_FILE) -f docker-compose.yml
 
 .PHONY: help build test check clippy fmt fmt-check audit-unsafe verify-memory ci \
+        desktop-ui-install desktop-ui-build desktop-ui-test server-run desktop-run desktop-dev \
         dev-up dev-down dev-reset dev-status dev-logs dev-psql dev-shell dev-validate
 
 help: ## Show available workspace and isolated local dev targets
@@ -37,6 +38,38 @@ verify-memory: ## Run automated Valgrind memcheck and Linux /proc/self/mem senti
 	bash scripts/verify-memory-scrubbing.sh
 
 ci: fmt-check clippy audit-unsafe build test dev-validate ## Run all local CI checks
+
+# --- Local Application Runners (Server & Desktop Client) ---
+
+desktop-ui-install: ## Install desktop frontend npm dependencies
+	npm --prefix crates/veil-desktop/ui ci
+
+desktop-ui-build: ## Typecheck and bundle desktop frontend into crates/veil-desktop/ui/dist
+	npm --prefix crates/veil-desktop/ui run build
+
+desktop-ui-test: ## Run desktop frontend unit and CSP verification tests
+	npm --prefix crates/veil-desktop/ui test
+
+server-run: ## Run veil-server locally against the isolated Docker PostgreSQL stack
+	set -a && source $(ENV_FILE) && set +a && cargo run -p veil-server
+
+desktop-run: ## Build desktop UI bundle and launch veil-desktop standalone with local dev env
+	@if [ ! -d crates/veil-desktop/ui/node_modules ]; then npm --prefix crates/veil-desktop/ui ci; fi
+	npm --prefix crates/veil-desktop/ui run build
+	set -a && source $(ENV_FILE) && set +a && cargo run -p veil-desktop
+
+desktop-dev: ## Run Vite HMR dev server alongside veil-desktop (--no-default-features)
+	@if [ ! -d crates/veil-desktop/ui/node_modules ]; then npm --prefix crates/veil-desktop/ui ci; fi
+	@set -euo pipefail; \
+	set -a && source $(ENV_FILE) && set +a; \
+	npm --prefix crates/veil-desktop/ui run dev & \
+	VITE_PID=$$!; \
+	trap 'kill $$VITE_PID 2>/dev/null || true' EXIT INT TERM; \
+	for i in $$(seq 1 50); do \
+		if curl -sf http://127.0.0.1:5173 >/dev/null 2>&1; then break; fi; \
+		sleep 0.2; \
+	done; \
+	cargo run -p veil-desktop --no-default-features
 
 # --- Isolated Docker Local Dev Environment (Postgres + Nextcloud) ---
 

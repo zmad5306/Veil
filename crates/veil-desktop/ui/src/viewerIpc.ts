@@ -112,24 +112,58 @@ export function openViewOnlyDescriptor(
 }
 
 /**
- * Fetches decrypted view-only document bytes strictly as raw binary `ArrayBuffer`
- * bytes over Tauri IPC (`tauri::ipc::Response`), returning a scrubbable `Uint8Array`.
+ * Normalizes a raw binary IPC response from `fetch_view_only_payload` into a scrubbable
+ * `Uint8Array`, zeroing any transient array produced by Tauri's `postMessage` fallback
+ * (which delivers `InvokeResponseBody::Raw(Vec<u8>)` as `number[]` under strict
+ * `connect-src 'self'` on macOS WKWebView). Rejects strings (e.g., Base64) and objects.
  */
-export async function fetchViewOnlyPayload(
-  request: ViewOnlyDocumentRequest,
-): Promise<Uint8Array> {
-  const raw = await invoke<ArrayBuffer | Uint8Array>("fetch_view_only_payload", {
-    request,
-  });
+export function normalizeViewOnlyPayloadBytes(raw: unknown): Uint8Array {
   if (raw instanceof Uint8Array) {
     return raw;
   }
   if (raw instanceof ArrayBuffer) {
     return new Uint8Array(raw);
   }
+  if (Array.isArray(raw)) {
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      const byte = raw[i];
+      if (
+        typeof byte !== "number" ||
+        !Number.isInteger(byte) ||
+        byte < 0 ||
+        byte > 255
+      ) {
+        out.fill(0);
+        raw.fill(0);
+        throw new Error(
+          "Security policy violation: malformed byte element in fetch_view_only_payload",
+        );
+      }
+      out[i] = byte;
+    }
+    raw.fill(0);
+    return out;
+  }
   throw new Error(
     "Security policy violation: expected raw binary ArrayBuffer from fetch_view_only_payload",
   );
+}
+
+/**
+ * Fetches decrypted view-only document bytes strictly as raw binary bytes over Tauri IPC
+ * (`tauri::ipc::Response`), returning a scrubbable `Uint8Array`.
+ */
+export async function fetchViewOnlyPayload(
+  request: ViewOnlyDocumentRequest,
+): Promise<Uint8Array> {
+  const raw = await invoke<ArrayBuffer | Uint8Array | number[]>(
+    "fetch_view_only_payload",
+    {
+      request,
+    },
+  );
+  return normalizeViewOnlyPayloadBytes(raw);
 }
 
 /**

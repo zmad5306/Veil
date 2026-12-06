@@ -2074,6 +2074,21 @@ mod tests {
             tree.entries[0].permission_reason,
             PermissionReason::FormatViewOnly
         );
+
+        let tree_json = serde_json::to_value(&tree).unwrap();
+        assert_eq!(
+            tree_json["sync_snapshot"]["blob_states"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            tree_json["sync_snapshot"]["active_conflicts"],
+            serde_json::json!({})
+        );
+        assert_eq!(tree_json["unindexed_blobs"], serde_json::json!([]));
+        assert_eq!(
+            tree_json["entries"][0]["conflict_blobs"],
+            serde_json::json!([])
+        );
     }
 
     #[test]

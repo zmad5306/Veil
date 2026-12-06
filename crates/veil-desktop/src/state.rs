@@ -2922,7 +2922,7 @@ mod tests {
         assert!(pt3.is_purged());
         assert!(meta3.is_purged());
         assert!(sess_secret.is_purged());
-        assert!(doc2 != doc1);
+        assert_ne!(doc2, doc1);
     }
 
     #[tokio::test]

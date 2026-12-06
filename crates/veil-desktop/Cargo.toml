@@ -16,6 +16,14 @@ crate-type = ["lib"]
 name = "veil-desktop"
 path = "src/main.rs"
 
+[features]
+# Embed the bundled Vite frontend (`ui/dist`) via Tauri's custom protocol by default so
+# `cargo run -p veil-desktop` and release builds render standalone without requiring an
+# external Vite dev server on `http://127.0.0.1:5173`.
+# Pass `--no-default-features` (or run `make desktop-dev`) for live Vite HMR development.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 veil-cli.workspace = true
 veil-core.workspace = true

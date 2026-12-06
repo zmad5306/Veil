@@ -1,5 +1,7 @@
 //! Authentication subcommand handlers (`register`, `login`, `logout`, `whoami`).
 
+use std::fs;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
@@ -7,7 +9,8 @@ use uuid::Uuid;
 use crate::client::{AccountSummaryDto, DeviceKeyDto};
 use crate::commands::CommandContext;
 use crate::error::CliError;
-use crate::session::{LocalSession, SESSION_SCHEMA_VERSION};
+use crate::keystore::EncryptedDeviceKeystore;
+use crate::session::{LocalSession, SESSION_SCHEMA_VERSION, SessionStore};
 use crate::{LoginArgs, RegisterArgs};
 
 /// Non-secret summary emitted after successful `veil login`.
@@ -145,14 +148,16 @@ pub async fn login(
     let issued = login_res?;
 
     // Preserve any existing local active device ID if re-logging into the same account
-    // on the same Orchestration Server.
+    // on the same Orchestration Server, or fall back to a unique matching local device
+    // keystore under `<config_dir>/devices/*.keystore.json` (e.g., after `veil logout`).
     let prior_device_id = ctx
         .store
         .load_optional()
         .ok()
         .flatten()
         .filter(|prev| prev.user_id == issued.user_id && prev.server_url == ctx.api.base_url())
-        .and_then(|prev| prev.active_device_id);
+        .and_then(|prev| prev.active_device_id)
+        .or_else(|| discover_unique_local_device_id(&ctx.store, &issued.user_id));
 
     let mut session = LocalSession {
         version: SESSION_SCHEMA_VERSION,
@@ -202,6 +207,31 @@ pub async fn login(
 
     render_login_output(ctx, &output)?;
     Ok(output)
+}
+
+/// Scans `<config_dir>/devices/*.keystore.json` for a unique non-secret `device_id`
+/// matching `user_id` so `veil logout` followed by `veil login` seamlessly restores
+/// the user's active enrolled device without requiring `--device-id` on every command.
+fn discover_unique_local_device_id(store: &SessionStore, user_id: &str) -> Option<String> {
+    let entries = fs::read_dir(store.devices_dir()).ok()?;
+    let mut matched = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".keystore.json"))
+            && let Ok(ks) = EncryptedDeviceKeystore::load(&path)
+            && ks.user_id == user_id
+        {
+            matched.push(ks.device_id);
+        }
+    }
+    if matched.len() == 1 {
+        matched.into_iter().next()
+    } else {
+        None
+    }
 }
 
 async fn verify_login_totp(
@@ -382,4 +412,54 @@ pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliErr
     }
 
     Ok(output)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use tempfile::tempdir;
+    use veil_core::{DeviceId, UserId};
+    use veil_crypto::{KdfParams, PurgeRegistry};
+
+    use super::*;
+    use crate::secret::SecretText;
+
+    #[test]
+    fn discover_unique_local_device_id_restores_single_enrolled_keystore_only() {
+        let tmp = tempdir().unwrap();
+        let store = SessionStore::new(tmp.path().to_path_buf());
+        let registry = PurgeRegistry::new();
+        let alice_uid = UserId::new("usr_alice").unwrap();
+        let fast_kdf = KdfParams::new(8 * 1024, 1, 1).unwrap();
+        assert_eq!(discover_unique_local_device_id(&store, "usr_alice"), None);
+
+        let dev1 = DeviceId::new("alice-macbook").unwrap();
+        let ks1 = EncryptedDeviceKeystore::generate_and_seal(
+            &alice_uid,
+            &dev1,
+            &SecretText::new("pass-1"),
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+        ks1.save(&store.device_keystore_path(&dev1)).unwrap();
+        assert_eq!(
+            discover_unique_local_device_id(&store, "usr_alice").as_deref(),
+            Some("alice-macbook")
+        );
+        assert_eq!(discover_unique_local_device_id(&store, "usr_bob"), None);
+
+        // With two keystores for the same user, discovery stays ambiguous (None).
+        let dev2 = DeviceId::new("alice-linux").unwrap();
+        let ks2 = EncryptedDeviceKeystore::generate_and_seal(
+            &alice_uid,
+            &dev2,
+            &SecretText::new("pass-2"),
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+        ks2.save(&store.device_keystore_path(&dev2)).unwrap();
+        assert_eq!(discover_unique_local_device_id(&store, "usr_alice"), None);
+    }
 }
