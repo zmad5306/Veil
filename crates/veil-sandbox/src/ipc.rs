@@ -999,8 +999,8 @@ mod windows_pipe {
         NonBlocking(OwnedHandle),
     }
 
-    /// Deadline-bounded Win32 pipe transport using overlapped `WriteFile` + `WaitForSingleObject`
-    /// + `CancelIoEx` (or `PIPE_NOWAIT` for externally supplied `ChildStdin` handles) and
+    /// Deadline-bounded Win32 pipe transport using overlapped `WriteFile`, `WaitForSingleObject`,
+    /// and `CancelIoEx` (or `PIPE_NOWAIT` for externally supplied `ChildStdin` handles) with
     /// `PeekNamedPipe`-bounded reads so neither reads nor writes can deadlock on hung peers.
     pub(super) struct WindowsPipeTransport {
         writer: Option<WindowsWriter>,

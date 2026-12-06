@@ -719,25 +719,21 @@ mod win32_appcontainer {
             for _attempt in 0..MAX_PROFILE_CREATE_ATTEMPTS {
                 let profile_name = generate_appcontainer_profile_name(label)?;
                 let profile_name_wide = encode_wide_nul(&profile_name);
-                match os_create_appcontainer_profile(
+                if let Some(sid) = os_create_appcontainer_profile(
                     &profile_name_wide,
                     &display_wide,
                     &desc_wide,
                     &profile_name,
                 )? {
-                    Some(sid) => {
-                        return Ok(Self {
-                            profile_name,
-                            profile_name_wide,
-                            sid: Some(sid),
-                            deleted: false,
-                        });
-                    }
-                    None => {
-                        // Profile name collided (`HRESULT_ALREADY_EXISTS`); retry with a
-                        // fresh CSPRNG profile name rather than reusing an existing SID.
-                    }
+                    return Ok(Self {
+                        profile_name,
+                        profile_name_wide,
+                        sid: Some(sid),
+                        deleted: false,
+                    });
                 }
+                // Profile name collided (`HRESULT_ALREADY_EXISTS`); retry with a
+                // fresh CSPRNG profile name rather than reusing an existing SID.
             }
 
             Err(SandboxError::SpawnFailed(format!(
@@ -1506,12 +1502,12 @@ mod win32_appcontainer {
         let mut large = vec![0u16; len_usize.saturating_add(1)];
         let large_cap = u32::try_from(large.len()).unwrap_or(u32::MAX);
         // SAFETY: `large` is a writable UTF-16 buffer of `large_cap` code units.
-        let len2 = unsafe { GetSystemWindowsDirectoryW(large.as_mut_ptr(), large_cap) };
-        let Ok(len2_usize) = usize::try_from(len2) else {
+        let retry_len = unsafe { GetSystemWindowsDirectoryW(large.as_mut_ptr(), large_cap) };
+        let Ok(retry_count) = usize::try_from(retry_len) else {
             return r"C:\Windows".to_owned();
         };
-        if len2_usize > 0 && len2_usize < large.len() {
-            let resolved = String::from_utf16_lossy(&large[..len2_usize]);
+        if retry_count > 0 && retry_count < large.len() {
+            let resolved = String::from_utf16_lossy(&large[..retry_count]);
             if !resolved.trim().is_empty() {
                 return resolved;
             }

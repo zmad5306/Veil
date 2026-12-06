@@ -45,7 +45,7 @@ dev-up: ## Start isolated Postgres + Nextcloud in Docker and create local sync s
 	$(COMPOSE) up -d postgres nextcloud
 	@echo ""
 	@echo "Isolated local dev services starting:"
-	@echo "  PostgreSQL: 127.0.0.1:54329 (DBs: veil, veil_test, nextcloud)"
+	@echo "  PostgreSQL: 127.0.0.1:15432 (DBs: veil, veil_test, nextcloud)"
 	@echo "  Nextcloud:  http://127.0.0.1:8088 (WebDAV: /remote.php/dav/files/veil_dev/Veil)"
 	@echo "  Sync dir:   .dev-data/nextcloud-sync"
 	@echo "Run 'make dev-status' to check health or 'make dev-logs' to follow startup."

@@ -113,12 +113,12 @@ mod win32_wsb_probe {
         let mut large = vec![0u16; len_usize.saturating_add(1)];
         let large_cap = u32::try_from(large.len()).unwrap_or(u32::MAX);
         // SAFETY: `large` is a writable UTF-16 buffer of `large_cap` code units.
-        let len2 = unsafe { GetSystemDirectoryW(large.as_mut_ptr(), large_cap) };
-        let len2_usize = usize::try_from(len2).ok()?;
-        if len2_usize == 0 || len2_usize >= large.len() {
+        let retry_len = unsafe { GetSystemDirectoryW(large.as_mut_ptr(), large_cap) };
+        let retry_count = usize::try_from(retry_len).ok()?;
+        if retry_count == 0 || retry_count >= large.len() {
             return None;
         }
-        let resolved = String::from_utf16_lossy(&large[..len2_usize]);
+        let resolved = String::from_utf16_lossy(&large[..retry_count]);
         (!resolved.trim().is_empty()).then(|| PathBuf::from(resolved))
     }
 }
@@ -1246,7 +1246,7 @@ mod os_wsb_launcher_impl {
     }
 
     pub(super) fn launch_os_wsb(
-        request: WsbLaunchRequest,
+        request: &WsbLaunchRequest,
     ) -> Result<WsbLaunchedInstance, SandboxError> {
         let MemoryPipePair {
             parent: parent_channel,
@@ -1285,7 +1285,7 @@ impl WsbLauncher for OsWsbLauncher {
     fn launch(&self, request: WsbLaunchRequest) -> Result<WsbLaunchedInstance, SandboxError> {
         #[cfg(target_os = "windows")]
         {
-            os_wsb_launcher_impl::launch_os_wsb(request)
+            os_wsb_launcher_impl::launch_os_wsb(&request)
         }
 
         #[cfg(not(target_os = "windows"))]

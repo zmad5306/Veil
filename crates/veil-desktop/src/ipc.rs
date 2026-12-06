@@ -282,7 +282,7 @@ pub struct WorkspaceEntryDto {
     /// Normalized sync/conflict posture (`synced`, `conflict`, or `missing_on_storage`).
     pub sync_status: String,
     /// Opaque conflict sibling blob IDs observed on disk, if any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub conflict_blobs: Vec<String>,
 }
 
@@ -302,7 +302,7 @@ pub struct WorkspaceEntriesDto {
     /// Decrypted virtual document entries correlated with VFS-safe blind storage metadata.
     pub entries: Vec<WorkspaceEntryDto>,
     /// Opaque blobs on storage not indexed in the workspace manifest.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub unindexed_blobs: Vec<String>,
 }
 

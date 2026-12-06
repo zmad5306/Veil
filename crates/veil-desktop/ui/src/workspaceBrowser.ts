@@ -512,7 +512,9 @@ export class WorkspaceBrowserController {
 
   private populateConflictHost(host: HTMLElement): void {
     host.replaceChildren();
-    const conflictEntries = Object.entries(this.syncSnapshot.active_conflicts);
+    const conflictEntries = Object.entries(
+      this.syncSnapshot.active_conflicts ?? {},
+    );
     if (conflictEntries.length > 0) {
       host.appendChild(this.renderConflictBanner(conflictEntries));
     }
@@ -834,15 +836,17 @@ export class WorkspaceBrowserController {
 
   private isFileInConflict(file: WorkspaceFileNodeDto): boolean {
     const liveStatus = this.effectiveBlobSyncStatus(file);
+    const activeConflicts = this.syncSnapshot.active_conflicts ?? {};
+    const conflictBlobs = file.conflict_blobs ?? [];
     if (liveStatus === "conflict") {
       return true;
     }
     if (liveStatus === "synced") {
-      return Boolean(this.syncSnapshot.active_conflicts[file.opaque_blob_id]);
+      return Boolean(activeConflicts[file.opaque_blob_id]);
     }
     return (
-      file.conflict_blobs.length > 0 ||
-      Boolean(this.syncSnapshot.active_conflicts[file.opaque_blob_id])
+      conflictBlobs.length > 0 ||
+      Boolean(activeConflicts[file.opaque_blob_id])
     );
   }
 
@@ -883,7 +887,7 @@ export class WorkspaceBrowserController {
   }
 
   private effectiveBlobSyncStatus(file: WorkspaceFileNodeDto): string {
-    const live = this.syncSnapshot.blob_states[file.opaque_blob_id];
+    const live = (this.syncSnapshot.blob_states ?? {})[file.opaque_blob_id];
     if (live) {
       return live;
     }
@@ -981,8 +985,9 @@ export class WorkspaceBrowserController {
       formatBytes(node.size_bytes),
       node.hydration,
     ];
-    if (node.conflict_blobs.length > 0) {
-      metaParts.push(`conflicts: ${node.conflict_blobs.join(", ")}`);
+    const conflictBlobs = node.conflict_blobs ?? [];
+    if (conflictBlobs.length > 0) {
+      metaParts.push(`conflicts: ${conflictBlobs.join(", ")}`);
     }
     main.appendChild(el("span", "wb-file-meta mono", metaParts.join(" · ")));
     row.appendChild(main);
@@ -1108,11 +1113,19 @@ export class WorkspaceBrowserController {
         }
         // Synchronize sync strip with Rust because `browse_workspace_tree` stops any
         // active watcher on entry (including failed same-workspace reloads).
-        this.syncSnapshot = await getWorkspaceSyncState().catch(() => ({
-          ...this.syncSnapshot,
-          watching: false,
-          state: "idle" as const,
-        }));
+        this.syncSnapshot = await getWorkspaceSyncState()
+          .then((snap) => ({
+            ...snap,
+            blob_states: snap.blob_states ?? {},
+            active_conflicts: snap.active_conflicts ?? {},
+          }))
+          .catch(() => ({
+            ...this.syncSnapshot,
+            watching: false,
+            state: "idle" as const,
+            blob_states: this.syncSnapshot.blob_states ?? {},
+            active_conflicts: this.syncSnapshot.active_conflicts ?? {},
+          }));
         this.updateSyncStripDom();
         this.updateConflictBannerDom();
         throw err;
@@ -1129,7 +1142,11 @@ export class WorkspaceBrowserController {
       }
 
       this.tree = tree;
-      this.syncSnapshot = tree.sync_snapshot;
+      this.syncSnapshot = {
+        ...tree.sync_snapshot,
+        blob_states: tree.sync_snapshot.blob_states ?? {},
+        active_conflicts: tree.sync_snapshot.active_conflicts ?? {},
+      };
       this.expandedFolders.clear();
       collectFolderPaths(tree.nodes, this.expandedFolders);
 
@@ -1162,10 +1179,10 @@ export class WorkspaceBrowserController {
     }
 
     const nextBlobStates: Record<string, SyncStatusKind> = {
-      ...this.syncSnapshot.blob_states,
+      ...(this.syncSnapshot.blob_states ?? {}),
     };
     const nextConflicts: Record<string, ConflictDetailDto> = {
-      ...this.syncSnapshot.active_conflicts,
+      ...(this.syncSnapshot.active_conflicts ?? {}),
     };
 
     if (event.blob_id) {

@@ -285,10 +285,10 @@ pub struct WorkspaceSyncSnapshotDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event_timestamp_ms: Option<u64>,
     /// Most recent normalized sync state per opaque blob identifier.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     pub blob_states: BTreeMap<String, SyncStatusKind>,
     /// Active opaque conflict details keyed by affected opaque blob identifier.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     pub active_conflicts: BTreeMap<String, ConflictDetailDto>,
 }
 
@@ -392,7 +392,7 @@ pub struct WorkspaceBrowserEntryDto {
     /// Normalized sync posture (`synced`, `syncing`, `conflict`, `offline`, `missing_on_storage`).
     pub sync_status: String,
     /// Opaque conflict sibling blob IDs observed on storage, if any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub conflict_blobs: Vec<String>,
 }
 
@@ -437,7 +437,7 @@ pub enum WorkspaceTreeNodeDto {
         /// Normalized per-file sync status.
         sync_status: String,
         /// Opaque conflict sibling blob IDs, if any.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default)]
         conflict_blobs: Vec<String>,
     },
 }
@@ -471,7 +471,7 @@ pub struct WorkspaceTreeDto {
     /// Flat deterministically sorted list of enriched entries.
     pub entries: Vec<WorkspaceBrowserEntryDto>,
     /// Opaque blobs on blind storage not indexed in the workspace manifest.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub unindexed_blobs: Vec<String>,
     /// Initial live sync watcher snapshot for this workspace.
     pub sync_snapshot: WorkspaceSyncSnapshotDto,
@@ -2073,6 +2073,54 @@ mod tests {
         assert_eq!(
             tree.entries[0].permission_reason,
             PermissionReason::FormatViewOnly
+        );
+    }
+
+    #[test]
+    fn empty_workspace_browser_collections_serialize_explicit_json_containers() {
+        let listing = WorkspaceEntriesDto {
+            workspace_id: "ws_11111111-1111-4111-8111-111111111111".to_owned(),
+            display_name: "Healthy Vault".to_owned(),
+            manifest_revision: 1,
+            manifest_blob_id: "blob_manifest_healthy".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: vec![WorkspaceEntryDto {
+                virtual_path: "/Docs/Notes.txt".to_owned(),
+                resource_id: Some("res_notes".to_owned()),
+                opaque_blob_id: "blob_notes".to_owned(),
+                size_bytes: 128,
+                hydration: "hydrated".to_owned(),
+                sync_status: "synced".to_owned(),
+                conflict_blobs: Vec::new(),
+            }],
+            unindexed_blobs: Vec::new(),
+        };
+
+        let listing_json = serde_json::to_value(&listing).unwrap();
+        assert_eq!(listing_json["unindexed_blobs"], serde_json::json!([]));
+        assert_eq!(
+            listing_json["entries"][0]["conflict_blobs"],
+            serde_json::json!([])
+        );
+
+        let tree = build_workspace_tree(&listing, WorkspaceSyncSnapshotDto::default(), 0);
+        let tree_json = serde_json::to_value(&tree).unwrap();
+        assert_eq!(
+            tree_json["sync_snapshot"]["blob_states"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            tree_json["sync_snapshot"]["active_conflicts"],
+            serde_json::json!({})
+        );
+        assert_eq!(tree_json["unindexed_blobs"], serde_json::json!([]));
+        assert_eq!(
+            tree_json["entries"][0]["conflict_blobs"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            tree_json["nodes"][0]["children"][0]["conflict_blobs"],
+            serde_json::json!([])
         );
     }
 }
