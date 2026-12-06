@@ -3694,6 +3694,180 @@ impl DesktopAppState {
         Ok(())
     }
 
+    /// Snapshots an active non-expired authenticated session along with its
+    /// `workspace_switch_epoch` and `display_protection_purge_epoch` in canonical
+    /// lock order (`session` -> `active_documents`), enforcing display-capture
+    /// protection, sandbox posture, optional `expected_session_id`, and strict
+    /// access-token expiry (`now < access_expires_at`, atomically purging on expiry).
+    pub(crate) fn clone_non_expired_authenticated_session(
+        &self,
+        expected_session_id: Option<Uuid>,
+        op_registry: &PurgeRegistry,
+    ) -> Result<(SharedSecretHandle<LocalSession>, Uuid, u64, u64), DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+        self.ensure_sandbox_allowed()?;
+
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
+                "no active desktop session; log in first".to_owned(),
+            )),
+            SessionSlot::PendingTotp { .. } => Err(DesktopError::TotpRequired(
+                "complete TOTP verification before mutating workspace pages".to_owned(),
+            )),
+            SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
+                "desktop session is locked; re-authenticate to continue".to_owned(),
+            )),
+            SessionSlot::Authenticated {
+                handle,
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if let Some(expected) = expected_session_id
+                    && *session_id != expected
+                {
+                    return Err(DesktopError::SessionLocked(
+                        "active desktop session changed; workspace mutation denied".to_owned(),
+                    ));
+                }
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+                let docs = lock_unpoisoned(&self.active_documents);
+                let initial_switch_epoch = docs.workspace_switch_epoch;
+                let initial_display_purge_epoch = docs.display_protection_purge_epoch;
+                drop(docs);
+                let copy = handle.with_lock(|v| v.clone());
+                Ok((
+                    op_registry.register_secret(copy),
+                    *session_id,
+                    initial_switch_epoch,
+                    initial_display_purge_epoch,
+                ))
+            }
+        }
+    }
+
+    /// Re-verifies workspace mutation continuity across `.await` boundaries in canonical
+    /// lock order (`session` -> `active_documents`), checking display-capture protection,
+    /// `failure_epoch`, `display_protection_purge_epoch`, `workspace_switch_epoch`,
+    /// `expected_session_id`, and strict access-token expiry (`now < access_expires_at`).
+    pub(crate) fn verify_workspace_mutation_continuity(
+        &self,
+        expected_session_id: Uuid,
+        initial_switch_epoch: u64,
+        initial_display_purge_epoch: u64,
+        initial_display_guard: Option<&(Arc<DisplayProtectionManager>, u64)>,
+    ) -> Result<(), DesktopError> {
+        self.ensure_display_capture_protection_for_document_access()?;
+        if let Some((mgr, initial_failure_epoch)) = initial_display_guard {
+            mgr.ensure_sensitive_document_access_allowed()?;
+            if mgr.failure_epoch() != *initial_failure_epoch {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "display capture protection tripped during workspace mutation; failing closed"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "desktop session ended during workspace mutation".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "TOTP verification required; workspace mutation aborted".to_owned(),
+                ));
+            }
+            SessionSlot::Locked { .. } => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked during workspace mutation".to_owned(),
+                ));
+            }
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } => {
+                if *session_id != expected_session_id {
+                    return Err(DesktopError::SessionLocked(
+                        "active desktop session changed during workspace mutation".to_owned(),
+                    ));
+                }
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session expired during workspace mutation".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let docs_state = lock_unpoisoned(&self.active_documents);
+        if docs_state.workspace_switch_epoch != initial_switch_epoch {
+            return Err(DesktopError::SessionLocked(
+                "workspace switched or purged during workspace mutation".to_owned(),
+            ));
+        }
+        if docs_state.display_protection_purge_epoch != initial_display_purge_epoch {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "display protection purge occurred during workspace mutation".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Closes and purges any open decrypted Rust document sessions matching
+    /// `(workspace_id, resource_id)` and fires all registered per-document close hooks
+    /// strictly after releasing `active_documents`.
+    pub(crate) fn close_document_sessions_for_resource(
+        &self,
+        workspace_id: &str,
+        resource_id: &str,
+    ) -> usize {
+        let matching_docs: Vec<(Uuid, ActiveDocumentSession)> = {
+            let mut docs_state = lock_unpoisoned(&self.active_documents);
+            let matching_ids: Vec<Uuid> = docs_state
+                .docs
+                .iter()
+                .filter(|(_, doc)| {
+                    doc.summary.workspace_id == workspace_id
+                        && doc.summary.resource_id == resource_id
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let mut removed = Vec::with_capacity(matching_ids.len());
+            for doc_id in matching_ids {
+                if let Some(doc) = docs_state.docs.remove(&doc_id) {
+                    removed.push((doc_id, doc));
+                }
+            }
+            removed
+        };
+
+        let closed_count = matching_docs.len();
+        for (doc_id, doc_session) in matching_docs {
+            let _ = doc_session.purge_and_close();
+            drop(doc_session);
+            let _ = self.notify_document_closed(doc_id);
+        }
+        closed_count
+    }
+
     /// Atomically installs updated metadata, swap-pinned plaintext, `opaque_blob_id`,
     /// `key_version`, and `blob_version` into an active [`ActiveDocumentSession`] after
     /// storage commit while purging the superseded handles.

@@ -343,6 +343,8 @@ impl EditorRuntimeConfig {
 pub enum EditableDocumentFormat {
     /// Plain UTF-8 text document (`.txt`).
     Txt,
+    /// Collectives-compatible UTF-8 Markdown document (`.md`, `.markdown`).
+    Markdown,
     /// OOXML `WordprocessingML` document (`.docx`).
     Docx,
     /// OOXML `SpreadsheetML` workbook (`.xlsx`).
@@ -357,6 +359,7 @@ impl EditableDocumentFormat {
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Txt => "txt",
+            Self::Markdown => "md",
             Self::Docx => "docx",
             Self::Xlsx => "xlsx",
             Self::Pptx => "pptx",
@@ -368,6 +371,7 @@ impl EditableDocumentFormat {
     pub const fn canonical_mime(self) -> &'static str {
         match self {
             Self::Txt => "text/plain",
+            Self::Markdown => "text/markdown",
             Self::Docx => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             Self::Xlsx => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             Self::Pptx => {
@@ -402,19 +406,20 @@ impl EditableDocumentFormat {
         }
 
         let format = match ext.as_str() {
-            "txt" | "md" | "csv" | "json" => Self::Txt,
+            "txt" | "csv" | "json" => Self::Txt,
+            "md" | "markdown" => Self::Markdown,
             "docx" => Self::Docx,
             "xlsx" => Self::Xlsx,
             "pptx" => Self::Pptx,
             "" => {
                 return Err(DesktopError::InvalidInput(
-                    "document filename has no recognized editable extension (.txt, .md, .csv, .json, .docx, .xlsx, .pptx)"
+                    "document filename has no recognized editable extension (.txt, .md, .markdown, .csv, .json, .docx, .xlsx, .pptx)"
                         .to_owned(),
                 ));
             }
             other => {
                 return Err(DesktopError::InvalidInput(format!(
-                    "unsupported editable document extension `.{other}`; supported formats are .txt, .md, .csv, .json, .docx, .xlsx, .pptx"
+                    "unsupported editable document extension `.{other}`; supported formats are .txt, .md, .markdown, .csv, .json, .docx, .xlsx, .pptx"
                 )));
             }
         };
@@ -466,11 +471,13 @@ fn is_compatible_mime(ext: &str, format: EditableDocumentFormat, mime: &str) -> 
     }
     match format {
         EditableDocumentFormat::Txt => match ext {
-            "md" => matches!(mime, "text/markdown" | "text/plain"),
             "csv" => matches!(mime, "text/csv" | "text/plain"),
             "json" => matches!(mime, "application/json" | "text/plain"),
             _ => mime == "text/plain",
         },
+        EditableDocumentFormat::Markdown => {
+            matches!(mime, "text/markdown" | "text/x-markdown" | "text/plain")
+        }
         EditableDocumentFormat::Docx => {
             mime == EditableDocumentFormat::Docx.canonical_mime() || mime == "application/zip"
         }
@@ -689,6 +696,11 @@ pub enum EditableDocumentContent {
         /// Document UTF-8 text body.
         text: String,
     },
+    /// Collectives-compatible UTF-8 Markdown content.
+    Markdown {
+        /// Raw UTF-8 Markdown source body.
+        text: String,
+    },
     /// `WordprocessingML` structured paragraphs.
     Docx(DocxDocument),
     /// `SpreadsheetML` structured worksheets and cells.
@@ -703,6 +715,7 @@ impl EditableDocumentContent {
     pub const fn format(&self) -> EditableDocumentFormat {
         match self {
             Self::Txt { .. } => EditableDocumentFormat::Txt,
+            Self::Markdown { .. } => EditableDocumentFormat::Markdown,
             Self::Docx(_) => EditableDocumentFormat::Docx,
             Self::Xlsx(_) => EditableDocumentFormat::Xlsx,
             Self::Pptx(_) => EditableDocumentFormat::Pptx,
@@ -718,7 +731,7 @@ impl EditableDocumentContent {
 impl Zeroize for EditableDocumentContent {
     fn zeroize(&mut self) {
         match self {
-            Self::Txt { text } => text.zeroize(),
+            Self::Txt { text } | Self::Markdown { text } => text.zeroize(),
             Self::Docx(doc) => doc.zeroize(),
             Self::Xlsx(wb) => wb.zeroize(),
             Self::Pptx(deck) => deck.zeroize(),
@@ -737,6 +750,11 @@ impl fmt::Debug for EditableDocumentContent {
         match self {
             Self::Txt { text } => f
                 .debug_struct("EditableDocumentContent::Txt")
+                .field("bytes", &text.len())
+                .field("text", &"[REDACTED]")
+                .finish(),
+            Self::Markdown { text } => f
+                .debug_struct("EditableDocumentContent::Markdown")
                 .field("bytes", &text.len())
                 .field("text", &"[REDACTED]")
                 .finish(),
@@ -3305,11 +3323,30 @@ impl EditorRuntimeManager {
         state: &DesktopAppState,
         document_session_id: Uuid,
     ) -> Result<EditorBufferDto, DesktopError> {
+        self.get_buffer_for_session(state, document_session_id, None)
+    }
+
+    /// Returns the current structured editor buffer for `document_session_id` after
+    /// atomically verifying `expected_session_id` against the buffer's `owner_session_id`,
+    /// authenticated session continuity, and mandatory `#44` watermark state.
+    pub fn get_buffer_for_session(
+        &self,
+        state: &DesktopAppState,
+        document_session_id: Uuid,
+        expected_session_id: Option<Uuid>,
+    ) -> Result<EditorBufferDto, DesktopError> {
         let owner_session_id = {
             let guard = lock_unpoisoned(&self.inner);
             let Some(session) = guard.sessions.get(&document_session_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(document_session_id));
             };
+            if let Some(expected_sid) = expected_session_id
+                && session.owner_session_id != expected_sid
+            {
+                return Err(DesktopError::SessionLocked(
+                    "active desktop session changed; editor buffer access denied".to_owned(),
+                ));
+            }
             session.owner_session_id
         };
 
@@ -3329,7 +3366,10 @@ impl EditorRuntimeManager {
         let Some(session) = guard.sessions.get(&document_session_id) else {
             return Err(DesktopError::DocumentSessionNotFound(document_session_id));
         };
-        if session.owner_session_id != owner_session_id {
+        if session.owner_session_id != owner_session_id
+            || expected_session_id
+                .is_some_and(|expected_sid| session.owner_session_id != expected_sid)
+        {
             return Err(DesktopError::SessionLocked(
                 "editor session ownership changed".to_owned(),
             ));
@@ -3379,7 +3419,10 @@ impl EditorRuntimeManager {
             let Some(session) = guard.sessions.get(&doc_id) else {
                 return Err(DesktopError::DocumentSessionNotFound(doc_id));
             };
-            let orig_bytes = if session.format == EditableDocumentFormat::Txt {
+            let orig_bytes = if matches!(
+                session.format,
+                EditableDocumentFormat::Txt | EditableDocumentFormat::Markdown
+            ) {
                 None
             } else {
                 let raw = session.plaintext_handle.with_lock(|buf| {
@@ -3921,6 +3964,19 @@ fn apply_edit_operation(
             }
             _ => Err(mismatched_format_error(EditableDocumentFormat::Txt)),
         },
+        EditableDocumentContent::Markdown { text } => match &mut op {
+            EditorEditOperation::ReplaceText { text: next } => {
+                if next.as_bytes().contains(&0) {
+                    return Err(DesktopError::InvalidInput(
+                        "markdown document cannot contain NUL bytes".to_owned(),
+                    ));
+                }
+                text.zeroize();
+                *text = std::mem::take(next);
+                Ok(())
+            }
+            _ => Err(mismatched_format_error(EditableDocumentFormat::Markdown)),
+        },
         EditableDocumentContent::Docx(doc) => apply_docx_edit(doc, &mut op),
         EditableDocumentContent::Xlsx(wb) => apply_xlsx_edit(wb, &mut op),
         EditableDocumentContent::Pptx(deck) => apply_pptx_edit(deck, &mut op),
@@ -4295,7 +4351,22 @@ mod tests {
             (
                 "/Docs/README.md",
                 "text/markdown",
-                EditableDocumentFormat::Txt,
+                EditableDocumentFormat::Markdown,
+            ),
+            (
+                "/Docs/Guide.markdown",
+                "text/markdown",
+                EditableDocumentFormat::Markdown,
+            ),
+            (
+                "/Docs/Legacy.md",
+                "text/x-markdown",
+                EditableDocumentFormat::Markdown,
+            ),
+            (
+                "/Docs/PlainHint.markdown",
+                "text/plain",
+                EditableDocumentFormat::Markdown,
             ),
             ("/Data/ledger.csv", "text/csv", EditableDocumentFormat::Txt),
             (
@@ -4346,6 +4417,14 @@ mod tests {
             Err(DesktopError::CapabilityDenied(_))
         ));
         assert!(matches!(
+            EditableDocumentFormat::detect("README.md", "text/html"),
+            Err(DesktopError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            EditableDocumentFormat::detect("Guide.markdown", "image/png"),
+            Err(DesktopError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
             EditableDocumentFormat::detect("ledger.csv", "application/json"),
             Err(DesktopError::InvalidInput(_))
         ));
@@ -4355,16 +4434,21 @@ mod tests {
         // MUST fail closed in both classify_virtual_file and EditableDocumentFormat::detect.
         for bad_path in [
             "/.md",
+            "/.markdown",
             "/.txt",
             "/.json",
             "/.csv",
             "/.docx",
             "/..txt",
+            "/..markdown",
             "/folder/.md",
+            "/folder/.markdown",
             "/Docs/\0notes.txt",
+            "/Docs/\0notes.md",
             "/Board/Report.pdf\0.docx",
             "/Docs/ .txt",
             "/Docs/. .md",
+            "/Docs/. .markdown",
             "/Docs/\tnotes.txt",
             "\tnotes.txt",
             "notes.txt\n",

@@ -98,6 +98,11 @@ export interface DesktopWatermarkCoordinatorDeps {
   lockEditorViewportFailClosed: (docId: string, reason: string) => void;
   getDisplayedViewerDocId: () => string | null;
   purgeViewerLocalOnly: (reason: string) => Promise<unknown> | unknown;
+  getDisplayedWikiDocId?: () => string | null;
+  purgeWikiLocalOnly?: (reason: string) => Promise<unknown> | unknown;
+  syncWikiWatermarkSpec?: (docId: string, spec: WatermarkSpecDto) => void;
+  syncWikiWatermarkError?: (docId: string, errorMessage: string) => void;
+  lockWikiViewportFailClosed?: (docId: string, reason: string) => void;
   onStateChanged: () => void;
   onRuntimeFailClosed?: (docId: string, wasAlreadyLocked: boolean) => void;
 }
@@ -235,8 +240,12 @@ export class DesktopWatermarkCoordinator {
             this.recordRuntimeFailClosed(docId, validation.reason);
           } else {
             this.deps.syncEditorWatermarkError(docId, validation.reason);
+            this.deps.syncWikiWatermarkError?.(docId, validation.reason);
             if (this.deps.getDisplayedViewerDocId() === docId) {
               void this.deps.purgeViewerLocalOnly("watermark_verification_failed");
+            }
+            if (this.deps.getDisplayedWikiDocId?.() === docId) {
+              void this.deps.purgeWikiLocalOnly?.("watermark_verification_failed");
             }
           }
           return null;
@@ -244,6 +253,7 @@ export class DesktopWatermarkCoordinator {
         this.specs.set(docId, spec);
         this.errors.delete(docId);
         this.deps.syncEditorWatermarkSpec(docId, spec);
+        this.deps.syncWikiWatermarkSpec?.(docId, spec);
         return spec;
       } catch (err) {
         if (
@@ -259,8 +269,12 @@ export class DesktopWatermarkCoordinator {
         this.specs.delete(docId);
         this.errors.set(docId, formattedErr);
         this.deps.syncEditorWatermarkError(docId, formattedErr);
+        this.deps.syncWikiWatermarkError?.(docId, formattedErr);
         if (this.deps.getDisplayedViewerDocId() === docId) {
           void this.deps.purgeViewerLocalOnly("watermark_verification_failed");
+        }
+        if (this.deps.getDisplayedWikiDocId?.() === docId) {
+          void this.deps.purgeWikiLocalOnly?.("watermark_verification_failed");
         }
         return null;
       } finally {
@@ -347,8 +361,12 @@ export class DesktopWatermarkCoordinator {
       this.tamperLockedReasons.set(docId, reason);
     }
     this.deps.lockEditorViewportFailClosed(docId, reason);
+    this.deps.lockWikiViewportFailClosed?.(docId, reason);
     if (this.deps.getDisplayedViewerDocId() === docId) {
       void this.deps.purgeViewerLocalOnly("watermark_fail_closed");
+    }
+    if (this.deps.getDisplayedWikiDocId?.() === docId) {
+      void this.deps.purgeWikiLocalOnly?.("watermark_fail_closed");
     }
     if (this.deps.reportWatermarkFailClosed) {
       void this.deps
@@ -368,6 +386,7 @@ export interface DisplayProtectionUiDeps {
   destroyAllWatermarks: (clearMetadata: boolean) => void;
   wipeEditorViewport: (reason: string) => void;
   purgeViewerLocalOnly: (reason: string) => Promise<unknown> | unknown;
+  purgeWikiLocalOnly?: (reason: string) => Promise<unknown> | unknown;
   clearOpenDocumentSessions: () => void;
   setErrorBanner: (message: string) => void;
   setNoticeBanner: (message: string) => void;
@@ -386,11 +405,12 @@ export function applyDisplayProtectionPolicySnapshot(
   deps.setDisplayProtection(snapshot);
   if (!snapshot.sensitive_documents_allowed) {
     // Medium #4: Unconditionally scrub all decrypted UI state (workspace tree,
-    // viewer canvases, editor buffers, watermarks, open doc list) even when 0 docs are open.
+    // viewer canvases, editor buffers, wiki panes, watermarks, open doc list) even when 0 docs are open.
     deps.purgeWorkspaceBrowser(false);
     deps.destroyAllWatermarks(true);
     deps.wipeEditorViewport("display_protection_failed");
     void deps.purgeViewerLocalOnly("display_protection_failed");
+    void deps.purgeWikiLocalOnly?.("display_protection_failed");
     deps.clearOpenDocumentSessions();
     const detail = snapshot.denial_reason
       ? `OS display-capture protection failed (${snapshot.denial_reason}). Decrypted workspace trees and documents have been purged fail-closed.`
@@ -416,6 +436,7 @@ export function handleSessionPurgedPolicyEvent(
     deps.destroyAllWatermarks(true);
     deps.wipeEditorViewport("display_protection_failed");
     void deps.purgeViewerLocalOnly("display_protection_failed");
+    void deps.purgeWikiLocalOnly?.("display_protection_failed");
     deps.clearOpenDocumentSessions();
     deps.setErrorBanner(
       `OS display-capture protection failed: purged ${evt.purged_document_sessions} document session(s) and cleared decrypted UI state fail-closed.`,
@@ -430,6 +451,7 @@ export function handleSessionPurgedPolicyEvent(
   deps.purgeWorkspaceBrowser(true);
   deps.clearLocalActiveSessionState("unauthenticated");
   void deps.purgeViewerLocalOnly(`session_purged:${evt.reason}`);
+  void deps.purgeWikiLocalOnly?.(`session_purged:${evt.reason}`);
   deps.wipeEditorViewport(evt.reason);
   deps.setNoticeBanner(
     `Memory purge complete (${evt.reason}): scrubbed ${evt.purged_secret_targets} target(s).`,

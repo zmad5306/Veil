@@ -52,6 +52,8 @@ pub enum ViewOnlyFormat {
     Jpeg,
     /// WebP image (`.webp`) rendered via WebGL2 / `Canvas2D` pipeline.
     Webp,
+    /// Collectives-compatible UTF-8 Markdown (`.md` / `.markdown`) rendered strictly read-only.
+    Markdown,
 }
 
 impl ViewOnlyFormat {
@@ -63,6 +65,7 @@ impl ViewOnlyFormat {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Webp => "image/webp",
+            Self::Markdown => "text/markdown",
         }
     }
 
@@ -72,6 +75,7 @@ impl ViewOnlyFormat {
         match self {
             Self::Pdf => "pdfjs_canvas",
             Self::Png | Self::Jpeg | Self::Webp => "webgl_canvas",
+            Self::Markdown => "markdown_wiki",
         }
     }
 
@@ -83,6 +87,7 @@ impl ViewOnlyFormat {
             "png" => Some(Self::Png),
             "jpg" | "jpeg" => Some(Self::Jpeg),
             "webp" => Some(Self::Webp),
+            "md" | "markdown" => Some(Self::Markdown),
             _ => None,
         }
     }
@@ -101,20 +106,29 @@ impl ViewOnlyFormat {
             "image/png" => Some(Self::Png),
             "image/jpeg" | "image/jpg" => Some(Self::Jpeg),
             "image/webp" => Some(Self::Webp),
+            "text/markdown" | "text/x-markdown" => Some(Self::Markdown),
             _ => None,
         }
     }
 }
 
-/// Extracts the final extension from a virtual path or filename, rejecting empty-stem dotfiles (e.g. `.pdf`).
+/// Extracts the final extension from a virtual path or filename, rejecting control chars and
+/// empty-stem/dot-only dotfiles (e.g. `.pdf`, `.md`, `..md`).
 fn extract_extension(name_or_path: &str) -> Option<&str> {
+    if name_or_path.chars().any(char::is_control) {
+        return None;
+    }
     let basename = name_or_path
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(name_or_path)
         .trim();
     let (stem, ext) = basename.rsplit_once('.')?;
-    if stem.is_empty() || ext.is_empty() {
+    if stem
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .is_empty()
+        || ext.is_empty()
+    {
         None
     } else {
         Some(ext)
@@ -122,7 +136,7 @@ fn extract_extension(name_or_path: &str) -> Option<&str> {
 }
 
 /// Validates decrypted filename, virtual path, and MIME hint against the strict
-/// view-only format allowlist (`.pdf`, `.png`, `.jpg`/`.jpeg`, `.webp`).
+/// view-only format allowlist (`.pdf`, `.png`, `.jpg`/`.jpeg`, `.webp`, `.md`, `.markdown`).
 pub fn validate_view_only_metadata(
     virtual_path: &str,
     original_filename: &str,
@@ -130,17 +144,28 @@ pub fn validate_view_only_metadata(
 ) -> Result<ViewOnlyFormat, DesktopError> {
     let filename_ext = extract_extension(original_filename).ok_or_else(|| {
         DesktopError::InvalidInput(
-            "view-only renderer requires a supported file extension (.pdf, .png, .jpg, .webp)"
+            "view-only renderer requires a supported file extension (.pdf, .png, .jpg, .webp, .md, .markdown)"
                 .to_owned(),
         )
     })?;
     let filename_format = ViewOnlyFormat::from_extension(filename_ext).ok_or_else(|| {
         DesktopError::InvalidInput(format!(
-            "unsupported view-only file extension `.{filename_ext}`; allowed: .pdf, .png, .jpg, .webp"
+            "unsupported view-only file extension `.{filename_ext}`; allowed: .pdf, .png, .jpg, .webp, .md, .markdown"
         ))
     })?;
 
-    if let Some(path_ext) = extract_extension(virtual_path) {
+    if virtual_path.chars().any(char::is_control) {
+        return Err(DesktopError::InvalidInput(
+            "view-only virtual path cannot contain control characters".to_owned(),
+        ));
+    }
+
+    if !virtual_path.trim().is_empty() {
+        let path_ext = extract_extension(virtual_path).ok_or_else(|| {
+            DesktopError::InvalidInput(
+                "view-only virtual path must have a valid supported file extension".to_owned(),
+            )
+        })?;
         let path_format = ViewOnlyFormat::from_extension(path_ext).ok_or_else(|| {
             DesktopError::InvalidInput(format!(
                 "unsupported view-only virtual path extension `.{path_ext}`"
@@ -153,11 +178,26 @@ pub fn validate_view_only_metadata(
         }
     }
 
-    let mime_format = ViewOnlyFormat::from_mime_hint(mime_hint).ok_or_else(|| {
-        DesktopError::InvalidInput(format!(
-            "unsupported view-only MIME type `{mime_hint}`; allowed: application/pdf, image/png, image/jpeg, image/webp"
-        ))
-    })?;
+    let base_mime = mime_hint
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    let mime_format = if filename_format == ViewOnlyFormat::Markdown
+        && matches!(
+            base_mime.as_str(),
+            "text/markdown" | "text/x-markdown" | "text/plain" | "application/octet-stream"
+        ) {
+        ViewOnlyFormat::Markdown
+    } else {
+        ViewOnlyFormat::from_mime_hint(mime_hint).ok_or_else(|| {
+            DesktopError::InvalidInput(format!(
+                "unsupported view-only MIME type `{mime_hint}`; allowed: application/pdf, image/png, image/jpeg, image/webp, text/markdown"
+            ))
+        })?
+    };
 
     if mime_format != filename_format {
         return Err(DesktopError::InvalidInput(format!(
@@ -235,6 +275,32 @@ pub fn validate_view_only_payload_with_limit(
     }
 
     let meta_format = validate_view_only_metadata(virtual_path, original_filename, mime_hint)?;
+    if meta_format == ViewOnlyFormat::Markdown {
+        let md_max = max_bytes.min(crate::editor_runtime::DEFAULT_MAX_EDITOR_DOCUMENT_BYTES);
+        if bytes.len() > md_max {
+            return Err(DesktopError::InvalidInput(format!(
+                "view-only markdown payload exceeds maximum allowed size of {md_max} bytes"
+            )));
+        }
+        if bytes.contains(&0) {
+            return Err(DesktopError::InvalidInput(
+                "view-only markdown payload cannot contain NUL bytes".to_owned(),
+            ));
+        }
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(DesktopError::InvalidInput(
+                "view-only markdown payload is not valid UTF-8".to_owned(),
+            ));
+        }
+        if detect_magic_format(bytes).is_ok() {
+            return Err(DesktopError::InvalidInput(
+                "view-only markdown payload cannot start with a binary document magic header"
+                    .to_owned(),
+            ));
+        }
+        return Ok(ViewOnlyFormat::Markdown);
+    }
+
     let magic_format = detect_magic_format(bytes)?;
     if meta_format != magic_format {
         return Err(DesktopError::InvalidInput(format!(
@@ -1038,5 +1104,142 @@ mod tests {
         assert_eq!(cleared, 1);
         assert_eq!(state.active_session_count(), 0);
         assert_eq!(state.total_purge_events(), 1);
+    }
+
+    #[test]
+    fn validates_view_only_markdown_and_rejects_spoofed_or_non_markdown_payloads() {
+        let md = validate_view_only_payload(
+            "/Engineering/Readme.md",
+            "Readme.md",
+            "text/markdown",
+            b"# Engineering Wiki\n\n- [x] Ready\n",
+        )
+        .expect("valid .md payload should pass");
+        assert_eq!(md, ViewOnlyFormat::Markdown);
+        assert_eq!(md.canonical_mime(), "text/markdown");
+        assert_eq!(md.renderer_kind(), "markdown_wiki");
+
+        let markdown_ext = validate_view_only_payload(
+            "/Guides/Runbook.markdown",
+            "Runbook.markdown",
+            "text/plain",
+            b"# Runbook\n",
+        )
+        .expect(".markdown with text/plain hint should pass");
+        assert_eq!(markdown_ext, ViewOnlyFormat::Markdown);
+
+        let x_md = validate_view_only_payload(
+            "/Guides/Legacy.md",
+            "Legacy.md",
+            "text/x-markdown; charset=utf-8",
+            b"",
+        )
+        .expect("empty valid UTF-8 .md should pass");
+        assert_eq!(x_md, ViewOnlyFormat::Markdown);
+
+        // `.txt`, `.html`, `.svg`, and dotfiles must remain rejected.
+        for (path, name, mime, bytes) in [
+            (
+                "/Docs/notes.txt",
+                "notes.txt",
+                "text/plain",
+                b"hello".as_slice(),
+            ),
+            (
+                "/Docs/evil.html",
+                "evil.html",
+                "text/html",
+                b"<h1>hi</h1>".as_slice(),
+            ),
+            (
+                "/Docs/vec.svg",
+                "vec.svg",
+                "image/svg+xml",
+                b"<svg/>".as_slice(),
+            ),
+            ("/.md", ".md", "text/markdown", b"# dotfile".as_slice()),
+            (
+                "/..markdown",
+                "..markdown",
+                "text/markdown",
+                b"# dotfile".as_slice(),
+            ),
+            (
+                "/Docs/page.md",
+                "page.md",
+                "text/html",
+                b"# bad mime".as_slice(),
+            ),
+            (
+                "/Docs/page.md",
+                "page.md",
+                "application/pdf",
+                b"# bad mime".as_slice(),
+            ),
+            (
+                "/Docs/nul.md",
+                "nul.md",
+                "text/markdown",
+                b"# hi\0there".as_slice(),
+            ),
+            (
+                "/Docs/badutf8.md",
+                "badutf8.md",
+                "text/markdown",
+                &[0xFF, 0xFE, 0xFD],
+            ),
+            ("/Docs/spoof.md", "spoof.md", "text/markdown", SAMPLE_PNG),
+            (
+                "/Docs/spoof_pdf.md",
+                "spoof_pdf.md",
+                "text/markdown",
+                SAMPLE_PDF,
+            ),
+        ] {
+            let res = validate_view_only_payload(path, name, mime, bytes);
+            assert!(
+                matches!(res, Err(DesktopError::InvalidInput(_))),
+                "expected {path} ({mime}) to be rejected, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_dotfile_control_char_and_extensionless_virtual_path_bypasses() {
+        for (path, name, mime, bytes) in [
+            ("/.md", "good.md", "text/markdown", b"# hi".as_slice()),
+            ("/..md", "good.md", "text/markdown", b"# hi".as_slice()),
+            (
+                "/Docs/evil\0.md",
+                "good.md",
+                "text/markdown",
+                b"# hi".as_slice(),
+            ),
+            (
+                "/Docs/evil\n.md",
+                "good.md",
+                "text/markdown",
+                b"# hi".as_slice(),
+            ),
+            (
+                "/Docs/evil_noext",
+                "good.md",
+                "text/markdown",
+                b"# hi".as_slice(),
+            ),
+            (
+                "/Docs/evil_noext",
+                "good.pdf",
+                "application/pdf",
+                SAMPLE_PDF,
+            ),
+            ("/\0", "good.pdf", "application/pdf", SAMPLE_PDF),
+        ] {
+            let res = validate_view_only_payload(path, name, mime, bytes);
+            assert!(
+                matches!(res, Err(DesktopError::InvalidInput(_))),
+                "expected virtual_path `{path:?}` with filename `{name}` to be rejected, got {res:?}"
+            );
+        }
     }
 }
