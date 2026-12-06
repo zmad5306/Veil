@@ -22,6 +22,7 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -46,9 +47,13 @@ use veil_crypto::{
     PurgeRegistry, SealedBlob, SharedSecretHandle, TerminationPurgeGuard, WorkspaceManifest,
     ZeroizingPlaintext,
 };
+use veil_sandbox::SandboxEnforcementMode;
 use veil_storage::{
-    BlobAddress, BlobHydrationState, BlobId, BlobMetadata, NEXTCLOUD_VEIL_ROOT_DIR,
-    NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend, VersionToken,
+    BearerToken, BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BoxFuture,
+    GOOGLE_DRIVE_VEIL_ROOT_FOLDER, GoogleDriveConfig, GoogleDriveRoot, GoogleDriveStorageBackend,
+    GoogleDriveTokenProvider, NEXTCLOUD_VEIL_ROOT_DIR, NextcloudSyncBackend, NextcloudSyncConfig,
+    OneDriveConfig, OneDriveDriveTarget, OneDriveStorageBackend, S3Credentials, S3StorageBackend,
+    S3StorageConfig, StaticBearerTokenProvider, StorageBackend, StorageError, VersionToken,
 };
 
 use crate::display_protection::DisplayProtectionManager;
@@ -58,6 +63,9 @@ use crate::ipc::{
     LockSessionResponseDto, LoginRequest, LogoutResponseDto, OpenDocumentSessionDto,
     OpenDocumentSessionRequest, SessionStateDto, VerifyTotpRequest, WorkspaceEntriesDto,
     WorkspaceEntryDto,
+};
+use crate::sandbox_posture::{
+    DesktopSecurityPostureDto, SandboxPostureManager, SandboxSecurityConfig,
 };
 use crate::security::validate_embedded_security_configs;
 use crate::watermark::WatermarkState;
@@ -98,6 +106,839 @@ pub struct LocalDiscoveredWorkspace {
     pub mounted_at: Option<DateTime<Utc>>,
 }
 
+/// Environment variable selecting the active blind storage backend
+/// (`nextcloud`, `s3`, `onedrive`, or `gdrive`; defaults to `nextcloud`).
+pub const ENV_STORAGE_BACKEND: &str = "VEIL_STORAGE_BACKEND";
+
+/// Zeroizing [`GoogleDriveTokenProvider`] wrapper backed by [`BearerToken`] so Google Drive
+/// bearer credentials get ASCII-graphic validation, `ZeroizeOnDrop`, and redacted `Debug`.
+#[derive(Clone)]
+struct ZeroizingGoogleDriveTokenProvider {
+    token: BearerToken,
+}
+
+impl fmt::Debug for ZeroizingGoogleDriveTokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroizingGoogleDriveTokenProvider")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl GoogleDriveTokenProvider for ZeroizingGoogleDriveTokenProvider {
+    fn access_token(&self) -> BoxFuture<'_, Result<String, StorageError>> {
+        let token = self.token.expose_secret().to_owned();
+        Box::pin(async move { Ok(token) })
+    }
+
+    fn refresh_token<'a>(
+        &'a self,
+        _rejected_token: &'a str,
+    ) -> BoxFuture<'a, Result<String, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::BackendUnavailable(
+                "static Google Drive bearer token cannot be refreshed".to_owned(),
+            ))
+        })
+    }
+}
+
+/// Active blind storage backend configuration wired into [`DesktopRuntimeConfig`] and
+/// [`DesktopAppState`] (Story #91 AC5).
+///
+/// All credentials and OAuth bearer tokens are wrapped in zeroizing types (`S3Credentials`,
+/// `BearerToken`) and redacted in [`fmt::Debug`] and error messages.
+#[derive(Clone)]
+pub enum StorageBackendConfig {
+    /// Local Nextcloud desktop sync directory driver (`VEIL_STORAGE_BACKEND=nextcloud`).
+    Nextcloud {
+        /// Optional sync root override; falls back to [`DesktopRuntimeConfig::sync_root`].
+        sync_root: Option<PathBuf>,
+    },
+    /// Amazon S3 / S3-compatible object storage driver (`VEIL_STORAGE_BACKEND=s3`).
+    S3(S3StorageConfig),
+    /// Microsoft Graph `OneDrive` / `SharePoint` driver (`VEIL_STORAGE_BACKEND=onedrive`).
+    OneDrive {
+        /// Validated Microsoft Graph configuration.
+        config: OneDriveConfig,
+        /// Zeroized OAuth 2.0 bearer token (`[REDACTED]` in `Debug`).
+        bearer_token: BearerToken,
+    },
+    /// Google Drive v3 API driver (`VEIL_STORAGE_BACKEND=gdrive`).
+    GoogleDrive {
+        /// Validated Google Drive v3 configuration.
+        config: GoogleDriveConfig,
+        /// Zeroized OAuth 2.0 bearer token (`[REDACTED]` in `Debug`).
+        bearer_token: BearerToken,
+    },
+}
+
+impl Default for StorageBackendConfig {
+    fn default() -> Self {
+        Self::Nextcloud { sync_root: None }
+    }
+}
+
+impl fmt::Debug for StorageBackendConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nextcloud { sync_root } => f
+                .debug_struct("StorageBackendConfig::Nextcloud")
+                .field("sync_root", sync_root)
+                .finish(),
+            Self::S3(cfg) => f
+                .debug_tuple("StorageBackendConfig::S3")
+                .field(cfg)
+                .finish(),
+            Self::OneDrive { config, .. } => f
+                .debug_struct("StorageBackendConfig::OneDrive")
+                .field("config", config)
+                .field("bearer_token", &"[REDACTED]")
+                .finish(),
+            Self::GoogleDrive { config, .. } => f
+                .debug_struct("StorageBackendConfig::GoogleDrive")
+                .field("config", config)
+                .field("bearer_token", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+pub(crate) enum ConfiguredStorageBackend {
+    Nextcloud(Arc<NextcloudSyncBackend>),
+    Generic(Arc<dyn StorageBackend>),
+}
+
+impl Clone for ConfiguredStorageBackend {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Nextcloud(nc) => Self::Nextcloud(Arc::clone(nc)),
+            Self::Generic(b) => Self::Generic(Arc::clone(b)),
+        }
+    }
+}
+
+impl ConfiguredStorageBackend {
+    fn as_dyn(&self) -> Arc<dyn StorageBackend> {
+        match self {
+            Self::Nextcloud(nc) => Arc::clone(nc) as Arc<dyn StorageBackend>,
+            Self::Generic(b) => Arc::clone(b),
+        }
+    }
+}
+
+fn contains_ascii_control(value: &str) -> bool {
+    value.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+fn optional_env_no_control<F: Fn(&str) -> Option<OsString>>(
+    lookup: &F,
+    key: &str,
+) -> Result<Option<String>, DesktopError> {
+    let Some(raw_os) = lookup(key) else {
+        return Ok(None);
+    };
+    let raw = raw_os.into_string().map_err(|_| {
+        DesktopError::Config(format!("invalid {key}: contains non-UTF-8 characters"))
+    })?;
+    if contains_ascii_control(&raw) {
+        return Err(DesktopError::Config(format!(
+            "invalid {key}: ASCII control characters are not permitted"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+fn required_env_no_control<F: Fn(&str) -> Option<OsString>>(
+    lookup: &F,
+    key: &str,
+) -> Result<String, DesktopError> {
+    optional_env_no_control(lookup, key)?.ok_or_else(|| {
+        DesktopError::Config(format!(
+            "missing required environment variable `{key}` for configured storage backend"
+        ))
+    })
+}
+
+fn validate_no_control_or_whitespace_secret(label: &str, value: &str) -> Result<(), DesktopError> {
+    if value.is_empty()
+        || contains_ascii_control(value)
+        || value.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(DesktopError::Config(format!(
+            "invalid {label}: must be non-empty and free of whitespace or ASCII control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_cloud_endpoint_url(
+    label: &str,
+    raw_url: &str,
+    allow_insecure_http: bool,
+    allow_insecure_env: &str,
+) -> Result<(), DesktopError> {
+    if raw_url.is_empty()
+        || contains_ascii_control(raw_url)
+        || raw_url.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(DesktopError::Config(format!(
+            "invalid {label} URL: must be non-empty and free of whitespace or ASCII control characters"
+        )));
+    }
+    let parsed = tauri::Url::parse(raw_url).map_err(|err| {
+        // Never echo `raw_url` in error messages: it may contain embedded credentials.
+        DesktopError::Config(format!("invalid {label} URL: {err}"))
+    })?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_insecure_http => {}
+        "http" => {
+            return Err(DesktopError::Config(format!(
+                "invalid {label} URL: must use https:// (set {allow_insecure_env}=true only for local mock testing)"
+            )));
+        }
+        _ => {
+            let expected = if allow_insecure_http {
+                "https:// or http://"
+            } else {
+                "https://"
+            };
+            return Err(DesktopError::Config(format!(
+                "invalid {label} URL: unsupported scheme (expected {expected})"
+            )));
+        }
+    }
+    if !parsed.has_host() || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(DesktopError::Config(format!(
+            "invalid {label} URL: missing host"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DesktopError::Config(format!(
+            "invalid {label} URL: embedded userinfo credentials are not permitted"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(DesktopError::Config(format!(
+            "invalid {label} URL: query parameters and fragments are not permitted"
+        )));
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip_str = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    ip_str
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validates desktop service endpoints (`VEIL_SERVER_URL`, `VEIL_NEXTCLOUD_URL`) fail-closed
+/// without echoing raw URLs, credentials, or schemes in error messages.
+fn validate_service_url(label: &str, raw_url: &str) -> Result<(), DesktopError> {
+    if raw_url.is_empty()
+        || contains_ascii_control(raw_url)
+        || raw_url.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(DesktopError::Config(format!(
+            "invalid {label} URL: must be non-empty and free of whitespace or ASCII control characters"
+        )));
+    }
+    let parsed = tauri::Url::parse(raw_url).map_err(|err| {
+        // Never echo `raw_url` in error messages: it may contain embedded credentials.
+        DesktopError::Config(format!("invalid {label} URL: {err}"))
+    })?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| DesktopError::Config(format!("invalid {label} URL: missing host")))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(host) => {}
+        "http" => {
+            return Err(DesktopError::Config(format!(
+                "invalid {label} URL: plaintext http:// is only permitted for loopback hosts (localhost, 127.0.0.1, [::1]); use https://"
+            )));
+        }
+        _ => {
+            return Err(DesktopError::Config(format!(
+                "invalid {label} URL: unsupported scheme (expected https:// or loopback http://)"
+            )));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DesktopError::Config(format!(
+            "invalid {label} URL: embedded userinfo credentials are not permitted"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(DesktopError::Config(format!(
+            "invalid {label} URL: query parameters and fragments are not permitted"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_env_bool<F: Fn(&str) -> Option<OsString>>(
+    lookup: &F,
+    key: &str,
+    default: bool,
+) -> Result<bool, DesktopError> {
+    match optional_env_no_control(lookup, key)? {
+        None => Ok(default),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            other => Err(DesktopError::Config(format!(
+                "invalid boolean value `{other}` for `{key}`; expected true/false/1/0"
+            ))),
+        },
+    }
+}
+
+fn validate_google_drive_config(config: &GoogleDriveConfig) -> Result<(), DesktopError> {
+    match &config.root {
+        GoogleDriveRoot::AppDataFolder => {}
+        GoogleDriveRoot::DriveFolder { folder_name } => {
+            if folder_name.trim().is_empty()
+                || folder_name.contains('/')
+                || folder_name.contains('\\')
+                || folder_name.chars().any(char::is_control)
+            {
+                return Err(DesktopError::Config(
+                    "invalid VEIL_GDRIVE_FOLDER_NAME: must be a non-empty folder name without path separators or control characters"
+                        .to_owned(),
+                ));
+            }
+        }
+        GoogleDriveRoot::SharedDrive {
+            drive_id,
+            root_folder_id,
+        } => {
+            if drive_id.trim().is_empty() || !drive_id.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(DesktopError::Config(
+                    "invalid VEIL_GDRIVE_SHARED_DRIVE_ID: must be a non-empty ASCII identifier"
+                        .to_owned(),
+                ));
+            }
+            if let Some(folder_id) = root_folder_id
+                && (folder_id.trim().is_empty() || !folder_id.bytes().all(|b| b.is_ascii_graphic()))
+            {
+                return Err(DesktopError::Config(
+                    "invalid VEIL_GDRIVE_ROOT_FOLDER_ID: must be a non-empty ASCII identifier"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
+    for (label, url) in [
+        ("VEIL_GDRIVE_API_BASE_URL", config.api_base_url.as_str()),
+        (
+            "VEIL_GDRIVE_UPLOAD_BASE_URL",
+            config.upload_base_url.as_str(),
+        ),
+    ] {
+        validate_cloud_endpoint_url(
+            label,
+            url,
+            config.allow_insecure_http,
+            "VEIL_GDRIVE_ALLOW_INSECURE_HTTP",
+        )?;
+    }
+    Ok(())
+}
+
+impl StorageBackendConfig {
+    /// Returns the non-secret backend kind identifier (`nextcloud`, `s3`, `onedrive`, or `gdrive`).
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Nextcloud { .. } => "nextcloud",
+            Self::S3(_) => "s3",
+            Self::OneDrive { .. } => "onedrive",
+            Self::GoogleDrive { .. } => "gdrive",
+        }
+    }
+
+    /// Parses [`StorageBackendConfig`] from a caller-provided string environment lookup
+    /// closure, validating all required fields fail-closed without mutating process
+    /// environment state.
+    pub fn from_env_lookup<F>(
+        lookup: F,
+        fallback_sync_root: Option<PathBuf>,
+    ) -> Result<Self, DesktopError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_env_os_lookup(|key| lookup(key).map(OsString::from), fallback_sync_root)
+    }
+
+    /// Parses [`StorageBackendConfig`] from a caller-provided OS environment lookup closure,
+    /// failing closed with [`DesktopError::Config`] if any inspected variable contains
+    /// non-UTF-8 bytes or invalid configuration values.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_env_os_lookup<F>(
+        lookup: F,
+        fallback_sync_root: Option<PathBuf>,
+    ) -> Result<Self, DesktopError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let backend_kind = optional_env_no_control(&lookup, ENV_STORAGE_BACKEND)?
+            .map_or_else(|| "nextcloud".to_owned(), |v| v.to_ascii_lowercase());
+
+        let parsed = match backend_kind.as_str() {
+            "nextcloud" => Self::Nextcloud {
+                sync_root: fallback_sync_root,
+            },
+            "s3" => {
+                let endpoint = required_env_no_control(&lookup, "VEIL_S3_ENDPOINT")?;
+                let bucket = required_env_no_control(&lookup, "VEIL_S3_BUCKET")?;
+                let region = required_env_no_control(&lookup, "VEIL_S3_REGION")?;
+                let access_key_id = required_env_no_control(&lookup, "VEIL_S3_ACCESS_KEY_ID")?;
+                let secret_access_key =
+                    required_env_no_control(&lookup, "VEIL_S3_SECRET_ACCESS_KEY")?;
+
+                let mut creds = S3Credentials::new(access_key_id, secret_access_key);
+                if let Some(session_token) =
+                    optional_env_no_control(&lookup, "VEIL_S3_SESSION_TOKEN")?
+                {
+                    creds = creds.with_session_token(session_token);
+                }
+
+                let mut cfg = S3StorageConfig::new(endpoint, bucket, region, creds);
+                if let Some(prefix) = optional_env_no_control(&lookup, "VEIL_S3_KEY_PREFIX")? {
+                    cfg = cfg.with_key_prefix(prefix);
+                }
+                if parse_env_bool(&lookup, "VEIL_S3_FORCE_PATH_STYLE", false)? {
+                    cfg = cfg.with_force_path_style(true);
+                }
+                if parse_env_bool(&lookup, "VEIL_S3_ALLOW_INSECURE_HTTP", false)? {
+                    cfg = cfg.with_allow_insecure_http(true);
+                }
+                if let Some(ca_path) =
+                    optional_env_no_control(&lookup, "VEIL_S3_CUSTOM_CA_PEM_PATH")?
+                {
+                    let pem_bytes = fs::read(&ca_path).map_err(|err| {
+                        DesktopError::Config(format!(
+                            "failed to read VEIL_S3_CUSTOM_CA_PEM_PATH `{ca_path}`: {err}"
+                        ))
+                    })?;
+                    let pem_str = std::str::from_utf8(&pem_bytes).map_err(|_| {
+                        DesktopError::Config(format!(
+                            "invalid VEIL_S3_CUSTOM_CA_PEM_PATH `{ca_path}`: custom CA bundle must be valid UTF-8 PEM"
+                        ))
+                    })?;
+                    let begin_marker = "-----BEGIN CERTIFICATE-----";
+                    let end_marker = "-----END CERTIFICATE-----";
+                    let has_valid_block = pem_str.find(begin_marker).is_some_and(|start| {
+                        pem_str[start + begin_marker.len()..].contains(end_marker)
+                    });
+                    if !has_valid_block {
+                        return Err(DesktopError::Config(format!(
+                            "invalid VEIL_S3_CUSTOM_CA_PEM_PATH `{ca_path}`: missing PEM certificate markers (`{begin_marker}` / `{end_marker}`)"
+                        )));
+                    }
+                    cfg = cfg.with_custom_ca_pem(pem_bytes);
+                }
+                Self::S3(cfg)
+            }
+            "onedrive" => {
+                let raw_token = required_env_no_control(&lookup, "VEIL_ONEDRIVE_BEARER_TOKEN")?;
+                let bearer_token = BearerToken::new(raw_token).map_err(|_| {
+                    DesktopError::Config(
+                        "VEIL_ONEDRIVE_BEARER_TOKEN is empty or contains invalid HTTP header characters"
+                            .to_owned(),
+                    )
+                })?;
+                let mut cfg = OneDriveConfig::new();
+                if let Some(base_url) =
+                    optional_env_no_control(&lookup, "VEIL_ONEDRIVE_GRAPH_BASE_URL")?
+                {
+                    cfg = cfg.with_graph_base_url(base_url);
+                }
+                if parse_env_bool(&lookup, "VEIL_ONEDRIVE_ALLOW_INSECURE_HTTP", false)? {
+                    cfg = cfg.with_allow_insecure_http(true);
+                }
+                if let Some(root_path) =
+                    optional_env_no_control(&lookup, "VEIL_ONEDRIVE_ROOT_PATH")?
+                {
+                    cfg = cfg.with_root_path(root_path);
+                }
+                if let Some(local_sync) =
+                    optional_env_no_control(&lookup, "VEIL_ONEDRIVE_LOCAL_SYNC_ROOT")?
+                {
+                    cfg = cfg.with_local_sync_root(PathBuf::from(local_sync));
+                }
+
+                let explicit_drive_id = optional_env_no_control(&lookup, "VEIL_ONEDRIVE_DRIVE_ID")?;
+                let explicit_site_id = optional_env_no_control(&lookup, "VEIL_ONEDRIVE_SITE_ID")?;
+                if explicit_drive_id.is_some() && explicit_site_id.is_some() {
+                    return Err(DesktopError::Config(
+                        "cannot set both VEIL_ONEDRIVE_DRIVE_ID and VEIL_ONEDRIVE_SITE_ID"
+                            .to_owned(),
+                    ));
+                }
+                let drive_target = match optional_env_no_control(
+                    &lookup,
+                    "VEIL_ONEDRIVE_DRIVE_TARGET",
+                )? {
+                    Some(raw_target) => {
+                        let lower = raw_target.to_ascii_lowercase();
+                        if lower == "me" {
+                            if explicit_drive_id.is_some() || explicit_site_id.is_some() {
+                                return Err(DesktopError::Config(
+                                    "VEIL_ONEDRIVE_DRIVE_TARGET=me conflicts with VEIL_ONEDRIVE_DRIVE_ID / VEIL_ONEDRIVE_SITE_ID"
+                                        .to_owned(),
+                                ));
+                            }
+                            OneDriveDriveTarget::Me
+                        } else if lower == "approot" || lower == "app_root" {
+                            if explicit_drive_id.is_some() || explicit_site_id.is_some() {
+                                return Err(DesktopError::Config(
+                                    "VEIL_ONEDRIVE_DRIVE_TARGET=app_root conflicts with VEIL_ONEDRIVE_DRIVE_ID / VEIL_ONEDRIVE_SITE_ID"
+                                        .to_owned(),
+                                ));
+                            }
+                            OneDriveDriveTarget::AppRoot
+                        } else if lower == "drive_id" {
+                            if explicit_site_id.is_some() {
+                                return Err(DesktopError::Config(
+                                    "VEIL_ONEDRIVE_DRIVE_TARGET=drive_id conflicts with VEIL_ONEDRIVE_SITE_ID"
+                                        .to_owned(),
+                                ));
+                            }
+                            let drive_id = explicit_drive_id.ok_or_else(|| {
+                                DesktopError::Config(
+                                    "VEIL_ONEDRIVE_DRIVE_TARGET=drive_id requires VEIL_ONEDRIVE_DRIVE_ID"
+                                        .to_owned(),
+                                )
+                            })?;
+                            OneDriveDriveTarget::DriveId(drive_id)
+                        } else if lower == "site_drive" {
+                            if explicit_drive_id.is_some() {
+                                return Err(DesktopError::Config(
+                                    "VEIL_ONEDRIVE_DRIVE_TARGET=site_drive conflicts with VEIL_ONEDRIVE_DRIVE_ID"
+                                        .to_owned(),
+                                ));
+                            }
+                            let site_id = explicit_site_id.ok_or_else(|| {
+                                DesktopError::Config(
+                                    "VEIL_ONEDRIVE_DRIVE_TARGET=site_drive requires VEIL_ONEDRIVE_SITE_ID"
+                                        .to_owned(),
+                                )
+                            })?;
+                            OneDriveDriveTarget::SiteDrive { site_id }
+                        } else if let Some(id) = raw_target.strip_prefix("drive:") {
+                            if explicit_site_id.is_some() || explicit_drive_id.is_some() {
+                                return Err(DesktopError::Config(
+                                    "VEIL_ONEDRIVE_DRIVE_TARGET=drive:<id> conflicts with VEIL_ONEDRIVE_DRIVE_ID / VEIL_ONEDRIVE_SITE_ID"
+                                        .to_owned(),
+                                ));
+                            }
+                            OneDriveDriveTarget::DriveId(id.trim().to_owned())
+                        } else if let Some(id) = raw_target.strip_prefix("site:") {
+                            if explicit_drive_id.is_some() || explicit_site_id.is_some() {
+                                return Err(DesktopError::Config(
+                                    "VEIL_ONEDRIVE_DRIVE_TARGET=site:<id> conflicts with VEIL_ONEDRIVE_DRIVE_ID / VEIL_ONEDRIVE_SITE_ID"
+                                        .to_owned(),
+                                ));
+                            }
+                            OneDriveDriveTarget::SiteDrive {
+                                site_id: id.trim().to_owned(),
+                            }
+                        } else {
+                            return Err(DesktopError::Config(format!(
+                                "invalid VEIL_ONEDRIVE_DRIVE_TARGET `{raw_target}`; expected `me`, `approot`, `app_root`, `drive_id`, `site_drive`, `drive:<id>`, or `site:<id>`"
+                            )));
+                        }
+                    }
+                    None => {
+                        if let Some(drive_id) = explicit_drive_id {
+                            OneDriveDriveTarget::DriveId(drive_id)
+                        } else if let Some(site_id) = explicit_site_id {
+                            OneDriveDriveTarget::SiteDrive { site_id }
+                        } else {
+                            OneDriveDriveTarget::Me
+                        }
+                    }
+                };
+                cfg = cfg.with_drive_target(drive_target);
+                Self::OneDrive {
+                    config: cfg,
+                    bearer_token,
+                }
+            }
+            "gdrive" | "google_drive" => {
+                let raw_token = required_env_no_control(&lookup, "VEIL_GDRIVE_BEARER_TOKEN")?;
+                let bearer_token = BearerToken::new(raw_token).map_err(|_| {
+                    DesktopError::Config(
+                        "VEIL_GDRIVE_BEARER_TOKEN is empty or contains invalid HTTP header characters"
+                            .to_owned(),
+                    )
+                })?;
+
+                let root_mode = optional_env_no_control(&lookup, "VEIL_GDRIVE_ROOT_MODE")?
+                    .map_or_else(|| "drive_folder".to_owned(), |v| v.to_ascii_lowercase());
+                let explicit_shared_drive_id =
+                    optional_env_no_control(&lookup, "VEIL_GDRIVE_SHARED_DRIVE_ID")?;
+                let explicit_folder_name =
+                    optional_env_no_control(&lookup, "VEIL_GDRIVE_FOLDER_NAME")?;
+                let explicit_root_folder_id =
+                    optional_env_no_control(&lookup, "VEIL_GDRIVE_ROOT_FOLDER_ID")?;
+                let explicit_folder_id = optional_env_no_control(&lookup, "VEIL_GDRIVE_FOLDER_ID")?;
+
+                let mut cfg = match root_mode.as_str() {
+                    "app_data_folder" => {
+                        if explicit_shared_drive_id.is_some()
+                            || explicit_folder_name.is_some()
+                            || explicit_root_folder_id.is_some()
+                            || explicit_folder_id.is_some()
+                        {
+                            return Err(DesktopError::Config(
+                                "VEIL_GDRIVE_ROOT_MODE=app_data_folder conflicts with VEIL_GDRIVE_SHARED_DRIVE_ID, VEIL_GDRIVE_FOLDER_NAME, VEIL_GDRIVE_ROOT_FOLDER_ID, or VEIL_GDRIVE_FOLDER_ID"
+                                    .to_owned(),
+                            ));
+                        }
+                        GoogleDriveConfig::app_data_folder()
+                    }
+                    "drive_folder" => {
+                        if explicit_shared_drive_id.is_some()
+                            || explicit_root_folder_id.is_some()
+                            || explicit_folder_id.is_some()
+                        {
+                            return Err(DesktopError::Config(
+                                "VEIL_GDRIVE_ROOT_MODE=drive_folder conflicts with VEIL_GDRIVE_SHARED_DRIVE_ID, VEIL_GDRIVE_ROOT_FOLDER_ID, or VEIL_GDRIVE_FOLDER_ID"
+                                    .to_owned(),
+                            ));
+                        }
+                        let folder_name = explicit_folder_name
+                            .unwrap_or_else(|| GOOGLE_DRIVE_VEIL_ROOT_FOLDER.to_owned());
+                        GoogleDriveConfig::drive_folder(folder_name)
+                    }
+                    "shared_drive" => {
+                        if explicit_folder_name.is_some() || explicit_folder_id.is_some() {
+                            return Err(DesktopError::Config(
+                                "VEIL_GDRIVE_ROOT_MODE=shared_drive conflicts with VEIL_GDRIVE_FOLDER_NAME or VEIL_GDRIVE_FOLDER_ID"
+                                    .to_owned(),
+                            ));
+                        }
+                        let drive_id = explicit_shared_drive_id.ok_or_else(|| {
+                            DesktopError::Config(
+                                "missing required environment variable `VEIL_GDRIVE_SHARED_DRIVE_ID` for configured storage backend"
+                                    .to_owned(),
+                            )
+                        })?;
+                        if let Some(root_folder_id) = explicit_root_folder_id {
+                            GoogleDriveConfig::shared_drive_folder(drive_id, root_folder_id)
+                        } else {
+                            GoogleDriveConfig::shared_drive(drive_id)
+                        }
+                    }
+                    "shared_drive_folder" => {
+                        if explicit_folder_name.is_some() {
+                            return Err(DesktopError::Config(
+                                "VEIL_GDRIVE_ROOT_MODE=shared_drive_folder conflicts with VEIL_GDRIVE_FOLDER_NAME"
+                                    .to_owned(),
+                            ));
+                        }
+                        if explicit_root_folder_id.is_some() && explicit_folder_id.is_some() {
+                            return Err(DesktopError::Config(
+                                "cannot set both VEIL_GDRIVE_ROOT_FOLDER_ID and VEIL_GDRIVE_FOLDER_ID"
+                                    .to_owned(),
+                            ));
+                        }
+                        let drive_id = explicit_shared_drive_id.ok_or_else(|| {
+                            DesktopError::Config(
+                                "missing required environment variable `VEIL_GDRIVE_SHARED_DRIVE_ID` for configured storage backend"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let folder_id = explicit_root_folder_id
+                            .or(explicit_folder_id)
+                            .ok_or_else(|| {
+                                DesktopError::Config(
+                                    "VEIL_GDRIVE_ROOT_MODE=shared_drive_folder requires VEIL_GDRIVE_ROOT_FOLDER_ID or VEIL_GDRIVE_FOLDER_ID"
+                                        .to_owned(),
+                                )
+                            })?;
+                        GoogleDriveConfig::shared_drive_folder(drive_id, folder_id)
+                    }
+                    other => {
+                        return Err(DesktopError::Config(format!(
+                            "invalid VEIL_GDRIVE_ROOT_MODE `{other}`; expected `drive_folder`, `app_data_folder`, `shared_drive`, or `shared_drive_folder`"
+                        )));
+                    }
+                };
+
+                if let Some(api_url) = optional_env_no_control(&lookup, "VEIL_GDRIVE_API_BASE_URL")?
+                {
+                    cfg = cfg.with_api_base_url(api_url);
+                }
+                if let Some(upload_url) =
+                    optional_env_no_control(&lookup, "VEIL_GDRIVE_UPLOAD_BASE_URL")?
+                {
+                    cfg = cfg.with_upload_base_url(upload_url);
+                }
+                if parse_env_bool(&lookup, "VEIL_GDRIVE_ALLOW_INSECURE_HTTP", false)? {
+                    cfg = cfg.with_allow_insecure_http(true);
+                }
+                Self::GoogleDrive {
+                    config: cfg,
+                    bearer_token,
+                }
+            }
+            other => {
+                return Err(DesktopError::Config(format!(
+                    "unsupported {ENV_STORAGE_BACKEND} value `{other}`; expected one of: nextcloud, s3, onedrive, gdrive"
+                )));
+            }
+        };
+
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Validates this storage backend configuration fail-closed without leaking secrets.
+    pub fn validate(&self) -> Result<(), DesktopError> {
+        match self {
+            Self::Nextcloud { .. } => Ok(()),
+            Self::S3(cfg) => {
+                validate_cloud_endpoint_url(
+                    "VEIL_S3_ENDPOINT",
+                    &cfg.endpoint,
+                    cfg.allow_insecure_http,
+                    "VEIL_S3_ALLOW_INSECURE_HTTP",
+                )?;
+                validate_no_control_or_whitespace_secret(
+                    "VEIL_S3_ACCESS_KEY_ID",
+                    cfg.credentials.access_key_id(),
+                )?;
+                validate_no_control_or_whitespace_secret(
+                    "VEIL_S3_SECRET_ACCESS_KEY",
+                    cfg.credentials.secret_access_key().expose_secret(),
+                )?;
+                if let Some(tok) = cfg.credentials.session_token() {
+                    validate_no_control_or_whitespace_secret(
+                        "VEIL_S3_SESSION_TOKEN",
+                        tok.expose_secret(),
+                    )?;
+                }
+                if contains_ascii_control(&cfg.bucket) {
+                    return Err(DesktopError::Config(
+                        "invalid VEIL_S3_BUCKET: ASCII control characters are not permitted"
+                            .to_owned(),
+                    ));
+                }
+                if contains_ascii_control(&cfg.region) {
+                    return Err(DesktopError::Config(
+                        "invalid VEIL_S3_REGION: ASCII control characters are not permitted"
+                            .to_owned(),
+                    ));
+                }
+                if cfg
+                    .key_prefix
+                    .as_deref()
+                    .is_some_and(contains_ascii_control)
+                {
+                    return Err(DesktopError::Config(
+                        "invalid VEIL_S3_KEY_PREFIX: ASCII control characters are not permitted"
+                            .to_owned(),
+                    ));
+                }
+                cfg.validate().map_err(|err| {
+                    DesktopError::Config(format!("invalid S3 storage configuration: {err}"))
+                })
+            }
+            Self::OneDrive { config, .. } => {
+                validate_cloud_endpoint_url(
+                    "VEIL_ONEDRIVE_GRAPH_BASE_URL",
+                    &config.graph_base_url,
+                    config.allow_insecure_http,
+                    "VEIL_ONEDRIVE_ALLOW_INSECURE_HTTP",
+                )?;
+                config.validate().map(|_| ()).map_err(|err| {
+                    DesktopError::Config(format!("invalid OneDrive storage configuration: {err}"))
+                })
+            }
+            Self::GoogleDrive { config, .. } => validate_google_drive_config(config),
+        }
+    }
+
+    /// Constructs a live [`StorageBackend`] driver from this configuration.
+    pub fn build_storage_backend(
+        &self,
+        fallback_sync_root: Option<&Path>,
+    ) -> Result<Arc<dyn StorageBackend>, DesktopError> {
+        Ok(self.build_configured_backend(fallback_sync_root)?.as_dyn())
+    }
+
+    pub(crate) fn build_configured_backend(
+        &self,
+        fallback_sync_root: Option<&Path>,
+    ) -> Result<ConfiguredStorageBackend, DesktopError> {
+        self.validate()?;
+        match self {
+            Self::Nextcloud { sync_root } => {
+                let effective_root = sync_root
+                    .as_deref()
+                    .or(fallback_sync_root)
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| {
+                        DesktopError::Config(
+                            "Nextcloud sync root not configured; set VEIL_SYNC_ROOT or VEIL_NEXTCLOUD_SYNC_DIR"
+                                .to_owned(),
+                        )
+                    })?;
+                let cfg = NextcloudSyncConfig::from_nextcloud_root(effective_root);
+                let backend = Arc::new(NextcloudSyncBackend::new(cfg)?);
+                Ok(ConfiguredStorageBackend::Nextcloud(backend))
+            }
+            Self::S3(cfg) => {
+                let backend = Arc::new(S3StorageBackend::new(cfg.clone())?);
+                Ok(ConfiguredStorageBackend::Generic(
+                    backend as Arc<dyn StorageBackend>,
+                ))
+            }
+            Self::OneDrive {
+                config,
+                bearer_token,
+            } => {
+                let provider = Arc::new(StaticBearerTokenProvider::new(bearer_token.clone()));
+                let backend = Arc::new(OneDriveStorageBackend::new(config.clone(), provider)?);
+                Ok(ConfiguredStorageBackend::Generic(
+                    backend as Arc<dyn StorageBackend>,
+                ))
+            }
+            Self::GoogleDrive {
+                config,
+                bearer_token,
+            } => {
+                let provider = Arc::new(ZeroizingGoogleDriveTokenProvider {
+                    token: bearer_token.clone(),
+                });
+                let backend = Arc::new(GoogleDriveStorageBackend::new(config.clone(), provider)?);
+                Ok(ConfiguredStorageBackend::Generic(
+                    backend as Arc<dyn StorageBackend>,
+                ))
+            }
+        }
+    }
+}
+
 /// Runtime configuration for [`DesktopAppState`].
 #[derive(Debug, Clone)]
 pub struct DesktopRuntimeConfig {
@@ -109,6 +950,10 @@ pub struct DesktopRuntimeConfig {
     pub config_dir: PathBuf,
     /// Optional local Nextcloud sync root housing `/Veil/<opaque-workspace-id>/<opaque-blob-id>`.
     pub sync_root: Option<PathBuf>,
+    /// Selected blind storage backend (`nextcloud`, `s3`, `onedrive`, or `gdrive`).
+    pub storage_backend: StorageBackendConfig,
+    /// Sandbox enforcement policy (`platform_adaptive` or `strict_fail_closed`).
+    pub sandbox_enforcement: SandboxEnforcementMode,
     /// Optional explicit 64-hex SHA-256 fingerprint pin for the server's Ed25519 capability key.
     pub pinned_capability_key_fingerprint: Option<String>,
     /// Argon2id parameters used for keystore operations.
@@ -117,25 +962,56 @@ pub struct DesktopRuntimeConfig {
 
 impl DesktopRuntimeConfig {
     /// Resolves desktop configuration from standard `VEIL_*` environment variables,
-    /// falling back to isolated loopback development defaults.
+    /// failing closed on non-UTF-8 or invalid values and falling back to isolated
+    /// loopback development defaults when unset.
     pub fn from_env() -> Result<Self, DesktopError> {
-        let env_cfg = ClientEnvironmentConfig::from_env();
-        let sync_root = std::env::var("VEIL_SYNC_ROOT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .or(env_cfg.nextcloud_sync_dir);
         let config_dir = SessionStore::default_config_dir()?;
+        Self::from_env_os_lookup(|key| std::env::var_os(key), config_dir)
+    }
+
+    /// Resolves desktop configuration from a caller-provided string environment lookup
+    /// closure, enabling deterministic unit testing of all 4 storage backends without
+    /// mutating global process environment variables.
+    pub fn from_env_lookup<F>(lookup: F, default_config_dir: PathBuf) -> Result<Self, DesktopError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_env_os_lookup(|key| lookup(key).map(OsString::from), default_config_dir)
+    }
+
+    /// Resolves desktop configuration from a caller-provided OS environment lookup closure,
+    /// failing closed with [`DesktopError::Config`] if any inspected `VEIL_*` variable
+    /// contains non-UTF-8 bytes or invalid configuration values.
+    pub fn from_env_os_lookup<F>(
+        lookup: F,
+        default_config_dir: PathBuf,
+    ) -> Result<Self, DesktopError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let defaults = ClientEnvironmentConfig::default();
+        let server_url =
+            optional_env_no_control(&lookup, "VEIL_SERVER_URL")?.unwrap_or(defaults.server_url);
+        let nextcloud_url = optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_URL")?
+            .unwrap_or(defaults.nextcloud_url);
+        validate_service_url("VEIL_SERVER_URL", &server_url)?;
+        validate_service_url("VEIL_NEXTCLOUD_URL", &nextcloud_url)?;
+        let sync_root = match optional_env_no_control(&lookup, "VEIL_SYNC_ROOT")? {
+            Some(path) => Some(PathBuf::from(path)),
+            None => optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_SYNC_DIR")?.map(PathBuf::from),
+        };
         let pinned_capability_key_fingerprint =
-            std::env::var("VEIL_SERVER_CAPABILITY_KEY_FINGERPRINT")
-                .ok()
-                .filter(|v| !v.trim().is_empty());
+            optional_env_no_control(&lookup, "VEIL_SERVER_CAPABILITY_KEY_FINGERPRINT")?;
+        let storage_backend = StorageBackendConfig::from_env_os_lookup(&lookup, sync_root.clone())?;
+        let sandbox_cfg = SandboxSecurityConfig::from_env_os_lookup(&lookup)?;
 
         Ok(Self {
-            server_url: env_cfg.server_url,
-            nextcloud_url: env_cfg.nextcloud_url,
-            config_dir,
+            server_url,
+            nextcloud_url,
+            config_dir: default_config_dir,
             sync_root,
+            storage_backend,
+            sandbox_enforcement: sandbox_cfg.enforcement,
             pinned_capability_key_fingerprint,
             kdf_params: KdfParams::owasp_recommended(),
         })
@@ -355,8 +1231,9 @@ pub struct DesktopAppState {
     session: Mutex<SessionSlot>,
     active_documents: Mutex<ActiveDocumentsState>,
     custom_storage_backend: Mutex<Option<Arc<dyn StorageBackend>>>,
-    default_nextcloud_backend: Mutex<Option<Arc<NextcloudSyncBackend>>>,
+    configured_storage_backend: Mutex<Option<ConfiguredStorageBackend>>,
     display_protection: Mutex<Option<Arc<DisplayProtectionManager>>>,
+    sandbox_posture: Mutex<Arc<SandboxPostureManager>>,
     watermark_state: Mutex<Arc<WatermarkState>>,
     document_close_hooks: Mutex<Vec<DocumentCloseHook>>,
     document_loss_hooks: Mutex<Vec<DocumentLossHook>>,
@@ -368,6 +1245,7 @@ impl fmt::Debug for DesktopAppState {
         let doc_count = lock_unpoisoned(&self.active_documents).docs.len();
         f.debug_struct("DesktopAppState")
             .field("server_url", &self.config.server_url)
+            .field("storage_backend", &self.config.storage_backend.kind())
             .field("csp_enforced", &self.csp_enforced)
             .field("session", &session_dbg)
             .field("open_document_sessions", &doc_count)
@@ -386,12 +1264,18 @@ impl DesktopAppState {
     /// deterministic time-sensitive tests (e.g., capability claim expiry).
     pub fn with_clock(config: DesktopRuntimeConfig, clock: CliClock) -> Result<Self, DesktopError> {
         validate_embedded_security_configs()?;
+        validate_service_url("VEIL_SERVER_URL", &config.server_url)?;
+        validate_service_url("VEIL_NEXTCLOUD_URL", &config.nextcloud_url)?;
+        config.storage_backend.validate()?;
         let api = VeilApiClient::new(&config.server_url)?;
         let store = SessionStore::new(config.config_dir.clone());
         let session_registry = PurgeRegistry::new();
         let termination_guard = session_registry.termination_guard();
         let watermark_state = Arc::new(WatermarkState::new());
         let _watermark_purge_hook = watermark_state.register_purge_hook(&session_registry);
+        let sandbox_posture = Arc::new(SandboxPostureManager::new(SandboxSecurityConfig {
+            enforcement: config.sandbox_enforcement,
+        }));
 
         Ok(Self {
             config,
@@ -404,12 +1288,58 @@ impl DesktopAppState {
             session: Mutex::new(SessionSlot::Unauthenticated),
             active_documents: Mutex::new(ActiveDocumentsState::default()),
             custom_storage_backend: Mutex::new(None),
-            default_nextcloud_backend: Mutex::new(None),
+            configured_storage_backend: Mutex::new(None),
             display_protection: Mutex::new(None),
+            sandbox_posture: Mutex::new(sandbox_posture),
             watermark_state: Mutex::new(watermark_state),
             document_close_hooks: Mutex::new(Vec::new()),
             document_loss_hooks: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Returns the active [`SandboxPostureManager`] governing OS sandbox enforcement.
+    #[must_use]
+    pub fn sandbox_posture_manager(&self) -> Arc<SandboxPostureManager> {
+        Arc::clone(&lock_unpoisoned(&self.sandbox_posture))
+    }
+
+    /// Replaces the [`SandboxPostureManager`] (enabling deterministic cross-platform DI in tests).
+    pub fn attach_sandbox_posture(&self, manager: Arc<SandboxPostureManager>) {
+        if let Ok(mut guard) = self.sandbox_posture.lock() {
+            *guard = manager;
+        } else {
+            tracing::error!(
+                "sandbox posture manager mutex poisoned during attach; keeping fail-closed state"
+            );
+        }
+    }
+
+    /// Verifies that the active OS sandbox posture satisfies configured enforcement policy,
+    /// failing closed on strict-mode non-compliance or mutex poisoning.
+    pub fn ensure_sandbox_allowed(&self) -> Result<(), DesktopError> {
+        let manager = match self.sandbox_posture.lock() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(_poisoned) => {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "sandbox posture state lock poisoned; failing closed".to_owned(),
+                ));
+            }
+        };
+        manager.ensure_sandbox_allowed()
+    }
+
+    /// Returns the combined non-secret security posture snapshot (`get_security_posture`).
+    #[must_use]
+    pub fn security_posture(&self) -> DesktopSecurityPostureDto {
+        let display_snapshot = self.display_protection_manager().map(|mgr| mgr.snapshot());
+        self.sandbox_posture_manager()
+            .snapshot(display_snapshot, self.csp_enforced)
+    }
+
+    /// Returns the active blind storage backend kind (`nextcloud`, `s3`, `onedrive`, `gdrive`).
+    #[must_use]
+    pub const fn storage_backend_kind(&self) -> &'static str {
+        self.config.storage_backend.kind()
     }
 
     /// Returns the shared authoritative [`WatermarkState`] attached to this desktop state.
@@ -469,7 +1399,8 @@ impl DesktopAppState {
             ],
             server_url: self.api.base_url().to_owned(),
             nextcloud_url: self.config.nextcloud_url.clone(),
-            sync_root_configured: self.config.sync_root.is_some(),
+            storage_backend: self.config.storage_backend.kind().to_owned(),
+            sync_root_configured: self.effective_nextcloud_sync_root().is_some(),
             platform: std::env::consts::OS.to_owned(),
             csp_enforced: self.csp_enforced,
             open_document_sessions: self.open_document_session_count(),
@@ -1213,6 +2144,7 @@ impl DesktopAppState {
         requested_mode: Option<CapabilityAccessMode>,
     ) -> Result<OpenDocumentSessionDto, DesktopError> {
         self.ensure_display_capture_protection_for_document_access()?;
+        self.ensure_sandbox_allowed()?;
         let initial_display_guard = self.current_display_protection_manager_and_epoch()?;
 
         let op_registry = PurgeRegistry::new();
@@ -1361,7 +2293,10 @@ impl DesktopAppState {
 
         // Re-verify display-capture protection AFTER all `.await` boundaries and
         // decryption, strictly BEFORE acquiring `session -> active_documents`.
-        if let Err(err) = self.ensure_display_capture_protection_for_document_access() {
+        if let Err(err) = self
+            .ensure_display_capture_protection_for_document_access()
+            .and_then(|()| self.ensure_sandbox_allowed())
+        {
             let _ = active_doc.purge_and_close();
             drop(active_doc);
             return Err(err);
@@ -1979,10 +2914,19 @@ impl DesktopAppState {
     // Workspace Browser Helpers (#34)
     // -----------------------------------------------------------------------
 
+    fn effective_nextcloud_sync_root(&self) -> Option<&Path> {
+        match &self.config.storage_backend {
+            StorageBackendConfig::Nextcloud { sync_root } => {
+                sync_root.as_deref().or(self.config.sync_root.as_deref())
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the configured local Nextcloud sync root directory, if set.
     #[must_use]
     pub fn sync_root(&self) -> Option<&Path> {
-        self.config.sync_root.as_deref()
+        self.effective_nextcloud_sync_root()
     }
 
     /// Registers or clears a pluggable [`StorageBackend`] (`NextcloudSyncBackend`,
@@ -1999,20 +2943,21 @@ impl DesktopAppState {
         self
     }
 
-    /// Returns the currently registered custom [`StorageBackend`], or the cached
-    /// default [`NextcloudSyncBackend`] if already initialized.
+    /// Returns the currently registered custom [`StorageBackend`], or lazily initializes
+    /// and caches the configured storage backend (`Nextcloud`, `S3`, `OneDrive`, or `GoogleDrive`)
+    /// so workspace discovery works immediately before the first mount.
     #[must_use]
     pub fn storage_backend(&self) -> Option<Arc<dyn StorageBackend>> {
         if let Some(custom) = lock_unpoisoned(&self.custom_storage_backend).clone() {
             return Some(custom);
         }
-        lock_unpoisoned(&self.default_nextcloud_backend)
-            .clone()
-            .map(|nc| nc as Arc<dyn StorageBackend>)
+        self.get_or_init_configured_backend()
+            .ok()
+            .map(|backend| backend.as_dyn())
     }
 
-    /// Resolves the active [`StorageBackend`] (registered pluggable driver or cached
-    /// [`NextcloudSyncBackend`] for `config.sync_root`) and ensures `workspace_id` is mounted.
+    /// Resolves the active [`StorageBackend`] (registered pluggable driver or configured
+    /// `Nextcloud` / `S3` / `OneDrive` / `GoogleDrive` driver) and ensures `workspace_id` is mounted.
     pub async fn resolve_mounted_storage_backend(
         &self,
         workspace_id: &WorkspaceId,
@@ -2023,9 +2968,10 @@ impl DesktopAppState {
             custom.mount_workspace(&storage_ws).await?;
             return Ok(custom);
         }
-        let nextcloud = self.get_or_init_nextcloud_backend()?;
-        nextcloud.mount_workspace(&storage_ws).await?;
-        Ok(nextcloud as Arc<dyn StorageBackend>)
+        let configured = self.get_or_init_configured_backend()?;
+        let backend = configured.as_dyn();
+        backend.mount_workspace(&storage_ws).await?;
+        Ok(backend)
     }
 
     /// Returns the active authenticated server session identifier, or a typed
@@ -2217,7 +3163,7 @@ impl DesktopAppState {
             }
         }
 
-        if let Some(sync_root) = self.config.sync_root.as_deref() {
+        if let Some(sync_root) = self.effective_nextcloud_sync_root() {
             let veil_dir = sync_root.join(NEXTCLOUD_VEIL_ROOT_DIR);
             if let Ok(entries) = fs::read_dir(veil_dir) {
                 for entry in entries.flatten() {
@@ -2510,21 +3456,17 @@ impl DesktopAppState {
         Ok(op_registry.register_secret(keypair))
     }
 
-    fn get_or_init_nextcloud_backend(&self) -> Result<Arc<NextcloudSyncBackend>, DesktopError> {
-        let mut slot = lock_unpoisoned(&self.default_nextcloud_backend);
+    fn get_or_init_configured_backend(&self) -> Result<ConfiguredStorageBackend, DesktopError> {
+        let mut slot = lock_unpoisoned(&self.configured_storage_backend);
         if let Some(existing) = slot.as_ref() {
-            return Ok(Arc::clone(existing));
+            return Ok(existing.clone());
         }
-        let sync_root = self.config.sync_root.clone().ok_or_else(|| {
-            DesktopError::Config(
-                "Nextcloud sync root not configured; set VEIL_SYNC_ROOT or VEIL_NEXTCLOUD_SYNC_DIR"
-                    .to_owned(),
-            )
-        })?;
-        let config = NextcloudSyncConfig::from_nextcloud_root(sync_root);
-        let backend = Arc::new(NextcloudSyncBackend::new(config)?);
-        *slot = Some(Arc::clone(&backend));
-        Ok(backend)
+        let built = self
+            .config
+            .storage_backend
+            .build_configured_backend(self.config.sync_root.as_deref())?;
+        *slot = Some(built.clone());
+        Ok(built)
     }
 
     async fn resolve_mounted_backend_for_listing(
@@ -2537,10 +3479,18 @@ impl DesktopAppState {
             custom.mount_workspace(&storage_ws).await?;
             return Ok((custom, Vec::new()));
         }
-        let nextcloud = self.get_or_init_nextcloud_backend()?;
-        nextcloud.mount_workspace(&storage_ws).await?;
-        let conflicts = nextcloud.list_conflicts(&storage_ws)?;
-        Ok((nextcloud as Arc<dyn StorageBackend>, conflicts))
+        let configured = self.get_or_init_configured_backend()?;
+        match configured {
+            ConfiguredStorageBackend::Nextcloud(nextcloud) => {
+                nextcloud.mount_workspace(&storage_ws).await?;
+                let conflicts = nextcloud.list_conflicts(&storage_ws)?;
+                Ok((nextcloud as Arc<dyn StorageBackend>, conflicts))
+            }
+            ConfiguredStorageBackend::Generic(backend) => {
+                backend.mount_workspace(&storage_ws).await?;
+                Ok((backend, Vec::new()))
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3048,6 +3998,8 @@ mod tests {
             nextcloud_url: "http://127.0.0.1:8088".to_owned(),
             config_dir: tmp.path().join("cfg"),
             sync_root: Some(tmp.path().join("sync")),
+            storage_backend: StorageBackendConfig::default(),
+            sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
         })
@@ -3276,5 +4228,794 @@ mod tests {
             DesktopError::SecurityPolicyViolation(ref msg) if msg.contains("poisoned")
         ));
         assert!(state.display_protection_manager().is_none());
+    }
+
+    fn env_lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_backend_config_parses_and_builds_all_four_backends_and_redacts_secrets() {
+        let tmp = tempdir().unwrap();
+        let sync_dir = tmp.path().join("nextcloud-sync");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let sync_str = sync_dir.to_string_lossy().into_owned();
+
+        // 1. Default / Nextcloud
+        let nc_cfg = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[("VEIL_SYNC_ROOT", &sync_str)]),
+            tmp.path().join("cfg-nc"),
+        )
+        .unwrap();
+        assert_eq!(nc_cfg.storage_backend.kind(), "nextcloud");
+        let nc_backend = nc_cfg
+            .storage_backend
+            .build_storage_backend(nc_cfg.sync_root.as_deref())
+            .unwrap();
+        assert_eq!(nc_backend.mounted_workspaces().await.unwrap().len(), 0);
+        let nc_state = DesktopAppState::new(nc_cfg).unwrap();
+        assert_eq!(nc_state.app_status().storage_backend, "nextcloud");
+
+        // 2. S3 (with secret redaction check)
+        let s3_secret = "S3_SUPER_SECRET_ACCESS_KEY_99999";
+        let s3_access = "AKIA_VEIL_TEST_KEY_ID_99999";
+        let s3_session = "S3_SESSION_TOKEN_SECRET_99999";
+        let s3_cfg = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "s3"),
+                ("VEIL_S3_ENDPOINT", "https://s3.us-east-1.amazonaws.com"),
+                ("VEIL_S3_BUCKET", "veil-blind-vault-bucket"),
+                ("VEIL_S3_REGION", "us-east-1"),
+                ("VEIL_S3_ACCESS_KEY_ID", s3_access),
+                ("VEIL_S3_SECRET_ACCESS_KEY", s3_secret),
+                ("VEIL_S3_SESSION_TOKEN", s3_session),
+                ("VEIL_S3_KEY_PREFIX", "tenant-a"),
+                ("VEIL_S3_FORCE_PATH_STYLE", "true"),
+            ]),
+            tmp.path().join("cfg-s3"),
+        )
+        .unwrap();
+        assert_eq!(s3_cfg.storage_backend.kind(), "s3");
+        let s3_dbg = format!("{:?}", s3_cfg.storage_backend);
+        assert!(!s3_dbg.contains(s3_secret));
+        assert!(!s3_dbg.contains(s3_access));
+        assert!(!s3_dbg.contains(s3_session));
+        let s3_backend = s3_cfg.storage_backend.build_storage_backend(None).unwrap();
+        assert_eq!(s3_backend.mounted_workspaces().await.unwrap().len(), 0);
+        let s3_state = DesktopAppState::new(s3_cfg).unwrap();
+        assert_eq!(s3_state.app_status().storage_backend, "s3");
+
+        // 3. OneDrive (with secret redaction check)
+        let od_token = "ONEDRIVE_BEARER_SECRET_TOKEN_77777";
+        let od_cfg = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "onedrive"),
+                ("VEIL_ONEDRIVE_BEARER_TOKEN", od_token),
+                ("VEIL_ONEDRIVE_DRIVE_TARGET", "drive:b!12345"),
+                ("VEIL_ONEDRIVE_ROOT_PATH", "/VeilVault"),
+            ]),
+            tmp.path().join("cfg-od"),
+        )
+        .unwrap();
+        assert_eq!(od_cfg.storage_backend.kind(), "onedrive");
+        let od_dbg = format!("{:?}", od_cfg.storage_backend);
+        assert!(od_dbg.contains("[REDACTED]"));
+        assert!(!od_dbg.contains(od_token));
+        let od_backend = od_cfg.storage_backend.build_storage_backend(None).unwrap();
+        assert_eq!(od_backend.mounted_workspaces().await.unwrap().len(), 0);
+        let od_state = DesktopAppState::new(od_cfg).unwrap();
+        assert_eq!(od_state.app_status().storage_backend, "onedrive");
+
+        // 4. Google Drive (with secret redaction check + shared drive support)
+        let gd_token = "GDRIVE_OAUTH_SECRET_TOKEN_88888";
+        let gd_cfg = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "gdrive"),
+                ("VEIL_GDRIVE_BEARER_TOKEN", gd_token),
+                ("VEIL_GDRIVE_ROOT_MODE", "shared_drive"),
+                ("VEIL_GDRIVE_SHARED_DRIVE_ID", "0AM_VeilSharedDrive"),
+                ("VEIL_GDRIVE_ROOT_FOLDER_ID", "1RootFolderId"),
+            ]),
+            tmp.path().join("cfg-gd"),
+        )
+        .unwrap();
+        assert_eq!(gd_cfg.storage_backend.kind(), "gdrive");
+        let gd_dbg = format!("{:?}", gd_cfg.storage_backend);
+        assert!(gd_dbg.contains("[REDACTED]"));
+        assert!(!gd_dbg.contains(gd_token));
+        let gd_backend = gd_cfg.storage_backend.build_storage_backend(None).unwrap();
+        assert_eq!(gd_backend.mounted_workspaces().await.unwrap().len(), 0);
+        let gd_state = DesktopAppState::new(gd_cfg).unwrap();
+        assert_eq!(gd_state.app_status().storage_backend, "gdrive");
+    }
+
+    #[test]
+    fn storage_backend_config_fails_closed_on_unknown_missing_insecure_and_invalid_inputs() {
+        let tmp = tempdir().unwrap();
+
+        // Unknown backend
+        let err = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[("VEIL_STORAGE_BACKEND", "dropbox")]),
+            tmp.path().join("cfg"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DesktopError::Config(_)));
+
+        // S3 missing required env
+        assert!(matches!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "s3"),
+                    ("VEIL_S3_ENDPOINT", "https://s3.us-east-1.amazonaws.com"),
+                ]),
+                tmp.path().join("cfg"),
+            ),
+            Err(DesktopError::Config(_))
+        ));
+
+        // S3 cleartext HTTP rejected without explicit opt-in
+        assert!(matches!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "s3"),
+                    ("VEIL_S3_ENDPOINT", "http://127.0.0.1:9000"),
+                    ("VEIL_S3_BUCKET", "veil-bucket"),
+                    ("VEIL_S3_REGION", "us-east-1"),
+                    ("VEIL_S3_ACCESS_KEY_ID", "AKIA"),
+                    ("VEIL_S3_SECRET_ACCESS_KEY", "SECRET"),
+                ]),
+                tmp.path().join("cfg"),
+            ),
+            Err(DesktopError::Config(_))
+        ));
+
+        // OneDrive invalid bearer token (CRLF injection) never leaked in error
+        let bad_od_tok = "BAD_SECRET_TOKEN\r\nX-Injected: 1";
+        let od_err = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "onedrive"),
+                ("VEIL_ONEDRIVE_BEARER_TOKEN", bad_od_tok),
+            ]),
+            tmp.path().join("cfg"),
+        )
+        .unwrap_err();
+        assert!(matches!(od_err, DesktopError::Config(_)));
+        assert!(!od_err.to_string().contains("BAD_SECRET_TOKEN"));
+
+        // Google Drive missing shared drive ID & invalid token redaction
+        let invalid_gdrive_token = "BAD_GD_SECRET token-with-space";
+        let gd_err = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "gdrive"),
+                ("VEIL_GDRIVE_BEARER_TOKEN", invalid_gdrive_token),
+            ]),
+            tmp.path().join("cfg"),
+        )
+        .unwrap_err();
+        assert!(matches!(gd_err, DesktopError::Config(_)));
+        assert!(!gd_err.to_string().contains("BAD_GD_SECRET"));
+
+        assert!(matches!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "gdrive"),
+                    ("VEIL_GDRIVE_BEARER_TOKEN", "valid_token"),
+                    ("VEIL_GDRIVE_ROOT_MODE", "shared_drive"),
+                ]),
+                tmp.path().join("cfg"),
+            ),
+            Err(DesktopError::Config(_))
+        ));
+
+        // Google Drive cleartext HTTP rejected without explicit opt-in
+        assert!(matches!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "gdrive"),
+                    ("VEIL_GDRIVE_BEARER_TOKEN", "valid_token"),
+                    ("VEIL_GDRIVE_API_BASE_URL", "http://127.0.0.1:9999"),
+                ]),
+                tmp.path().join("cfg"),
+            ),
+            Err(DesktopError::Config(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn storage_backend_config_rejects_crlf_malformed_urls_userinfo_conflicts_and_redacts_errors() {
+        let tmp = tempdir().unwrap();
+
+        // 1. CRLF / control-char injection rejected in S3 credentials, bucket/region/prefix, and all cloud URLs.
+        let s3_crlf_cases: &[(&str, &str)] = &[
+            ("VEIL_S3_ACCESS_KEY_ID", "AKIA_CANARY_111\r\nX-Injected: 1"),
+            (
+                "VEIL_S3_SECRET_ACCESS_KEY",
+                "SECRET_CANARY_222\r\nX-Injected: 1",
+            ),
+            (
+                "VEIL_S3_SESSION_TOKEN",
+                "SESSION_CANARY_333\r\nX-Injected: 1",
+            ),
+            (
+                "VEIL_S3_ENDPOINT",
+                "https://s3.example.com/\r\nX-Injected: 1",
+            ),
+            ("VEIL_S3_BUCKET", "veil-bucket\nnewline"),
+            ("VEIL_S3_REGION", "us-east-1\0null"),
+            ("VEIL_S3_KEY_PREFIX", "tenant\ttab"),
+        ];
+        for &(field, bad_val) in s3_crlf_cases {
+            let mut vars = vec![
+                ("VEIL_STORAGE_BACKEND", "s3"),
+                ("VEIL_S3_ENDPOINT", "https://s3.us-east-1.amazonaws.com"),
+                ("VEIL_S3_BUCKET", "veil-bucket"),
+                ("VEIL_S3_REGION", "us-east-1"),
+                ("VEIL_S3_ACCESS_KEY_ID", "AKIA_VALID"),
+                ("VEIL_S3_SECRET_ACCESS_KEY", "SECRET_VALID"),
+            ];
+            if let Some(entry) = vars.iter_mut().find(|(k, _)| *k == field) {
+                entry.1 = bad_val;
+            } else {
+                vars.push((field, bad_val));
+            }
+            let err =
+                DesktopRuntimeConfig::from_env_lookup(env_lookup(&vars), tmp.path().join("cfg"))
+                    .unwrap_err();
+            let err_msg = format!("{err} | {err:?}");
+            assert!(
+                matches!(err, DesktopError::Config(_)),
+                "expected Config error for {field}"
+            );
+            assert!(
+                !err_msg.contains("CANARY_") && !err_msg.contains("X-Injected"),
+                "error for {field} leaked raw secret/payload: {err_msg}"
+            );
+        }
+
+        // 2. Malformed S3 endpoint URL with embedded secret canary must NEVER echo raw URL in Display or Debug.
+        let canary_url = "not-a-url://URL_EMBEDDED_PASS_CANARY_555:bad";
+        let s3_url_err = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "s3"),
+                ("VEIL_S3_ENDPOINT", canary_url),
+                ("VEIL_S3_BUCKET", "veil-bucket"),
+                ("VEIL_S3_REGION", "us-east-1"),
+                ("VEIL_S3_ACCESS_KEY_ID", "AKIA_VALID"),
+                ("VEIL_S3_SECRET_ACCESS_KEY", "SECRET_VALID"),
+            ]),
+            tmp.path().join("cfg"),
+        )
+        .unwrap_err();
+        let s3_url_msg = format!("{s3_url_err} | {s3_url_err:?}");
+        assert!(
+            !s3_url_msg.contains("URL_EMBEDDED_PASS_CANARY_555"),
+            "malformed S3 endpoint error leaked raw URL: {s3_url_msg}"
+        );
+
+        // 3. Cloud endpoint URLs reject CRLF, empty host (`https://`), embedded userinfo, query, fragment.
+        for bad_url in [
+            "https://graph.microsoft.com/v1.0\r\nX-Injected: evil",
+            "https://",
+            "https://user:URL_USERINFO_CANARY@graph.microsoft.com/v1.0",
+            "https://graph.microsoft.com/v1.0?foo=bar",
+            "https://graph.microsoft.com/v1.0#frag",
+        ] {
+            let err = DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "onedrive"),
+                    ("VEIL_ONEDRIVE_BEARER_TOKEN", "valid_od_token"),
+                    ("VEIL_ONEDRIVE_GRAPH_BASE_URL", bad_url),
+                ]),
+                tmp.path().join("cfg"),
+            )
+            .unwrap_err();
+            assert!(!err.to_string().contains("URL_USERINFO_CANARY"));
+        }
+
+        for url_var in ["VEIL_GDRIVE_API_BASE_URL", "VEIL_GDRIVE_UPLOAD_BASE_URL"] {
+            for bad_url in [
+                "https://www.googleapis.com/drive/v3\r\nX-Injected: evil",
+                "https://",
+                "https://user:GDRIVE_CANARY@evil.com/drive/v3",
+                "https://www.googleapis.com/drive/v3?key=secret",
+                "https://www.googleapis.com/drive/v3#frag",
+            ] {
+                let err = DesktopRuntimeConfig::from_env_lookup(
+                    env_lookup(&[
+                        ("VEIL_STORAGE_BACKEND", "gdrive"),
+                        ("VEIL_GDRIVE_BEARER_TOKEN", "valid_gd_token"),
+                        (url_var, bad_url),
+                    ]),
+                    tmp.path().join("cfg"),
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, DesktopError::Config(_)),
+                    "expected {url_var}={bad_url:?} to fail closed"
+                );
+                assert!(!err.to_string().contains("GDRIVE_CANARY"));
+            }
+        }
+    }
+
+    #[test]
+    fn storage_backend_config_rejects_conflicting_root_and_drive_target_env_vars() {
+        let tmp = tempdir().unwrap();
+
+        // Conflicting Google Drive root mode env combinations must fail closed.
+        let gdrive_conflicts: &[&[(&str, &str)]] = &[
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "app_data_folder"),
+                ("VEIL_GDRIVE_SHARED_DRIVE_ID", "0ABcDef"),
+            ],
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "app_data_folder"),
+                ("VEIL_GDRIVE_FOLDER_NAME", "Veil"),
+            ],
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "app_data_folder"),
+                ("VEIL_GDRIVE_FOLDER_ID", "1FolderId"),
+            ],
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "drive_folder"),
+                ("VEIL_GDRIVE_SHARED_DRIVE_ID", "0ABcDef"),
+            ],
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "drive_folder"),
+                ("VEIL_GDRIVE_FOLDER_ID", "1FolderId"),
+            ],
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "shared_drive"),
+                ("VEIL_GDRIVE_SHARED_DRIVE_ID", "0ABcDef"),
+                ("VEIL_GDRIVE_FOLDER_NAME", "Veil"),
+            ],
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "shared_drive"),
+                ("VEIL_GDRIVE_SHARED_DRIVE_ID", "0ABcDef"),
+                ("VEIL_GDRIVE_FOLDER_ID", "1FolderId"),
+            ],
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "shared_drive_folder"),
+                ("VEIL_GDRIVE_SHARED_DRIVE_ID", "0ABcDef"),
+                ("VEIL_GDRIVE_FOLDER_ID", "1FolderId"),
+                ("VEIL_GDRIVE_FOLDER_NAME", "Veil"),
+            ],
+        ];
+        for conflict in gdrive_conflicts {
+            let mut vars = vec![
+                ("VEIL_STORAGE_BACKEND", "gdrive"),
+                ("VEIL_GDRIVE_BEARER_TOKEN", "valid_gd_token"),
+            ];
+            vars.extend_from_slice(conflict);
+            assert!(
+                DesktopRuntimeConfig::from_env_lookup(env_lookup(&vars), tmp.path().join("cfg"))
+                    .is_err(),
+                "expected conflicting gdrive env vars {conflict:?} to fail closed"
+            );
+        }
+
+        // 5. Conflicting OneDrive target env combinations must fail closed.
+        let onedrive_conflicts: &[&[(&str, &str)]] = &[
+            &[
+                ("VEIL_ONEDRIVE_DRIVE_TARGET", "me"),
+                ("VEIL_ONEDRIVE_DRIVE_ID", "drv1"),
+            ],
+            &[
+                ("VEIL_ONEDRIVE_DRIVE_TARGET", "me"),
+                ("VEIL_ONEDRIVE_SITE_ID", "site1"),
+            ],
+            &[
+                ("VEIL_ONEDRIVE_DRIVE_TARGET", "app_root"),
+                ("VEIL_ONEDRIVE_DRIVE_ID", "drv1"),
+            ],
+            &[
+                ("VEIL_ONEDRIVE_DRIVE_TARGET", "app_root"),
+                ("VEIL_ONEDRIVE_SITE_ID", "site1"),
+            ],
+            &[
+                ("VEIL_ONEDRIVE_DRIVE_TARGET", "drive_id"),
+                ("VEIL_ONEDRIVE_DRIVE_ID", "drv1"),
+                ("VEIL_ONEDRIVE_SITE_ID", "site1"),
+            ],
+            &[
+                ("VEIL_ONEDRIVE_DRIVE_TARGET", "site_drive"),
+                ("VEIL_ONEDRIVE_SITE_ID", "site1"),
+                ("VEIL_ONEDRIVE_DRIVE_ID", "drv1"),
+            ],
+        ];
+        for conflict in onedrive_conflicts {
+            let mut vars = vec![
+                ("VEIL_STORAGE_BACKEND", "onedrive"),
+                ("VEIL_ONEDRIVE_BEARER_TOKEN", "valid_od_token"),
+            ];
+            vars.extend_from_slice(conflict);
+            assert!(
+                DesktopRuntimeConfig::from_env_lookup(env_lookup(&vars), tmp.path().join("cfg"))
+                    .is_err(),
+                "expected conflicting onedrive env vars {conflict:?} to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_app_state_storage_backend_lazily_initializes_before_first_mount() {
+        let tmp = tempdir().unwrap();
+        let sync_dir = tmp.path().join("nc-sync");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let sync_dir_str = sync_dir.to_string_lossy().into_owned();
+
+        let configs = [
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                    ("VEIL_SYNC_ROOT", &sync_dir_str),
+                ]),
+                tmp.path().join("cfg-nc"),
+            )
+            .unwrap(),
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "s3"),
+                    ("VEIL_S3_ENDPOINT", "https://s3.us-east-1.amazonaws.com"),
+                    ("VEIL_S3_BUCKET", "veil-bucket"),
+                    ("VEIL_S3_REGION", "us-east-1"),
+                    ("VEIL_S3_ACCESS_KEY_ID", "AKIA_VALID"),
+                    ("VEIL_S3_SECRET_ACCESS_KEY", "SECRET_VALID"),
+                ]),
+                tmp.path().join("cfg-s3"),
+            )
+            .unwrap(),
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "onedrive"),
+                    ("VEIL_ONEDRIVE_BEARER_TOKEN", "valid_od_token"),
+                ]),
+                tmp.path().join("cfg-od"),
+            )
+            .unwrap(),
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "gdrive"),
+                    ("VEIL_GDRIVE_BEARER_TOKEN", "valid_gd_token"),
+                ]),
+                tmp.path().join("cfg-gd"),
+            )
+            .unwrap(),
+        ];
+
+        for cfg in configs {
+            let kind = cfg.storage_backend.kind();
+            let state = DesktopAppState::new(cfg).unwrap();
+            assert!(
+                state.storage_backend().is_some(),
+                "storage_backend() must lazily initialize before first mount for `{kind}`"
+            );
+        }
+    }
+
+    #[test]
+    fn service_urls_reject_crlf_credentials_query_fragment_insecure_http_and_bad_schemes() {
+        let tmp = tempdir().unwrap();
+
+        let bad_nextcloud_urls = [
+            "https://alice:NC_SECRET_CANARY@nextcloud.example.com",
+            "https://nextcloud.example.com/\r\nX-Inject: 1",
+            "https://nextcloud.example.com?token=NC_SECRET_CANARY",
+            "https://nextcloud.example.com#frag",
+            "http://nextcloud.example.com",
+            "javascript:alert(1)",
+            "not a url at all",
+            "https://nextcloud.example.com\r\n",
+        ];
+        for bad in bad_nextcloud_urls {
+            let err = DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[("VEIL_NEXTCLOUD_URL", bad)]),
+                tmp.path().join("cfg-nc-bad"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                !err.contains("NC_SECRET_CANARY") && !err.contains("javascript"),
+                "VEIL_NEXTCLOUD_URL error must never echo raw secrets or schemes: {err}"
+            );
+
+            // Direct `DesktopAppState::new` must also reject invalid `nextcloud_url`.
+            let direct_cfg = DesktopRuntimeConfig {
+                server_url: "http://127.0.0.1:8080".to_owned(),
+                nextcloud_url: bad.to_owned(),
+                config_dir: tmp.path().join("cfg-nc-direct"),
+                sync_root: None,
+                storage_backend: StorageBackendConfig::Nextcloud { sync_root: None },
+                sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+                pinned_capability_key_fingerprint: None,
+                kdf_params: KdfParams::owasp_recommended(),
+            };
+            let direct_err = DesktopAppState::new(direct_cfg).unwrap_err().to_string();
+            assert!(
+                !direct_err.contains("NC_SECRET_CANARY") && !direct_err.contains("javascript"),
+                "DesktopAppState::new error must never echo raw secrets or schemes: {direct_err}"
+            );
+        }
+
+        // `VEIL_SERVER_URL` with embedded CRLF must be rejected in BOTH `from_env_lookup` and `DesktopAppState::new`.
+        let crlf_server = "https://veil.example.com/\r\nX-Inject: 1";
+        assert!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[("VEIL_SERVER_URL", crlf_server)]),
+                tmp.path().join("cfg-srv-bad"),
+            )
+            .is_err()
+        );
+        let direct_srv_cfg = DesktopRuntimeConfig {
+            server_url: crlf_server.to_owned(),
+            nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+            config_dir: tmp.path().join("cfg-srv-direct"),
+            sync_root: None,
+            storage_backend: StorageBackendConfig::Nextcloud { sync_root: None },
+            sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            pinned_capability_key_fingerprint: None,
+            kdf_params: KdfParams::owasp_recommended(),
+        };
+        assert!(DesktopAppState::new(direct_srv_cfg).is_err());
+
+        // Valid https:// and loopback http:// service URLs continue to succeed.
+        for valid in [
+            "https://nextcloud.example.com",
+            "http://127.0.0.1:8088",
+            "http://localhost:8088",
+            "http://[::1]:8088",
+        ] {
+            let cfg = DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[("VEIL_SERVER_URL", valid), ("VEIL_NEXTCLOUD_URL", valid)]),
+                tmp.path().join("cfg-ok"),
+            )
+            .expect("valid https or loopback http service URL must succeed");
+            assert!(DesktopAppState::new(cfg).is_ok());
+        }
+    }
+
+    #[test]
+    fn onedrive_gdrive_and_runtime_env_vars_reject_trailing_crlf_and_redact_scheme_canary() {
+        let tmp = tempdir().unwrap();
+
+        let onedrive_crlf_cases = [
+            ("VEIL_ONEDRIVE_DRIVE_ID", "drv123\r\n"),
+            ("VEIL_ONEDRIVE_SITE_ID", "site123\r\n"),
+            ("VEIL_ONEDRIVE_ROOT_PATH", "/Veil\r\n"),
+            ("VEIL_ONEDRIVE_LOCAL_SYNC_ROOT", "/tmp/sync\r\n"),
+            ("VEIL_ONEDRIVE_DRIVE_TARGET", "me\r\n"),
+        ];
+        for (key, val) in onedrive_crlf_cases {
+            let vars = [
+                ("VEIL_STORAGE_BACKEND", "onedrive"),
+                ("VEIL_ONEDRIVE_BEARER_TOKEN", "valid_od_token"),
+                (key, val),
+            ];
+            assert!(
+                DesktopRuntimeConfig::from_env_lookup(env_lookup(&vars), tmp.path().join("cfg-od"))
+                    .is_err(),
+                "expected trailing CRLF in `{key}` to be rejected fail-closed"
+            );
+        }
+
+        let gdrive_crlf_cases: &[&[(&str, &str)]] = &[
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "shared_drive"),
+                ("VEIL_GDRIVE_SHARED_DRIVE_ID", "0AM_Drive\r\n"),
+            ],
+            &[("VEIL_GDRIVE_FOLDER_NAME", "Veil\r\n")],
+            &[
+                ("VEIL_GDRIVE_ROOT_MODE", "shared_drive_folder"),
+                ("VEIL_GDRIVE_SHARED_DRIVE_ID", "0AM_Drive"),
+                ("VEIL_GDRIVE_ROOT_FOLDER_ID", "1Folder\r\n"),
+            ],
+            &[("VEIL_GDRIVE_ROOT_MODE", "drive_folder\r\n")],
+        ];
+        for extra in gdrive_crlf_cases {
+            let mut vars = vec![
+                ("VEIL_STORAGE_BACKEND", "gdrive"),
+                ("VEIL_GDRIVE_BEARER_TOKEN", "valid_gd_token"),
+            ];
+            vars.extend_from_slice(extra);
+            assert!(
+                DesktopRuntimeConfig::from_env_lookup(env_lookup(&vars), tmp.path().join("cfg-gd"))
+                    .is_err(),
+                "expected trailing CRLF in {extra:?} to be rejected fail-closed"
+            );
+        }
+
+        // `validate_cloud_endpoint_url` must never echo arbitrary scheme canaries in errors.
+        let canary_url = "secretschemecanary://example.com";
+        let scheme_cases: &[(&str, &[(&str, &str)])] = &[
+            (
+                "s3",
+                &[
+                    ("VEIL_STORAGE_BACKEND", "s3"),
+                    ("VEIL_S3_ENDPOINT", canary_url),
+                    ("VEIL_S3_BUCKET", "veil-bucket"),
+                    ("VEIL_S3_REGION", "us-east-1"),
+                    ("VEIL_S3_ACCESS_KEY_ID", "AKIA_VALID"),
+                    ("VEIL_S3_SECRET_ACCESS_KEY", "SECRET_VALID"),
+                ],
+            ),
+            (
+                "onedrive",
+                &[
+                    ("VEIL_STORAGE_BACKEND", "onedrive"),
+                    ("VEIL_ONEDRIVE_BEARER_TOKEN", "valid_od_token"),
+                    ("VEIL_ONEDRIVE_GRAPH_BASE_URL", canary_url),
+                ],
+            ),
+            (
+                "gdrive_api",
+                &[
+                    ("VEIL_STORAGE_BACKEND", "gdrive"),
+                    ("VEIL_GDRIVE_BEARER_TOKEN", "valid_gd_token"),
+                    ("VEIL_GDRIVE_API_BASE_URL", canary_url),
+                ],
+            ),
+            (
+                "gdrive_upload",
+                &[
+                    ("VEIL_STORAGE_BACKEND", "gdrive"),
+                    ("VEIL_GDRIVE_BEARER_TOKEN", "valid_gd_token"),
+                    ("VEIL_GDRIVE_UPLOAD_BASE_URL", canary_url),
+                ],
+            ),
+        ];
+        for (name, vars) in scheme_cases {
+            let err = DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(vars),
+                tmp.path().join(format!("cfg-{name}")),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                !err.contains("secretschemecanary"),
+                "validate_cloud_endpoint_url error for `{name}` must not echo scheme canary: {err}"
+            );
+            assert!(
+                err.contains("unsupported scheme"),
+                "expected unsupported scheme error for `{name}`, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_config_from_env_os_lookup_rejects_non_utf8_env_vars_fail_closed() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_val = |prefix: &[u8]| {
+            let mut bytes = prefix.to_vec();
+            bytes.push(0xFF);
+            OsString::from_vec(bytes)
+        };
+
+        // Top-level security/routing/sandbox env vars must fail closed on non-UTF-8 bytes.
+        let top_level_cases: &[(&str, &[u8])] = &[
+            ("VEIL_SANDBOX_STRICT", b"true"),
+            ("VEIL_SANDBOX_MODE", b"strict"),
+            ("VEIL_STORAGE_BACKEND", b"s3"),
+            ("VEIL_SERVER_CAPABILITY_KEY_FINGERPRINT", b"abcd"),
+            ("VEIL_SERVER_URL", b"https://api.example.test"),
+            ("VEIL_NEXTCLOUD_URL", b"https://nc.example.test"),
+            ("VEIL_SYNC_ROOT", b"/tmp/veil"),
+        ];
+        for (key, prefix) in top_level_cases {
+            let invalid = bad_val(prefix);
+            let res = DesktopRuntimeConfig::from_env_os_lookup(
+                |k| (k == *key).then(|| invalid.clone()),
+                tmp.path().join("cfg-top"),
+            );
+            assert!(
+                matches!(res, Err(DesktopError::Config(_))),
+                "expected non-UTF-8 `{key}` to fail closed with Config error, got: {res:?}"
+            );
+        }
+
+        // Backend secrets and parameters must also fail closed on non-UTF-8 bytes.
+        let s3_bad_secret = bad_val(b"secret");
+        let s3_res = DesktopRuntimeConfig::from_env_os_lookup(
+            |k| match k {
+                "VEIL_STORAGE_BACKEND" => Some(OsString::from("s3")),
+                "VEIL_S3_ENDPOINT" => Some(OsString::from("https://s3.example.test")),
+                "VEIL_S3_BUCKET" => Some(OsString::from("veil-bucket")),
+                "VEIL_S3_REGION" => Some(OsString::from("us-east-1")),
+                "VEIL_S3_ACCESS_KEY_ID" => Some(OsString::from("AKIA_VALID")),
+                "VEIL_S3_SECRET_ACCESS_KEY" => Some(s3_bad_secret.clone()),
+                _ => None,
+            },
+            tmp.path().join("cfg-s3-nonutf8"),
+        );
+        assert!(matches!(s3_res, Err(DesktopError::Config(_))));
+
+        let od_bad_token = bad_val(b"token");
+        let od_res = DesktopRuntimeConfig::from_env_os_lookup(
+            |k| match k {
+                "VEIL_STORAGE_BACKEND" => Some(OsString::from("onedrive")),
+                "VEIL_ONEDRIVE_BEARER_TOKEN" => Some(od_bad_token.clone()),
+                _ => None,
+            },
+            tmp.path().join("cfg-od-nonutf8"),
+        );
+        assert!(matches!(od_res, Err(DesktopError::Config(_))));
+
+        let gd_bad_token = bad_val(b"token");
+        let gd_res = DesktopRuntimeConfig::from_env_os_lookup(
+            |k| match k {
+                "VEIL_STORAGE_BACKEND" => Some(OsString::from("gdrive")),
+                "VEIL_GDRIVE_BEARER_TOKEN" => Some(gd_bad_token.clone()),
+                _ => None,
+            },
+            tmp.path().join("cfg-gd-nonutf8"),
+        );
+        assert!(matches!(gd_res, Err(DesktopError::Config(_))));
+    }
+
+    #[test]
+    fn s3_custom_ca_pem_path_rejects_non_pem_content_and_accepts_pem_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_pem = tmp.path().join("bad.pem");
+        fs::write(&bad_pem, b"NOT A VALID PEM CERT").unwrap();
+        let reversed_pem = tmp.path().join("reversed.pem");
+        fs::write(
+            &reversed_pem,
+            b"-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let good_pem = tmp.path().join("good.pem");
+        fs::write(
+            &good_pem,
+            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let make_vars = |path: &Path| -> Vec<(&'static str, String)> {
+            vec![
+                ("VEIL_STORAGE_BACKEND", "s3".to_owned()),
+                ("VEIL_S3_ENDPOINT", "https://s3.example.test".to_owned()),
+                ("VEIL_S3_BUCKET", "veil-bucket".to_owned()),
+                ("VEIL_S3_REGION", "us-east-1".to_owned()),
+                ("VEIL_S3_ACCESS_KEY_ID", "AKIA_VALID".to_owned()),
+                ("VEIL_S3_SECRET_ACCESS_KEY", "SECRET_VALID".to_owned()),
+                (
+                    "VEIL_S3_CUSTOM_CA_PEM_PATH",
+                    path.to_string_lossy().into_owned(),
+                ),
+            ]
+        };
+
+        for bad in [&bad_pem, &reversed_pem] {
+            let vars = make_vars(bad);
+            let res = DesktopRuntimeConfig::from_env_lookup(
+                |k| vars.iter().find(|(vk, _)| *vk == k).map(|(_, v)| v.clone()),
+                tmp.path().join("cfg-bad-pem"),
+            );
+            assert!(
+                matches!(res, Err(DesktopError::Config(_))),
+                "expected invalid PEM `{}` to fail closed",
+                bad.display()
+            );
+        }
+
+        let good_vars = make_vars(&good_pem);
+        let ok = DesktopRuntimeConfig::from_env_lookup(
+            |k| {
+                good_vars
+                    .iter()
+                    .find(|(vk, _)| *vk == k)
+                    .map(|(_, v)| v.clone())
+            },
+            tmp.path().join("cfg-good-pem"),
+        );
+        assert!(ok.is_ok(), "expected valid PEM markers to succeed: {ok:?}");
     }
 }

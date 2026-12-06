@@ -322,7 +322,7 @@ function makeEditorOpenResponse(docId, filename, text, watermarkSpec) {
       content: { format: "txt", text },
     },
     channel_id: `ch-${docId}`,
-    transport_kind: "tokio_duplex_pipe",
+    transport_kind: "os_memory_pipe",
     persistence_hardening: {
       disable_autosave: true,
       disable_backups: true,

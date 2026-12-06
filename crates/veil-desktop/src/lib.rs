@@ -24,6 +24,8 @@ pub mod editor_io;
 pub mod editor_runtime;
 pub mod error;
 pub mod ipc;
+mod ooxml;
+pub mod sandbox_posture;
 pub mod security;
 pub mod state;
 pub mod viewer;
@@ -45,7 +47,7 @@ pub use crate::editor_io::{
     ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
     EditorIoCloseRequest, EditorIoCloseResponseDto, EditorIoOpenRequest, EditorIoOpenResponseDto,
     EditorIoService, EditorSaveDocumentRequest, EditorSaveDocumentResponseDto, EditorSavePolicy,
-    MemoryTransportKind, parse_optional_cipher_suite, stream_bytes_via_memory_duplex,
+    MemoryTransportKind, parse_optional_cipher_suite, stream_bytes_via_memory_pipe,
     stream_through_anonymous_stdio_pipe, stream_through_anonymous_stdio_pipe_with_timeout,
 };
 pub use crate::editor_runtime::{
@@ -54,9 +56,10 @@ pub use crate::editor_runtime::{
     EditorCloseSessionRequest, EditorCloseSessionResponseDto, EditorEditOperation,
     EditorGetBufferRequest, EditorHealthDto, EditorOpenSessionRequest, EditorPersistenceHardening,
     EditorRuntimeBackend, EditorRuntimeConfig, EditorRuntimeHealth, EditorRuntimeManager,
-    EditorTeardownSummary, LocalHeadlessEditorBackend, LocalHeadlessEditorConfig, PptxDocument,
-    PptxSlide, SimulatedBackendMetrics, SimulatedEditorBackend, XlsxDocument, XlsxSheet,
-    parse_document_bytes, serialize_document_content,
+    EditorTeardownSummary, EphemeralLibreOfficeProfile, HARDENED_LIBREOFFICE_REGISTRY_XCU,
+    LocalHeadlessEditorBackend, LocalHeadlessEditorConfig, PptxDocument, PptxSlide,
+    SimulatedBackendMetrics, SimulatedEditorBackend, XlsxDocument, XlsxSheet, parse_document_bytes,
+    path_to_file_uri, reserialize_document_content_preserving_package, serialize_document_content,
 };
 pub use crate::error::{DesktopError, IpcErrorDto};
 pub use crate::ipc::{
@@ -66,14 +69,18 @@ pub use crate::ipc::{
     OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, VerifyTotpRequest,
     WorkspaceEntriesDto, WorkspaceEntryDto,
 };
+pub use crate::sandbox_posture::{
+    DesktopSecurityPostureDto, ENV_SANDBOX_MODE, ENV_SANDBOX_STRICT, SandboxPostureManager,
+    SandboxSecurityConfig,
+};
 pub use crate::security::{
     ALLOWED_CAPABILITY_PERMISSIONS, DESKTOP_CAPABILITY_JSON, TAURI_CONFIG_JSON,
     is_allowed_navigation_url, is_allowed_navigation_url_for_profile, validate_capability_config,
     validate_csp_policy, validate_embedded_security_configs, validate_tauri_security_config,
 };
 pub use crate::state::{
-    DesktopAppState, DesktopRuntimeConfig, LocalDiscoveredWorkspace, PurgeSummary,
-    SessionLifecycleStatus,
+    DesktopAppState, DesktopRuntimeConfig, ENV_STORAGE_BACKEND, LocalDiscoveredWorkspace,
+    PurgeSummary, SessionLifecycleStatus, StorageBackendConfig,
 };
 pub use crate::viewer::{
     ActiveViewerSession, CloseViewOnlyDocumentResponseDto, ViewOnlyDlpPolicyDto,
@@ -114,7 +121,9 @@ pub fn build_app_with_display_protection(
     validate_embedded_security_configs()?;
     state.attach_display_protection(Arc::clone(&display_protection));
 
-    let editor_manager = Arc::new(EditorRuntimeManager::new_default()?);
+    let editor_manager = Arc::new(EditorRuntimeManager::new_with_sandbox_posture(
+        state.sandbox_posture_manager(),
+    )?);
     let _editor_purge_hook_id = editor_manager.attach_to_desktop_state(&state);
     let editor_io = Arc::new(EditorIoService::new());
     let _editor_io_purge_hook_id = editor_io.attach_to_desktop_state(&state);
@@ -227,6 +236,8 @@ pub fn build_app_with_display_protection(
             // OS display-capture protection (#46/#47)
             display_protection::get_display_protection_status,
             display_protection::verify_display_protection,
+            // OS sandbox & unified security posture (#91)
+            sandbox_posture::get_security_posture,
         ])
         .on_window_event(move |window, event| match event {
             WindowEvent::Focused(true)

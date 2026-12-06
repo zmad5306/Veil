@@ -130,6 +130,10 @@ pub struct CloseDocumentSessionRequest {
 // Non-Secret IPC Response DTOs
 // ---------------------------------------------------------------------------
 
+fn default_storage_backend_kind() -> String {
+    "nextcloud".to_owned()
+}
+
 /// Non-secret runtime metadata returned by `app_status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatusDto {
@@ -145,6 +149,9 @@ pub struct AppStatusDto {
     pub server_url: String,
     /// Configured Nextcloud storage endpoint URL.
     pub nextcloud_url: String,
+    /// Active blind storage backend identifier (`nextcloud`, `s3`, `onedrive`, or `gdrive`).
+    #[serde(default = "default_storage_backend_kind")]
+    pub storage_backend: String,
     /// Whether a local Nextcloud sync root directory is configured.
     pub sync_root_configured: bool,
     /// Host operating system identifier (`linux`, `macos`, `windows`).

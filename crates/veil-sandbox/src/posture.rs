@@ -6,12 +6,15 @@
 use core::fmt;
 use core::str::FromStr;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use veil_crypto::{MemoryLockPolicy, SecretBuffer, derive_subkey, generate_symmetric_key};
 
 use crate::error::SandboxError;
+use crate::executor::{
+    OsPipeSandboxExecutor, SandboxCapabilities, SandboxExecutor, SandboxPlatform,
+};
 
 /// Canonical hardware/kernel isolation posture reported for ABAC policy evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -333,5 +336,382 @@ impl HardwareKeyProvider for MockHardwareKeyProvider {
 
     fn is_hardware_backed(&self) -> bool {
         self.available && self.posture.is_hardware_backed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Platform Sandbox Confinement Posture & Platform Executor Factory
+// ---------------------------------------------------------------------------
+
+/// Active OS sandbox confinement tier selected for worker execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxConfinementTier {
+    /// Linux unprivileged user/mount/PID/network namespaces with `pivot_root` and `seccomp-bpf`.
+    LinuxNamespaces,
+    /// macOS App Sandbox container inheritance or strict Seatbelt (`sandbox-exec`) profile.
+    MacosAppSandbox,
+    /// Windows zero-capability `AppContainer` with Job Object and 64-bit process mitigations.
+    WindowsAppContainer,
+    /// Cross-platform OS anonymous pipe + process-group/Job-Object teardown only (no OS sandbox).
+    OsPipeOnly,
+    /// Deterministic in-process mock executor used in unit/integration tests.
+    Mock,
+}
+
+impl SandboxConfinementTier {
+    /// Returns the canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxNamespaces => "linux_namespaces",
+            Self::MacosAppSandbox => "macos_app_sandbox",
+            Self::WindowsAppContainer => "windows_appcontainer",
+            Self::OsPipeOnly => "os_pipe_only",
+            Self::Mock => "mock",
+        }
+    }
+
+    /// Returns `true` when worker processes execute inside a native OS sandbox boundary.
+    #[must_use]
+    pub const fn is_os_sandboxed(self) -> bool {
+        matches!(
+            self,
+            Self::LinuxNamespaces | Self::MacosAppSandbox | Self::WindowsAppContainer
+        )
+    }
+}
+
+impl fmt::Display for SandboxConfinementTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Policy governing whether hosts without OS-level sandbox confinement may degrade to
+/// [`SandboxConfinementTier::OsPipeOnly`] or must fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxEnforcementMode {
+    /// Uses the native OS sandbox when available and degrades honestly to [`OsPipeSandboxExecutor`]
+    /// (reporting downgraded capabilities) when kernel/host sandbox primitives are unavailable.
+    #[default]
+    PlatformAdaptive,
+    /// Fails closed whenever a native OS sandbox boundary cannot be enforced on the host.
+    StrictFailClosed,
+}
+
+impl SandboxEnforcementMode {
+    /// Returns the canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlatformAdaptive => "platform_adaptive",
+            Self::StrictFailClosed => "strict_fail_closed",
+        }
+    }
+}
+
+impl fmt::Display for SandboxEnforcementMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Non-secret summary of the host's detected OS sandbox availability, active executor,
+/// honest isolation capabilities, and hardware/kernel attestation posture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxHostPosture {
+    /// Detected runtime operating system platform.
+    pub platform: SandboxPlatform,
+    /// `true` when native OS-level sandbox confinement is genuinely available on this host.
+    pub os_sandbox_available: bool,
+    /// Confinement tier that will be active for newly spawned workers.
+    pub active_tier: SandboxConfinementTier,
+    /// Stable human-readable name of the active [`SandboxExecutor`].
+    pub active_executor_name: String,
+    /// Honest isolation capabilities enforced by the active executor on this host.
+    pub capabilities: SandboxCapabilities,
+    /// Hardware or kernel isolation attestation report for ABAC and UI telemetry.
+    pub hardware_attestation: HardwareAttestationReport,
+    /// Non-secret human-readable diagnostic summary.
+    pub details: String,
+}
+
+/// Probes the current host OS and returns an honest [`SandboxHostPosture`] describing
+/// native sandbox availability, active confinement tier, capabilities, and hardware/kernel posture.
+#[must_use]
+pub fn probe_platform_sandbox_posture() -> SandboxHostPosture {
+    #[cfg(target_os = "linux")]
+    {
+        probe_linux_sandbox_posture()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        probe_macos_sandbox_posture()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        probe_windows_sandbox_posture()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let fallback = OsPipeSandboxExecutor::new();
+        SandboxHostPosture {
+            platform: SandboxPlatform::current(),
+            os_sandbox_available: false,
+            active_tier: SandboxConfinementTier::OsPipeOnly,
+            active_executor_name: fallback.name().to_owned(),
+            capabilities: fallback.capabilities(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::SoftwareOnly,
+                verified: false,
+                platform: std::env::consts::OS.to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "no native OS sandbox backend available for this target".to_owned(),
+            },
+            details: "unsupported OS target; degraded to os-anonymous-pipe only".to_owned(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_sandbox_posture() -> SandboxHostPosture {
+    use crate::linux::{
+        LinuxNamespaceConfig, assess_linux_isolation_posture, detect_linux_mac_status,
+        is_seccomp_supported, probe_cgroup_v2_capabilities, probe_linux_namespace_capabilities,
+    };
+
+    let cfg = LinuxNamespaceConfig::hardened_default();
+    let ns = probe_linux_namespace_capabilities();
+    let cg = probe_cgroup_v2_capabilities(cfg.cgroup_parent.as_deref());
+    let mac = detect_linux_mac_status();
+    let seccomp = is_seccomp_supported();
+    let hardware_attestation = assess_linux_isolation_posture(&ns, &cg, &mac, seccomp);
+
+    let os_sandbox_available =
+        ns.supported && ns.net_ns && ns.mount_ns && ns.pid_ns && ns.pivot_root_ready && seccomp;
+
+    if os_sandbox_available {
+        let capabilities = SandboxCapabilities {
+            network_isolation: ns.supported && ns.net_ns && cfg.enable_net_ns,
+            filesystem_isolation: ns.supported
+                && ns.mount_ns
+                && ns.pivot_root_ready
+                && cfg.enable_mount_ns,
+            pid_isolation: ns.supported && ns.pid_ns && cfg.enable_pid_ns,
+            memory_limit: cg.can_enforce_limits() && cg.has_controller("memory"),
+            cpu_quota: cg.can_enforce_limits() && cg.has_controller("cpu"),
+            syscall_filtering: cfg.seccomp.is_some() && seccomp,
+            hardware_key_isolation: false,
+            anonymous_memory_pipe: true,
+        };
+        let details = format!(
+            "Linux unprivileged namespaces + pivot_root + seccomp-bpf active (cgroups_v2_writable={}, mac={:?})",
+            cg.can_enforce_limits(),
+            mac.framework
+        );
+        SandboxHostPosture {
+            platform: SandboxPlatform::Linux,
+            os_sandbox_available: true,
+            active_tier: SandboxConfinementTier::LinuxNamespaces,
+            active_executor_name: "linux-namespaces".to_owned(),
+            capabilities,
+            hardware_attestation,
+            details,
+        }
+    } else {
+        let fallback = OsPipeSandboxExecutor::new();
+        let details = format!(
+            "Linux namespace/seccomp sandbox unavailable (unprivileged_userns={}, mount_ns={}, pid_ns={}, net_ns={}, pivot_root={}, seccomp={}); degraded to os-anonymous-pipe",
+            ns.unprivileged_userns, ns.mount_ns, ns.pid_ns, ns.net_ns, ns.pivot_root_ready, seccomp
+        );
+        SandboxHostPosture {
+            platform: SandboxPlatform::Linux,
+            os_sandbox_available: false,
+            active_tier: SandboxConfinementTier::OsPipeOnly,
+            active_executor_name: fallback.name().to_owned(),
+            capabilities: fallback.capabilities(),
+            hardware_attestation,
+            details,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_sandbox_posture() -> SandboxHostPosture {
+    use std::path::Path;
+
+    use crate::macos::{AppleSecureEnclaveProvider, MacOsAppSandboxExecutor, MacOsSandboxMode};
+
+    let exec = MacOsAppSandboxExecutor::new();
+    let env = exec.effective_environment();
+    let effective_mode = exec.resolve_effective_mode();
+    let caps = exec.capabilities();
+    let seatbelt_bin_present = Path::new("/usr/bin/sandbox-exec").is_file();
+    let os_sandbox_available = caps.network_isolation
+        && caps.filesystem_isolation
+        && (effective_mode != MacOsSandboxMode::SeatbeltProfile || seatbelt_bin_present);
+    let hardware_attestation = AppleSecureEnclaveProvider::new().posture_report();
+
+    if os_sandbox_available {
+        let details = format!(
+            "macOS sandbox active (mode={effective_mode:?}, inside_app_sandbox={}, parent_denies_network={})",
+            env.inside_app_sandbox, env.parent_denies_outbound_network
+        );
+        SandboxHostPosture {
+            platform: SandboxPlatform::Macos,
+            os_sandbox_available: true,
+            active_tier: SandboxConfinementTier::MacosAppSandbox,
+            active_executor_name: exec.name().to_owned(),
+            capabilities: caps,
+            hardware_attestation,
+            details,
+        }
+    } else {
+        let fallback = OsPipeSandboxExecutor::new();
+        let details = format!(
+            "macOS OS sandbox unavailable (mode={effective_mode:?}, inside_app_sandbox={}, parent_denies_network={}, sandbox_exec_present={seatbelt_bin_present}); degraded to os-anonymous-pipe",
+            env.inside_app_sandbox, env.parent_denies_outbound_network
+        );
+        SandboxHostPosture {
+            platform: SandboxPlatform::Macos,
+            os_sandbox_available: false,
+            active_tier: SandboxConfinementTier::OsPipeOnly,
+            active_executor_name: fallback.name().to_owned(),
+            capabilities: fallback.capabilities(),
+            hardware_attestation,
+            details,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_sandbox_posture() -> SandboxHostPosture {
+    use crate::windows::{
+        AppContainerSandboxExecutor, OsWsbHostProbe, VbsEnclaveKeyProvider, WsbAvailability,
+        WsbHostProbe,
+    };
+
+    let exec = AppContainerSandboxExecutor::new();
+    let caps = exec.capabilities();
+    let wsb = OsWsbHostProbe::new().probe();
+    let hardware_attestation = VbsEnclaveKeyProvider::system_default().posture_report();
+    let wsb_summary = match wsb {
+        WsbAvailability::Available { .. } => "available",
+        WsbAvailability::Unavailable { .. } => "unavailable",
+    };
+    let details = format!(
+        "Windows zero-capability AppContainer + Job Object active (wsb={wsb_summary}, vbs_verified={})",
+        hardware_attestation.verified
+    );
+    SandboxHostPosture {
+        platform: SandboxPlatform::Windows,
+        os_sandbox_available: true,
+        active_tier: SandboxConfinementTier::WindowsAppContainer,
+        active_executor_name: exec.name().to_owned(),
+        capabilities: caps,
+        hardware_attestation,
+        details,
+    }
+}
+
+/// Probes host sandbox posture and constructs the corresponding platform [`SandboxExecutor`].
+///
+/// - When native OS sandbox confinement is available, returns the platform-native executor
+///   (`LinuxNamespaceSandboxExecutor`, `MacOsAppSandboxExecutor`, or `AppContainerSandboxExecutor`).
+/// - When native OS sandbox confinement is unavailable:
+///   - In [`SandboxEnforcementMode::PlatformAdaptive`], returns [`OsPipeSandboxExecutor`] along
+///     with an honest [`SandboxHostPosture`] reporting [`SandboxConfinementTier::OsPipeOnly`]
+///     and downgraded capabilities.
+///   - In [`SandboxEnforcementMode::StrictFailClosed`], fails closed with
+///     [`SandboxError::SpawnFailed`].
+pub fn create_platform_sandbox_executor(
+    mode: SandboxEnforcementMode,
+) -> Result<(Arc<dyn SandboxExecutor>, SandboxHostPosture), SandboxError> {
+    let posture = probe_platform_sandbox_posture();
+    if posture.os_sandbox_available {
+        #[cfg(target_os = "linux")]
+        {
+            let exec: Arc<dyn SandboxExecutor> =
+                Arc::new(crate::linux::LinuxNamespaceSandboxExecutor::default());
+            return Ok((exec, posture));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let exec: Arc<dyn SandboxExecutor> =
+                Arc::new(crate::macos::MacOsAppSandboxExecutor::new());
+            return Ok((exec, posture));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let exec: Arc<dyn SandboxExecutor> =
+                Arc::new(crate::windows::AppContainerSandboxExecutor::new());
+            return Ok((exec, posture));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            return Err(SandboxError::UnsupportedPlatform(
+                "no native OS sandbox executor on this platform".to_owned(),
+            ));
+        }
+    }
+
+    match mode {
+        SandboxEnforcementMode::StrictFailClosed => Err(SandboxError::SpawnFailed(format!(
+            "strict OS sandbox mode required but native sandbox is unavailable on {:?}: {}",
+            posture.platform, posture.details
+        ))),
+        SandboxEnforcementMode::PlatformAdaptive => {
+            let fallback: Arc<dyn SandboxExecutor> = Arc::new(OsPipeSandboxExecutor::new());
+            Ok((fallback, posture))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confinement_tier_is_os_sandboxed_truth_table() {
+        assert!(SandboxConfinementTier::LinuxNamespaces.is_os_sandboxed());
+        assert!(SandboxConfinementTier::MacosAppSandbox.is_os_sandboxed());
+        assert!(SandboxConfinementTier::WindowsAppContainer.is_os_sandboxed());
+        assert!(!SandboxConfinementTier::OsPipeOnly.is_os_sandboxed());
+        assert!(!SandboxConfinementTier::Mock.is_os_sandboxed());
+    }
+
+    #[test]
+    fn probe_and_factory_report_consistent_honest_posture() {
+        let posture = probe_platform_sandbox_posture();
+        assert_eq!(posture.platform, SandboxPlatform::current());
+        assert!(posture.capabilities.anonymous_memory_pipe);
+        if posture.os_sandbox_available {
+            assert!(posture.active_tier.is_os_sandboxed());
+            let (exec, factory_posture) =
+                create_platform_sandbox_executor(SandboxEnforcementMode::StrictFailClosed)
+                    .expect("strict mode must succeed when native OS sandbox is available");
+            assert_eq!(exec.name(), factory_posture.active_executor_name);
+            assert_eq!(factory_posture.active_tier, posture.active_tier);
+        } else {
+            assert_eq!(posture.active_tier, SandboxConfinementTier::OsPipeOnly);
+            assert!(!posture.capabilities.network_isolation);
+            assert!(!posture.capabilities.filesystem_isolation);
+            let strict_err =
+                create_platform_sandbox_executor(SandboxEnforcementMode::StrictFailClosed)
+                    .expect_err(
+                        "strict mode must fail closed when native OS sandbox is unavailable",
+                    );
+            assert!(matches!(strict_err, SandboxError::SpawnFailed(_)));
+            let (exec, adaptive_posture) =
+                create_platform_sandbox_executor(SandboxEnforcementMode::PlatformAdaptive)
+                    .expect("adaptive mode must degrade cleanly to os-anonymous-pipe");
+            assert_eq!(exec.name(), "os-anonymous-pipe");
+            assert_eq!(
+                adaptive_posture.active_tier,
+                SandboxConfinementTier::OsPipeOnly
+            );
+        }
     }
 }

@@ -24,7 +24,7 @@ export interface EditorPersistenceHardeningDto {
   disable_recent_files: boolean;
 }
 
-export type MemoryTransportKind = "tokio_duplex_pipe" | "anonymous_stdio_pipe";
+export type MemoryTransportKind = "os_memory_pipe" | "anonymous_stdio_pipe";
 
 export interface EditorIoOpenRequest {
   workspace_id: string;

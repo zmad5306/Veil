@@ -34,10 +34,54 @@ export interface AppStatusDto {
   cipher_suites: string[];
   server_url: string;
   nextcloud_url: string;
+  storage_backend?: string;
   sync_root_configured: boolean;
   platform: string;
   csp_enforced: boolean;
   open_document_sessions: number;
+}
+
+export interface SandboxCapabilitiesDto {
+  network_isolation: boolean;
+  filesystem_isolation: boolean;
+  pid_isolation: boolean;
+  memory_limit: boolean;
+  cpu_quota: boolean;
+  syscall_filtering: boolean;
+  hardware_key_isolation: boolean;
+  anonymous_memory_pipe: boolean;
+}
+
+export interface HardwareAttestationReportDto {
+  posture:
+    | "software_only"
+    | "windows_vbs_enclave"
+    | "apple_secure_enclave"
+    | "linux_kernel_hardened";
+  verified: boolean;
+  platform: string;
+  key_algorithm: string;
+  details: string;
+}
+
+export interface DesktopSecurityPostureDto {
+  platform: "linux" | "macos" | "windows" | "mock";
+  enforcement_mode: "platform_adaptive" | "strict_fail_closed";
+  os_sandbox_available: boolean;
+  active_confinement_tier:
+    | "linux_namespaces"
+    | "macos_app_sandbox"
+    | "windows_appcontainer"
+    | "os_pipe_only"
+    | "mock";
+  active_executor_name: string;
+  sandbox_capabilities: SandboxCapabilitiesDto;
+  hardware_attestation: HardwareAttestationReportDto;
+  sandbox_compliant: boolean;
+  sandbox_denial_reason?: string;
+  display_protection?: DisplayProtectionSnapshotDto;
+  csp_enforced: boolean;
+  details: string;
 }
 
 export interface OpenDocumentSessionDto {
@@ -262,6 +306,10 @@ export function getDisplayProtectionStatus(): Promise<DisplayProtectionSnapshotD
 
 export function verifyDisplayProtection(): Promise<DisplayProtectionSnapshotDto> {
   return invoke<DisplayProtectionSnapshotDto>("verify_display_protection");
+}
+
+export function getSecurityPosture(): Promise<DesktopSecurityPostureDto> {
+  return invoke<DesktopSecurityPostureDto>("get_security_posture");
 }
 
 export function onDisplayProtectionStatus(
