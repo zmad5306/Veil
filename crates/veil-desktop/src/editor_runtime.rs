@@ -40,8 +40,8 @@ use tauri::State;
 use uuid::Uuid;
 use veil_crypto::{MemoryLockPolicy, PurgeRegistry, SecretBuffer, SharedSecretHandle};
 use veil_sandbox::{
-    OsPipeSandboxExecutor, SandboxEnforcementMode, SandboxExecutor, SandboxPolicy, SandboxProcess,
-    SandboxSpawnSpec,
+    OsPipeSandboxExecutor, SandboxEnforcementMode, SandboxExecutor, SandboxPlatform, SandboxPolicy,
+    SandboxProcess, SandboxSpawnSpec,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -1752,6 +1752,37 @@ impl Drop for SandboxProcessSupervisor {
     }
 }
 
+/// Validates that a configured absolute external editor executable exists, resolves to a
+/// regular file, and (on Unix) carries at least one execute permission bit before invoking
+/// any real OS sandbox executor (including wrapper launchers such as macOS
+/// `/usr/bin/sandbox-exec`).
+fn validate_external_editor_executable(exe: &Path) -> Result<(), DesktopError> {
+    let metadata = fs::metadata(exe).map_err(|err| {
+        DesktopError::Runtime(format!(
+            "configured headless editor executable `{}` is not accessible: {err}",
+            exe.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(DesktopError::Runtime(format!(
+            "configured headless editor executable `{}` is not a regular file",
+            exe.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(DesktopError::Runtime(format!(
+                "configured headless editor executable `{}` does not have execute permission bits set",
+                exe.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn spawn_sandboxed_editor_worker(
     executor: &Arc<dyn SandboxExecutor>,
     adaptive_fallback_allowed: bool,
@@ -2089,6 +2120,9 @@ impl EditorRuntimeBackend for LocalHeadlessEditorBackend {
         let mut worker_purge_registry: Option<PurgeRegistry> = None;
 
         if let Some(exe) = &self.cfg.executable {
+            if executor.platform() != SandboxPlatform::Mock {
+                validate_external_editor_executable(exe)?;
+            }
             let profile = EphemeralLibreOfficeProfile::create()?;
             let mut args: Vec<String> = Vec::new();
             if self.cfg.use_libreoffice_flags {
@@ -5173,5 +5207,96 @@ mod tests {
             use_libreoffice_flags: false,
         };
         assert!(helper.validate().is_ok());
+    }
+
+    #[test]
+    fn local_headless_backend_pre_spawn_validates_executable_and_allows_mock_executor() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Missing binary fails closed with `DesktopError::Runtime`.
+        let missing = tmp.path().join("veil-missing-editor-binary");
+        let missing_backend = LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+            executable: Some(missing.clone()),
+            extra_args: Vec::new(),
+            use_libreoffice_flags: false,
+        });
+        assert!(matches!(
+            missing_backend.start(&EditorRuntimeConfig::default()),
+            Err(DesktopError::Runtime(_))
+        ));
+        assert!(matches!(
+            validate_external_editor_executable(&missing),
+            Err(DesktopError::Runtime(_))
+        ));
+
+        // 2. Directory path fails closed with `DesktopError::Runtime`.
+        let dir_backend = LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+            executable: Some(tmp.path().to_path_buf()),
+            extra_args: Vec::new(),
+            use_libreoffice_flags: false,
+        });
+        assert!(matches!(
+            dir_backend.start(&EditorRuntimeConfig::default()),
+            Err(DesktopError::Runtime(_))
+        ));
+
+        // 3. Regular file permissions & symlink handling.
+        let candidate = tmp.path().join("editor_helper");
+        fs::write(&candidate, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)).unwrap();
+            let non_exec_backend = LocalHeadlessEditorBackend::new(LocalHeadlessEditorConfig {
+                executable: Some(candidate.clone()),
+                extra_args: Vec::new(),
+                use_libreoffice_flags: false,
+            });
+            assert!(matches!(
+                non_exec_backend.start(&EditorRuntimeConfig::default()),
+                Err(DesktopError::Runtime(_))
+            ));
+
+            let dangling = tmp.path().join("dangling_editor_link");
+            symlink(&missing, &dangling).unwrap();
+            assert!(matches!(
+                validate_external_editor_executable(&dangling),
+                Err(DesktopError::Runtime(_))
+            ));
+
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(validate_external_editor_executable(&candidate).is_ok());
+
+            let valid_link = tmp.path().join("valid_editor_link");
+            symlink(&candidate, &valid_link).unwrap();
+            assert!(validate_external_editor_executable(&valid_link).is_ok());
+        }
+
+        #[cfg(not(unix))]
+        {
+            assert!(validate_external_editor_executable(&candidate).is_ok());
+        }
+
+        // 4. Explicit `MockSandboxExecutor` remains usable with synthetic absolute paths.
+        let synthetic_exe = if cfg!(windows) {
+            PathBuf::from(r"C:\mock\veil-synthetic-editor.exe")
+        } else {
+            PathBuf::from("/mock/veil-synthetic-editor")
+        };
+        let mock_exec = Arc::new(veil_sandbox::MockSandboxExecutor::new_echo());
+        let mock_backend = LocalHeadlessEditorBackend::with_sandbox_executor(
+            LocalHeadlessEditorConfig {
+                executable: Some(synthetic_exe),
+                extra_args: Vec::new(),
+                use_libreoffice_flags: false,
+            },
+            mock_exec,
+        );
+        let status = mock_backend.start(&EditorRuntimeConfig::default()).unwrap();
+        assert_eq!(status.health, EditorRuntimeHealth::Healthy);
+        assert!(status.pid.is_some());
+        mock_backend.stop("mock_done").unwrap();
     }
 }
