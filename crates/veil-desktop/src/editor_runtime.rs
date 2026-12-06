@@ -1193,6 +1193,11 @@ fn make_real_dir_owner_writable(path: &Path) {
     {
         let mut perms = meta.permissions();
         if perms.readonly() {
+            // On Windows, `set_readonly(false)` clears only the DOS `FILE_ATTRIBUTE_READONLY`
+            // attribute on this ephemeral profile directory so recursive cleanup can remove it;
+            // it does not grant world-writable ACLs. Unix platforms explicitly enforce
+            // owner-only `0o700` modes via `PermissionsExt` above.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = fs::set_permissions(path, perms);
         }
@@ -1216,6 +1221,11 @@ fn make_real_file_owner_writable(path: &Path) {
     {
         let mut perms = meta.permissions();
         if perms.readonly() {
+            // On Windows, `set_readonly(false)` clears only the DOS `FILE_ATTRIBUTE_READONLY`
+            // attribute on this ephemeral profile file so zero-overwrite and unlink can proceed;
+            // it does not grant world-writable ACLs. Unix platforms explicitly enforce
+            // owner-only `0o600` modes via `PermissionsExt` above.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = fs::set_permissions(path, perms);
         }
@@ -1299,6 +1309,20 @@ fn select_ephemeral_profile_base_dir() -> PathBuf {
             return dev_shm.to_path_buf();
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, `std::env::temp_dir()` is `/var/folders/<2>/<30+>/T/` (~50 bytes), leaving
+        // insufficient headroom beneath `SUN_LEN` (104 bytes) for LibreOffice's
+        // `OSL_PIPE_<uid>_SingleOfficeIPC_<32-hex>` Unix domain socket inside `<root>/tmp`.
+        // Prefer the real `/private/tmp` directory (12 bytes, non-symlink) while still
+        // enforcing atomic owner-only `0o700` creation in `create_owner_only_dir`.
+        let private_tmp = Path::new("/private/tmp");
+        if private_tmp.is_dir()
+            && fs::symlink_metadata(private_tmp).is_ok_and(|m| !m.file_type().is_symlink())
+        {
+            return private_tmp.to_path_buf();
+        }
+    }
     std::env::temp_dir()
 }
 
@@ -1318,7 +1342,8 @@ pub struct EphemeralLibreOfficeProfile {
 
 impl EphemeralLibreOfficeProfile {
     /// Provisions a unique owner-only ephemeral profile directory, preferring `/dev/shm`
-    /// `tmpfs` on Linux and falling back to the OS temporary directory.
+    /// `tmpfs` on Linux, `/private/tmp` on macOS (to keep `OSL_PIPE_*` sockets beneath
+    /// `SUN_LEN = 104`), and falling back to the OS temporary directory.
     pub fn create() -> Result<Self, DesktopError> {
         let preferred = select_ephemeral_profile_base_dir();
         match Self::create_in_base(&preferred) {
@@ -1342,7 +1367,23 @@ impl EphemeralLibreOfficeProfile {
                 base_dir.display()
             )));
         }
-        let root = base_dir.join(format!("veil-lo-profile-{}", Uuid::new_v4().simple()));
+        // Keep the directory name compact (`vlo-<16-hex>`, 20 bytes, 64 pure CSPRNG bits
+        // from non-version/variant UUIDv4 bytes) so LibreOffice's
+        // `<root>/tmp/OSL_PIPE_<uid>_SingleOfficeIPC_<32-hex>` Unix domain socket stays
+        // beneath `SUN_LEN` on both macOS (104 bytes: 33 + 5 + 61 = 99 bytes) and Linux
+        // (108 bytes: 29 + 5 + 62 = 96 bytes).
+        let uuid_bytes = Uuid::new_v4().into_bytes();
+        let rand_u64 = u64::from_be_bytes([
+            uuid_bytes[0],
+            uuid_bytes[1],
+            uuid_bytes[2],
+            uuid_bytes[3],
+            uuid_bytes[4],
+            uuid_bytes[5],
+            uuid_bytes[9],
+            uuid_bytes[10],
+        ]);
+        let root = base_dir.join(format!("vlo-{rand_u64:016x}"));
         create_owner_only_dir(&root)?;
 
         let user_dir = root.join("user");
@@ -5051,15 +5092,27 @@ mod tests {
     fn ephemeral_libreoffice_profile_drop_unlinks_unix_domain_socket_and_removes_root() {
         use std::os::unix::net::UnixListener;
 
-        let tmp = tempfile::tempdir().unwrap();
+        // Use a short base directory on Unix (`/tmp`, falling back to `tempdir()` only if
+        // `/tmp` is unavailable) and a short socket filename (`OSL_PIPE_test`) so the full
+        // socket path stays comfortably `< 80` bytes (well beneath macOS `SUN_LEN = 104`),
+        // even under `/private/tmp` (`23 + 21 + 18 = 62` bytes).
+        let tmp = tempfile::tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
         let profile_root;
         let sock_path;
         {
             let profile = EphemeralLibreOfficeProfile::create_in_base(tmp.path()).unwrap();
             profile_root = profile.root_dir().to_path_buf();
-            sock_path = profile_root
-                .join("tmp")
-                .join("OSL_PIPE_1000_SingleOfficeIPC_test");
+            sock_path = profile_root.join("tmp").join("OSL_PIPE_test");
+            if tmp.path().starts_with("/tmp") {
+                assert!(
+                    sock_path.as_os_str().len() < 80,
+                    "Unix domain socket path `{}` ({} bytes) must stay comfortably under macOS SUN_LEN (104)",
+                    sock_path.display(),
+                    sock_path.as_os_str().len()
+                );
+            }
             let listener = UnixListener::bind(&sock_path).unwrap();
             drop(listener);
             assert!(fs::symlink_metadata(&sock_path).is_ok());
