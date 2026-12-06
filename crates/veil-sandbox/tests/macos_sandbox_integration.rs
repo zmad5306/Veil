@@ -1308,6 +1308,7 @@ fn parent_entitlements_deny_outbound_network_fails_closed_on_filtered_network_an
     assert!(
         !parent_entitlements_deny_outbound_network(
             Some(true),
+            ParentEntitlementState::Absent,
             ParentEntitlementState::BoolTrue,
             ParentEntitlementState::Absent,
             ParentEntitlementState::Absent,
@@ -1316,7 +1317,22 @@ fn parent_entitlements_deny_outbound_network_fails_closed_on_filtered_network_an
         "veil-desktop.app with network.client=true MUST NOT claim parent denies outbound network"
     );
 
-    // 2. Non-false `network.client`, `network.server`, or `temporary-exception.sbpl` MUST fail closed.
+    // 1b. Inherited helper signed with `veil-helper.entitlements` (`app-sandbox = true`,
+    //     `inherit = true`, no `network.client` in its own signature): MUST fail closed to `false`
+    //     because its own SecTask cannot prove its ancestor lacked `com.apple.security.network.client`.
+    assert!(
+        !parent_entitlements_deny_outbound_network(
+            Some(true),
+            ParentEntitlementState::BoolTrue,
+            ParentEntitlementState::Absent,
+            ParentEntitlementState::Absent,
+            ParentEntitlementState::Absent,
+            true,
+        ),
+        "inherited helper with com.apple.security.inherit=true MUST NOT claim parent denies outbound network"
+    );
+
+    // 2. Non-false `inherit`, `network.client`, `network.server`, or `temporary-exception.sbpl` MUST fail closed.
     for bad_state in [
         ParentEntitlementState::BoolTrue,
         ParentEntitlementState::PresentNonFalse,
@@ -1327,6 +1343,7 @@ fn parent_entitlements_deny_outbound_network_fails_closed_on_filtered_network_an
             bad_state,
             ParentEntitlementState::Absent,
             ParentEntitlementState::Absent,
+            ParentEntitlementState::Absent,
             true,
         ));
         assert!(!parent_entitlements_deny_outbound_network(
@@ -1334,10 +1351,20 @@ fn parent_entitlements_deny_outbound_network_fails_closed_on_filtered_network_an
             ParentEntitlementState::Absent,
             bad_state,
             ParentEntitlementState::Absent,
+            ParentEntitlementState::Absent,
             true,
         ));
         assert!(!parent_entitlements_deny_outbound_network(
             Some(true),
+            ParentEntitlementState::Absent,
+            ParentEntitlementState::Absent,
+            bad_state,
+            ParentEntitlementState::Absent,
+            true,
+        ));
+        assert!(!parent_entitlements_deny_outbound_network(
+            Some(true),
+            ParentEntitlementState::Absent,
             ParentEntitlementState::Absent,
             ParentEntitlementState::Absent,
             bad_state,
@@ -1352,10 +1379,12 @@ fn parent_entitlements_deny_outbound_network_fails_closed_on_filtered_network_an
         ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
         true,
     ));
     assert!(!parent_entitlements_deny_outbound_network(
         Some(false),
+        ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
@@ -1368,13 +1397,15 @@ fn parent_entitlements_deny_outbound_network_fails_closed_on_filtered_network_an
         ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
         false,
     ));
 
-    // 5. Verified zero-network App Sandbox (`app-sandbox = true`, network/sbpl absent or explicit
-    //    `false`, and `sandbox_check_denied == true`) returns `true`.
+    // 5. Verified zero-network App Sandbox (`app-sandbox = true`, inherit/network/sbpl absent or
+    //    explicit `false`, and `sandbox_check_denied == true`) returns `true`.
     assert!(parent_entitlements_deny_outbound_network(
         Some(true),
+        ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
         ParentEntitlementState::Absent,
@@ -1382,6 +1413,7 @@ fn parent_entitlements_deny_outbound_network_fails_closed_on_filtered_network_an
     ));
     assert!(parent_entitlements_deny_outbound_network(
         Some(true),
+        ParentEntitlementState::BoolFalse,
         ParentEntitlementState::BoolFalse,
         ParentEntitlementState::BoolFalse,
         ParentEntitlementState::BoolFalse,
@@ -1448,12 +1480,16 @@ fn macos_live_parent_denies_outbound_network_never_false_positives_on_unentitled
         .output()
         .expect("launch filtered-network sandbox-exec regression child");
 
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "filtered-network sandbox-exec child probe failed (status={}):\nstdout={}\nstderr={}",
+        "filtered-network sandbox-exec child probe failed (status={}):\nstdout={stdout}\nstderr={stderr}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "expected filtered-network sandbox-exec child probe to execute and report `1 passed`, got:\nstdout={stdout}\nstderr={stderr}",
     );
 }
 

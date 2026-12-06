@@ -401,6 +401,7 @@ def on_walk_error(err: OSError) -> None:
 
 violations = 0
 scanned_rs_files = 0
+seen_files = set()
 for root, dirs, files in os.walk(CRATES_DIR, onerror=on_walk_error):
     dirs.sort()
     files.sort()
@@ -412,6 +413,7 @@ for root, dirs, files in os.walk(CRATES_DIR, onerror=on_walk_error):
         rel = os.path.normpath(full_path).replace(os.sep, "/")
         if rel.startswith("./"):
             rel = rel[2:]
+        seen_files.add(rel)
         if rel in audited_files:
             continue
 
@@ -440,6 +442,16 @@ if scanned_rs_files == 0:
         f"ERROR: No .rs files found under '{CRATES_DIR}'; refusing to pass empty audit.",
         file=sys.stderr,
     )
+    sys.exit(1)
+
+stale_entries = sorted(audited_files - seen_files)
+if stale_entries:
+    print(
+        "ERROR: Stale AUDITED_FILES allowlist entry/entries not found on disk:",
+        file=sys.stderr,
+    )
+    for missing in stale_entries:
+        print(f"  - {missing}", file=sys.stderr)
     sys.exit(1)
 
 if violations > 0:

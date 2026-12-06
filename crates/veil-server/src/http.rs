@@ -3941,4 +3941,50 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
         );
     }
+
+    #[test]
+    fn extract_client_ip_handles_empty_allowlist_native_ipv6_and_mid_chain_malformed_hop() {
+        use std::net::Ipv6Addr;
+
+        let loopback_peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        // 1. Empty `trusted_proxy_cidrs` slice MUST fail closed to `Some(peer)`, ignoring all
+        //    forwarding headers even when `behind_tls_proxy == true`.
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("x-forwarded-for", HeaderValue::from_static("10.0.0.42"));
+        spoofed.insert("x-real-ip", HeaderValue::from_static("10.0.0.42"));
+        assert_eq!(
+            extract_client_ip(&spoofed, loopback_peer, true, &[]),
+            loopback_peer
+        );
+
+        // 2. Native IPv6 peer `::1` matching `::1/128` forwarding a native IPv6 client `2001:db8::42`.
+        let v6_loopback_peer = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let v6_trusted = vec!["::1/128".parse::<IpCidr>().unwrap()];
+        let mut v6_xff = HeaderMap::new();
+        v6_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("2001:db8::99, 2001:db8::42"),
+        );
+        assert_eq!(
+            extract_client_ip(&v6_xff, v6_loopback_peer, true, &v6_trusted),
+            Some("2001:db8::42".parse::<IpAddr>().unwrap())
+        );
+
+        // 3. Malformed hop immediately to the left of a trusted internal proxy hop MUST fail
+        //    closed to `None` (never skipping to attacker-supplied leftmost IP `10.1.1.1`).
+        let multi_hop_proxies = vec![
+            "127.0.0.1/32".parse::<IpCidr>().unwrap(),
+            "10.0.0.0/8".parse::<IpCidr>().unwrap(),
+        ];
+        let mut bad_mid_hop = HeaderMap::new();
+        bad_mid_hop.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.1.1.1, not-an-ip, 10.0.0.2"),
+        );
+        assert_eq!(
+            extract_client_ip(&bad_mid_hop, loopback_peer, true, &multi_hop_proxies),
+            None
+        );
+    }
 }

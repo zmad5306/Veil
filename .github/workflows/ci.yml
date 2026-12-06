@@ -34,10 +34,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: crates/veil-desktop/ui/package-lock.json
       - name: Build and test desktop UI frontend
-        run: |
-          npm --prefix crates/veil-desktop/ui ci
-          npm --prefix crates/veil-desktop/ui run build
-          npm --prefix crates/veil-desktop/ui test
+        run: npm --prefix crates/veil-desktop/ui ci && npm --prefix crates/veil-desktop/ui run build && npm --prefix crates/veil-desktop/ui test
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -75,10 +72,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: crates/veil-desktop/ui/package-lock.json
       - name: Build and test desktop UI frontend
-        run: |
-          npm --prefix crates/veil-desktop/ui ci
-          npm --prefix crates/veil-desktop/ui run build
-          npm --prefix crates/veil-desktop/ui test
+        run: npm --prefix crates/veil-desktop/ui ci && npm --prefix crates/veil-desktop/ui run build && npm --prefix crates/veil-desktop/ui test
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

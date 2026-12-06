@@ -265,6 +265,24 @@ fn win32_pre_2004_wda_monitor_fallback_and_fail_closed_matrix() {
         mon_err,
         Err(SandboxError::DisplayCaptureProtectionFailed(_))
     ));
+
+    let mut allow_attempts = Vec::new();
+    let allow_err = apply_win32_affinity_with_fallback(
+        DisplayCaptureMode::AllowCapture,
+        |bits| {
+            allow_attempts.push(bits);
+            Err((
+                Some(WIN32_ERROR_INVALID_PARAMETER),
+                "ERROR_INVALID_PARAMETER".to_owned(),
+            ))
+        },
+        || Ok(WIN32_WDA_NONE),
+    );
+    assert_eq!(allow_attempts, vec![WIN32_WDA_NONE]);
+    assert!(matches!(
+        allow_err,
+        Err(SandboxError::DisplayCaptureProtectionFailed(_))
+    ));
 }
 
 #[test]

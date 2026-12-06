@@ -1035,6 +1035,37 @@ fn wsb_os_launcher_reports_honest_pipe_capability_and_fails_closed() {
 }
 
 #[test]
+fn wsb_os_launcher_direct_launch_fails_closed() {
+    use veil_sandbox::MemoryPipeConfig;
+    use veil_sandbox::windows::{OsWsbLauncher, WsbLaunchRequest, WsbLauncher};
+
+    let request = WsbLaunchRequest {
+        executable_path: PathBuf::from(r"C:\Windows\System32\WindowsSandbox.exe"),
+        manifest_path: PathBuf::from(r"C:\Temp\veil-ephemeral.wsb"),
+        manifest_xml: "<Configuration></Configuration>".to_owned(),
+        spec: SandboxSpawnSpec::new(r"C:\Veil\editor.exe", "wsb-direct-launch"),
+        label: "wsb-direct-launch".to_owned(),
+        pipe_config: MemoryPipeConfig::default(),
+    };
+
+    let err = OsWsbLauncher::new()
+        .launch(request)
+        .expect_err("direct OsWsbLauncher::launch must always fail closed");
+
+    #[cfg(target_os = "windows")]
+    assert!(
+        matches!(err, SandboxError::SpawnFailed(ref msg) if msg.contains("OsWsbLauncher")),
+        "expected SpawnFailed mentioning OsWsbLauncher on Windows, got {err:?}"
+    );
+
+    #[cfg(not(target_os = "windows"))]
+    assert!(
+        matches!(err, SandboxError::UnsupportedPlatform(_)),
+        "expected UnsupportedPlatform on non-Windows, got {err:?}"
+    );
+}
+
+#[test]
 fn win32_vbs_enclave_backend_never_overclaims_hardware_verification() {
     let default_backend = Win32VbsEnclaveBackend::new();
     assert!(

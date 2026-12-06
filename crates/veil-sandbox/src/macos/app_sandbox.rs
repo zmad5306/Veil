@@ -1669,13 +1669,16 @@ pub enum ParentEntitlementState {
 /// when outbound TCP/UDP connections are actually permitted. To prevent that false positive,
 /// this helper fails closed (`false`) unless:
 /// 1. `com.apple.security.app-sandbox` is explicitly `CFBoolean(true)`,
-/// 2. `com.apple.security.network.client`, `com.apple.security.network.server`, and
-///    `com.apple.security.temporary-exception.sbpl` are each [`ParentEntitlementState::Absent`]
-///    or [`ParentEntitlementState::BoolFalse`], and
+/// 2. `com.apple.security.inherit`, `com.apple.security.network.client`,
+///    `com.apple.security.network.server`, and `com.apple.security.temporary-exception.sbpl`
+///    are each [`ParentEntitlementState::Absent`] or [`ParentEntitlementState::BoolFalse`]
+///    (requiring `com.apple.security.inherit` to be disabled prevents an inherited helper from
+///    falsely reporting outbound network denial when its parent held `network.client`), and
 /// 3. `sandbox_check_denied` is `true` (`sandbox_check` with `SANDBOX_CHECK_NO_REPORT` returned `> 0`).
 #[must_use]
 pub const fn parent_entitlements_deny_outbound_network(
     app_sandbox: Option<bool>,
+    inherit: ParentEntitlementState,
     network_client: ParentEntitlementState,
     network_server: ParentEntitlementState,
     temp_exception_sbpl: ParentEntitlementState,
@@ -1689,6 +1692,7 @@ pub const fn parent_entitlements_deny_outbound_network(
     }
 
     matches!(app_sandbox, Some(true))
+        && is_explicitly_disabled(inherit)
         && is_explicitly_disabled(network_client)
         && is_explicitly_disabled(network_server)
         && is_explicitly_disabled(temp_exception_sbpl)
@@ -1857,6 +1861,7 @@ fn kernel_parent_denies_outbound_network() -> bool {
         | ParentEntitlementState::PresentNonFalse
         | ParentEntitlementState::Error => None,
     };
+    let inherit = macos_sec_task::copy_entitlement_state(&task, KEY_INHERIT);
     let network_client = macos_sec_task::copy_entitlement_state(&task, KEY_NETWORK_CLIENT);
     let network_server = macos_sec_task::copy_entitlement_state(&task, KEY_NETWORK_SERVER);
     let temp_exception_sbpl =
@@ -1874,6 +1879,7 @@ fn kernel_parent_denies_outbound_network() -> bool {
 
     parent_entitlements_deny_outbound_network(
         app_sandbox,
+        inherit,
         network_client,
         network_server,
         temp_exception_sbpl,

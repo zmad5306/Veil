@@ -2362,7 +2362,7 @@ mod linux_impl {
                         })?;
                 if super::mountinfo::is_mount_under_target(&path_buf[..path_len], target_bytes) {
                     let path_ptr = path_buf.as_ptr().cast::<c_char>();
-                    let preserved = os_statvfs_mount_flags_ptr(path_ptr)?;
+                    let preserved = os_statfs_mount_flags_ptr(path_ptr)?;
                     let sub_flags = libc::MS_BIND
                         | libc::MS_REMOUNT
                         | libc::MS_RDONLY
@@ -2522,18 +2522,20 @@ mod linux_impl {
     }
 
     #[allow(unsafe_code)]
-    fn os_statvfs_mount_flags_ptr(path_ptr: *const c_char) -> io::Result<c_ulong> {
-        let mut buf = MaybeUninit::<libc::statvfs>::zeroed();
+    fn os_statfs_mount_flags_ptr(path_ptr: *const c_char) -> io::Result<c_ulong> {
+        let mut buf = MaybeUninit::<libc::statfs64>::zeroed();
         let buf_ptr = buf.as_mut_ptr();
         // SAFETY: Caller passes a valid NUL-terminated stack C string `path_ptr` and `buf_ptr`
-        // points to writable stack storage for `libc::statvfs`.
-        let rc = unsafe { libc::statvfs(path_ptr, buf_ptr) };
+        // points to writable stack storage for the raw Linux `statfs64(2)` syscall, which is
+        // async-signal-safe inside `pre_exec`.
+        let rc = unsafe { libc::statfs64(path_ptr, buf_ptr) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `libc::statvfs` returned `0`, so `buf` is fully initialized.
-        let vfs = unsafe { buf.assume_init() };
-        let f = vfs.f_flag;
+        // SAFETY: `libc::statfs64` returned `0`, so `buf` is fully initialized.
+        let fs_info = unsafe { buf.assume_init() };
+        #[allow(clippy::cast_sign_loss)]
+        let f = fs_info.f_flags as c_ulong;
         let mut preserved: c_ulong = 0;
         if (f & libc::ST_NOSUID) != 0 {
             preserved |= libc::MS_NOSUID;
@@ -2606,7 +2608,13 @@ mod mountinfo {
     }
 
     /// Streams newline-delimited lines from a raw reader into a fixed stack line buffer with
-    /// zero heap allocations. Fails closed if any line overflows `MOUNTINFO_LINE_BUF_LEN` or
+    /// zero heap allocations.
+    ///
+    /// Once the `/proc/self/mountinfo` optional-field separator (` - `, at field index >= 6) has
+    /// been captured into the line buffer, remaining post-separator bytes (e.g., multi-kilobyte
+    /// container `overlayfs` `lowerdir=...` option lists) are drained until `\n` without
+    /// overflowing. Fails closed with [`MountinfoStreamError::LineTooLong`] if fields *before*
+    /// ` - ` overflow `MOUNTINFO_LINE_BUF_LEN`, or with [`MountinfoStreamError::EmptyStream`]
     /// if the stream yields zero lines.
     pub(super) fn stream_mountinfo_lines<R, F>(
         mut read_chunk: R,
@@ -2620,6 +2628,10 @@ mod mountinfo {
         let mut line_buf = [0u8; MOUNTINFO_LINE_BUF_LEN];
         let mut line_len: usize = 0;
         let mut saw_any_line = false;
+        let mut drain_rest_of_line = false;
+        let mut completed_fields: usize = 0;
+        let mut cur_field_len: usize = 0;
+        let mut cur_field_is_dash = false;
 
         loop {
             let n = read_chunk(&mut read_buf).map_err(MountinfoStreamError::Io)?;
@@ -2633,12 +2645,32 @@ mod mountinfo {
                         on_line(&line_buf[..line_len]).map_err(MountinfoStreamError::Io)?;
                         line_len = 0;
                     }
+                    drain_rest_of_line = false;
+                    completed_fields = 0;
+                    cur_field_len = 0;
+                    cur_field_is_dash = false;
+                } else if drain_rest_of_line {
+                    // Drain post-` - ` bytes (filesystem type / source / super options such as
+                    // long overlayfs `lowerdir=...` lists) up to `\n`.
                 } else {
                     if line_len >= line_buf.len() {
                         return Err(MountinfoStreamError::LineTooLong);
                     }
                     line_buf[line_len] = byte;
                     line_len += 1;
+                    if byte == b' ' {
+                        if cur_field_len > 0 {
+                            if completed_fields >= 6 && cur_field_is_dash {
+                                drain_rest_of_line = true;
+                            }
+                            completed_fields += 1;
+                            cur_field_len = 0;
+                            cur_field_is_dash = false;
+                        }
+                    } else {
+                        cur_field_is_dash = cur_field_len == 0 && byte == b'-';
+                        cur_field_len += 1;
+                    }
                 }
             }
         }
@@ -3059,7 +3091,67 @@ mod tests {
             );
         }
 
-        // Line exceeding MOUNTINFO_LINE_BUF_LEN fails closed.
+        // Host overlayfs line whose post-` - ` `lowerdir=...` exceeds 8 KiB MUST parse cleanly
+        // without overflowing `MOUNTINFO_LINE_BUF_LEN`, and subsequent lines MUST still parse.
+        let huge_lowerdir = "/var/lib/containerd/layer/diff:".repeat(320); // > 9.9 KiB
+        assert!(huge_lowerdir.len() > 8192);
+        let overlay_sample = format!(
+            "25 1 0:23 / / rw,relatime shared:1 - overlay overlay rw,lowerdir={huge_lowerdir},upperdir=/u\n\
+             36 25 0:30 / /mnt/newroot/usr/sub rw,nosuid - tmpfs tmpfs rw\n"
+        );
+        let mut overlay_parsed = Vec::new();
+        let mut overlay_cursor = 0usize;
+        stream_mountinfo_lines(
+            |buf| {
+                let remaining = &overlay_sample.as_bytes()[overlay_cursor..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let take = remaining.len().min(97).min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                overlay_cursor += take;
+                Ok(take)
+            },
+            |line| {
+                let mut path_buf = [0u8; MOUNTINFO_PATH_BUF_LEN];
+                let len = parse_mountinfo_mount_point_into(line, &mut path_buf)
+                    .expect("overlayfs mountinfo line with >8 KiB lowerdir must parse cleanly");
+                overlay_parsed
+                    .push(String::from_utf8(path_buf[..len].to_vec()).expect("utf8 path"));
+                Ok(())
+            },
+        )
+        .expect("stream overlayfs mountinfo with >8 KiB post-separator options");
+        assert_eq!(overlay_parsed, vec!["/", "/mnt/newroot/usr/sub"]);
+
+        // Pre-separator mount path overflowing MOUNTINFO_LINE_BUF_LEN MUST still fail closed.
+        let overlong_path = format!(
+            "36 29 0:30 / /{} rw - tmpfs tmpfs rw\n",
+            "a".repeat(MOUNTINFO_LINE_BUF_LEN + 10)
+        );
+        let mut overlong_path_cursor = 0usize;
+        let overlong_path_err = stream_mountinfo_lines(
+            |buf| {
+                let remaining = &overlong_path.as_bytes()[overlong_path_cursor..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let take = remaining.len().min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                overlong_path_cursor += take;
+                Ok(take)
+            },
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(
+                overlong_path_err,
+                Err(super::mountinfo::MountinfoStreamError::LineTooLong)
+            ),
+            "overlong pre-separator mount path must fail closed with LineTooLong, got {overlong_path_err:?}"
+        );
+
+        // Line exceeding MOUNTINFO_LINE_BUF_LEN with no separator fails closed.
         let overlong = vec![b'a'; MOUNTINFO_LINE_BUF_LEN + 10];
         let mut overlong_cursor = 0usize;
         let overflow_err = stream_mountinfo_lines(
