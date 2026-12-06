@@ -27,6 +27,11 @@ use crate::error::{LokError, LokResult};
 /// `vlok-*` workspaces (e.g. `/tmp` inside a `pivot_root` Linux `tmpfs`).
 pub const VEIL_LOK_SCRATCH_DIR_ENV: &str = "VEIL_LOK_SCRATCH_DIR";
 
+/// Optional non-strict Linux opt-in (`1`/`true`) permitting disk-backed scratch
+/// fallback when no `tmpfs`/`ramfs` mount is available. Ignored whenever
+/// `VEIL_SANDBOX_STRICT` or `VEIL_SANDBOX_MODE=strict` is active.
+pub const VEIL_LOK_ALLOW_DISK_SCRATCH_ENV: &str = "VEIL_LOK_ALLOW_DISK_SCRATCH";
+
 /// Hardened `registrymodifications.xcu` written into every ephemeral LOK
 /// workspace (`user/registrymodifications.xcu`) disabling all 18 persistence,
 /// locking, history, macro, telemetry, update-check, and external-link keys.
@@ -376,41 +381,254 @@ fn percent_encode_segment(segment: &str, out: &mut String) {
 }
 
 fn select_ephemeral_base_dir() -> LokResult<(PathBuf, bool)> {
-    if let Some(env_dir) = std::env::var_os(VEIL_LOK_SCRATCH_DIR_ENV)
-        && !env_dir.is_empty()
-    {
-        let path = PathBuf::from(env_dir);
-        validate_safe_absolute_dir_path(&path)?;
-        reject_ancestor_symlinks(&path)?;
-        let ram_backed = is_known_ram_dir(&path);
-        return Ok((path, ram_backed));
-    }
-
     #[cfg(target_os = "linux")]
     {
-        let dev_shm = Path::new("/dev/shm");
-        if is_real_writable_dir(dev_shm) {
-            return Ok((dev_shm.to_path_buf(), true));
-        }
-        let tmp = Path::new("/tmp");
-        if is_real_writable_dir(tmp) {
-            return Ok((tmp.to_path_buf(), false));
-        }
+        let allow_disk = linux_disk_scratch_allowed_from_env(
+            std::env::var(VEIL_LOK_ALLOW_DISK_SCRATCH_ENV)
+                .ok()
+                .as_deref(),
+            std::env::var("VEIL_SANDBOX_STRICT").ok().as_deref(),
+            std::env::var("VEIL_SANDBOX_MODE").ok().as_deref(),
+        );
+        let env_dir = std::env::var_os(VEIL_LOK_SCRATCH_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let is_ram_fs = |p: &Path| crate::ffi::is_linux_ram_backed_fs(p).unwrap_or(false);
+        select_linux_ephemeral_base_dir(
+            env_dir.as_deref(),
+            Path::new("/dev/shm"),
+            Path::new("/tmp"),
+            allow_disk,
+            &is_ram_fs,
+        )
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     {
-        let private_tmp = Path::new("/private/tmp");
-        if is_real_writable_dir(private_tmp) {
-            return Ok((private_tmp.to_path_buf(), false));
+        if let Some(env_dir) = std::env::var_os(VEIL_LOK_SCRATCH_DIR_ENV)
+            && !env_dir.is_empty()
+        {
+            let path = PathBuf::from(env_dir);
+            validate_safe_absolute_dir_path(&path)?;
+            reject_ancestor_symlinks(&path)?;
+            return Ok((path, false));
         }
+
+        #[cfg(target_os = "macos")]
+        {
+            let private_tmp = Path::new("/private/tmp");
+            if is_real_writable_dir(private_tmp) {
+                return Ok((private_tmp.to_path_buf(), false));
+            }
+        }
+
+        let fallback = std::env::temp_dir();
+        #[cfg(target_os = "macos")]
+        let fallback = fs::canonicalize(&fallback).unwrap_or(fallback);
+        validate_safe_absolute_dir_path(&fallback)?;
+        Ok((fallback, false))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_linux_ephemeral_base_dir(
+    env_dir: Option<&Path>,
+    dev_shm_path: &Path,
+    tmp_path: &Path,
+    allow_disk_fallback: bool,
+    is_ram_fs: &dyn Fn(&Path) -> bool,
+) -> LokResult<(PathBuf, bool)> {
+    if let Some(raw_env_path) = env_dir {
+        validate_safe_absolute_dir_path(raw_env_path)?;
+        let resolved_path = normalize_safe_dev_shm_prefix(raw_env_path, dev_shm_path, is_ram_fs)?;
+        validate_safe_absolute_dir_path(&resolved_path)?;
+        reject_ancestor_symlinks(&resolved_path)?;
+        if !is_real_writable_dir(&resolved_path) {
+            return Err(LokError::InvalidPath(format!(
+                "scratch base directory is not a real writable directory: {}",
+                resolved_path.display()
+            )));
+        }
+        let ram_backed = is_ram_fs(&resolved_path);
+        if !ram_backed && !allow_disk_fallback {
+            return Err(LokError::InvalidPath(format!(
+                "refusing disk-backed Linux scratch directory {} (not tmpfs/ramfs; set {VEIL_LOK_ALLOW_DISK_SCRATCH_ENV}=1 only in non-strict environments)",
+                resolved_path.display()
+            )));
+        }
+        return Ok((resolved_path, ram_backed));
     }
 
-    let fallback = std::env::temp_dir();
-    #[cfg(target_os = "macos")]
-    let fallback = fs::canonicalize(&fallback).unwrap_or(fallback);
-    let ram_backed = is_known_ram_dir(&fallback);
-    Ok((fallback, ram_backed))
+    if let Some(shm_dir) = resolve_safe_linux_shm_mount(dev_shm_path, is_ram_fs) {
+        return Ok((shm_dir, true));
+    }
+
+    if is_real_writable_dir(tmp_path)
+        && reject_ancestor_symlinks(tmp_path).is_ok()
+        && is_ram_fs(tmp_path)
+    {
+        return Ok((tmp_path.to_path_buf(), true));
+    }
+
+    if allow_disk_fallback {
+        if is_real_writable_dir(tmp_path) && reject_ancestor_symlinks(tmp_path).is_ok() {
+            return Ok((tmp_path.to_path_buf(), false));
+        }
+        let fallback = std::env::temp_dir();
+        validate_safe_absolute_dir_path(&fallback)?;
+        reject_ancestor_symlinks(&fallback)?;
+        let ram_backed = is_ram_fs(&fallback);
+        return Ok((fallback, ram_backed));
+    }
+
+    Err(LokError::InvalidPath(format!(
+        "no RAM-backed (tmpfs/ramfs) scratch directory available on Linux (checked {} and {}); refusing silent disk-backed fallback",
+        dev_shm_path.display(),
+        tmp_path.display()
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_disk_scratch_allowed_from_env(
+    allow_disk_raw: Option<&str>,
+    strict_raw: Option<&str>,
+    mode_raw: Option<&str>,
+) -> bool {
+    let is_strict_flag = strict_raw.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    let is_strict_mode = mode_raw.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "strict" | "strict_fail_closed" | "fail_closed"
+        )
+    });
+    if is_strict_flag || is_strict_mode {
+        return false;
+    }
+    allow_disk_raw.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// If `path` is `dev_shm_path` or a descendant under `dev_shm_path`, and
+/// `dev_shm_path` is a verified safe single-hop symlink to a RAM-backed
+/// `tmpfs`/`ramfs` mount (such as Debian/Ubuntu `/dev/shm -> /run/shm`),
+/// rewrites the leading prefix to the resolved target so subsequent ancestor
+/// symlink checks validate only the remaining components.
+#[cfg(target_os = "linux")]
+fn normalize_safe_dev_shm_prefix(
+    path: &Path,
+    dev_shm_path: &Path,
+    is_ram_fs: &dyn Fn(&Path) -> bool,
+) -> LokResult<PathBuf> {
+    let Ok(suffix) = path.strip_prefix(dev_shm_path) else {
+        return Ok(path.to_path_buf());
+    };
+    let Ok(meta) = fs::symlink_metadata(dev_shm_path) else {
+        return Ok(path.to_path_buf());
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    let resolved_shm = resolve_safe_linux_shm_mount(dev_shm_path, is_ram_fs).ok_or_else(|| {
+        LokError::InvalidPath(format!(
+            "symlinked {} does not resolve to a safe RAM-backed tmpfs/ramfs mount",
+            dev_shm_path.display()
+        ))
+    })?;
+    if suffix.as_os_str().is_empty() {
+        Ok(resolved_shm)
+    } else {
+        Ok(resolved_shm.join(suffix))
+    }
+}
+
+/// Verifies `shm_path` (e.g. `/dev/shm`) is either a real non-symlink writable
+/// `tmpfs`/`ramfs` directory OR a safe single-hop symlink (e.g. `/dev/shm -> /run/shm`)
+/// whose resolved target has zero symlink ancestors, safe ownership/sticky bit,
+/// and is verified `tmpfs`/`ramfs` via `statfs`.
+#[cfg(target_os = "linux")]
+fn resolve_safe_linux_shm_mount(
+    shm_path: &Path,
+    is_ram_fs: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let parent = shm_path.parent()?;
+    reject_ancestor_symlinks(parent).ok()?;
+    let meta = fs::symlink_metadata(shm_path).ok()?;
+
+    if !meta.file_type().is_symlink() {
+        if is_real_writable_dir(shm_path) && is_ram_fs(shm_path) {
+            return Some(shm_path.to_path_buf());
+        }
+        return None;
+    }
+
+    // Single-hop symlink resolution: resolve lexically relative to `parent`
+    // without following intermediate symlinks, then verify the resolved path
+    // contains zero symlinks (rejecting chained or cyclic symlinks).
+    let raw_target = fs::read_link(shm_path).ok()?;
+    let lexical_target = resolve_lexical_link_target(parent, &raw_target)?;
+    validate_safe_absolute_dir_path(&lexical_target).ok()?;
+    reject_ancestor_symlinks(&lexical_target).ok()?;
+
+    if !is_real_writable_dir(&lexical_target) || !is_ram_fs(&lexical_target) {
+        return None;
+    }
+
+    let target_meta = fs::symlink_metadata(&lexical_target).ok()?;
+    let uid = target_meta.uid();
+    let euid = crate::ffi::current_effective_uid();
+    if !is_safe_linux_shm_target_owner_and_mode(uid, euid, target_meta.mode()) {
+        return None;
+    }
+
+    Some(lexical_target)
+}
+
+#[cfg(target_os = "linux")]
+const fn is_safe_linux_shm_target_owner_and_mode(uid: u32, euid: u32, mode: u32) -> bool {
+    if uid != 0 && uid != euid {
+        return false;
+    }
+    let sticky = (mode & 0o1000) != 0;
+    (mode & 0o002) == 0 || sticky
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_lexical_link_target(parent: &Path, link_target: &Path) -> Option<PathBuf> {
+    let combined = if link_target.is_absolute() {
+        link_target.to_path_buf()
+    } else {
+        parent.join(link_target)
+    };
+    let mut normalized = PathBuf::new();
+    for component in combined.components() {
+        match component {
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => normalized.push(seg),
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    if normalized.is_absolute() {
+        Some(normalized)
+    } else {
+        None
+    }
 }
 
 fn reject_ancestor_symlinks(path: &Path) -> LokResult<()> {
@@ -441,18 +659,6 @@ fn reject_ancestor_symlinks(path: &Path) -> LokResult<()> {
         }
     }
     Ok(())
-}
-
-fn is_known_ram_dir(path: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        path == Path::new("/dev/shm") || path.starts_with("/dev/shm/")
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        false
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -545,7 +751,7 @@ pub fn scrub_and_unlink_file(path: &Path) -> LokResult<()> {
 
     if meta.file_type().is_file() {
         make_owner_writable(path, false);
-        let _ = zero_overwrite_file(path, meta.len());
+        let _ = zero_overwrite_file(path);
     }
 
     match fs::remove_file(path) {
@@ -617,7 +823,7 @@ pub fn wipe_and_remove_ephemeral_dir(dir: &Path) -> LokResult<()> {
                     }
                 } else if ft.is_file() {
                     make_owner_writable(&entry_path, false);
-                    if let Err(err) = zero_overwrite_file(&entry_path, entry_meta.len())
+                    if let Err(err) = zero_overwrite_file(&entry_path)
                         && err.kind() != std::io::ErrorKind::NotFound
                     {
                         record_err(LokError::Io(err));
@@ -653,57 +859,103 @@ pub fn wipe_and_remove_ephemeral_dir(dir: &Path) -> LokResult<()> {
     }
 }
 
-fn zero_overwrite_file(path: &Path, len: u64) -> std::io::Result<()> {
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT`: prevents `CreateFileW` from following
+/// symlinks / junctions when opening a scratch entry for zero-overwrite or chmod.
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Windows `FILE_FLAG_BACKUP_SEMANTICS`: required to open a directory handle.
+#[cfg(windows)]
+const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Windows `FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES` access mask for
+/// handle-bound attribute updates (`File::set_permissions`) on read-only entries.
+#[cfg(windows)]
+const WIN_FILE_READ_WRITE_ATTRIBUTES: u32 = 0x0080 | 0x0100;
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT`: set on symlinks, NTFS junctions, and
+/// mount points; checked on the opened handle before mutating attributes or data.
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn zero_overwrite_file(path: &Path) -> std::io::Result<()> {
     static ZERO_CHUNK: [u8; ZERO_OVERWRITE_CHUNK_BYTES] = [0u8; ZERO_OVERWRITE_CHUNK_BYTES];
-    if len == 0 {
-        return Ok(());
-    }
     let mut opts = OpenOptions::new();
     opts.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = opts.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
+    let meta = file.metadata()?;
+    let ft = meta.file_type();
+    #[cfg(windows)]
+    let is_reparse_point = {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let is_reparse_point = false;
+    if ft.is_symlink() || is_reparse_point || !ft.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "refusing to zero-overwrite non-regular file",
         ));
     }
-    let mut remaining = len;
+    let mut remaining = meta.len();
+    if remaining == 0 {
+        return Ok(());
+    }
     while remaining > 0 {
         let chunk_len = usize::try_from(remaining.min(ZERO_OVERWRITE_CHUNK_BYTES as u64))
             .unwrap_or(ZERO_OVERWRITE_CHUNK_BYTES);
         file.write_all(&ZERO_CHUNK[..chunk_len])?;
         remaining = remaining.saturating_sub(chunk_len as u64);
     }
-    file.flush()
+    file.sync_data()
 }
 
 fn make_owner_writable(path: &Path, is_dir: bool) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let mode = if is_dir { 0o700 } else { 0o600 };
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        let _ = crate::ffi::fchmod_no_follow(path, mode, is_dir);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = is_dir;
-        if let Ok(meta) = fs::symlink_metadata(path)
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        let mut flags = WIN_FILE_FLAG_OPEN_REPARSE_POINT;
+        if is_dir {
+            flags |= WIN_FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        let mut opts = OpenOptions::new();
+        opts.access_mode(WIN_FILE_READ_WRITE_ATTRIBUTES)
+            .custom_flags(flags);
+        if let Ok(file) = opts.open(path)
+            && let Ok(meta) = file.metadata()
             && !meta.file_type().is_symlink()
+            && (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) == 0
         {
             let mut perms = meta.permissions();
             if perms.readonly() {
                 // Intentionally clear the Windows read-only attribute on our
-                // owner-only ephemeral scratch entry prior to zero-overwriting and unlinking.
+                // owner-only ephemeral scratch handle prior to zero-overwriting and unlinking.
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
+                let _ = file.set_permissions(perms);
             }
         }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, is_dir);
     }
 }
 
@@ -854,5 +1106,205 @@ mod tests {
 
         assert_eq!(fs::read(&sentinel)?, b"DO_NOT_DELETE");
         Ok(())
+    }
+
+    #[test]
+    fn create_in_rejects_windows_unc_and_device_paths_on_all_platforms() {
+        for raw in [
+            r"\\attacker\share\scratch",
+            r"\\?\UNC\attacker\share\scratch",
+            r"\\.\C:\Temp",
+            r"\\.\pipe\scratch",
+            "//attacker/share/scratch",
+            "//./pipe/scratch",
+            "//?/UNC/attacker/share/scratch",
+        ] {
+            let res = EphemeralLokWorkspace::create_in(Path::new(raw), false);
+            assert!(
+                matches!(res, Err(LokError::InvalidPath(_))),
+                "create_in must reject UNC/device path `{raw}`, got {res:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wipe_scrubs_readonly_files_without_mutating_symlink_target_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir()?;
+        let base_dir = canonical_test_base(base.path());
+        let outside = tempfile::tempdir()?;
+        let sentinel = outside.path().join("readonly_sentinel.txt");
+        fs::write(&sentinel, b"IMMUTABLE_OUTSIDE")?;
+        fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o400))?;
+
+        let root_path: PathBuf;
+        {
+            let ws = EphemeralLokWorkspace::create_in(&base_dir, false)?;
+            root_path = ws.root().to_path_buf();
+            let ro_file = ws.root().join("work").join("readonly_secret.docx");
+            fs::write(&ro_file, b"TOP_SECRET_CONTENT")?;
+            fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o400))?;
+            std::os::unix::fs::symlink(&sentinel, ws.root().join("work").join("ro_link"))?;
+        }
+
+        assert!(!root_path.exists());
+        assert_eq!(fs::read(&sentinel)?, b"IMMUTABLE_OUTSIDE");
+        assert_eq!(fs::metadata(&sentinel)?.permissions().mode() & 0o777, 0o400);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_scratch_policy_enforces_ram_only_by_default_and_under_strict_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(!linux_disk_scratch_allowed_from_env(None, None, None));
+        assert!(linux_disk_scratch_allowed_from_env(Some("1"), None, None));
+        assert!(linux_disk_scratch_allowed_from_env(
+            Some("true"),
+            Some("false"),
+            Some("platform_adaptive")
+        ));
+        // Strict mode ALWAYS wins over VEIL_LOK_ALLOW_DISK_SCRATCH.
+        assert!(!linux_disk_scratch_allowed_from_env(
+            Some("1"),
+            Some("1"),
+            None
+        ));
+        assert!(!linux_disk_scratch_allowed_from_env(
+            Some("true"),
+            None,
+            Some("strict")
+        ));
+
+        let root = tempfile::tempdir()?;
+        let root_dir = canonical_test_base(root.path());
+        let fake_shm_disk = root_dir.join("fake_shm");
+        let fake_tmp_disk = root_dir.join("fake_tmp");
+        fs::create_dir_all(&fake_shm_disk)?;
+        fs::create_dir_all(&fake_tmp_disk)?;
+
+        let always_disk = |_: &Path| false;
+
+        // Default / strict: fail closed when neither shm nor tmp is RAM-backed.
+        let strict_res = select_linux_ephemeral_base_dir(
+            None,
+            &fake_shm_disk,
+            &fake_tmp_disk,
+            false,
+            &always_disk,
+        );
+        assert!(
+            matches!(strict_res, Err(LokError::InvalidPath(_))),
+            "expected fail-closed refusal without tmpfs, got {strict_res:?}"
+        );
+
+        // Explicit env dir on disk fails closed when disk fallback is disallowed.
+        let env_disk_res = select_linux_ephemeral_base_dir(
+            Some(&fake_tmp_disk),
+            &fake_shm_disk,
+            &fake_tmp_disk,
+            false,
+            &always_disk,
+        );
+        assert!(matches!(env_disk_res, Err(LokError::InvalidPath(_))));
+
+        // Explicit non-strict opt-in permits disk fallback with `ram_backed == false`.
+        let opt_in_res = select_linux_ephemeral_base_dir(
+            None,
+            &fake_shm_disk,
+            &fake_tmp_disk,
+            true,
+            &always_disk,
+        )?;
+        assert_eq!(opt_in_res, (fake_tmp_disk, false));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dev_shm_symlink_allows_safe_ram_target_and_rejects_non_ram_or_chains()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let root_dir = canonical_test_base(root.path());
+        let run_shm = root_dir.join("run_shm");
+        let fake_tmp = root_dir.join("fake_tmp");
+        fs::create_dir_all(&run_shm)?;
+        fs::create_dir_all(&fake_tmp)?;
+
+        // 1. Single-hop `/dev/shm -> /run/shm` where target IS verified RAM-backed -> ALLOWED.
+        let dev_shm_link = root_dir.join("dev_shm_link");
+        std::os::unix::fs::symlink(&run_shm, &dev_shm_link)?;
+        let ram_only_run_shm = |p: &Path| p == run_shm || p.starts_with(&run_shm);
+
+        let (selected, ram_backed) = select_linux_ephemeral_base_dir(
+            None,
+            &dev_shm_link,
+            &fake_tmp,
+            false,
+            &ram_only_run_shm,
+        )?;
+        assert_eq!(selected, run_shm);
+        assert!(ram_backed);
+
+        // Descendant under symlinked `/dev/shm` (`VEIL_LOK_SCRATCH_DIR=/dev/shm/sub`) resolves safely.
+        let sub_dir = run_shm.join("sub");
+        fs::create_dir_all(&sub_dir)?;
+        let (selected_sub, ram_sub) = select_linux_ephemeral_base_dir(
+            Some(&dev_shm_link.join("sub")),
+            &dev_shm_link,
+            &fake_tmp,
+            false,
+            &ram_only_run_shm,
+        )?;
+        assert_eq!(selected_sub, sub_dir);
+        assert!(ram_sub);
+
+        // 2. Symlink `/dev/shm -> non_ram` MUST be rejected in strict mode.
+        let always_disk = |_: &Path| false;
+        let non_ram_res =
+            select_linux_ephemeral_base_dir(None, &dev_shm_link, &fake_tmp, false, &always_disk);
+        assert!(matches!(non_ram_res, Err(LokError::InvalidPath(_))));
+
+        // 3. Multi-hop chained symlink `/dev/shm -> hop1 -> run_shm` MUST be rejected.
+        let chained_link = root_dir.join("chained_shm_link");
+        std::os::unix::fs::symlink(&dev_shm_link, &chained_link)?;
+        let chained_res = select_linux_ephemeral_base_dir(
+            None,
+            &chained_link,
+            &fake_tmp,
+            false,
+            &ram_only_run_shm,
+        );
+        assert!(matches!(chained_res, Err(LokError::InvalidPath(_))));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shm_target_owner_and_mode_enforces_owner_and_sticky_bit() {
+        let euid = 1000;
+        let other_uid = 2000;
+
+        // Root-owned + sticky (standard `/run/shm` 0o1777) -> PASS
+        assert!(is_safe_linux_shm_target_owner_and_mode(0, euid, 0o1777));
+        // Root-owned + world-writable WITHOUT sticky (0o777) -> REJECT
+        assert!(!is_safe_linux_shm_target_owner_and_mode(0, euid, 0o777));
+        // Unrelated user + sticky (0o1777) -> REJECT
+        assert!(!is_safe_linux_shm_target_owner_and_mode(
+            other_uid, euid, 0o1777
+        ));
+        // Unrelated user + owner-only (0o700) -> REJECT
+        assert!(!is_safe_linux_shm_target_owner_and_mode(
+            other_uid, euid, 0o700
+        ));
+        // Current user + owner-only (0o700) -> PASS
+        assert!(is_safe_linux_shm_target_owner_and_mode(euid, euid, 0o700));
+        // Current user + sticky (0o1777) -> PASS
+        assert!(is_safe_linux_shm_target_owner_and_mode(euid, euid, 0o1777));
+        // Current user + world-writable WITHOUT sticky (0o777) -> REJECT
+        assert!(!is_safe_linux_shm_target_owner_and_mode(euid, euid, 0o777));
     }
 }

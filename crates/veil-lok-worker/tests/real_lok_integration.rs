@@ -418,6 +418,33 @@ fn snapshot_dir_entries(dir: &Path) -> BTreeSet<String> {
     set
 }
 
+fn snapshot_tree_relative_paths(root: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = entry.path();
+            out.insert(rel.clone());
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                stack.push((path, rel));
+            }
+        }
+    }
+    out
+}
+
 fn is_libreoffice_leak_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let ext = Path::new(name)
@@ -429,6 +456,15 @@ fn is_libreoffice_leak_filename(name: &str) -> bool {
         || lower.starts_with("osl_pipe_")
         || lower.starts_with("vlok-")
         || matches!(ext.as_deref(), Some("bak" | "docx" | "xlsx" | "pptx"))
+}
+
+fn is_libreoffice_config_leak_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    lower.contains("libreoffice")
+        || lower.contains("soffice")
+        || lower.contains("registrymodifications.xcu")
+        || is_libreoffice_leak_filename(file_name)
 }
 
 #[test]
@@ -445,6 +481,9 @@ fn real_lok_end_to_end_docx_xlsx_pptx_uno_guard_and_zero_disk_leakage()
 
     let tmp_before = snapshot_dir_entries(host_tmp);
     let home_before = host_home.as_deref().map(snapshot_dir_entries);
+    let home_config_before = host_home
+        .as_deref()
+        .map(|h| snapshot_tree_relative_paths(&h.join(".config")));
     let shm_vlok_before: BTreeSet<String> = snapshot_dir_entries(dev_shm)
         .into_iter()
         .filter(|n| n.starts_with("vlok-"))
@@ -954,6 +993,21 @@ fn real_lok_end_to_end_docx_xlsx_pptx_uno_guard_and_zero_disk_leakage()
         assert!(
             home_leaks.is_empty(),
             "unexpected LibreOffice files leaked in host HOME: {home_leaks:?}"
+        );
+    }
+
+    if let (Some(home_path), Some(config_before)) =
+        (host_home.as_deref(), home_config_before.as_ref())
+    {
+        let home_config_after = snapshot_tree_relative_paths(&home_path.join(".config"));
+        let config_leaks: Vec<String> = home_config_after
+            .difference(config_before)
+            .filter(|rel| is_libreoffice_config_leak_path(rel))
+            .cloned()
+            .collect();
+        assert!(
+            config_leaks.is_empty(),
+            "unexpected LibreOffice files leaked recursively under host $HOME/.config: {config_leaks:?}"
         );
     }
 

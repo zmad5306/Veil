@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use crate::discovery::validate_libreoffice_program_dir;
+use crate::discovery::{validate_libreoffice_program_dir, validate_safe_absolute_dir_path};
 use crate::error::{LokError, LokResult};
 
 // --- Verified LibreOfficeKit Enums (LO 6.0 through 26.2+) ---
@@ -85,8 +85,22 @@ const VCL_QUEUE_BARRIER_UNO_COMMAND: &str = ".uno:ModifiedStatus";
 /// Maximum buffered LOK callbacks retained before dropping oldest entries.
 const MAX_QUEUED_CALLBACKS: usize = 4096;
 
-/// Maximum payload length copied out of a single LOK callback `char*` (256 KiB).
-const MAX_CALLBACK_PAYLOAD_BYTES: usize = 256 * 1024;
+/// Maximum raw payload length copied out of a single LOK callback `char*` (32 KiB).
+///
+/// Even under worst-case JSON string escaping (`6x` for ASCII control characters
+/// encoded as `\u00xx`), `32 KiB * 6 = 192 KiB` stays strictly below
+/// `protocol::MAX_JSON_META_BYTES` (`256 KiB`) with 64 KiB of envelope headroom.
+const MAX_CALLBACK_PAYLOAD_BYTES: usize = 32 * 1024;
+
+/// Maximum raw payload length copied out of `getCommandValues` `char*` (192 KiB).
+///
+/// Leaves headroom for typical JSON escaping below `MAX_JSON_META_BYTES`, while
+/// `worker.rs` additionally recovers cleanly with `WorkerResponse::Error` if
+/// worst-case escaping still exceeds frame metadata bounds.
+const MAX_COMMAND_VALUES_BYTES: usize = 192 * 1024;
+
+/// Maximum raw byte length copied for a single document part/sheet/slide name.
+const MAX_PART_NAME_BYTES: usize = 512;
 
 // --- Verified C ABI Callback & Struct Definitions ---
 
@@ -340,12 +354,171 @@ struct LibreOfficeKitDocumentClass {
     >, // 33
 }
 
-// --- Process-Startup Stdout Isolation & Single-Threaded Env Helpers ---
+// --- Audited OS Filesystem & Process-Startup Helpers ---
+
+/// Linux filesystem magic numbers from `<linux/magic.h>`.
+#[cfg(target_os = "linux")]
+const LINUX_TMPFS_MAGIC: u64 = 0x0102_1994;
+#[cfg(target_os = "linux")]
+const LINUX_RAMFS_MAGIC: u64 = 0x8584_58f6;
+
+/// Verifies via Linux `statfs(2)` whether `path` resides on a genuine RAM-backed
+/// `tmpfs` (`TMPFS_MAGIC`) or `ramfs` (`RAMFS_MAGIC`) mount.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn is_linux_ram_backed_fs(path: &Path) -> LokResult<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| LokError::InvalidPath("scratch path contains NUL byte".to_owned()))?;
+    let mut stat_buf = core::mem::MaybeUninit::<libc::statfs>::zeroed();
+    let buf_ptr = stat_buf.as_mut_ptr();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `buf_ptr` points to
+    // aligned writable storage for `libc::statfs`.
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), buf_ptr) };
+    if rc != 0 {
+        return Err(LokError::Io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `libc::statfs` returned 0, initializing `stat_buf`.
+    let stat = unsafe { stat_buf.assume_init() };
+    #[allow(clippy::cast_sign_loss)]
+    let raw_magic = stat.f_type as u64;
+    let fs_magic = if size_of_val(&stat.f_type) == 4 {
+        raw_magic & 0xFFFF_FFFF
+    } else {
+        raw_magic
+    };
+    Ok(fs_magic == LINUX_TMPFS_MAGIC || fs_magic == LINUX_RAMFS_MAGIC)
+}
+
+/// Returns the calling process's effective Unix user ID via `geteuid(2)`.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn current_effective_uid() -> u32 {
+    // SAFETY: `geteuid()` is always safe and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Changes owner permissions on `path` without ever following symlinks (`O_NOFOLLOW` + `fchmod`).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn fchmod_no_follow(path: &Path, mode: u32, is_dir: bool) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::io::FromRawFd;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+
+    let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if is_dir {
+        flags |= libc::O_DIRECTORY;
+    }
+
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW | O_CLOEXEC`
+    // guarantees symlinks fail with `ELOOP` rather than being followed.
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if fd >= 0 {
+        // SAFETY: `fd` is a newly opened uniquely owned descriptor returned by `open`.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to chmod symlink",
+            ));
+        }
+        if is_dir {
+            if !ft.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "expected directory for chmod",
+                ));
+            }
+        } else if !ft.is_file() || ft.is_fifo() || ft.is_socket() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected regular file for chmod",
+            ));
+        }
+        return file.set_permissions(std::fs::Permissions::from_mode(mode));
+    }
+
+    let open_err = std::io::Error::last_os_error();
+
+    // On Linux, an owner-unreadable `0o000` entry fails `O_RDONLY` with `EACCES`.
+    // Fall back to `O_PATH | O_NOFOLLOW | O_CLOEXEC`, verify the opened inode is
+    // non-symlink of the expected type via `fstat`, and chmod that exact inode
+    // through `/proc/self/fd/<fd>`.
+    #[cfg(target_os = "linux")]
+    if open_err.kind() == std::io::ErrorKind::PermissionDenied {
+        let mut path_flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if is_dir {
+            path_flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: `c_path` is a valid NUL-terminated path; `O_PATH | O_NOFOLLOW`
+        // pins the exact non-symlink directory/file inode without following links.
+        let path_fd = unsafe { libc::open(c_path.as_ptr(), path_flags) };
+        if path_fd >= 0 {
+            // SAFETY: `path_fd` is a uniquely owned open descriptor returned by `open`.
+            let _guard = unsafe { File::from_raw_fd(path_fd) };
+            let mut st = core::mem::MaybeUninit::<libc::stat>::zeroed();
+            let st_ptr = st.as_mut_ptr();
+            // SAFETY: `path_fd` is an open descriptor and `st_ptr` is valid writable storage.
+            let fstat_rc = unsafe { libc::fstat(path_fd, st_ptr) };
+            if fstat_rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fstat` succeeded, initializing `st`.
+            let st = unsafe { st.assume_init() };
+            let kind = st.st_mode & libc::S_IFMT;
+            let expected_kind = if is_dir { libc::S_IFDIR } else { libc::S_IFREG };
+            if kind != expected_kind {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to chmod unexpected inode type",
+                ));
+            }
+            let proc_fd_path = CString::new(format!("/proc/self/fd/{path_fd}")).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid /proc/self/fd")
+            })?;
+            // SAFETY: `proc_fd_path` refers directly to the verified non-symlink
+            // inode pinned by `path_fd`.
+            let chmod_rc = unsafe { libc::chmod(proc_fd_path.as_ptr(), mode as libc::mode_t) };
+            if chmod_rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+    }
+
+    Err(open_err)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn _open_osfhandle(osfhandle: isize, flags: c_int) -> c_int;
+    fn _dup2(fd1: c_int, fd2: c_int) -> c_int;
+    fn _close(fd: c_int) -> c_int;
+    fn _get_osfhandle(fd: c_int) -> isize;
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
 
 /// Duplicates process `stdout` (`FD 1` on Unix, `STD_OUTPUT_HANDLE` on Windows)
 /// into a private owned [`File`] for binary `"VSPC"` IPC framing and redirects
-/// standard output to `/dev/null` (`NUL` on Windows) so stray `LibreOffice` C++
-/// diagnostics can never corrupt the binary IPC stream.
+/// standard output (including CRT FD 1 on Windows) to `/dev/null` (`NUL` on
+/// Windows) fail-closed so stray `LibreOffice` C++ diagnostics can never
+/// corrupt the binary IPC stream.
 #[allow(unsafe_code)]
 pub(crate) fn claim_private_ipc_stdout() -> LokResult<File> {
     #[cfg(unix)]
@@ -359,17 +532,28 @@ pub(crate) fn claim_private_ipc_stdout() -> LokResult<File> {
             return Err(LokError::Io(std::io::Error::last_os_error()));
         }
 
-        if let Ok(devnull) = OpenOptions::new().write(true).open("/dev/null") {
-            let null_fd = devnull.as_raw_fd();
-            // SAFETY: Both `null_fd` (valid open `/dev/null` descriptor) and
-            // `STDOUT_FILENO` are valid Unix descriptors; redirecting FD 1
-            // isolates `VSPC` binary frames on `dup_fd` from C++ stdout noise.
-            let _ = unsafe { libc::dup2(null_fd, libc::STDOUT_FILENO) };
-        }
-
+        // Wrap `dup_fd` immediately so any subsequent error closes it cleanly.
         // SAFETY: `dup_fd` is a newly created, uniquely owned open file descriptor
         // returned by `fcntl(F_DUPFD_CLOEXEC)` above.
         let file = unsafe { File::from_raw_fd(dup_fd) };
+
+        let devnull = OpenOptions::new().write(true).open("/dev/null")?;
+        let null_fd = devnull.as_raw_fd();
+        loop {
+            // SAFETY: Both `null_fd` (valid open `/dev/null` descriptor) and
+            // `STDOUT_FILENO` are valid Unix descriptors; redirecting FD 1
+            // isolates `VSPC` binary frames on `dup_fd` from C++ stdout noise.
+            let dup2_rc = unsafe { libc::dup2(null_fd, libc::STDOUT_FILENO) };
+            if dup2_rc >= 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(LokError::Io(err));
+        }
+
         Ok(file)
     }
 
@@ -412,21 +596,78 @@ pub(crate) fn claim_private_ipc_stdout() -> LokResult<File> {
             return Err(LokError::Io(std::io::Error::last_os_error()));
         }
 
-        if let Ok(nul_file) = OpenOptions::new().write(true).open("NUL") {
-            let nul_raw = nul_file.into_raw_handle();
-            // SAFETY: `nul_raw` is a valid open write handle to `NUL` now
-            // transferred to the process's `STD_OUTPUT_HANDLE`.
-            let set_ok = unsafe { SetStdHandle(STD_OUTPUT_HANDLE, nul_raw) };
-            if set_ok == 0 {
-                // SAFETY: `SetStdHandle` failed, so ownership of `nul_raw` was
-                // not transferred; reclaim it so the handle is closed cleanly.
-                let _reclaimed = unsafe { File::from_raw_handle(nul_raw) };
-            }
-        }
-
+        // Wrap `dup_handle` immediately so any failure below closes it cleanly.
         // SAFETY: `dup_handle` is a uniquely owned Win32 handle returned by
         // `DuplicateHandle` above.
         let file = unsafe { File::from_raw_handle(dup_handle) };
+
+        let nul_file = OpenOptions::new().write(true).open("NUL")?;
+        let nul_raw: HANDLE = nul_file.into_raw_handle();
+        let nul_osf: isize = nul_raw as isize;
+
+        // SAFETY: `nul_raw` is a uniquely owned Win32 write handle to `NUL`;
+        // `_open_osfhandle` transfers ownership of `nul_raw` to a CRT descriptor
+        // when it returns a non-negative descriptor.
+        let nul_fd = unsafe { _open_osfhandle(nul_osf, 0) };
+        if nul_fd < 0 {
+            // SAFETY: `_open_osfhandle` failed, so ownership of `nul_raw` was not
+            // transferred; reclaim it so the Win32 handle is closed cleanly.
+            let _reclaimed = unsafe { File::from_raw_handle(nul_raw) };
+            let err = std::io::Error::last_os_error();
+            let err = if err.raw_os_error() == Some(0) {
+                std::io::Error::other("Windows CRT _open_osfhandle(NUL) failed")
+            } else {
+                err
+            };
+            return Err(LokError::Io(err));
+        }
+
+        // Only duplicate & close when `_open_osfhandle` did not itself allocate
+        // CRT FD 1 (e.g. if FD 1 was previously closed); if `nul_fd == 1`, CRT
+        // FD 1 already owns the `NUL` handle and closing it would invalidate FD 1.
+        if nul_fd != 1 {
+            // SAFETY: `nul_fd` is a valid CRT descriptor for `NUL` and `1` is CRT stdout;
+            // `_dup2` redirects CRT FD 1 to `NUL` and closes FD 1's old pipe handle so
+            // `sofficeapp.dll` C/C++ stdout cannot corrupt `"VSPC"` binary IPC frames.
+            let dup2_rc = unsafe { _dup2(nul_fd, 1) };
+            // Capture any OS error BEFORE `_close(nul_fd)` can clobber errno/GetLastError.
+            let dup2_err = (dup2_rc != 0).then(|| {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(0) {
+                    std::io::Error::other("Windows CRT _dup2(nul_fd, 1) failed")
+                } else {
+                    err
+                }
+            });
+            // SAFETY: `nul_fd` is a temporary CRT descriptor (`!= 1`) that must always be
+            // closed after `_dup2` (closing its handle while CRT FD 1 retains its duplicate).
+            let _ = unsafe { _close(nul_fd) };
+            if let Some(err) = dup2_err {
+                return Err(LokError::Io(err));
+            }
+        }
+
+        // SAFETY: CRT FD 1 is open to `NUL`; `_get_osfhandle(1)` borrows the live
+        // Win32 handle owned by CRT FD 1.
+        let fd1_osf = unsafe { _get_osfhandle(1) };
+        let fd1_handle: HANDLE = fd1_osf as HANDLE;
+        if fd1_handle.is_null() || fd1_handle == INVALID_HANDLE_VALUE {
+            let err = std::io::Error::last_os_error();
+            let err = if err.raw_os_error() == Some(0) {
+                std::io::Error::other("Windows CRT _get_osfhandle(1) failed")
+            } else {
+                err
+            };
+            return Err(LokError::Io(err));
+        }
+        // SAFETY: `fd1_handle` is the live `NUL` Win32 handle owned by CRT FD 1 for
+        // process lifetime; updating `STD_OUTPUT_HANDLE` keeps Win32 and CRT stdout
+        // aligned without leaking a duplicate handle.
+        let set_ok = unsafe { SetStdHandle(STD_OUTPUT_HANDLE, fd1_handle) };
+        if set_ok == 0 {
+            return Err(LokError::Io(std::io::Error::last_os_error()));
+        }
+
         Ok(file)
     }
 }
@@ -445,8 +686,9 @@ static LOK_INIT_LOCK: Mutex<()> = Mutex::new(());
 ///   (e.g. inherited from `SandboxSpawnSpec::with_env`), returns `Ok(())`
 ///   without mutating process environment.
 /// - Otherwise fails closed if `LibreOfficeKit` has already been loaded (C++
-///   background threads may exist), and on Linux verifies `/proc/self/status`
-///   reports `Threads:\t1` before invoking `std::env::set_var`.
+///   background threads may exist), on Linux verifies `/proc/self/status`
+///   reports `Threads:\t1`, and on macOS verifies Mach `task_threads` reports
+///   thread count `== 1` before invoking `std::env::set_var`.
 #[allow(unsafe_code)]
 pub(crate) fn apply_single_threaded_process_env(vars: &[(String, String)]) -> LokResult<()> {
     let _init_guard = LOK_INIT_LOCK.lock().map_err(|_| {
@@ -467,6 +709,9 @@ pub(crate) fn apply_single_threaded_process_env(vars: &[(String, String)]) -> Lo
     #[cfg(target_os = "linux")]
     verify_linux_single_threaded()?;
 
+    #[cfg(target_os = "macos")]
+    verify_macos_single_threaded()?;
+
     for (key, value) in vars {
         if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
             continue;
@@ -475,7 +720,8 @@ pub(crate) fn apply_single_threaded_process_env(vars: &[(String, String)]) -> Lo
         // (1) serialized under `LOK_INIT_LOCK`,
         // (2) `LOADED_LOK_LIBRARY` is uninitialized so no LibreOffice C++
         //     background threads have been spawned,
-        // (3) on Linux `/proc/self/status` verified `Threads == 1` (single-threaded
+        // (3) on Linux `/proc/self/status` verified `Threads == 1` and on macOS
+        //     Mach `task_threads` verified thread count == 1 (single-threaded
         //     process), and
         // (4) `key` is non-empty without `=`/NUL and `value` is NUL-free.
         unsafe {
@@ -509,6 +755,58 @@ fn verify_linux_single_threaded() -> LokResult<()> {
     if threads != 1 {
         return Err(LokError::InitializationFailed(format!(
             "refusing unsafe process environment mutation in multi-threaded process (Threads={threads})"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn verify_macos_single_threaded() -> LokResult<()> {
+    // `libc::mach_task_self` is marked deprecated in `libc` 0.2 in favor of `mach2`,
+    // which we intentionally avoid adding as a new dependency for this single call.
+    // SAFETY: `mach_task_self()` returns the calling process's Mach task send right.
+    #[allow(deprecated)]
+    let task = unsafe { libc::mach_task_self() };
+    let mut thread_list: libc::thread_act_array_t = ptr::null_mut();
+    let mut thread_count: libc::mach_msg_type_number_t = 0;
+    let list_ptr = ptr::addr_of_mut!(thread_list);
+    let count_ptr = ptr::addr_of_mut!(thread_count);
+
+    // SAFETY: `task` is the current process's Mach task port and `list_ptr` /
+    // `count_ptr` are valid aligned out-pointers for `task_threads`.
+    let kr = unsafe { libc::task_threads(task, list_ptr, count_ptr) };
+    if kr != libc::KERN_SUCCESS {
+        return Err(LokError::InitializationFailed(format!(
+            "cannot verify single-threaded startup via Mach task_threads (kern_return_t={kr})"
+        )));
+    }
+
+    if !thread_list.is_null() {
+        let count_usize = usize::try_from(thread_count).unwrap_or(0);
+        for idx in 0..count_usize {
+            let port_ptr = thread_list.wrapping_add(idx);
+            // SAFETY: `task_threads` populated `thread_list` with `count_usize`
+            // contiguous `thread_act_t` send rights in `[0, count_usize)`.
+            let thread_port = unsafe { ptr::read(port_ptr) };
+            // SAFETY: `thread_port` is a valid Mach thread send right allocated
+            // by `task_threads` for `task` that must be deallocated once.
+            let _ = unsafe { mach_port_deallocate(task, thread_port) };
+        }
+        if let Some(byte_size) = count_usize.checked_mul(size_of::<libc::thread_act_t>())
+            && byte_size > 0
+        {
+            let addr: libc::vm_address_t = thread_list.addr();
+            let size: libc::vm_size_t = byte_size;
+            // SAFETY: `thread_list` is a Mach VM allocation of `size` bytes
+            // returned by `task_threads` in `task`'s address space.
+            let _ = unsafe { libc::vm_deallocate(task, addr, size) };
+        }
+    }
+
+    if thread_count != 1 {
+        return Err(LokError::InitializationFailed(format!(
+            "refusing unsafe process environment mutation in multi-threaded process (Threads={thread_count})"
         )));
     }
     Ok(())
@@ -572,13 +870,16 @@ fn load_or_get_lok_library(program_dir: &Path) -> LokResult<&'static LoadedLokLi
 }
 
 fn select_library_candidate(program_dir: &Path) -> LokResult<PathBuf> {
-    validate_libreoffice_program_dir(program_dir)
+    let lib_path = validate_libreoffice_program_dir(program_dir)?;
+    validate_safe_absolute_dir_path(&lib_path)?;
+    Ok(lib_path)
 }
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn load_lok_library_once(program_dir: &Path) -> LokResult<LoadedLokLibrary> {
     let lib_path = select_library_candidate(program_dir)?;
+    validate_safe_absolute_dir_path(&lib_path)?;
     let path_str = lib_path.to_str().ok_or_else(|| {
         LokError::InvalidPath("LibreOfficeKit library path must be valid UTF-8".to_owned())
     })?;
@@ -652,12 +953,13 @@ fn load_lok_library_once(program_dir: &Path) -> LokResult<LoadedLokLibrary> {
     };
 
     let lib_path = select_library_candidate(program_dir)?;
+    validate_safe_absolute_dir_path(&lib_path)?;
     let mut wide: Vec<u16> = lib_path.as_os_str().encode_wide().collect();
     wide.push(0);
 
     let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 absolute DLL path, and
-    // `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 absolute non-UNC local DLL
+    // path, and `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`
     // resolves sibling LibreOffice DLLs securely without CWD DLL hijacking.
     let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), flags) };
     if module.is_null() {
@@ -942,13 +1244,7 @@ unsafe extern "C" fn lok_callback_trampoline(
         let payload_str = if p_payload.is_null() {
             String::new()
         } else {
-            // SAFETY: LibreOfficeKit invokes callbacks with either NULL or a
-            // valid NUL-terminated UTF-8/ASCII C string for the duration of the
-            // callback invocation.
-            let cstr = unsafe { CStr::from_ptr(p_payload) };
-            let bytes = cstr.to_bytes();
-            let capped = &bytes[..bytes.len().min(MAX_CALLBACK_PAYLOAD_BYTES)];
-            String::from_utf8_lossy(capped).into_owned()
+            copy_c_string_capped(p_payload, MAX_CALLBACK_PAYLOAD_BYTES)
         };
 
         let queue_ptr = p_data.cast::<CallbackQueue>();
@@ -982,6 +1278,13 @@ impl fmt::Debug for LokInstance {
 // single `Mutex`; raw pointer is never shared concurrently across threads.
 #[allow(unsafe_code)]
 unsafe impl Send for LokInstance {}
+
+// SAFETY: `LokInstance` is crate-private (`mod ffi`) and only ever stored inside
+// `RealLokEngine`'s `Mutex<OrderedRealLokState>`. `LokDocument` holds an
+// `Arc<LokInstance>` strictly to enforce drop ordering (document before kit);
+// all FFI calls remain serialized under that single `Mutex`.
+#[allow(unsafe_code)]
+unsafe impl Sync for LokInstance {}
 
 impl LokInstance {
     /// Dynamically loads `LibreOfficeKit` from `program_dir` and initializes an
@@ -1052,7 +1355,7 @@ impl LokInstance {
 
     #[allow(unsafe_code)]
     pub(crate) fn free_lok_string(&self, ptr_to_free: *mut c_char) {
-        if ptr_to_free.is_null() {
+        if ptr_to_free.is_null() || self.raw.is_null() {
             return;
         }
         if let Ok(free_fn) = load_kit_fn!(self.raw, free_error, "freeError") {
@@ -1064,8 +1367,12 @@ impl LokInstance {
 
     /// Loads a document from a validated `file://` URI using `documentLoadWithOptions`
     /// (falling back to `documentLoad` if options slot is absent).
+    ///
+    /// Takes `self: &Arc<Self>` so the returned [`LokDocument`] retains a strong
+    /// [`Arc<LokInstance>`], structurally guaranteeing `LibreOfficeKit*` outlives
+    /// every document handle and every `freeError` deallocation.
     #[allow(unsafe_code)]
-    pub(crate) fn load_document(&self, file_uri: &str) -> LokResult<LokDocument> {
+    pub(crate) fn load_document(self: &Arc<Self>, file_uri: &str) -> LokResult<LokDocument> {
         let c_uri = CString::new(file_uri)
             .map_err(|_| LokError::InvalidPath("document file URI contains NUL".to_owned()))?;
 
@@ -1097,7 +1404,7 @@ impl LokInstance {
         let queue = Arc::new(CallbackQueue::new());
         let mut doc = LokDocument {
             raw: raw_doc,
-            kit_raw: self.raw,
+            instance: Arc::clone(self),
             callback_queue: Arc::clone(&queue),
             callback_raw_ptr: ptr::null(),
         };
@@ -1124,10 +1431,10 @@ impl Drop for LokInstance {
 }
 
 /// Safe wrapper over a live `LibreOfficeKitDocument*` handle with panic-safe
-/// callback queue ownership.
+/// callback queue ownership and structural `Arc<LokInstance>` lifetime retention.
 pub(crate) struct LokDocument {
     raw: *mut LibreOfficeKitDocument,
-    kit_raw: *mut LibreOfficeKit,
+    instance: Arc<LokInstance>,
     callback_queue: Arc<CallbackQueue>,
     callback_raw_ptr: *const CallbackQueue,
 }
@@ -1141,7 +1448,8 @@ impl fmt::Debug for LokDocument {
 }
 
 // SAFETY: `RealLokEngine` serializes all access to `LokDocument` behind a single
-// `Mutex` and drops `LokDocument` strictly before `LokInstance`.
+// `Mutex`, and `LokDocument` retains `Arc<LokInstance>` so `LokDocument::drop`
+// always completes before `LokInstance::drop`.
 #[allow(unsafe_code)]
 unsafe impl Send for LokDocument {}
 
@@ -1221,7 +1529,7 @@ impl LokDocument {
         if raw_str.is_null() {
             return Ok(format!("Part {}", part.saturating_add(1)));
         }
-        let name = copy_c_string_capped(raw_str, 4096);
+        let name = copy_c_string_capped(raw_str, MAX_PART_NAME_BYTES);
         self.free_lok_string(raw_str);
         Ok(name)
     }
@@ -1423,7 +1731,7 @@ impl LokDocument {
         if raw_str.is_null() {
             return Ok(Zeroizing::new("{}".to_owned()));
         }
-        let result = copy_c_string_capped(raw_str, MAX_CALLBACK_PAYLOAD_BYTES);
+        let result = copy_c_string_capped(raw_str, MAX_COMMAND_VALUES_BYTES);
         self.free_lok_string(raw_str);
         Ok(Zeroizing::new(result))
     }
@@ -1490,16 +1798,8 @@ impl LokDocument {
         Ok(())
     }
 
-    #[allow(unsafe_code)]
     fn free_lok_string(&self, ptr_to_free: *mut c_char) {
-        if ptr_to_free.is_null() || self.kit_raw.is_null() {
-            return;
-        }
-        if let Ok(free_fn) = load_kit_fn!(self.kit_raw, free_error, "freeError") {
-            // SAFETY: `ptr_to_free` was allocated by LibreOfficeKit's CRT and
-            // `free_fn` is `kit->pClass->freeError`.
-            unsafe { free_fn(ptr_to_free) };
-        }
+        self.instance.free_lok_string(ptr_to_free);
     }
 }
 
@@ -1535,6 +1835,8 @@ impl Drop for LokDocument {
             // so no callback can ever dereference it again.
             let _reclaimed = unsafe { Arc::from_raw(raw_ptr) };
         }
+        // Step 4: `self.instance: Arc<LokInstance>` drops implicitly after `Drop::drop`,
+        // structurally ensuring `LibreOfficeKit*` outlives `LibreOfficeKitDocument*`.
     }
 }
 
@@ -1543,9 +1845,28 @@ fn copy_c_string_capped(raw: *const c_char, max_bytes: usize) -> String {
     // SAFETY: Caller verified `raw` is a non-null NUL-terminated C string
     // returned by LibreOfficeKit.
     let cstr = unsafe { CStr::from_ptr(raw) };
-    let bytes = cstr.to_bytes();
-    let slice = &bytes[..bytes.len().min(max_bytes)];
-    String::from_utf8_lossy(slice).into_owned()
+    copy_utf8_bytes_capped(cstr.to_bytes(), max_bytes)
+}
+
+/// Copies up to `max_bytes` from `bytes` without splitting a trailing multi-byte
+/// UTF-8 codepoint sequence across the truncation boundary.
+fn copy_utf8_bytes_capped(bytes: &[u8], max_bytes: usize) -> String {
+    if bytes.len() <= max_bytes {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut end = max_bytes;
+    // Back off past any UTF-8 continuation bytes (`0b10xx_xxxx`) and the
+    // leading byte of a truncated multi-byte sequence so valid UTF-8 is never
+    // severed mid-character.
+    if end > 0 && (bytes[end] & 0xC0) == 0x80 {
+        while end > 0 && (bytes[end - 1] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        if end > 0 && (bytes[end - 1] & 0x80) != 0 {
+            end -= 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 #[allow(clippy::useless_conversion)]
@@ -1751,6 +2072,65 @@ mod tests {
 
         let err = select_library_candidate(&mixed_dir);
         assert!(matches!(err, Err(LokError::InvalidPath(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn copy_utf8_bytes_capped_preserves_multibyte_boundaries() {
+        let s = "abc😀é";
+        // "abc" (3 bytes) + "😀" (4 bytes = 7 total) + "é" (2 bytes = 9 total)
+        assert_eq!(copy_utf8_bytes_capped(s.as_bytes(), 3), "abc");
+        assert_eq!(copy_utf8_bytes_capped(s.as_bytes(), 4), "abc");
+        assert_eq!(copy_utf8_bytes_capped(s.as_bytes(), 5), "abc");
+        assert_eq!(copy_utf8_bytes_capped(s.as_bytes(), 6), "abc");
+        assert_eq!(copy_utf8_bytes_capped(s.as_bytes(), 7), "abc😀");
+        assert_eq!(copy_utf8_bytes_capped(s.as_bytes(), 8), "abc😀");
+        assert_eq!(copy_utf8_bytes_capped(s.as_bytes(), 9), "abc😀é");
+        assert_eq!(copy_utf8_bytes_capped(s.as_bytes(), 0), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_statfs_distinguishes_dev_shm_tmpfs_from_disk_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if Path::new("/dev/shm").exists() {
+            assert!(
+                is_linux_ram_backed_fs(Path::new("/dev/shm"))?,
+                "/dev/shm should be detected as tmpfs/ramfs on Linux"
+            );
+        }
+        // Check a repo-local directory (on disk/overlayfs, not tmpfs).
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(
+            !is_linux_ram_backed_fs(manifest_dir)?,
+            "CARGO_MANIFEST_DIR should not be reported as tmpfs/ramfs"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fchmod_no_follow_rejects_symlinks_and_updates_readonly_regular_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"secret")?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400))?;
+
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link)?;
+
+        // Symlink MUST fail and MUST NOT mutate the target's mode.
+        assert!(fchmod_no_follow(&link, 0o600, false).is_err());
+        let mode_after_symlink = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+        assert_eq!(mode_after_symlink, 0o400);
+
+        // Regular read-only file succeeds and becomes 0o600.
+        fchmod_no_follow(&target, 0o600, false)?;
+        let mode_after_file = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+        assert_eq!(mode_after_file, 0o600);
         Ok(())
     }
 }
