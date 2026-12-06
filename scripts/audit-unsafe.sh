@@ -43,13 +43,32 @@ from typing import Optional
 audited_files = set(sys.argv[1:])
 
 UNSAFE_TOKEN_RE = re.compile(r"\bunsafe\b")
-UNSAFE_ATTR_RE = re.compile(r"\b(?:allow|expect)\s*\([^)]*\bunsafe_code\b", re.DOTALL)
+UNSAFE_ATTR_RE = re.compile(r"\b(?:allow|expect|warn)\s*\([^)]*\bunsafe_code\b", re.DOTALL)
 HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 SIMPLE_CHAR_ESCAPES = frozenset(("n", "r", "t", "\\", "0", "'", '"'))
+CRATES_DIR = "./crates"
 
 
-def is_ident_char(ch: str) -> bool:
-    return ch.isalnum() or ch == "_"
+def is_ident_start(ch: str) -> bool:
+    if ch.isascii():
+        return ch == "_" or ch.isalpha()
+    return ch.isidentifier()
+
+
+def is_ident_continue(ch: str) -> bool:
+    if ch.isascii():
+        return ch == "_" or ch.isalnum()
+    return ("a" + ch).isidentifier()
+
+
+def consume_literal_suffix(src: str, idx: int) -> int:
+    """Advance past any Rust literal suffix (identifier immediately following a literal)."""
+    n = len(src)
+    if idx < n and is_ident_start(src[idx]):
+        idx += 1
+        while idx < n and is_ident_continue(src[idx]):
+            idx += 1
+    return idx
 
 
 def match_rust_char_literal(src: str, q: int, allow_unicode: bool) -> Optional[int]:
@@ -95,7 +114,8 @@ def match_rust_char_literal(src: str, q: int, allow_unicode: bool) -> Optional[i
 
 def strip_rust_comments_and_literals(src: str) -> str:
     """Strip Rust // comments, nested /* */ comments, string literals, and char literals
-    while preserving newline positions for accurate violation line reporting."""
+    using atomic rustc_lexer-style token dispatch while preserving newline positions for
+    accurate violation line reporting."""
     out = []
     n = len(src)
     i = 0
@@ -129,53 +149,72 @@ def strip_rust_comments_and_literals(src: str) -> str:
                     i += 1
             continue
 
-        # 3. Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
-        prev_is_ident = i > 0 and is_ident_char(src[i - 1])
-        if not prev_is_ident:
-            raw_prefix_len = 0
-            if ch == "r":
-                raw_prefix_len = 1
-            elif ch in ("b", "c") and i + 1 < n and src[i + 1] == "r":
-                raw_prefix_len = 2
+        # 3. Raw string / raw byte string / raw C string:
+        #    r#*"..."#*, br#*"..."#*, cr#*"..."#* (+ optional literal suffix)
+        raw_prefix_len = 0
+        if ch == "r":
+            raw_prefix_len = 1
+        elif ch in ("b", "c") and i + 1 < n and src[i + 1] == "r":
+            raw_prefix_len = 2
 
-            if raw_prefix_len > 0:
-                j = i + raw_prefix_len
-                hashes = 0
-                while j < n and src[j] == "#":
-                    hashes += 1
-                    j += 1
-                if j < n and src[j] == '"':
-                    i = j + 1
-                    out.append(" ")
-                    closing = '"' + ("#" * hashes)
-                    while i < n:
-                        if src.startswith(closing, i):
-                            i += len(closing)
-                            break
-                        if src[i] == "\n":
-                            out.append("\n")
-                        i += 1
-                    continue
-
-            # Byte/C normal string prefix: b"...", c"..."
-            if ch in ("b", "c") and i + 1 < n and src[i + 1] == '"':
-                i += 2
+        if raw_prefix_len > 0:
+            j = i + raw_prefix_len
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                i = j + 1
                 out.append(" ")
+                closing = '"' + ("#" * hashes)
                 while i < n:
-                    if src[i] == "\\" and i + 1 < n:
-                        if src[i + 1] == "\n":
-                            out.append("\n")
-                        i += 2
-                    elif src[i] == '"':
-                        i += 1
+                    if src.startswith(closing, i):
+                        i += len(closing)
                         break
-                    else:
-                        if src[i] == "\n":
-                            out.append("\n")
-                        i += 1
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                i = consume_literal_suffix(src, i)
                 continue
 
-        # 4. Normal string literal: "..."
+        # 4. Raw identifier: r#<ident> (consumed atomically so `r#r#"..."` never
+        #    mislexes the trailing `r#"` as a raw string literal)
+        if ch == "r" and i + 2 < n and src[i + 1] == "#" and is_ident_start(src[i + 2]):
+            end_idx = i + 3
+            while end_idx < n and is_ident_continue(src[end_idx]):
+                end_idx += 1
+            out.append(src[i:end_idx])
+            i = end_idx
+            continue
+
+        # 5. Byte string / C string: b"...", c"..." (+ optional literal suffix)
+        if ch in ("b", "c") and i + 1 < n and src[i + 1] == '"':
+            i += 2
+            out.append(" ")
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    if src[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            i = consume_literal_suffix(src, i)
+            continue
+
+        # 6. Byte-character literal: b'...' (+ optional literal suffix)
+        if ch == "b" and i + 1 < n and src[i + 1] == "'":
+            end_idx = match_rust_char_literal(src, i + 1, allow_unicode=False)
+            if end_idx is not None:
+                i = consume_literal_suffix(src, end_idx)
+                out.append(" ")
+                continue
+
+        # 7. Normal string literal: "..." (+ optional literal suffix)
         if ch == '"':
             i += 1
             out.append(" ")
@@ -191,26 +230,53 @@ def strip_rust_comments_and_literals(src: str) -> str:
                     if src[i] == "\n":
                         out.append("\n")
                     i += 1
+            i = consume_literal_suffix(src, i)
             continue
 
-        # 5. Byte-character literal (b'x', b'\\', b'\'', b'\xNN'), only when
-        #    `b` is not preceded by an identifier char; fall through if invalid.
-        if not prev_is_ident and ch == "b" and i + 1 < n and src[i + 1] == "'":
-            end_idx = match_rust_char_literal(src, i + 1, allow_unicode=False)
-            if end_idx is not None:
-                i = end_idx
-                out.append(" ")
-                continue
-
-        # 6. Character literal ('x', '\n', '\\', '\'', '\xNN', '\u{...}'),
-        #    leaving Rust lifetimes ('a, 'static, '_) and labels untouched.
+        # 8. Char literal ('...') vs raw lifetime ('r#<ident>) vs lifetime/label ('<ident>)
         if ch == "'":
             end_idx = match_rust_char_literal(src, i, allow_unicode=True)
             if end_idx is not None:
-                i = end_idx
+                i = consume_literal_suffix(src, end_idx)
                 out.append(" ")
                 continue
+            if i + 3 < n and src[i + 1 : i + 3] == "r#" and is_ident_start(src[i + 3]):
+                end_idx = i + 4
+                while end_idx < n and is_ident_continue(src[end_idx]):
+                    end_idx += 1
+                out.append(src[i:end_idx])
+                i = end_idx
+                continue
+            if i + 1 < n and is_ident_start(src[i + 1]):
+                end_idx = i + 2
+                while end_idx < n and is_ident_continue(src[end_idx]):
+                    end_idx += 1
+                out.append(src[i:end_idx])
+                i = end_idx
+                continue
+            out.append(ch)
+            i += 1
+            continue
 
+        # 9. Numeric literal + optional trailing suffix (e.g. 0r"...", 1_usize, 1.0r)
+        if ch.isascii() and ch.isdigit():
+            end_idx = i + 1
+            while end_idx < n and is_ident_continue(src[end_idx]):
+                end_idx += 1
+            out.append(src[i:end_idx])
+            i = end_idx
+            continue
+
+        # 10. Plain identifier (consumed atomically so `foor"..."` never mislexes `r"..."`)
+        if is_ident_start(ch):
+            end_idx = i + 1
+            while end_idx < n and is_ident_continue(src[end_idx]):
+                end_idx += 1
+            out.append(src[i:end_idx])
+            i = end_idx
+            continue
+
+        # 11. Any other character (punctuation, whitespace, newlines, etc.)
         out.append(ch)
         i += 1
 
@@ -232,13 +298,31 @@ def find_violations(src: str) -> list[tuple[int, str]]:
     return sorted(hits.items())
 
 
+if not os.path.isdir(CRATES_DIR):
+    print(
+        f"ERROR: Required workspace directory '{CRATES_DIR}' not found (run from repository root).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def on_walk_error(err: OSError) -> None:
+    print(
+        f"ERROR: Failed to traverse '{err.filename or CRATES_DIR}': {err.strerror or err}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
 violations = 0
-for root, dirs, files in os.walk("./crates"):
+scanned_rs_files = 0
+for root, dirs, files in os.walk(CRATES_DIR, onerror=on_walk_error):
     dirs.sort()
     files.sort()
     for name in files:
         if not name.endswith(".rs"):
             continue
+        scanned_rs_files += 1
         full_path = os.path.join(root, name)
         rel = os.path.normpath(full_path).replace(os.sep, "/")
         if rel.startswith("./"):
@@ -246,8 +330,15 @@ for root, dirs, files in os.walk("./crates"):
         if rel in audited_files:
             continue
 
-        with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
-            content = fh.read()
+        try:
+            with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError as err:
+            print(
+                f"ERROR: Failed to read '{rel}': {err.strerror or err}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
         file_hits = find_violations(content)
         if file_hits:
@@ -259,11 +350,18 @@ for root, dirs, files in os.walk("./crates"):
                 print(f"{line_no}:{line_text}", file=sys.stderr)
             violations += 1
 
+if scanned_rs_files == 0:
+    print(
+        f"ERROR: No .rs files found under '{CRATES_DIR}'; refusing to pass empty audit.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 if violations > 0:
     print(f"Unsafe-code audit failed with {violations} violating file(s).", file=sys.stderr)
     sys.exit(1)
 
 print(
-    f"Unsafe-code audit passed: zero unaudited unsafe blocks or exemptions outside explicit allowlist ({len(audited_files)} audited FFI files)."
+    f"Unsafe-code audit passed: zero unaudited unsafe blocks or exemptions outside explicit allowlist ({len(audited_files)} audited FFI files, {scanned_rs_files} .rs files scanned)."
 )
 PY
