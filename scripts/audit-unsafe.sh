@@ -38,15 +38,59 @@ python3 - "${AUDITED_FILES[@]}" <<'PY'
 import os
 import re
 import sys
+from typing import Optional
 
 audited_files = set(sys.argv[1:])
 
 UNSAFE_TOKEN_RE = re.compile(r"\bunsafe\b")
 UNSAFE_ATTR_RE = re.compile(r"\b(?:allow|expect)\s*\([^)]*\bunsafe_code\b", re.DOTALL)
+HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+SIMPLE_CHAR_ESCAPES = frozenset(("n", "r", "t", "\\", "0", "'", '"'))
 
 
 def is_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
+
+
+def match_rust_char_literal(src: str, q: int, allow_unicode: bool) -> Optional[int]:
+    """If src[q:] starts a valid Rust char or byte-char literal (at opening `'`),
+    return the index immediately after its closing `'`; otherwise return None."""
+    n = len(src)
+    if q >= n or src[q] != "'":
+        return None
+
+    # 1-3. Escaped char/byte literal: '\X', '\xNN', or '\u{...}'
+    if q + 1 < n and src[q + 1] == "\\":
+        # 1. Simple 1-char escape ('\n', '\r', '\t', '\\', '\0', '\'', '\"')
+        if q + 3 < n and src[q + 2] in SIMPLE_CHAR_ESCAPES and src[q + 3] == "'":
+            return q + 4
+        # 2. Hex escape ('\xNN')
+        if (
+            q + 5 < n
+            and src[q + 2] == "x"
+            and src[q + 3] in HEX_DIGITS
+            and src[q + 4] in HEX_DIGITS
+            and src[q + 5] == "'"
+        ):
+            return q + 6
+        # 3. Unicode escape ('\u{...}', char literals only)
+        if allow_unicode and q + 4 < n and src[q + 1 : q + 4] == "\\u{":
+            k = q + 4
+            has_hex = False
+            while k < n and (src[k] in HEX_DIGITS or src[k] == "_"):
+                if src[k] in HEX_DIGITS:
+                    has_hex = True
+                k += 1
+            if has_hex and k + 1 < n and src[k] == "}" and src[k + 1] == "'":
+                return k + 2
+        return None
+
+    # 4. Plain single character ('c' where c is not '\'', '\\', '\n', or '\r')
+    if q + 2 < n and src[q + 1] not in ("'", "\\", "\n", "\r") and src[q + 2] == "'":
+        return q + 3
+
+    # 5. Otherwise (lifetime `'a`, `'static`, or loop label `'outer:`)
+    return None
 
 
 def strip_rust_comments_and_literals(src: str) -> str:
@@ -149,22 +193,21 @@ def strip_rust_comments_and_literals(src: str) -> str:
                     i += 1
             continue
 
-        # 5. Character or byte-character literal ('x', '\n', '\u{...}', b'x'),
-        #    leaving Rust lifetimes ('a, 'static, '_) untouched.
+        # 5. Byte-character literal (b'x', b'\\', b'\'', b'\xNN'), only when
+        #    `b` is not preceded by an identifier char; fall through if invalid.
+        if not prev_is_ident and ch == "b" and i + 1 < n and src[i + 1] == "'":
+            end_idx = match_rust_char_literal(src, i + 1, allow_unicode=False)
+            if end_idx is not None:
+                i = end_idx
+                out.append(" ")
+                continue
+
+        # 6. Character literal ('x', '\n', '\\', '\'', '\xNN', '\u{...}'),
+        #    leaving Rust lifetimes ('a, 'static, '_) and labels untouched.
         if ch == "'":
-            if i + 1 < n and src[i + 1] == "\\":
-                j = i + 2
-                while j < n and src[j] not in ("'", "\n"):
-                    if src[j] == "\\" and j + 1 < n:
-                        j += 2
-                    else:
-                        j += 1
-                if j < n and src[j] == "'":
-                    i = j + 1
-                    out.append(" ")
-                    continue
-            elif i + 2 < n and src[i + 1] not in ("'", "\n") and src[i + 2] == "'":
-                i += 3
+            end_idx = match_rust_char_literal(src, i, allow_unicode=True)
+            if end_idx is not None:
+                i = end_idx
                 out.append(" ")
                 continue
 
