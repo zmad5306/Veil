@@ -1490,6 +1490,23 @@ impl WindowsSandboxExecutor {
     pub fn wsb_launches(&self) -> usize {
         self.wsb_launches.load(Ordering::SeqCst)
     }
+
+    fn spawn_via_fallback_or_fail_closed(
+        &self,
+        spec: SandboxSpawnSpec,
+        policy: &SandboxPolicy,
+        purge_registry: &PurgeRegistry,
+        fail_closed_reason: String,
+    ) -> Result<Box<dyn SandboxProcess>, SandboxError> {
+        match policy.fallback {
+            SandboxFallbackPolicy::FailClosed => Err(SandboxError::SpawnFailed(fail_closed_reason)),
+            SandboxFallbackPolicy::DegradeToAppContainer => {
+                let process = self.fallback_executor.spawn(spec, policy, purge_registry)?;
+                self.fallback_invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(process)
+            }
+        }
+    }
 }
 
 impl SandboxExecutor for WindowsSandboxExecutor {
@@ -1526,19 +1543,26 @@ impl SandboxExecutor for WindowsSandboxExecutor {
         let availability = self.probe.probe();
         let executable_path = match availability {
             WsbAvailability::Available { executable_path } => executable_path,
-            WsbAvailability::Unavailable { reason } => match policy.fallback {
-                SandboxFallbackPolicy::FailClosed => {
-                    return Err(SandboxError::SpawnFailed(format!(
+            WsbAvailability::Unavailable { reason } => {
+                return self.spawn_via_fallback_or_fail_closed(
+                    spec,
+                    policy,
+                    purge_registry,
+                    format!(
                         "Windows Sandbox unavailable and enterprise fallback policy is fail_closed: {reason}"
-                    )));
-                }
-                SandboxFallbackPolicy::DegradeToAppContainer => {
-                    let process = self.fallback_executor.spawn(spec, policy, purge_registry)?;
-                    self.fallback_invocations.fetch_add(1, Ordering::SeqCst);
-                    return Ok(process);
-                }
-            },
+                    ),
+                );
+            }
         };
+
+        if !self.launcher.supports_anonymous_memory_pipe() {
+            let reason = format!(
+                "OsWsbLauncher cannot forward host SandboxSpawnSpec (`{}` / `{}`) or anonymous MemoryPipeChannel across the Windows Sandbox Hyper-V VM boundary without a guest IPC agent; configure AppContainerSandboxExecutor or SandboxFallbackPolicy::DegradeToAppContainer",
+                spec.label,
+                spec.program.display()
+            );
+            return self.spawn_via_fallback_or_fail_closed(spec, policy, purge_registry, reason);
+        }
 
         let mut pipe_config = MemoryPipeConfig::from_policy(policy)?;
         if let Some(timeout) = self.io_timeout_override {

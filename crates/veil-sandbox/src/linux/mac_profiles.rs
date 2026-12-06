@@ -970,6 +970,10 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
     let mut has_neverallow_home_dir = false;
     let mut has_neverallow_home_file = false;
     let mut has_neverallow_file_write = false;
+    let mut supervisor_type_transitions: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut supervisor_process_transitions: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut supervisor_process2_perms: std::collections::BTreeMap<String, (bool, bool)> =
         std::collections::BTreeMap::new();
 
@@ -1039,7 +1043,7 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
         }
 
         if first_ident == "type_transition" {
-            validate_selinux_type_transition(stmt)?;
+            validate_selinux_type_transition(stmt, &mut supervisor_type_transitions)?;
             continue;
         }
 
@@ -1060,10 +1064,23 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
                 )));
             }
 
+            // Reject invalid cross-class rules mixing `process2` with other classes (such as
+            // `{ process process2 }`), since `nnp_transition`/`nosuid_transition` belong exclusively
+            // to `class process2`.
+            if rule.classes.items.contains(&"process2") && rule.classes.items.len() > 1 {
+                return Err(SandboxError::InvalidPolicy(format!(
+                    "SELinux .te mixes `class process2` with other classes in `{stmt}`"
+                )));
+            }
+
             if rule.keyword.eq_ignore_ascii_case("allow") {
                 if selinux_subject_matches_worker(&rule.subjects) {
                     validate_selinux_worker_allow_rule(&rule, stmt)?;
                 } else {
+                    record_selinux_supervisor_process_transition_allow(
+                        &rule,
+                        &mut supervisor_process_transitions,
+                    );
                     record_selinux_supervisor_process2_allow(&rule, &mut supervisor_process2_perms);
                 }
             }
@@ -1082,9 +1099,12 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
         }
     }
 
-    let has_supervisor_process2_transitions = supervisor_process2_perms
-        .values()
-        .any(|&(has_nnp, has_nosuid)| has_nnp && has_nosuid);
+    let has_bound_supervisor_transitions = supervisor_type_transitions.iter().any(|subj| {
+        supervisor_process_transitions.contains(subj)
+            && supervisor_process2_perms
+                .get(subj)
+                .is_some_and(|&(has_nnp, has_nosuid)| has_nnp && has_nosuid)
+    });
 
     let te_requirements: &[(&str, bool)] = &[
         ("policy_module(veil_worker, ...)", has_policy_module),
@@ -1099,8 +1119,8 @@ pub fn validate_selinux_policy(te_source: &str, fc_source: &str) -> Result<(), S
             require_summary.has_process2_nosuid_transition,
         ),
         (
-            "allow <supervisor> veil_worker_t:process2 { nnp_transition nosuid_transition }",
-            has_supervisor_process2_transitions,
+            "bound supervisor domain transition (type_transition + process:transition + process2:{nnp_transition, nosuid_transition})",
+            has_bound_supervisor_transitions,
         ),
         ("neverallow socket creation", has_neverallow_sockets),
         ("neverallow ptrace", has_neverallow_ptrace),
@@ -1363,7 +1383,10 @@ fn validate_selinux_role_stmt(stmt: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn validate_selinux_type_transition(stmt: &str) -> Result<(), SandboxError> {
+fn validate_selinux_type_transition(
+    stmt: &str,
+    supervisor_type_transitions: &mut std::collections::BTreeSet<String>,
+) -> Result<(), SandboxError> {
     let Some(body) = stmt.trim().strip_suffix(';').map(str::trim) else {
         return Err(SandboxError::InvalidPolicy(format!(
             "SELinux .te contains malformed type_transition `{stmt}`"
@@ -1380,7 +1403,7 @@ fn validate_selinux_type_transition(stmt: &str) -> Result<(), SandboxError> {
             "SELinux .te contains malformed type_transition subjects `{stmt}`"
         )));
     };
-    let Some((_targets, rest)) = take_selinux_token_set(rest, true) else {
+    let Some((targets, rest)) = take_selinux_token_set(rest, true) else {
         return Err(SandboxError::InvalidPolicy(format!(
             "SELinux .te contains malformed type_transition targets `{stmt}`"
         )));
@@ -1413,6 +1436,27 @@ fn validate_selinux_type_transition(stmt: &str) -> Result<(), SandboxError> {
             "SELinux .te contains forbidden `veil_worker_t` process domain transition `{stmt}`"
         )));
     }
+
+    if default_type == "veil_worker_t"
+        && !subjects.negated
+        && !subjects.wildcard
+        && subjects.excluded.is_empty()
+        && !targets.negated
+        && !targets.wildcard
+        && targets.excluded.is_empty()
+        && targets.items.contains(&"veil_worker_exec_t")
+        && !classes.negated
+        && !classes.wildcard
+        && classes.excluded.is_empty()
+        && classes.items == ["process"]
+    {
+        for &subj in &subjects.items {
+            if subj != "veil_worker_t" && subj != "domain" {
+                supervisor_type_transitions.insert(subj.to_owned());
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2109,12 +2153,10 @@ fn validate_selinux_worker_allow_rule(
     Ok(())
 }
 
-fn record_selinux_supervisor_process2_allow(
+fn record_selinux_supervisor_process_transition_allow(
     rule: &SelinuxAvRule<'_>,
-    supervisor_perms: &mut std::collections::BTreeMap<String, (bool, bool)>,
+    supervisor_process_transitions: &mut std::collections::BTreeSet<String>,
 ) {
-    // Reject negated, wildcard, or excluded sets from satisfying the mandatory supervisor
-    // NNP + MS_NOSUID domain-transition allow rule.
     if rule.subjects.negated
         || rule.subjects.wildcard
         || !rule.subjects.excluded.is_empty()
@@ -2126,7 +2168,41 @@ fn record_selinux_supervisor_process2_allow(
         || rule.classes.negated
         || rule.classes.wildcard
         || !rule.classes.excluded.is_empty()
-        || !rule.classes.items.contains(&"process2")
+        || rule.classes.items != ["process"]
+        || rule.perms.negated
+        || rule.perms.wildcard
+        || !rule.perms.excluded.is_empty()
+        || !rule.perms.items.contains(&"transition")
+    {
+        return;
+    }
+
+    for &subj in &rule.subjects.items {
+        if subj == "veil_worker_t" || subj == "domain" {
+            continue;
+        }
+        supervisor_process_transitions.insert(subj.to_owned());
+    }
+}
+
+fn record_selinux_supervisor_process2_allow(
+    rule: &SelinuxAvRule<'_>,
+    supervisor_perms: &mut std::collections::BTreeMap<String, (bool, bool)>,
+) {
+    // Reject negated, wildcard, excluded, or multi-class sets from satisfying the mandatory
+    // supervisor NNP + MS_NOSUID domain-transition allow rule.
+    if rule.subjects.negated
+        || rule.subjects.wildcard
+        || !rule.subjects.excluded.is_empty()
+        || rule.subjects.items.is_empty()
+        || rule.targets.negated
+        || rule.targets.wildcard
+        || !rule.targets.excluded.is_empty()
+        || !rule.targets.items.contains(&"veil_worker_t")
+        || rule.classes.negated
+        || rule.classes.wildcard
+        || !rule.classes.excluded.is_empty()
+        || rule.classes.items != ["process2"]
         || rule.perms.negated
         || rule.perms.wildcard
         || !rule.perms.excluded.is_empty()
@@ -3682,6 +3758,51 @@ neverallow veil_worker_t file_type:file ~{ write create unlink };
         assert!(
             validate_selinux_policy(&worker_process2_grant, SELINUX_VEIL_WORKER_FC).is_err(),
             "veil_worker_t must never be granted process2 permissions as subject"
+        );
+
+        // Unrelated supervisor holding `process2` while `unconfined_t` holds `type_transition`
+        // and `process:transition` MUST fail closed.
+        let mismatched_supervisor = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+            "allow totally_unrelated_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+        );
+        assert!(
+            validate_selinux_policy(&mismatched_supervisor, SELINUX_VEIL_WORKER_FC).is_err(),
+            "unrelated supervisor holding process2 must fail closed"
+        );
+
+        // Missing `type_transition` MUST fail closed even when `process:transition` and `process2` exist.
+        let missing_type_transition = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "type_transition unconfined_t veil_worker_exec_t:process veil_worker_t;",
+            "",
+        );
+        assert!(
+            validate_selinux_policy(&missing_type_transition, SELINUX_VEIL_WORKER_FC).is_err(),
+            "missing type_transition must fail closed"
+        );
+
+        // Missing `allow <S> veil_worker_t:process transition;` MUST fail closed.
+        let missing_process_transition = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process transition;",
+            "",
+        );
+        assert!(
+            validate_selinux_policy(&missing_process_transition, SELINUX_VEIL_WORKER_FC).is_err(),
+            "missing process:transition allow rule must fail closed"
+        );
+
+        // Cross-class mixing `{ process process2 }` MUST fail closed (invalid SELinux syntax).
+        let cross_class_mixed = replace_checked(
+            SELINUX_VEIL_WORKER_TE,
+            "allow unconfined_t veil_worker_t:process transition;\nallow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };",
+            "allow unconfined_t veil_worker_t:{ process process2 } { transition nnp_transition nosuid_transition };",
+        );
+        assert!(
+            validate_selinux_policy(&cross_class_mixed, SELINUX_VEIL_WORKER_FC).is_err(),
+            "cross-class {{ process process2 }} allow rule must fail closed"
         );
     }
 

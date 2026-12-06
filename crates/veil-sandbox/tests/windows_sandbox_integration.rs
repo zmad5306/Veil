@@ -991,19 +991,47 @@ fn wsb_os_launcher_reports_honest_pipe_capability_and_fails_closed() {
     let spec = SandboxSpawnSpec::new(r"C:\Veil\editor.exe", "wsb-os-fail-closed");
 
     let err = available_os_exec
-        .spawn(spec, &policy, &registry)
+        .spawn(spec.clone(), &policy, &registry)
         .expect_err("OsWsbLauncher must fail closed rather than returning a disconnected pipe");
-    #[cfg(target_os = "windows")]
     assert!(
         matches!(err, SandboxError::SpawnFailed(ref msg) if msg.contains("OsWsbLauncher")),
-        "expected SpawnFailed on Windows, got {err:?}"
-    );
-    #[cfg(not(target_os = "windows"))]
-    assert!(
-        matches!(err, SandboxError::UnsupportedPlatform(_)),
-        "expected UnsupportedPlatform on non-Windows, got {err:?}"
+        "expected SpawnFailed mentioning OsWsbLauncher, got {err:?}"
     );
     assert_eq!(available_os_exec.wsb_launches(), 0);
+    assert_eq!(
+        std::fs::read_dir(manifest_dir.path())
+            .expect("read manifest dir")
+            .count(),
+        0,
+        "fail-closed OsWsbLauncher must not write an ephemeral .wsb manifest to disk"
+    );
+
+    // With `SandboxFallbackPolicy::DegradeToAppContainer`, WindowsSandboxExecutor must degrade
+    // cleanly to the fallback executor without writing an ephemeral `.wsb` manifest to disk.
+    let degrading_os_exec = WindowsSandboxExecutor::new()
+        .with_probe(Arc::new(MockWsbHostProbe::available(
+            r"C:\Windows\System32\WindowsSandbox.exe",
+        )))
+        .with_manifest_dir(manifest_dir.path())
+        .with_fallback_executor(Arc::new(MockSandboxExecutor::new_echo()));
+    let mut degrade_policy = SandboxPolicy::hardened_default();
+    degrade_policy.fallback = SandboxFallbackPolicy::DegradeToAppContainer;
+
+    let mut degraded = degrading_os_exec
+        .spawn(spec, &degrade_policy, &registry)
+        .expect("OsWsbLauncher with DegradeToAppContainer must degrade cleanly");
+    assert_eq!(degrading_os_exec.wsb_launches(), 0);
+    assert_eq!(degrading_os_exec.fallback_invocations(), 1);
+    assert_eq!(
+        std::fs::read_dir(manifest_dir.path())
+            .expect("read manifest dir")
+            .count(),
+        0,
+        "degrading OsWsbLauncher must not write an ephemeral .wsb manifest to disk"
+    );
+    degraded
+        .terminate_and_reap()
+        .expect("terminate fallback process");
 }
 
 #[test]

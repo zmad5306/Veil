@@ -422,6 +422,14 @@ fn parse_trusted_proxy_cidrs(raw: Option<&str>) -> Result<Vec<IpCidr>, CoreError
                 "invalid VEIL_TRUSTED_PROXY_CIDRS entry `{trimmed}`: {err}"
             ))
         })?;
+        let is_wildcard = match parsed {
+            IpCidr::V4 { prefix_len, .. } | IpCidr::V6 { prefix_len, .. } => prefix_len == 0,
+        };
+        if is_wildcard {
+            return Err(CoreError::InvalidConfig(format!(
+                "VEIL_TRUSTED_PROXY_CIDRS must not contain wildcard CIDR `{trimmed}` (prefix_len == 0)"
+            )));
+        }
         cidrs.push(parsed);
     }
     if cidrs.is_empty() {
@@ -555,7 +563,15 @@ mod tests {
                 .any(|c| c.contains(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 20, 1, 5))))
         );
 
-        for bad in ["not-a-cidr", "127.0.0.1/32,,10.0.0.1", "10.0.0.0/33", ","] {
+        for bad in [
+            "not-a-cidr",
+            "127.0.0.1/32,,10.0.0.1",
+            "10.0.0.0/33",
+            ",",
+            "0.0.0.0/0",
+            "::/0",
+            "127.0.0.1/32, 0.0.0.0/0",
+        ] {
             let err = ServerConfig::from_lookup(|key| {
                 (key == "VEIL_TRUSTED_PROXY_CIDRS").then(|| bad.to_owned())
             })

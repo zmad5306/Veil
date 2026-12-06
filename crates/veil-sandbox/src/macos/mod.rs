@@ -8,9 +8,9 @@ pub use app_sandbox::{
     DEFAULT_DESKTOP_ENTITLEMENTS, DEFAULT_HELPER_ENTITLEMENTS, DEFAULT_HELPER_SEATBELT_PROFILE,
     EntitlementValue, EntitlementViolation, EntitlementViolationKind, EntitlementsManifest,
     EntitlementsRole, MacOsAppSandboxExecutor, MacOsSandboxEnvironment, MacOsSandboxMode,
-    SeatbeltProfileBuilder, audit_entitlements_xml, is_inside_app_sandbox,
-    parse_entitlements_plist, validate_entitlements, validate_sbpl_path, validate_seatbelt_profile,
-    verify_binary_entitlements_via_codesign,
+    ParentEntitlementState, SeatbeltProfileBuilder, audit_entitlements_xml, is_inside_app_sandbox,
+    parent_entitlements_deny_outbound_network, parse_entitlements_plist, validate_entitlements,
+    validate_sbpl_path, validate_seatbelt_profile, verify_binary_entitlements_via_codesign,
 };
 pub use secure_enclave::{
     AppleSecureEnclaveProvider, AuthenticatedEphemeralExchange, MAX_ATTESTATION_REFERENCE_LEN,

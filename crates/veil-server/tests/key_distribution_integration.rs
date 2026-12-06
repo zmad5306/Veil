@@ -2016,6 +2016,60 @@ async fn security_review_hardening_xff_spoofing_device_binding_cross_workspace_a
     assert_eq!(spoofed_real_body["error"]["code"], "EXPLICIT_ABAC_DENY");
     assert!(spoofed_real_body.get("envelopes").is_none());
 
+    // Non-UTF-8 `obs-text` byte in leftmost X-Forwarded-For MUST NOT poison extraction or
+    // fall back to the trusted loopback proxy's IP!
+    let obs_text_xff =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header(
+                "x-forwarded-for",
+                reqwest::header::HeaderValue::from_bytes(b"\xfe, 198.51.100.77").unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(obs_text_xff.status(), StatusCode::FORBIDDEN);
+    let obs_text_body: Value = obs_text_xff.json().await.unwrap();
+    assert_eq!(obs_text_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+
+    // Malformed rightmost X-Forwarded-For from trusted proxy MUST fail closed to client_ip=None
+    // (triggering EXPLICIT_ABAC_DENY) rather than falling back to the proxy's own IP!
+    let malformed_right_xff =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-forwarded-for", "10.0.0.1, not-an-ip")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(malformed_right_xff.status(), StatusCode::FORBIDDEN);
+    let malformed_body: Value = malformed_right_xff.json().await.unwrap();
+    assert_eq!(malformed_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+
+    // IPv4-mapped IPv6 client IP (`::ffff:198.51.100.77`) MUST canonicalize to `198.51.100.77`
+    // and be denied by IPv4 corporate CIDR policy rather than bypassing IPv4 rules!
+    let mapped_v6_xff =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-forwarded-for", "::ffff:198.51.100.77")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(mapped_v6_xff.status(), StatusCode::FORBIDDEN);
+    let mapped_v6_body: Value = mapped_v6_xff.json().await.unwrap();
+    assert_eq!(mapped_v6_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+
     // Legitimate solo X-Real-IP (no X-Forwarded-For) from trusted loopback proxy succeeds.
     let real_ip_ok =
         srv.client

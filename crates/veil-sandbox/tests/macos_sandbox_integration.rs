@@ -1298,6 +1298,165 @@ fn macos_app_sandbox_executor_auto_mode_reports_honest_posture_and_fails_closed_
     ));
 }
 
+#[test]
+fn parent_entitlements_deny_outbound_network_fails_closed_on_filtered_network_and_errors() {
+    use veil_sandbox::macos::{ParentEntitlementState, parent_entitlements_deny_outbound_network};
+
+    // 1. Real `veil-desktop.app` entitlements (`app-sandbox = true`, `network.client = true`):
+    //    Even when unfiltered `sandbox_check(pid, "network-outbound", 0)` returns `true` (denied)
+    //    due to Apple's filtered `(allow network-outbound (remote ip))` rule, MUST return `false`!
+    assert!(
+        !parent_entitlements_deny_outbound_network(
+            Some(true),
+            ParentEntitlementState::BoolTrue,
+            ParentEntitlementState::Absent,
+            ParentEntitlementState::Absent,
+            true,
+        ),
+        "veil-desktop.app with network.client=true MUST NOT claim parent denies outbound network"
+    );
+
+    // 2. Non-false `network.client`, `network.server`, or `temporary-exception.sbpl` MUST fail closed.
+    for bad_state in [
+        ParentEntitlementState::BoolTrue,
+        ParentEntitlementState::PresentNonFalse,
+        ParentEntitlementState::Error,
+    ] {
+        assert!(!parent_entitlements_deny_outbound_network(
+            Some(true),
+            bad_state,
+            ParentEntitlementState::Absent,
+            ParentEntitlementState::Absent,
+            true,
+        ));
+        assert!(!parent_entitlements_deny_outbound_network(
+            Some(true),
+            ParentEntitlementState::Absent,
+            bad_state,
+            ParentEntitlementState::Absent,
+            true,
+        ));
+        assert!(!parent_entitlements_deny_outbound_network(
+            Some(true),
+            ParentEntitlementState::Absent,
+            ParentEntitlementState::Absent,
+            bad_state,
+            true,
+        ));
+    }
+
+    // 3. Missing or `false` `com.apple.security.app-sandbox` (e.g., raw `sandbox-exec` without
+    //    App Sandbox entitlements) MUST fail closed to `false`.
+    assert!(!parent_entitlements_deny_outbound_network(
+        None,
+        ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
+        true,
+    ));
+    assert!(!parent_entitlements_deny_outbound_network(
+        Some(false),
+        ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
+        true,
+    ));
+
+    // 4. `sandbox_check_denied == false` MUST fail closed even with zero network entitlements.
+    assert!(!parent_entitlements_deny_outbound_network(
+        Some(true),
+        ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
+        false,
+    ));
+
+    // 5. Verified zero-network App Sandbox (`app-sandbox = true`, network/sbpl absent or explicit
+    //    `false`, and `sandbox_check_denied == true`) returns `true`.
+    assert!(parent_entitlements_deny_outbound_network(
+        Some(true),
+        ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
+        ParentEntitlementState::Absent,
+        true,
+    ));
+    assert!(parent_entitlements_deny_outbound_network(
+        Some(true),
+        ParentEntitlementState::BoolFalse,
+        ParentEntitlementState::BoolFalse,
+        ParentEntitlementState::BoolFalse,
+        true,
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_filtered_network_outbound_sandbox_exec_child_probe() {
+    use veil_sandbox::macos::MacOsSandboxEnvironment;
+
+    if std::env::var_os("VEIL_MACOS_FILTERED_NET_CHILD").is_none() {
+        return;
+    }
+
+    assert!(
+        is_inside_app_sandbox(),
+        "sandbox-exec child with APP_SANDBOX_CONTAINER_ID must report inside_app_sandbox == true"
+    );
+    let env = MacOsSandboxEnvironment::detect();
+    assert!(env.inside_app_sandbox);
+    assert!(
+        !env.parent_denies_outbound_network,
+        "filtered (allow network-outbound (remote ip)) without zero-network App Sandbox entitlements MUST NOT false-positive"
+    );
+    let caps = MacOsAppSandboxExecutor::new().capabilities();
+    assert!(
+        !caps.network_isolation,
+        "Auto mode must NOT claim network_isolation == true under filtered network-outbound profile"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_live_parent_denies_outbound_network_never_false_positives_on_unentitled_or_filtered_seatbelt()
+ {
+    use std::process::Command;
+    use veil_sandbox::macos::MacOsSandboxEnvironment;
+
+    // 1. Unsigned / unentitled test runner MUST NOT report `parent_denies_outbound_network == true`.
+    let host_env = MacOsSandboxEnvironment::detect();
+    assert!(
+        !host_env.parent_denies_outbound_network,
+        "unentitled test runner must report parent_denies_outbound_network == false"
+    );
+
+    // 2. Spawn this test binary under `/usr/bin/sandbox-exec` with a filtered outbound-network
+    //    rule `(allow network-outbound (remote ip))` (mirroring Apple's `application.sb` for
+    //    `com.apple.security.network.client`) and `APP_SANDBOX_CONTAINER_ID` set. Even though
+    //    unfiltered `sandbox_check(pid, "network-outbound", 0)` returns `> 0`, `detect()` MUST
+    //    return `parent_denies_outbound_network == false`.
+    let current_exe = std::env::current_exe().expect("resolve current test binary");
+    let filtered_profile = "(version 1) (deny default) (allow process*) (allow file-read*) (allow file-map-executable) (allow sysctl-read) (allow mach-lookup) (allow signal (target self)) (allow network-outbound (remote ip))";
+    let output = Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(filtered_profile)
+        .arg(&current_exe)
+        .arg("--exact")
+        .arg("macos_filtered_network_outbound_sandbox_exec_child_probe")
+        .arg("--nocapture")
+        .env("VEIL_MACOS_FILTERED_NET_CHILD", "1")
+        .env("APP_SANDBOX_CONTAINER_ID", "com.veil.test.filtered.net")
+        .output()
+        .expect("launch filtered-network sandbox-exec regression child");
+
+    assert!(
+        output.status.success(),
+        "filtered-network sandbox-exec child probe failed (status={}):\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 #[cfg(target_os = "macos")]
 fn collect_seatbelt_failure_diagnostics() -> String {
     use std::process::Command;

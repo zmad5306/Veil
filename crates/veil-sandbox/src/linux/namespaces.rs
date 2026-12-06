@@ -526,6 +526,12 @@ mod linux_impl {
 
     #[allow(unsafe_code)]
     extern "C" fn child_a_sigterm_handler(_sig: c_int) {
+        // SAFETY: `libc::__errno_location` returns a valid thread-local pointer to `errno`
+        // and is async-signal-safe on Linux.
+        let errno_ptr = unsafe { libc::__errno_location() };
+        // SAFETY: `errno_ptr` returned by `libc::__errno_location()` is valid and aligned for read.
+        let saved_errno = unsafe { *errno_ptr };
+
         CHILD_A_TERMINATE_REQUESTED.store(true, Ordering::SeqCst);
         let child_b = CHILD_A_SUPERVISED_PID.load(Ordering::SeqCst);
         if child_b > 0 {
@@ -533,6 +539,13 @@ mod linux_impl {
             // targets the supervised PID-namespace init process (`Child B`), which atomically
             // terminates every process in the PID namespace.
             let _ = unsafe { libc::kill(child_b, libc::SIGKILL) };
+        }
+
+        // SAFETY: `errno_ptr` returned by `libc::__errno_location()` is valid and aligned for
+        // write; restoring `saved_errno` prevents signal delivery from clobbering `errno` in
+        // interrupted syscalls such as `waitpid`.
+        unsafe {
+            *errno_ptr = saved_errno;
         }
     }
 
@@ -2486,13 +2499,16 @@ mod linux_impl {
         let tgt_ptr = target.as_ptr();
         let attr_ptr = ptr::from_ref(&attr);
         let attr_size = core::mem::size_of::<MountAttr>();
-        let flags = AT_RECURSIVE_RAW | libc::AT_SYMLINK_NOFOLLOW;
+        let dfd = libc::c_long::from(libc::AT_FDCWD);
+        let flags = libc::c_long::from(AT_RECURSIVE_RAW | libc::AT_SYMLINK_NOFOLLOW);
         // SAFETY: `tgt_ptr` is a valid NUL-terminated C string, `attr_ptr` points to a valid
-        // `#[repr(C)] MountAttr` of `attr_size` bytes, and `SYS_mount_setattr` is async-signal-safe.
+        // `#[repr(C)] MountAttr` of `attr_size` bytes, integer arguments are explicitly widened
+        // to `libc::c_long` for variadic `libc::syscall` ABI safety, and `SYS_mount_setattr` is
+        // async-signal-safe.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_mount_setattr,
-                libc::AT_FDCWD,
+                dfd,
                 tgt_ptr,
                 flags,
                 attr_ptr,

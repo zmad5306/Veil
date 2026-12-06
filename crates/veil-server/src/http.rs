@@ -273,80 +273,112 @@ impl AppState {
     }
 }
 
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into their IPv4 equivalent so
+/// dual-stack listeners (`[::]`) and multi-hop proxy chains consistently match IPv4 trusted-proxy
+/// CIDRs and IPv4 ABAC allow/deny rules.
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Trims ASCII horizontal whitespace (SP / HTAB) from a raw HTTP header byte slice.
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first == b' ' || first == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last == b' ' || last == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Extracts the authoritative observed client IP address.
 ///
 /// Security invariants:
-/// 1. When `behind_tls_proxy` is `false`, all forwarding headers are ignored and `peer_ip` is returned.
-/// 2. When `behind_tls_proxy` is `true`, forwarding headers are honored **only** when `peer_ip` is
-///    present and matches `trusted_proxy_cidrs`; untrusted direct peers or missing `peer_ip` fail
-///    closed to `peer_ip`.
-/// 3. If one or more `X-Forwarded-For` headers are present, every header is flattened in wire order
-///    and walked **right to left** across comma-separated hops: any non-UTF-8 header or empty/malformed
-///    token encountered before finding an untrusted client IP fails closed to `peer_ip`; the rightmost
-///    IP outside `trusted_proxy_cidrs` is returned (or the leftmost valid hop if every hop is a trusted
-///    proxy). `X-Real-IP` is ignored whenever `X-Forwarded-For` is present to prevent `X-Real-IP`
-///    header-spoofing bypasses behind proxies that only append `X-Forwarded-For`.
-/// 4. Only when no `X-Forwarded-For` header is present, a single valid `X-Real-IP` header from a
-///    trusted proxy peer is accepted (multiple or malformed `X-Real-IP` headers fail closed to `peer_ip`).
+/// 1. Every socket `peer_ip` and parsed forwarding header IP is canonicalized via
+///    [`canonicalize_ip`] (converting IPv4-mapped IPv6 `::ffff:a.b.c.d` to `a.b.c.d`) before
+///    `trusted_proxy_cidrs` evaluation and before returning.
+/// 2. When `behind_tls_proxy` is `false`, all forwarding headers are ignored and canonicalized
+///    `peer_ip` is returned.
+/// 3. When `behind_tls_proxy` is `true`, forwarding headers are honored **only** when `peer_ip` is
+///    present and matches `trusted_proxy_cidrs`; untrusted direct peers return `Some(canonical_peer)`
+///    and missing `peer_ip` returns `None`.
+/// 4. If one or more `X-Forwarded-For` headers are present, headers are walked **right to left**
+///    at the raw byte-slice level (`as_bytes().rsplit(|&b| b == b',')`), decoding UTF-8 and
+///    parsing `IpAddr` **only** for each token inspected from the right. The rightmost IP outside
+///    `trusted_proxy_cidrs` is returned immediately so attacker-controlled leftmost bytes
+///    (including HTTP/1.1 `obs-text` non-UTF-8 bytes) can never poison extraction. If any
+///    inspected right-side token is empty, non-UTF-8, or unparseable, extraction fails closed to
+///    `None` (never escalating to the trusted proxy's internal IP). `X-Real-IP` is ignored
+///    whenever `X-Forwarded-For` is present.
+/// 5. Only when no `X-Forwarded-For` header is present, a single valid `X-Real-IP` header from a
+///    trusted proxy peer is accepted; duplicate, empty, non-UTF-8, or unparseable `X-Real-IP`
+///    headers fail closed to `None`.
 fn extract_client_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     behind_tls_proxy: bool,
     trusted_proxy_cidrs: &[IpCidr],
 ) -> Option<IpAddr> {
+    let canonical_peer = peer_ip.map(canonicalize_ip);
     if !behind_tls_proxy {
-        return peer_ip;
+        return canonical_peer;
     }
 
-    let peer = peer_ip?;
+    let peer = canonical_peer?;
     let is_trusted_proxy = |ip: IpAddr| trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(ip));
     if !is_trusted_proxy(peer) {
         return Some(peer);
     }
 
-    let mut xff_tokens = Vec::new();
-    let mut has_xff_header = false;
-    for header_val in headers.get_all("x-forwarded-for") {
-        has_xff_header = true;
-        let Ok(raw) = header_val.to_str() else {
-            return Some(peer);
-        };
-        for part in raw.split(',') {
-            xff_tokens.push(part.trim());
-        }
-    }
-
-    if has_xff_header {
-        if xff_tokens.is_empty() {
-            return Some(peer);
-        }
+    let xff_headers: Vec<&HeaderValue> = headers.get_all("x-forwarded-for").iter().collect();
+    if !xff_headers.is_empty() {
         let mut leftmost_valid_trusted: Option<IpAddr> = None;
-        for token in xff_tokens.into_iter().rev() {
-            if token.is_empty() {
-                return Some(peer);
+        for header_val in xff_headers.into_iter().rev() {
+            for raw_token in header_val.as_bytes().rsplit(|&b| b == b',') {
+                let trimmed = trim_http_ows(raw_token);
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let Ok(token) = core::str::from_utf8(trimmed) else {
+                    return None;
+                };
+                let Ok(parsed_ip) = token.parse::<IpAddr>() else {
+                    return None;
+                };
+                let ip = canonicalize_ip(parsed_ip);
+                if !is_trusted_proxy(ip) {
+                    return Some(ip);
+                }
+                leftmost_valid_trusted = Some(ip);
             }
-            let Ok(ip) = token.parse::<IpAddr>() else {
-                return Some(peer);
-            };
-            if !is_trusted_proxy(ip) {
-                return Some(ip);
-            }
-            leftmost_valid_trusted = Some(ip);
         }
-        return leftmost_valid_trusted.or(Some(peer));
+        return leftmost_valid_trusted;
     }
 
     let mut real_ip_iter = headers.get_all("x-real-ip").iter();
     if let Some(first) = real_ip_iter.next() {
         if real_ip_iter.next().is_some() {
-            return Some(peer);
+            return None;
         }
-        return first
-            .to_str()
-            .ok()
-            .map(str::trim)
-            .and_then(|val| val.parse::<IpAddr>().ok())
-            .or(Some(peer));
+        let trimmed = trim_http_ows(first.as_bytes());
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(val) = core::str::from_utf8(trimmed) else {
+            return None;
+        };
+        return val.parse::<IpAddr>().ok().map(canonicalize_ip);
     }
 
     Some(peer)
@@ -3712,13 +3744,13 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
         );
 
-        // 7. Duplicate X-Real-IP headers fail closed to peer_ip.
+        // 7. Duplicate X-Real-IP headers from trusted proxy fail closed to None (never peer_ip).
         let mut dup_real_ip = HeaderMap::new();
         dup_real_ip.append("x-real-ip", HeaderValue::from_static("10.0.0.42"));
         dup_real_ip.append("x-real-ip", HeaderValue::from_static("198.51.100.77"));
         assert_eq!(
             extract_client_ip(&dup_real_ip, loopback_peer, true, &loopback_only),
-            loopback_peer
+            None
         );
 
         // 8. Multi-hop trusted proxy chain: skips trusted internal hops (10.0.0.2) right-to-left
@@ -3754,7 +3786,8 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)))
         );
 
-        // 11. Malformed rightmost XFF entry fails closed to peer_ip (never skips to attacker left entry).
+        // 11. Malformed rightmost XFF entry fails closed to None (never skips to attacker left
+        //     entry and never escalates to the trusted reverse proxy's internal IP).
         let mut bad_right_xff = HeaderMap::new();
         bad_right_xff.insert(
             "x-forwarded-for",
@@ -3762,16 +3795,150 @@ mod tests {
         );
         assert_eq!(
             extract_client_ip(&bad_right_xff, loopback_peer, true, &loopback_only),
-            loopback_peer
+            None
         );
+    }
 
-        // 12. Invalid header values fail closed cleanly to peer IP.
+    #[test]
+    fn extract_client_ip_handles_obs_text_and_malformed_headers() {
+        let loopback_peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let loopback_only = vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()];
+
+        // 1. Invalid / empty / non-UTF-8 rightmost forwarding headers fail closed to None.
         let mut bad_headers = HeaderMap::new();
         bad_headers.insert("x-real-ip", HeaderValue::from_static("not-an-ip"));
         bad_headers.insert("x-forwarded-for", HeaderValue::from_static("also-bad"));
         assert_eq!(
             extract_client_ip(&bad_headers, loopback_peer, true, &loopback_only),
-            loopback_peer
+            None
+        );
+
+        let mut empty_xff = HeaderMap::new();
+        empty_xff.insert("x-forwarded-for", HeaderValue::from_static(""));
+        assert_eq!(
+            extract_client_ip(&empty_xff, loopback_peer, true, &loopback_only),
+            None
+        );
+
+        let mut trailing_comma_xff = HeaderMap::new();
+        trailing_comma_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.77, "),
+        );
+        assert_eq!(
+            extract_client_ip(&trailing_comma_xff, loopback_peer, true, &loopback_only),
+            None
+        );
+
+        let mut non_utf8_right_xff = HeaderMap::new();
+        non_utf8_right_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"198.51.100.77, \xfe").unwrap(),
+        );
+        assert_eq!(
+            extract_client_ip(&non_utf8_right_xff, loopback_peer, true, &loopback_only),
+            None
+        );
+
+        let mut bad_real_ip = HeaderMap::new();
+        bad_real_ip.insert("x-real-ip", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(
+            extract_client_ip(&bad_real_ip, loopback_peer, true, &loopback_only),
+            None
+        );
+
+        // 2. Non-UTF-8 `obs-text` bytes in attacker-controlled leftmost X-Forwarded-For MUST NOT
+        //    poison extraction or force fallback to the proxy's internal IP.
+        let mut obs_text_single = HeaderMap::new();
+        obs_text_single.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xfe, 198.51.100.77").unwrap(),
+        );
+        assert_eq!(
+            extract_client_ip(&obs_text_single, loopback_peer, true, &loopback_only),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        let mut obs_text_split = HeaderMap::new();
+        obs_text_split.append("x-forwarded-for", HeaderValue::from_bytes(b"\x80").unwrap());
+        obs_text_split.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"198.51.100.77").unwrap(),
+        );
+        assert_eq!(
+            extract_client_ip(&obs_text_split, loopback_peer, true, &loopback_only),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+    }
+
+    #[test]
+    fn extract_client_ip_canonicalizes_ipv4_mapped_ipv6() {
+        let loopback_peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let loopback_only = vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()];
+        let multi_hop_proxies = vec![
+            "127.0.0.1/32".parse::<IpCidr>().unwrap(),
+            "10.0.0.0/8".parse::<IpCidr>().unwrap(),
+        ];
+
+        // IPv4-mapped IPv6 (`::ffff:a.b.c.d`) canonicalization across dual-stack peers,
+        // multi-hop trusted proxies, and client IPs prevents IPv4 ABAC denylist bypasses.
+        let mut xff_headers = HeaderMap::new();
+        xff_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, 198.51.100.77"),
+        );
+        let mapped_loopback_peer = Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()));
+        assert_eq!(
+            extract_client_ip(&xff_headers, mapped_loopback_peer, true, &loopback_only),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+        assert_eq!(
+            extract_client_ip(
+                &HeaderMap::new(),
+                mapped_loopback_peer,
+                true,
+                &loopback_only
+            ),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            extract_client_ip(
+                &HeaderMap::new(),
+                mapped_loopback_peer,
+                false,
+                &loopback_only
+            ),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+
+        let mut mapped_multi_hop = HeaderMap::new();
+        mapped_multi_hop.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.77, ::ffff:10.0.0.2"),
+        );
+        assert_eq!(
+            extract_client_ip(&mapped_multi_hop, loopback_peer, true, &multi_hop_proxies),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        let mut mapped_client_xff = HeaderMap::new();
+        mapped_client_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:198.51.100.77"),
+        );
+        assert_eq!(
+            extract_client_ip(&mapped_client_xff, loopback_peer, true, &loopback_only),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        let mut mapped_client_real_ip = HeaderMap::new();
+        mapped_client_real_ip.insert(
+            "x-real-ip",
+            HeaderValue::from_static("  ::ffff:203.0.113.42\t"),
+        );
+        assert_eq!(
+            extract_client_ip(&mapped_client_real_ip, loopback_peer, true, &loopback_only),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
         );
     }
 }
