@@ -33,6 +33,10 @@ pub const DEFAULT_HELPER_SEATBELT_PROFILE: &str =
 const KEY_APP_SANDBOX: &str = "com.apple.security.app-sandbox";
 const KEY_INHERIT: &str = "com.apple.security.inherit";
 const KEY_NETWORK_CLIENT: &str = "com.apple.security.network.client";
+#[cfg(target_os = "macos")]
+const KEY_NETWORK_SERVER: &str = "com.apple.security.network.server";
+#[cfg(target_os = "macos")]
+const KEY_TEMP_EXCEPTION_SBPL: &str = "com.apple.security.temporary-exception.sbpl";
 
 const MAX_PLIST_NESTING_DEPTH: usize = 8;
 const MAX_ENTITLEMENTS_BYTES: usize = 256 * 1024;
@@ -1638,6 +1642,69 @@ fn parse_sbpl_forms(input: &str) -> Result<Vec<SExpr>, SandboxError> {
     Ok(top_level)
 }
 
+/// Observed state of a single macOS code-signing entitlement queried from the kernel via
+/// `Security.framework`'s `SecTaskCopyValueForEntitlement`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentEntitlementState {
+    /// Entitlement key is absent from the process's kernel-verified code signature.
+    Absent,
+    /// Entitlement is present with explicit Core Foundation boolean value `false`.
+    BoolFalse,
+    /// Entitlement is present with Core Foundation boolean value `true`.
+    BoolTrue,
+    /// Entitlement is present with a non-boolean value (e.g., string, array, dict, or number).
+    PresentNonFalse,
+    /// Querying the entitlement failed (`SecTask` error or null task handle); fails closed.
+    Error,
+}
+
+/// Evaluates whether the current process's kernel-verified App Sandbox entitlements **and**
+/// Seatbelt probe jointly prove that outbound networking is strictly denied.
+///
+/// Apple's App Sandbox system profile (`application.sb`) implements
+/// `com.apple.security.network.client` using filtered rules such as
+/// `(allow network-outbound (remote ip))`, which causes unfiltered
+/// `sandbox_check(pid, "network-outbound", SANDBOX_FILTER_NONE)` to return `1` (denied) even
+/// when outbound TCP/UDP connections are actually permitted. To prevent that false positive,
+/// this helper fails closed (`false`) unless:
+/// 1. `com.apple.security.app-sandbox` is explicitly `CFBoolean(true)`,
+/// 2. `com.apple.security.inherit`, `com.apple.security.network.client`,
+///    `com.apple.security.network.server`, and `com.apple.security.temporary-exception.sbpl`
+///    are each [`ParentEntitlementState::Absent`] or [`ParentEntitlementState::BoolFalse`]
+///    (requiring `com.apple.security.inherit` to be disabled prevents an inherited helper from
+///    falsely reporting outbound network denial when its parent held `network.client`), and
+/// 3. `sandbox_check_denied` is `true` (`sandbox_check` with `SANDBOX_CHECK_NO_REPORT` returned `> 0`).
+#[must_use]
+pub const fn parent_entitlements_deny_outbound_network(
+    app_sandbox: Option<bool>,
+    inherit: ParentEntitlementState,
+    network_client: ParentEntitlementState,
+    network_server: ParentEntitlementState,
+    temp_exception_sbpl: ParentEntitlementState,
+    sandbox_check_denied: bool,
+) -> bool {
+    const fn is_explicitly_disabled(state: ParentEntitlementState) -> bool {
+        matches!(
+            state,
+            ParentEntitlementState::Absent | ParentEntitlementState::BoolFalse
+        )
+    }
+
+    matches!(app_sandbox, Some(true))
+        && is_explicitly_disabled(inherit)
+        && is_explicitly_disabled(network_client)
+        && is_explicitly_disabled(network_server)
+        && is_explicitly_disabled(temp_exception_sbpl)
+        && sandbox_check_denied
+}
+
+#[cfg(target_os = "macos")]
+const SANDBOX_FILTER_NONE: libc::c_int = 0;
+
+#[cfg(target_os = "macos")]
+const SANDBOX_CHECK_NO_REPORT: libc::c_int = 0x4000_0000;
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 unsafe extern "C" {
@@ -1650,16 +1717,174 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "macos")]
+mod macos_sec_task {
+    use core::ffi::c_void;
+    use core::ptr;
+
+    use core_foundation::base::{CFAllocatorRef, CFEqual, CFRelease, CFTypeRef, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::error::CFErrorRef;
+    use core_foundation::string::{CFString, CFStringRef};
+
+    use super::ParentEntitlementState;
+
+    #[repr(C)]
+    struct __SecTask {
+        _private: [u8; 0],
+    }
+    type SecTaskRef = *mut __SecTask;
+
+    #[link(name = "Security", kind = "framework")]
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn SecTaskCreateFromSelf(allocator: CFAllocatorRef) -> SecTaskRef;
+        fn SecTaskCopyValueForEntitlement(
+            task: SecTaskRef,
+            entitlement: CFStringRef,
+            error: *mut CFErrorRef,
+        ) -> CFTypeRef;
+    }
+
+    pub(super) struct OwnedSecTask(SecTaskRef);
+
+    impl Drop for OwnedSecTask {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            let raw: CFTypeRef = self.0.cast::<c_void>().cast_const();
+            // SAFETY: `self.0` is a valid non-null `SecTaskRef` returned by
+            // `SecTaskCreateFromSelf` under the Core Foundation Create Rule and is released
+            // exactly once on drop.
+            unsafe { CFRelease(raw) };
+        }
+    }
+
+    struct OwnedCfType(CFTypeRef);
+
+    impl Drop for OwnedCfType {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-null `CFTypeRef` returned by
+            // `SecTaskCopyValueForEntitlement` under the Core Foundation Copy Rule and is
+            // released exactly once on drop.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn release_cf_error(err: CFErrorRef) {
+        if !err.is_null() {
+            let raw: CFTypeRef = err.cast::<c_void>().cast_const();
+            // SAFETY: `err` is a non-null `CFErrorRef` written by
+            // `SecTaskCopyValueForEntitlement` under the Core Foundation Create Rule.
+            unsafe { CFRelease(raw) };
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn cf_type_equals(lhs: CFTypeRef, rhs: CFTypeRef) -> bool {
+        // SAFETY: Both `lhs` and `rhs` are valid non-null Core Foundation object references.
+        unsafe { CFEqual(lhs, rhs) != 0 }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn create_self_task() -> Option<OwnedSecTask> {
+        // SAFETY: Passing NULL selects the default Core Foundation allocator and queries the
+        // current process's kernel-verified code-signature task object.
+        let task = unsafe { SecTaskCreateFromSelf(ptr::null()) };
+        if task.is_null() {
+            None
+        } else {
+            Some(OwnedSecTask(task))
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn copy_entitlement_state(task: &OwnedSecTask, key: &str) -> ParentEntitlementState {
+        let cf_key = CFString::new(key);
+        let key_ref: CFStringRef = cf_key.as_concrete_TypeRef();
+        let mut error: CFErrorRef = ptr::null_mut();
+
+        // SAFETY: `task.0` is a valid non-null `SecTaskRef`, `key_ref` is a valid `CFStringRef`
+        // alive for the duration of the call, and `&raw mut error` points to an initialized
+        // local `CFErrorRef` out-parameter.
+        let raw_val = unsafe { SecTaskCopyValueForEntitlement(task.0, key_ref, &raw mut error) };
+        let owned_val = if raw_val.is_null() {
+            None
+        } else {
+            Some(OwnedCfType(raw_val))
+        };
+        let had_error = !error.is_null();
+        release_cf_error(error);
+
+        if had_error {
+            return ParentEntitlementState::Error;
+        }
+        let Some(val) = owned_val else {
+            return ParentEntitlementState::Absent;
+        };
+
+        let cf_true = CFBoolean::true_value();
+        let cf_false = CFBoolean::false_value();
+        if cf_type_equals(val.0, cf_true.as_CFTypeRef()) {
+            ParentEntitlementState::BoolTrue
+        } else if cf_type_equals(val.0, cf_false.as_CFTypeRef()) {
+            ParentEntitlementState::BoolFalse
+        } else {
+            ParentEntitlementState::PresentNonFalse
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn kernel_process_is_sandboxed() -> bool {
     // SAFETY: `libc::getpid` is always safe to call and returns the current process PID.
     let pid = unsafe { libc::getpid() };
-    // SAFETY: Passing a NULL operation and filter_type `0` (`SANDBOX_FILTER_NONE`) with zero
-    // variadic arguments queries kernel sandbox status for `pid` without dereferencing any
-    // pointer argument. `sandbox_check` returns >0 when sandboxed, 0 when unsandboxed, and
-    // -1 on error (fail closed).
-    let rc = unsafe { sandbox_check(pid, core::ptr::null(), 0) };
+    // SAFETY: Passing a NULL operation and `SANDBOX_FILTER_NONE` (`0`) with zero variadic
+    // arguments queries kernel sandbox status for `pid` without dereferencing any pointer
+    // argument. `sandbox_check` returns >0 when sandboxed, 0 when unsandboxed, and -1 on
+    // error (fail closed).
+    let rc = unsafe { sandbox_check(pid, core::ptr::null(), SANDBOX_FILTER_NONE) };
     rc > 0
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn kernel_parent_denies_outbound_network() -> bool {
+    let Some(task) = macos_sec_task::create_self_task() else {
+        return false;
+    };
+    let app_sandbox = match macos_sec_task::copy_entitlement_state(&task, KEY_APP_SANDBOX) {
+        ParentEntitlementState::BoolTrue => Some(true),
+        ParentEntitlementState::BoolFalse => Some(false),
+        ParentEntitlementState::Absent
+        | ParentEntitlementState::PresentNonFalse
+        | ParentEntitlementState::Error => None,
+    };
+    let inherit = macos_sec_task::copy_entitlement_state(&task, KEY_INHERIT);
+    let network_client = macos_sec_task::copy_entitlement_state(&task, KEY_NETWORK_CLIENT);
+    let network_server = macos_sec_task::copy_entitlement_state(&task, KEY_NETWORK_SERVER);
+    let temp_exception_sbpl =
+        macos_sec_task::copy_entitlement_state(&task, KEY_TEMP_EXCEPTION_SBPL);
+
+    // SAFETY: `libc::getpid` is always safe to call and returns the current process PID.
+    let pid = unsafe { libc::getpid() };
+    let op = c"network-outbound".as_ptr();
+    // SAFETY: `op` is a valid static NUL-terminated C string and
+    // `SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT` takes zero variadic arguments while
+    // suppressing noisy kernel sandbox violation log entries. `sandbox_check` returns >0
+    // when denied, 0 when permitted, and -1 on error (fail closed to `false`).
+    let rc = unsafe { sandbox_check(pid, op, SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT) };
+    let sandbox_check_denied = rc > 0;
+
+    parent_entitlements_deny_outbound_network(
+        app_sandbox,
+        inherit,
+        network_client,
+        network_server,
+        temp_exception_sbpl,
+        sandbox_check_denied,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1687,6 +1912,39 @@ pub fn is_inside_app_sandbox() -> bool {
     }
 }
 
+/// Observed or injected macOS App Sandbox confinement environment for the current process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MacOsSandboxEnvironment {
+    /// `true` when the current process is verified to run inside an active macOS App Sandbox container.
+    pub inside_app_sandbox: bool,
+    /// `true` when the current process is kernel-verified via both `Security.framework` `SecTask`
+    /// entitlements (`com.apple.security.app-sandbox = true`, with `com.apple.security.inherit`,
+    /// `network.client`, `network.server`, and `temporary-exception.sbpl` all absent or explicitly
+    /// `false`) **and**
+    /// `sandbox_check(getpid(), "network-outbound", SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT) > 0`
+    /// to strictly deny outbound networking.
+    pub parent_denies_outbound_network: bool,
+}
+
+impl MacOsSandboxEnvironment {
+    /// Probes the live host environment.
+    ///
+    /// On non-macOS hosts this always returns both flags as `false`.
+    #[must_use]
+    pub fn detect() -> Self {
+        let inside_app_sandbox = is_inside_app_sandbox();
+        #[cfg(target_os = "macos")]
+        let parent_denies_outbound_network =
+            inside_app_sandbox && kernel_parent_denies_outbound_network();
+        #[cfg(not(target_os = "macos"))]
+        let parent_denies_outbound_network = false;
+        Self {
+            inside_app_sandbox,
+            parent_denies_outbound_network,
+        }
+    }
+}
+
 /// Strategy used by [`MacOsAppSandboxExecutor`] to isolate helper child processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1697,10 +1955,9 @@ pub enum MacOsSandboxMode {
     #[default]
     Auto,
     /// Relies on the inherited macOS App Sandbox container (`com.apple.security.inherit`).
-    /// Fails closed if invoked outside an active App Sandbox container. Note that under macOS
-    /// App Sandbox, `inherit` inherits the parent's entitlements (such as `network.client`);
-    /// strict zero-network helper isolation requires an XPC Service without `inherit` or
-    /// [`Self::SeatbeltProfile`].
+    /// Fails closed if invoked outside an active App Sandbox container or if the parent sandbox
+    /// allows outbound networking (such as `com.apple.security.network.client`) while the worker
+    /// policy requires zero-network isolation.
     AppSandboxInherit,
     /// Wraps helper execution inside `/usr/bin/sandbox-exec` using a validated SBPL profile.
     SeatbeltProfile,
@@ -1713,6 +1970,7 @@ pub struct MacOsAppSandboxExecutor {
     mode: MacOsSandboxMode,
     shared_memory_bytes: usize,
     verify_helper_codesign: Option<bool>,
+    environment_override: Option<MacOsSandboxEnvironment>,
 }
 
 impl MacOsAppSandboxExecutor {
@@ -1729,6 +1987,7 @@ impl MacOsAppSandboxExecutor {
             mode: MacOsSandboxMode::Auto,
             shared_memory_bytes: DEFAULT_WORKER_SHM_BYTES,
             verify_helper_codesign: None,
+            environment_override: None,
         }
     }
 
@@ -1743,6 +2002,7 @@ impl MacOsAppSandboxExecutor {
             mode,
             shared_memory_bytes: DEFAULT_WORKER_SHM_BYTES,
             verify_helper_codesign: None,
+            environment_override: None,
         }
     }
 
@@ -1759,6 +2019,22 @@ impl MacOsAppSandboxExecutor {
     pub const fn with_verify_helper_codesign(mut self, verify: bool) -> Self {
         self.verify_helper_codesign = Some(verify);
         self
+    }
+
+    /// Injects a deterministic [`MacOsSandboxEnvironment`] probe result for cross-platform
+    /// posture and fail-closed testing.
+    #[must_use]
+    pub const fn with_environment_override(mut self, environment: MacOsSandboxEnvironment) -> Self {
+        self.environment_override = Some(environment);
+        self
+    }
+
+    /// Returns the active [`MacOsSandboxEnvironment`] (either the explicit override or a live
+    /// host probe via [`MacOsSandboxEnvironment::detect`]).
+    #[must_use]
+    pub fn effective_environment(&self) -> MacOsSandboxEnvironment {
+        self.environment_override
+            .unwrap_or_else(MacOsSandboxEnvironment::detect)
     }
 
     /// Returns the configured [`MacOsSandboxMode`].
@@ -1785,12 +2061,20 @@ impl MacOsAppSandboxExecutor {
     }
 
     /// Resolves [`MacOsSandboxMode::Auto`] based on verified macOS App Sandbox confinement
-    /// ([`is_inside_app_sandbox`]).
+    /// ([`MacOsSandboxEnvironment::inside_app_sandbox`]).
     #[must_use]
     pub fn resolve_effective_mode(&self) -> MacOsSandboxMode {
+        self.resolve_effective_mode_for_environment(self.effective_environment())
+    }
+
+    #[must_use]
+    const fn resolve_effective_mode_for_environment(
+        &self,
+        env: MacOsSandboxEnvironment,
+    ) -> MacOsSandboxMode {
         match self.mode {
             MacOsSandboxMode::Auto => {
-                if is_inside_app_sandbox() {
+                if env.inside_app_sandbox {
                     MacOsSandboxMode::AppSandboxInherit
                 } else {
                     MacOsSandboxMode::SeatbeltProfile
@@ -1816,22 +2100,39 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
         SandboxPlatform::Macos
     }
 
-    /// Reports the executor's hardened macOS Seatbelt-enforced capability posture.
+    /// Reports the executor's honest macOS capability posture for the resolved sandbox mode
+    /// and parent App Sandbox environment.
     ///
-    /// Note that on non-macOS hosts [`Self::spawn`] always fails closed with
-    /// [`SandboxError::UnsupportedPlatform`], and in [`MacOsSandboxMode::AppSandboxInherit`]
-    /// mode an inherited child shares its parent's App Sandbox entitlements rather than applying
-    /// a separate Seatbelt profile.
+    /// - In [`MacOsSandboxMode::SeatbeltProfile`], the worker runs under a strict SBPL profile
+    ///   enforcing zero-network, read-only filesystem, and Seatbelt syscall/operation filtering.
+    /// - In [`MacOsSandboxMode::AppSandboxInherit`], no separate Seatbelt profile is attached
+    ///   (`syscall_filtering: false`), `filesystem_isolation` holds only inside an active App
+    ///   Sandbox container, and `network_isolation` holds **only** when the parent container is
+    ///   kernel-verified to deny outbound networking (`parent_denies_outbound_network == true`).
     fn capabilities(&self) -> SandboxCapabilities {
-        SandboxCapabilities {
-            network_isolation: true,
-            filesystem_isolation: true,
-            pid_isolation: false,
-            memory_limit: false,
-            cpu_quota: false,
-            syscall_filtering: true,
-            hardware_key_isolation: false,
-            anonymous_memory_pipe: true,
+        let env = self.effective_environment();
+        let effective_mode = self.resolve_effective_mode_for_environment(env);
+        match effective_mode {
+            MacOsSandboxMode::SeatbeltProfile | MacOsSandboxMode::Auto => SandboxCapabilities {
+                network_isolation: true,
+                filesystem_isolation: true,
+                pid_isolation: false,
+                memory_limit: false,
+                cpu_quota: false,
+                syscall_filtering: true,
+                hardware_key_isolation: false,
+                anonymous_memory_pipe: true,
+            },
+            MacOsSandboxMode::AppSandboxInherit => SandboxCapabilities {
+                network_isolation: env.inside_app_sandbox && env.parent_denies_outbound_network,
+                filesystem_isolation: env.inside_app_sandbox,
+                pid_isolation: false,
+                memory_limit: false,
+                cpu_quota: false,
+                syscall_filtering: false,
+                hardware_key_isolation: false,
+                anonymous_memory_pipe: true,
+            },
         }
     }
 
@@ -1855,11 +2156,19 @@ impl SandboxExecutor for MacOsAppSandboxExecutor {
         let sbpl_profile = SeatbeltProfileBuilder::build_for_spec(&spec, policy)?;
         validate_seatbelt_profile(&sbpl_profile)?;
 
-        let effective_mode = self.resolve_effective_mode();
-        if effective_mode == MacOsSandboxMode::AppSandboxInherit && !is_inside_app_sandbox() {
-            return Err(SandboxError::SpawnFailed(
-                "MacOsSandboxMode::AppSandboxInherit requires an active macOS App Sandbox container (verified via APP_SANDBOX_CONTAINER_ID and kernel sandbox_check)".to_owned(),
-            ));
+        let env = self.effective_environment();
+        let effective_mode = self.resolve_effective_mode_for_environment(env);
+        if effective_mode == MacOsSandboxMode::AppSandboxInherit {
+            if !env.inside_app_sandbox {
+                return Err(SandboxError::SpawnFailed(
+                    "MacOsSandboxMode::AppSandboxInherit requires an active macOS App Sandbox container (verified via APP_SANDBOX_CONTAINER_ID and kernel sandbox_check)".to_owned(),
+                ));
+            }
+            if !policy.allow_network && !env.parent_denies_outbound_network {
+                return Err(SandboxError::SpawnFailed(
+                    "MacOsSandboxMode::AppSandboxInherit cannot enforce zero-network isolation because the parent App Sandbox permits outbound networking (e.g. com.apple.security.network.client); use a standalone non-inheriting XPC Service or MacOsSandboxMode::SeatbeltProfile".to_owned(),
+                ));
+            }
         }
 
         #[cfg(target_os = "macos")]

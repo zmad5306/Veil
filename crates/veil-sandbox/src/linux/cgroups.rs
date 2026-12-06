@@ -6,12 +6,12 @@
 //! Live `/sys/fs/cgroup` probing runs on Linux and returns an explicit
 //! unavailable capability report on non-Linux hosts.
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,12 +37,14 @@ pub const MAX_CPU_PERIOD_US: u64 = 1_000_000;
 /// Maximum length of a cgroup child scope directory name.
 pub const MAX_CGROUP_SCOPE_NAME_LEN: usize = 128;
 
-const KNOWN_CONTROL_FILES: [&str; 5] = [
+const KNOWN_CONTROL_FILES: [&str; 7] = [
     "memory.max",
     "memory.swap.max",
     "cpu.max",
     "pids.max",
     "cgroup.procs",
+    "cgroup.kill",
+    "cgroup.events",
 ];
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -499,13 +501,142 @@ impl CgroupV2Guard {
         let seq = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
         format!("veil-{stem}-{}-{seq}", std::process::id())
     }
+
+    /// Terminates all processes in this cgroup and waits until it is drained (up to `timeout`).
+    ///
+    /// On Linux >= 5.14 cgroups v2, writes `"1"` to `cgroup.kill` to atomically kill every
+    /// process and descendant inside the scope. If `cgroup.kill` is unavailable, falls back to
+    /// reading `cgroup.procs` and sending `SIGKILL` to every PID (skipping `0` and the current
+    /// process PID). Then waits until `cgroup.events` reports `populated 0` (or `cgroup.procs`
+    /// is empty) up to `timeout`, re-signaling stragglers in fallback mode.
+    ///
+    /// Returns `true` when the cgroup is confirmed empty/unpopulated, or `false` if `timeout`
+    /// elapsed while processes remained reported.
+    #[must_use]
+    pub fn kill_all_and_wait(&self, timeout: Duration) -> bool {
+        #[cfg(target_os = "linux")]
+        let real_cgroup2 = is_cgroup2fs_dir(&self.cgroup_dir);
+        #[cfg(not(target_os = "linux"))]
+        let real_cgroup2 = false;
+
+        let mut used_cgroup_kill = try_write_existing_cgroup_kill(&self.cgroup_dir);
+        if !used_cgroup_kill && real_cgroup2 {
+            signal_all_cgroup_procs(&self.cgroup_dir);
+        }
+
+        if is_cgroup_drained(&self.cgroup_dir) {
+            return true;
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut iterations: u32 = 0;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return is_cgroup_drained(&self.cgroup_dir);
+            }
+            let sleep_for = (deadline - now).min(Duration::from_millis(5));
+            thread::sleep(sleep_for);
+            iterations = iterations.saturating_add(1);
+
+            if is_cgroup_drained(&self.cgroup_dir) {
+                return true;
+            }
+
+            if real_cgroup2 {
+                if used_cgroup_kill {
+                    // Re-trigger `cgroup.kill` periodically in case a process was in flight.
+                    if iterations % 4 == 0 {
+                        used_cgroup_kill = try_write_existing_cgroup_kill(&self.cgroup_dir);
+                    }
+                } else {
+                    signal_all_cgroup_procs(&self.cgroup_dir);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for CgroupV2Guard {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if is_cgroup2fs_dir(&self.cgroup_dir) {
+            let _ = self.kill_all_and_wait(Duration::from_secs(2));
+        }
         cleanup_cgroup_dir(&self.cgroup_dir);
     }
 }
+
+/// Parses the `populated <0|1>` field from a cgroups v2 `cgroup.events` file.
+#[must_use]
+pub(crate) fn parse_cgroup_events_populated(content: &str) -> Option<bool> {
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("populated") {
+            return match parts.next() {
+                Some("0") => Some(false),
+                Some("1") => Some(true),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Parses positive PIDs from a cgroups v2 `cgroup.procs` file.
+#[must_use]
+pub(crate) fn parse_cgroup_procs_pids(content: &str) -> Vec<u32> {
+    content
+        .split_whitespace()
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .filter(|&pid| pid > 0)
+        .collect()
+}
+
+fn try_write_existing_cgroup_kill(cgroup_dir: &Path) -> bool {
+    let kill_path = cgroup_dir.join("cgroup.kill");
+    let Ok(mut file) = OpenOptions::new().write(true).open(&kill_path) else {
+        return false;
+    };
+    file.write_all(b"1").is_ok()
+}
+
+fn is_cgroup_drained(cgroup_dir: &Path) -> bool {
+    if let Ok(events) = fs::read_to_string(cgroup_dir.join("cgroup.events"))
+        && let Some(populated) = parse_cgroup_events_populated(&events)
+    {
+        return !populated;
+    }
+    if let Ok(procs) = fs::read_to_string(cgroup_dir.join("cgroup.procs")) {
+        return parse_cgroup_procs_pids(&procs).is_empty();
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn signal_all_cgroup_procs(cgroup_dir: &Path) {
+    let Ok(procs) = fs::read_to_string(cgroup_dir.join("cgroup.procs")) else {
+        return;
+    };
+    let self_pid = std::process::id();
+    for pid in parse_cgroup_procs_pids(&procs) {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        if let Ok(raw_pid) = libc::pid_t::try_from(pid)
+            && raw_pid > 0
+        {
+            // SAFETY: `libc::kill(raw_pid, SIGKILL)` with `raw_pid > 0` targets a specific
+            // worker process inside the sandbox cgroup (never `0`, `-1`, or the current process)
+            // and cannot violate memory safety.
+            let _ = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_all_cgroup_procs(_cgroup_dir: &Path) {}
 
 fn apply_limits_and_pid(
     cgroup_dir: &Path,
@@ -746,5 +877,71 @@ mod tests {
         assert!(!caps.can_enforce_limits());
         assert_eq!(caps.available_controllers, Vec::<String>::new());
         assert!(caps.detail.contains("cgroup2fs"));
+    }
+
+    #[test]
+    fn parse_cgroup_events_and_procs_helpers_handle_populated_states() {
+        assert_eq!(
+            parse_cgroup_events_populated("populated 0\nfrozen 0\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_cgroup_events_populated("populated 1\nfrozen 0\n"),
+            Some(true)
+        );
+        assert_eq!(parse_cgroup_events_populated("frozen 0\n"), None);
+        assert_eq!(parse_cgroup_events_populated("populated maybe\n"), None);
+
+        assert_eq!(
+            parse_cgroup_procs_pids("101\n202\n0\n-5\nabc\n"),
+            vec![101, 202]
+        );
+        assert_eq!(parse_cgroup_procs_pids(""), Vec::<u32>::new());
+        assert_eq!(parse_cgroup_procs_pids("   \n\t\n"), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn cgroup_guard_kill_all_and_wait_writes_cgroup_kill_and_respects_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let limits =
+            CgroupV2Limits::from_policy(&SandboxPolicy::hardened_default()).expect("valid");
+        let scope_path;
+        {
+            let guard = CgroupV2Guard::create_and_attach(
+                dir.path(),
+                "veil-kill-unit-scope",
+                &limits,
+                Some(42424),
+            )
+            .expect("create guard");
+            scope_path = guard.path().to_path_buf();
+
+            // Pre-create simulated `cgroup.kill` and `cgroup.events` (`populated 0`).
+            fs::write(scope_path.join("cgroup.kill"), "").expect("write cgroup.kill");
+            fs::write(scope_path.join("cgroup.events"), "populated 0\nfrozen 0\n")
+                .expect("write cgroup.events");
+
+            assert!(
+                guard.kill_all_and_wait(Duration::from_millis(50)),
+                "populated 0 must return drained=true"
+            );
+            assert_eq!(
+                fs::read_to_string(scope_path.join("cgroup.kill")).expect("read cgroup.kill"),
+                "1",
+                "kill_all_and_wait must write \"1\" to cgroup.kill"
+            );
+
+            // When `populated 1` persists past timeout, kill_all_and_wait returns false without hanging.
+            fs::write(scope_path.join("cgroup.events"), "populated 1\nfrozen 0\n")
+                .expect("write populated 1");
+            assert!(
+                !guard.kill_all_and_wait(Duration::from_millis(15)),
+                "persistent populated 1 must time out cleanly with false"
+            );
+        }
+        assert!(
+            !scope_path.exists(),
+            "Drop must clean up cgroup.kill, cgroup.events, and directory"
+        );
     }
 }

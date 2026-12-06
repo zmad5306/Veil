@@ -1105,6 +1105,8 @@ pub struct WsbLaunchRequest {
     pub manifest_path: PathBuf,
     /// Hardened `.wsb` XML manifest content already written to `manifest_path`.
     pub manifest_xml: String,
+    /// Validated worker spawn specification requested by the caller.
+    pub spec: SandboxSpawnSpec,
     /// Non-secret worker label for tracing.
     pub label: String,
     /// Validated IPC framing and backpressure configuration.
@@ -1135,11 +1137,20 @@ pub struct WsbLaunchedInstance {
 
 /// Strategy trait for launching and tearing down ephemeral Windows Sandbox instances.
 pub trait WsbLauncher: Send + Sync + fmt::Debug {
+    /// Returns `true` iff this launcher genuinely connects the caller's `MemoryPipeChannel`
+    /// to the spawned sandbox worker.
+    fn supports_anonymous_memory_pipe(&self) -> bool;
+
     /// Launches an ephemeral Windows Sandbox instance from `request`.
     fn launch(&self, request: WsbLaunchRequest) -> Result<WsbLaunchedInstance, SandboxError>;
 }
 
-/// Operating-system launcher invoking `WindowsSandbox.exe <ephemeral.wsb>` on Windows.
+/// Operating-system launcher for ephemeral Windows Sandbox (`.wsb`) instances.
+///
+/// Because `WindowsSandbox.exe <manifest.wsb>` launches an isolated Hyper-V VM without a
+/// host-to-guest anonymous pipe transport or guest IPC agent, [`OsWsbLauncher`] honestly
+/// reports `supports_anonymous_memory_pipe() == false` and fails closed on [`Self::launch`]
+/// rather than discarding [`SandboxSpawnSpec`] and returning a disconnected pipe.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsWsbLauncher;
 
@@ -1151,141 +1162,19 @@ impl OsWsbLauncher {
     }
 }
 
-#[cfg(target_os = "windows")]
-mod os_wsb_launcher_impl {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command, Stdio};
-
-    use crate::error::SandboxError;
-    use crate::executor::SandboxExitStatus;
-    use crate::ipc::{MemoryPipeChannel, MemoryPipePair};
-
-    use super::{WsbInstanceController, WsbLaunchRequest, WsbLaunchedInstance};
-
-    const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
-
-    #[derive(Debug)]
-    struct OsWsbController {
-        child: Option<Child>,
-        peer_channel: Option<MemoryPipeChannel>,
-        pid: u32,
-        exit_status: Option<SandboxExitStatus>,
-    }
-
-    impl WsbInstanceController for OsWsbController {
-        fn pid(&self) -> Option<u32> {
-            Some(self.pid)
-        }
-
-        fn is_alive(&mut self) -> Result<bool, SandboxError> {
-            if self.exit_status.is_some() {
-                return Ok(false);
-            }
-            let Some(child) = self.child.as_mut() else {
-                return Ok(false);
-            };
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    self.exit_status = Some(SandboxExitStatus {
-                        code: status.code(),
-                        terminated_by_signal: None,
-                        forced_termination: false,
-                        reaped: true,
-                    });
-                    self.child = None;
-                    if let Some(mut peer) = self.peer_channel.take() {
-                        peer.close();
-                    }
-                    Ok(false)
-                }
-                Ok(None) => Ok(true),
-                Err(err) => Err(SandboxError::ProcessTerminationFailed(format!(
-                    "WindowsSandbox.exe try_wait failed for pid {}: {err}",
-                    self.pid
-                ))),
-            }
-        }
-
-        fn terminate_and_reap(&mut self) -> Result<SandboxExitStatus, SandboxError> {
-            if let Some(mut peer) = self.peer_channel.take() {
-                peer.close();
-            }
-            if let Some(existing) = self.exit_status {
-                return Ok(existing);
-            }
-            let Some(mut child) = self.child.take() else {
-                let status = SandboxExitStatus {
-                    code: None,
-                    terminated_by_signal: None,
-                    forced_termination: true,
-                    reaped: true,
-                };
-                self.exit_status = Some(status);
-                return Ok(status);
-            };
-
-            let mut forced = false;
-            if child.try_wait().ok().flatten().is_none() && child.kill().is_ok() {
-                forced = true;
-            }
-            let waited = child.wait().map_err(|err| {
-                SandboxError::ProcessTerminationFailed(format!(
-                    "WindowsSandbox.exe wait failed for pid {}: {err}",
-                    self.pid
-                ))
-            })?;
-            let status = SandboxExitStatus {
-                code: waited.code(),
-                terminated_by_signal: None,
-                forced_termination: forced,
-                reaped: true,
-            };
-            self.exit_status = Some(status);
-            Ok(status)
-        }
-    }
-
-    pub(super) fn launch_os_wsb(
-        request: &WsbLaunchRequest,
-    ) -> Result<WsbLaunchedInstance, SandboxError> {
-        let MemoryPipePair {
-            parent: parent_channel,
-            child: peer_channel,
-        } = MemoryPipePair::new_os_pair(request.pipe_config)?;
-
-        let mut cmd = Command::new(&request.executable_path);
-        cmd.arg(&request.manifest_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW_FLAG);
-
-        let child = cmd.spawn().map_err(|err| {
-            SandboxError::SpawnFailed(format!(
-                "failed to launch Windows Sandbox `{}` for `{}`: {err}",
-                request.executable_path.display(),
-                request.label
-            ))
-        })?;
-        let pid = child.id();
-
-        Ok(WsbLaunchedInstance {
-            controller: Box::new(OsWsbController {
-                child: Some(child),
-                peer_channel: Some(peer_channel),
-                pid,
-                exit_status: None,
-            }),
-            channel: parent_channel,
-        })
-    }
-}
-
 impl WsbLauncher for OsWsbLauncher {
+    fn supports_anonymous_memory_pipe(&self) -> bool {
+        false
+    }
+
     fn launch(&self, request: WsbLaunchRequest) -> Result<WsbLaunchedInstance, SandboxError> {
         #[cfg(target_os = "windows")]
         {
-            os_wsb_launcher_impl::launch_os_wsb(&request)
+            Err(SandboxError::SpawnFailed(format!(
+                "OsWsbLauncher cannot forward host SandboxSpawnSpec (`{}` / `{}`) or anonymous MemoryPipeChannel across the Windows Sandbox Hyper-V VM boundary without a guest IPC agent; use AppContainerSandboxExecutor or SandboxFallbackPolicy::DegradeToAppContainer",
+                request.label,
+                request.spec.program.display(),
+            )))
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -1387,6 +1276,10 @@ impl WsbInstanceController for MockWsbController {
 }
 
 impl WsbLauncher for MockWsbLauncher {
+    fn supports_anonymous_memory_pipe(&self) -> bool {
+        true
+    }
+
     fn launch(&self, request: WsbLaunchRequest) -> Result<WsbLaunchedInstance, SandboxError> {
         validate_hardened_wsb_xml(&request.manifest_xml)?;
         let manifest_existed = request.manifest_path.is_file();
@@ -1597,6 +1490,23 @@ impl WindowsSandboxExecutor {
     pub fn wsb_launches(&self) -> usize {
         self.wsb_launches.load(Ordering::SeqCst)
     }
+
+    fn spawn_via_fallback_or_fail_closed(
+        &self,
+        spec: SandboxSpawnSpec,
+        policy: &SandboxPolicy,
+        purge_registry: &PurgeRegistry,
+        fail_closed_reason: String,
+    ) -> Result<Box<dyn SandboxProcess>, SandboxError> {
+        match policy.fallback {
+            SandboxFallbackPolicy::FailClosed => Err(SandboxError::SpawnFailed(fail_closed_reason)),
+            SandboxFallbackPolicy::DegradeToAppContainer => {
+                let process = self.fallback_executor.spawn(spec, policy, purge_registry)?;
+                self.fallback_invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(process)
+            }
+        }
+    }
 }
 
 impl SandboxExecutor for WindowsSandboxExecutor {
@@ -1617,7 +1527,7 @@ impl SandboxExecutor for WindowsSandboxExecutor {
             cpu_quota: false,
             syscall_filtering: true,
             hardware_key_isolation: false,
-            anonymous_memory_pipe: true,
+            anonymous_memory_pipe: self.launcher.supports_anonymous_memory_pipe(),
         }
     }
 
@@ -1633,19 +1543,26 @@ impl SandboxExecutor for WindowsSandboxExecutor {
         let availability = self.probe.probe();
         let executable_path = match availability {
             WsbAvailability::Available { executable_path } => executable_path,
-            WsbAvailability::Unavailable { reason } => match policy.fallback {
-                SandboxFallbackPolicy::FailClosed => {
-                    return Err(SandboxError::SpawnFailed(format!(
+            WsbAvailability::Unavailable { reason } => {
+                return self.spawn_via_fallback_or_fail_closed(
+                    spec,
+                    policy,
+                    purge_registry,
+                    format!(
                         "Windows Sandbox unavailable and enterprise fallback policy is fail_closed: {reason}"
-                    )));
-                }
-                SandboxFallbackPolicy::DegradeToAppContainer => {
-                    let process = self.fallback_executor.spawn(spec, policy, purge_registry)?;
-                    self.fallback_invocations.fetch_add(1, Ordering::SeqCst);
-                    return Ok(process);
-                }
-            },
+                    ),
+                );
+            }
         };
+
+        if !self.launcher.supports_anonymous_memory_pipe() {
+            let reason = format!(
+                "OsWsbLauncher cannot forward host SandboxSpawnSpec (`{}` / `{}`) or anonymous MemoryPipeChannel across the Windows Sandbox Hyper-V VM boundary without a guest IPC agent; configure AppContainerSandboxExecutor or SandboxFallbackPolicy::DegradeToAppContainer",
+                spec.label,
+                spec.program.display()
+            );
+            return self.spawn_via_fallback_or_fail_closed(spec, policy, purge_registry, reason);
+        }
 
         let mut pipe_config = MemoryPipeConfig::from_policy(policy)?;
         if let Some(timeout) = self.io_timeout_override {
@@ -1676,11 +1593,13 @@ impl SandboxExecutor for WindowsSandboxExecutor {
             }
         };
 
+        let label = spec.label.clone();
         let launched = match self.launcher.launch(WsbLaunchRequest {
             executable_path,
             manifest_path: manifest_path.clone(),
             manifest_xml,
-            label: spec.label.clone(),
+            spec,
+            label: label.clone(),
             pipe_config,
         }) {
             Ok(instance) => instance,
@@ -1716,7 +1635,7 @@ impl SandboxExecutor for WindowsSandboxExecutor {
         });
 
         Ok(Box::new(WsbSandboxProcess {
-            label: spec.label,
+            label,
             pid,
             channel: launched.channel,
             shared_memory,

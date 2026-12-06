@@ -499,6 +499,18 @@ impl Win32VbsEnclaveBackend {
         }
     }
 
+    /// Returns `true` strictly when signed VBS enclave cryptographic entry-point dispatch
+    /// (`CallEnclave` bindings for key generation, unwrapping, ECDH, and signing) is wired
+    /// and operational.
+    ///
+    /// Currently returns `false` while enclave crypto operations remain unimplemented stubs,
+    /// guaranteeing [`VbsEnclaveBackend::is_hardware_verified`] never falsely reports verified
+    /// hardware key isolation.
+    #[must_use]
+    pub const fn is_crypto_dispatch_operational(&self) -> bool {
+        false
+    }
+
     fn require_enclave_ready(&self) -> Result<(), SandboxError> {
         let probe = probe_vbs_enclave_support();
         if !probe.supported {
@@ -523,7 +535,10 @@ impl VbsEnclaveBackend for Win32VbsEnclaveBackend {
     }
 
     fn is_hardware_verified(&self) -> bool {
-        self.is_vbs_supported() && self.is_enclave_loaded() && !self.config.allow_debug
+        self.is_vbs_supported()
+            && self.is_enclave_loaded()
+            && !self.config.allow_debug
+            && self.is_crypto_dispatch_operational()
     }
 
     fn backend_name(&self) -> &'static str {
@@ -540,9 +555,14 @@ impl VbsEnclaveBackend for Win32VbsEnclaveBackend {
                 .to_owned();
         }
         if self.is_enclave_loaded() {
-            "Windows VBS enclave active and initialized via Win32 enclave APIs".to_owned()
+            if self.is_crypto_dispatch_operational() {
+                "Windows VBS enclave active and initialized via Win32 enclave APIs".to_owned()
+            } else {
+                "Windows VBS enclave DLL loaded, but enclave cryptographic entry-point dispatch is not yet operational; posture downgraded to software_only"
+                    .to_owned()
+            }
         } else {
-            "Windows VBS supported by host (IsEnclaveTypeSupported = true), awaiting signed enclave DLL"
+            "Windows VBS supported by host (IsEnclaveTypeSupported = true), awaiting signed enclave DLL and crypto entry-point dispatch; posture downgraded to software_only"
                 .to_owned()
         }
     }

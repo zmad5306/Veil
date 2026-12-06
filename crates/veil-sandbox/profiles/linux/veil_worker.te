@@ -26,6 +26,7 @@ require {
     attribute domain;
     attribute file_type;
     class process { transition sigchld sigkill sigstop signull signal ptrace };
+    class process2 { nnp_transition nosuid_transition };
     class fd { use };
     class file { read write append create unlink rename getattr open map execute entrypoint };
     class dir { read write open getattr search };
@@ -50,8 +51,10 @@ role system_r types veil_worker_t;
 role unconfined_r types veil_worker_t;
 
 # Allow desktop supervisor domain to transition into confined veil_worker_t on exec
+# even when PR_SET_NO_NEW_PRIVS=1 and /veil-worker is mounted MS_NOSUID.
 allow unconfined_t veil_worker_exec_t:file { read getattr open execute };
 allow unconfined_t veil_worker_t:process transition;
+allow unconfined_t veil_worker_t:process2 { nnp_transition nosuid_transition };
 type_transition unconfined_t veil_worker_exec_t:process veil_worker_t;
 
 # Minimal worker domain permissions: inherited memory-pipe FDs, /proc/self, and read-only runtime libraries

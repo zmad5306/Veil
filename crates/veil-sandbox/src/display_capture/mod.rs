@@ -40,6 +40,10 @@ pub const WIN32_WDA_MONITOR: u32 = 1;
 /// Win32 `WDA_EXCLUDEFROMCAPTURE` constant (`0x0000_0011`) — window hidden from captures.
 pub const WIN32_WDA_EXCLUDEFROMCAPTURE: u32 = 17;
 
+/// Win32 `ERROR_INVALID_PARAMETER` code (`87`), returned by `SetWindowDisplayAffinity`
+/// when `WDA_EXCLUDEFROMCAPTURE` is requested on Windows 10 builds prior to version 2004.
+pub const WIN32_ERROR_INVALID_PARAMETER: u32 = 87;
+
 /// macOS `NSWindowSharingNone` raw integer value (`0`) — window excluded from capture/sharing.
 pub const MACOS_WINDOW_SHARING_NONE: usize = 0;
 
@@ -161,6 +165,51 @@ pub fn win32_affinity_bits_to_status(bits: u32) -> Result<DisplayCaptureStatus, 
             "unrecognized Win32 window display affinity flag 0x{other:08x}"
         ))),
     }
+}
+
+/// Applies Win32 display-capture affinity with Windows 10 pre-2004 fallback from
+/// `WDA_EXCLUDEFROMCAPTURE` to `WDA_MONITOR` when `SetWindowDisplayAffinity` fails with
+/// [`WIN32_ERROR_INVALID_PARAMETER`], followed by mandatory readback verification.
+///
+/// Fails closed on any other Win32 error, on non-`ExcludeFromCapture` failures, on fallback
+/// failure, or on readback mismatch.
+pub fn apply_win32_affinity_with_fallback<S, G>(
+    mode: DisplayCaptureMode,
+    mut set_affinity: S,
+    mut get_affinity: G,
+) -> Result<DisplayCaptureStatus, SandboxError>
+where
+    S: FnMut(u32) -> Result<(), (Option<u32>, String)>,
+    G: FnMut() -> Result<u32, SandboxError>,
+{
+    let primary_bits = mode_to_win32_affinity_bits(mode);
+    let expected_bits = match set_affinity(primary_bits) {
+        Ok(()) => primary_bits,
+        Err((Some(WIN32_ERROR_INVALID_PARAMETER), _))
+            if mode == DisplayCaptureMode::ExcludeFromCapture =>
+        {
+            set_affinity(WIN32_WDA_MONITOR).map_err(|(_code, detail)| {
+                SandboxError::DisplayCaptureProtectionFailed(format!(
+                    "SetWindowDisplayAffinity fallback to WDA_MONITOR (0x{WIN32_WDA_MONITOR:x}) failed after ERROR_INVALID_PARAMETER: {detail}"
+                ))
+            })?;
+            WIN32_WDA_MONITOR
+        }
+        Err((_code, detail)) => {
+            return Err(SandboxError::DisplayCaptureProtectionFailed(format!(
+                "SetWindowDisplayAffinity(0x{primary_bits:x}) failed: {detail}"
+            )));
+        }
+    };
+
+    let observed = get_affinity()?;
+    if observed != expected_bits {
+        return Err(SandboxError::DisplayCaptureProtectionFailed(format!(
+            "Win32 GetWindowDisplayAffinity readback mismatch: expected 0x{expected_bits:x}, observed 0x{observed:x}"
+        )));
+    }
+
+    win32_affinity_bits_to_status(observed)
 }
 
 /// Maps a [`DisplayCaptureMode`] to the corresponding macOS `NSWindowSharingType` raw value.

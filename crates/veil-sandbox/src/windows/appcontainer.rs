@@ -1035,6 +1035,7 @@ mod win32_appcontainer {
         label: &'a str,
     }
 
+    #[allow(clippy::too_many_lines)]
     fn spawn_suspended_appcontainer_child(
         spec: &SandboxSpawnSpec,
         policy: &SandboxPolicy,

@@ -43,9 +43,9 @@ use veil_server::{
     CapabilityPublicKeyResponse, CapabilityVerifyingKey, Clock as _, DevicePublicKeyRecord,
     DeviceRevocationResult, DeviceTrustPosture, ExchangeSessionManager, ExchangeSessionStore,
     HardwareIsolationPosture, InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore,
-    InMemoryPolicyStore, KeyRotationResult, KeyVaultStore, OpaqueResourceRecord, STEP_UP_HEADER,
-    SecretBytes32, SecretString, ServerConfig, ServerError, SignedCapabilityClaim, TestClock,
-    UserKeyRevocationResult, WrappedKeyEnvelopeRecord, build_router, verify_audit_chain,
+    InMemoryPolicyStore, IpCidr, KeyRotationResult, KeyVaultStore, OpaqueResourceRecord,
+    STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, ServerError, SignedCapabilityClaim,
+    TestClock, UserKeyRevocationResult, WrappedKeyEnvelopeRecord, build_router, verify_audit_chain,
 };
 
 /// Spy wrapper around [`InMemoryKeyVaultStore`] that counts every invocation of
@@ -279,6 +279,21 @@ impl KeyDistTestServer {
         behind_tls_proxy: bool,
         max_exchange_sessions: Option<usize>,
     ) -> Self {
+        Self::spawn_with_options(behind_tls_proxy, max_exchange_sessions, None).await
+    }
+
+    async fn spawn_with_trusted_proxies(
+        behind_tls_proxy: bool,
+        trusted_proxy_cidrs: Vec<IpCidr>,
+    ) -> Self {
+        Self::spawn_with_options(behind_tls_proxy, None, Some(trusted_proxy_cidrs)).await
+    }
+
+    async fn spawn_with_options(
+        behind_tls_proxy: bool,
+        max_exchange_sessions: Option<usize>,
+        trusted_proxy_cidrs: Option<Vec<IpCidr>>,
+    ) -> Self {
         // 2026-06-03 14:00:00 UTC is a Wednesday during business hours.
         let initial_time = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).single().unwrap();
         let clock = Arc::new(TestClock::new(initial_time));
@@ -304,6 +319,9 @@ impl KeyDistTestServer {
         config.step_up_ttl_secs = 300;
         config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
         config.behind_tls_proxy = behind_tls_proxy;
+        if let Some(cidrs) = trusted_proxy_cidrs {
+            config.trusted_proxy_cidrs = cidrs;
+        }
 
         let state = AppState::with_all_stores(
             Arc::new(config),
@@ -1998,8 +2016,8 @@ async fn security_review_hardening_xff_spoofing_device_binding_cross_workspace_a
     assert_eq!(spoofed_body["error"]["code"], "EXPLICIT_ABAC_DENY");
     assert!(spoofed_body.get("envelopes").is_none());
 
-    // Rightmost corporate IP or proxy-overwritten X-Real-IP succeeds.
-    let real_ip_ok =
+    // Spoofed X-Real-IP MUST NOT override proxy-appended external X-Forwarded-For!
+    let spoofed_x_real_ip =
         srv.client
             .get(srv.url(
                 "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
@@ -2011,7 +2029,92 @@ async fn security_review_hardening_xff_spoofing_device_binding_cross_workspace_a
             .send()
             .await
             .unwrap();
+    assert_eq!(spoofed_x_real_ip.status(), StatusCode::FORBIDDEN);
+    let spoofed_real_body: Value = spoofed_x_real_ip.json().await.unwrap();
+    assert_eq!(spoofed_real_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+    assert!(spoofed_real_body.get("envelopes").is_none());
+
+    // Non-UTF-8 `obs-text` byte in leftmost X-Forwarded-For MUST NOT poison extraction or
+    // fall back to the trusted loopback proxy's IP!
+    let obs_text_xff =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header(
+                "x-forwarded-for",
+                reqwest::header::HeaderValue::from_bytes(b"\xfe, 198.51.100.77").unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(obs_text_xff.status(), StatusCode::FORBIDDEN);
+    let obs_text_body: Value = obs_text_xff.json().await.unwrap();
+    assert_eq!(obs_text_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+
+    // Malformed rightmost X-Forwarded-For from trusted proxy MUST fail closed to client_ip=None
+    // (triggering EXPLICIT_ABAC_DENY) rather than falling back to the proxy's own IP!
+    let malformed_right_xff =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-forwarded-for", "10.0.0.1, not-an-ip")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(malformed_right_xff.status(), StatusCode::FORBIDDEN);
+    let malformed_body: Value = malformed_right_xff.json().await.unwrap();
+    assert_eq!(malformed_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+
+    // IPv4-mapped IPv6 client IP (`::ffff:198.51.100.77`) MUST canonicalize to `198.51.100.77`
+    // and be denied by IPv4 corporate CIDR policy rather than bypassing IPv4 rules!
+    let mapped_v6_xff =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-forwarded-for", "::ffff:198.51.100.77")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(mapped_v6_xff.status(), StatusCode::FORBIDDEN);
+    let mapped_v6_body: Value = mapped_v6_xff.json().await.unwrap();
+    assert_eq!(mapped_v6_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+
+    // Legitimate solo X-Real-IP (no X-Forwarded-For) from trusted loopback proxy succeeds.
+    let real_ip_ok =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-real-ip", "10.0.0.42")
+            .send()
+            .await
+            .unwrap();
     assert_eq!(real_ip_ok.status(), StatusCode::OK);
+
+    // Legitimate rightmost corporate X-Forwarded-For hop from trusted loopback proxy succeeds.
+    let xff_corp_ok =
+        srv.client
+            .get(srv.url(
+                "/v1/keys/envelopes/res_sec_01?workspace_id=ws_alpha&device_id=dev_alice_managed",
+            ))
+            .bearer_auth(&alice.access_token)
+            .header(STEP_UP_HEADER, &alice.step_up_token)
+            .header("x-forwarded-for", "198.51.100.77, 10.0.0.42")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(xff_corp_ok.status(), StatusCode::OK);
 
     // 3. Cross-workspace user/device enumeration via GET /v1/users/{id}/devices/public-keys is blocked
     // with a uniform 404 identical to querying a nonexistent user.
@@ -2426,4 +2529,50 @@ async fn active_recipient_user_ids_authorization_matrix_excludes_unauthorized_an
             "Owner/Admin with ABAC-denied KeyRotate must receive empty/omitted active_recipient_user_ids, got: {denied_body}"
         );
     }
+}
+
+#[tokio::test]
+async fn untrusted_immediate_peer_cannot_spoof_client_ip_via_forwarded_headers() {
+    // Configure `behind_tls_proxy = true` with a trusted proxy CIDR that EXCLUDES `127.0.0.1`.
+    // The test client connects directly over loopback (`127.0.0.1`), so the server MUST ignore
+    // forged `X-Forwarded-For` and `X-Real-IP` headers and observe `127.0.0.1`.
+    let srv = KeyDistTestServer::spawn_with_trusted_proxies(
+        true,
+        vec!["10.0.0.0/8".parse::<IpCidr>().unwrap()],
+    )
+    .await;
+    let alice = srv
+        .provision_actor("alice_untrusted", "StrongPass!2026", false)
+        .await;
+
+    let both_resp = srv
+        .client
+        .get(srv.url("/v1/auth/me"))
+        .bearer_auth(&alice.access_token)
+        .header("x-forwarded-for", "203.0.113.55, 198.51.100.77")
+        .header("x-real-ip", "203.0.113.99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(both_resp.status(), StatusCode::OK);
+    let both_body: Value = both_resp.json().await.unwrap();
+    assert_eq!(
+        both_body["observed_client_ip"], "127.0.0.1",
+        "untrusted peer 127.0.0.1 must not spoof client IP via XFF/X-Real-IP: {both_body}"
+    );
+
+    let solo_real_ip_resp = srv
+        .client
+        .get(srv.url("/v1/auth/me"))
+        .bearer_auth(&alice.access_token)
+        .header("x-real-ip", "203.0.113.99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(solo_real_ip_resp.status(), StatusCode::OK);
+    let solo_body: Value = solo_real_ip_resp.json().await.unwrap();
+    assert_eq!(
+        solo_body["observed_client_ip"], "127.0.0.1",
+        "untrusted peer 127.0.0.1 must not spoof client IP via solo X-Real-IP: {solo_body}"
+    );
 }

@@ -465,7 +465,10 @@ mod linux_impl {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::{Component, Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use veil_crypto::{PurgeRegistry, SharedSecretHandle};
 
@@ -489,6 +492,15 @@ mod linux_impl {
     const STAGING_TMPFS_OPTS: &str = "size=4194304,mode=0755";
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
     const CLOSE_RANGE_CLOEXEC_FLAG: c_uint = 1 << 2;
+    const AT_RECURSIVE_RAW: c_int = 0x8000;
+    const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+    const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+    const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+    const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+    const TEARDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    static CHILD_A_SUPERVISED_PID: AtomicI32 = AtomicI32::new(0);
+    static CHILD_A_TERMINATE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
     #[repr(C)]
     struct CapUserHeader {
@@ -502,6 +514,39 @@ mod linux_impl {
         effective: u32,
         permitted: u32,
         inheritable: u32,
+    }
+
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+
+    #[allow(unsafe_code)]
+    extern "C" fn child_a_sigterm_handler(_sig: c_int) {
+        // SAFETY: `libc::__errno_location` returns a valid thread-local pointer to `errno`
+        // and is async-signal-safe on Linux.
+        let errno_ptr = unsafe { libc::__errno_location() };
+        // SAFETY: `errno_ptr` returned by `libc::__errno_location()` is valid and aligned for read.
+        let saved_errno = unsafe { *errno_ptr };
+
+        CHILD_A_TERMINATE_REQUESTED.store(true, Ordering::SeqCst);
+        let child_b = CHILD_A_SUPERVISED_PID.load(Ordering::SeqCst);
+        if child_b > 0 {
+            // SAFETY: `libc::kill` is async-signal-safe (POSIX.1-2008) and `child_b > 0`
+            // targets the supervised PID-namespace init process (`Child B`), which atomically
+            // terminates every process in the PID namespace.
+            let _ = unsafe { libc::kill(child_b, libc::SIGKILL) };
+        }
+
+        // SAFETY: `errno_ptr` returned by `libc::__errno_location()` is valid and aligned for
+        // write; restoring `saved_errno` prevents signal delivery from clobbering `errno` in
+        // interrupted syscalls such as `waitpid`.
+        unsafe {
+            *errno_ptr = saved_errno;
+        }
     }
 
     pub(super) struct LinuxProcessInner {
@@ -626,6 +671,48 @@ mod linux_impl {
 
         let mut forced = false;
         if force_kill {
+            // 1. When a cgroup v2 scope is attached, atomically kill every process inside it
+            //    (`cgroup.kill = 1` with `cgroup.procs` SIGKILL fallback) and wait until
+            //    `populated 0` so `Child B` and any descendants are guaranteed dead BEFORE
+            //    `child.wait()`, `rmdir`, and `SharedMemoryRegion::scrub`.
+            if let Some(ref guard) = state.cgroup_guard {
+                let _ = guard.kill_all_and_wait(TEARDOWN_GRACE_TIMEOUT);
+                forced = true;
+            }
+
+            if let Ok(Some(exited)) = child.try_wait() {
+                drop(state.cgroup_guard.take());
+                let status = exit_status_from_os(exited, forced);
+                state.exit_status = Some(status);
+                return Ok(status);
+            }
+
+            // 2. For cgroup-less (`BestEffort`) runs or if `Child A` is still alive: send
+            //    `SIGTERM` to `Child A` so its async-signal-safe handler `SIGKILL`s and reaps
+            //    `Child B` (PID 1 of the PID namespace) before `Child A` exits. Poll
+            //    `child.try_wait()` up to `TEARDOWN_GRACE_TIMEOUT` before escalating to `SIGKILL`.
+            if let Ok(raw_pid) = libc::pid_t::try_from(state.pid)
+                && raw_pid > 0
+                && os_kill_raw(raw_pid, libc::SIGTERM).is_ok()
+            {
+                forced = true;
+                let deadline = Instant::now() + TEARDOWN_GRACE_TIMEOUT;
+                loop {
+                    if let Ok(Some(exited)) = child.try_wait() {
+                        drop(state.cgroup_guard.take());
+                        let status = exit_status_from_os(exited, forced);
+                        state.exit_status = Some(status);
+                        return Ok(status);
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    thread::sleep((deadline - now).min(Duration::from_millis(5)));
+                }
+            }
+
+            // 3. Final escalation to `SIGKILL` if `Child A` did not exit within grace timeout.
             match child.kill() {
                 Ok(()) => {
                     forced = true;
@@ -633,14 +720,14 @@ mod linux_impl {
                 Err(err) => {
                     if let Ok(Some(exited)) = child.try_wait() {
                         drop(state.cgroup_guard.take());
-                        let status = exit_status_from_os(exited, false);
+                        let status = exit_status_from_os(exited, forced);
                         state.exit_status = Some(status);
                         return Ok(status);
                     }
                     if err.kind() == io::ErrorKind::InvalidInput
                         || err.kind() == io::ErrorKind::PermissionDenied
                     {
-                        forced = false;
+                        // Process already exited between `try_wait` and `kill`.
                     } else {
                         let _ = child.wait();
                         drop(state.cgroup_guard.take());
@@ -834,6 +921,7 @@ mod linux_impl {
         setgroups_path: CString,
         uid_map_path: CString,
         gid_map_path: CString,
+        mountinfo_path: CString,
         uid_map_bytes: Vec<u8>,
         gid_map_bytes: Vec<u8>,
         slash: CString,
@@ -1222,6 +1310,7 @@ mod linux_impl {
             setgroups_path: str_to_cstring("/proc/self/setgroups")?,
             uid_map_path: str_to_cstring("/proc/self/uid_map")?,
             gid_map_path: str_to_cstring("/proc/self/gid_map")?,
+            mountinfo_path: str_to_cstring("/proc/self/mountinfo")?,
             uid_map_bytes,
             gid_map_bytes,
             slash: str_to_cstring("/")?,
@@ -1336,18 +1425,27 @@ mod linux_impl {
         }
 
         let Some(stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(cgroup_guard);
+            let mut tmp_state = LinuxChildState {
+                child: Some(child),
+                cgroup_guard,
+                pid,
+                exit_status: None,
+            };
+            let _ = reap_linux_child_locked(&mut tmp_state, true);
             shared_memory.with_lock(SharedMemoryRegion::scrub);
             return Err(SandboxError::SpawnFailed(
                 "namespaced child stdin pipe unavailable".to_owned(),
             ));
         };
         let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(cgroup_guard);
+            drop(stdin);
+            let mut tmp_state = LinuxChildState {
+                child: Some(child),
+                cgroup_guard,
+                pid,
+                exit_status: None,
+            };
+            let _ = reap_linux_child_locked(&mut tmp_state, true);
             shared_memory.with_lock(SharedMemoryRegion::scrub);
             return Err(SandboxError::SpawnFailed(
                 "namespaced child stdout pipe unavailable".to_owned(),
@@ -1357,9 +1455,13 @@ mod linux_impl {
         let channel = match MemoryPipeChannel::from_child_stdio(stdin, stdout, pipe_config) {
             Ok(ch) => ch,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(cgroup_guard);
+                let mut tmp_state = LinuxChildState {
+                    child: Some(child),
+                    cgroup_guard,
+                    pid,
+                    exit_status: None,
+                };
+                let _ = reap_linux_child_locked(&mut tmp_state, true);
                 shared_memory.with_lock(SharedMemoryRegion::scrub);
                 return Err(err);
             }
@@ -1458,19 +1560,39 @@ mod linux_impl {
             os_prctl_dumpable_zero()?;
         }
 
-        // 5. Create private O_CLOEXEC sync pipe and fork Child B into the new PID namespace (PID 1).
+        // 5. Create private O_CLOEXEC sync pipe, arm Child A's async-signal-safe SIGTERM
+        //    handler with SIGTERM blocked across `fork()`, and fork Child B into the new PID
+        //    namespace (PID 1).
         let (sync_r, sync_w) = os_pipe2_cloexec()?;
+        CHILD_A_SUPERVISED_PID.store(0, Ordering::SeqCst);
+        CHILD_A_TERMINATE_REQUESTED.store(false, Ordering::SeqCst);
+        os_sigprocmask_sigterm(libc::SIG_BLOCK)?;
+        if let Err(err) = os_install_sigterm_handler(child_a_sigterm_handler) {
+            let _ = os_sigprocmask_sigterm(libc::SIG_UNBLOCK);
+            let _ = os_close(sync_r);
+            let _ = os_close(sync_w);
+            return Err(err);
+        }
+
         let child_b = os_fork();
         if child_b < 0 {
             let err = io::Error::last_os_error();
+            let _ = os_reset_sigterm_default();
+            let _ = os_sigprocmask_sigterm(libc::SIG_UNBLOCK);
             let _ = os_close(sync_r);
             let _ = os_close(sync_w);
             return Err(err);
         }
 
         if child_b > 0 {
-            // Child A (outer supervisor): close sync_r and ALL other FDs (including stdio and
-            // Rust's hidden CLOEXEC exec-error pipe) except `sync_w`, then wait on Child B.
+            // Child A (outer supervisor): publish Child B PID, unblock SIGTERM, close sync_r
+            // and ALL other FDs except `sync_w`, then wait on Child B until it is fully dead.
+            CHILD_A_SUPERVISED_PID.store(child_b, Ordering::SeqCst);
+            let _ = os_sigprocmask_sigterm(libc::SIG_UNBLOCK);
+            if CHILD_A_TERMINATE_REQUESTED.load(Ordering::SeqCst) {
+                let _ = os_kill_raw(child_b, libc::SIGKILL);
+            }
+
             let _ = os_close(sync_r);
             for fd in 0..sync_w {
                 let _ = os_close(fd);
@@ -1488,7 +1610,10 @@ mod linux_impl {
             os_exit_raw(exit_code);
         }
 
-        // Child B (PID 1 inside the new PID namespace):
+        // Child B (PID 1 inside the new PID namespace): restore default SIGTERM disposition
+        // and unblock SIGTERM so the worker inherits a clean signal mask across `execve`.
+        let _ = os_reset_sigterm_default();
+        let _ = os_sigprocmask_sigterm(libc::SIG_UNBLOCK);
         let _ = os_close(sync_w);
         os_prctl_pdeathsig_sigkill()?;
 
@@ -1567,7 +1692,7 @@ mod linux_impl {
         os_mkdir_ignore_eexist(&plan.newroot_dev, 0o755)?;
         os_mkdir_ignore_eexist(&plan.newroot_proc, 0o755)?;
 
-        // Read-only recursive bind mount of `/usr`.
+        // Read-only recursive bind mount of `/usr` (recursively locking nested submounts RO).
         os_mount_raw(
             Some(&plan.host_usr),
             &plan.newroot_usr,
@@ -1575,7 +1700,11 @@ mod linux_impl {
             libc::MS_BIND | libc::MS_REC,
             None,
         )?;
-        os_mount_raw(None, &plan.newroot_usr, None, plan.usr_remount_flags, None)?;
+        remount_readonly_recursive_raw(
+            &plan.newroot_usr,
+            plan.usr_remount_flags,
+            &plan.mountinfo_path,
+        )?;
 
         // Mirror usrmerge symlinks or RO bind-mounted directories (`/bin`, `/lib`, `/lib64`, `/sbin`).
         for entry in &plan.root_entries {
@@ -1596,7 +1725,7 @@ mod linux_impl {
                         libc::MS_BIND | libc::MS_REC,
                         None,
                     )?;
-                    os_mount_raw(None, target, None, *remount_flags, None)?;
+                    remount_readonly_recursive_raw(target, *remount_flags, &plan.mountinfo_path)?;
                 }
             }
         }
@@ -1637,11 +1766,12 @@ mod linux_impl {
                     libc::MS_BIND | libc::MS_REC,
                     None,
                 )?;
+                remount_readonly_recursive_raw(&ro.target, ro.remount_flags, &plan.mountinfo_path)?;
             } else {
                 touch_empty_file_raw(&ro.target, 0o444)?;
                 os_mount_raw(Some(&ro.source), &ro.target, None, libc::MS_BIND, None)?;
+                os_mount_raw(None, &ro.target, None, ro.remount_flags, None)?;
             }
-            os_mount_raw(None, &ro.target, None, ro.remount_flags, None)?;
         }
 
         // Mount fresh `/proc` reflecting ONLY the new PID + network namespace.
@@ -2185,6 +2315,259 @@ mod linux_impl {
         Ok(())
     }
 
+    fn remount_readonly_recursive_raw(
+        target: &CString,
+        remount_flags: c_ulong,
+        mountinfo_path: &CString,
+    ) -> io::Result<()> {
+        // Primary (Linux >= 5.12): atomically lock `target` and every nested submount read-only
+        // via `mount_setattr(AT_FDCWD, target, AT_RECURSIVE | AT_SYMLINK_NOFOLLOW, ...)`.
+        let mut attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+        if (remount_flags & libc::MS_NOEXEC) != 0 {
+            attr_set |= MOUNT_ATTR_NOEXEC;
+        }
+        match os_mount_setattr_recursive_raw(target, attr_set) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::EOPNOTSUPP)
+                ) => {}
+            Err(err) => return Err(err),
+        }
+
+        // Fallback (older kernels or restricted `mount_setattr`): strictly async-signal-safe,
+        // zero-heap-allocation scan of `/proc/self/mountinfo` remounting `target` and every
+        // nested submount beneath `target` read-only. Fails closed on any parse, overflow, or
+        // remount error.
+        os_mount_raw(None, target, None, remount_flags, None)?;
+
+        let fd = os_open_rdonly_raw(mountinfo_path)?;
+        let target_bytes = target.as_bytes();
+        let extra_noexec = remount_flags & libc::MS_NOEXEC;
+        let scan_res = super::mountinfo::stream_mountinfo_lines(
+            |buf| os_read_raw(fd, buf),
+            |line| {
+                let mut path_buf = [0u8; super::mountinfo::MOUNTINFO_PATH_BUF_LEN];
+                let path_len =
+                    super::mountinfo::parse_mountinfo_mount_point_into(line, &mut path_buf)
+                        .map_err(|err| match err {
+                            super::mountinfo::MountinfoParseError::PathTooLong => {
+                                io::Error::from_raw_os_error(libc::ENAMETOOLONG)
+                            }
+                            super::mountinfo::MountinfoParseError::MalformedLine
+                            | super::mountinfo::MountinfoParseError::MalformedEscape => {
+                                io::Error::from_raw_os_error(libc::EIO)
+                            }
+                        })?;
+                if super::mountinfo::is_mount_under_target(&path_buf[..path_len], target_bytes) {
+                    let path_ptr = path_buf.as_ptr().cast::<c_char>();
+                    let preserved = os_statfs_mount_flags_ptr(path_ptr)?;
+                    let sub_flags = libc::MS_BIND
+                        | libc::MS_REMOUNT
+                        | libc::MS_RDONLY
+                        | libc::MS_NOSUID
+                        | libc::MS_NODEV
+                        | preserved
+                        | extra_noexec;
+                    os_mount_ptr_raw(path_ptr, sub_flags)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|err| match err {
+            super::mountinfo::MountinfoStreamError::LineTooLong => {
+                io::Error::from_raw_os_error(libc::ENAMETOOLONG)
+            }
+            super::mountinfo::MountinfoStreamError::EmptyStream => {
+                io::Error::from_raw_os_error(libc::EIO)
+            }
+            super::mountinfo::MountinfoStreamError::Io(io_err) => io_err,
+        });
+        let _ = os_close(fd);
+        scan_res
+    }
+
+    #[allow(unsafe_code)]
+    fn os_kill_raw(pid: libc::pid_t, sig: c_int) -> io::Result<()> {
+        // SAFETY: `libc::kill` is async-signal-safe and takes integer PID and signal arguments.
+        if unsafe { libc::kill(pid, sig) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_sigprocmask_sigterm(how: c_int) -> io::Result<()> {
+        let mut set = MaybeUninit::<libc::sigset_t>::zeroed();
+        let set_ptr = set.as_mut_ptr();
+        // SAFETY: `set_ptr` points to writable stack storage for `sigemptyset` (async-signal-safe).
+        if unsafe { libc::sigemptyset(set_ptr) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `set_ptr` was initialized by `sigemptyset` and `sigaddset` is async-signal-safe.
+        if unsafe { libc::sigaddset(set_ptr, libc::SIGTERM) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let const_ptr = set_ptr.cast_const();
+        // SAFETY: `const_ptr` points to an initialized `sigset_t` and `sigprocmask` is async-signal-safe.
+        if unsafe { libc::sigprocmask(how, const_ptr, ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_install_sigterm_handler(handler: extern "C" fn(c_int)) -> io::Result<()> {
+        let sa_uninit = MaybeUninit::<libc::sigaction>::zeroed();
+        // SAFETY: All-zero bit pattern is valid initial representation for `libc::sigaction`
+        // prior to populating `sa_sigaction`, `sa_flags`, and `sa_mask`.
+        let mut sa = unsafe { sa_uninit.assume_init() };
+        sa.sa_sigaction = handler as libc::sighandler_t;
+        sa.sa_flags = 0;
+        let mask_ptr = &raw mut sa.sa_mask;
+        // SAFETY: `mask_ptr` points to valid `sigset_t` storage inside `sa` and `sigemptyset` is async-signal-safe.
+        if unsafe { libc::sigemptyset(mask_ptr) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sa_ptr = &raw const sa;
+        // SAFETY: `sa_ptr` points to a fully initialized `libc::sigaction` referencing an
+        // async-signal-safe `extern "C"` handler without `SA_RESTART`.
+        if unsafe { libc::sigaction(libc::SIGTERM, sa_ptr, ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_reset_sigterm_default() -> io::Result<()> {
+        let sa_uninit = MaybeUninit::<libc::sigaction>::zeroed();
+        // SAFETY: All-zero bit pattern is valid initial representation for `libc::sigaction`.
+        let mut sa = unsafe { sa_uninit.assume_init() };
+        sa.sa_sigaction = libc::SIG_DFL;
+        sa.sa_flags = 0;
+        let mask_ptr = &raw mut sa.sa_mask;
+        // SAFETY: `mask_ptr` points to valid `sigset_t` storage inside `sa`.
+        if unsafe { libc::sigemptyset(mask_ptr) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sa_ptr = &raw const sa;
+        // SAFETY: `sa_ptr` points to a fully initialized `libc::sigaction` with `SIG_DFL`.
+        if unsafe { libc::sigaction(libc::SIGTERM, sa_ptr, ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_open_rdonly_raw(path: &CString) -> io::Result<c_int> {
+        let ptr = path.as_ptr();
+        // SAFETY: `ptr` is a valid NUL-terminated C string and `open` is async-signal-safe.
+        let fd = unsafe { libc::open(ptr, libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_read_raw(fd: c_int, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let ptr = buf.as_mut_ptr().cast::<c_void>();
+            let len = buf.len();
+            // SAFETY: `ptr` points to `len` writable bytes of `buf` and `read` is async-signal-safe.
+            let rc = unsafe { libc::read(fd, ptr, len) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            return usize::try_from(rc).map_err(|_| io::Error::from_raw_os_error(libc::EIO));
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_mount_setattr_recursive_raw(target: &CString, attr_set: u64) -> io::Result<()> {
+        let attr = MountAttr {
+            attr_set,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        let tgt_ptr = target.as_ptr();
+        let attr_ptr = ptr::from_ref(&attr);
+        let attr_size = core::mem::size_of::<MountAttr>();
+        let dfd = libc::c_long::from(libc::AT_FDCWD);
+        let flags = libc::c_long::from(AT_RECURSIVE_RAW | libc::AT_SYMLINK_NOFOLLOW);
+        // SAFETY: `tgt_ptr` is a valid NUL-terminated C string, `attr_ptr` points to a valid
+        // `#[repr(C)] MountAttr` of `attr_size` bytes, integer arguments are explicitly widened
+        // to `libc::c_long` for variadic `libc::syscall` ABI safety, and `SYS_mount_setattr` is
+        // async-signal-safe.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                dfd,
+                tgt_ptr,
+                flags,
+                attr_ptr,
+                attr_size,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_statfs_mount_flags_ptr(path_ptr: *const c_char) -> io::Result<c_ulong> {
+        let mut buf = MaybeUninit::<libc::statfs64>::zeroed();
+        let buf_ptr = buf.as_mut_ptr();
+        // SAFETY: Caller passes a valid NUL-terminated stack C string `path_ptr` and `buf_ptr`
+        // points to writable stack storage for the raw Linux `statfs64(2)` syscall, which is
+        // async-signal-safe inside `pre_exec`.
+        let rc = unsafe { libc::statfs64(path_ptr, buf_ptr) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `libc::statfs64` returned `0`, so `buf` is fully initialized.
+        let fs_info = unsafe { buf.assume_init() };
+        #[allow(clippy::cast_sign_loss)]
+        let f = fs_info.f_flags as c_ulong;
+        let mut preserved: c_ulong = 0;
+        if (f & libc::ST_NOSUID) != 0 {
+            preserved |= libc::MS_NOSUID;
+        }
+        if (f & libc::ST_NODEV) != 0 {
+            preserved |= libc::MS_NODEV;
+        }
+        if (f & libc::ST_NOEXEC) != 0 {
+            preserved |= libc::MS_NOEXEC;
+        }
+        if (f & libc::ST_NOATIME) != 0 {
+            preserved |= libc::MS_NOATIME;
+        }
+        if (f & libc::ST_NODIRATIME) != 0 {
+            preserved |= libc::MS_NODIRATIME;
+        }
+        if (f & libc::ST_RELATIME) != 0 {
+            preserved |= libc::MS_RELATIME;
+        }
+        Ok(preserved)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_mount_ptr_raw(target_ptr: *const c_char, flags: c_ulong) -> io::Result<()> {
+        // SAFETY: Caller passes a valid NUL-terminated stack C string `target_ptr`; all other
+        // pointers are null for a read-only bind remount.
+        if unsafe { libc::mount(ptr::null(), target_ptr, ptr::null(), flags, ptr::null()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     #[allow(unsafe_code)]
     fn os_setrlimit_core_zero() -> io::Result<()> {
         let zero = libc::rlimit {
@@ -2197,6 +2580,229 @@ mod linux_impl {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+/// Pure-Rust, zero-heap-allocation `/proc/self/mountinfo` streaming parser and submount
+/// matcher shared by the Linux `pre_exec` fallback and cross-platform unit tests.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod mountinfo {
+    use std::io;
+
+    pub(super) const MOUNTINFO_READ_BUF_LEN: usize = 4096;
+    pub(super) const MOUNTINFO_LINE_BUF_LEN: usize = 4096;
+    pub(super) const MOUNTINFO_PATH_BUF_LEN: usize = 4096;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum MountinfoParseError {
+        MalformedLine,
+        MalformedEscape,
+        PathTooLong,
+    }
+
+    #[derive(Debug)]
+    pub(super) enum MountinfoStreamError {
+        LineTooLong,
+        EmptyStream,
+        Io(io::Error),
+    }
+
+    /// Streams newline-delimited lines from a raw reader into a fixed stack line buffer with
+    /// zero heap allocations.
+    ///
+    /// Once the `/proc/self/mountinfo` optional-field separator (` - `, at field index >= 6) has
+    /// been captured into the line buffer, remaining post-separator bytes (e.g., multi-kilobyte
+    /// container `overlayfs` `lowerdir=...` option lists) are drained until `\n` without
+    /// overflowing. Fails closed with [`MountinfoStreamError::LineTooLong`] if fields *before*
+    /// ` - ` overflow `MOUNTINFO_LINE_BUF_LEN`, or with [`MountinfoStreamError::EmptyStream`]
+    /// if the stream yields zero lines.
+    pub(super) fn stream_mountinfo_lines<R, F>(
+        mut read_chunk: R,
+        mut on_line: F,
+    ) -> Result<(), MountinfoStreamError>
+    where
+        R: FnMut(&mut [u8]) -> io::Result<usize>,
+        F: FnMut(&[u8]) -> io::Result<()>,
+    {
+        let mut read_buf = [0u8; MOUNTINFO_READ_BUF_LEN];
+        let mut line_buf = [0u8; MOUNTINFO_LINE_BUF_LEN];
+        let mut line_len: usize = 0;
+        let mut saw_any_line = false;
+        let mut drain_rest_of_line = false;
+        let mut completed_fields: usize = 0;
+        let mut cur_field_len: usize = 0;
+        let mut cur_field_is_dash = false;
+
+        loop {
+            let n = read_chunk(&mut read_buf).map_err(MountinfoStreamError::Io)?;
+            if n == 0 {
+                break;
+            }
+            for &byte in &read_buf[..n] {
+                if byte == b'\n' {
+                    if line_len > 0 {
+                        saw_any_line = true;
+                        on_line(&line_buf[..line_len]).map_err(MountinfoStreamError::Io)?;
+                        line_len = 0;
+                    }
+                    drain_rest_of_line = false;
+                    completed_fields = 0;
+                    cur_field_len = 0;
+                    cur_field_is_dash = false;
+                } else if drain_rest_of_line {
+                    // Drain post-` - ` bytes (filesystem type / source / super options such as
+                    // long overlayfs `lowerdir=...` lists) up to `\n`.
+                } else {
+                    if line_len >= line_buf.len() {
+                        return Err(MountinfoStreamError::LineTooLong);
+                    }
+                    line_buf[line_len] = byte;
+                    line_len += 1;
+                    if byte == b' ' {
+                        if cur_field_len > 0 {
+                            if completed_fields >= 6 && cur_field_is_dash {
+                                drain_rest_of_line = true;
+                            }
+                            completed_fields += 1;
+                            cur_field_len = 0;
+                            cur_field_is_dash = false;
+                        }
+                    } else {
+                        cur_field_is_dash = cur_field_len == 0 && byte == b'-';
+                        cur_field_len += 1;
+                    }
+                }
+            }
+        }
+
+        if line_len > 0 {
+            saw_any_line = true;
+            on_line(&line_buf[..line_len]).map_err(MountinfoStreamError::Io)?;
+        }
+        if !saw_any_line {
+            return Err(MountinfoStreamError::EmptyStream);
+        }
+        Ok(())
+    }
+
+    /// Parses field 5 (mount point) from a single `/proc/self/mountinfo` line, unescaping
+    /// kernel octal escapes (`\040`, `\011`, `\012`, `\134`, etc.) directly into
+    /// `out_path_with_nul` and writing a trailing NUL terminator.
+    ///
+    /// Returns the unescaped byte length (excluding the trailing NUL). Fails closed on
+    /// malformed lines, truncated/invalid octal escapes, embedded NULs, or buffer overflow.
+    pub(super) fn parse_mountinfo_mount_point_into(
+        line: &[u8],
+        out_path_with_nul: &mut [u8],
+    ) -> Result<usize, MountinfoParseError> {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() || out_path_with_nul.len() < 2 {
+            return Err(MountinfoParseError::MalformedLine);
+        }
+
+        // Extract fields 0..=4 (`mount_id parent_id major:minor root mount_point`) and confirm
+        // there is a ` - ` optional-field separator following field 4.
+        let mut field_idx: usize = 0;
+        let mut pos: usize = 0;
+        let mut mount_point_raw: Option<&[u8]> = None;
+        let mut saw_separator = false;
+
+        while pos < trimmed.len() {
+            let start = pos;
+            while pos < trimmed.len() && trimmed[pos] != b' ' {
+                pos += 1;
+            }
+            let field = &trimmed[start..pos];
+            if field.is_empty() {
+                return Err(MountinfoParseError::MalformedLine);
+            }
+            if field_idx == 4 {
+                mount_point_raw = Some(field);
+            } else if field_idx >= 6 && field == b"-" {
+                saw_separator = true;
+                break;
+            }
+            field_idx += 1;
+            if pos < trimmed.len() {
+                // Advance past the single space delimiter.
+                pos += 1;
+                if pos == trimmed.len() {
+                    return Err(MountinfoParseError::MalformedLine);
+                }
+            }
+        }
+
+        let Some(raw) = mount_point_raw else {
+            return Err(MountinfoParseError::MalformedLine);
+        };
+        if !saw_separator || !raw.starts_with(b"/") {
+            return Err(MountinfoParseError::MalformedLine);
+        }
+
+        let max_path_bytes = out_path_with_nul.len() - 1;
+        let mut written: usize = 0;
+        let mut i: usize = 0;
+        while i < raw.len() {
+            let decoded = if raw[i] == b'\\' {
+                if i + 3 >= raw.len() {
+                    return Err(MountinfoParseError::MalformedEscape);
+                }
+                let d0 = parse_octal_digit(raw[i + 1])?;
+                let d1 = parse_octal_digit(raw[i + 2])?;
+                let d2 = parse_octal_digit(raw[i + 3])?;
+                let value = u16::from(d0) * 64 + u16::from(d1) * 8 + u16::from(d2);
+                if value == 0 || value > 255 {
+                    return Err(MountinfoParseError::MalformedEscape);
+                }
+                i += 4;
+                u8::try_from(value).map_err(|_| MountinfoParseError::MalformedEscape)?
+            } else {
+                let b = raw[i];
+                if b == 0 {
+                    return Err(MountinfoParseError::MalformedEscape);
+                }
+                i += 1;
+                b
+            };
+
+            if written >= max_path_bytes {
+                return Err(MountinfoParseError::PathTooLong);
+            }
+            out_path_with_nul[written] = decoded;
+            written += 1;
+        }
+
+        out_path_with_nul[written] = 0;
+        Ok(written)
+    }
+
+    const fn parse_octal_digit(b: u8) -> Result<u8, MountinfoParseError> {
+        if b >= b'0' && b <= b'7' {
+            Ok(b - b'0')
+        } else {
+            Err(MountinfoParseError::MalformedEscape)
+        }
+    }
+
+    /// Returns `true` iff `mount_point` equals `target` or is a strict descendant path under
+    /// `<target>/` (never matching sibling prefixes like `/newroot/usr2` for `/newroot/usr`).
+    #[must_use]
+    pub(super) fn is_mount_under_target(mount_point: &[u8], target: &[u8]) -> bool {
+        if target.is_empty() || mount_point.is_empty() {
+            return false;
+        }
+        let norm_target = if target.len() > 1 {
+            target.strip_suffix(b"/").unwrap_or(target)
+        } else {
+            target
+        };
+        if norm_target == b"/" {
+            return mount_point.starts_with(b"/");
+        }
+        mount_point == norm_target
+            || (mount_point.len() > norm_target.len()
+                && mount_point.starts_with(norm_target)
+                && mount_point[norm_target.len()] == b'/')
     }
 }
 
@@ -2382,6 +2988,201 @@ mod tests {
         assert_eq!(
             linux_impl::normalize_lexical_absolute(Path::new("/tmp/../proc/.")).expect("norm"),
             Path::new("/proc")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mountinfo_parser_unescapes_octal_matches_submounts_and_fails_closed() {
+        use super::mountinfo::{
+            MOUNTINFO_LINE_BUF_LEN, MOUNTINFO_PATH_BUF_LEN, MountinfoParseError,
+            is_mount_under_target, parse_mountinfo_mount_point_into, stream_mountinfo_lines,
+        };
+
+        let sample = concat!(
+            "36 29 0:30 / /mnt/newroot/usr rw,relatime shared:1 - ext4 /dev/sda1 rw\n",
+            "37 36 0:31 / /mnt/newroot/usr/local rw,nosuid - tmpfs tmpfs rw\n",
+            "38 36 0:32 / /mnt/newroot/usr/share\\040doc/sub\\134dir\\011tab rw - tmpfs tmpfs rw\n",
+            "39 29 0:33 / /mnt/newroot/usr2 rw - tmpfs tmpfs rw\n",
+        );
+
+        let mut matched = Vec::new();
+        let mut cursor = 0usize;
+        stream_mountinfo_lines(
+            |buf| {
+                // Deliberately feed small 17-byte chunks to stress line-buffer reassembly.
+                let remaining = &sample.as_bytes()[cursor..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let take = remaining.len().min(17).min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                cursor += take;
+                Ok(take)
+            },
+            |line| {
+                let mut path_buf = [0u8; MOUNTINFO_PATH_BUF_LEN];
+                let len = parse_mountinfo_mount_point_into(line, &mut path_buf)
+                    .expect("valid mountinfo line");
+                assert_eq!(path_buf[len], 0, "must be NUL-terminated");
+                let mp = &path_buf[..len];
+                if is_mount_under_target(mp, b"/mnt/newroot/usr") {
+                    matched.push(String::from_utf8(mp.to_vec()).expect("utf8"));
+                }
+                Ok(())
+            },
+        )
+        .expect("stream valid mountinfo");
+
+        assert_eq!(
+            matched,
+            vec![
+                "/mnt/newroot/usr",
+                "/mnt/newroot/usr/local",
+                "/mnt/newroot/usr/share doc/sub\\dir\ttab",
+            ]
+        );
+        assert!(!is_mount_under_target(
+            b"/mnt/newroot/usr2",
+            b"/mnt/newroot/usr"
+        ));
+        assert!(!is_mount_under_target(
+            b"/mnt/newroot/us",
+            b"/mnt/newroot/usr"
+        ));
+        assert!(is_mount_under_target(
+            b"/mnt/newroot/usr/a",
+            b"/mnt/newroot/usr/"
+        ));
+
+        // Malformed lines, invalid/NUL/truncated octal escapes, and buffer overflows MUST fail closed.
+        let mut small = [0u8; 8];
+        assert_eq!(
+            parse_mountinfo_mount_point_into(
+                b"36 29 0:30 / /mnt/newroot/usr rw - tmpfs tmpfs rw",
+                &mut small
+            ),
+            Err(MountinfoParseError::PathTooLong)
+        );
+        let mut normal = [0u8; MOUNTINFO_PATH_BUF_LEN];
+        for bad_line in [
+            b"".as_slice(),
+            b"36 29 0:30 / /mnt/newroot/usr".as_slice(),
+            b"36 29 0:30 / relative/path rw - tmpfs tmpfs rw".as_slice(),
+            b"36 29 0:30 / /mnt/newroot/usr rw tmpfs tmpfs rw".as_slice(),
+        ] {
+            assert_eq!(
+                parse_mountinfo_mount_point_into(bad_line, &mut normal),
+                Err(MountinfoParseError::MalformedLine),
+                "malformed mountinfo line must fail closed"
+            );
+        }
+        for bad_escape in [
+            b"36 29 0:30 / /mnt/bad\\04 rw - tmpfs tmpfs rw".as_slice(),
+            b"36 29 0:30 / /mnt/bad\\089 rw - tmpfs tmpfs rw".as_slice(),
+            b"36 29 0:30 / /mnt/bad\\000 rw - tmpfs tmpfs rw".as_slice(),
+            b"36 29 0:30 / /mnt/bad\\777 rw - tmpfs tmpfs rw".as_slice(),
+            b"36 29 0:30 / /mnt/bad\0nul rw - tmpfs tmpfs rw".as_slice(),
+        ] {
+            assert_eq!(
+                parse_mountinfo_mount_point_into(bad_escape, &mut normal),
+                Err(MountinfoParseError::MalformedEscape),
+                "malformed octal escape must fail closed"
+            );
+        }
+
+        // Host overlayfs line whose post-` - ` `lowerdir=...` exceeds 8 KiB MUST parse cleanly
+        // without overflowing `MOUNTINFO_LINE_BUF_LEN`, and subsequent lines MUST still parse.
+        let huge_lowerdir = "/var/lib/containerd/layer/diff:".repeat(320); // > 9.9 KiB
+        assert!(huge_lowerdir.len() > 8192);
+        let overlay_sample = format!(
+            "25 1 0:23 / / rw,relatime shared:1 - overlay overlay rw,lowerdir={huge_lowerdir},upperdir=/u\n\
+             36 25 0:30 / /mnt/newroot/usr/sub rw,nosuid - tmpfs tmpfs rw\n"
+        );
+        let mut overlay_parsed = Vec::new();
+        let mut overlay_cursor = 0usize;
+        stream_mountinfo_lines(
+            |buf| {
+                let remaining = &overlay_sample.as_bytes()[overlay_cursor..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let take = remaining.len().min(97).min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                overlay_cursor += take;
+                Ok(take)
+            },
+            |line| {
+                let mut path_buf = [0u8; MOUNTINFO_PATH_BUF_LEN];
+                let len = parse_mountinfo_mount_point_into(line, &mut path_buf)
+                    .expect("overlayfs mountinfo line with >8 KiB lowerdir must parse cleanly");
+                overlay_parsed
+                    .push(String::from_utf8(path_buf[..len].to_vec()).expect("utf8 path"));
+                Ok(())
+            },
+        )
+        .expect("stream overlayfs mountinfo with >8 KiB post-separator options");
+        assert_eq!(overlay_parsed, vec!["/", "/mnt/newroot/usr/sub"]);
+
+        // Pre-separator mount path overflowing MOUNTINFO_LINE_BUF_LEN MUST still fail closed.
+        let overlong_path = format!(
+            "36 29 0:30 / /{} rw - tmpfs tmpfs rw\n",
+            "a".repeat(MOUNTINFO_LINE_BUF_LEN + 10)
+        );
+        let mut overlong_path_cursor = 0usize;
+        let overlong_path_err = stream_mountinfo_lines(
+            |buf| {
+                let remaining = &overlong_path.as_bytes()[overlong_path_cursor..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let take = remaining.len().min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                overlong_path_cursor += take;
+                Ok(take)
+            },
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(
+                overlong_path_err,
+                Err(super::mountinfo::MountinfoStreamError::LineTooLong)
+            ),
+            "overlong pre-separator mount path must fail closed with LineTooLong, got {overlong_path_err:?}"
+        );
+
+        // Line exceeding MOUNTINFO_LINE_BUF_LEN with no separator fails closed.
+        let overlong = vec![b'a'; MOUNTINFO_LINE_BUF_LEN + 10];
+        let mut overlong_cursor = 0usize;
+        let overflow_err = stream_mountinfo_lines(
+            |buf| {
+                let remaining = &overlong[overlong_cursor..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let take = remaining.len().min(buf.len());
+                buf[..take].copy_from_slice(&remaining[..take]);
+                overlong_cursor += take;
+                Ok(take)
+            },
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(
+                overflow_err,
+                Err(super::mountinfo::MountinfoStreamError::LineTooLong)
+            ),
+            "overlong mountinfo line must fail closed with LineTooLong, got {overflow_err:?}"
+        );
+
+        // Empty stream fails closed.
+        let empty_err = stream_mountinfo_lines(|_| Ok(0), |_| Ok(()));
+        assert!(
+            matches!(
+                empty_err,
+                Err(super::mountinfo::MountinfoStreamError::EmptyStream)
+            ),
+            "empty mountinfo stream must fail closed with EmptyStream, got {empty_err:?}"
         );
     }
 }

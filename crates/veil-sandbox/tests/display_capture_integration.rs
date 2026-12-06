@@ -31,8 +31,9 @@ use veil_sandbox::display_capture::{
     DisplayCaptureMode, DisplayCaptureProtector, DisplayCaptureStatus, MACOS_WINDOW_SHARING_NONE,
     MACOS_WINDOW_SHARING_READ_ONLY, MACOS_WINDOW_SHARING_READ_WRITE, MockDisplayCaptureBehavior,
     MockDisplayCaptureCall, MockDisplayCaptureProtector, NativeDisplayCaptureProtector,
-    StubDisplayCaptureProtector, WIN32_WDA_EXCLUDEFROMCAPTURE, WIN32_WDA_MONITOR, WIN32_WDA_NONE,
-    apply_display_capture_protection, apply_display_capture_protection_raw,
+    StubDisplayCaptureProtector, WIN32_ERROR_INVALID_PARAMETER, WIN32_WDA_EXCLUDEFROMCAPTURE,
+    WIN32_WDA_MONITOR, WIN32_WDA_NONE, apply_display_capture_protection,
+    apply_display_capture_protection_raw, apply_win32_affinity_with_fallback,
     macos_sharing_type_raw_to_status, mode_to_macos_sharing_type_raw, mode_to_win32_affinity_bits,
     query_display_capture_protection, query_display_capture_protection_raw, raw_window_handle_kind,
     win32_affinity_bits_to_status,
@@ -133,6 +134,155 @@ fn win32_affinity_bits_round_trip_and_invalid_flag_rejection() {
             SandboxError::DisplayCaptureProtectionFailed(_)
         ));
     }
+}
+
+#[test]
+fn win32_pre_2004_wda_monitor_fallback_and_fail_closed_matrix() {
+    assert_eq!(WIN32_ERROR_INVALID_PARAMETER, 87);
+
+    // 1. Pre-2004 Windows 10: WDA_EXCLUDEFROMCAPTURE fails with ERROR_INVALID_PARAMETER (87),
+    //    retries with WDA_MONITOR, verifies readback == WDA_MONITOR, and reports MonitorOnly.
+    let mut attempted = Vec::new();
+    let fallback_status = apply_win32_affinity_with_fallback(
+        DisplayCaptureMode::ExcludeFromCapture,
+        |bits| {
+            attempted.push(bits);
+            if bits == WIN32_WDA_EXCLUDEFROMCAPTURE {
+                Err((
+                    Some(WIN32_ERROR_INVALID_PARAMETER),
+                    "ERROR_INVALID_PARAMETER".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        },
+        || Ok(WIN32_WDA_MONITOR),
+    )
+    .expect("pre-2004 fallback to WDA_MONITOR must succeed");
+    assert_eq!(
+        attempted,
+        vec![WIN32_WDA_EXCLUDEFROMCAPTURE, WIN32_WDA_MONITOR]
+    );
+    assert_eq!(
+        fallback_status,
+        DisplayCaptureStatus::Protected {
+            mode: DisplayCaptureMode::MonitorOnly,
+            verified_readback: true,
+        }
+    );
+
+    // 2. Modern Windows 10 2004+ / Windows 11: direct WDA_EXCLUDEFROMCAPTURE succeeds in one call.
+    let mut modern_attempts = Vec::new();
+    let modern_status = apply_win32_affinity_with_fallback(
+        DisplayCaptureMode::ExcludeFromCapture,
+        |bits| {
+            modern_attempts.push(bits);
+            Ok(())
+        },
+        || Ok(WIN32_WDA_EXCLUDEFROMCAPTURE),
+    )
+    .expect("modern Windows direct ExcludeFromCapture must succeed");
+    assert_eq!(modern_attempts, vec![WIN32_WDA_EXCLUDEFROMCAPTURE]);
+    assert_eq!(
+        modern_status,
+        DisplayCaptureStatus::Protected {
+            mode: DisplayCaptureMode::ExcludeFromCapture,
+            verified_readback: true,
+        }
+    );
+
+    // 3. Fallback readback mismatch (reports WDA_NONE instead of WDA_MONITOR) MUST fail closed.
+    let readback_mismatch = apply_win32_affinity_with_fallback(
+        DisplayCaptureMode::ExcludeFromCapture,
+        |bits| {
+            if bits == WIN32_WDA_EXCLUDEFROMCAPTURE {
+                Err((
+                    Some(WIN32_ERROR_INVALID_PARAMETER),
+                    "ERROR_INVALID_PARAMETER".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        },
+        || Ok(WIN32_WDA_NONE),
+    );
+    assert!(matches!(
+        readback_mismatch,
+        Err(SandboxError::DisplayCaptureProtectionFailed(msg)) if msg.contains("readback mismatch")
+    ));
+
+    // 4. Fallback WDA_MONITOR call itself failing MUST fail closed.
+    let fallback_fail = apply_win32_affinity_with_fallback(
+        DisplayCaptureMode::ExcludeFromCapture,
+        |bits| {
+            if bits == WIN32_WDA_EXCLUDEFROMCAPTURE {
+                Err((
+                    Some(WIN32_ERROR_INVALID_PARAMETER),
+                    "ERROR_INVALID_PARAMETER".to_owned(),
+                ))
+            } else {
+                Err((Some(5), "ERROR_ACCESS_DENIED".to_owned()))
+            }
+        },
+        || Ok(WIN32_WDA_MONITOR),
+    );
+    assert!(matches!(
+        fallback_fail,
+        Err(SandboxError::DisplayCaptureProtectionFailed(msg)) if msg.contains("WDA_MONITOR")
+    ));
+
+    // 5. Non-ERROR_INVALID_PARAMETER error on ExcludeFromCapture MUST NOT fall back (fail closed).
+    let mut non_87_attempts = Vec::new();
+    let non_87_err = apply_win32_affinity_with_fallback(
+        DisplayCaptureMode::ExcludeFromCapture,
+        |bits| {
+            non_87_attempts.push(bits);
+            Err((Some(5), "ERROR_ACCESS_DENIED".to_owned()))
+        },
+        || Ok(WIN32_WDA_MONITOR),
+    );
+    assert_eq!(non_87_attempts, vec![WIN32_WDA_EXCLUDEFROMCAPTURE]);
+    assert!(matches!(
+        non_87_err,
+        Err(SandboxError::DisplayCaptureProtectionFailed(_))
+    ));
+
+    // 6. MonitorOnly or AllowCapture failing with ERROR_INVALID_PARAMETER MUST NOT retry.
+    let mut mon_attempts = Vec::new();
+    let mon_err = apply_win32_affinity_with_fallback(
+        DisplayCaptureMode::MonitorOnly,
+        |bits| {
+            mon_attempts.push(bits);
+            Err((
+                Some(WIN32_ERROR_INVALID_PARAMETER),
+                "ERROR_INVALID_PARAMETER".to_owned(),
+            ))
+        },
+        || Ok(WIN32_WDA_MONITOR),
+    );
+    assert_eq!(mon_attempts, vec![WIN32_WDA_MONITOR]);
+    assert!(matches!(
+        mon_err,
+        Err(SandboxError::DisplayCaptureProtectionFailed(_))
+    ));
+
+    let mut allow_attempts = Vec::new();
+    let allow_err = apply_win32_affinity_with_fallback(
+        DisplayCaptureMode::AllowCapture,
+        |bits| {
+            allow_attempts.push(bits);
+            Err((
+                Some(WIN32_ERROR_INVALID_PARAMETER),
+                "ERROR_INVALID_PARAMETER".to_owned(),
+            ))
+        },
+        || Ok(WIN32_WDA_NONE),
+    );
+    assert_eq!(allow_attempts, vec![WIN32_WDA_NONE]);
+    assert!(matches!(
+        allow_err,
+        Err(SandboxError::DisplayCaptureProtectionFailed(_))
+    ));
 }
 
 #[test]

@@ -592,11 +592,12 @@ async fn auth_me_reports_observed_client_ip_and_server_time_utc_with_spoof_resis
     assert_eq!(profile.server_time_utc, Some(fixed_server_time));
 
     // 2. Trusted reverse proxy mode (`behind_tls_proxy = true`):
-    //    prefers X-Real-IP, else rightmost X-Forwarded-For (never leftmost spoofed hop).
+    //    prefers rightmost untrusted X-Forwarded-For hop (blocking spoofable X-Real-IP when
+    //    X-Forwarded-For is present) and honors solo X-Real-IP only when X-Forwarded-For is absent.
     let proxied = WatermarkTestHarness::spawn(true, true, Some(fixed_server_time)).await;
     let proxy_admin = proxied.bootstrap_admin().await;
 
-    let x_real_ip_resp: Value = proxied
+    let x_real_ip_spoof_resp: Value = proxied
         .http
         .get(proxied.url("/v1/auth/me"))
         .bearer_auth(&proxy_admin.access_token)
@@ -608,7 +609,20 @@ async fn auth_me_reports_observed_client_ip_and_server_time_utc_with_spoof_resis
         .json()
         .await
         .unwrap();
-    assert_eq!(x_real_ip_resp["observed_client_ip"], "203.0.113.42");
+    assert_eq!(x_real_ip_spoof_resp["observed_client_ip"], "192.0.2.55");
+
+    let solo_x_real_ip_resp: Value = proxied
+        .http
+        .get(proxied.url("/v1/auth/me"))
+        .bearer_auth(&proxy_admin.access_token)
+        .header("X-Real-IP", "203.0.113.42")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(solo_x_real_ip_resp["observed_client_ip"], "203.0.113.42");
 
     let xff_rightmost_resp: Value = proxied
         .http

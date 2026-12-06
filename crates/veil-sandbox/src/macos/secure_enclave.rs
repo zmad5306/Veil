@@ -1383,7 +1383,7 @@ mod macos_ffi {
 
     const SEALED_HARDWARE_ALG: &str = "p256-ecdh-x963-sha256-aes256gcm";
     const SEAL_KEK_HKDF_INFO: &[u8] = b"veil-se-seal-kek-v1";
-    const K_SEC_ACCESS_CONTROL_USER_PRESENCE: CFOptionFlags = 1usize << 0;
+    const K_SEC_ACCESS_CONTROL_USER_PRESENCE: CFOptionFlags = 1usize;
     const K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET: CFOptionFlags = 1usize << 3;
     const K_SEC_ACCESS_CONTROL_PRIVATE_KEY_USAGE: CFOptionFlags = 1usize << 30;
     const ERR_SEC_SUCCESS: OSStatus = 0;
