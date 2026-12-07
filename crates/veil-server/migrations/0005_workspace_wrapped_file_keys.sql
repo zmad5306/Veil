@@ -40,3 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_workspace_wrapped_deks_resource_active
 CREATE INDEX IF NOT EXISTS idx_workspace_wrapped_deks_workspace_wk_version
     ON workspace_wrapped_deks (workspace_id, wk_version)
     WHERE status = 'active';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_opaque_resources_single_manifest_per_workspace
+    ON opaque_resources (workspace_id)
+    WHERE resource_id IN ('res_workspace_manifest', '__workspace_manifest__');

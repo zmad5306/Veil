@@ -3485,6 +3485,34 @@ async fn parse_and_verify_envelope_batch(
     Ok(envelopes)
 }
 
+async fn verify_manifest_recipients_are_workspace_members(
+    state: &AppState,
+    workspace_id: &WorkspaceId,
+    envelopes: &[WrappedKeyEnvelopeRecord],
+) -> Result<(), ServerError> {
+    let active_roles = state
+        .policy_store
+        .list_role_assignments(workspace_id, false)
+        .await?;
+    let active_members: std::collections::HashSet<&str> = active_roles
+        .iter()
+        .filter(|r| r.resource_id.is_none() && r.revoked_at.is_none())
+        .map(|r| r.user_id.as_str())
+        .collect();
+    for env in envelopes {
+        if !active_members.contains(env.recipient_user_id.as_str()) {
+            return Err(ServerError::Conflict {
+                code: "RECIPIENT_NOT_IN_WORKSPACE",
+                message: format!(
+                    "recipient user `{}` does not hold an active workspace-level role in workspace `{}`",
+                    env.recipient_user_id, workspace_id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn create_resource_envelopes_handler(
     State(state): State<AppState>,
@@ -3509,7 +3537,8 @@ async fn create_resource_envelopes_handler(
                 .to_owned(),
         });
     }
-    if has_workspace_wrapped_dek && is_workspace_manifest_resource_id(resource_id.as_str()) {
+    let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
+    if has_workspace_wrapped_dek && is_manifest {
         return Err(ServerError::BadRequest {
             code: "MANIFEST_REQUIRES_DEVICE_ENVELOPES",
             message: "workspace manifest resources must use per-device X25519 envelopes, not workspace_wrapped_dek"
@@ -3626,6 +3655,9 @@ async fn create_resource_envelopes_handler(
         now,
     )
     .await?;
+    if is_manifest {
+        verify_manifest_recipients_are_workspace_members(&state, &workspace_id, &envelopes).await?;
+    }
     let (created_resource, persisted_envelopes) = state
         .key_vault
         .create_resource_with_envelopes(resource, envelopes)
@@ -3733,6 +3765,9 @@ async fn share_resource_envelopes_handler(
         now,
     )
     .await?;
+    if is_workspace_manifest_resource_id(resource_id.as_str()) {
+        verify_manifest_recipients_are_workspace_members(&state, &workspace_id, &envelopes).await?;
+    }
 
     let persisted = state
         .key_vault
@@ -3849,42 +3884,23 @@ async fn rotate_keys_handler(
     )
     .await?;
 
-    let matched_rule_ids = match rotate_decision {
+    let (matched_rule_ids, require_existing_team_pool) = match rotate_decision {
         PolicyDecision::Allow {
             matched_rule_ids, ..
-        } => matched_rule_ids,
+        } => (matched_rule_ids, false),
         PolicyDecision::Deny {
             reason,
             matched_rule_ids,
         } => {
             // Editor lazy DEK rotation fallback: strictly when KeyRotate denied SOLELY due to
-            // `ROLE_INSUFFICIENT` (never ABAC deny), target is an EXISTING non-manifest team-pool
-            // `workspace_wrapped_dek` resource, and incoming `wk_version` matches the workspace's
-            // active manifest `wk_version`.
-            let eligible_for_editor_team_pool_rotation = if reason == "ROLE_INSUFFICIENT"
+            // `ROLE_INSUFFICIENT` (never ABAC deny) on a non-manifest `workspace_wrapped_dek`
+            // request. Evaluate `KeyUnwrapEdit` FIRST — strictly before touching
+            // `workspace_wrapped_deks` or the manifest `wk_version` — and then enforce
+            // `require_existing_team_pool = true` atomically inside the KeyVaultStore transaction.
+            if reason == "ROLE_INSUFFICIENT"
                 && !is_manifest
-                && let (Some(existing_res), Some(incoming_wwd)) = (
-                    maybe_resource.as_ref(),
-                    payload.workspace_wrapped_dek.as_ref(),
-                ) {
-                let existing_wwd = state
-                    .key_vault
-                    .find_active_workspace_wrapped_dek(
-                        &workspace_id,
-                        &resource_id,
-                        Some(existing_res.current_key_version),
-                    )
-                    .await?;
-                let active_wk = state
-                    .key_vault
-                    .find_workspace_current_wk_version(&workspace_id)
-                    .await?;
-                existing_wwd.is_some() && active_wk == Some(incoming_wwd.wk_version)
-            } else {
-                false
-            };
-
-            if eligible_for_editor_team_pool_rotation {
+                && payload.workspace_wrapped_dek.is_some()
+            {
                 let (_, edit_rule_ids) = enforce_policy_allow(
                     &state,
                     &claims,
@@ -3897,7 +3913,7 @@ async fn rotate_keys_handler(
                     now,
                 )
                 .await?;
-                edit_rule_ids
+                (edit_rule_ids, true)
             } else {
                 return Err(audit_policy_denial(
                     &state,
@@ -3915,25 +3931,6 @@ async fn rotate_keys_handler(
         }
     };
 
-    let existing_resource = maybe_resource
-        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
-
-    if let Some(expected_current) = payload.expected_current_key_version
-        && expected_current != existing_resource.current_key_version
-    {
-        return Err(ServerError::Conflict {
-            code: if is_manifest {
-                "STALE_WORKSPACE_KEY_VERSION"
-            } else {
-                "KEY_VERSION_CONFLICT"
-            },
-            message: format!(
-                "expected current_key_version {expected_current}, but server has {}",
-                existing_resource.current_key_version
-            ),
-        });
-    }
-
     let (result, key_mode) = if let Some(raw_wrapped_dek) = payload.workspace_wrapped_dek {
         let parsed_dek =
             parse_workspace_wrapped_dek_input(&workspace_id, &resource_id, raw_wrapped_dek, now)?;
@@ -3946,17 +3943,40 @@ async fn rotate_keys_handler(
                 ),
             });
         }
-        let rotated = state
+        let rotated = match state
             .key_vault
             .rotate_resource_workspace_wrapped_dek(
                 &workspace_id,
                 &resource_id,
                 new_blob_id,
                 payload.new_key_version,
+                payload.expected_current_key_version,
+                require_existing_team_pool,
                 parsed_dek,
                 now,
             )
-            .await?;
+            .await
+        {
+            Ok(rotated) => rotated,
+            Err(ServerError::PolicyDenied {
+                code: "ROLE_INSUFFICIENT",
+                ..
+            }) if require_existing_team_pool => {
+                return Err(audit_policy_denial(
+                    &state,
+                    &claims,
+                    Some(&caller_device),
+                    &scope,
+                    PolicyAction::KeyRotate,
+                    "ROLE_INSUFFICIENT",
+                    &[],
+                    client_ip,
+                    now,
+                )
+                .await?);
+            }
+            Err(err) => return Err(err),
+        };
         (rotated, "workspace_wrapped_dek")
     } else {
         let envelopes = parse_and_verify_envelope_batch(
@@ -3970,28 +3990,11 @@ async fn rotate_keys_handler(
         .await?;
 
         // Manifest WKEK rotation guard: verify every envelope recipient currently holds an active
-        // role in `workspace_id` so a revoked member can never be re-issued `WKEK(v+1)`.
+        // workspace-level role in `workspace_id` so a revoked member or resource-only guest can
+        // never be issued `WKEK(v+1)`.
         if is_manifest {
-            let active_roles = state
-                .policy_store
-                .list_role_assignments(&workspace_id, false)
+            verify_manifest_recipients_are_workspace_members(&state, &workspace_id, &envelopes)
                 .await?;
-            let active_members: std::collections::HashSet<&str> = active_roles
-                .iter()
-                .filter(|r| r.revoked_at.is_none())
-                .map(|r| r.user_id.as_str())
-                .collect();
-            for env in &envelopes {
-                if !active_members.contains(env.recipient_user_id.as_str()) {
-                    return Err(ServerError::Conflict {
-                        code: "RECIPIENT_NOT_IN_WORKSPACE",
-                        message: format!(
-                            "recipient user `{}` does not hold an active role in workspace `{}`",
-                            env.recipient_user_id, workspace_id
-                        ),
-                    });
-                }
-            }
         }
 
         let rotated = state
@@ -4001,6 +4004,7 @@ async fn rotate_keys_handler(
                 &resource_id,
                 new_blob_id,
                 payload.new_key_version,
+                payload.expected_current_key_version,
                 envelopes,
                 now,
             )

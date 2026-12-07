@@ -16,6 +16,7 @@
 //!   for transmission to the Orchestration Server.
 
 use core::fmt;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
@@ -1063,7 +1064,7 @@ impl FileKeyEnvelope {
 /// Hierarchical file key envelope sealing a per-file DEK under a symmetric Workspace Key (WKEK)
 /// so workspace members who already unwrapped a [`WorkspaceKeyEnvelope`] can derive/open
 /// document DEKs without O(devices * files) asymmetric envelopes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFileKeyEnvelope {
     /// Envelope structure version (`KEY_ENVELOPE_VERSION`).
     pub format_version: u16,
@@ -1341,6 +1342,25 @@ impl WorkspaceFileKeyEnvelope {
     }
 }
 
+impl fmt::Debug for WorkspaceFileKeyEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceFileKeyEnvelope")
+            .field("format_version", &self.format_version)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("wrap_cipher_suite", &self.wrap_cipher_suite)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("workspace_key_version", &self.workspace_key_version)
+            .field("file_key_version", &self.file_key_version)
+            .field("nonce_len", &self.nonce.len())
+            .field(
+                "wrapped_dek_ciphertext_len",
+                &self.wrapped_dek_ciphertext.len(),
+            )
+            .finish()
+    }
+}
+
 /// Semantic alias for [`WorkspaceFileKeyEnvelope`] representing a single `O(1)` `WKEK -> DEK`
 /// wrapped document key for team-pool resources.
 pub type WorkspaceWrappedDek = WorkspaceFileKeyEnvelope;
@@ -1606,9 +1626,21 @@ pub fn resolve_workspace_key_version(
         )));
     }
 
-    // Fail-closed structural validation across all provided links to reject cycles or corrupted entries.
+    // Fail-closed structural validation across all provided links to reject cycles, duplicate
+    // pairs, or corrupted entries (evaluated even when `target_wk_version == current_wk_version`).
+    let mut seen_pairs: BTreeSet<(&str, u32, u32)> = BTreeSet::new();
     for link in links {
         link.validate()?;
+        if !seen_pairs.insert((
+            link.workspace_id.as_str(),
+            link.parent_wk_version,
+            link.wrapped_wk_version,
+        )) {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "duplicate WKEK chain link v{} -> v{} in workspace `{}`",
+                link.parent_wk_version, link.wrapped_wk_version, link.workspace_id
+            )));
+        }
     }
 
     let current_bytes = current_wkek.try_as_array::<KEY_LEN>()?;
@@ -1616,35 +1648,19 @@ pub fn resolve_workspace_key_version(
         return SecretBuffer::with_policy(current_bytes, policy);
     }
 
+    let planned_link_indices = plan_workspace_key_chain_path(
+        current_wk_version,
+        target_wk_version,
+        expected_workspace_id,
+        links,
+    )?;
+
     let intermediate_policy = policy.strictest(current_wkek.policy());
     let mut cursor_version = current_wk_version;
     let mut owned_intermediate: Option<SecretBuffer> = None;
-    let mut hops = 0usize;
 
-    while cursor_version > target_wk_version {
-        if hops >= MAX_WORKSPACE_KEY_CHAIN_LINKS {
-            return Err(CryptoError::EnvelopeValidationFailed(
-                "workspace key chain resolution exceeded maximum hop limit".to_owned(),
-            ));
-        }
-
-        // Greedy shortest downward step: prefers a direct link to `target_wk_version` if present,
-        // otherwise takes the deepest strictly-decreasing link `>= target_wk_version`.
-        let next_link = links
-            .iter()
-            .filter(|link| {
-                link.workspace_id == expected_workspace_id
-                    && link.parent_wk_version == cursor_version
-                    && link.wrapped_wk_version < cursor_version
-                    && link.wrapped_wk_version >= target_wk_version
-            })
-            .min_by_key(|link| link.wrapped_wk_version)
-            .ok_or_else(|| {
-                CryptoError::EnvelopeValidationFailed(format!(
-                    "missing WKEK chain link to step down from v{cursor_version} toward v{target_wk_version} in workspace `{expected_workspace_id}`"
-                ))
-            })?;
-
+    for link_idx in planned_link_indices {
+        let next_link = &links[link_idx];
         let next_step_policy = if next_link.wrapped_wk_version == target_wk_version {
             policy
         } else {
@@ -1663,7 +1679,6 @@ pub fn resolve_workspace_key_version(
         // Immediately drop and zeroize the previous intermediate key before advancing.
         owned_intermediate = Some(unwrapped_next);
         cursor_version = next_link.wrapped_wk_version;
-        hops = hops.saturating_add(1);
     }
 
     owned_intermediate.ok_or_else(|| {
@@ -1671,6 +1686,78 @@ pub fn resolve_workspace_key_version(
             "workspace key chain resolution terminated without target key".to_owned(),
         )
     })
+}
+
+/// Plans the shortest downward edge sequence over link metadata only (zero `SecretBuffer`
+/// allocations, bounded by `MAX_WORKSPACE_KEY_CHAIN_LINKS`) so sparse shortcut DAGs with
+/// dead-end branches never trap resolution while preserving `O(1)` pinned pages during unwrap.
+fn plan_workspace_key_chain_path(
+    current_wk_version: u32,
+    target_wk_version: u32,
+    expected_workspace_id: &str,
+    links: &[WrappedWorkspaceKeyLink],
+) -> Result<Vec<usize>, CryptoError> {
+    let mut outgoing: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
+    for (idx, link) in links.iter().enumerate() {
+        if link.workspace_id == expected_workspace_id
+            && link.parent_wk_version <= current_wk_version
+            && link.wrapped_wk_version < link.parent_wk_version
+            && link.wrapped_wk_version >= target_wk_version
+        {
+            outgoing
+                .entry(link.parent_wk_version)
+                .or_default()
+                .push((link.wrapped_wk_version, idx));
+        }
+    }
+    for edges in outgoing.values_mut() {
+        edges.sort_by_key(|&(wrapped_ver, _)| wrapped_ver);
+    }
+
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    let mut visited: BTreeSet<u32> = BTreeSet::new();
+    let mut predecessor: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
+    visited.insert(current_wk_version);
+    queue.push_back(current_wk_version);
+
+    'bfs: while let Some(version) = queue.pop_front() {
+        if let Some(edges) = outgoing.get(&version) {
+            for &(next_version, link_idx) in edges {
+                if visited.insert(next_version) {
+                    predecessor.insert(next_version, (version, link_idx));
+                    if next_version == target_wk_version {
+                        break 'bfs;
+                    }
+                    queue.push_back(next_version);
+                }
+            }
+        }
+    }
+
+    if !predecessor.contains_key(&target_wk_version) {
+        return Err(CryptoError::EnvelopeValidationFailed(format!(
+            "missing WKEK chain link path from v{current_wk_version} toward v{target_wk_version} in workspace `{expected_workspace_id}`"
+        )));
+    }
+
+    let mut planned_link_indices: Vec<usize> = Vec::new();
+    let mut backtrack_version = target_wk_version;
+    while backtrack_version != current_wk_version {
+        if planned_link_indices.len() >= MAX_WORKSPACE_KEY_CHAIN_LINKS {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "workspace key chain resolution exceeded maximum hop limit".to_owned(),
+            ));
+        }
+        let &(parent_version, link_idx) = predecessor.get(&backtrack_version).ok_or_else(|| {
+            CryptoError::EnvelopeValidationFailed(format!(
+                "missing WKEK chain predecessor for v{backtrack_version} in workspace `{expected_workspace_id}`"
+            ))
+        })?;
+        planned_link_indices.push(link_idx);
+        backtrack_version = parent_version;
+    }
+    planned_link_indices.reverse();
+    Ok(planned_link_indices)
 }
 
 const fn cipher_suite_to_wrap_alg(suite: CipherSuite) -> KeyWrapAlgorithm {
@@ -2902,6 +2989,80 @@ mod tests {
                 Err(CryptoError::SecretPurged)
             );
         });
+    }
+
+    #[test]
+    fn resolve_workspace_key_version_bfs_avoids_dead_end_greedy_branch() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let wk1 = SecretBuffer::with_policy([0x11; KEY_LEN], policy).unwrap();
+        let wk2 = SecretBuffer::with_policy([0x22; KEY_LEN], policy).unwrap();
+        let wk3 = SecretBuffer::with_policy([0x33; KEY_LEN], policy).unwrap();
+        let wk4 = SecretBuffer::with_policy([0x44; KEY_LEN], policy).unwrap();
+        let wk5 = SecretBuffer::with_policy([0x55; KEY_LEN], policy).unwrap();
+        let ws = "ws_bfs_trap";
+
+        // Dead-end shortcut v5 -> v2 (v2 has no path to v1) alongside valid path v5 -> v4 -> v3 -> v1.
+        let links = vec![
+            WrappedWorkspaceKeyLink::wrap(&wk2, &wk5, ws, 2, 5, CipherSuite::Aes256Gcm).unwrap(),
+            WrappedWorkspaceKeyLink::wrap(&wk4, &wk5, ws, 4, 5, CipherSuite::Aes256Gcm).unwrap(),
+            WrappedWorkspaceKeyLink::wrap(&wk3, &wk4, ws, 3, 4, CipherSuite::ChaCha20Poly1305)
+                .unwrap(),
+            WrappedWorkspaceKeyLink::wrap(&wk1, &wk3, ws, 1, 3, CipherSuite::Aes256Gcm).unwrap(),
+        ];
+
+        let resolved = resolve_workspace_key_version(&wk5, 5, 1, ws, &links, policy).unwrap();
+        assert_eq!(resolved.as_slice(), wk1.as_slice());
+    }
+
+    #[test]
+    fn resolve_workspace_key_version_rejects_duplicate_links_fail_closed() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let wk1 = SecretBuffer::with_policy([0xA1; KEY_LEN], policy).unwrap();
+        let wk2 = SecretBuffer::with_policy([0xA2; KEY_LEN], policy).unwrap();
+        let valid =
+            WrappedWorkspaceKeyLink::wrap(&wk1, &wk2, "ws_dup", 1, 2, CipherSuite::Aes256Gcm)
+                .unwrap();
+        let mut tampered = valid.clone();
+        tampered.wrapped_wk_ciphertext[0] ^= 0xFF;
+
+        for (label, target, slice) in [
+            ("valid+valid", 1, vec![valid.clone(), valid.clone()]),
+            ("valid+tampered", 1, vec![valid.clone(), tampered.clone()]),
+            ("tampered+valid", 1, vec![tampered, valid.clone()]),
+            ("target==current", 2, vec![valid.clone(), valid]),
+        ] {
+            let err = resolve_workspace_key_version(&wk2, 2, target, "ws_dup", &slice, policy)
+                .expect_err(label);
+            assert!(
+                matches!(err, CryptoError::EnvelopeValidationFailed(_)),
+                "case `{label}` expected EnvelopeValidationFailed, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_file_key_envelope_debug_redacts_nonce_and_ciphertext() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let wkek = SecretBuffer::with_policy([0x5A; KEY_LEN], policy).unwrap();
+        let dek = SecretBuffer::with_policy([0xA5; KEY_LEN], policy).unwrap();
+        let env = WorkspaceWrappedDek::wrap(
+            &dek,
+            &wkek,
+            "ws_debug_redaction",
+            "res_debug_redaction",
+            CipherSuite::Aes256Gcm,
+            CipherSuite::ChaCha20Poly1305,
+            3,
+            2,
+        )
+        .unwrap();
+
+        let rendered = format!("{env:?}");
+        assert!(rendered.contains("WorkspaceFileKeyEnvelope"));
+        assert!(rendered.contains("nonce_len: 12"));
+        assert!(rendered.contains("wrapped_dek_ciphertext_len: 48"));
+        assert!(!rendered.contains("wrapped_dek_ciphertext: ["));
+        assert!(!rendered.contains("nonce: ["));
     }
 
     mod prop_wkek_hierarchy {

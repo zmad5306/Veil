@@ -593,6 +593,7 @@ async fn envelope_version_monotonicity_rollback_protection_and_atomic_rotation()
             &res,
             BlobId::new("blob_v2").unwrap(),
             2,
+            None,
             vec![v2_env],
             now,
         )
@@ -615,7 +616,15 @@ async fn envelope_version_monotonicity_rollback_protection_and_atomic_rotation()
     // Rollback attempt (rotate to v2 or v1, or store v1 envelope, or update resource to v1) rejected.
     let rollback_rot = srv
         .key_vault
-        .rotate_resource_keys(&ws, &res, BlobId::new("blob_v1").unwrap(), 2, vec![], now)
+        .rotate_resource_keys(
+            &ws,
+            &res,
+            BlobId::new("blob_v1").unwrap(),
+            2,
+            None,
+            vec![],
+            now,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -1581,6 +1590,7 @@ async fn live_http_envelope_retrieve_gated_by_hardware_isolation_posture_and_neg
 
 #[tokio::test]
 #[ignore = "requires live PostgreSQL via VEIL_TEST_DATABASE_URL"]
+#[allow(clippy::too_many_lines)]
 async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
     use veil_core::{LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, WORKSPACE_MANIFEST_RESOURCE_ID};
     use veil_server::{
@@ -1597,7 +1607,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
     // Re-running migrate() must be strictly idempotent.
     id_store.migrate().await.unwrap();
 
-    let vault = PostgresKeyVaultStore::new(pool);
+    let vault = Arc::new(PostgresKeyVaultStore::new(pool.clone()));
     let now = Utc::now();
     let suffix = Uuid::new_v4().simple().to_string();
     let user_id = UserId::new(format!("usr_pg_{suffix}")).unwrap();
@@ -1727,7 +1737,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
 
     let dup_legacy = OpaqueResourceRecord {
         workspace_id: ws_id.clone(),
-        resource_id: legacy_manifest_res,
+        resource_id: legacy_manifest_res.clone(),
         current_blob_id: BlobId::new("blob_pg_manifest_dup").unwrap(),
         current_key_version: 1,
         classification_tags: Vec::new(),
@@ -1810,6 +1820,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             &manifest_res,
             BlobId::new("blob_pg_manifest_v2").unwrap(),
             2,
+            Some(1),
             vec![manifest_env_v2],
             now,
         )
@@ -1823,6 +1834,30 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         Some(2)
     );
 
+    // Reject revoked status on new workspace_wrapped_dek writes.
+    let mut revoked_dek = make_dek(2, 2);
+    revoked_dek.status = WrappedEnvelopeStatus::Revoked;
+    revoked_dek.revoked_at = Some(now);
+    assert!(matches!(
+        vault
+            .rotate_resource_workspace_wrapped_dek(
+                &ws_id,
+                &doc_res,
+                BlobId::new("blob_pg_doc_v2_rev").unwrap(),
+                2,
+                Some(1),
+                false,
+                revoked_dek,
+                now,
+            )
+            .await,
+        Err(ServerError::BadRequest {
+            code: "INVALID_WORKSPACE_WRAPPED_DEK",
+            ..
+        })
+    ));
+
+    // Reject stale wk_version=1 (even with require_existing_team_pool=true, returns 409 not 403!).
     assert!(matches!(
         vault
             .rotate_resource_workspace_wrapped_dek(
@@ -1830,6 +1865,8 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 &doc_res,
                 BlobId::new("blob_pg_doc_v2").unwrap(),
                 2,
+                Some(1),
+                true,
                 make_dek(2, 1),
                 now,
             )
@@ -1840,12 +1877,36 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         })
     ));
 
+    // Duplicate wrapped_dek_id PK collision maps to WRAPPED_DEK_ALREADY_EXISTS (parity with InMemory).
+    let mut dup_pk_dek = make_dek(2, 2);
+    dup_pk_dek.wrapped_dek_id = persisted_dek.wrapped_dek_id;
+    assert!(matches!(
+        vault
+            .rotate_resource_workspace_wrapped_dek(
+                &ws_id,
+                &doc_res,
+                BlobId::new("blob_pg_doc_v2_dup_pk").unwrap(),
+                2,
+                Some(1),
+                false,
+                dup_pk_dek,
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "WRAPPED_DEK_ALREADY_EXISTS",
+            ..
+        })
+    ));
+
     let rotated = vault
         .rotate_resource_workspace_wrapped_dek(
             &ws_id,
             &doc_res,
             BlobId::new("blob_pg_doc_v2").unwrap(),
             2,
+            Some(1),
+            true,
             make_dek(2, 2),
             now,
         )
@@ -1874,4 +1935,355 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             .unwrap(),
         None
     );
+
+    // Even after emergency revoke_all, v2 remains a team-pool slot and rejects /share.
+    let post_revoke_share = WrappedKeyEnvelopeRecord {
+        envelope_id: Uuid::new_v4(),
+        workspace_id: ws_id.clone(),
+        resource_id: doc_res.clone(),
+        recipient_user_id: user_id.clone(),
+        recipient_device_id: device_id.clone(),
+        key_version: 2,
+        wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: pk,
+        nonce: [0x78; 12],
+        wrapped_key_ciphertext: vec![0x89; 32],
+        integrity_tag: [0x9a; 16],
+        aad_context: b"doc-post-revoke-share".to_vec(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    assert!(matches!(
+        vault
+            .store_wrapped_envelopes_batch(&ws_id, &doc_res, vec![post_revoke_share])
+            .await,
+        Err(ServerError::Conflict {
+            code: "TEAM_POOL_RESOURCE_SHARE_CONFLICT",
+            ..
+        })
+    ));
+
+    // CONCURRENCY REGRESSION #1: Split-brain manifest creation race (`res_workspace_manifest`
+    // vs `__workspace_manifest__`) across 10 synchronized Barrier(2) rounds on live PostgreSQL 16.
+    // Strictly 1 succeeds, 1 receives `409 WORKSPACE_MANIFEST_ALREADY_EXISTS`, and COUNT(*) == 1!
+    for round in 0..10u32 {
+        let race_ws = WorkspaceId::new(format!("ws_pg_manifest_race_{suffix}_{round}")).unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let spawn_manifest = |res_id: ResourceId, blob_suffix: &'static str| {
+            let v = Arc::clone(&vault);
+            let b = Arc::clone(&barrier);
+            let ws = race_ws.clone();
+            let uid = user_id.clone();
+            let did = device_id.clone();
+            tokio::spawn(async move {
+                let rec = OpaqueResourceRecord {
+                    workspace_id: ws.clone(),
+                    resource_id: res_id.clone(),
+                    current_blob_id: BlobId::new(format!("blob_m_race_{blob_suffix}")).unwrap(),
+                    current_key_version: 1,
+                    classification_tags: vec![],
+                    created_by: uid.clone(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                let env = WrappedKeyEnvelopeRecord {
+                    envelope_id: Uuid::new_v4(),
+                    workspace_id: ws,
+                    resource_id: res_id,
+                    recipient_user_id: uid,
+                    recipient_device_id: did,
+                    key_version: 1,
+                    wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+                    payload_cipher_suite: CipherSuite::Aes256Gcm,
+                    ephemeral_public_key: pk,
+                    nonce: [0x11; 12],
+                    wrapped_key_ciphertext: vec![0x22; 32],
+                    integrity_tag: [0x33; 16],
+                    aad_context: b"manifest-race".to_vec(),
+                    status: WrappedEnvelopeStatus::Active,
+                    created_at: now,
+                    revoked_at: None,
+                };
+                b.wait().await;
+                v.create_resource_with_envelopes(rec, vec![env]).await
+            })
+        };
+
+        let t1 = spawn_manifest(manifest_res.clone(), "canonical");
+        let t2 = spawn_manifest(legacy_manifest_res.clone(), "legacy");
+        let (r1, r2) = tokio::join!(t1, t2);
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "round {round}: strictly 1 manifest alias must succeed, got r1={r1:?}, r2={r2:?}"
+        );
+        let err = if let Err(e) = r1 { e } else { r2.unwrap_err() };
+        assert!(
+            matches!(
+                err,
+                ServerError::Conflict {
+                    code: "WORKSPACE_MANIFEST_ALREADY_EXISTS",
+                    ..
+                }
+            ),
+            "round {round}: losing manifest alias must get WORKSPACE_MANIFEST_ALREADY_EXISTS, got {err:?}"
+        );
+
+        let manifest_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id IN ($2, $3)",
+        )
+        .bind(race_ws.as_str())
+        .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+        .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            manifest_count, 1,
+            "round {round}: PostgreSQL must contain strictly 1 manifest row"
+        );
+    }
+
+    // CONCURRENCY REGRESSION #2: Concurrent Owner (`expected_current_key_version=Some(1) -> v2 restricted`)
+    // vs Editor (`expected_current_key_version=Some(1), require_existing_team_pool=true -> v3 workspace_wrapped_dek`)
+    // across 10 synchronized Barrier(2) rounds on live PostgreSQL 16.
+    // Strictly 1 succeeds, losing request receives 409 KEY_VERSION_CONFLICT or 403 ROLE_INSUFFICIENT,
+    // and Editor NEVER overwrites a restricted document!
+    for round in 0..10u32 {
+        let race_doc = ResourceId::new(format!("res_cas_race_{suffix}_{round}")).unwrap();
+        let initial_doc = OpaqueResourceRecord {
+            workspace_id: ws_id.clone(),
+            resource_id: race_doc.clone(),
+            current_blob_id: BlobId::new(format!("blob_cas_v1_{round}")).unwrap(),
+            current_key_version: 1,
+            classification_tags: vec![],
+            created_by: user_id.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        let initial_wwd = WorkspaceWrappedDekRecord {
+            wrapped_dek_id: Uuid::new_v4(),
+            workspace_id: ws_id.clone(),
+            resource_id: race_doc.clone(),
+            key_version: 1,
+            wk_version: 2,
+            wrap_algorithm: CipherSuite::Aes256Gcm,
+            payload_cipher_suite: CipherSuite::Aes256Gcm,
+            nonce: [0x21; 12],
+            wrapped_dek_ciphertext: vec![0x22; 32],
+            integrity_tag: [0x23; 16],
+            aad_context: b"cas-v1".to_vec(),
+            status: WrappedEnvelopeStatus::Active,
+            created_at: now,
+            revoked_at: None,
+        };
+        vault
+            .create_resource_with_workspace_wrapped_dek(initial_doc, initial_wwd)
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let owner_task = {
+            let v = Arc::clone(&vault);
+            let b = Arc::clone(&barrier);
+            let ws = ws_id.clone();
+            let res = race_doc.clone();
+            let uid = user_id.clone();
+            let did = device_id.clone();
+            tokio::spawn(async move {
+                let restricted_env = WrappedKeyEnvelopeRecord {
+                    envelope_id: Uuid::new_v4(),
+                    workspace_id: ws.clone(),
+                    resource_id: res.clone(),
+                    recipient_user_id: uid,
+                    recipient_device_id: did,
+                    key_version: 2,
+                    wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+                    payload_cipher_suite: CipherSuite::Aes256Gcm,
+                    ephemeral_public_key: pk,
+                    nonce: [0x31; 12],
+                    wrapped_key_ciphertext: vec![0x32; 32],
+                    integrity_tag: [0x33; 16],
+                    aad_context: b"owner-restrict-v2".to_vec(),
+                    status: WrappedEnvelopeStatus::Active,
+                    created_at: now,
+                    revoked_at: None,
+                };
+                b.wait().await;
+                v.rotate_resource_keys(
+                    &ws,
+                    &res,
+                    BlobId::new(format!("blob_cas_v2_owner_{round}")).unwrap(),
+                    2,
+                    Some(1),
+                    vec![restricted_env],
+                    now,
+                )
+                .await
+            })
+        };
+
+        let editor_task = {
+            let v = Arc::clone(&vault);
+            let b = Arc::clone(&barrier);
+            let ws = ws_id.clone();
+            let res = race_doc.clone();
+            tokio::spawn(async move {
+                let editor_wwd = WorkspaceWrappedDekRecord {
+                    wrapped_dek_id: Uuid::new_v4(),
+                    workspace_id: ws.clone(),
+                    resource_id: res.clone(),
+                    key_version: 3,
+                    wk_version: 2,
+                    wrap_algorithm: CipherSuite::Aes256Gcm,
+                    payload_cipher_suite: CipherSuite::Aes256Gcm,
+                    nonce: [0x41; 12],
+                    wrapped_dek_ciphertext: vec![0x42; 32],
+                    integrity_tag: [0x43; 16],
+                    aad_context: b"editor-lazy-v3".to_vec(),
+                    status: WrappedEnvelopeStatus::Active,
+                    created_at: now,
+                    revoked_at: None,
+                };
+                b.wait().await;
+                v.rotate_resource_workspace_wrapped_dek(
+                    &ws,
+                    &res,
+                    BlobId::new(format!("blob_cas_v3_editor_{round}")).unwrap(),
+                    3,
+                    Some(1),
+                    true,
+                    editor_wwd,
+                    now,
+                )
+                .await
+            })
+        };
+
+        let (owner_res, editor_res) = tokio::join!(owner_task, editor_task);
+        let (owner_res, editor_res) = (owner_res.unwrap(), editor_res.unwrap());
+        let ok_count = usize::from(owner_res.is_ok()) + usize::from(editor_res.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "round {round}: strictly 1 concurrent rotation must succeed, got owner={owner_res:?}, editor={editor_res:?}"
+        );
+
+        let final_doc = vault
+            .find_opaque_resource(&ws_id, &race_doc)
+            .await
+            .unwrap()
+            .unwrap();
+        if owner_res.is_ok() {
+            assert_eq!(final_doc.current_key_version, 2);
+            assert!(matches!(
+                editor_res,
+                Err(ServerError::PolicyDenied {
+                    code: "ROLE_INSUFFICIENT",
+                    ..
+                } | ServerError::Conflict {
+                    code: "KEY_VERSION_CONFLICT",
+                    ..
+                })
+            ));
+            assert_eq!(
+                vault
+                    .find_active_workspace_wrapped_dek(&ws_id, &race_doc, None)
+                    .await
+                    .unwrap(),
+                None,
+                "round {round}: Editor MUST NEVER overwrite Owner's restricted doc"
+            );
+            assert_eq!(
+                vault
+                    .list_wrapped_envelopes(&ws_id, &race_doc, None, true)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        } else {
+            assert_eq!(final_doc.current_key_version, 3);
+            assert!(matches!(
+                owner_res,
+                Err(ServerError::Conflict {
+                    code: "KEY_VERSION_CONFLICT",
+                    ..
+                })
+            ));
+            // Now restrict the doc as Owner (v3 -> v4) and confirm Editor WITHOUT expected_current_key_version
+            // is STILL blocked by `require_existing_team_pool = true` with 403 ROLE_INSUFFICIENT!
+            let restrict_v4_env = WrappedKeyEnvelopeRecord {
+                envelope_id: Uuid::new_v4(),
+                workspace_id: ws_id.clone(),
+                resource_id: race_doc.clone(),
+                recipient_user_id: user_id.clone(),
+                recipient_device_id: device_id.clone(),
+                key_version: 4,
+                wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+                payload_cipher_suite: CipherSuite::Aes256Gcm,
+                ephemeral_public_key: pk,
+                nonce: [0x51; 12],
+                wrapped_key_ciphertext: vec![0x52; 32],
+                integrity_tag: [0x53; 16],
+                aad_context: b"owner-restrict-v4".to_vec(),
+                status: WrappedEnvelopeStatus::Active,
+                created_at: now,
+                revoked_at: None,
+            };
+            vault
+                .rotate_resource_keys(
+                    &ws_id,
+                    &race_doc,
+                    BlobId::new(format!("blob_cas_v4_owner_{round}")).unwrap(),
+                    4,
+                    Some(3),
+                    vec![restrict_v4_env],
+                    now,
+                )
+                .await
+                .unwrap();
+
+            let editor_no_cas = WorkspaceWrappedDekRecord {
+                wrapped_dek_id: Uuid::new_v4(),
+                workspace_id: ws_id.clone(),
+                resource_id: race_doc.clone(),
+                key_version: 5,
+                wk_version: 2,
+                wrap_algorithm: CipherSuite::Aes256Gcm,
+                payload_cipher_suite: CipherSuite::Aes256Gcm,
+                nonce: [0x61; 12],
+                wrapped_dek_ciphertext: vec![0x62; 32],
+                integrity_tag: [0x63; 16],
+                aad_context: b"editor-blocked-v5".to_vec(),
+                status: WrappedEnvelopeStatus::Active,
+                created_at: now,
+                revoked_at: None,
+            };
+            assert!(matches!(
+                vault
+                    .rotate_resource_workspace_wrapped_dek(
+                        &ws_id,
+                        &race_doc,
+                        BlobId::new(format!("blob_cas_v5_editor_{round}")).unwrap(),
+                        5,
+                        None,
+                        true,
+                        editor_no_cas,
+                        now,
+                    )
+                    .await,
+                Err(ServerError::PolicyDenied {
+                    code: "ROLE_INSUFFICIENT",
+                    ..
+                })
+            ));
+        }
+    }
 }

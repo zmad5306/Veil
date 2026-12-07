@@ -175,6 +175,7 @@ impl KeyVaultStore for SpyKeyVaultStore {
         resource_id: &ResourceId,
         new_blob_id: BlobId,
         new_key_version: u32,
+        expected_current_key_version: Option<u32>,
         new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
@@ -184,6 +185,7 @@ impl KeyVaultStore for SpyKeyVaultStore {
                 resource_id,
                 new_blob_id,
                 new_key_version,
+                expected_current_key_version,
                 new_envelopes,
                 now,
             )
@@ -290,6 +292,8 @@ impl KeyVaultStore for SpyKeyVaultStore {
         resource_id: &ResourceId,
         new_blob_id: BlobId,
         new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        require_existing_team_pool: bool,
         new_wrapped_dek: WorkspaceWrappedDekRecord,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
@@ -299,6 +303,8 @@ impl KeyVaultStore for SpyKeyVaultStore {
                 resource_id,
                 new_blob_id,
                 new_key_version,
+                expected_current_key_version,
+                require_existing_team_pool,
                 new_wrapped_dek,
                 now,
             )
@@ -3698,4 +3704,470 @@ async fn workspace_owner_and_admin_role_management_enforces_privilege_and_last_o
         .await
         .unwrap();
     assert_eq!(admin_revoke_viewer.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn team_pool_rotation_policy_before_vault_stale_wk_409_and_manifest_membership_guards() {
+    let srv = KeyDistTestServer::spawn(false).await;
+    let admin = srv
+        .provision_actor("sec_reg_admin", "StrongAdmin!2026", true)
+        .await;
+    let owner = srv
+        .provision_actor("sec_reg_owner", "StrongOwner!2026", false)
+        .await;
+    let editor = srv
+        .provision_actor("sec_reg_editor", "StrongEditor!2026", false)
+        .await;
+    let viewer = srv
+        .provision_actor("sec_reg_viewer", "StrongViewer!2026", false)
+        .await;
+    let guest = srv
+        .provision_actor("sec_reg_guest", "StrongGuest!2026", false)
+        .await;
+
+    let owner_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let editor_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let viewer_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let guest_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    srv.enroll_device(&owner, "dev_sec_owner", &owner_kp).await;
+    srv.enroll_device(&editor, "dev_sec_editor", &editor_kp)
+        .await;
+    srv.enroll_device(&viewer, "dev_sec_viewer", &viewer_kp)
+        .await;
+    srv.enroll_device(&guest, "dev_sec_guest", &guest_kp).await;
+
+    let ws_id = "ws_m5_sec_regression";
+    srv.assign_role(&admin, ws_id, &owner.user_id, "owner")
+        .await;
+    srv.assign_role(&admin, ws_id, &editor.user_id, "editor")
+        .await;
+    srv.assign_role(&admin, ws_id, &viewer.user_id, "viewer")
+        .await;
+    // Assign `guest` ONLY a single-resource role (NO workspace-level role!).
+    let assign_guest = srv
+        .client
+        .post(srv.url(&format!("/v1/policies/{ws_id}/roles")))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "user_id": guest.user_id,
+            "role": "viewer",
+            "resource_id": "res_restricted_doc",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(assign_guest.status(), StatusCode::CREATED);
+
+    let wkek_v1 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+    let wkek_v2 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+    let wkek_v3 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+    let dek_v1 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+    let dek_v2 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+
+    // 1. Viewer attempting to initialize `res_workspace_manifest` is denied with 403.
+    let viewer_init_manifest = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"
+        )))
+        .bearer_auth(&viewer.access_token)
+        .header(STEP_UP_HEADER, &viewer.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_hijack_m_v1",
+            "key_version": 1,
+            "device_id": "dev_sec_viewer",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &viewer.user_id, "dev_sec_viewer", viewer_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                ).0
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_init_manifest.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        viewer_init_manifest.json::<Value>().await.unwrap()["error"]["code"],
+        "ROLE_INSUFFICIENT"
+    );
+
+    // 2a. Manifest CREATE rejects a user holding ONLY a resource-scoped role (409 RECIPIENT_NOT_IN_WORKSPACE).
+    let create_manifest_with_guest = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_m_v1",
+            "key_version": 1,
+            "device_id": "dev_sec_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &owner.user_id, "dev_sec_owner", owner_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                ).0,
+                build_real_wrapped_envelope_json(
+                    &guest.user_id, "dev_sec_guest", guest_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_manifest_with_guest.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        create_manifest_with_guest.json::<Value>().await.unwrap()["error"]["code"],
+        "RECIPIENT_NOT_IN_WORKSPACE"
+    );
+
+    // Owner creates manifest v1 cleanly for workspace-level members (owner + editor).
+    let create_manifest_ok = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_m_v1",
+            "key_version": 1,
+            "device_id": "dev_sec_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &owner.user_id, "dev_sec_owner", owner_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                ).0,
+                build_real_wrapped_envelope_json(
+                    &editor.user_id, "dev_sec_editor", editor_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_manifest_ok.status(), StatusCode::CREATED);
+
+    // 1b. Editor is denied manifest SHARE (403 ROLE_INSUFFICIENT) and manifest ROTATE (403 ROLE_INSUFFICIENT).
+    let editor_share_manifest = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/share"
+        )))
+        .bearer_auth(&editor.access_token)
+        .header(STEP_UP_HEADER, &editor.step_up_token)
+        .json(&json!({
+            "device_id": "dev_sec_editor",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &viewer.user_id, "dev_sec_viewer", viewer_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(editor_share_manifest.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        editor_share_manifest.json::<Value>().await.unwrap()["error"]["code"],
+        "ROLE_INSUFFICIENT"
+    );
+
+    let editor_rotate_manifest = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&editor.access_token)
+        .header(STEP_UP_HEADER, &editor.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": WORKSPACE_MANIFEST_RESOURCE_ID,
+            "new_blob_id": "blob_m_v2_editor",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_sec_editor",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &editor.user_id, "dev_sec_editor", editor_kp.public_key(), &wkek_v2, 2, b"wkek-v2"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(editor_rotate_manifest.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        editor_rotate_manifest.json::<Value>().await.unwrap()["error"]["code"],
+        "ROLE_INSUFFICIENT"
+    );
+
+    // 2b. Manifest SHARE rejects the resource-only guest (409 RECIPIENT_NOT_IN_WORKSPACE).
+    let share_manifest_with_guest = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/share"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "device_id": "dev_sec_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &guest.user_id, "dev_sec_guest", guest_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_manifest_with_guest.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        share_manifest_with_guest.json::<Value>().await.unwrap()["error"]["code"],
+        "RECIPIENT_NOT_IN_WORKSPACE"
+    );
+
+    // 2c. Manifest ROTATE rejects the resource-only guest (409 RECIPIENT_NOT_IN_WORKSPACE).
+    let rotate_manifest_with_guest = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": WORKSPACE_MANIFEST_RESOURCE_ID,
+            "new_blob_id": "blob_m_v2",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_sec_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &owner.user_id, "dev_sec_owner", owner_kp.public_key(), &wkek_v2, 2, b"wkek-v2"
+                ).0,
+                build_real_wrapped_envelope_json(
+                    &guest.user_id, "dev_sec_guest", guest_kp.public_key(), &wkek_v2, 2, b"wkek-v2"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotate_manifest_with_guest.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        rotate_manifest_with_guest.json::<Value>().await.unwrap()["error"]["code"],
+        "RECIPIENT_NOT_IN_WORKSPACE"
+    );
+
+    // Create team-pool doc at v1 (wk_version = 1) and restricted doc at v1 (per-device envelope).
+    let create_team_doc = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/res_team_doc/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_team_v1",
+            "key_version": 1,
+            "device_id": "dev_sec_owner",
+            "workspace_wrapped_dek": build_real_workspace_wrapped_dek_json(
+                ws_id, "res_team_doc", &wkek_v1, &dek_v1, 1, 1,
+                CipherSuite::Aes256Gcm, CipherSuite::Aes256Gcm,
+            ),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_team_doc.status(), StatusCode::CREATED);
+
+    let create_restricted_doc = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/res_restricted_doc/envelopes"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_rest_v1",
+            "key_version": 1,
+            "device_id": "dev_sec_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &owner.user_id, "dev_sec_owner", owner_kp.public_key(), &dek_v1, 1, b"rest-v1"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_restricted_doc.status(), StatusCode::CREATED);
+
+    // Rotate manifest WKEK v1 -> v2 cleanly for workspace-level members.
+    let rotate_manifest_ok = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": WORKSPACE_MANIFEST_RESOURCE_ID,
+            "new_blob_id": "blob_m_v2",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_sec_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &owner.user_id, "dev_sec_owner", owner_kp.public_key(), &wkek_v2, 2, b"wkek-v2"
+                ).0,
+                build_real_wrapped_envelope_json(
+                    &editor.user_id, "dev_sec_editor", editor_kp.public_key(), &wkek_v2, 2, b"wkek-v2"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotate_manifest_ok.status(), StatusCode::OK);
+
+    // 3. Viewer calling POST /v1/keys/rotate with workspace_wrapped_dek -> 403 ROLE_INSUFFICIENT
+    // with STRICTLY ZERO workspace_wrapped_dek vault reads (Policy-Before-Vault)!
+    srv.key_vault.reset_list_envelopes_count();
+    let viewer_rot = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&viewer.access_token)
+        .header(STEP_UP_HEADER, &viewer.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": "res_team_doc",
+            "new_blob_id": "blob_team_v2",
+            "new_key_version": 2,
+            "device_id": "dev_sec_viewer",
+            "workspace_wrapped_dek": build_real_workspace_wrapped_dek_json(
+                ws_id, "res_team_doc", &wkek_v2, &dek_v2, 2, 2,
+                CipherSuite::Aes256Gcm, CipherSuite::Aes256Gcm,
+            ),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_rot.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        viewer_rot.json::<Value>().await.unwrap()["error"]["code"],
+        "ROLE_INSUFFICIENT"
+    );
+    assert_eq!(
+        srv.key_vault.workspace_wrapped_dek_reads_count(),
+        0,
+        "Viewer rotate denial MUST perform 0 workspace_wrapped_dek vault reads"
+    );
+
+    // 4. Editor rotating an existing team-pool doc with STALE wk_version=1 (while active is 2)
+    // MUST return 409 STALE_WORKSPACE_KEY_VERSION (never 403)!
+    let editor_stale_wk = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&editor.access_token)
+        .header(STEP_UP_HEADER, &editor.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": "res_team_doc",
+            "new_blob_id": "blob_team_v2_stale",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_sec_editor",
+            "workspace_wrapped_dek": build_real_workspace_wrapped_dek_json(
+                ws_id, "res_team_doc", &wkek_v1, &dek_v2, 1, 2,
+                CipherSuite::Aes256Gcm, CipherSuite::Aes256Gcm,
+            ),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(editor_stale_wk.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        editor_stale_wk.json::<Value>().await.unwrap()["error"]["code"],
+        "STALE_WORKSPACE_KEY_VERSION"
+    );
+
+    // 5. Editor rotating a RESTRICTED doc with workspace_wrapped_dek (even with fresh wk_version=2)
+    // MUST fail closed with 403 ROLE_INSUFFICIENT and leave restricted doc untouched at v1!
+    let editor_restricted_rot = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&editor.access_token)
+        .header(STEP_UP_HEADER, &editor.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": "res_restricted_doc",
+            "new_blob_id": "blob_rest_hijack",
+            "new_key_version": 2,
+            "device_id": "dev_sec_editor",
+            "workspace_wrapped_dek": build_real_workspace_wrapped_dek_json(
+                ws_id, "res_restricted_doc", &wkek_v2, &dek_v2, 2, 2,
+                CipherSuite::Aes256Gcm, CipherSuite::Aes256Gcm,
+            ),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(editor_restricted_rot.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        editor_restricted_rot.json::<Value>().await.unwrap()["error"]["code"],
+        "ROLE_INSUFFICIENT"
+    );
+
+    // Verify restricted doc is still at v1 with no workspace_wrapped_dek.
+    let check_restricted = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_restricted_doc?workspace_id={ws_id}&device_id=dev_sec_owner"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check_restricted.status(), StatusCode::OK);
+    let check_body: Value = check_restricted.json().await.unwrap();
+    assert_eq!(check_body["current_key_version"], 1);
+    assert!(check_body["workspace_wrapped_dek"].is_null());
+    assert_eq!(check_body["envelopes"].as_array().unwrap().len(), 1);
+
+    // 6. Emergency-revoked team-pool doc still rejects /share on the revoked v1 slot.
+    let revoke_team_doc = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/res_team_doc/revoke"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({ "revoke_all": true, "device_id": "dev_sec_owner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_team_doc.status(), StatusCode::OK);
+
+    let share_after_revoke = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/res_team_doc/share"
+        )))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "device_id": "dev_sec_owner",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &owner.user_id, "dev_sec_owner", owner_kp.public_key(), &wkek_v3, 1, b"bad-share"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_after_revoke.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        share_after_revoke.json::<Value>().await.unwrap()["error"]["code"],
+        "TEAM_POOL_RESOURCE_SHARE_CONFLICT"
+    );
 }
