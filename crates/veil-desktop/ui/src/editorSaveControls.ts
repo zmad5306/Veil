@@ -79,6 +79,8 @@ export interface EditorSaveDocumentResponseDto {
   manifest_revision?: number;
   closed_after_save: boolean;
   purged_targets: number;
+  key_wrapping_mode?: string;
+  wk_version?: number;
 }
 
 export interface EditorIoCloseRequest {

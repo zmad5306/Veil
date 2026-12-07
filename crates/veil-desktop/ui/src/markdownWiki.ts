@@ -81,6 +81,7 @@ export interface CreateWikiPageRequest {
   device_id?: string;
   expected_session_id?: string;
   cipher_suite?: string;
+  restricted?: boolean;
   additional_recipient_users?: string[];
 }
 
@@ -93,6 +94,7 @@ export interface CreateWikiSubpageRequest {
   device_id?: string;
   expected_session_id?: string;
   cipher_suite?: string;
+  restricted?: boolean;
   additional_recipient_users?: string[];
 }
 
@@ -106,6 +108,8 @@ export interface CreateWikiPageResponseDto {
   promoted_to?: string;
   promoted_resource_id?: string;
   closed_stale_sessions: number;
+  key_wrapping_mode?: string;
+  wk_version?: number;
 }
 
 export interface ParseActiveWikiDocumentRequest {

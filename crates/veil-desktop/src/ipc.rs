@@ -208,6 +208,12 @@ pub struct OpenDocumentSessionDto {
     pub opened_at: DateTime<Utc>,
     /// Expiration timestamp of the verified Ed25519 capability claim.
     pub claim_expires_at: DateTime<Utc>,
+    /// Non-secret key-wrapping mode (`"workspace_wrapped"` or `"restricted_device_envelopes"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_wrapping_mode: Option<String>,
+    /// Workspace key (`WKEK`) version under which the document DEK is wrapped (team-pool docs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wk_version: Option<u32>,
 }
 
 /// Non-secret session lifecycle snapshot returned by `session_state`, `login`, and `verify_totp`.

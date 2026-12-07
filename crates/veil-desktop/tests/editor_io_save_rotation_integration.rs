@@ -431,6 +431,47 @@ impl EditorIoHarness {
         )
     }
 
+    async fn upload_restricted_document(
+        &self,
+        config_dir: &Path,
+        workspace_id: &str,
+        passphrase: &str,
+        totp_secret: &str,
+        filename: &str,
+        virtual_path: &str,
+        payload: &[u8],
+    ) -> (String, String) {
+        let staging_dir = tempfile::tempdir().unwrap();
+        let local_file = staging_dir.path().join(filename);
+        fs::write(&local_file, payload).unwrap();
+
+        self.advance_totp_window();
+        let totp_code = self.generate_totp_code(totp_secret);
+        let mut up_in = ScriptedSecretInput::from_stdin_lines([passphrase.to_owned(), totp_code]);
+        let up = self
+            .run_cli(
+                config_dir,
+                &[
+                    "encrypt",
+                    "--workspace-id",
+                    workspace_id,
+                    "--input",
+                    local_file.to_str().unwrap(),
+                    "--virtual-path",
+                    virtual_path,
+                    "--restricted",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut up_in,
+            )
+            .await;
+        (
+            up["resource_id"].as_str().unwrap().to_owned(),
+            up["opaque_blob_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
     fn desktop_state(&self, config_dir: &Path) -> Arc<DesktopAppState> {
         self.desktop_state_with_server_url(config_dir, &self.server_url)
     }
@@ -1495,8 +1536,13 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
     assert_eq!(rotated.key_version, 2);
     assert_eq!(rotated.previous_opaque_blob_id, initial_blob_id);
     assert_ne!(rotated.opaque_blob_id, initial_blob_id);
-    assert!(rotated.revoked_previous_envelopes >= 1);
-    assert!(rotated.stored_new_envelopes >= 1);
+    assert_eq!(
+        rotated.key_wrapping_mode.as_deref(),
+        Some("workspace_wrapped")
+    );
+    assert_eq!(rotated.wk_version, Some(1));
+    assert_eq!(rotated.revoked_previous_envelopes, 0);
+    assert_eq!(rotated.stored_new_envelopes, 0);
     assert!(rotated.manifest_revision.is_some());
 
     // Old blob must be deleted; new rotated blob must exist and manifest must point to it.
@@ -1947,7 +1993,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
         )
         .await;
 
-    // Share DocA with ViewOnly Bob
+    // Onboard ViewOnly Bob with O(1) WKEK wrap
     harness.advance_totp_window();
     let share_code = harness.generate_totp_code(&alice_totp);
     let mut share_in = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), share_code]);
@@ -1955,12 +2001,11 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
         .run_cli(
             &alice_cfg,
             &[
-                "share",
+                "workspace",
+                "add-member",
                 "--workspace-id",
                 &ws_id,
-                "--resource-id",
-                &txt_a_res,
-                "--recipient-user",
+                "--user-id",
                 &bob_id,
                 "--passphrase-stdin",
                 "--totp-stdin",
@@ -2468,9 +2513,9 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
         )
         .await;
 
-    // Owner Alice uploads document (notice Owner is NOT added to shares:<res_id> by CLI encrypt)
+    // Owner Alice uploads restricted document (notice Owner is NOT added to shares:<res_id> by CLI encrypt)
     let (res_id, _) = harness
-        .upload_encrypted_document(
+        .upload_restricted_document(
             &alice_cfg,
             &ws_id,
             alice_pass,
@@ -3755,9 +3800,9 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
         )
         .await;
 
-    // 1. Owner Alice creates Secret.txt and shares manifest + Secret.txt with Bob & Charlie.
+    // 1. Owner Alice creates restricted Secret.txt and shares manifest + Secret.txt with Bob & Charlie.
     let (res_id, _) = harness
-        .upload_encrypted_document(
+        .upload_restricted_document(
             &alice_cfg,
             &ws_id,
             alice_pass,
@@ -4240,7 +4285,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
         .await;
 
     let (res_id, initial_blob_id) = harness
-        .upload_encrypted_document(
+        .upload_restricted_document(
             &alice_cfg,
             &ws_id,
             alice_pass,

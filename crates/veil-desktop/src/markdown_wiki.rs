@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
-    WORKSPACE_MANIFEST_AAD_CONTEXT, find_active_device_envelope, manifest_resource_attr_key,
-    unwrap_file_dek_from_server, wrap_algorithm_for_cipher, wrap_file_dek_for_server,
+    WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key, unwrap_document_dek_dual_mode,
+    wrap_algorithm_for_cipher, wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
 };
 use veil_cli::{CapabilityAccessMode, SecretText, ephemeral_retrieve_verified};
 use veil_core::{ResourceId, WorkspaceId};
@@ -3322,7 +3322,10 @@ pub struct CreateWikiPageRequest {
     /// Optional cipher suite override (`"aes-256-gcm"` or `"chacha20-poly1305"`).
     #[serde(default)]
     pub cipher_suite: Option<String>,
-    /// Optional explicit collaborator user IDs to wrap initial envelopes for.
+    /// Opt out of team-pool `WKEK -> DEK` wrapping and use direct per-device X25519 envelopes.
+    #[serde(default)]
+    pub restricted: bool,
+    /// Optional explicit collaborator user IDs to wrap initial envelopes for (implies restricted mode).
     #[serde(default)]
     pub additional_recipient_users: Vec<String>,
 }
@@ -3337,6 +3340,7 @@ impl fmt::Debug for CreateWikiPageRequest {
             .field("device_id", &self.device_id)
             .field("expected_session_id", &self.expected_session_id)
             .field("cipher_suite", &self.cipher_suite)
+            .field("restricted", &self.restricted)
             .field(
                 "additional_recipient_users_count",
                 &self.additional_recipient_users.len(),
@@ -3351,8 +3355,8 @@ impl fmt::Debug for CreateWikiPageRequest {
 /// 1. Creating a subpage directly inside a folder (`"/"`, `"/Docs"`) or existing folder landing
 ///    page (`"/Docs/Readme.md"`, `"/Docs/README.md"`, `"/Docs/index.md"`).
 /// 2. Atomically promoting a leaf page (`"/Docs/Guide.md"`) into `"/Docs/Guide/Readme.md"`
-///    (preserving its `resource_id`, `opaque_blob_id`, `DEK`, `key_version`, and collaborator
-///    envelopes while updating encrypted `DocumentMetadata` in-place via `IfMatch`) and creating
+///    (preserving its `resource_id`, `opaque_blob_id`, `DEK`, `key_version`, and wrapping mode
+///    while updating encrypted `DocumentMetadata` in-place via `IfMatch`) and creating
 ///    `"/Docs/Guide/<Subpage>.md"` in ONE atomic `WorkspaceManifest` revision.
 #[derive(Deserialize)]
 pub struct CreateWikiSubpageRequest {
@@ -3376,7 +3380,10 @@ pub struct CreateWikiSubpageRequest {
     /// Optional cipher suite override.
     #[serde(default)]
     pub cipher_suite: Option<String>,
-    /// Optional explicit collaborator user IDs to wrap initial envelopes for.
+    /// Opt out of team-pool `WKEK -> DEK` wrapping and use direct per-device X25519 envelopes.
+    #[serde(default)]
+    pub restricted: bool,
+    /// Optional explicit collaborator user IDs to wrap initial envelopes for (implies restricted mode).
     #[serde(default)]
     pub additional_recipient_users: Vec<String>,
 }
@@ -3392,6 +3399,7 @@ impl fmt::Debug for CreateWikiSubpageRequest {
             .field("device_id", &self.device_id)
             .field("expected_session_id", &self.expected_session_id)
             .field("cipher_suite", &self.cipher_suite)
+            .field("restricted", &self.restricted)
             .field(
                 "additional_recipient_users_count",
                 &self.additional_recipient_users.len(),
@@ -3416,6 +3424,10 @@ pub struct CreateWikiPageResponseDto {
     pub promoted_resource_id: Option<String>,
     #[serde(default)]
     pub closed_stale_sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_wrapping_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wk_version: Option<u32>,
 }
 
 /// Request payload for `wiki_parse_active_document`.
@@ -3570,26 +3582,32 @@ pub async fn wiki_create_page_inner(
     })?;
     snapshot_handle.purge_now();
 
-    // 5. Collect recipient device public keys (caller devices + explicit collaborators; 403 fails closed!).
-    let empty_tracked = BTreeSet::new();
-    let (recipients, surviving_collaborators) = collect_target_device_pubkeys_with_guard(
-        state,
-        &session_handle,
-        &core_ws_id,
-        None,
-        &device_id,
-        &request.additional_recipient_users,
-        &empty_tracked,
-        || {
-            state.verify_workspace_mutation_continuity(
-                active_session_id,
-                initial_switch_epoch,
-                initial_display_purge_epoch,
-                initial_display_guard.as_ref(),
-            )
-        },
-    )
-    .await?;
+    // 5. Default to O(1) team-pool `WKEK -> DEK` wrapping (zero collaborator fan-out!).
+    //    Use per-device X25519 envelopes ONLY when `restricted: true` or explicit collaborators are requested.
+    let use_restricted = request.restricted || !request.additional_recipient_users.is_empty();
+    let (recipients, surviving_collaborators) = if use_restricted {
+        let empty_tracked = BTreeSet::new();
+        collect_target_device_pubkeys_with_guard(
+            state,
+            &session_handle,
+            &core_ws_id,
+            None,
+            &device_id,
+            &request.additional_recipient_users,
+            &empty_tracked,
+            || {
+                state.verify_workspace_mutation_continuity(
+                    active_session_id,
+                    initial_switch_epoch,
+                    initial_display_purge_epoch,
+                    initial_display_guard.as_ref(),
+                )
+            },
+        )
+        .await?
+    } else {
+        (Vec::new(), BTreeSet::new())
+    };
 
     // 6. Generate fresh 256-bit DEK + random opaque blob name + seal strictly in memory.
     let resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;
@@ -3640,27 +3658,57 @@ pub async fn wiki_create_page_inner(
     meta_handle.purge_now();
     dek_key_handle.purge_now();
 
-    let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
-    let mut wrapped_envelopes = Vec::with_capacity(recipients.len());
-    for (uid, dev_id, pk) in &recipients {
-        let env = dek_buf_handle.with_lock(|dek| {
-            wrap_file_dek_for_server(
-                dek,
-                core_ws_id.as_str(),
-                resource_id.as_str(),
-                uid,
-                dev_id,
-                cipher_suite,
-                1,
-                wrap_alg,
-                pk,
+    let (wrapped_envelopes, workspace_wrapped_dek, key_wrapping_mode, wrapped_wk_version) =
+        if use_restricted {
+            let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
+            let mut envelopes = Vec::with_capacity(recipients.len());
+            for (uid, dev_id, pk) in &recipients {
+                let env = dek_buf_handle.with_lock(|dek| {
+                    wrap_file_dek_for_server(
+                        dek,
+                        core_ws_id.as_str(),
+                        resource_id.as_str(),
+                        uid,
+                        dev_id,
+                        cipher_suite,
+                        1,
+                        wrap_alg,
+                        pk,
+                    )
+                })?;
+                envelopes.push(env);
+            }
+            (
+                envelopes,
+                None,
+                "restricted_device_envelopes".to_owned(),
+                None,
             )
-        })?;
-        wrapped_envelopes.push(env);
-    }
+        } else {
+            let wwd = dek_buf_handle.with_lock(|dek| {
+                mctx.wkek_buf_handle.with_lock(|wkek| {
+                    wrap_dek_with_workspace_key_for_server(
+                        dek,
+                        wkek,
+                        core_ws_id.as_str(),
+                        resource_id.as_str(),
+                        mctx.manifest_cipher,
+                        cipher_suite,
+                        mctx.wk_version,
+                        1,
+                    )
+                })
+            })?;
+            (
+                Vec::new(),
+                Some(wwd),
+                "workspace_wrapped".to_owned(),
+                Some(mctx.wk_version),
+            )
+        };
     dek_buf_handle.purge_now();
 
-    // 7. Commit opaque blob (`IfNotExists`) -> register server envelopes -> update manifest (`IfMatch` retry).
+    // 7. Commit opaque blob (`IfNotExists`) -> register server wrapped DEK -> update manifest (`IfMatch` retry).
     state.verify_workspace_mutation_continuity(
         active_session_id,
         initial_switch_epoch,
@@ -3693,20 +3741,37 @@ pub async fn wiki_create_page_inner(
 
     let create_env_res = {
         let session_snapshot = session_handle.with_lock(|s| s.clone());
-        let res = state
-            .api_client()
-            .create_resource_envelopes(
-                &session_snapshot.access_token,
-                session_snapshot.step_up_token.as_ref(),
-                &core_ws_id,
-                &resource_id,
-                blob_name.as_str(),
-                1,
-                &[],
-                &device_id,
-                &wrapped_envelopes,
-            )
-            .await;
+        let res = if let Some(ref wwd) = workspace_wrapped_dek {
+            state
+                .api_client()
+                .create_workspace_wrapped_resource(
+                    &session_snapshot.access_token,
+                    session_snapshot.step_up_token.as_ref(),
+                    &core_ws_id,
+                    &resource_id,
+                    blob_name.as_str(),
+                    1,
+                    &[],
+                    &device_id,
+                    wwd,
+                )
+                .await
+        } else {
+            state
+                .api_client()
+                .create_resource_envelopes(
+                    &session_snapshot.access_token,
+                    session_snapshot.step_up_token.as_ref(),
+                    &core_ws_id,
+                    &resource_id,
+                    blob_name.as_str(),
+                    1,
+                    &[],
+                    &device_id,
+                    &wrapped_envelopes,
+                )
+                .await
+        };
         drop(session_snapshot);
         res
     };
@@ -3741,7 +3806,7 @@ pub async fn wiki_create_page_inner(
                 manifest_resource_attr_key(&virtual_path),
                 resource_id.as_str().to_owned(),
             );
-            if !surviving_collaborators.is_empty() {
+            if use_restricted && !surviving_collaborators.is_empty() {
                 set_manifest_shares(manifest, resource_id.as_str(), &surviving_collaborators);
             }
             Ok(())
@@ -3762,13 +3827,15 @@ pub async fn wiki_create_page_inner(
             return Err(err);
         }
     };
-    mctx.wkek_handle.purge_now();
+    mctx.purge_now();
 
     tracing::info!(
         workspace_id = %core_ws_id.as_str(),
         resource_id = %resource_id.as_str(),
         opaque_blob_id = %blob_name.as_str(),
         manifest_revision = manifest_revision,
+        key_wrapping_mode = %key_wrapping_mode,
+        wk_version = ?wrapped_wk_version,
         "created encrypted Collectives wiki page"
     );
 
@@ -3782,6 +3849,8 @@ pub async fn wiki_create_page_inner(
         promoted_to: None,
         promoted_resource_id: None,
         closed_stale_sessions: 0,
+        key_wrapping_mode: Some(key_wrapping_mode),
+        wk_version: wrapped_wk_version,
     })
 }
 
@@ -4084,26 +4153,33 @@ pub async fn wiki_create_subpage_inner(
     match plan {
         SubpagePlan::DirectInFolder { subpage_path } => {
             keypair_handle.purge_now();
-            // Collect recipients and create a single new encrypted page.
-            let empty_tracked = BTreeSet::new();
-            let (recipients, surviving_collaborators) = collect_target_device_pubkeys_with_guard(
-                state,
-                &session_handle,
-                &core_ws_id,
-                None,
-                &device_id,
-                &request.additional_recipient_users,
-                &empty_tracked,
-                || {
-                    state.verify_workspace_mutation_continuity(
-                        active_session_id,
-                        initial_switch_epoch,
-                        initial_display_purge_epoch,
-                        initial_display_guard.as_ref(),
-                    )
-                },
-            )
-            .await?;
+            // Default to O(1) team-pool `WKEK -> DEK` wrapping unless `restricted: true`
+            // or explicit collaborators were requested.
+            let use_restricted =
+                request.restricted || !request.additional_recipient_users.is_empty();
+            let (recipients, surviving_collaborators) = if use_restricted {
+                let empty_tracked = BTreeSet::new();
+                collect_target_device_pubkeys_with_guard(
+                    state,
+                    &session_handle,
+                    &core_ws_id,
+                    None,
+                    &device_id,
+                    &request.additional_recipient_users,
+                    &empty_tracked,
+                    || {
+                        state.verify_workspace_mutation_continuity(
+                            active_session_id,
+                            initial_switch_epoch,
+                            initial_display_purge_epoch,
+                            initial_display_guard.as_ref(),
+                        )
+                    },
+                )
+                .await?
+            } else {
+                (Vec::new(), BTreeSet::new())
+            };
 
             let resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;
             let blob_name = OpaqueBlobName::random();
@@ -4153,24 +4229,54 @@ pub async fn wiki_create_subpage_inner(
             meta_handle.purge_now();
             dek_key_handle.purge_now();
 
-            let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
-            let mut wrapped_envelopes = Vec::with_capacity(recipients.len());
-            for (uid, dev_id, pk) in &recipients {
-                let env = dek_buf_handle.with_lock(|dek| {
-                    wrap_file_dek_for_server(
-                        dek,
-                        core_ws_id.as_str(),
-                        resource_id.as_str(),
-                        uid,
-                        dev_id,
-                        cipher_suite,
-                        1,
-                        wrap_alg,
-                        pk,
+            let (wrapped_envelopes, workspace_wrapped_dek, key_wrapping_mode, wrapped_wk_version) =
+                if use_restricted {
+                    let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
+                    let mut envelopes = Vec::with_capacity(recipients.len());
+                    for (uid, dev_id, pk) in &recipients {
+                        let env = dek_buf_handle.with_lock(|dek| {
+                            wrap_file_dek_for_server(
+                                dek,
+                                core_ws_id.as_str(),
+                                resource_id.as_str(),
+                                uid,
+                                dev_id,
+                                cipher_suite,
+                                1,
+                                wrap_alg,
+                                pk,
+                            )
+                        })?;
+                        envelopes.push(env);
+                    }
+                    (
+                        envelopes,
+                        None,
+                        "restricted_device_envelopes".to_owned(),
+                        None,
                     )
-                })?;
-                wrapped_envelopes.push(env);
-            }
+                } else {
+                    let wwd = dek_buf_handle.with_lock(|dek| {
+                        mctx.wkek_buf_handle.with_lock(|wkek| {
+                            wrap_dek_with_workspace_key_for_server(
+                                dek,
+                                wkek,
+                                core_ws_id.as_str(),
+                                resource_id.as_str(),
+                                mctx.manifest_cipher,
+                                cipher_suite,
+                                mctx.wk_version,
+                                1,
+                            )
+                        })
+                    })?;
+                    (
+                        Vec::new(),
+                        Some(wwd),
+                        "workspace_wrapped".to_owned(),
+                        Some(mctx.wk_version),
+                    )
+                };
             dek_buf_handle.purge_now();
 
             state.verify_workspace_mutation_continuity(
@@ -4205,20 +4311,37 @@ pub async fn wiki_create_subpage_inner(
 
             let create_env_res = {
                 let session_snapshot = session_handle.with_lock(|s| s.clone());
-                let res = state
-                    .api_client()
-                    .create_resource_envelopes(
-                        &session_snapshot.access_token,
-                        session_snapshot.step_up_token.as_ref(),
-                        &core_ws_id,
-                        &resource_id,
-                        blob_name.as_str(),
-                        1,
-                        &[],
-                        &device_id,
-                        &wrapped_envelopes,
-                    )
-                    .await;
+                let res = if let Some(ref wwd) = workspace_wrapped_dek {
+                    state
+                        .api_client()
+                        .create_workspace_wrapped_resource(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &core_ws_id,
+                            &resource_id,
+                            blob_name.as_str(),
+                            1,
+                            &[],
+                            &device_id,
+                            wwd,
+                        )
+                        .await
+                } else {
+                    state
+                        .api_client()
+                        .create_resource_envelopes(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &core_ws_id,
+                            &resource_id,
+                            blob_name.as_str(),
+                            1,
+                            &[],
+                            &device_id,
+                            &wrapped_envelopes,
+                        )
+                        .await
+                };
                 drop(session_snapshot);
                 res
             };
@@ -4252,7 +4375,7 @@ pub async fn wiki_create_subpage_inner(
                         manifest_resource_attr_key(&subpage_path),
                         resource_id.as_str().to_owned(),
                     );
-                    if !surviving_collaborators.is_empty() {
+                    if use_restricted && !surviving_collaborators.is_empty() {
                         set_manifest_shares(
                             manifest,
                             resource_id.as_str(),
@@ -4277,7 +4400,7 @@ pub async fn wiki_create_subpage_inner(
                     return Err(err);
                 }
             };
-            mctx.wkek_handle.purge_now();
+            mctx.purge_now();
 
             Ok(CreateWikiPageResponseDto {
                 workspace_id: core_ws_id.as_str().to_owned(),
@@ -4289,6 +4412,8 @@ pub async fn wiki_create_subpage_inner(
                 promoted_to: None,
                 promoted_resource_id: None,
                 closed_stale_sessions: 0,
+                key_wrapping_mode: Some(key_wrapping_mode),
+                wk_version: wrapped_wk_version,
             })
         }
 
@@ -4299,7 +4424,9 @@ pub async fn wiki_create_subpage_inner(
             promoted_readme_path,
             subpage_path,
         } => {
-            // Step A: Verify `Editable` capability on parent leaf resource and unwrap parent DEK.
+            // Step A: Verify `Editable` capability on parent leaf resource and unwrap parent DEK
+            // in dual mode (supporting both team-pool `workspace_wrapped_dek` with historical
+            // WKEK chain resolution AND restricted per-device `FileKeyEnvelope`).
             state.verify_workspace_mutation_continuity(
                 active_session_id,
                 initial_switch_epoch,
@@ -4326,36 +4453,50 @@ pub async fn wiki_create_subpage_inner(
             if parent_retrieved.capability_claim.claims.access_mode
                 != CapabilityAccessMode::Editable
             {
+                mctx.purge_now();
+                keypair_handle.purge_now();
                 return Err(DesktopError::CapabilityDenied(
                     "parent wiki page is view-only; editable capability required to promote"
                         .to_owned(),
                 ));
             }
             if parent_retrieved.current_blob_id != parent_blob_name.as_str() {
+                mctx.purge_now();
+                keypair_handle.purge_now();
                 return Err(DesktopError::Conflict(
                     "parent wiki page was rotated concurrently; refresh workspace and retry"
                         .to_owned(),
                 ));
             }
 
-            let parent_env = find_active_device_envelope(
-                &parent_retrieved.envelopes,
-                device_id.as_str(),
-                parent_retrieved.current_key_version,
-            )?;
-            let (parent_dek_buf, parent_cipher) = keypair_handle.with_lock(|kp| {
-                unwrap_file_dek_from_server(
-                    parent_env,
-                    kp.secret_key(),
-                    core_ws_id.as_str(),
-                    parent_resource_id.as_str(),
-                    device_id.as_str(),
-                    parent_retrieved.current_key_version,
+            let pre_unlocked = mctx.pre_unlocked_wkek();
+            let parent_unwrapped = {
+                let session_snapshot = session_handle.with_lock(|s| s.clone());
+                let res = unwrap_document_dek_dual_mode(
+                    state.api_client(),
+                    state.session_store(),
+                    &session_snapshot,
+                    state.pinned_capability_key_fingerprint(),
+                    backend.as_ref(),
+                    &op_registry,
+                    &core_ws_id,
+                    &parent_resource_id,
+                    &device_id,
+                    &parent_retrieved,
+                    &keypair_handle,
+                    Some(&pre_unlocked),
+                    state.now(),
                     MemoryLockPolicy::BestEffort,
                 )
-            })?;
+                .await;
+                drop(session_snapshot);
+                res?
+            };
             keypair_handle.purge_now();
-            let parent_dek = PayloadKey::from_secret_buffer(parent_dek_buf)?;
+
+            let parent_is_workspace_wrapped = parent_unwrapped.mode.is_workspace_wrapped();
+            let parent_cipher = parent_unwrapped.cipher_suite;
+            let parent_dek = PayloadKey::from_secret_buffer(parent_unwrapped.dek)?;
             let parent_dek_handle = op_registry.register_secret(parent_dek);
 
             // Step B: Fetch and decrypt parent blob strictly in memory so we can re-seal its
@@ -4425,24 +4566,23 @@ pub async fn wiki_create_subpage_inner(
             })?;
             promoted_meta_handle.purge_now();
 
-            // Step C: Collect recipients for the new subpage strictly from server-authoritative
-            // `parent_retrieved.active_recipient_user_ids` (never from stale `WorkspaceManifest`
-            // `shares:<parent_resource_id>`).
-            // - For Admin/Owner callers (`PolicyAction::KeyRotate` allowed), the server returns
-            //   the exact non-revoked recipient user IDs at `current_key_version`, ensuring
-            //   revoked parent collaborators are never resurrected with the new subpage's DEK.
-            // - For non-Admin Editor callers, the server returns an empty list so promotion
-            //   wraps the new subpage strictly for the caller's active devices (plus any
-            //   explicit `additional_recipient_users`) instead of failing with 403 Forbidden.
-            let mut tracked_collaborators: BTreeSet<String> = parent_retrieved
-                .active_recipient_user_ids
-                .iter()
-                .cloned()
-                .collect();
-            let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
-            tracked_collaborators.remove(&caller_user_id);
+            // Step C: Preserve restricted mode when promoting a restricted leaf page (never
+            // leaking to general WKEK holders!), honoring server-authoritative
+            // `parent_retrieved.active_recipient_user_ids`. When promoting a team-pool leaf
+            // page (without `--restricted` / explicit collaborators), use O(1) WKEK->DEK wrapping!
+            let subpage_restricted = !parent_is_workspace_wrapped
+                || request.restricted
+                || !request.additional_recipient_users.is_empty();
 
-            let (subpage_recipients, surviving_collaborators) =
+            let (subpage_recipients, surviving_collaborators) = if subpage_restricted {
+                let mut tracked_collaborators: BTreeSet<String> = parent_retrieved
+                    .active_recipient_user_ids
+                    .iter()
+                    .cloned()
+                    .collect();
+                let caller_user_id = session_handle.with_lock(|s| s.user_id.clone());
+                tracked_collaborators.remove(&caller_user_id);
+
                 collect_target_device_pubkeys_with_guard(
                     state,
                     &session_handle,
@@ -4460,7 +4600,10 @@ pub async fn wiki_create_subpage_inner(
                         )
                     },
                 )
-                .await?;
+                .await?
+            } else {
+                (Vec::new(), BTreeSet::new())
+            };
 
             // Step D: Encrypt new subpage strictly in memory with fresh DEK + fresh CSPRNG nonces.
             let subpage_resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;
@@ -4510,24 +4653,58 @@ pub async fn wiki_create_subpage_inner(
             subpage_meta_handle.purge_now();
             sub_dek_key_handle.purge_now();
 
-            let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
-            let mut subpage_envelopes = Vec::with_capacity(subpage_recipients.len());
-            for (uid, dev_id, pk) in &subpage_recipients {
-                let env = sub_dek_buf_handle.with_lock(|dek| {
-                    wrap_file_dek_for_server(
-                        dek,
-                        core_ws_id.as_str(),
-                        subpage_resource_id.as_str(),
-                        uid,
-                        dev_id,
-                        cipher_suite,
-                        1,
-                        wrap_alg,
-                        pk,
-                    )
+            let (
+                subpage_envelopes,
+                subpage_workspace_wrapped_dek,
+                subpage_wrapping_mode,
+                subpage_wk_version,
+            ) = if subpage_restricted {
+                let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
+                let mut envelopes = Vec::with_capacity(subpage_recipients.len());
+                for (uid, dev_id, pk) in &subpage_recipients {
+                    let env = sub_dek_buf_handle.with_lock(|dek| {
+                        wrap_file_dek_for_server(
+                            dek,
+                            core_ws_id.as_str(),
+                            subpage_resource_id.as_str(),
+                            uid,
+                            dev_id,
+                            cipher_suite,
+                            1,
+                            wrap_alg,
+                            pk,
+                        )
+                    })?;
+                    envelopes.push(env);
+                }
+                (
+                    envelopes,
+                    None,
+                    "restricted_device_envelopes".to_owned(),
+                    None,
+                )
+            } else {
+                let wwd = sub_dek_buf_handle.with_lock(|dek| {
+                    mctx.wkek_buf_handle.with_lock(|wkek| {
+                        wrap_dek_with_workspace_key_for_server(
+                            dek,
+                            wkek,
+                            core_ws_id.as_str(),
+                            subpage_resource_id.as_str(),
+                            mctx.manifest_cipher,
+                            cipher_suite,
+                            mctx.wk_version,
+                            1,
+                        )
+                    })
                 })?;
-                subpage_envelopes.push(env);
-            }
+                (
+                    Vec::new(),
+                    Some(wwd),
+                    "workspace_wrapped".to_owned(),
+                    Some(mctx.wk_version),
+                )
+            };
             sub_dek_buf_handle.purge_now();
 
             // Step E1: Commit new subpage blob (`IfNotExists`).
@@ -4545,23 +4722,40 @@ pub async fn wiki_create_subpage_inner(
                 )
                 .await?;
 
-            // Step E2: Register subpage envelopes on veil-server (rollback subpage blob on failure).
+            // Step E2: Register subpage wrapped DEK on veil-server (rollback subpage blob on failure).
             let create_sub_env_res = {
                 let session_snapshot = session_handle.with_lock(|s| s.clone());
-                let res = state
-                    .api_client()
-                    .create_resource_envelopes(
-                        &session_snapshot.access_token,
-                        session_snapshot.step_up_token.as_ref(),
-                        &core_ws_id,
-                        &subpage_resource_id,
-                        subpage_blob_name.as_str(),
-                        1,
-                        &[],
-                        &device_id,
-                        &subpage_envelopes,
-                    )
-                    .await;
+                let res = if let Some(ref wwd) = subpage_workspace_wrapped_dek {
+                    state
+                        .api_client()
+                        .create_workspace_wrapped_resource(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &core_ws_id,
+                            &subpage_resource_id,
+                            subpage_blob_name.as_str(),
+                            1,
+                            &[],
+                            &device_id,
+                            wwd,
+                        )
+                        .await
+                } else {
+                    state
+                        .api_client()
+                        .create_resource_envelopes(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &core_ws_id,
+                            &subpage_resource_id,
+                            subpage_blob_name.as_str(),
+                            1,
+                            &[],
+                            &device_id,
+                            &subpage_envelopes,
+                        )
+                        .await
+                };
                 drop(session_snapshot);
                 res
             };
@@ -4650,7 +4844,7 @@ pub async fn wiki_create_subpage_inner(
                         manifest_resource_attr_key(&subpage_path),
                         subpage_resource_id.as_str().to_owned(),
                     );
-                    if !surviving_collaborators.is_empty() {
+                    if subpage_restricted && !surviving_collaborators.is_empty() {
                         set_manifest_shares(
                             manifest,
                             subpage_resource_id.as_str(),
@@ -4711,7 +4905,7 @@ pub async fn wiki_create_subpage_inner(
             parent_dek_handle.purge_now();
             parent_pt_handle.purge_now();
             rollback_meta_handle.purge_now();
-            mctx.wkek_handle.purge_now();
+            mctx.purge_now();
 
             // Step E5: Close & purge any stale open Rust document session for the promoted resource
             // so no stale `virtual_path` or `blob_version` lingers in RAM!
@@ -4727,6 +4921,8 @@ pub async fn wiki_create_subpage_inner(
                 opaque_blob_id = %subpage_blob_name.as_str(),
                 manifest_revision = manifest_revision,
                 closed_stale_sessions = closed_stale_sessions,
+                key_wrapping_mode = %subpage_wrapping_mode,
+                wk_version = ?subpage_wk_version,
                 "atomically promoted Collectives leaf page and created encrypted subpage"
             );
 
@@ -4740,6 +4936,8 @@ pub async fn wiki_create_subpage_inner(
                 promoted_to: Some(promoted_readme_path),
                 promoted_resource_id: Some(parent_resource_id.as_str().to_owned()),
                 closed_stale_sessions,
+                key_wrapping_mode: Some(subpage_wrapping_mode),
+                wk_version: subpage_wk_version,
             })
         }
     }

@@ -516,6 +516,47 @@ impl WikiTestHarness {
         out["resource_id"].as_str().unwrap().to_owned()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn encrypt_restricted_fixture(
+        &self,
+        cli_cfg: &Path,
+        totp_secret: &str,
+        passphrase: &str,
+        workspace_id: &str,
+        local_name: &str,
+        virtual_path: &str,
+        mime_type: Option<&str>,
+        bytes: &[u8],
+    ) -> String {
+        let local_path = self.work_dir.path().join(local_name);
+        fs::write(&local_path, bytes).unwrap();
+
+        self.advance_totp_window();
+        let code = self.generate_totp_code(totp_secret);
+        let mut input = ScriptedSecretInput::from_stdin_lines([passphrase.to_owned(), code]);
+
+        let local_str = local_path.display().to_string();
+        let mut args = vec![
+            "encrypt",
+            "--workspace-id",
+            workspace_id,
+            "--input",
+            &local_str,
+            "--virtual-path",
+            virtual_path,
+            "--restricted",
+            "--passphrase-stdin",
+            "--totp-stdin",
+        ];
+        if let Some(mime) = mime_type {
+            args.push("--mime-type");
+            args.push(mime);
+        }
+
+        let out = self.run_cli(cli_cfg, &args, &mut input).await;
+        out["resource_id"].as_str().unwrap().to_owned()
+    }
+
     async fn create_workspace(&self, cli_cfg: &Path, totp_secret: &str, name: &str) -> String {
         self.advance_totp_window();
         let code = self.generate_totp_code(totp_secret);
@@ -781,6 +822,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             device_id: Some("dev_owner_wiki".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -798,6 +840,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             device_id: Some("dev_owner_wiki".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -834,6 +877,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             device_id: Some("dev_owner_wiki".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -923,6 +967,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             device_id: Some("dev_owner_wiki".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1053,6 +1098,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
             device_id: Some("dev_viewer_vo".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1073,6 +1119,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
             device_id: Some("dev_viewer_vo".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1195,6 +1242,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
                 device_id: Some("dev_viewer_vo".to_owned()),
                 expected_session_id: Some(session_id),
                 cipher_suite: None,
+                restricted: false,
                 additional_recipient_users: Vec::new(),
             },
         )
@@ -1297,6 +1345,7 @@ async fn wiki_works_agnostically_on_in_memory_storage_backend_and_enforces_expir
             device_id: Some("dev_mem_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1314,6 +1363,7 @@ async fn wiki_works_agnostically_on_in_memory_storage_backend_and_enforces_expir
             device_id: Some("dev_mem_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1363,6 +1413,7 @@ async fn wiki_works_agnostically_on_in_memory_storage_backend_and_enforces_expir
             device_id: Some("dev_mem_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1465,6 +1516,7 @@ async fn wiki_ipc_rejects_double_slash_parent_and_spoofed_view_only_mime_or_magi
                 device_id: Some("dev_hardening_owner".to_owned()),
                 expected_session_id: Some(session_id),
                 cipher_suite: None,
+                restricted: false,
                 additional_recipient_users: Vec::new(),
             },
         )
@@ -1737,6 +1789,7 @@ async fn wiki_subpage_and_breadcrumbs_promote_demoted_index_alongside_readme() {
             device_id: Some("dev_prec_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1771,6 +1824,7 @@ async fn wiki_subpage_and_breadcrumbs_promote_demoted_index_alongside_readme() {
             device_id: Some("dev_prec_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1792,6 +1846,7 @@ async fn wiki_subpage_and_breadcrumbs_promote_demoted_index_alongside_readme() {
             device_id: Some("dev_prec_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -1870,7 +1925,7 @@ async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
         .await;
 
     let parent_res_id = harness
-        .encrypt_fixture(
+        .encrypt_restricted_fixture(
             &alice_cfg,
             &alice_totp,
             alice_pass,
@@ -1996,6 +2051,7 @@ async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
             device_id: Some("dev_promo_alice".to_owned()),
             expected_session_id: Some(alice_session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )
@@ -2097,29 +2153,26 @@ async fn wiki_leaf_promotion_succeeds_for_non_admin_editor_on_shared_page() {
         )
         .await;
 
-    // Alice shares manifest and `/Playbook.md` with non-Admin Editor Bob.
-    for resource_id in ["res_workspace_manifest", parent_res_id.as_str()] {
-        harness.advance_totp_window();
-        let sc = harness.generate_totp_code(&alice_totp);
-        let mut input = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc]);
-        let _ = harness
-            .run_cli(
-                &alice_cfg,
-                &[
-                    "share",
-                    "--workspace-id",
-                    &ws_id,
-                    "--resource-id",
-                    resource_id,
-                    "--recipient-user",
-                    &bob_id,
-                    "--passphrase-stdin",
-                    "--totp-stdin",
-                ],
-                &mut input,
-            )
-            .await;
-    }
+    // Alice onboards non-Admin Editor Bob with a single O(1) WKEK wrap (no per-file share needed!).
+    harness.advance_totp_window();
+    let sc = harness.generate_totp_code(&alice_totp);
+    let mut input = ScriptedSecretInput::from_stdin_lines([alice_pass.to_owned(), sc]);
+    let _ = harness
+        .run_cli(
+            &alice_cfg,
+            &[
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &ws_id,
+                "--user-id",
+                &bob_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut input,
+        )
+        .await;
 
     let backend = Arc::new(
         NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
@@ -2159,6 +2212,7 @@ async fn wiki_leaf_promotion_succeeds_for_non_admin_editor_on_shared_page() {
             device_id: Some("dev_edpromo_bob".to_owned()),
             expected_session_id: Some(bob_session_id),
             cipher_suite: None,
+            restricted: false,
             additional_recipient_users: Vec::new(),
         },
     )

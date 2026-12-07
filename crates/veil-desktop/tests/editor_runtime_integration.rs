@@ -766,12 +766,11 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
         .run_cli(
             &alice_cfg,
             &[
-                "share",
+                "workspace",
+                "add-member",
                 "--workspace-id",
                 &workspace_id,
-                "--resource-id",
-                &txt_res_id,
-                "--recipient-user",
+                "--user-id",
                 &bob_uid,
                 "--passphrase-stdin",
                 "--totp-stdin",
@@ -2553,7 +2552,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
     let doc2 = desktop
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: ws_id.clone(),
-            resource_id: res_2,
+            resource_id: res_2.clone(),
             device_id: Some(alice_dev.to_owned()),
             passphrase: SecretText::new(alice_pass),
         })
@@ -2588,16 +2587,46 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
         .verify_authenticated_session_continuity(session_id, Some(doc1.document_session_id))
         .unwrap_err();
     assert!(matches!(cont_err, DesktopError::CapabilityDenied(_)));
-    assert_eq!(
-        desktop.session_state().status,
-        SessionLifecycleStatus::Authenticated
-    );
     assert_eq!(desktop.open_document_session_count(), 1);
     assert_eq!(mgr.active_session_count(), 1);
 
-    // with_editable_document_plaintext purges expired doc2 and returns CapabilityDenied.
+    // Calling session_state() enforces claim_expires_at proactively, pruning & purging expired doc2
+    // while keeping the non-expired session Authenticated.
+    let post_prune_state = desktop.session_state();
+    assert_eq!(
+        post_prune_state.status,
+        SessionLifecycleStatus::Authenticated
+    );
+    assert_eq!(post_prune_state.open_document_sessions.len(), 0);
+    assert_eq!(desktop.open_document_session_count(), 0);
+    assert_eq!(mgr.active_session_count(), 0);
+
+    // Open a fresh doc2b, expire its claim, and prove with_editable_document_plaintext purges it directly.
+    let doc2b = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_2.clone(),
+            device_id: Some(alice_dev.to_owned()),
+            passphrase: SecretText::new(alice_pass),
+        })
+        .await
+        .unwrap();
+    let _ = mgr
+        .open_session(
+            &desktop,
+            EditorOpenSessionRequest {
+                document_session_id: doc2b.document_session_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .unwrap();
+    harness.clock.advance_secs(200);
     let pt_err = desktop
-        .with_editable_document_plaintext(doc2.document_session_id, Some(session_id), |_, _| Ok(()))
+        .with_editable_document_plaintext(
+            doc2b.document_session_id,
+            Some(session_id),
+            |_, _| Ok(()),
+        )
         .unwrap_err();
     assert!(matches!(pt_err, DesktopError::CapabilityDenied(_)));
     assert_eq!(
@@ -2607,7 +2636,14 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
     assert_eq!(desktop.open_document_session_count(), 0);
     assert_eq!(mgr.active_session_count(), 0);
 
-    // Part B: Open a fresh doc3, then advance clock +4000s past access_expires_at!
+    // Part B: Refresh TOTP step-up, open a fresh doc3, then advance clock +4000s past access_expires_at!
+    harness.advance_totp_window();
+    let _ = desktop
+        .verify_totp(veil_desktop::VerifyTotpRequest {
+            code: SecretText::new(harness.generate_totp_code(&alice_totp)),
+        })
+        .await
+        .unwrap();
     let doc3 = desktop
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: ws_id.clone(),

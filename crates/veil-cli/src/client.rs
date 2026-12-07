@@ -345,6 +345,107 @@ impl fmt::Debug for WrappedKeyEnvelopeDto {
     }
 }
 
+/// Client-wrapped `O(1)` team-pool DEK (`WKEK -> DEK`) submitted to `veil-server`
+/// create/rotate endpoints.
+///
+/// Redacts ciphertext, nonce, tag, and AAD fields in `Debug`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WorkspaceWrappedDekInputDto {
+    /// Optional client-generated unique identifier (server assigns `UUIDv4` if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_dek_id: Option<Uuid>,
+    /// Monotonic per-document DEK version (`>= 1`).
+    pub key_version: u32,
+    /// Workspace key (`WKEK`) version (`>= 1`) under which this DEK was wrapped.
+    pub wk_version: u32,
+    /// Canonical symmetric AEAD wrap algorithm string (`"aes-256-gcm"` or `"chacha20-poly1305"`).
+    pub wrap_algorithm: String,
+    /// Canonical payload AEAD cipher suite string.
+    pub payload_cipher_suite: String,
+    /// Standard Base64-encoded 12-byte AEAD nonce.
+    pub nonce_b64: String,
+    /// Standard Base64-encoded 32-byte wrapped DEK ciphertext body.
+    pub wrapped_dek_ciphertext_b64: String,
+    /// Standard Base64-encoded 16-byte AEAD integrity tag.
+    pub integrity_tag_b64: String,
+    /// Standard Base64-encoded canonical AAD context bytes.
+    pub aad_context_b64: String,
+}
+
+impl fmt::Debug for WorkspaceWrappedDekInputDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceWrappedDekInputDto")
+            .field("wrapped_dek_id", &self.wrapped_dek_id)
+            .field("key_version", &self.key_version)
+            .field("wk_version", &self.wk_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("nonce_b64", &"[REDACTED]")
+            .field("wrapped_dek_ciphertext_b64", &"[REDACTED]")
+            .field("integrity_tag_b64", &"[REDACTED]")
+            .field("aad_context_b64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Server-persisted `O(1)` team-pool wrapped DEK (`WKEK -> DEK`) returned by
+/// `veil-server` retrieval endpoints.
+///
+/// Redacts cryptographic material in `Debug`.
+#[derive(Clone, Deserialize)]
+pub struct WorkspaceWrappedDekDto {
+    /// Unique wrapped DEK row identifier.
+    pub wrapped_dek_id: Uuid,
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Opaque resource identifier.
+    pub resource_id: String,
+    /// Monotonic per-document DEK version (`>= 1`).
+    pub key_version: u32,
+    /// Workspace key (`WKEK`) version (`>= 1`) under which this DEK was wrapped.
+    pub wk_version: u32,
+    /// Canonical symmetric AEAD wrap algorithm string (`"aes-256-gcm"` or `"chacha20-poly1305"`).
+    pub wrap_algorithm: String,
+    /// Canonical payload AEAD cipher suite string.
+    pub payload_cipher_suite: String,
+    /// Standard Base64-encoded 12-byte AEAD nonce.
+    pub nonce_b64: String,
+    /// Standard Base64-encoded 32-byte wrapped DEK ciphertext body.
+    pub wrapped_dek_ciphertext_b64: String,
+    /// Standard Base64-encoded 16-byte AEAD integrity tag.
+    pub integrity_tag_b64: String,
+    /// Standard Base64-encoded canonical AAD context bytes.
+    pub aad_context_b64: String,
+    /// Lifecycle status (`"active"` or `"revoked"`).
+    pub status: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Optional revocation timestamp.
+    #[serde(default)]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for WorkspaceWrappedDekDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceWrappedDekDto")
+            .field("wrapped_dek_id", &self.wrapped_dek_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("key_version", &self.key_version)
+            .field("wk_version", &self.wk_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("nonce_b64", &"[REDACTED]")
+            .field("wrapped_dek_ciphertext_b64", &"[REDACTED]")
+            .field("integrity_tag_b64", &"[REDACTED]")
+            .field("aad_context_b64", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
 /// Response returned by `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CreateResourceEnvelopesResponseDto {
@@ -358,10 +459,19 @@ pub struct CreateResourceEnvelopesResponseDto {
     pub current_key_version: u32,
     /// Opaque classification tags attached to the resource.
     pub classification_tags: Vec<String>,
-    /// Count of persisted wrapped envelopes.
+    /// Count of persisted per-device wrapped envelopes (`0` when `workspace_wrapped == true`).
     pub stored_envelopes: u64,
-    /// Identifiers of persisted wrapped envelopes.
+    /// Identifiers of persisted per-device wrapped envelopes.
     pub envelope_ids: Vec<Uuid>,
+    /// `true` when this resource uses `O(1)` `WKEK -> DEK` team-pool wrapping.
+    #[serde(default)]
+    pub workspace_wrapped: bool,
+    /// Unique identifier of the stored `workspace_wrapped_dek` row (when `workspace_wrapped == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_wrapped_dek_id: Option<Uuid>,
+    /// Workspace key (`WKEK`) version used to wrap the DEK (when `workspace_wrapped == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wk_version: Option<u32>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -420,8 +530,14 @@ pub struct KeyEnvelopeAccessResponseDto {
     pub totp_verified: bool,
     /// TOTP step-up verification timestamp.
     pub totp_verified_at: DateTime<Utc>,
-    /// Active wrapped key envelopes targeting `device_id`.
+    /// Active per-device wrapped key envelopes targeting `device_id`.
     pub envelopes: Vec<WrappedKeyEnvelopeDto>,
+    /// Active `O(1)` `WKEK -> DEK` wrapped DEK when this resource is a team-pool document.
+    #[serde(default)]
+    pub workspace_wrapped_dek: Option<WorkspaceWrappedDekDto>,
+    /// Authoritative current `WKEK` version (`res_workspace_manifest`) in this workspace.
+    #[serde(default)]
+    pub current_wk_version: Option<u32>,
     /// Server Ed25519-signed capability claim.
     pub capability_claim: SignedCapabilityClaimDto,
     /// Distinct opaque user IDs holding active, non-revoked envelopes at `current_key_version`
@@ -441,12 +557,68 @@ pub struct KeyRotateResponseDto {
     pub current_blob_id: String,
     /// Advanced monotonic key version.
     pub current_key_version: u32,
-    /// Number of superseded wrapped envelopes revoked.
+    /// Number of superseded per-device wrapped envelopes revoked.
     pub revoked_previous_envelopes: u64,
-    /// Number of newly persisted wrapped envelopes.
+    /// Number of newly persisted per-device wrapped envelopes.
     pub stored_new_envelopes: u64,
+    /// Number of superseded `workspace_wrapped_deks` rows revoked (when rotating a team-pool doc).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_previous_workspace_wrapped_deks: Option<u64>,
+    /// Identifier of the newly stored `workspace_wrapped_dek` row (when rotating a team-pool doc).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_wrapped_dek_id: Option<Uuid>,
+    /// Workspace key (`WKEK`) version bound to the newly stored `workspace_wrapped_dek`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wk_version: Option<u32>,
     /// Rotation timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+/// Workspace RBAC role assignment item returned by `GET /v1/policies/{workspace_id}/roles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRoleAssignmentDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Optional resource scope (absent for workspace-wide membership roles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    /// Target user identifier.
+    pub user_id: String,
+    /// Workspace role (`owner`, `admin`, `editor`, or `viewer`).
+    pub role: String,
+    /// User identifier of the administrator/owner who granted the role.
+    pub granted_by: String,
+    /// Role grant timestamp.
+    pub granted_at: DateTime<Utc>,
+    /// Optional revocation timestamp (present when `include_revoked=true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// Response returned by `GET /v1/policies/{workspace_id}/roles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRolesListDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Role assignments in the workspace.
+    pub roles: Vec<WorkspaceRoleAssignmentDto>,
+}
+
+/// Response returned by `POST /v1/policies/{workspace_id}/roles/revoke` and
+/// `DELETE /v1/policies/{workspace_id}/roles/{user_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRevokeResponseDto {
+    /// Opaque workspace identifier.
+    pub workspace_id: String,
+    /// Optional resource scope that was revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    /// Target user identifier whose role was revoked.
+    pub user_id: String,
+    /// Whether an active role assignment was revoked.
+    pub revoked: bool,
+    /// Count of wrapped key envelopes cascade-revoked in scope.
+    pub revoked_envelopes: u64,
 }
 
 /// Response returned by `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/share`.
@@ -530,6 +702,8 @@ struct CreateResourceEnvelopesPayload<'a> {
     classification_tags: &'a [String],
     device_id: &'a str,
     envelopes: &'a [WrappedEnvelopeInputDto],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_wrapped_dek: Option<&'a WorkspaceWrappedDekInputDto>,
 }
 
 #[derive(Serialize)]
@@ -558,8 +732,12 @@ struct KeyRotatePayload<'a> {
     resource_id: &'a str,
     new_blob_id: &'a str,
     new_key_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_current_key_version: Option<u32>,
     device_id: &'a str,
     envelopes: &'a [WrappedEnvelopeInputDto],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_wrapped_dek: Option<&'a WorkspaceWrappedDekInputDto>,
 }
 
 #[derive(Serialize)]
@@ -572,6 +750,13 @@ struct ShareResourceEnvelopesPayload<'a> {
 struct AssignWorkspaceRolePayload<'a> {
     user_id: &'a str,
     role: &'a str,
+}
+
+#[derive(Serialize)]
+struct RevokeWorkspaceRolePayload<'a> {
+    user_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_id: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -806,7 +991,8 @@ impl VeilApiClient {
         parse_json_response(resp).await
     }
 
-    /// Assigns a workspace RBAC role via `POST /v1/policies/{workspace_id}/roles` (admin only).
+    /// Assigns a workspace RBAC role via `POST /v1/policies/{workspace_id}/roles`
+    /// (global Admin or Workspace Owner/Admin with fresh TOTP step-up).
     pub async fn assign_workspace_role(
         &self,
         access_token: &SecretText,
@@ -833,7 +1019,69 @@ impl VeilApiClient {
         Ok(())
     }
 
-    /// Publishes an opaque resource and initial wrapped key envelopes via
+    /// Lists workspace RBAC role assignments via `GET /v1/policies/{workspace_id}/roles`
+    /// (global Admin or Workspace Owner/Admin with fresh TOTP step-up).
+    pub async fn list_workspace_roles(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        include_revoked: bool,
+    ) -> Result<WorkspaceRolesListDto, CliError> {
+        let path = format!("/v1/policies/{}/roles", workspace_id.as_str());
+        let headers = build_auth_headers(Some(access_token), step_up_token)?;
+        let url = format!("{}{path}", self.base_url);
+        let query_pairs = [(
+            "include_revoked",
+            if include_revoked { "true" } else { "false" },
+        )];
+
+        let resp = self
+            .http
+            .request(Method::GET, &url)
+            .headers(headers)
+            .query(&query_pairs)
+            .send()
+            .await
+            .map_err(|err| sanitize_reqwest_error(&path, &err))?;
+
+        tracing::debug!(
+            method = "GET",
+            path = path.as_str(),
+            status = resp.status().as_u16(),
+            "received server response"
+        );
+        parse_json_response(resp).await
+    }
+
+    /// Revokes a user's workspace (or resource-scoped) RBAC role and cascade-revokes their
+    /// wrapped key envelopes via `POST /v1/policies/{workspace_id}/roles/revoke`.
+    pub async fn revoke_workspace_role(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+        resource_id: Option<&ResourceId>,
+    ) -> Result<RoleRevokeResponseDto, CliError> {
+        let path = format!("/v1/policies/{}/roles/revoke", workspace_id.as_str());
+        let payload = RevokeWorkspaceRolePayload {
+            user_id: user_id.as_str(),
+            resource_id: resource_id.map(ResourceId::as_str),
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Publishes an opaque resource and initial per-device wrapped key envelopes via
     /// `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes`.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_resource_envelopes(
@@ -859,6 +1107,47 @@ impl VeilApiClient {
             classification_tags,
             device_id: device_id.as_str(),
             envelopes,
+            workspace_wrapped_dek: None,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Publishes an opaque team-pool resource with a single `O(1)` `WKEK -> DEK` wrapped key via
+    /// `POST /v1/workspaces/{workspace_id}/resources/{resource_id}/envelopes`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_workspace_wrapped_resource(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        current_blob_id: &str,
+        key_version: u32,
+        classification_tags: &[String],
+        device_id: &DeviceId,
+        workspace_wrapped_dek: &WorkspaceWrappedDekInputDto,
+    ) -> Result<CreateResourceEnvelopesResponseDto, CliError> {
+        let path = format!(
+            "/v1/workspaces/{}/resources/{}/envelopes",
+            workspace_id.as_str(),
+            resource_id.as_str()
+        );
+        let payload = CreateResourceEnvelopesPayload {
+            current_blob_id,
+            key_version,
+            classification_tags,
+            device_id: device_id.as_str(),
+            envelopes: &[],
+            workspace_wrapped_dek: Some(workspace_wrapped_dek),
         };
         let resp = self
             .send_json(
@@ -936,7 +1225,7 @@ impl VeilApiClient {
         parse_json_response(resp).await
     }
 
-    /// Publishes rotated wrapped key envelopes and advances `current_key_version` via
+    /// Publishes rotated per-device wrapped key envelopes and advances `current_key_version` via
     /// `POST /v1/keys/rotate`.
     #[allow(clippy::too_many_arguments)]
     pub async fn rotate_keys(
@@ -950,13 +1239,81 @@ impl VeilApiClient {
         device_id: &DeviceId,
         envelopes: &[WrappedEnvelopeInputDto],
     ) -> Result<KeyRotateResponseDto, CliError> {
+        self.rotate_keys_checked(
+            access_token,
+            step_up_token,
+            workspace_id,
+            resource_id,
+            new_blob_id,
+            new_key_version,
+            None,
+            device_id,
+            envelopes,
+        )
+        .await
+    }
+
+    /// Publishes rotated per-device wrapped key envelopes with optional optimistic-concurrency
+    /// `expected_current_key_version` check via `POST /v1/keys/rotate`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_keys_checked(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: &str,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        device_id: &DeviceId,
+        envelopes: &[WrappedEnvelopeInputDto],
+    ) -> Result<KeyRotateResponseDto, CliError> {
         let payload = KeyRotatePayload {
             workspace_id: workspace_id.as_str(),
             resource_id: resource_id.as_str(),
             new_blob_id,
             new_key_version,
+            expected_current_key_version,
             device_id: device_id.as_str(),
             envelopes,
+            workspace_wrapped_dek: None,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v1/keys/rotate",
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Publishes a rotated `O(1)` team-pool `WKEK -> DEK` wrapped key and advances
+    /// `current_key_version` via `POST /v1/keys/rotate`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_workspace_wrapped_dek(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: &str,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        device_id: &DeviceId,
+        workspace_wrapped_dek: &WorkspaceWrappedDekInputDto,
+    ) -> Result<KeyRotateResponseDto, CliError> {
+        let payload = KeyRotatePayload {
+            workspace_id: workspace_id.as_str(),
+            resource_id: resource_id.as_str(),
+            new_blob_id,
+            new_key_version,
+            expected_current_key_version,
+            device_id: device_id.as_str(),
+            envelopes: &[],
+            workspace_wrapped_dek: Some(workspace_wrapped_dek),
         };
         let resp = self
             .send_json(

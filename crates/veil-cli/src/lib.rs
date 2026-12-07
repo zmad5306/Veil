@@ -40,14 +40,18 @@ pub use crate::capability::{
 pub use crate::client::{
     AccountSummaryDto, CreateExchangeSessionResponseDto, CreateResourceEnvelopesResponseDto,
     DeviceKeyDto, DeviceListDto, DeviceRevokeDto, IssuedSessionDto, KeyEnvelopeAccessResponseDto,
-    KeyRotateResponseDto, STEP_UP_HEADER, SessionProfileDto, ShareResourceEnvelopesResponseDto,
-    StepUpAssertionDto, TotpEnrollmentDto, UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto,
-    VeilApiClient, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
+    KeyRotateResponseDto, RoleRevokeResponseDto, STEP_UP_HEADER, SessionProfileDto,
+    ShareResourceEnvelopesResponseDto, StepUpAssertionDto, TotpEnrollmentDto,
+    UserDevicePublicKeyDto, UserDevicePublicKeysResponseDto, VeilApiClient,
+    WorkspaceRoleAssignmentDto, WorkspaceRolesListDto, WorkspaceWrappedDekDto,
+    WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
 };
 pub use crate::commands::{CliClock, CommandContext};
 pub use crate::envelope_codec::{
-    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, find_active_device_envelope,
-    manifest_resource_attr_key,
+    DekWrappingMode, PreUnlockedWorkspaceKey, UnwrappedDocumentDek, WORKSPACE_MANIFEST_AAD_CONTEXT,
+    WORKSPACE_MANIFEST_RESOURCE_ID, find_active_device_envelope, manifest_resource_attr_key,
+    unwrap_dek_with_workspace_key_from_server, unwrap_document_dek_dual_mode,
+    wrap_dek_with_workspace_key_for_server,
 };
 pub use crate::error::CliError;
 pub use crate::keystore::{
@@ -119,13 +123,15 @@ pub enum Commands {
     /// Create or mount workspace-partitioned opaque storage folders.
     Workspace(WorkspaceArgs),
 
-    /// Encrypt a local file client-side, push opaque ciphertext to blind storage, and publish wrapped DEK envelopes.
+    /// Encrypt a local file client-side, push opaque ciphertext to blind storage, and publish wrapped DEK.
+    #[command(alias = "upload")]
     Encrypt(EncryptArgs),
 
     /// Perform VFS-safe listing of a workspace by decrypting only the workspace manifest after policy verification.
     List(ListArgs),
 
     /// Policy-check, verify Ed25519 capability claim, and decrypt a document strictly in memory.
+    #[command(alias = "download")]
     Open(OpenArgs),
 
     /// Re-encrypt an updated document with rotated DEK and fresh CSPRNG nonces after verifying Editable capability.
@@ -313,6 +319,21 @@ pub enum WorkspaceCommand {
 
     /// Mount an existing authorized opaque workspace folder in `NextcloudSyncBackend`.
     Mount(WorkspaceMountArgs),
+
+    /// Onboard a teammate to a workspace with O(1) WKEK wrapping (one wrap per active device).
+    AddMember(WorkspaceAddMemberArgs),
+
+    /// Wrap the active WKEK for a newly enrolled device (O(1), idempotent).
+    AddDevice(WorkspaceAddDeviceArgs),
+
+    /// Rotate the workspace key (WKEK v -> v+1), optionally revoking removed members first,
+    /// preserving the encrypted historical WKEK chain for remaining teammates.
+    #[command(alias = "remove-member")]
+    RotateWkek(WorkspaceRotateWkekArgs),
+
+    /// Eagerly rotate all team-pool document DEKs under the workspace's latest WKEK
+    /// (skipping `--restricted` per-device documents).
+    RotateAll(WorkspaceRotateAllArgs),
 }
 
 /// Arguments for `veil workspace create`.
@@ -355,7 +376,119 @@ pub struct WorkspaceMountArgs {
     pub totp_stdin: bool,
 }
 
-/// Arguments for `veil encrypt`.
+/// Arguments for `veil workspace add-member`.
+#[derive(Debug, Args)]
+pub struct WorkspaceAddMemberArgs {
+    /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Target user identifier to onboard into the workspace.
+    #[arg(long)]
+    pub user_id: String,
+
+    /// Optional workspace RBAC role to assign (`viewer`, `editor`, `admin`, or `owner`).
+    #[arg(long)]
+    pub role: Option<String>,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil workspace add-device`.
+#[derive(Debug, Args)]
+pub struct WorkspaceAddDeviceArgs {
+    /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Optional target user identifier (defaults to the authenticated caller's own account).
+    #[arg(long)]
+    pub user_id: Option<String>,
+
+    /// Optional specific active device identifier to wrap WKEK for (wraps all active devices if omitted).
+    #[arg(long)]
+    pub target_device_id: Option<String>,
+
+    /// Override the active local device identifier used to unwrap the current WKEK.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil workspace rotate-wkek` (alias `remove-member`).
+#[derive(Debug, Args)]
+pub struct WorkspaceRotateWkekArgs {
+    /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Optional user identifier(s) to revoke from the workspace before rotating WKEK.
+    #[arg(long = "remove-member")]
+    pub remove_member: Vec<String>,
+
+    /// Optional AEAD cipher suite override for the rotated workspace manifest (defaults to existing suite).
+    #[arg(long, value_enum)]
+    pub cipher: Option<CliCipherSuite>,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil workspace rotate-all`.
+#[derive(Debug, Args)]
+pub struct WorkspaceRotateAllArgs {
+    /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
+    #[arg(long)]
+    pub workspace_id: String,
+
+    /// Rotate ALL team-pool documents even if they are already wrapped under the latest `wk_version`.
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
+
+    /// Optional AEAD cipher suite override for rotated documents (defaults to each document's existing suite).
+    #[arg(long, value_enum)]
+    pub cipher: Option<CliCipherSuite>,
+
+    /// Override the active local device identifier.
+    #[arg(long)]
+    pub device_id: Option<String>,
+
+    /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
+    #[arg(long, alias = "password-stdin", default_value_t = false)]
+    pub passphrase_stdin: bool,
+
+    /// Read a fresh TOTP code from stdin to obtain a step-up assertion.
+    #[arg(long, default_value_t = false)]
+    pub totp_stdin: bool,
+}
+
+/// Arguments for `veil encrypt` (alias `upload`).
 #[derive(Debug, Args)]
 pub struct EncryptArgs {
     /// Opaque workspace identifier owning this document.
@@ -386,7 +519,13 @@ pub struct EncryptArgs {
     #[arg(long = "tag")]
     pub tags: Vec<String>,
 
-    /// Optional additional authorized recipient user ID(s) whose active device keys should also receive wrapped DEKs.
+    /// Opt out of team-pool `WKEK -> DEK` wrapping and use direct per-device X25519 envelopes
+    /// so general workspace members holding `WKEK` cannot unwrap this document.
+    #[arg(long, default_value_t = false)]
+    pub restricted: bool,
+
+    /// Optional additional authorized recipient user ID(s) whose active device keys should also receive
+    /// per-device wrapped DEKs (requires `--restricted`).
     #[arg(long = "recipient-user")]
     pub recipient_user: Vec<String>,
 
@@ -623,6 +762,7 @@ fn render_status_output(
 
 /// Executes a parsed [`Cli`] command with injectable KDF parameters, clock, secret input,
 /// stdout, and stderr for deterministic time-sensitive integration testing.
+#[allow(clippy::too_many_lines)]
 pub async fn run_cli_with_io_and_clock(
     cli: Cli,
     kdf_params: KdfParams,
@@ -703,6 +843,18 @@ pub async fn run_cli_with_io_and_clock(
             }
             WorkspaceCommand::Mount(mount_args) => {
                 let _ = commands::workspace::mount(&mut ctx, mount_args).await?;
+            }
+            WorkspaceCommand::AddMember(add_member_args) => {
+                let _ = commands::workspace::add_member(&mut ctx, add_member_args).await?;
+            }
+            WorkspaceCommand::AddDevice(add_device_args) => {
+                let _ = commands::workspace::add_device(&mut ctx, add_device_args).await?;
+            }
+            WorkspaceCommand::RotateWkek(rotate_args) => {
+                let _ = commands::workspace::rotate_wkek(&mut ctx, rotate_args).await?;
+            }
+            WorkspaceCommand::RotateAll(rotate_all_args) => {
+                let _ = commands::workspace::rotate_all(&mut ctx, rotate_all_args).await?;
             }
         },
         Commands::Encrypt(args) => {
@@ -948,6 +1100,129 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(share.command, Commands::Share(_)));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clap_parses_m5_wkek_subcommands_aliases_and_rejects_secret_argv_flags() {
+        // M5 aliases (`upload`/`download`), `--restricted`, and `workspace` subcommands.
+        let upload_restricted = Cli::try_parse_from([
+            "veil",
+            "upload",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--input",
+            "/tmp/exec.pdf",
+            "--virtual-path",
+            "/Exec/Comp.pdf",
+            "--restricted",
+        ])
+        .unwrap();
+        assert!(matches!(
+            upload_restricted.command,
+            Commands::Encrypt(EncryptArgs {
+                restricted: true,
+                ..
+            })
+        ));
+
+        let download = Cli::try_parse_from([
+            "veil",
+            "download",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--resource-id",
+            "res_doc_1",
+            "--inspect-only",
+        ])
+        .unwrap();
+        assert!(matches!(download.command, Commands::Open(_)));
+
+        let add_member = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "add-member",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--user-id",
+            "usr_alice",
+            "--role",
+            "editor",
+            "--passphrase-stdin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_member.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::AddMember(_)
+            })
+        ));
+
+        let add_device = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "add-device",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--target-device-id",
+            "dev_laptop_2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_device.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::AddDevice(_)
+            })
+        ));
+
+        let rotate_wkek = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "remove-member",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--remove-member",
+            "usr_alice",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rotate_wkek.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::RotateWkek(_)
+            })
+        ));
+
+        let rotate_all = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "rotate-all",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rotate_all.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::RotateAll(WorkspaceRotateAllArgs { force: true, .. })
+            })
+        ));
+
+        // Security invariant: new workspace subcommands must never accept --passphrase / --password.
+        for subcmd in ["add-member", "add-device", "rotate-wkek", "rotate-all"] {
+            assert!(
+                Cli::try_parse_from([
+                    "veil",
+                    "workspace",
+                    subcmd,
+                    "--workspace-id",
+                    "ws_00000000-0000-4000-8000-000000000001",
+                    "--passphrase",
+                    "leak",
+                ])
+                .is_err()
+            );
+        }
     }
 
     #[test]
