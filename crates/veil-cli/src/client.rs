@@ -757,6 +757,8 @@ struct RevokeWorkspaceRolePayload<'a> {
     user_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     resource_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    workspace_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -1068,6 +1070,35 @@ impl VeilApiClient {
         let payload = RevokeWorkspaceRolePayload {
             user_id: user_id.as_str(),
             resource_id: resource_id.map(ResourceId::as_str),
+            workspace_only: false,
+        };
+        let resp = self
+            .send_json(
+                Method::POST,
+                &path,
+                Some(access_token),
+                step_up_token,
+                &payload,
+            )
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Revokes ONLY a user's workspace-level (`resource_id = None`) RBAC role and manifest
+    /// envelopes via `POST /v1/policies/{workspace_id}/roles/revoke` with `workspace_only: true`,
+    /// preserving any independent resource-scoped role bindings and restricted-document envelopes.
+    pub async fn revoke_workspace_level_role_only(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> Result<RoleRevokeResponseDto, CliError> {
+        let path = format!("/v1/policies/{}/roles/revoke", workspace_id.as_str());
+        let payload = RevokeWorkspaceRolePayload {
+            user_id: user_id.as_str(),
+            resource_id: None,
+            workspace_only: true,
         };
         let resp = self
             .send_json(

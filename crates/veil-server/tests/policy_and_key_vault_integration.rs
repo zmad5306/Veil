@@ -2429,6 +2429,41 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         .unwrap();
     assert!(
         policy
+            .revoke_workspace_level_role_only(&cascade_ws, &user_id, now)
+            .await
+            .unwrap()
+    );
+    let remaining_after_ws_only = policy
+        .list_user_role_assignments(&cascade_ws, &user_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining_after_ws_only.len(),
+        1,
+        "workspace-only revocation MUST preserve resource-scoped roles"
+    );
+    assert_eq!(
+        remaining_after_ws_only[0]
+            .resource_id
+            .as_ref()
+            .map(ResourceId::as_str),
+        Some("res_pg_child")
+    );
+    // Re-grant workspace role and confirm full revocation cascades to all resource-scoped roles.
+    policy
+        .upsert_role_assignment(veil_server::WorkspaceRoleAssignment {
+            workspace_id: cascade_ws.clone(),
+            resource_id: None,
+            user_id: user_id.clone(),
+            role: WorkspaceRole::Editor,
+            granted_by: user_id.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        policy
             .revoke_role_assignment(&cascade_ws, None, &user_id, now)
             .await
             .unwrap()
@@ -2602,6 +2637,32 @@ async fn in_memory_key_vault_envelope_id_uniqueness_revoked_slot_and_role_cascad
             resource_id: Some(res.clone()),
             user_id: uid.clone(),
             role: WorkspaceRole::Owner,
+            granted_by: uid.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        srv.policy_store
+            .revoke_workspace_level_role_only(&ws, &uid, now)
+            .await
+            .unwrap()
+    );
+    let remaining_inmem = srv
+        .policy_store
+        .list_user_role_assignments(&ws, &uid)
+        .await
+        .unwrap();
+    assert_eq!(remaining_inmem.len(), 1);
+    assert_eq!(remaining_inmem[0].resource_id.as_ref(), Some(&res));
+
+    srv.policy_store
+        .upsert_role_assignment(veil_server::WorkspaceRoleAssignment {
+            workspace_id: ws.clone(),
+            resource_id: None,
+            user_id: uid.clone(),
+            role: WorkspaceRole::Editor,
             granted_by: uid.clone(),
             granted_at: now,
             revoked_at: None,

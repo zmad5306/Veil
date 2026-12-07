@@ -1962,6 +1962,302 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
         "expected actionable rotate-wkek error on revoked-at-version re-add, got: {readd_err}"
     );
 
+    // Failed `add-member --role editor` MUST have rolled back the newly granted role so `member_a`
+    // has NO active workspace role and STILL gets 403 on team-pool retrieval!
+    h.refresh_admin_step_up(&mut admin).await;
+    let roles_after_failed_add: Value = h
+        .http
+        .get(h.url(&format!("/v1/policies/{workspace_id}/roles")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_a_active_roles: Vec<&Value> = roles_after_failed_add["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["user_id"].as_str() == Some(member_a.user_id.as_str()) && r["revoked_at"].is_null()
+        })
+        .collect();
+    assert_eq!(
+        member_a_active_roles.len(),
+        0,
+        "failed add-member must roll back newly granted workspace role for member_a, found: {member_a_active_roles:?}"
+    );
+
+    h.advance_totp_window();
+    let mut member_a_open_in = ScriptedSecretInput::from_stdin_lines([
+        member_a.passphrase.clone(),
+        h.generate_totp_code(&member_a.totp_secret),
+    ]);
+    let member_a_open_err = h
+        .run_cli(
+            &member_a.config_dir,
+            &[
+                "--json",
+                "open",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_allow,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut member_a_open_in,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        member_a_open_err.http_status(),
+        Some(403),
+        "member_a must remain blocked (403) on team-pool retrieval after failed add-member rollback"
+    );
+
+    // Pre-existing restricted-doc guest preservation: grant `member_a` ONLY a resource-scoped
+    // viewer role on `res_restr` + share the restricted doc DEK with them, then re-run failing
+    // `add-member --role editor` (ENVELOPE_REVOKED_AT_VERSION). Workspace-only rollback MUST revoke
+    // the newly granted workspace role while leaving `member_a`'s restricted-doc role and envelope intact!
+    h.refresh_admin_step_up(&mut admin).await;
+    let grant_restr_role = h
+        .http
+        .post(h.url(&format!("/v1/policies/{workspace_id}/roles")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({
+            "user_id": member_a.user_id,
+            "role": "viewer",
+            "resource_id": res_restr,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grant_restr_role.status(), StatusCode::CREATED);
+
+    h.advance_totp_window();
+    let mut share_restr_a_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let share_restr_a_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "share",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_restr,
+                "--recipient-user",
+                &member_a.user_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut share_restr_a_in,
+        )
+        .await
+        .unwrap_err();
+    // Server stores the restricted-doc per-device DEK envelope, then rejects manifest WKEK share
+    // because `member_a` is a resource-only guest without a workspace-level role.
+    assert_eq!(share_restr_a_err.http_status(), Some(409));
+    assert_eq!(
+        share_restr_a_err.server_code(),
+        Some("RECIPIENT_NOT_IN_WORKSPACE")
+    );
+
+    // Confirm `member_a` can open `res_restr` as a restricted-document guest BEFORE failed add-member.
+    h.advance_totp_window();
+    let mut member_a_restr_before_in = ScriptedSecretInput::from_stdin_lines([
+        member_a.passphrase.clone(),
+        h.generate_totp_code(&member_a.totp_secret),
+    ]);
+    let member_a_restr_before = h
+        .run_cli(
+            &member_a.config_dir,
+            &[
+                "--json",
+                "open",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_restr,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut member_a_restr_before_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(
+        member_a_restr_before["plaintext_sha256"],
+        sha256_hex(b"RESTRICTED_DOC_V1")
+    );
+
+    h.advance_totp_window();
+    let mut readd_guest_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let readd_guest_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &workspace_id,
+                "--user-id",
+                &member_a.user_id,
+                "--role",
+                "editor",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut readd_guest_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        readd_guest_err
+            .to_string()
+            .contains("veil workspace rotate-wkek"),
+        "expected rotate-wkek error for restricted guest with revoked WKEK, got: {readd_guest_err}"
+    );
+
+    // Verify member_a has NO workspace-level role, STILL gets 403 on team-pool `res_allow`,
+    // AND can STILL open their pre-existing restricted document `res_restr`!
+    h.refresh_admin_step_up(&mut admin).await;
+    let roles_after_guest_rollback: Value = h
+        .http
+        .get(h.url(&format!("/v1/policies/{workspace_id}/roles")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_a_ws_roles: Vec<&Value> = roles_after_guest_rollback["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["user_id"].as_str() == Some(member_a.user_id.as_str())
+                && r["resource_id"].is_null()
+                && r["revoked_at"].is_null()
+        })
+        .collect();
+    assert_eq!(
+        member_a_ws_roles.len(),
+        0,
+        "workspace-only rollback must remove newly granted workspace role for restricted guest"
+    );
+
+    h.advance_totp_window();
+    let mut member_a_restr_open_in = ScriptedSecretInput::from_stdin_lines([
+        member_a.passphrase.clone(),
+        h.generate_totp_code(&member_a.totp_secret),
+    ]);
+    let member_a_restr_open = h
+        .run_cli(
+            &member_a.config_dir,
+            &[
+                "--json",
+                "open",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_restr,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut member_a_restr_open_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(
+        member_a_restr_open["plaintext_sha256"],
+        sha256_hex(b"RESTRICTED_DOC_V1"),
+        "failed add-member rollback must preserve pre-existing restricted-doc guest access"
+    );
+
+    // Pre-existing workspace role preservation: `member_c` already holds workspace `editor`.
+    // When `add-member --role viewer` fails downstream (injected 403 on device keys), `member_c`
+    // MUST retain their exact pre-existing `editor` role (neither downgraded nor revoked).
+    faults
+        .deny_device_keys_403
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.advance_totp_window();
+    let mut member_c_fail_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let member_c_fail_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &workspace_id,
+                "--user-id",
+                &member_c.user_id,
+                "--role",
+                "viewer",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut member_c_fail_in,
+        )
+        .await
+        .unwrap_err();
+    faults
+        .deny_device_keys_403
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(member_c_fail_err.http_status(), Some(403));
+
+    h.refresh_admin_step_up(&mut admin).await;
+    let roles_after_member_c_fail: Value = h
+        .http
+        .get(h.url(&format!("/v1/policies/{workspace_id}/roles")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let preserved_ws_roles: Vec<&str> = roles_after_member_c_fail["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["user_id"].as_str() == Some(member_c.user_id.as_str())
+                && r["resource_id"].is_null()
+                && r["revoked_at"].is_null()
+        })
+        .filter_map(|r| r["role"].as_str())
+        .collect();
+    assert_eq!(
+        preserved_ws_roles,
+        vec!["editor"],
+        "failed add-member must preserve pre-existing workspace role unchanged for member_c"
+    );
+
     // [Item 7] Concurrent lost-update window in `rotate-wkek`: mutate old manifest blob on disk
     // while `rotate-wkek` is mid-flight -> MUST abort with StorageError::Conflict and leave wk_version=1!
     let old_manifest_disk_path = workspace_dir.join(&manifest_blob_v1);

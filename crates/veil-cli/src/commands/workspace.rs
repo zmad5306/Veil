@@ -617,11 +617,258 @@ async fn add_member_inner(
 ) -> Result<WorkspaceAddMemberOutput, CliError> {
     let device_id = resolve_device_id(session, args.device_id.as_deref())?;
     let keypair_handle = unlock_device_keypair(ctx, session, &device_id, args.passphrase_stdin)?;
-    ensure_step_up(ctx, session, args.totp_stdin).await?;
+    if let Err(err) = ensure_step_up(ctx, session, args.totp_stdin).await {
+        keypair_handle.purge_now();
+        return Err(err);
+    }
 
+    let mut role_newly_granted = false;
+    let mut prior_workspace_role: Option<String> = None;
     if let Some(ref role) = normalized_role {
-        let assign_res = ctx
+        let existing_roles = match ctx
             .api
+            .list_workspace_roles(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                core_ws_id,
+                false,
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        };
+        prior_workspace_role = existing_roles
+            .roles
+            .iter()
+            .find(|r| {
+                r.resource_id.is_none()
+                    && r.revoked_at.is_none()
+                    && r.user_id == target_user_id.as_str()
+            })
+            .map(|r| r.role.clone());
+
+        // Only assign the workspace-level role up front when the target user does not already hold
+        // an active workspace role (required so device-key lookup and manifest share succeed).
+        // For users who already hold an active workspace role (e.g., upgrading `viewer` -> `editor`),
+        // defer the role update until after wrap+share succeeds so a downstream failure never leaves
+        // their pre-existing role modified or revoked.
+        if prior_workspace_role.is_none() {
+            let assign_res = ctx
+                .api
+                .assign_workspace_role(
+                    &session.access_token,
+                    session.step_up_token.as_ref(),
+                    core_ws_id,
+                    target_user_id,
+                    role,
+                )
+                .await;
+            match assign_res {
+                Ok(()) => {
+                    role_newly_granted = true;
+                }
+                Err(err) if err.http_status() == Some(409) => {}
+                Err(err) => {
+                    keypair_handle.purge_now();
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let wrap_and_share_res: Result<(u32, Vec<String>, u64), CliError> = async {
+        let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+        let recipient_keys_resp = ctx
+            .api
+            .get_user_device_public_keys(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                target_user_id,
+                core_ws_id,
+                Some(&manifest_res_id),
+                &device_id,
+            )
+            .await?;
+
+        let mut target_devices: Vec<(String, veil_crypto::X25519PublicKey)> = Vec::new();
+        for dev in &recipient_keys_resp.devices {
+            if dev.status == "active" {
+                let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                target_devices.push((dev.device_id.clone(), pk));
+            }
+        }
+        if target_devices.is_empty() {
+            return Err(CliError::InvalidInput(format!(
+                "target user `{target_user_id}` has no active enrolled X25519 devices"
+            )));
+        }
+
+        let retrieved = ephemeral_retrieve_verified(
+            ctx,
+            session,
+            core_ws_id,
+            &manifest_res_id,
+            &device_id,
+            None,
+        )
+        .await?;
+        let wk_version = retrieved.current_key_version;
+        let caller_env =
+            find_active_device_envelope(&retrieved.envelopes, device_id.as_str(), wk_version)?;
+
+        let (wkek_buf, cipher_suite) = keypair_handle.with_lock(|kp| {
+            unwrap_workspace_key_from_server(
+                caller_env,
+                kp.secret_key(),
+                core_ws_id.as_str(),
+                device_id.as_str(),
+                wk_version,
+                MemoryLockPolicy::BestEffort,
+            )
+        })?;
+        keypair_handle.purge_now();
+
+        let wkek_handle = ctx.registry.register_secret(wkek_buf);
+        let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
+
+        // O(1) wrapping: wrap WKEK ONCE per active device of the new member.
+        let mut wrapped_envelopes: Vec<WrappedEnvelopeInputDto> =
+            Vec::with_capacity(target_devices.len());
+        for (rec_dev_id, rec_pk) in &target_devices {
+            let wrapped = wkek_handle.with_lock(|wkek| {
+                wrap_workspace_key_for_server(
+                    wkek,
+                    core_ws_id.as_str(),
+                    target_user_id.as_str(),
+                    rec_dev_id,
+                    cipher_suite,
+                    wk_version,
+                    wrap_alg,
+                    rec_pk,
+                )
+            });
+            match wrapped {
+                Ok(env) => wrapped_envelopes.push(env),
+                Err(err) => {
+                    wkek_handle.purge_now();
+                    return Err(err);
+                }
+            }
+        }
+        wkek_handle.purge_now();
+
+        let shared_envelopes = match ctx
+            .api
+            .share_resource_envelopes(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                core_ws_id,
+                &manifest_res_id,
+                &device_id,
+                &wrapped_envelopes,
+            )
+            .await
+        {
+            Ok(resp) => resp.shared_envelopes,
+            Err(CliError::Server {
+                status: 409,
+                ref code,
+                ..
+            }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
+                return Err(revoked_envelope_readd_error(
+                    core_ws_id,
+                    target_user_id,
+                    wk_version,
+                ));
+            }
+            Err(CliError::Server {
+                status: 409,
+                ref code,
+                ..
+            }) if code == "ENVELOPE_VERSION_CONFLICT" => {
+                // Idempotent fallback when a subset of target devices already holds an active WKEK at wk_version.
+                let mut total = 0u64;
+                for env in &wrapped_envelopes {
+                    match ctx
+                        .api
+                        .share_resource_envelopes(
+                            &session.access_token,
+                            session.step_up_token.as_ref(),
+                            core_ws_id,
+                            &manifest_res_id,
+                            &device_id,
+                            std::slice::from_ref(env),
+                        )
+                        .await
+                    {
+                        Ok(resp) => total = total.saturating_add(resp.shared_envelopes),
+                        Err(CliError::Server {
+                            status: 409,
+                            ref code,
+                            ..
+                        }) if code == "ENVELOPE_VERSION_CONFLICT" => {}
+                        Err(CliError::Server {
+                            status: 409,
+                            ref code,
+                            ..
+                        }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
+                            return Err(revoked_envelope_readd_error(
+                                core_ws_id,
+                                target_user_id,
+                                wk_version,
+                            ));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                total
+            }
+            Err(err) => return Err(err),
+        };
+
+        let wrapped_device_ids: Vec<String> =
+            target_devices.into_iter().map(|(id, _)| id).collect();
+        Ok((wk_version, wrapped_device_ids, shared_envelopes))
+    }
+    .await;
+
+    keypair_handle.purge_now();
+    let (wk_version, wrapped_device_ids, shared_envelopes) = match wrap_and_share_res {
+        Ok(res) => res,
+        Err(err) => {
+            if role_newly_granted
+                && let Err(rollback_err) = ctx
+                    .api
+                    .revoke_workspace_level_role_only(
+                        &session.access_token,
+                        session.step_up_token.as_ref(),
+                        core_ws_id,
+                        target_user_id,
+                    )
+                    .await
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    user_id = %target_user_id,
+                    error = %rollback_err,
+                    "failed to roll back newly granted workspace role after add-member error"
+                );
+                eprintln!(
+                    "warning: failed to roll back newly granted workspace role for `{target_user_id}` in workspace `{core_ws_id}`: {rollback_err}"
+                );
+            }
+            return Err(err);
+        }
+    };
+    if let Some(ref role) = normalized_role
+        && prior_workspace_role.is_some()
+        && prior_workspace_role.as_deref() != Some(role.as_str())
+    {
+        ctx.api
             .assign_workspace_role(
                 &session.access_token,
                 session.step_up_token.as_ref(),
@@ -629,154 +876,8 @@ async fn add_member_inner(
                 target_user_id,
                 role,
             )
-            .await;
-        if let Err(err) = assign_res
-            && err.http_status() != Some(409)
-        {
-            keypair_handle.purge_now();
-            return Err(err);
-        }
-    }
-
-    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
-    let recipient_keys_resp = ctx
-        .api
-        .get_user_device_public_keys(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            target_user_id,
-            core_ws_id,
-            Some(&manifest_res_id),
-            &device_id,
-        )
-        .await?;
-
-    let mut target_devices: Vec<(String, veil_crypto::X25519PublicKey)> = Vec::new();
-    for dev in &recipient_keys_resp.devices {
-        if dev.status == "active" {
-            let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
-            target_devices.push((dev.device_id.clone(), pk));
-        }
-    }
-    if target_devices.is_empty() {
-        keypair_handle.purge_now();
-        return Err(CliError::InvalidInput(format!(
-            "target user `{target_user_id}` has no active enrolled X25519 devices"
-        )));
-    }
-
-    let retrieved =
-        ephemeral_retrieve_verified(ctx, session, core_ws_id, &manifest_res_id, &device_id, None)
             .await?;
-    let wk_version = retrieved.current_key_version;
-    let caller_env =
-        find_active_device_envelope(&retrieved.envelopes, device_id.as_str(), wk_version)?;
-
-    let (wkek_buf, cipher_suite) = keypair_handle.with_lock(|kp| {
-        unwrap_workspace_key_from_server(
-            caller_env,
-            kp.secret_key(),
-            core_ws_id.as_str(),
-            device_id.as_str(),
-            wk_version,
-            MemoryLockPolicy::BestEffort,
-        )
-    })?;
-    keypair_handle.purge_now();
-
-    let wkek_handle = ctx.registry.register_secret(wkek_buf);
-    let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
-
-    // O(1) wrapping: wrap WKEK ONCE per active device of the new member.
-    let mut wrapped_envelopes: Vec<WrappedEnvelopeInputDto> =
-        Vec::with_capacity(target_devices.len());
-    for (rec_dev_id, rec_pk) in &target_devices {
-        let wrapped = wkek_handle.with_lock(|wkek| {
-            wrap_workspace_key_for_server(
-                wkek,
-                core_ws_id.as_str(),
-                target_user_id.as_str(),
-                rec_dev_id,
-                cipher_suite,
-                wk_version,
-                wrap_alg,
-                rec_pk,
-            )
-        })?;
-        wrapped_envelopes.push(wrapped);
     }
-    wkek_handle.purge_now();
-
-    let shared_envelopes = match ctx
-        .api
-        .share_resource_envelopes(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            core_ws_id,
-            &manifest_res_id,
-            &device_id,
-            &wrapped_envelopes,
-        )
-        .await
-    {
-        Ok(resp) => resp.shared_envelopes,
-        Err(CliError::Server {
-            status: 409,
-            ref code,
-            ..
-        }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
-            return Err(revoked_envelope_readd_error(
-                core_ws_id,
-                target_user_id,
-                wk_version,
-            ));
-        }
-        Err(CliError::Server {
-            status: 409,
-            ref code,
-            ..
-        }) if code == "ENVELOPE_VERSION_CONFLICT" => {
-            // Idempotent fallback when a subset of target devices already holds an active WKEK at wk_version.
-            let mut total = 0u64;
-            for env in &wrapped_envelopes {
-                match ctx
-                    .api
-                    .share_resource_envelopes(
-                        &session.access_token,
-                        session.step_up_token.as_ref(),
-                        core_ws_id,
-                        &manifest_res_id,
-                        &device_id,
-                        std::slice::from_ref(env),
-                    )
-                    .await
-                {
-                    Ok(resp) => total = total.saturating_add(resp.shared_envelopes),
-                    Err(CliError::Server {
-                        status: 409,
-                        ref code,
-                        ..
-                    }) if code == "ENVELOPE_VERSION_CONFLICT" => {}
-                    Err(CliError::Server {
-                        status: 409,
-                        ref code,
-                        ..
-                    }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
-                        return Err(revoked_envelope_readd_error(
-                            core_ws_id,
-                            target_user_id,
-                            wk_version,
-                        ));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            total
-        }
-        Err(err) => return Err(err),
-    };
-
-    let wrapped_device_ids: Vec<String> = target_devices.into_iter().map(|(id, _)| id).collect();
     let output = WorkspaceAddMemberOutput {
         workspace_id: core_ws_id.as_str().to_owned(),
         user_id: target_user_id.as_str().to_owned(),
