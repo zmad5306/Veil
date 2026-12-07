@@ -49,9 +49,10 @@ use veil_server::{
     DeviceRevocationResult, DeviceTrustPosture, ExchangeSessionManager, ExchangeSessionStore,
     HardwareIsolationPosture, InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore,
     InMemoryPolicyStore, IpCidr, KeyRotationResult, KeyVaultStore, OpaqueResourceRecord,
-    STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, ServerError, SignedCapabilityClaim,
-    TestClock, UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedKeyEnvelopeRecord,
-    build_router, verify_audit_chain,
+    PolicyStore as _, STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, ServerError,
+    SignedCapabilityClaim, TestClock, UserKeyRevocationResult, WorkspaceRole,
+    WorkspaceRoleAssignment, WorkspaceWrappedDekRecord, WrappedKeyEnvelopeRecord, build_router,
+    verify_audit_chain,
 };
 
 /// Spy wrapper around [`InMemoryKeyVaultStore`] that counts every invocation of
@@ -349,6 +350,7 @@ struct KeyDistTestServer {
     base_url: String,
     client: Client,
     clock: Arc<TestClock>,
+    policy_store: Arc<InMemoryPolicyStore>,
     key_vault: Arc<SpyKeyVaultStore>,
     audit_store: Arc<InMemoryAuditStore>,
     bootstrap_token: String,
@@ -411,7 +413,7 @@ impl KeyDistTestServer {
         let state = AppState::with_all_stores(
             Arc::new(config),
             identity_store,
-            policy_store,
+            Arc::clone(&policy_store) as Arc<dyn veil_server::PolicyStore>,
             Arc::clone(&key_vault) as Arc<dyn KeyVaultStore>,
             Arc::clone(&audit_store) as Arc<dyn veil_server::AuditStore>,
             exchange_sessions,
@@ -436,6 +438,7 @@ impl KeyDistTestServer {
             base_url: format!("http://{addr}"),
             client: Client::new(),
             clock,
+            policy_store,
             key_vault,
             audit_store,
             bootstrap_token,
@@ -4223,9 +4226,54 @@ async fn m5_followup_manifest_lockdown_workspace_membership_and_cascade_revocati
         assert_eq!(resp.status(), StatusCode::CREATED);
     }
 
-    // Give `guest` resource-scoped editor/owner roles ONLY (no workspace-level role).
+    // Resource-scoped role assignment targeting manifest IDs (canonical & legacy) MUST be rejected via HTTP.
+    for manifest_id in [
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+    ] {
+        let resp = srv
+            .client
+            .post(srv.url(&format!("/v1/policies/{ws_id}/roles")))
+            .bearer_auth(&admin.access_token)
+            .header(STEP_UP_HEADER, &admin.step_up_token)
+            .json(&json!({
+                "user_id": guest.user_id,
+                "role": "owner",
+                "resource_id": manifest_id,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"]["code"],
+            "RESERVED_MANIFEST_RESOURCE_ID"
+        );
+    }
+
+    // Defense-in-depth: seed legacy/direct-DB resource-scoped Owner roles on both manifest IDs
+    // so we prove EVERY manifest endpoint ignores resource-scoped manifest roles and enforces
+    // `PolicyScope::Workspace`.
+    for manifest_id in [
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+    ] {
+        srv.policy_store
+            .upsert_role_assignment(WorkspaceRoleAssignment {
+                workspace_id: WorkspaceId::new(ws_id).unwrap(),
+                resource_id: Some(ResourceId::new(manifest_id).unwrap()),
+                user_id: UserId::new(&guest.user_id).unwrap(),
+                role: WorkspaceRole::Owner,
+                granted_by: UserId::new(&admin.user_id).unwrap(),
+                granted_at: srv.clock.now(),
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Give `guest` resource-scoped roles ONLY (no workspace-level role).
     for (res_id, role) in [
-        (WORKSPACE_MANIFEST_RESOURCE_ID, "owner"),
         ("res_team_doc", "editor"),
         ("res_guest_team_create", "editor"),
         ("res_restricted_guest_doc", "viewer"),
@@ -4376,58 +4424,136 @@ async fn m5_followup_manifest_lockdown_workspace_membership_and_cascade_revocati
         .unwrap();
     assert_eq!(owner_init.status(), StatusCode::CREATED);
 
-    // Resource-only Owner on `res_workspace_manifest` MUST also be denied 403 on manifest SHARE and ROTATE
-    // (both evaluate PolicyScope::Workspace, ignoring resource-scoped role bindings).
-    let guest_share_manifest = srv
-        .client
-        .post(srv.url(&format!(
-            "/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/share"
-        )))
-        .bearer_auth(&guest.access_token)
-        .header(STEP_UP_HEADER, &guest.step_up_token)
-        .json(&json!({
-            "device_id": "dev_fix_guest",
-            "envelopes": [
-                build_real_wrapped_envelope_json(
-                    &editor.user_id, "dev_fix_editor", editor_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
-                ).0,
-            ],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(guest_share_manifest.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        guest_share_manifest.json::<Value>().await.unwrap()["error"]["code"],
-        "NO_ROLE_ASSIGNMENT"
-    );
+    // Resource-only Owner on manifest IDs (canonical & legacy) MUST be denied 403 NO_ROLE_ASSIGNMENT
+    // across ALL manifest endpoints (share, rotate, revoke, exchange session, envelope retrieve, and
+    // cross-user device-key lookup), proving every handler evaluates `PolicyScope::Workspace`.
+    for manifest_id in [
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+    ] {
+        let guest_share_manifest = srv
+            .client
+            .post(srv.url(&format!(
+                "/v1/workspaces/{ws_id}/resources/{manifest_id}/share"
+            )))
+            .bearer_auth(&guest.access_token)
+            .header(STEP_UP_HEADER, &guest.step_up_token)
+            .json(&json!({
+                "device_id": "dev_fix_guest",
+                "envelopes": [
+                    build_real_wrapped_envelope_json(
+                        &editor.user_id, "dev_fix_editor", editor_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                    ).0,
+                ],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_share_manifest.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            guest_share_manifest.json::<Value>().await.unwrap()["error"]["code"],
+            "NO_ROLE_ASSIGNMENT"
+        );
 
-    let guest_rotate_manifest = srv
-        .client
-        .post(srv.url("/v1/keys/rotate"))
-        .bearer_auth(&guest.access_token)
-        .header(STEP_UP_HEADER, &guest.step_up_token)
-        .json(&json!({
-            "workspace_id": ws_id,
-            "resource_id": WORKSPACE_MANIFEST_RESOURCE_ID,
-            "new_blob_id": "blob_m_v2_guest_hijack",
-            "new_key_version": 2,
-            "expected_current_key_version": 1,
-            "device_id": "dev_fix_guest",
-            "envelopes": [
-                build_real_wrapped_envelope_json(
-                    &owner.user_id, "dev_fix_owner", owner_kp.public_key(), &wkek_v1, 2, b"wkek-v2"
-                ).0,
-            ],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(guest_rotate_manifest.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        guest_rotate_manifest.json::<Value>().await.unwrap()["error"]["code"],
-        "NO_ROLE_ASSIGNMENT"
-    );
+        let guest_rotate_manifest = srv
+            .client
+            .post(srv.url("/v1/keys/rotate"))
+            .bearer_auth(&guest.access_token)
+            .header(STEP_UP_HEADER, &guest.step_up_token)
+            .json(&json!({
+                "workspace_id": ws_id,
+                "resource_id": manifest_id,
+                "new_blob_id": "blob_m_v2_guest_hijack",
+                "new_key_version": 2,
+                "expected_current_key_version": 1,
+                "device_id": "dev_fix_guest",
+                "envelopes": [
+                    build_real_wrapped_envelope_json(
+                        &owner.user_id, "dev_fix_owner", owner_kp.public_key(), &wkek_v1, 2, b"wkek-v2"
+                    ).0,
+                ],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_rotate_manifest.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            guest_rotate_manifest.json::<Value>().await.unwrap()["error"]["code"],
+            "NO_ROLE_ASSIGNMENT"
+        );
+
+        let guest_revoke_manifest = srv
+            .client
+            .post(srv.url(&format!(
+                "/v1/workspaces/{ws_id}/resources/{manifest_id}/revoke"
+            )))
+            .bearer_auth(&guest.access_token)
+            .header(STEP_UP_HEADER, &guest.step_up_token)
+            .json(&json!({
+                "device_id": "dev_fix_guest",
+                "revoke_all": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_revoke_manifest.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            guest_revoke_manifest.json::<Value>().await.unwrap()["error"]["code"],
+            "NO_ROLE_ASSIGNMENT"
+        );
+
+        let guest_exchange_manifest = srv
+            .client
+            .post(srv.url("/v1/keys/exchange/session"))
+            .bearer_auth(&guest.access_token)
+            .header(STEP_UP_HEADER, &guest.step_up_token)
+            .json(&json!({
+                "workspace_id": ws_id,
+                "resource_id": manifest_id,
+                "device_id": "dev_fix_guest",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_exchange_manifest.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            guest_exchange_manifest.json::<Value>().await.unwrap()["error"]["code"],
+            "NO_ROLE_ASSIGNMENT"
+        );
+
+        let guest_get_manifest = srv
+            .client
+            .get(srv.url(&format!(
+                "/v1/keys/envelopes/{manifest_id}?workspace_id={ws_id}&device_id=dev_fix_guest"
+            )))
+            .bearer_auth(&guest.access_token)
+            .header(STEP_UP_HEADER, &guest.step_up_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_get_manifest.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            guest_get_manifest.json::<Value>().await.unwrap()["error"]["code"],
+            "NO_ROLE_ASSIGNMENT"
+        );
+
+        let guest_enum_device_keys = srv
+            .client
+            .get(srv.url(&format!(
+                "/v1/users/{}/devices/public-keys?workspace_id={ws_id}&resource_id={manifest_id}&device_id=dev_fix_guest",
+                owner.user_id
+            )))
+            .bearer_auth(&guest.access_token)
+            .header(STEP_UP_HEADER, &guest.step_up_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest_enum_device_keys.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            guest_enum_device_keys.json::<Value>().await.unwrap()["error"]["code"],
+            "NO_ROLE_ASSIGNMENT"
+        );
+    }
 
     // Owner creates 1 team-pool doc (`res_team_doc`) and 1 restricted doc (`res_restricted_guest_doc` for guest).
     let create_team = srv
@@ -4655,5 +4781,92 @@ async fn m5_followup_manifest_lockdown_workspace_membership_and_cascade_revocati
     assert_eq!(
         zero_cas.json::<Value>().await.unwrap()["error"]["code"],
         "INVALID_KEY_VERSION"
+    );
+
+    // `workspace_only: true` cannot be combined with `resource_id`.
+    let bad_ws_only = srv
+        .client
+        .post(srv.url(&format!("/v1/policies/{ws_id}/roles/revoke")))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "user_id": guest.user_id,
+            "resource_id": "res_restricted_guest_doc",
+            "workspace_only": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ws_only.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_ws_only.json::<Value>().await.unwrap()["error"]["code"],
+        "INVALID_REVOKE_SCOPE"
+    );
+
+    // Grant `guest` a temporary workspace-level role, then revoke it with `workspace_only: true`.
+    // Their team-pool access must be blocked again while their pre-existing restricted-doc role
+    // and per-device DEK envelope (`res_restricted_guest_doc`) remain completely intact.
+    let grant_guest_ws = srv
+        .client
+        .post(srv.url(&format!("/v1/policies/{ws_id}/roles")))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "user_id": guest.user_id,
+            "role": "editor",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grant_guest_ws.status(), StatusCode::CREATED);
+
+    let revoke_guest_ws_only = srv
+        .client
+        .post(srv.url(&format!("/v1/policies/{ws_id}/roles/revoke")))
+        .bearer_auth(&owner.access_token)
+        .header(STEP_UP_HEADER, &owner.step_up_token)
+        .json(&json!({
+            "user_id": guest.user_id,
+            "workspace_only": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_guest_ws_only.status(), StatusCode::OK);
+    let revoke_guest_body: Value = revoke_guest_ws_only.json().await.unwrap();
+    assert_eq!(revoke_guest_body["revoked"], true);
+
+    let guest_team_after_ws_only = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_team_doc?workspace_id={ws_id}&device_id=dev_fix_guest"
+        )))
+        .bearer_auth(&guest.access_token)
+        .header(STEP_UP_HEADER, &guest.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_team_after_ws_only.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        guest_team_after_ws_only.json::<Value>().await.unwrap()["error"]["code"],
+        "WORKSPACE_MEMBERSHIP_REQUIRED"
+    );
+
+    let guest_restricted_after_ws_only = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_restricted_guest_doc?workspace_id={ws_id}&device_id=dev_fix_guest"
+        )))
+        .bearer_auth(&guest.access_token)
+        .header(STEP_UP_HEADER, &guest.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_restricted_after_ws_only.status(), StatusCode::OK);
+    let guest_restricted_body: Value = guest_restricted_after_ws_only.json().await.unwrap();
+    assert_eq!(
+        guest_restricted_body["envelopes"].as_array().unwrap().len(),
+        1,
+        "workspace_only rollback must preserve pre-existing restricted-document envelopes"
     );
 }

@@ -617,9 +617,13 @@ async fn add_member_inner(
 ) -> Result<WorkspaceAddMemberOutput, CliError> {
     let device_id = resolve_device_id(session, args.device_id.as_deref())?;
     let keypair_handle = unlock_device_keypair(ctx, session, &device_id, args.passphrase_stdin)?;
-    ensure_step_up(ctx, session, args.totp_stdin).await?;
+    if let Err(err) = ensure_step_up(ctx, session, args.totp_stdin).await {
+        keypair_handle.purge_now();
+        return Err(err);
+    }
 
     let mut role_newly_granted = false;
+    let mut prior_workspace_role: Option<String> = None;
     if let Some(ref role) = normalized_role {
         let existing_roles = match ctx
             .api
@@ -637,30 +641,41 @@ async fn add_member_inner(
                 return Err(err);
             }
         };
-        let had_active_workspace_role = existing_roles.roles.iter().any(|r| {
-            r.resource_id.is_none()
-                && r.revoked_at.is_none()
-                && r.user_id == target_user_id.as_str()
-        });
+        prior_workspace_role = existing_roles
+            .roles
+            .iter()
+            .find(|r| {
+                r.resource_id.is_none()
+                    && r.revoked_at.is_none()
+                    && r.user_id == target_user_id.as_str()
+            })
+            .map(|r| r.role.clone());
 
-        let assign_res = ctx
-            .api
-            .assign_workspace_role(
-                &session.access_token,
-                session.step_up_token.as_ref(),
-                core_ws_id,
-                target_user_id,
-                role,
-            )
-            .await;
-        match assign_res {
-            Ok(()) => {
-                role_newly_granted = !had_active_workspace_role;
-            }
-            Err(err) if err.http_status() == Some(409) => {}
-            Err(err) => {
-                keypair_handle.purge_now();
-                return Err(err);
+        // Only assign the workspace-level role up front when the target user does not already hold
+        // an active workspace role (required so device-key lookup and manifest share succeed).
+        // For users who already hold an active workspace role (e.g., upgrading `viewer` -> `editor`),
+        // defer the role update until after wrap+share succeeds so a downstream failure never leaves
+        // their pre-existing role modified or revoked.
+        if prior_workspace_role.is_none() {
+            let assign_res = ctx
+                .api
+                .assign_workspace_role(
+                    &session.access_token,
+                    session.step_up_token.as_ref(),
+                    core_ws_id,
+                    target_user_id,
+                    role,
+                )
+                .await;
+            match assign_res {
+                Ok(()) => {
+                    role_newly_granted = true;
+                }
+                Err(err) if err.http_status() == Some(409) => {}
+                Err(err) => {
+                    keypair_handle.purge_now();
+                    return Err(err);
+                }
             }
         }
     }
@@ -825,21 +840,44 @@ async fn add_member_inner(
     let (wk_version, wrapped_device_ids, shared_envelopes) = match wrap_and_share_res {
         Ok(res) => res,
         Err(err) => {
-            if role_newly_granted {
-                let _ = ctx
+            if role_newly_granted
+                && let Err(rollback_err) = ctx
                     .api
-                    .revoke_workspace_role(
+                    .revoke_workspace_level_role_only(
                         &session.access_token,
                         session.step_up_token.as_ref(),
                         core_ws_id,
                         target_user_id,
-                        None,
                     )
-                    .await;
+                    .await
+            {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    user_id = %target_user_id,
+                    error = %rollback_err,
+                    "failed to roll back newly granted workspace role after add-member error"
+                );
+                eprintln!(
+                    "warning: failed to roll back newly granted workspace role for `{target_user_id}` in workspace `{core_ws_id}`: {rollback_err}"
+                );
             }
             return Err(err);
         }
     };
+    if let Some(ref role) = normalized_role
+        && prior_workspace_role.is_some()
+        && prior_workspace_role.as_deref() != Some(role.as_str())
+    {
+        ctx.api
+            .assign_workspace_role(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                core_ws_id,
+                target_user_id,
+                role,
+            )
+            .await?;
+    }
     let output = WorkspaceAddMemberOutput {
         workspace_id: core_ws_id.as_str().to_owned(),
         user_id: target_user_id.as_str().to_owned(),

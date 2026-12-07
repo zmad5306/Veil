@@ -26,7 +26,10 @@ use serde_json::json;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 use veil_core::storage::BlobId;
-use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
+use veil_core::{
+    DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
+    WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, is_workspace_manifest_resource_id,
+};
 
 use crate::audit::{AuditLogEntry, NewAuditEvent};
 use crate::auth::{
@@ -938,12 +941,16 @@ struct RevokeRoleRequest {
     user_id: String,
     #[serde(default)]
     resource_id: Option<String>,
+    #[serde(default)]
+    workspace_only: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct RoleScopeQuery {
     #[serde(default)]
     resource_id: Option<String>,
+    #[serde(default)]
+    workspace_only: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2075,6 +2082,62 @@ async fn authorize_workspace_role_manager(
     }
 }
 
+async fn enforce_workspace_owner_guard(
+    state: &AppState,
+    privilege: WorkspaceRoleManagerPrivilege,
+    workspace_id: &WorkspaceId,
+    target_user_id: &UserId,
+    new_role: Option<WorkspaceRole>,
+) -> Result<(), ServerError> {
+    if privilege == WorkspaceRoleManagerPrivilege::GlobalAdmin {
+        return Ok(());
+    }
+    let active_roles = state
+        .policy_store
+        .list_role_assignments(workspace_id, false)
+        .await?;
+    let target_is_owner = active_roles.iter().any(|r| {
+        r.resource_id.is_none()
+            && r.revoked_at.is_none()
+            && r.user_id == *target_user_id
+            && r.role == WorkspaceRole::Owner
+    });
+    if !target_is_owner {
+        return Ok(());
+    }
+    if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin {
+        let message = if new_role.is_some() {
+            "only workspace owners or global administrators may modify a workspace owner's role"
+        } else {
+            "only workspace owners or global administrators may revoke a workspace owner"
+        };
+        return Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            message: message.to_owned(),
+        });
+    }
+    if new_role != Some(WorkspaceRole::Owner) {
+        let active_owner_count = active_roles
+            .iter()
+            .filter(|r| {
+                r.resource_id.is_none() && r.revoked_at.is_none() && r.role == WorkspaceRole::Owner
+            })
+            .count();
+        if active_owner_count <= 1 {
+            let message = if new_role.is_some() {
+                "cannot demote the last active owner of a workspace"
+            } else {
+                "cannot revoke the last active owner of a workspace"
+            };
+            return Err(ServerError::Conflict {
+                code: "LAST_WORKSPACE_OWNER",
+                message: message.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 async fn assign_workspace_role_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
@@ -2092,54 +2155,34 @@ async fn assign_workspace_role_handler(
         authorize_workspace_role_manager(&state, &actor, &step_up, client_ip, &workspace_id, now)
             .await?;
 
-    if privilege != WorkspaceRoleManagerPrivilege::GlobalAdmin {
-        if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin
-            && payload.role == WorkspaceRole::Owner
-        {
-            return Err(ServerError::PolicyDenied {
-                code: "INSUFFICIENT_ROLE_PRIVILEGE",
-                message: "only workspace owners or global administrators may grant the owner role"
-                    .to_owned(),
-            });
-        }
-        if resource_id.is_none() {
-            let active_roles = state
-                .policy_store
-                .list_role_assignments(&workspace_id, false)
-                .await?;
-            let target_is_owner = active_roles.iter().any(|r| {
-                r.resource_id.is_none()
-                    && r.revoked_at.is_none()
-                    && r.user_id == target_user_id
-                    && r.role == WorkspaceRole::Owner
-            });
-            if target_is_owner {
-                if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin {
-                    return Err(ServerError::PolicyDenied {
-                        code: "INSUFFICIENT_ROLE_PRIVILEGE",
-                        message: "only workspace owners or global administrators may modify a workspace owner's role"
-                            .to_owned(),
-                    });
-                }
-                if payload.role != WorkspaceRole::Owner {
-                    let active_owner_count = active_roles
-                        .iter()
-                        .filter(|r| {
-                            r.resource_id.is_none()
-                                && r.revoked_at.is_none()
-                                && r.role == WorkspaceRole::Owner
-                        })
-                        .count();
-                    if active_owner_count <= 1 {
-                        return Err(ServerError::Conflict {
-                            code: "LAST_WORKSPACE_OWNER",
-                            message: "cannot demote the last active owner of a workspace"
-                                .to_owned(),
-                        });
-                    }
-                }
-            }
-        }
+    if resource_id
+        .as_ref()
+        .is_some_and(|res_id| is_workspace_manifest_resource_id(res_id.as_str()))
+    {
+        return Err(ServerError::BadRequest {
+            code: "RESERVED_MANIFEST_RESOURCE_ID",
+            message: "resource-scoped roles cannot be assigned to the workspace manifest; assign a workspace-level role instead".to_owned(),
+        });
+    }
+
+    if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin
+        && payload.role == WorkspaceRole::Owner
+    {
+        return Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            message: "only workspace owners or global administrators may grant the owner role"
+                .to_owned(),
+        });
+    }
+    if resource_id.is_none() {
+        enforce_workspace_owner_guard(
+            &state,
+            privilege,
+            &workspace_id,
+            &target_user_id,
+            Some(payload.role),
+        )
+        .await?;
     }
 
     if state
@@ -2213,6 +2256,35 @@ async fn list_workspace_roles_handler(
     }))
 }
 
+struct RoleRevokeTarget {
+    workspace_id: WorkspaceId,
+    resource_id: Option<ResourceId>,
+    target_user_id: UserId,
+    workspace_only: bool,
+}
+
+async fn revoke_manifest_envelopes_for_user(
+    state: &AppState,
+    target_user_id: &UserId,
+    workspace_id: &WorkspaceId,
+    now: DateTime<Utc>,
+) -> Result<u64, ServerError> {
+    let mut manifest_revoked = 0u64;
+    for manifest_id in [
+        WORKSPACE_MANIFEST_RESOURCE_ID,
+        LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+    ] {
+        let res_id = ResourceId::new(manifest_id)?;
+        manifest_revoked = manifest_revoked.saturating_add(
+            state
+                .key_vault
+                .revoke_user_envelopes_in_scope(target_user_id, workspace_id, Some(&res_id), now)
+                .await?,
+        );
+    }
+    Ok(manifest_revoked)
+}
+
 async fn revoke_workspace_role_delete_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
@@ -2222,16 +2294,19 @@ async fn revoke_workspace_role_delete_handler(
     Query(query): Query<RoleScopeQuery>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
-    let user_id = UserId::new(raw_user_id)?;
+    let target_user_id = UserId::new(raw_user_id)?;
     let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
     execute_role_revocation(
         &state,
         &actor,
         &step_up,
         client_ip,
-        workspace_id,
-        resource_id,
-        user_id,
+        RoleRevokeTarget {
+            workspace_id,
+            resource_id,
+            target_user_id,
+            workspace_only: query.workspace_only,
+        },
     )
     .await
 }
@@ -2245,16 +2320,19 @@ async fn revoke_workspace_role_post_handler(
     Json(payload): Json<RevokeRoleRequest>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
-    let user_id = UserId::new(payload.user_id)?;
+    let target_user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
     execute_role_revocation(
         &state,
         &actor,
         &step_up,
         client_ip,
-        workspace_id,
-        resource_id,
-        user_id,
+        RoleRevokeTarget {
+            workspace_id,
+            resource_id,
+            target_user_id,
+            workspace_only: payload.workspace_only,
+        },
     )
     .await
 }
@@ -2264,60 +2342,55 @@ async fn execute_role_revocation(
     actor: &SessionClaims,
     step_up: &StepUpClaims,
     client_ip: Option<IpAddr>,
-    workspace_id: WorkspaceId,
-    resource_id: Option<ResourceId>,
-    target_user_id: UserId,
+    target: RoleRevokeTarget,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
+    let RoleRevokeTarget {
+        workspace_id,
+        resource_id,
+        target_user_id,
+        workspace_only,
+    } = target;
     let now = state.clock.now();
     let privilege =
         authorize_workspace_role_manager(state, actor, step_up, client_ip, &workspace_id, now)
             .await?;
 
-    if privilege != WorkspaceRoleManagerPrivilege::GlobalAdmin && resource_id.is_none() {
-        let active_roles = state
-            .policy_store
-            .list_role_assignments(&workspace_id, false)
-            .await?;
-        let target_is_owner = active_roles.iter().any(|r| {
-            r.resource_id.is_none()
-                && r.revoked_at.is_none()
-                && r.user_id == target_user_id
-                && r.role == WorkspaceRole::Owner
+    if workspace_only && resource_id.is_some() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_REVOKE_SCOPE",
+            message: "workspace_only revocation cannot be combined with resource_id".to_owned(),
         });
-        if target_is_owner {
-            if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin {
-                return Err(ServerError::PolicyDenied {
-                    code: "INSUFFICIENT_ROLE_PRIVILEGE",
-                    message: "only workspace owners or global administrators may revoke a workspace owner"
-                        .to_owned(),
-                });
-            }
-            let active_owner_count = active_roles
-                .iter()
-                .filter(|r| {
-                    r.resource_id.is_none()
-                        && r.revoked_at.is_none()
-                        && r.role == WorkspaceRole::Owner
-                })
-                .count();
-            if active_owner_count <= 1 {
-                return Err(ServerError::Conflict {
-                    code: "LAST_WORKSPACE_OWNER",
-                    message: "cannot revoke the last active owner of a workspace".to_owned(),
-                });
-            }
-        }
     }
 
-    let revoked = state
-        .policy_store
-        .revoke_role_assignment(&workspace_id, resource_id.as_ref(), &target_user_id, now)
-        .await?;
+    if resource_id.is_none() {
+        enforce_workspace_owner_guard(state, privilege, &workspace_id, &target_user_id, None)
+            .await?;
+    }
 
-    let revoked_envelopes = state
-        .key_vault
-        .revoke_user_envelopes_in_scope(&target_user_id, &workspace_id, resource_id.as_ref(), now)
-        .await?;
+    let (revoked, revoked_envelopes) = if workspace_only {
+        let revoked = state
+            .policy_store
+            .revoke_workspace_level_role_only(&workspace_id, &target_user_id, now)
+            .await?;
+        let revoked_envelopes =
+            revoke_manifest_envelopes_for_user(state, &target_user_id, &workspace_id, now).await?;
+        (revoked, revoked_envelopes)
+    } else {
+        let revoked = state
+            .policy_store
+            .revoke_role_assignment(&workspace_id, resource_id.as_ref(), &target_user_id, now)
+            .await?;
+        let revoked_envelopes = state
+            .key_vault
+            .revoke_user_envelopes_in_scope(
+                &target_user_id,
+                &workspace_id,
+                resource_id.as_ref(),
+                now,
+            )
+            .await?;
+        (revoked, revoked_envelopes)
+    };
 
     state
         .audit_store
@@ -2332,6 +2405,7 @@ async fn execute_role_revocation(
                     "target_user_id": target_user_id.as_str(),
                     "revoked": revoked,
                     "revoked_envelopes": revoked_envelopes,
+                    "workspace_only": workspace_only,
                 }),
             )
             .with_workspace(Some(workspace_id.clone()))
@@ -2899,10 +2973,8 @@ async fn execute_envelope_retrieval(
         Some(AccessMode::ViewOnly) | None => PolicyAction::KeyUnwrapRead,
     };
     let action_name = policy_action_name(action);
-    let scope = PolicyScope::Resource {
-        workspace_id: params.workspace_id.clone(),
-        resource_id: params.resource_id.clone(),
-    };
+    let is_manifest = is_workspace_manifest_resource_id(params.resource_id.as_str());
+    let scope = manifest_or_resource_scope(&params.workspace_id, &params.resource_id, is_manifest);
 
     // Step 2: Verify target device belongs to authenticated user and is Active.
     let device = verify_caller_active_device(
@@ -3064,19 +3136,18 @@ async fn execute_envelope_retrieval(
     let has_workspace_role =
         user_has_active_workspace_role(state, &params.workspace_id, &claims.user_id).await?;
 
-    let workspace_wrapped_dek_record =
-        if is_workspace_manifest_resource_id(params.resource_id.as_str()) {
-            None
-        } else {
-            state
-                .key_vault
-                .find_active_workspace_wrapped_dek(
-                    &params.workspace_id,
-                    &params.resource_id,
-                    Some(resource.current_key_version),
-                )
-                .await?
-        };
+    let workspace_wrapped_dek_record = if is_manifest {
+        None
+    } else {
+        state
+            .key_vault
+            .find_active_workspace_wrapped_dek(
+                &params.workspace_id,
+                &params.resource_id,
+                Some(resource.current_key_version),
+            )
+            .await?
+    };
     if workspace_wrapped_dek_record.is_some() && !has_workspace_role {
         return Err(audit_policy_denial(
             state,
@@ -3307,10 +3378,11 @@ async fn create_exchange_session_handler(
         Some(AccessMode::Editable) => PolicyAction::KeyUnwrapEdit,
         Some(AccessMode::ViewOnly) | None => PolicyAction::KeyUnwrapRead,
     };
-    let scope = PolicyScope::Resource {
-        workspace_id: workspace_id.clone(),
-        resource_id: resource_id.clone(),
-    };
+    let scope = manifest_or_resource_scope(
+        &workspace_id,
+        &resource_id,
+        is_workspace_manifest_resource_id(resource_id.as_str()),
+    );
 
     let device = verify_caller_active_device(
         &state,
@@ -4199,10 +4271,11 @@ async fn revoke_resource_envelopes_handler(
     }
 
     let now = state.clock.now();
-    let scope = PolicyScope::Resource {
-        workspace_id: workspace_id.clone(),
-        resource_id: resource_id.clone(),
-    };
+    let scope = manifest_or_resource_scope(
+        &workspace_id,
+        &resource_id,
+        is_workspace_manifest_resource_id(resource_id.as_str()),
+    );
     let caller_device = resolve_required_caller_device(
         &state,
         &claims,
@@ -4361,11 +4434,12 @@ async fn get_user_device_public_keys_handler(
         target_user_id != claims.user_id && claims.role != AccountRole::Admin;
 
     if let Some(ws_id) = workspace_id {
-        let scope = match resource_id.clone() {
-            Some(res_id) => PolicyScope::Resource {
-                workspace_id: ws_id.clone(),
-                resource_id: res_id,
-            },
+        let scope = match resource_id.as_ref() {
+            Some(res_id) => manifest_or_resource_scope(
+                &ws_id,
+                res_id,
+                is_workspace_manifest_resource_id(res_id.as_str()),
+            ),
             None => PolicyScope::Workspace {
                 workspace_id: ws_id.clone(),
             },

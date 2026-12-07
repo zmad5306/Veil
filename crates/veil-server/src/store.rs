@@ -1723,11 +1723,23 @@ pub trait PolicyStore: Send + Sync + fmt::Debug {
     ) -> Result<Vec<WorkspaceRoleAssignment>, ServerError>;
 
     /// Revokes a specific workspace or resource role binding for `user_id`.
+    /// When `resource_id` is `None`, cascade-revokes all workspace and resource-scoped
+    /// bindings for `user_id` in `workspace_id`.
     /// Returns `true` if an active binding was revoked, `false` otherwise.
     async fn revoke_role_assignment(
         &self,
         workspace_id: &WorkspaceId,
         resource_id: Option<&ResourceId>,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ServerError>;
+
+    /// Revokes ONLY the workspace-level (`resource_id = None`) role binding for `user_id`,
+    /// preserving any independent resource-scoped role bindings (e.g., restricted-document guests).
+    /// Returns `true` if an active workspace-level binding was revoked, `false` otherwise.
+    async fn revoke_workspace_level_role_only(
+        &self,
+        workspace_id: &WorkspaceId,
         user_id: &UserId,
         now: DateTime<Utc>,
     ) -> Result<bool, ServerError>;
@@ -2121,6 +2133,27 @@ impl PolicyStore for InMemoryPolicyStore {
         let key = (
             workspace_id.as_str().to_owned(),
             role_scope_sentinel(resource_id),
+            user_id.as_str().to_owned(),
+        );
+        if let Some(binding) = guard.roles.get_mut(&key)
+            && binding.revoked_at.is_none()
+        {
+            binding.revoked_at = Some(now);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn revoke_workspace_level_role_only(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ServerError> {
+        let mut guard = self.state.write().await;
+        let key = (
+            workspace_id.as_str().to_owned(),
+            role_scope_sentinel(None),
             user_id.as_str().to_owned(),
         );
         if let Some(binding) = guard.roles.get_mut(&key)
@@ -3967,6 +4000,29 @@ impl PolicyStore for PostgresPolicyStore {
             .map_err(|e| map_sqlx_err("revoke_role_assignment", &e))?
             .rows_affected()
         };
+
+        Ok(affected > 0)
+    }
+
+    async fn revoke_workspace_level_role_only(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ServerError> {
+        let resource_sentinel = role_scope_sentinel(None);
+        let affected = sqlx::query(
+            "UPDATE workspace_roles SET revoked_at = $4 \
+             WHERE workspace_id = $1 AND resource_id = $2 AND user_id = $3 AND revoked_at IS NULL",
+        )
+        .bind(workspace_id.as_str())
+        .bind(&resource_sentinel)
+        .bind(user_id.as_str())
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("revoke_workspace_level_role_only", &e))?
+        .rows_affected();
 
         Ok(affected > 0)
     }
