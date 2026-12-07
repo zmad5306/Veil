@@ -61,17 +61,15 @@ fn spawn_real_lok_worker(
     let bin_path = env!("CARGO_BIN_EXE_veil-lok-worker");
     let executor = OsPipeSandboxExecutor::new().with_io_timeout(Duration::from_secs(60));
     let policy = lok_default_sandbox_policy();
-    let mut spec = SandboxSpawnSpec::new(bin_path, "veil-lok-worker-real-test").with_env(
+    let spec = SandboxSpawnSpec::new(bin_path, "veil-lok-worker-real-test").with_env(
         VEIL_LOK_PROGRAM_PATH_ENV,
         program_dir.to_string_lossy().into_owned(),
     );
     #[cfg(windows)]
-    {
-        spec = spec.with_env(
-            veil_lok_worker::VEIL_LOK_SCRATCH_DIR_ENV,
-            std::env::temp_dir().to_string_lossy().into_owned(),
-        );
-    }
+    let spec = spec.with_env(
+        veil_lok_worker::VEIL_LOK_SCRATCH_DIR_ENV,
+        std::env::temp_dir().to_string_lossy().into_owned(),
+    );
     let process = executor.spawn(spec, &policy, purge_registry)?;
     Ok(LokWorkerClient::from_process(process))
 }
