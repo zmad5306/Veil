@@ -687,7 +687,7 @@ async fn view_only_binary_ipc_delivers_exact_raw_bytes_for_pdf_png_jpeg_webp_wit
 
     // Assign `editor` briefly to upload encrypted blobs, then downgrade to `viewer`
     // so desktop opens documents under a real server-enforced `ViewOnly` capability.
-    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
         .await;
 
     let pdf_res = h
@@ -942,7 +942,7 @@ async fn view_only_rejects_unsupported_formats_and_spoofed_magic_bytes() {
         )
         .await;
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
-    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
         .await;
 
     let invalid_cases: [(&str, &str, &str, &[u8]); 7] = [
@@ -1093,7 +1093,7 @@ async fn view_only_enforces_session_continuity_expiry_and_purge_registry_hooks()
         )
         .await;
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
-    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
         .await;
 
     let pdf_res = h
@@ -1347,7 +1347,7 @@ async fn view_only_rejects_oversized_payload_and_keeps_viewer_state_clean_under_
         )
         .await;
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
-    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
         .await;
 
     let pdf_res = h
@@ -1497,7 +1497,7 @@ async fn mandatory_watermark_enforced_in_fetch_view_only_payload_and_fail_closed
         )
         .await;
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
-    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
         .await;
     let pdf_a = h
         .encrypt_fixture(
@@ -1765,7 +1765,7 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
         )
         .await;
     let ws1 = ws1_out["workspace_id"].as_str().unwrap().to_owned();
-    h.assign_role(&mut admin, &ws1, &alice_user_id, "editor")
+    h.assign_role(&mut admin, &ws1, &alice_user_id, "owner")
         .await;
 
     h.advance_totp_window();
@@ -1785,7 +1785,7 @@ async fn viewer_state_clears_per_document_on_direct_close_and_workspace_switch()
         )
         .await;
     let ws2 = ws2_out["workspace_id"].as_str().unwrap().to_owned();
-    h.assign_role(&mut admin, &ws2, &alice_user_id, "editor")
+    h.assign_role(&mut admin, &ws2, &alice_user_id, "owner")
         .await;
 
     let pdf1 = h

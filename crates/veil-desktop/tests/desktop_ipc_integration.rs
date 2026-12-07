@@ -502,7 +502,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
         .await;
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
 
-    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "editor")
+    h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
         .await;
 
     let input_file = h.work_dir.path().join("merger_plan.pdf");

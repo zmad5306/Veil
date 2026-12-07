@@ -1074,7 +1074,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
 
     harness
-        .assign_role(&mut admin, &workspace_id, &alice_uid, "editor")
+        .assign_role(&mut admin, &workspace_id, &alice_uid, "owner")
         .await;
 
     let pdf_resource_id = harness
@@ -1514,7 +1514,7 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
 
     harness
-        .assign_role(&mut admin, &workspace_id, &alice_uid, "editor")
+        .assign_role(&mut admin, &workspace_id, &alice_uid, "owner")
         .await;
 
     let txt_resource_id = harness
@@ -1719,7 +1719,7 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
 
     harness
-        .assign_role(&mut admin, &workspace_id, &alice_uid, "editor")
+        .assign_role(&mut admin, &workspace_id, &alice_uid, "owner")
         .await;
 
     let _ = harness

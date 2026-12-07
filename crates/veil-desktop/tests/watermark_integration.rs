@@ -483,7 +483,7 @@ impl WatermarkTestHarness {
             .await;
         let ws_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
 
-        self.assign_role(admin, &ws_id, owner_user_id, "editor")
+        self.assign_role(admin, &ws_id, owner_user_id, "owner")
             .await;
 
         let local_file = self

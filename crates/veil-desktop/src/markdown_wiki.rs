@@ -4575,6 +4575,14 @@ pub async fn wiki_create_subpage_inner(
                 || !request.additional_recipient_users.is_empty();
 
             let (subpage_recipients, surviving_collaborators) = if subpage_restricted {
+                if !parent_is_workspace_wrapped
+                    && parent_retrieved.active_recipient_user_ids.is_empty()
+                {
+                    return Err(DesktopError::CapabilityDenied(
+                        "cannot promote a restricted leaf page without server-authoritative recipient metadata (requires Admin/Owner permission on the restricted parent page to preserve all existing collaborators)"
+                            .to_owned(),
+                    ));
+                }
                 let mut tracked_collaborators: BTreeSet<String> = parent_retrieved
                     .active_recipient_user_ids
                     .iter()

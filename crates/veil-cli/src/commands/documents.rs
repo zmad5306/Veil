@@ -1624,7 +1624,7 @@ async fn share_inner(
     let manifest_shared = if is_manifest {
         true
     } else {
-        share_and_record_in_manifest_best_effort(
+        let res = share_and_record_in_manifest_best_effort(
             ctx,
             session,
             crypto_ws_id,
@@ -1635,7 +1635,14 @@ async fn share_inner(
             &recipient_devices,
             &keypair_handle,
         )
-        .await
+        .await;
+        match res {
+            Ok(shared) => shared,
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        }
     };
 
     keypair_handle.purge_now();
@@ -1696,9 +1703,9 @@ async fn share_and_record_in_manifest_best_effort(
     recipient_user_id: &UserId,
     recipient_devices: &[(String, veil_crypto::X25519PublicKey)],
     keypair_handle: &SharedSecretHandle<veil_crypto::ClientKeyPair>,
-) -> bool {
+) -> Result<bool, CliError> {
     let Ok(manifest_res_id) = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID) else {
-        return false;
+        return Ok(false);
     };
     let Ok(retrieved) = ephemeral_retrieve_verified(
         ctx,
@@ -1710,7 +1717,7 @@ async fn share_and_record_in_manifest_best_effort(
     )
     .await
     else {
-        return false;
+        return Ok(false);
     };
 
     let Ok(caller_env) = find_active_device_envelope(
@@ -1718,7 +1725,7 @@ async fn share_and_record_in_manifest_best_effort(
         caller_device_id.as_str(),
         retrieved.current_key_version,
     ) else {
-        return false;
+        return Ok(false);
     };
 
     let Ok((wkek, cipher_suite)) = keypair_handle.with_lock(|kp| {
@@ -1731,8 +1738,9 @@ async fn share_and_record_in_manifest_best_effort(
             MemoryLockPolicy::BestEffort,
         )
     }) else {
-        return false;
+        return Ok(false);
     };
+    let wk_version = retrieved.current_key_version;
     let wkek_buf_clone = wkek.try_clone().ok();
     let wkek_for_manifest = wkek
         .try_clone()
@@ -1751,7 +1759,7 @@ async fn share_and_record_in_manifest_best_effort(
                 recipient_user_id.as_str(),
                 rec_dev_id,
                 cipher_suite,
-                retrieved.current_key_version,
+                wk_version,
                 wrap_alg,
                 rec_pk,
             )
@@ -1760,25 +1768,91 @@ async fn share_and_record_in_manifest_best_effort(
             if let Some(h) = wkek_for_manifest {
                 h.purge_now();
             }
-            return false;
+            return Ok(false);
         };
         wrapped_batch.push(wrapped);
     }
     wkek_handle.purge_now();
 
-    let shared_ok = matches!(
-        ctx.api
-            .share_resource_envelopes(
-                &session.access_token,
-                session.step_up_token.as_ref(),
-                core_ws_id,
-                &manifest_res_id,
-                caller_device_id,
-                &wrapped_batch,
-            )
-            .await,
-        Ok(_) | Err(CliError::Server { status: 409, .. })
-    );
+    let share_manifest_res: Result<bool, CliError> = match ctx
+        .api
+        .share_resource_envelopes(
+            &session.access_token,
+            session.step_up_token.as_ref(),
+            core_ws_id,
+            &manifest_res_id,
+            caller_device_id,
+            &wrapped_batch,
+        )
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(CliError::Server {
+            status: 409,
+            ref code,
+            ..
+        }) if code == "ENVELOPE_REVOKED_AT_VERSION" => Err(CliError::InvalidInput(format!(
+            "cannot re-wrap WKEK v{wk_version} for `{recipient_user_id}` because an envelope at this version was previously revoked; run `veil workspace rotate-wkek --workspace-id {core_ws_id}` before re-adding this member or device"
+        ))),
+        Err(CliError::Server {
+            status: 409,
+            ref code,
+            ..
+        }) if code == "ENVELOPE_VERSION_CONFLICT" => {
+            // Idempotent per-device fallback when a subset of devices already holds an active WKEK.
+            for env in &wrapped_batch {
+                match ctx
+                    .api
+                    .share_resource_envelopes(
+                        &session.access_token,
+                        session.step_up_token.as_ref(),
+                        core_ws_id,
+                        &manifest_res_id,
+                        caller_device_id,
+                        std::slice::from_ref(env),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(CliError::Server {
+                        status: 409,
+                        ref code,
+                        ..
+                    }) if code == "ENVELOPE_VERSION_CONFLICT" => {}
+                    Err(CliError::Server {
+                        status: 409,
+                        ref code,
+                        ..
+                    }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
+                        if let Some(h) = wkek_for_manifest {
+                            h.purge_now();
+                        }
+                        return Err(CliError::InvalidInput(format!(
+                            "cannot re-wrap WKEK v{wk_version} for `{recipient_user_id}` because an envelope at this version was previously revoked; run `veil workspace rotate-wkek --workspace-id {core_ws_id}` before re-adding this member or device"
+                        )));
+                    }
+                    Err(err) => {
+                        if let Some(h) = wkek_for_manifest {
+                            h.purge_now();
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    };
+
+    let shared_ok = match share_manifest_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            if let Some(h) = wkek_for_manifest {
+                h.purge_now();
+            }
+            return Err(err);
+        }
+    };
 
     // Record recipient_user_id under `shares:<resource_id>` inside the encrypted WorkspaceManifest
     // (when sync_root is configured) so future `veil update` rotations automatically preserve access.
@@ -1791,7 +1865,7 @@ async fn share_and_record_in_manifest_best_effort(
             let mctx = UnlockedManifestContext {
                 wkek_handle: manifest_key_handle,
                 wkek_buf_handle,
-                wk_version: retrieved.current_key_version,
+                wk_version,
                 manifest_addr: BlobAddress::new(storage_ws_id, manifest_blob_id),
                 manifest_cipher: cipher_suite,
             };
@@ -1816,7 +1890,7 @@ async fn share_and_record_in_manifest_best_effort(
         }
     }
 
-    shared_ok
+    Ok(shared_ok)
 }
 
 // ---------------------------------------------------------------------------
@@ -2118,9 +2192,7 @@ async fn collect_target_device_pubkeys(
                     surviving_collaborators.insert(user_id.as_str().to_owned());
                 }
             }
-            Err(CliError::Server {
-                status: 403 | 404, ..
-            }) => {
+            Err(CliError::Server { status: 404, .. }) => {
                 // Collaborator no longer holds active workspace membership; prune on rotation.
             }
             Err(err) => return Err(err),

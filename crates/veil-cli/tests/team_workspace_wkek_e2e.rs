@@ -1371,3 +1371,707 @@ async fn wkek_rotation_revocation_historical_continuity_and_eager_rotate_all() {
         ],
     );
 }
+
+#[derive(Default)]
+struct FaultHookState {
+    deny_device_keys_403: std::sync::atomic::AtomicBool,
+    share_manifest_override_code: std::sync::Mutex<Option<String>>,
+    mutate_manifest_on_list_roles: std::sync::Mutex<Option<PathBuf>>,
+}
+
+impl M5CliHarness {
+    async fn spawn_with_faults(faults: Arc<FaultHookState>) -> Self {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode as AxumStatus};
+        use axum::middleware::{self, Next};
+        use axum::response::{IntoResponse, Response};
+
+        let initial_time = Utc::now();
+        let clock = Arc::new(TestClock::new(initial_time));
+        let identity_store = Arc::new(InMemoryIdentityStore::new());
+        let policy_store = Arc::new(InMemoryPolicyStore::new());
+        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+        let audit_store = Arc::new(InMemoryAuditStore::new());
+
+        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        config.argon2 = Argon2Config::fast_for_tests();
+        config.totp_encryption_key = SecretBytes32::new([0x5b; 32]);
+        config.using_dev_totp_key = false;
+        config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+        config.access_token_ttl_secs = 3600;
+        config.refresh_token_ttl_secs = 7200;
+        config.step_up_ttl_secs = 300;
+        config.capability_claim_ttl_secs = 120;
+        config.totp_max_attempts = 10;
+        config.totp_rate_limit_window_secs = 180;
+
+        let state = AppState::with_stores(
+            Arc::new(config),
+            identity_store,
+            policy_store,
+            key_vault,
+            audit_store,
+            Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+        )
+        .unwrap();
+
+        let router = build_router(state).layer(middleware::from_fn(
+            move |req: Request<Body>, next: Next| {
+                let faults = Arc::clone(&faults);
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let method = req.method().clone();
+                    if method == axum::http::Method::GET
+                        && path.contains("/v1/users/")
+                        && path.ends_with("/devices/public-keys")
+                        && faults
+                            .deny_device_keys_403
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return (
+                            AxumStatus::FORBIDDEN,
+                            axum::Json(json!({
+                                "error": {
+                                    "code": "STEP_UP_REQUIRED",
+                                    "message": "injected caller 403 step-up denial"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if method == axum::http::Method::POST
+                        && path.contains("/resources/res_workspace_manifest/share")
+                    {
+                        let override_code =
+                            faults.share_manifest_override_code.lock().unwrap().clone();
+                        if let Some(code) = override_code {
+                            return (
+                                AxumStatus::CONFLICT,
+                                axum::Json(json!({
+                                    "error": {
+                                        "code": code,
+                                        "message": "injected 409 conflict code"
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
+                    if method == axum::http::Method::GET
+                        && path.contains("/v1/policies/")
+                        && path.ends_with("/roles")
+                    {
+                        let mutate_path =
+                            faults.mutate_manifest_on_list_roles.lock().unwrap().take();
+                        if let Some(blob_path) = mutate_path {
+                            let mut bytes = fs::read(&blob_path).unwrap();
+                            bytes.extend_from_slice(b"_CONCURRENT_WRITE_PADDING");
+                            fs::write(&blob_path, bytes).unwrap();
+                        }
+                    }
+                    let resp: Response = next.run(req).await;
+                    resp
+                }
+            },
+        ));
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            server_url: format!("http://{addr}"),
+            clock,
+            http: Client::new(),
+            sync_root: tempfile::tempdir().unwrap(),
+            work_dir: tempfile::tempdir().unwrap(),
+            _server_handle: server_handle,
+        }
+    }
+
+    async fn refresh_admin_step_up(&self, admin: &mut AdminActor) {
+        self.advance_totp_window();
+        let code = self.generate_totp_code(&admin.totp_secret);
+        let step_up: Value = self
+            .http
+            .post(self.url("/v1/auth/totp/verify"))
+            .bearer_auth(&admin.access_token)
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        step_up["step_up_token"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut admin.step_up_token);
+    }
+}
+
+#[tokio::test]
+async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_update() {
+    let faults = Arc::new(FaultHookState::default());
+    let h = M5CliHarness::spawn_with_faults(Arc::clone(&faults)).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let owner = h
+        .enroll_user(
+            "owner_fx",
+            "owner_fx@veil.test",
+            "OwnerFxPass!2026",
+            "dev_fx_owner",
+            "OwnerFxKey!2026",
+        )
+        .await;
+    let member_a = h
+        .enroll_user(
+            "member_a_fx",
+            "member_a_fx@veil.test",
+            "MemberAFxPass!2026",
+            "dev_fx_member_a",
+            "MemberAFxKey!2026",
+        )
+        .await;
+    let member_c = h
+        .enroll_user(
+            "member_c_fx",
+            "member_c_fx@veil.test",
+            "MemberCFxPass!2026",
+            "dev_fx_member_c",
+            "MemberCFxKey!2026",
+        )
+        .await;
+
+    // Owner creates and mounts workspace.
+    h.advance_totp_window();
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner.totp_secret)]);
+    let ws_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "create",
+                "--name",
+                "M5 Followup Security WS",
+                "--totp-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let workspace_id = ws_json["workspace_id"].as_str().unwrap().to_owned();
+    let workspace_dir = PathBuf::from(ws_json["workspace_dir"].as_str().unwrap());
+    let manifest_blob_v1 = ws_json["manifest_blob_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &workspace_id, &owner.user_id, "owner")
+        .await;
+
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &workspace_id,
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await
+        .unwrap();
+
+    // Onboard Member A and Member C (O(1)).
+    for m in [&member_a, &member_c] {
+        h.advance_totp_window();
+        let mut add_in = ScriptedSecretInput::from_stdin_lines([
+            owner.passphrase.clone(),
+            h.generate_totp_code(&owner.totp_secret),
+        ]);
+        let _ = h
+            .run_cli(
+                &owner.config_dir,
+                &[
+                    "--json",
+                    "workspace",
+                    "add-member",
+                    "--workspace-id",
+                    &workspace_id,
+                    "--user-id",
+                    &m.user_id,
+                    "--role",
+                    "editor",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut add_in,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Upload 2 team-pool docs (`A_Forbidden.txt` sorted BEFORE `B_Allowed.txt`) + 1 restricted doc shared with Member C.
+    let f_forbid = h.write_fixture("a_forbid.txt", b"FORBIDDEN_BY_ABAC_DOC");
+    let f_allow = h.write_fixture("b_allow.txt", b"ALLOWED_TEAM_DOC");
+    let f_restr = h.write_fixture("c_restr.txt", b"RESTRICTED_DOC_V1");
+    let f_restr_v2 = h.write_fixture("c_restr_v2.txt", b"RESTRICTED_DOC_V2");
+
+    let upload_one = |fp: &Path, vpath: &str, restricted: bool| {
+        let h_ref = &h;
+        let owner_ref = &owner;
+        let ws = workspace_id.clone();
+        let fp_s = fp.display().to_string();
+        let vp = vpath.to_owned();
+        async move {
+            h_ref.advance_totp_window();
+            let mut input = ScriptedSecretInput::from_stdin_lines([
+                owner_ref.passphrase.clone(),
+                h_ref.generate_totp_code(&owner_ref.totp_secret),
+            ]);
+            let mut args = vec![
+                "--json",
+                "upload",
+                "--workspace-id",
+                &ws,
+                "--input",
+                &fp_s,
+                "--virtual-path",
+                &vp,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ];
+            if restricted {
+                args.push("--restricted");
+            }
+            h_ref
+                .run_cli(&owner_ref.config_dir, &args, &mut input)
+                .await
+                .unwrap()
+                .json()["resource_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    let res_forbid = upload_one(&f_forbid, "/Docs/A_Forbidden.txt", false).await;
+    let res_allow = upload_one(&f_allow, "/Docs/B_Allowed.txt", false).await;
+    let res_restr = upload_one(&f_restr, "/Docs/C_Restricted.txt", true).await;
+
+    // Share restricted doc with Member C.
+    h.advance_totp_window();
+    let mut share_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "share",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_restr,
+                "--recipient-user",
+                &member_c.user_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut share_in,
+        )
+        .await
+        .unwrap();
+
+    // [Item 2a] Inject HTTP 403 during collaborator key fetch -> `rotate-wkek` MUST fail closed!
+    faults
+        .deny_device_keys_403
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.advance_totp_window();
+    let mut rot_403_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let rot_403_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &workspace_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_403_in,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rot_403_err.http_status(),
+        Some(403),
+        "rotate-wkek MUST fail closed on 403 collaborator fetch, got {rot_403_err:?}"
+    );
+
+    // [Item 2b] Inject HTTP 403 during collaborator key fetch -> restricted `veil update` MUST fail closed!
+    h.advance_totp_window();
+    let mut upd_403_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let f_restr_v2_str = f_restr_v2.display().to_string();
+    let upd_403_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "update",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_restr,
+                "--input",
+                &f_restr_v2_str,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut upd_403_in,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        upd_403_err.http_status(),
+        Some(403),
+        "restricted veil update MUST fail closed on 403 collaborator fetch, got {upd_403_err:?}"
+    );
+    faults
+        .deny_device_keys_403
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // [Item 5a] Inject non-ENVELOPE_VERSION_CONFLICT 409 codes -> add-member, add-device, and veil share MUST propagate error!
+    for injected_code in [
+        "RECIPIENT_NOT_IN_WORKSPACE",
+        "KEY_VERSION_ROLLBACK",
+        "DEVICE_KEY_REVOKED",
+        "DEVICE_OWNERSHIP_MISMATCH",
+    ] {
+        *faults.share_manifest_override_code.lock().unwrap() = Some(injected_code.to_owned());
+
+        h.advance_totp_window();
+        let mut am_in = ScriptedSecretInput::from_stdin_lines([
+            owner.passphrase.clone(),
+            h.generate_totp_code(&owner.totp_secret),
+        ]);
+        let am_err = h
+            .run_cli(
+                &owner.config_dir,
+                &[
+                    "--json",
+                    "workspace",
+                    "add-member",
+                    "--workspace-id",
+                    &workspace_id,
+                    "--user-id",
+                    &member_c.user_id,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut am_in,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(am_err.http_status(), Some(409));
+        assert_eq!(am_err.server_code(), Some(injected_code));
+
+        h.advance_totp_window();
+        let mut add_dev_in = ScriptedSecretInput::from_stdin_lines([
+            owner.passphrase.clone(),
+            h.generate_totp_code(&owner.totp_secret),
+        ]);
+        let add_dev_err = h
+            .run_cli(
+                &owner.config_dir,
+                &[
+                    "--json",
+                    "workspace",
+                    "add-device",
+                    "--workspace-id",
+                    &workspace_id,
+                    "--user-id",
+                    &member_c.user_id,
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut add_dev_in,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(add_dev_err.http_status(), Some(409));
+        assert_eq!(add_dev_err.server_code(), Some(injected_code));
+    }
+    // Also test `veil share` propagating RECIPIENT_NOT_IN_WORKSPACE on manifest sync for a fresh restricted doc.
+    let f_restr2 = h.write_fixture("c_restr2.txt", b"RESTRICTED_DOC_SHARE_409");
+    let res_restr2 = upload_one(&f_restr2, "/Docs/D_Restricted2.txt", true).await;
+    *faults.share_manifest_override_code.lock().unwrap() =
+        Some("RECIPIENT_NOT_IN_WORKSPACE".to_owned());
+    h.advance_totp_window();
+    let mut sh_err_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let sh_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "share",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_restr2,
+                "--recipient-user",
+                &member_c.user_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut sh_err_in,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(sh_err.http_status(), Some(409));
+    assert_eq!(sh_err.server_code(), Some("RECIPIENT_NOT_IN_WORKSPACE"));
+    *faults.share_manifest_override_code.lock().unwrap() = None;
+
+    // [Item 5b] Real server: re-adding an active member/device (`ENVELOPE_VERSION_CONFLICT`) is idempotent,
+    // while revoking Member A's WKEK v1 envelope WITHOUT rotating WKEK and re-adding returns an actionable error
+    // directing admin to run `veil workspace rotate-wkek`!
+    h.advance_totp_window();
+    let mut idem_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let idem_out = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &workspace_id,
+                "--user-id",
+                &member_c.user_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut idem_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(idem_out["shared_envelopes"], 0);
+
+    // Revoke Member A's role (which revokes Member A's WKEK v1 envelope) without rotating WKEK yet.
+    h.advance_totp_window();
+    h.refresh_admin_step_up(&mut admin).await;
+    let revoke_a = h
+        .http
+        .delete(h.url(&format!(
+            "/v1/policies/{workspace_id}/roles/{}",
+            member_a.user_id
+        )))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_a.status(), StatusCode::OK);
+
+    // Re-adding Member A at the same wk_version=1 MUST fail with an actionable `rotate-wkek` error!
+    h.advance_totp_window();
+    let mut readd_revoked_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let readd_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &workspace_id,
+                "--user-id",
+                &member_a.user_id,
+                "--role",
+                "editor",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut readd_revoked_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        readd_err.to_string().contains("veil workspace rotate-wkek"),
+        "expected actionable rotate-wkek error on revoked-at-version re-add, got: {readd_err}"
+    );
+
+    // [Item 7] Concurrent lost-update window in `rotate-wkek`: mutate old manifest blob on disk
+    // while `rotate-wkek` is mid-flight -> MUST abort with StorageError::Conflict and leave wk_version=1!
+    let old_manifest_disk_path = workspace_dir.join(&manifest_blob_v1);
+    let orig_manifest_bytes = fs::read(&old_manifest_disk_path).unwrap();
+    *faults.mutate_manifest_on_list_roles.lock().unwrap() = Some(old_manifest_disk_path.clone());
+
+    h.advance_totp_window();
+    let mut race_rot_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let race_rot_err = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &workspace_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut race_rot_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            race_rot_err,
+            CliError::Storage(veil_storage::StorageError::Conflict { .. })
+        ),
+        "expected StorageError::Conflict on concurrent manifest write during rotate-wkek, got: {race_rot_err:?}"
+    );
+    // Restore clean manifest bytes on disk and now run `rotate-wkek` (v1 -> v2) cleanly!
+    fs::write(&old_manifest_disk_path, orig_manifest_bytes).unwrap();
+    h.advance_totp_window();
+    let mut rot_ok_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let rot_ok_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &workspace_id,
+                "--remove-member",
+                &member_a.user_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_ok_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_ok_json["new_wk_version"], 2);
+
+    // [Item 6] Add an explicit ABAC Deny rule on `/Docs/A_Forbidden.txt` (`res_forbid`, sorted BEFORE
+    // `/Docs/B_Allowed.txt`) and verify `veil workspace rotate-all` records `skipped_forbidden: 1`
+    // while still rotating `/Docs/B_Allowed.txt` to wk_version = 2!
+    h.advance_totp_window();
+    h.refresh_admin_step_up(&mut admin).await;
+    let abac_deny = h
+        .http
+        .post(h.url(&format!("/v1/policies/{workspace_id}/rules")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({
+            "resource_id": res_forbid,
+            "effect": "deny",
+            "priority": 100,
+            "condition": { "type": "min_device_posture", "min_posture": "untrusted" },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(abac_deny.status(), StatusCode::CREATED);
+
+    h.advance_totp_window();
+    let mut rot_all_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let rot_all_json = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "rotate-all",
+                "--workspace-id",
+                &workspace_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_all_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_all_json["wk_version"], 2);
+    assert_eq!(rot_all_json["skipped_forbidden"], 1);
+    assert_eq!(rot_all_json["rotated_documents"], 1);
+    assert_eq!(rot_all_json["skipped_restricted"], 2);
+
+    // Verify `/Docs/B_Allowed.txt` (`res_allow`) was indeed rotated to wk_version=2, key_version=2!
+    h.advance_totp_window();
+    let mut open_allow_in = ScriptedSecretInput::from_stdin_lines([
+        owner.passphrase.clone(),
+        h.generate_totp_code(&owner.totp_secret),
+    ]);
+    let allow_open = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "--json",
+                "open",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_allow,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut open_allow_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(allow_open["wk_version"], 2);
+    assert_eq!(allow_open["key_version"], 2);
+    assert_eq!(
+        allow_open["plaintext_sha256"],
+        sha256_hex(b"ALLOWED_TEAM_DOC")
+    );
+}

@@ -430,7 +430,27 @@ impl BrowserTestHarness {
             )
             .await;
         let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
-        self.assign_role(admin, &workspace_id, user_id, role).await;
+        self.assign_role(admin, &workspace_id, user_id, "owner")
+            .await;
+        self.advance_totp_window();
+        let mount_code = self.generate_totp_code(totp_secret);
+        let mut mount_in = ScriptedSecretInput::from_stdin_lines([mount_code]);
+        let _ = self
+            .run_cli(
+                cli_cfg,
+                &[
+                    "workspace",
+                    "mount",
+                    "--workspace-id",
+                    &workspace_id,
+                    "--totp-stdin",
+                ],
+                &mut mount_in,
+            )
+            .await;
+        if role != "owner" {
+            self.assign_role(admin, &workspace_id, user_id, role).await;
+        }
         workspace_id
     }
 
