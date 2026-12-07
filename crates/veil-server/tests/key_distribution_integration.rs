@@ -4376,6 +4376,59 @@ async fn m5_followup_manifest_lockdown_workspace_membership_and_cascade_revocati
         .unwrap();
     assert_eq!(owner_init.status(), StatusCode::CREATED);
 
+    // Resource-only Owner on `res_workspace_manifest` MUST also be denied 403 on manifest SHARE and ROTATE
+    // (both evaluate PolicyScope::Workspace, ignoring resource-scoped role bindings).
+    let guest_share_manifest = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{WORKSPACE_MANIFEST_RESOURCE_ID}/share"
+        )))
+        .bearer_auth(&guest.access_token)
+        .header(STEP_UP_HEADER, &guest.step_up_token)
+        .json(&json!({
+            "device_id": "dev_fix_guest",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &editor.user_id, "dev_fix_editor", editor_kp.public_key(), &wkek_v1, 1, b"wkek-v1"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_share_manifest.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        guest_share_manifest.json::<Value>().await.unwrap()["error"]["code"],
+        "NO_ROLE_ASSIGNMENT"
+    );
+
+    let guest_rotate_manifest = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&guest.access_token)
+        .header(STEP_UP_HEADER, &guest.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": WORKSPACE_MANIFEST_RESOURCE_ID,
+            "new_blob_id": "blob_m_v2_guest_hijack",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_fix_guest",
+            "envelopes": [
+                build_real_wrapped_envelope_json(
+                    &owner.user_id, "dev_fix_owner", owner_kp.public_key(), &wkek_v1, 2, b"wkek-v2"
+                ).0,
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_rotate_manifest.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        guest_rotate_manifest.json::<Value>().await.unwrap()["error"]["code"],
+        "NO_ROLE_ASSIGNMENT"
+    );
+
     // Owner creates 1 team-pool doc (`res_team_doc`) and 1 restricted doc (`res_restricted_guest_doc` for guest).
     let create_team = srv
         .client

@@ -1962,6 +1962,63 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
         "expected actionable rotate-wkek error on revoked-at-version re-add, got: {readd_err}"
     );
 
+    // Failed `add-member --role editor` MUST have rolled back the newly granted role so `member_a`
+    // has NO active workspace role and STILL gets 403 on team-pool retrieval!
+    h.refresh_admin_step_up(&mut admin).await;
+    let roles_after_failed_add: Value = h
+        .http
+        .get(h.url(&format!("/v1/policies/{workspace_id}/roles")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_a_active_roles: Vec<&Value> = roles_after_failed_add["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["user_id"].as_str() == Some(member_a.user_id.as_str()) && r["revoked_at"].is_null()
+        })
+        .collect();
+    assert_eq!(
+        member_a_active_roles.len(),
+        0,
+        "failed add-member must roll back newly granted workspace role for member_a, found: {member_a_active_roles:?}"
+    );
+
+    h.advance_totp_window();
+    let mut member_a_open_in = ScriptedSecretInput::from_stdin_lines([
+        member_a.passphrase.clone(),
+        h.generate_totp_code(&member_a.totp_secret),
+    ]);
+    let member_a_open_err = h
+        .run_cli(
+            &member_a.config_dir,
+            &[
+                "--json",
+                "open",
+                "--workspace-id",
+                &workspace_id,
+                "--resource-id",
+                &res_allow,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut member_a_open_in,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        member_a_open_err.http_status(),
+        Some(403),
+        "member_a must remain blocked (403) on team-pool retrieval after failed add-member rollback"
+    );
+
     // [Item 7] Concurrent lost-update window in `rotate-wkek`: mutate old manifest blob on disk
     // while `rotate-wkek` is mid-flight -> MUST abort with StorageError::Conflict and leave wk_version=1!
     let old_manifest_disk_path = workspace_dir.join(&manifest_blob_v1);

@@ -3775,6 +3775,23 @@ async fn create_resource_envelopes_handler(
     ))
 }
 
+fn manifest_or_resource_scope(
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    is_manifest: bool,
+) -> PolicyScope {
+    if is_manifest {
+        PolicyScope::Workspace {
+            workspace_id: workspace_id.clone(),
+        }
+    } else {
+        PolicyScope::Resource {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+        }
+    }
+}
+
 async fn share_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -3785,11 +3802,9 @@ async fn share_resource_envelopes_handler(
 ) -> Result<impl IntoResponse, ServerError> {
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
+    let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
     let now = state.clock.now();
-    let scope = PolicyScope::Resource {
-        workspace_id: workspace_id.clone(),
-        resource_id: resource_id.clone(),
-    };
+    let scope = manifest_or_resource_scope(&workspace_id, &resource_id, is_manifest);
     let caller_device = resolve_required_caller_device(
         &state,
         &claims,
@@ -3834,7 +3849,7 @@ async fn share_resource_envelopes_handler(
         now,
     )
     .await?;
-    if is_workspace_manifest_resource_id(resource_id.as_str()) {
+    if is_manifest {
         verify_manifest_recipients_are_workspace_members(&state, &workspace_id, &envelopes).await?;
     }
 
@@ -3919,10 +3934,7 @@ async fn rotate_keys_handler(
     }
 
     let now = state.clock.now();
-    let scope = PolicyScope::Resource {
-        workspace_id: workspace_id.clone(),
-        resource_id: resource_id.clone(),
-    };
+    let scope = manifest_or_resource_scope(&workspace_id, &resource_id, is_manifest);
     let caller_device = resolve_required_caller_device(
         &state,
         &claims,
