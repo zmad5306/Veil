@@ -65,6 +65,11 @@ fn spawn_real_lok_worker(
         VEIL_LOK_PROGRAM_PATH_ENV,
         program_dir.to_string_lossy().into_owned(),
     );
+    #[cfg(windows)]
+    let spec = spec.with_env(
+        veil_lok_worker::VEIL_LOK_SCRATCH_DIR_ENV,
+        std::env::temp_dir().to_string_lossy().into_owned(),
+    );
     let process = executor.spawn(spec, &policy, purge_registry)?;
     Ok(LokWorkerClient::from_process(process))
 }
