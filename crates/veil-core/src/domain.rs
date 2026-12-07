@@ -131,6 +131,52 @@ impl WrappedKeyEnvelopeDescriptor {
     }
 }
 
+/// Canonical resource identifier for a workspace's encrypted manifest (`WKEK` envelope scope).
+pub const WORKSPACE_MANIFEST_RESOURCE_ID: &str = "res_workspace_manifest";
+
+/// Legacy/spec alias for a workspace's encrypted manifest resource identifier.
+pub const LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID: &str = "__workspace_manifest__";
+
+/// Returns `true` if `resource_id` refers to either the canonical
+/// [`WORKSPACE_MANIFEST_RESOURCE_ID`] (`"res_workspace_manifest"`) or the
+/// [`LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID`] (`"__workspace_manifest__"`).
+#[must_use]
+pub fn is_workspace_manifest_resource_id(resource_id: &str) -> bool {
+    matches!(
+        resource_id,
+        WORKSPACE_MANIFEST_RESOURCE_ID | LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID
+    )
+}
+
+/// Server-storable metadata for a single `O(1)` `WKEK -> DEK` wrapped team-pool document key.
+///
+/// Contains strictly opaque identifiers, algorithm/version metadata, and never plaintext
+/// filenames, document content, or unwrapped key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceWrappedDekDescriptor {
+    /// Opaque workspace partition owning this resource and blob.
+    pub workspace_id: WorkspaceId,
+    /// Opaque resource identifier protected by this wrapped DEK.
+    pub resource_id: ResourceId,
+    /// Corresponding opaque blob identifier stored in the blind storage layer.
+    pub blob_id: BlobId,
+    /// Symmetric AEAD suite used to wrap the per-file DEK under the workspace key (`WKEK`).
+    pub wrap_cipher_suite: CipherSuite,
+    /// AEAD suite used to encrypt the underlying opaque blob.
+    pub payload_cipher_suite: CipherSuite,
+    /// Workspace key (`WKEK`) version (`>= 1`) under which this DEK was wrapped.
+    pub wk_version: u32,
+    /// Monotonic per-document DEK version (`>= 1`).
+    pub key_version: u32,
+}
+
+impl WorkspaceWrappedDekDescriptor {
+    /// Returns the workspace-partitioned [`BlobAddress`] (`<workspace-id>/<blob-id>`).
+    pub fn blob_address(&self) -> Result<BlobAddress, CoreError> {
+        self.workspace_id.blob_address(self.blob_id.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -184,6 +230,42 @@ mod tests {
         let addr = desc.blob_address().unwrap();
         assert_eq!(addr.workspace_id.as_str(), ws.as_str());
         assert_eq!(addr.blob_id.as_str(), "blob_001");
+    }
+
+    #[test]
+    fn workspace_manifest_constants_and_wrapped_dek_descriptor_validate() {
+        assert_eq!(WORKSPACE_MANIFEST_RESOURCE_ID, "res_workspace_manifest");
+        assert_eq!(
+            LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+            "__workspace_manifest__"
+        );
+        assert!(ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).is_ok());
+        assert!(ResourceId::new(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID).is_ok());
+        assert!(is_workspace_manifest_resource_id(
+            WORKSPACE_MANIFEST_RESOURCE_ID
+        ));
+        assert!(is_workspace_manifest_resource_id(
+            LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID
+        ));
+        assert!(!is_workspace_manifest_resource_id("res_doc_001"));
+
+        let ws = WorkspaceId::random();
+        let desc = WorkspaceWrappedDekDescriptor {
+            workspace_id: ws.clone(),
+            resource_id: ResourceId::new("res_team_doc_001").unwrap(),
+            blob_id: BlobId::new("blob_team_001").unwrap(),
+            wrap_cipher_suite: CipherSuite::Aes256Gcm,
+            payload_cipher_suite: CipherSuite::ChaCha20Poly1305,
+            wk_version: 2,
+            key_version: 1,
+        };
+        assert_eq!(desc.wk_version, 2);
+        assert_eq!(desc.key_version, 1);
+        assert_eq!(desc.wrap_cipher_suite, CipherSuite::Aes256Gcm);
+        assert_eq!(desc.payload_cipher_suite, CipherSuite::ChaCha20Poly1305);
+        let addr = desc.blob_address().unwrap();
+        assert_eq!(addr.workspace_id.as_str(), ws.as_str());
+        assert_eq!(addr.blob_id.as_str(), "blob_team_001");
     }
 
     fn assert_dir_has_zero_plaintext(dir: &std::path::Path, secrets: &[&str]) {

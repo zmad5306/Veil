@@ -19,7 +19,10 @@ use subtle::ConstantTimeEq as _;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 use veil_core::storage::BlobId;
-use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_core::{
+    DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
+    WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, is_workspace_manifest_resource_id,
+};
 
 use crate::audit::{
     AuditLogEntry, GENESIS_AUDIT_HASH, NewAuditEvent, truncate_to_micros, verify_audit_chain,
@@ -30,9 +33,10 @@ use crate::error::ServerError;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
     DeviceTrustPosture, HardwareIsolationPosture, KeyRotationResult, OpaqueResourceRecord,
-    UserKeyRevocationResult, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, parse_cipher_suite,
+    UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
+    WrappedKeyEnvelopeRecord, parse_cipher_suite, parse_symmetric_wrap_algorithm,
     parse_wrap_algorithm, validate_classification_tags, validate_device_record,
-    validate_wrapped_envelope,
+    validate_workspace_wrapped_dek, validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
@@ -819,12 +823,14 @@ const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_identity_and_t
 const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_policy_and_key_vault.sql");
 const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_ephemeral_exchange_sessions.sql");
 const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_device_hardware_isolation.sql");
+const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_workspace_wrapped_file_keys.sql");
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
     (2, "0002_policy_and_key_vault", MIGRATION_0002_SQL),
     (3, "0003_ephemeral_exchange_sessions", MIGRATION_0003_SQL),
     (4, "0004_device_hardware_isolation", MIGRATION_0004_SQL),
+    (5, "0005_workspace_wrapped_file_keys", MIGRATION_0005_SQL),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -1835,14 +1841,17 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
     ) -> Result<WrappedKeyEnvelopeRecord, ServerError>;
 
     /// Atomically advances a resource to `new_key_version` (`> current_key_version`),
+    /// optionally enforcing transactional optimistic CAS on `expected_current_key_version`,
     /// updates `current_blob_id`, revokes prior-version active envelopes, and inserts
     /// the replacement wrapped envelopes for active recipient devices.
+    #[allow(clippy::too_many_arguments)]
     async fn rotate_resource_keys(
         &self,
         workspace_id: &WorkspaceId,
         resource_id: &ResourceId,
         new_blob_id: BlobId,
         new_key_version: u32,
+        expected_current_key_version: Option<u32>,
         new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError>;
@@ -1902,6 +1911,58 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         user_id: &UserId,
         now: DateTime<Utc>,
     ) -> Result<UserKeyRevocationResult, ServerError>;
+
+    /// Returns the workspace's active manifest `WKEK` version (`current_key_version` of
+    /// `res_workspace_manifest` or `__workspace_manifest__`), or `None` if uninitialized.
+    async fn find_workspace_current_wk_version(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<u32>, ServerError>;
+
+    /// Atomically creates a new opaque resource and persists its single `O(1)`
+    /// `WKEK -> DEK` wrapped key after verifying `wrapped_dek.wk_version` matches the
+    /// workspace's active manifest `wk_version` fail-closed.
+    async fn create_resource_with_workspace_wrapped_dek(
+        &self,
+        resource: OpaqueResourceRecord,
+        wrapped_dek: WorkspaceWrappedDekRecord,
+    ) -> Result<(OpaqueResourceRecord, WorkspaceWrappedDekRecord), ServerError>;
+
+    /// Atomically rotates an existing resource to `new_key_version` with a fresh `O(1)`
+    /// `WKEK -> DEK` wrapped key (optionally enforcing `require_existing_team_pool` and
+    /// `expected_current_key_version` inside the locked transaction, verifying
+    /// `new_wrapped_dek.wk_version == active_wk_version`, and revoking all prior active
+    /// per-device envelopes AND prior `workspace_wrapped_deks`).
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_resource_workspace_wrapped_dek(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        require_existing_team_pool: bool,
+        new_wrapped_dek: WorkspaceWrappedDekRecord,
+        now: DateTime<Utc>,
+    ) -> Result<KeyRotationResult, ServerError>;
+
+    /// Fetches the active `workspace_wrapped_dek` for `(workspace_id, resource_id)` at
+    /// `key_version` (or highest active `key_version` if `None`).
+    async fn find_active_workspace_wrapped_dek(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: Option<u32>,
+    ) -> Result<Option<WorkspaceWrappedDekRecord>, ServerError>;
+
+    /// Lists `workspace_wrapped_dek` records for `(workspace_id, resource_id)` ordered by
+    /// `key_version DESC`.
+    async fn list_workspace_wrapped_deks(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        active_only: bool,
+    ) -> Result<Vec<WorkspaceWrappedDekRecord>, ServerError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2176,6 +2237,8 @@ struct MemoryKeyVaultState {
     resources: HashMap<(String, String), OpaqueResourceRecord>,
     /// Key: `envelope_id`
     envelopes: HashMap<Uuid, WrappedKeyEnvelopeRecord>,
+    /// Key: `wrapped_dek_id`
+    workspace_wrapped_deks: HashMap<Uuid, WorkspaceWrappedDekRecord>,
 }
 
 /// Thread-safe in-memory [`KeyVaultStore`] enforcing identical uniqueness,
@@ -2191,6 +2254,124 @@ impl InMemoryKeyVaultStore {
     pub fn new() -> Self {
         Self::default()
     }
+}
+
+fn other_manifest_alias(resource_id: &str) -> Option<&'static str> {
+    if resource_id == WORKSPACE_MANIFEST_RESOURCE_ID {
+        Some(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+    } else if resource_id == LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID {
+        Some(WORKSPACE_MANIFEST_RESOURCE_ID)
+    } else {
+        None
+    }
+}
+
+fn validate_wk_version_against_manifest(
+    active_wk_version: Option<u32>,
+    requested_wk_version: u32,
+) -> Result<(), ServerError> {
+    let Some(active) = active_wk_version else {
+        return Err(ServerError::Conflict {
+            code: "WORKSPACE_KEY_NOT_INITIALIZED",
+            message: "workspace manifest key (WKEK) is not initialized for this workspace"
+                .to_owned(),
+        });
+    };
+    if requested_wk_version < active {
+        return Err(ServerError::Conflict {
+            code: "STALE_WORKSPACE_KEY_VERSION",
+            message: format!(
+                "workspace_wrapped_dek wk_version {requested_wk_version} is stale; current workspace wk_version is {active}"
+            ),
+        });
+    }
+    if requested_wk_version > active {
+        return Err(ServerError::Conflict {
+            code: "UNKNOWN_WORKSPACE_KEY_VERSION",
+            message: format!(
+                "workspace_wrapped_dek wk_version {requested_wk_version} exceeds current workspace wk_version {active}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn memory_workspace_current_wk_version(
+    state: &MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+) -> Option<u32> {
+    let ws = workspace_id.as_str();
+    state
+        .resources
+        .get(&(ws.to_owned(), WORKSPACE_MANIFEST_RESOURCE_ID.to_owned()))
+        .or_else(|| {
+            state.resources.get(&(
+                ws.to_owned(),
+                LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
+            ))
+        })
+        .map(|rec| rec.current_key_version)
+}
+
+fn ensure_no_conflicting_manifest_alias_mem(
+    state: &MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+) -> Result<(), ServerError> {
+    if let Some(other) = other_manifest_alias(resource_id.as_str())
+        && state
+            .resources
+            .contains_key(&(workspace_id.as_str().to_owned(), other.to_owned()))
+    {
+        return Err(ServerError::Conflict {
+            code: "WORKSPACE_MANIFEST_ALREADY_EXISTS",
+            message: format!(
+                "a workspace manifest resource (`{other}`) already exists for this workspace"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_active_workspace_wrapped_dek_status(
+    wrapped_dek: &WorkspaceWrappedDekRecord,
+) -> Result<(), ServerError> {
+    if wrapped_dek.status != WrappedEnvelopeStatus::Active {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WORKSPACE_WRAPPED_DEK",
+            message: "workspace_wrapped_dek must have status `active`".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_not_team_pool_version_mem(
+    state: &MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    key_version: u32,
+) -> Result<(), ServerError> {
+    let has_wwd_for_version = state.workspace_wrapped_deks.values().any(|rec| {
+        rec.workspace_id == *workspace_id
+            && rec.resource_id == *resource_id
+            && rec.key_version == key_version
+    });
+    if has_wwd_for_version {
+        return Err(ServerError::Conflict {
+            code: "TEAM_POOL_RESOURCE_SHARE_CONFLICT",
+            message: "cannot add per-device envelopes to a team-pool workspace_wrapped_dek resource version; onboard teammates via workspace WKEK or rotate to restricted mode"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn sort_workspace_wrapped_deks(records: &mut [WorkspaceWrappedDekRecord]) {
+    records.sort_by(|a, b| {
+        b.key_version
+            .cmp(&a.key_version)
+            .then_with(|| a.wrapped_dek_id.cmp(&b.wrapped_dek_id))
+    });
 }
 
 fn validate_envelope_for_state(
@@ -2258,6 +2439,7 @@ fn sort_envelopes(envelopes: &mut [WrappedKeyEnvelopeRecord]) {
 }
 
 #[async_trait]
+#[allow(clippy::too_many_lines)]
 impl KeyVaultStore for InMemoryKeyVaultStore {
     async fn register_device_key(
         &self,
@@ -2409,6 +2591,11 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 message: "opaque resource already exists in this workspace".to_owned(),
             });
         }
+        ensure_no_conflicting_manifest_alias_mem(
+            &guard,
+            &resource.workspace_id,
+            &resource.resource_id,
+        )?;
         guard.resources.insert(key, resource.clone());
         Ok(resource)
     }
@@ -2479,6 +2666,12 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
             .current_key_version;
 
+        ensure_not_team_pool_version_mem(
+            &guard,
+            &envelope.workspace_id,
+            &envelope.resource_id,
+            current_version,
+        )?;
         validate_envelope_for_state(&guard, &envelope, current_version)?;
         if guard.envelopes.contains_key(&envelope.envelope_id) {
             return Err(ServerError::Conflict {
@@ -2492,12 +2685,14 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         Ok(envelope)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rotate_resource_keys(
         &self,
         workspace_id: &WorkspaceId,
         resource_id: &ResourceId,
         new_blob_id: BlobId,
         new_key_version: u32,
+        expected_current_key_version: Option<u32>,
         new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
@@ -2512,11 +2707,36 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
             .current_key_version;
 
+        let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
+        if let Some(expected_current) = expected_current_key_version
+            && expected_current != existing_version
+        {
+            return Err(ServerError::Conflict {
+                code: if is_manifest {
+                    "STALE_WORKSPACE_KEY_VERSION"
+                } else {
+                    "KEY_VERSION_CONFLICT"
+                },
+                message: format!(
+                    "expected current_key_version {expected_current}, but server has {existing_version}"
+                ),
+            });
+        }
+
         if new_key_version <= existing_version {
             return Err(ServerError::Conflict {
                 code: "KEY_VERSION_ROLLBACK",
                 message: format!(
                     "rotation target key_version {new_key_version} must be strictly greater than current version {existing_version}"
+                ),
+            });
+        }
+        if is_manifest && new_key_version != existing_version.saturating_add(1) {
+            return Err(ServerError::Conflict {
+                code: "INVALID_WK_VERSION_STEP",
+                message: format!(
+                    "workspace manifest WKEK rotation must increment strictly by 1 (expected {}, got {new_key_version})",
+                    existing_version.saturating_add(1)
                 ),
             });
         }
@@ -2557,6 +2777,20 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             }
         }
 
+        // Cross-mode supersession: revoke any prior active workspace_wrapped_dek rows too.
+        let mut revoked_previous_workspace_wrapped_deks = 0u64;
+        for wwd in guard.workspace_wrapped_deks.values_mut() {
+            if wwd.workspace_id == *workspace_id
+                && wwd.resource_id == *resource_id
+                && wwd.key_version < new_key_version
+                && wwd.status == WrappedEnvelopeStatus::Active
+            {
+                wwd.status = WrappedEnvelopeStatus::Revoked;
+                wwd.revoked_at = Some(now);
+                revoked_previous_workspace_wrapped_deks += 1;
+            }
+        }
+
         let stored_new_envelopes = u64::try_from(new_envelopes.len()).unwrap_or(u64::MAX);
         for env in new_envelopes {
             guard.envelopes.insert(env.envelope_id, env);
@@ -2577,6 +2811,8 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             resource: updated_resource,
             revoked_previous_envelopes,
             stored_new_envelopes,
+            revoked_previous_workspace_wrapped_deks,
+            workspace_wrapped_dek: None,
         })
     }
 
@@ -2633,6 +2869,11 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 message: "opaque resource already exists in this workspace".to_owned(),
             });
         }
+        ensure_no_conflicting_manifest_alias_mem(
+            &guard,
+            &resource.workspace_id,
+            &resource.resource_id,
+        )?;
 
         let mut seen_devices = std::collections::HashSet::new();
         let mut seen_ids = std::collections::HashSet::new();
@@ -2690,6 +2931,8 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .get(&res_key)
             .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
             .current_key_version;
+
+        ensure_not_team_pool_version_mem(&guard, workspace_id, resource_id, current_version)?;
 
         let mut seen_devices = std::collections::HashSet::new();
         let mut seen_ids = std::collections::HashSet::new();
@@ -2761,6 +3004,19 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 revoked += 1;
             }
         }
+        if recipient_user_id.is_none() && recipient_device_id.is_none() {
+            for wwd in guard.workspace_wrapped_deks.values_mut() {
+                if wwd.workspace_id == *workspace_id
+                    && wwd.resource_id == *resource_id
+                    && wwd.status == WrappedEnvelopeStatus::Active
+                    && key_version.is_none_or(|ver| wwd.key_version == ver)
+                {
+                    wwd.status = WrappedEnvelopeStatus::Revoked;
+                    wwd.revoked_at = Some(now);
+                    revoked += 1;
+                }
+            }
+        }
         Ok(revoked)
     }
 
@@ -2814,6 +3070,283 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             revoked_devices,
             revoked_envelopes,
         })
+    }
+
+    async fn find_workspace_current_wk_version(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<u32>, ServerError> {
+        let guard = self.state.read().await;
+        Ok(memory_workspace_current_wk_version(&guard, workspace_id))
+    }
+
+    async fn create_resource_with_workspace_wrapped_dek(
+        &self,
+        resource: OpaqueResourceRecord,
+        wrapped_dek: WorkspaceWrappedDekRecord,
+    ) -> Result<(OpaqueResourceRecord, WorkspaceWrappedDekRecord), ServerError> {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        validate_workspace_wrapped_dek(&wrapped_dek)?;
+        ensure_active_workspace_wrapped_dek_status(&wrapped_dek)?;
+        if wrapped_dek.workspace_id != resource.workspace_id
+            || wrapped_dek.resource_id != resource.resource_id
+        {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WORKSPACE_WRAPPED_DEK",
+                message:
+                    "workspace_wrapped_dek workspace_id and resource_id must match target resource"
+                        .to_owned(),
+            });
+        }
+        if wrapped_dek.key_version != resource.current_key_version {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_MISMATCH",
+                message: format!(
+                    "workspace_wrapped_dek key_version {} does not match resource key_version {}",
+                    wrapped_dek.key_version, resource.current_key_version
+                ),
+            });
+        }
+
+        let mut guard = self.state.write().await;
+        let active_wk = memory_workspace_current_wk_version(&guard, &resource.workspace_id);
+        validate_wk_version_against_manifest(active_wk, wrapped_dek.wk_version)?;
+
+        let res_key = (
+            resource.workspace_id.as_str().to_owned(),
+            resource.resource_id.as_str().to_owned(),
+        );
+        if guard.resources.contains_key(&res_key) {
+            return Err(ServerError::Conflict {
+                code: "RESOURCE_ALREADY_EXISTS",
+                message: "opaque resource already exists in this workspace".to_owned(),
+            });
+        }
+        if guard
+            .workspace_wrapped_deks
+            .contains_key(&wrapped_dek.wrapped_dek_id)
+        {
+            return Err(ServerError::Conflict {
+                code: "WRAPPED_DEK_ALREADY_EXISTS",
+                message: "wrapped_dek_id already exists".to_owned(),
+            });
+        }
+        let duplicate_slot = guard.workspace_wrapped_deks.values().any(|existing| {
+            existing.workspace_id == wrapped_dek.workspace_id
+                && existing.resource_id == wrapped_dek.resource_id
+                && existing.key_version == wrapped_dek.key_version
+        });
+        if duplicate_slot {
+            return Err(ServerError::Conflict {
+                code: "WRAPPED_DEK_VERSION_CONFLICT",
+                message: "a workspace_wrapped_dek already exists for this resource and key_version"
+                    .to_owned(),
+            });
+        }
+
+        guard.resources.insert(res_key, resource.clone());
+        guard
+            .workspace_wrapped_deks
+            .insert(wrapped_dek.wrapped_dek_id, wrapped_dek.clone());
+        Ok((resource, wrapped_dek))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_resource_workspace_wrapped_dek(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        require_existing_team_pool: bool,
+        new_wrapped_dek: WorkspaceWrappedDekRecord,
+        now: DateTime<Utc>,
+    ) -> Result<KeyRotationResult, ServerError> {
+        validate_workspace_wrapped_dek(&new_wrapped_dek)?;
+        ensure_active_workspace_wrapped_dek_status(&new_wrapped_dek)?;
+        if new_wrapped_dek.workspace_id != *workspace_id
+            || new_wrapped_dek.resource_id != *resource_id
+            || new_wrapped_dek.key_version != new_key_version
+        {
+            return Err(ServerError::BadRequest {
+                code: "ENVELOPE_ROTATION_MISMATCH",
+                message: "rotated workspace_wrapped_dek must match target workspace, resource, and key_version"
+                    .to_owned(),
+            });
+        }
+
+        let mut guard = self.state.write().await;
+        let res_key = (
+            workspace_id.as_str().to_owned(),
+            resource_id.as_str().to_owned(),
+        );
+        let existing_version = guard
+            .resources
+            .get(&res_key)
+            .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?
+            .current_key_version;
+
+        // Enforce `require_existing_team_pool` strictly inside the lock BEFORE `wk_version`
+        // validation or any mutation so an Editor can never convert a restricted resource
+        // (including one concurrently restricted by an Owner/Admin) into team-pool mode.
+        if require_existing_team_pool {
+            let has_active_team_pool = guard.workspace_wrapped_deks.values().any(|rec| {
+                rec.workspace_id == *workspace_id
+                    && rec.resource_id == *resource_id
+                    && rec.key_version == existing_version
+                    && rec.status == WrappedEnvelopeStatus::Active
+            });
+            if !has_active_team_pool {
+                return Err(ServerError::PolicyDenied {
+                    code: "ROLE_INSUFFICIENT",
+                    message: "editor lazy key rotation is only permitted on active team-pool workspace_wrapped_dek resources"
+                        .to_owned(),
+                });
+            }
+        }
+
+        if let Some(expected_current) = expected_current_key_version
+            && expected_current != existing_version
+        {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_CONFLICT",
+                message: format!(
+                    "expected current_key_version {expected_current}, but server has {existing_version}"
+                ),
+            });
+        }
+
+        let active_wk = memory_workspace_current_wk_version(&guard, workspace_id);
+        validate_wk_version_against_manifest(active_wk, new_wrapped_dek.wk_version)?;
+
+        if new_key_version <= existing_version {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_ROLLBACK",
+                message: format!(
+                    "rotation target key_version {new_key_version} must be strictly greater than current version {existing_version}"
+                ),
+            });
+        }
+        if guard
+            .workspace_wrapped_deks
+            .contains_key(&new_wrapped_dek.wrapped_dek_id)
+        {
+            return Err(ServerError::Conflict {
+                code: "WRAPPED_DEK_ALREADY_EXISTS",
+                message: "wrapped_dek_id already exists".to_owned(),
+            });
+        }
+        let duplicate_slot = guard.workspace_wrapped_deks.values().any(|existing| {
+            existing.workspace_id == *workspace_id
+                && existing.resource_id == *resource_id
+                && existing.key_version == new_key_version
+        });
+        if duplicate_slot {
+            return Err(ServerError::Conflict {
+                code: "WRAPPED_DEK_VERSION_CONFLICT",
+                message: "a workspace_wrapped_dek already exists for this resource and key_version"
+                    .to_owned(),
+            });
+        }
+
+        let mut revoked_previous_envelopes = 0u64;
+        for env in guard.envelopes.values_mut() {
+            if env.workspace_id == *workspace_id
+                && env.resource_id == *resource_id
+                && env.key_version < new_key_version
+                && env.status == WrappedEnvelopeStatus::Active
+            {
+                env.status = WrappedEnvelopeStatus::Revoked;
+                env.revoked_at = Some(now);
+                revoked_previous_envelopes += 1;
+            }
+        }
+
+        let mut revoked_previous_workspace_wrapped_deks = 0u64;
+        for wwd in guard.workspace_wrapped_deks.values_mut() {
+            if wwd.workspace_id == *workspace_id
+                && wwd.resource_id == *resource_id
+                && wwd.key_version < new_key_version
+                && wwd.status == WrappedEnvelopeStatus::Active
+            {
+                wwd.status = WrappedEnvelopeStatus::Revoked;
+                wwd.revoked_at = Some(now);
+                revoked_previous_workspace_wrapped_deks += 1;
+            }
+        }
+
+        guard
+            .workspace_wrapped_deks
+            .insert(new_wrapped_dek.wrapped_dek_id, new_wrapped_dek.clone());
+
+        let updated_resource = {
+            let res = guard
+                .resources
+                .get_mut(&res_key)
+                .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+            res.current_blob_id = new_blob_id;
+            res.current_key_version = new_key_version;
+            res.updated_at = now;
+            res.clone()
+        };
+
+        Ok(KeyRotationResult {
+            resource: updated_resource,
+            revoked_previous_envelopes,
+            stored_new_envelopes: 0,
+            revoked_previous_workspace_wrapped_deks,
+            workspace_wrapped_dek: Some(new_wrapped_dek),
+        })
+    }
+
+    async fn find_active_workspace_wrapped_dek(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: Option<u32>,
+    ) -> Result<Option<WorkspaceWrappedDekRecord>, ServerError> {
+        let guard = self.state.read().await;
+        let mut matches: Vec<WorkspaceWrappedDekRecord> = guard
+            .workspace_wrapped_deks
+            .values()
+            .filter(|rec| {
+                rec.workspace_id == *workspace_id
+                    && rec.resource_id == *resource_id
+                    && rec.status == WrappedEnvelopeStatus::Active
+                    && key_version.is_none_or(|ver| rec.key_version == ver)
+            })
+            .cloned()
+            .collect();
+        sort_workspace_wrapped_deks(&mut matches);
+        Ok(matches.into_iter().next())
+    }
+
+    async fn list_workspace_wrapped_deks(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        active_only: bool,
+    ) -> Result<Vec<WorkspaceWrappedDekRecord>, ServerError> {
+        let guard = self.state.read().await;
+        let mut out: Vec<WorkspaceWrappedDekRecord> = guard
+            .workspace_wrapped_deks
+            .values()
+            .filter(|rec| {
+                rec.workspace_id == *workspace_id
+                    && rec.resource_id == *resource_id
+                    && (!active_only || rec.status == WrappedEnvelopeStatus::Active)
+            })
+            .cloned()
+            .collect();
+        sort_workspace_wrapped_deks(&mut out);
+        Ok(out)
     }
 }
 
@@ -3170,6 +3703,65 @@ fn parse_wrapped_envelope_row(
         revoked_at: row
             .try_get("revoked_at")
             .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.revoked_at", &e))?,
+    })
+}
+
+fn parse_workspace_wrapped_dek_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<WorkspaceWrappedDekRecord, ServerError> {
+    let raw_ws: String = row
+        .try_get("workspace_id")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.workspace_id", &e))?;
+    let raw_res: String = row
+        .try_get("resource_id")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.resource_id", &e))?;
+    let raw_ver: i32 = row
+        .try_get("key_version")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.key_version", &e))?;
+    let raw_wk_ver: i32 = row
+        .try_get("wk_version")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.wk_version", &e))?;
+    let raw_wrap: String = row
+        .try_get("wrap_algorithm")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.wrap_algorithm", &e))?;
+    let raw_suite: String = row
+        .try_get("payload_cipher_suite")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.payload_cipher_suite", &e))?;
+    let nonce_vec: Vec<u8> = row
+        .try_get("nonce")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.nonce", &e))?;
+    let tag_vec: Vec<u8> = row
+        .try_get("integrity_tag")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.integrity_tag", &e))?;
+    let raw_status: String = row
+        .try_get("status")
+        .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.status", &e))?;
+
+    Ok(WorkspaceWrappedDekRecord {
+        wrapped_dek_id: row
+            .try_get("wrapped_dek_id")
+            .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.wrapped_dek_id", &e))?,
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        resource_id: ResourceId::new(raw_res)?,
+        key_version: pg_i32_to_u32(raw_ver, "key_version")?,
+        wk_version: pg_i32_to_u32(raw_wk_ver, "wk_version")?,
+        wrap_algorithm: parse_symmetric_wrap_algorithm(&raw_wrap)?,
+        payload_cipher_suite: parse_cipher_suite(&raw_suite)?,
+        nonce: bytes_to_array(&nonce_vec, "nonce")?,
+        wrapped_dek_ciphertext: row
+            .try_get("wrapped_dek_ciphertext")
+            .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.wrapped_dek_ciphertext", &e))?,
+        integrity_tag: bytes_to_array(&tag_vec, "integrity_tag")?,
+        aad_context: row
+            .try_get("aad_context")
+            .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.aad_context", &e))?,
+        status: WrappedEnvelopeStatus::from_db_str(&raw_status)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.created_at", &e))?,
+        revoked_at: row
+            .try_get("revoked_at")
+            .map_err(|e| map_sqlx_err("read workspace_wrapped_deks.revoked_at", &e))?,
     })
 }
 
@@ -3540,6 +4132,36 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
     matches!(err, sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505"))
 }
 
+fn unique_violation_constraint(err: &sqlx::Error) -> Option<&str> {
+    match err {
+        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505") => {
+            db_err.constraint()
+        }
+        _ => None,
+    }
+}
+
+fn map_opaque_resource_insert_err(context: &'static str, err: &sqlx::Error) -> ServerError {
+    if is_unique_violation(err) {
+        if unique_violation_constraint(err)
+            == Some("uq_opaque_resources_single_manifest_per_workspace")
+        {
+            ServerError::Conflict {
+                code: "WORKSPACE_MANIFEST_ALREADY_EXISTS",
+                message: "a workspace manifest resource already exists for this workspace"
+                    .to_owned(),
+            }
+        } else {
+            ServerError::Conflict {
+                code: "RESOURCE_ALREADY_EXISTS",
+                message: "opaque resource already exists in this workspace".to_owned(),
+            }
+        }
+    } else {
+        map_sqlx_err(context, err)
+    }
+}
+
 async fn pg_insert_envelope_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     envelope: &WrappedKeyEnvelopeRecord,
@@ -3622,7 +4244,147 @@ async fn pg_verify_active_device_tx(
     Ok(())
 }
 
+async fn pg_insert_workspace_wrapped_dek_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    wrapped_dek: &WorkspaceWrappedDekRecord,
+) -> Result<WorkspaceWrappedDekRecord, ServerError> {
+    let ver_i32 = u32_to_pg_i32(wrapped_dek.key_version, "key_version")?;
+    let wk_ver_i32 = u32_to_pg_i32(wrapped_dek.wk_version, "wk_version")?;
+    let row = sqlx::query(
+        "INSERT INTO workspace_wrapped_deks \
+         (wrapped_dek_id, workspace_id, resource_id, key_version, wk_version, \
+          wrap_algorithm, payload_cipher_suite, nonce, wrapped_dek_ciphertext, \
+          integrity_tag, aad_context, status, created_at, revoked_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+         RETURNING wrapped_dek_id, workspace_id, resource_id, key_version, wk_version, \
+                   wrap_algorithm, payload_cipher_suite, nonce, wrapped_dek_ciphertext, \
+                   integrity_tag, aad_context, status, created_at, revoked_at",
+    )
+    .bind(wrapped_dek.wrapped_dek_id)
+    .bind(wrapped_dek.workspace_id.as_str())
+    .bind(wrapped_dek.resource_id.as_str())
+    .bind(ver_i32)
+    .bind(wk_ver_i32)
+    .bind(wrapped_dek.wrap_algorithm.as_str())
+    .bind(wrapped_dek.payload_cipher_suite.as_str())
+    .bind(wrapped_dek.nonce.as_slice())
+    .bind(&wrapped_dek.wrapped_dek_ciphertext)
+    .bind(wrapped_dek.integrity_tag.as_slice())
+    .bind(&wrapped_dek.aad_context)
+    .bind(wrapped_dek.status.as_db_str())
+    .bind(wrapped_dek.created_at)
+    .bind(wrapped_dek.revoked_at)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|err| {
+        if is_unique_violation(&err) {
+            if unique_violation_constraint(&err) == Some("workspace_wrapped_deks_pkey") {
+                ServerError::Conflict {
+                    code: "WRAPPED_DEK_ALREADY_EXISTS",
+                    message: "wrapped_dek_id already exists".to_owned(),
+                }
+            } else {
+                ServerError::Conflict {
+                    code: "WRAPPED_DEK_VERSION_CONFLICT",
+                    message:
+                        "a workspace_wrapped_dek already exists for this resource and key_version"
+                            .to_owned(),
+                }
+            }
+        } else {
+            map_sqlx_err("insert workspace_wrapped_deks", &err)
+        }
+    })?;
+    parse_workspace_wrapped_dek_row(&row)
+}
+
+async fn pg_lock_workspace_manifest_wk_version_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &WorkspaceId,
+) -> Result<Option<u32>, ServerError> {
+    let row = sqlx::query(
+        "SELECT current_key_version FROM opaque_resources \
+         WHERE workspace_id = $1 AND resource_id IN ($2, $3) \
+         ORDER BY CASE WHEN resource_id = $2 THEN 0 ELSE 1 END \
+         LIMIT 1 FOR SHARE",
+    )
+    .bind(workspace_id.as_str())
+    .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+    .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("lock workspace manifest wk_version", &e))?;
+
+    match row {
+        Some(r) => {
+            let raw: i32 = r
+                .try_get("current_key_version")
+                .map_err(|e| map_sqlx_err("read workspace manifest current_key_version", &e))?;
+            Ok(Some(pg_i32_to_u32(raw, "current_key_version")?))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn pg_ensure_no_conflicting_manifest_alias_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+) -> Result<(), ServerError> {
+    if let Some(other) = other_manifest_alias(resource_id.as_str()) {
+        let exists = sqlx::query(
+            "SELECT 1 FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(other)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_sqlx_err("check conflicting manifest alias", &e))?
+        .is_some();
+        if exists {
+            return Err(ServerError::Conflict {
+                code: "WORKSPACE_MANIFEST_ALREADY_EXISTS",
+                message: format!(
+                    "a workspace manifest resource (`{other}`) already exists for this workspace"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn pg_ensure_not_team_pool_version_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    key_version: u32,
+) -> Result<(), ServerError> {
+    let ver_i32 = u32_to_pg_i32(key_version, "key_version")?;
+    let has_wwd_for_version = sqlx::query(
+        "SELECT 1 FROM workspace_wrapped_deks \
+         WHERE workspace_id = $1 AND resource_id = $2 AND key_version = $3 \
+         LIMIT 1",
+    )
+    .bind(workspace_id.as_str())
+    .bind(resource_id.as_str())
+    .bind(ver_i32)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("check workspace_wrapped_dek share conflict", &e))?
+    .is_some();
+    if has_wwd_for_version {
+        return Err(ServerError::Conflict {
+            code: "TEAM_POOL_RESOURCE_SHARE_CONFLICT",
+            message: "cannot add per-device envelopes to a team-pool workspace_wrapped_dek resource version; onboard teammates via workspace WKEK or rotate to restricted mode"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
+#[allow(clippy::too_many_lines)]
 impl KeyVaultStore for PostgresKeyVaultStore {
     async fn register_device_key(
         &self,
@@ -3896,6 +4658,19 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .map_err(|e| ServerError::Internal(format!("serialize classification tags: {e}")))?;
         let ver_i32 = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
 
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin create_opaque_resource tx", &e))?;
+
+        pg_ensure_no_conflicting_manifest_alias_tx(
+            &mut tx,
+            &resource.workspace_id,
+            &resource.resource_id,
+        )
+        .await?;
+
         let row = sqlx::query(
             "INSERT INTO opaque_resources \
              (workspace_id, resource_id, current_blob_id, current_key_version, \
@@ -3913,18 +4688,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .bind(resource.created_by.as_str())
         .bind(resource.created_at)
         .bind(resource.updated_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|err| {
-            if is_unique_violation(&err) {
-                ServerError::Conflict {
-                    code: "RESOURCE_ALREADY_EXISTS",
-                    message: "opaque resource already exists in this workspace".to_owned(),
-                }
-            } else {
-                map_sqlx_err("create_opaque_resource", &err)
-            }
-        })?;
+        .map_err(|err| map_opaque_resource_insert_err("create_opaque_resource", &err))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit create_opaque_resource tx", &e))?;
 
         parse_opaque_resource_row(&row)
     }
@@ -4044,6 +4814,14 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 .map_err(|e| map_sqlx_err("read resource current_key_version", &e))?,
             "current_key_version",
         )?;
+        pg_ensure_not_team_pool_version_tx(
+            &mut tx,
+            &envelope.workspace_id,
+            &envelope.resource_id,
+            current_ver,
+        )
+        .await?;
+
         if envelope.key_version < current_ver {
             return Err(ServerError::Conflict {
                 code: "KEY_VERSION_ROLLBACK",
@@ -4077,12 +4855,14 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         Ok(stored)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rotate_resource_keys(
         &self,
         workspace_id: &WorkspaceId,
         resource_id: &ResourceId,
         new_blob_id: BlobId,
         new_key_version: u32,
+        expected_current_key_version: Option<u32>,
         new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
@@ -4125,11 +4905,35 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 .map_err(|e| map_sqlx_err("read current_key_version", &e))?,
             "current_key_version",
         )?;
+        let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
+        if let Some(expected_current) = expected_current_key_version
+            && expected_current != current_ver
+        {
+            return Err(ServerError::Conflict {
+                code: if is_manifest {
+                    "STALE_WORKSPACE_KEY_VERSION"
+                } else {
+                    "KEY_VERSION_CONFLICT"
+                },
+                message: format!(
+                    "expected current_key_version {expected_current}, but server has {current_ver}"
+                ),
+            });
+        }
         if new_key_version <= current_ver {
             return Err(ServerError::Conflict {
                 code: "KEY_VERSION_ROLLBACK",
                 message: format!(
                     "rotation target key_version {new_key_version} must be strictly greater than current version {current_ver}"
+                ),
+            });
+        }
+        if is_manifest && new_key_version != current_ver.saturating_add(1) {
+            return Err(ServerError::Conflict {
+                code: "INVALID_WK_VERSION_STEP",
+                message: format!(
+                    "workspace manifest WKEK rotation must increment strictly by 1 (expected {}, got {new_key_version})",
+                    current_ver.saturating_add(1)
                 ),
             });
         }
@@ -4145,6 +4949,19 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| map_sqlx_err("revoke prior version envelopes", &e))?
+        .rows_affected();
+
+        let revoked_previous_workspace_wrapped_deks = sqlx::query(
+            "UPDATE workspace_wrapped_deks SET status = 'revoked', revoked_at = $4 \
+             WHERE workspace_id = $1 AND resource_id = $2 AND key_version < $3 AND status = 'active'",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke prior version workspace_wrapped_deks", &e))?
         .rows_affected();
 
         for env in &new_envelopes {
@@ -4179,6 +4996,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             resource: parse_opaque_resource_row(&updated_row)?,
             revoked_previous_envelopes,
             stored_new_envelopes,
+            revoked_previous_workspace_wrapped_deks,
+            workspace_wrapped_dek: None,
         })
     }
 
@@ -4266,6 +5085,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .await
             .map_err(|e| map_sqlx_err("begin create_resource_with_envelopes tx", &e))?;
 
+        pg_ensure_no_conflicting_manifest_alias_tx(
+            &mut tx,
+            &resource.workspace_id,
+            &resource.resource_id,
+        )
+        .await?;
+
         let row = sqlx::query(
             "INSERT INTO opaque_resources \
              (workspace_id, resource_id, current_blob_id, current_key_version, \
@@ -4286,14 +5112,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(|err| {
-            if is_unique_violation(&err) {
-                ServerError::Conflict {
-                    code: "RESOURCE_ALREADY_EXISTS",
-                    message: "opaque resource already exists in this workspace".to_owned(),
-                }
-            } else {
-                map_sqlx_err("create_resource_with_envelopes insert resource", &err)
-            }
+            map_opaque_resource_insert_err("create_resource_with_envelopes insert resource", &err)
         })?;
         let created_resource = parse_opaque_resource_row(&row)?;
 
@@ -4363,6 +5182,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 .map_err(|e| map_sqlx_err("read resource current_key_version", &e))?,
             "current_key_version",
         )?;
+        pg_ensure_not_team_pool_version_tx(&mut tx, workspace_id, resource_id, current_ver).await?;
 
         let mut persisted = Vec::with_capacity(envelopes.len());
         for env in &envelopes {
@@ -4437,7 +5257,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             ));
         }
 
-        let affected = sqlx::query(
+        let mut affected = sqlx::query(
             "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $6 \
              WHERE workspace_id = $1 AND resource_id = $2 \
                AND ($3::text IS NULL OR recipient_user_id = $3) \
@@ -4455,6 +5275,23 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .await
         .map_err(|e| map_sqlx_err("revoke_resource_envelopes", &e))?
         .rows_affected();
+
+        if recipient_user_id.is_none() && recipient_device_id.is_none() {
+            affected += sqlx::query(
+                "UPDATE workspace_wrapped_deks SET status = 'revoked', revoked_at = $4 \
+                 WHERE workspace_id = $1 AND resource_id = $2 \
+                   AND ($3::integer IS NULL OR key_version = $3) \
+                   AND status = 'active'",
+            )
+            .bind(workspace_id.as_str())
+            .bind(resource_id.as_str())
+            .bind(ver_i32)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke resource workspace_wrapped_deks", &e))?
+            .rows_affected();
+        }
 
         tx.commit()
             .await
@@ -4528,6 +5365,332 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             revoked_devices,
             revoked_envelopes,
         })
+    }
+
+    async fn find_workspace_current_wk_version(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<u32>, ServerError> {
+        let row = sqlx::query(
+            "SELECT current_key_version FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id IN ($2, $3) \
+             ORDER BY CASE WHEN resource_id = $2 THEN 0 ELSE 1 END \
+             LIMIT 1",
+        )
+        .bind(workspace_id.as_str())
+        .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+        .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("find_workspace_current_wk_version", &e))?;
+
+        match row {
+            Some(r) => {
+                let raw: i32 = r
+                    .try_get("current_key_version")
+                    .map_err(|e| map_sqlx_err("read workspace manifest current_key_version", &e))?;
+                Ok(Some(pg_i32_to_u32(raw, "current_key_version")?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn create_resource_with_workspace_wrapped_dek(
+        &self,
+        resource: OpaqueResourceRecord,
+        wrapped_dek: WorkspaceWrappedDekRecord,
+    ) -> Result<(OpaqueResourceRecord, WorkspaceWrappedDekRecord), ServerError> {
+        if resource.current_key_version == 0 {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_KEY_VERSION",
+                message: "current_key_version must be >= 1".to_owned(),
+            });
+        }
+        validate_classification_tags(&resource.classification_tags)?;
+        validate_workspace_wrapped_dek(&wrapped_dek)?;
+        ensure_active_workspace_wrapped_dek_status(&wrapped_dek)?;
+        if wrapped_dek.workspace_id != resource.workspace_id
+            || wrapped_dek.resource_id != resource.resource_id
+        {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WORKSPACE_WRAPPED_DEK",
+                message:
+                    "workspace_wrapped_dek workspace_id and resource_id must match target resource"
+                        .to_owned(),
+            });
+        }
+        if wrapped_dek.key_version != resource.current_key_version {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_MISMATCH",
+                message: format!(
+                    "workspace_wrapped_dek key_version {} does not match resource key_version {}",
+                    wrapped_dek.key_version, resource.current_key_version
+                ),
+            });
+        }
+
+        let tags_json = serde_json::to_string(&resource.classification_tags)
+            .map_err(|e| ServerError::Internal(format!("serialize classification tags: {e}")))?;
+        let ver_i32 = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
+
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                map_sqlx_err("begin create_resource_with_workspace_wrapped_dek tx", &e)
+            })?;
+
+        // Lock manifest row FOR SHARE first (deadlock-free lock order: manifest -> target doc).
+        let active_wk =
+            pg_lock_workspace_manifest_wk_version_tx(&mut tx, &resource.workspace_id).await?;
+        validate_wk_version_against_manifest(active_wk, wrapped_dek.wk_version)?;
+
+        let row = sqlx::query(
+            "INSERT INTO opaque_resources \
+             (workspace_id, resource_id, current_blob_id, current_key_version, \
+              classification_tags_json, created_by, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8) \
+             RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                       classification_tags_json::text AS classification_tags_json, \
+                       created_by, created_at, updated_at",
+        )
+        .bind(resource.workspace_id.as_str())
+        .bind(resource.resource_id.as_str())
+        .bind(resource.current_blob_id.as_str())
+        .bind(ver_i32)
+        .bind(&tags_json)
+        .bind(resource.created_by.as_str())
+        .bind(resource.created_at)
+        .bind(resource.updated_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            map_opaque_resource_insert_err(
+                "create_resource_with_workspace_wrapped_dek insert resource",
+                &err,
+            )
+        })?;
+        let created_resource = parse_opaque_resource_row(&row)?;
+        let persisted_dek = pg_insert_workspace_wrapped_dek_tx(&mut tx, &wrapped_dek).await?;
+
+        tx.commit().await.map_err(|e| {
+            map_sqlx_err("commit create_resource_with_workspace_wrapped_dek tx", &e)
+        })?;
+        Ok((created_resource, persisted_dek))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_resource_workspace_wrapped_dek(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        new_blob_id: BlobId,
+        new_key_version: u32,
+        expected_current_key_version: Option<u32>,
+        require_existing_team_pool: bool,
+        new_wrapped_dek: WorkspaceWrappedDekRecord,
+        now: DateTime<Utc>,
+    ) -> Result<KeyRotationResult, ServerError> {
+        let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
+        validate_workspace_wrapped_dek(&new_wrapped_dek)?;
+        ensure_active_workspace_wrapped_dek_status(&new_wrapped_dek)?;
+        if new_wrapped_dek.workspace_id != *workspace_id
+            || new_wrapped_dek.resource_id != *resource_id
+            || new_wrapped_dek.key_version != new_key_version
+        {
+            return Err(ServerError::BadRequest {
+                code: "ENVELOPE_ROTATION_MISMATCH",
+                message: "rotated workspace_wrapped_dek must match target workspace, resource, and key_version"
+                    .to_owned(),
+            });
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin rotate_resource_workspace_wrapped_dek tx", &e))?;
+
+        // Lock manifest row FOR SHARE first (deadlock-free lock order: manifest -> target doc),
+        // deferring `wk_version` comparison until after `require_existing_team_pool` and CAS checks.
+        let active_wk = pg_lock_workspace_manifest_wk_version_tx(&mut tx, workspace_id).await?;
+
+        let res_row = sqlx::query(
+            "SELECT current_key_version FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("lock opaque_resources for wrapped dek rotation", &e))?
+        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+
+        let current_ver = pg_i32_to_u32(
+            res_row
+                .try_get("current_key_version")
+                .map_err(|e| map_sqlx_err("read current_key_version", &e))?,
+            "current_key_version",
+        )?;
+        let current_ver_i32 = u32_to_pg_i32(current_ver, "current_key_version")?;
+
+        // Enforce `require_existing_team_pool` inside the FOR UPDATE transaction BEFORE
+        // `wk_version` validation or any mutation so an Editor can never convert a restricted
+        // resource (including one concurrently restricted by an Owner/Admin) to team-pool mode.
+        if require_existing_team_pool {
+            let has_active_team_pool = sqlx::query(
+                "SELECT 1 FROM workspace_wrapped_deks \
+                 WHERE workspace_id = $1 AND resource_id = $2 AND key_version = $3 AND status = 'active' \
+                 LIMIT 1",
+            )
+            .bind(workspace_id.as_str())
+            .bind(resource_id.as_str())
+            .bind(current_ver_i32)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("verify active team-pool workspace_wrapped_dek", &e))?
+            .is_some();
+            if !has_active_team_pool {
+                return Err(ServerError::PolicyDenied {
+                    code: "ROLE_INSUFFICIENT",
+                    message: "editor lazy key rotation is only permitted on active team-pool workspace_wrapped_dek resources"
+                        .to_owned(),
+                });
+            }
+        }
+
+        if let Some(expected_current) = expected_current_key_version
+            && expected_current != current_ver
+        {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_CONFLICT",
+                message: format!(
+                    "expected current_key_version {expected_current}, but server has {current_ver}"
+                ),
+            });
+        }
+
+        validate_wk_version_against_manifest(active_wk, new_wrapped_dek.wk_version)?;
+
+        if new_key_version <= current_ver {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_ROLLBACK",
+                message: format!(
+                    "rotation target key_version {new_key_version} must be strictly greater than current version {current_ver}"
+                ),
+            });
+        }
+
+        let revoked_previous_envelopes = sqlx::query(
+            "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $4 \
+             WHERE workspace_id = $1 AND resource_id = $2 AND key_version < $3 AND status = 'active'",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke prior version envelopes", &e))?
+        .rows_affected();
+
+        let revoked_previous_workspace_wrapped_deks = sqlx::query(
+            "UPDATE workspace_wrapped_deks SET status = 'revoked', revoked_at = $4 \
+             WHERE workspace_id = $1 AND resource_id = $2 AND key_version < $3 AND status = 'active'",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("revoke prior version workspace_wrapped_deks", &e))?
+        .rows_affected();
+
+        let persisted_dek = pg_insert_workspace_wrapped_dek_tx(&mut tx, &new_wrapped_dek).await?;
+
+        let updated_row = sqlx::query(
+            "UPDATE opaque_resources \
+             SET current_blob_id = $3, current_key_version = $4, updated_at = $5 \
+             WHERE workspace_id = $1 AND resource_id = $2 \
+             RETURNING workspace_id, resource_id, current_blob_id, current_key_version, \
+                       classification_tags_json::text AS classification_tags_json, \
+                       created_by, created_at, updated_at",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(new_blob_id.as_str())
+        .bind(ver_i32)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("advance opaque_resource key_version", &e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit rotate_resource_workspace_wrapped_dek tx", &e))?;
+
+        Ok(KeyRotationResult {
+            resource: parse_opaque_resource_row(&updated_row)?,
+            revoked_previous_envelopes,
+            stored_new_envelopes: 0,
+            revoked_previous_workspace_wrapped_deks,
+            workspace_wrapped_dek: Some(persisted_dek),
+        })
+    }
+
+    async fn find_active_workspace_wrapped_dek(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: Option<u32>,
+    ) -> Result<Option<WorkspaceWrappedDekRecord>, ServerError> {
+        let ver_i32 = key_version
+            .map(|ver| u32_to_pg_i32(ver, "key_version"))
+            .transpose()?;
+        let row = sqlx::query(
+            "SELECT wrapped_dek_id, workspace_id, resource_id, key_version, wk_version, \
+                    wrap_algorithm, payload_cipher_suite, nonce, wrapped_dek_ciphertext, \
+                    integrity_tag, aad_context, status, created_at, revoked_at \
+             FROM workspace_wrapped_deks \
+             WHERE workspace_id = $1 AND resource_id = $2 AND status = 'active' \
+               AND ($3::integer IS NULL OR key_version = $3) \
+             ORDER BY key_version DESC, wrapped_dek_id ASC \
+             LIMIT 1",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("find_active_workspace_wrapped_dek", &e))?;
+
+        row.as_ref()
+            .map(parse_workspace_wrapped_dek_row)
+            .transpose()
+    }
+
+    async fn list_workspace_wrapped_deks(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        active_only: bool,
+    ) -> Result<Vec<WorkspaceWrappedDekRecord>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT wrapped_dek_id, workspace_id, resource_id, key_version, wk_version, \
+                    wrap_algorithm, payload_cipher_suite, nonce, wrapped_dek_ciphertext, \
+                    integrity_tag, aad_context, status, created_at, revoked_at \
+             FROM workspace_wrapped_deks \
+             WHERE workspace_id = $1 AND resource_id = $2 \
+               AND (NOT $3 OR status = 'active') \
+             ORDER BY key_version DESC, wrapped_dek_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(active_only)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_workspace_wrapped_deks", &e))?;
+
+        rows.iter().map(parse_workspace_wrapped_dek_row).collect()
     }
 }
 
@@ -4879,7 +6042,7 @@ mod tests {
 
     #[test]
     fn migration_0004_adds_hardware_isolation_posture_with_zero_plaintext_columns() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 4);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 5);
         assert_eq!(EMBEDDED_MIGRATIONS[3].0, 4);
         assert_eq!(EMBEDDED_MIGRATIONS[3].1, "0004_device_hardware_isolation");
 
@@ -4922,6 +6085,66 @@ mod tests {
             assert!(
                 !sql_without_comments.contains(forbidden_col),
                 "migration 0004 must never contain column `{forbidden_col}`"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_0005_defines_workspace_wrapped_deks_with_zero_plaintext_columns() {
+        assert_eq!(EMBEDDED_MIGRATIONS[4].0, 5);
+        assert_eq!(EMBEDDED_MIGRATIONS[4].1, "0005_workspace_wrapped_file_keys");
+
+        let statements = split_sql_statements(MIGRATION_0005_SQL);
+        assert_eq!(statements.len(), 4);
+        assert!(statements[0].starts_with("CREATE TABLE IF NOT EXISTS workspace_wrapped_deks"));
+        assert!(
+            statements[1].starts_with(
+                "CREATE INDEX IF NOT EXISTS idx_workspace_wrapped_deks_resource_active"
+            )
+        );
+        assert!(statements[2].starts_with(
+            "CREATE INDEX IF NOT EXISTS idx_workspace_wrapped_deks_workspace_wk_version"
+        ));
+        assert!(statements[3].starts_with(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_opaque_resources_single_manifest_per_workspace"
+        ));
+
+        let sql_without_comments: String = MIGRATION_0005_SQL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+
+        assert!(sql_without_comments.contains("unique (workspace_id, resource_id, key_version)"));
+        assert!(
+            sql_without_comments.contains(
+                "references opaque_resources (workspace_id, resource_id) on delete cascade"
+            )
+        );
+        assert!(sql_without_comments.contains("octet_length(nonce) = 12"));
+        assert!(sql_without_comments.contains("octet_length(wrapped_dek_ciphertext) >= 32"));
+        assert!(sql_without_comments.contains("octet_length(integrity_tag) = 16"));
+        assert!(sql_without_comments.contains("octet_length(aad_context) > 0"));
+        assert!(
+            sql_without_comments.contains("uq_opaque_resources_single_manifest_per_workspace")
+                && sql_without_comments.contains(
+                    "where resource_id in ('res_workspace_manifest', '__workspace_manifest__')"
+                )
+        );
+
+        for forbidden_col in [
+            "filename",
+            "file_name",
+            "document_content",
+            "plaintext",
+            "raw_key",
+            "unwrapped_key",
+            "symmetric_key",
+        ] {
+            assert!(
+                !sql_without_comments.contains(forbidden_col),
+                "migration 0005 must never contain column `{forbidden_col}`"
             );
         }
     }

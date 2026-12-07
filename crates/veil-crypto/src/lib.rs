@@ -22,10 +22,12 @@ pub use aead::{
 };
 pub use envelope::{
     ClientKeyPair, EnvelopeScope, FileKeyEnvelope, KEY_ENVELOPE_VERSION, KdfParams,
-    KeyWrapAlgorithm, MAX_HKDF_OUTPUT_LEN, MIN_KDF_SALT_LEN, WorkspaceFileKeyEnvelope,
-    WorkspaceKeyEnvelope, WrapOptions, WrappedKeyEnvelope, X25519_PUBLIC_KEY_LEN,
-    X25519_SECRET_KEY_LEN, X25519PublicKey, X25519SecretKey, derive_master_key, derive_subkey,
-    generate_symmetric_key, unwrap_key, unwrap_key_with_policy, wrap_key, wrap_key_with_options,
+    KeyWrapAlgorithm, MAX_HKDF_OUTPUT_LEN, MAX_WORKSPACE_KEY_CHAIN_LINKS, MIN_KDF_SALT_LEN,
+    WorkspaceFileKeyEnvelope, WorkspaceKeyEnvelope, WorkspaceWrappedDek, WrapOptions,
+    WrappedKeyEnvelope, WrappedWorkspaceKeyLink, X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN,
+    X25519PublicKey, X25519SecretKey, derive_master_key, derive_subkey, generate_symmetric_key,
+    resolve_workspace_key_version, unwrap_key, unwrap_key_with_policy, wrap_key,
+    wrap_key_with_options,
 };
 pub use error::CryptoError;
 pub use memory::{

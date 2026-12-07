@@ -24,11 +24,12 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 use veil_crypto::{
     BlobNamingKey, ChunkDecryptor, ChunkEncryptor, CipherSuite, ClientKeyPair, CryptoError,
-    DocumentMetadata, FileKeyEnvelope, HEADER_LEN, KEY_LEN, KdfParams, KeyWrapAlgorithm,
-    MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeReason, PurgeRegistry, SealedBlob,
-    SecretBuffer, SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceId, WorkspaceKeyEnvelope,
+    DocumentMetadata, EncryptedWorkspaceManifest, FileKeyEnvelope, HEADER_LEN, KEY_LEN, KdfParams,
+    KeyWrapAlgorithm, MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeReason, PurgeRegistry,
+    SealedBlob, SecretBuffer, SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceId,
+    WorkspaceKeyEnvelope, WorkspaceManifest, WorkspaceWrappedDek, WrappedWorkspaceKeyLink,
     X25519SecretKey, ZeroizingPlaintext, decrypt_bytes, encrypt_bytes_chunked, encrypt_stream,
-    record_termination_signal, rotate_stream,
+    record_termination_signal, resolve_workspace_key_version, rotate_stream,
 };
 
 const EXIT_OK: u8 = 0;
@@ -1181,6 +1182,159 @@ fn scenario_signal_and_termination_guards(
     Ok(())
 }
 
+/// Scenario 6: Versioned WKEK chain (`v1 -> v2 -> v3`) inside v2 `EncryptedWorkspaceManifest`
+/// + `resolve_workspace_key_version` + `WorkspaceWrappedDek::unwrap_expected` scrubbing.
+#[allow(clippy::too_many_lines)]
+fn scenario_wkek_chain_and_wrapped_dek(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!(
+        "[Scenario 6] Versioned WKEK chain -> resolve_workspace_key_version -> WorkspaceWrappedDek"
+    );
+
+    let wk1_sentinel = MaskedSentinel::binary_32("wkek_chain_v1", b"veil-m5-s6-wkek-v1", 0x51);
+    let wk2_sentinel = MaskedSentinel::binary_32("wkek_chain_v2", b"veil-m5-s6-wkek-v2", 0x62);
+    let wk3_sentinel = MaskedSentinel::binary_32("wkek_chain_v3", b"veil-m5-s6-wkek-v3", 0x73);
+    let dek_sentinel = MaskedSentinel::binary_32("wkek_chain_dek", b"veil-m5-s6-file-dek", 0x84);
+
+    let ws_id = WorkspaceId::random();
+    let (sealed_manifest_bytes, wrapped_dek) = {
+        let wk1 = wk1_sentinel.materialize_secret(policy)?;
+        let wk2 = wk2_sentinel.materialize_secret(policy)?;
+        let wk3 = wk3_sentinel.materialize_secret(policy)?;
+        let dek = dek_sentinel.materialize_secret(policy)?;
+
+        let wrapped_dek = WorkspaceWrappedDek::wrap(
+            &dek,
+            &wk1,
+            ws_id.as_str(),
+            "res_s6_team_doc",
+            CipherSuite::Aes256Gcm,
+            CipherSuite::ChaCha20Poly1305,
+            1,
+            1,
+        )
+        .map_err(|e| format!("WorkspaceWrappedDek::wrap failed: {e}"))?;
+
+        let link_2_1 =
+            WrappedWorkspaceKeyLink::wrap(&wk1, &wk2, ws_id.as_str(), 1, 2, CipherSuite::Aes256Gcm)
+                .map_err(|e| format!("WrappedWorkspaceKeyLink::wrap(1->2) failed: {e}"))?;
+        let link_3_2 = WrappedWorkspaceKeyLink::wrap(
+            &wk2,
+            &wk3,
+            ws_id.as_str(),
+            2,
+            3,
+            CipherSuite::ChaCha20Poly1305,
+        )
+        .map_err(|e| format!("WrappedWorkspaceKeyLink::wrap(2->3) failed: {e}"))?;
+
+        let now = Utc::now();
+        let mut manifest = WorkspaceManifest::new(ws_id.clone(), "Scenario6", 3, now, now)
+            .map_err(|e| format!("WorkspaceManifest::new failed: {e}"))?;
+        manifest
+            .record_wkek_link(link_2_1)
+            .map_err(|e| format!("record_wkek_link(1->2) failed: {e}"))?;
+        manifest
+            .record_wkek_link(link_3_2)
+            .map_err(|e| format!("record_wkek_link(2->3) failed: {e}"))?;
+
+        let wk3_payload = PayloadKey::from_secret_buffer(wk3)
+            .map_err(|e| format!("PayloadKey::from_secret_buffer failed: {e}"))?;
+        let sealed = EncryptedWorkspaceManifest::seal(
+            &ws_id,
+            &manifest,
+            CipherSuite::Aes256Gcm,
+            &wk3_payload,
+            b"s6-manifest-aad",
+        )
+        .map_err(|e| format!("EncryptedWorkspaceManifest::seal failed: {e}"))?;
+
+        let wire = sealed
+            .to_bytes()
+            .map_err(|e| format!("EncryptedWorkspaceManifest::to_bytes failed: {e}"))?;
+        (wire, wrapped_dek)
+    };
+
+    if scan_memory {
+        assert_zero_residual(
+            "scenario-6-post-seal-ciphertext-live",
+            &[&wk1_sentinel, &wk2_sentinel, &wk3_sentinel, &dek_sentinel],
+        )?;
+    }
+
+    let registry = PurgeRegistry::new();
+    {
+        let wk3 = wk3_sentinel.materialize_secret(policy)?;
+        let wk3_for_manifest = PayloadKey::from_secret_buffer(
+            wk3.try_clone()
+                .map_err(|e| format!("wk3 try_clone failed: {e}"))?,
+        )
+        .map_err(|e| format!("PayloadKey::from_secret_buffer failed: {e}"))?;
+
+        let parsed = EncryptedWorkspaceManifest::from_bytes(&sealed_manifest_bytes)
+            .map_err(|e| format!("EncryptedWorkspaceManifest::from_bytes failed: {e}"))?;
+        let opened_manifest = parsed
+            .open(&ws_id, &wk3_for_manifest, b"s6-manifest-aad")
+            .map_err(|e| format!("EncryptedWorkspaceManifest::open failed: {e}"))?;
+        drop(wk3_for_manifest);
+
+        let resolved_wk1 = resolve_workspace_key_version(
+            &wk3,
+            3,
+            1,
+            ws_id.as_str(),
+            &opened_manifest.key_chain,
+            policy,
+        )
+        .map_err(|e| format!("resolve_workspace_key_version failed: {e}"))?;
+
+        let unwrapped_dek = wrapped_dek
+            .unwrap_expected(
+                &resolved_wk1,
+                ws_id.as_str(),
+                "res_s6_team_doc",
+                1,
+                1,
+                policy,
+            )
+            .map_err(|e| format!("WorkspaceWrappedDek::unwrap_expected failed: {e}"))?;
+
+        if scan_memory {
+            // Intermediate wk2 must ALREADY have been dropped and zeroized during O(1)-page resolution!
+            assert_zero_residual("scenario-6-intermediate-wk2-scrubbed", &[&wk2_sentinel])?;
+            assert_positive_control(
+                "scenario-6-live-resolved-keys",
+                &[&wk3_sentinel, &wk1_sentinel, &dek_sentinel],
+            )?;
+        }
+
+        let _h_wk3 = registry.register_secret(wk3);
+        let _h_wk1 = registry.register_secret(resolved_wk1);
+        let _h_dek = registry.register_secret(unwrapped_dek);
+        let _h_manifest = registry.register_secret(opened_manifest);
+        let report = registry.on_file_close();
+        if report.purged_targets != 4 {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 4 purged targets in scenario 6, got {}",
+                report.purged_targets
+            )));
+        }
+    }
+
+    if scan_memory {
+        std::hint::black_box(&sealed_manifest_bytes);
+        std::hint::black_box(&wrapped_dek.wrapped_dek_ciphertext);
+        assert_zero_residual(
+            "scenario-6-post-close",
+            &[&wk1_sentinel, &wk2_sentinel, &wk3_sentinel, &dek_sentinel],
+        )?;
+    }
+
+    Ok(())
+}
+
 fn parse_args() -> Result<RunMode, String> {
     let mut mode = RunMode::FullScan;
     for arg in std::env::args().skip(1) {
@@ -1209,7 +1363,8 @@ fn run(mode: RunMode) -> Result<(), VerificationFailure> {
             scenario_streaming_and_rotation(policy, true)?;
             scenario_tamper_path_scrubbing(policy, true)?;
             scenario_signal_and_termination_guards(policy, true)?;
-            println!("=== ALL 5 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
+            scenario_wkek_chain_and_wrapped_dek(policy, true)?;
+            println!("=== ALL 6 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
             Ok(())
         }
         RunMode::Valgrind => {
@@ -1222,7 +1377,8 @@ fn run(mode: RunMode) -> Result<(), VerificationFailure> {
             scenario_streaming_and_rotation(policy, false)?;
             scenario_tamper_path_scrubbing(policy, false)?;
             scenario_signal_and_termination_guards(policy, false)?;
-            println!("=== ALL 5 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
+            scenario_wkek_chain_and_wrapped_dek(policy, false)?;
+            println!("=== ALL 6 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
             Ok(())
         }
     }

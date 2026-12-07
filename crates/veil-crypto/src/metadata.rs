@@ -23,7 +23,7 @@
 
 use core::fmt;
 use core::str::FromStr;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 
 use chrono::{DateTime, Utc};
@@ -38,10 +38,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::CryptoError;
 use crate::aead::{
-    BULK_PAYLOAD_LOCK_POLICY, CipherSuite, DEFAULT_CHUNK_SIZE, KEY_LEN, PayloadKey,
-    ZeroizingPlaintext, decrypt_bytes, decrypt_slice_to_secret_buffer, decrypt_stream,
+    BULK_PAYLOAD_LOCK_POLICY, CipherSuite, DEFAULT_CHUNK_SIZE, KEY_LEN, NONCE_LEN, PayloadKey,
+    TAG_LEN, ZeroizingPlaintext, decrypt_bytes, decrypt_slice_to_secret_buffer, decrypt_stream,
     encrypt_bytes, encrypt_stream,
 };
+use crate::envelope::{MAX_WORKSPACE_KEY_CHAIN_LINKS, WrappedWorkspaceKeyLink};
 use crate::memory::{MemoryLockPolicy, Purgeable, SecretBuffer};
 
 /// Current binary schema version for [`EncryptedMetadata`].
@@ -1042,6 +1043,9 @@ pub struct WorkspaceManifest {
     /// Optional client-only key/value workspace attributes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_attributes: BTreeMap<String, String>,
+    /// Authenticated historical `WKEK` key chain links (`WKEK(v+1)` wrapping `WKEK(v)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_chain: Vec<WrappedWorkspaceKeyLink>,
 }
 
 impl WorkspaceManifest {
@@ -1061,6 +1065,7 @@ impl WorkspaceManifest {
             modified_at,
             entries: BTreeMap::new(),
             custom_attributes: BTreeMap::new(),
+            key_chain: Vec::new(),
         };
         manifest.validate()?;
         Ok(manifest)
@@ -1095,6 +1100,27 @@ impl WorkspaceManifest {
                 ));
             }
         }
+        if self.key_chain.len() > MAX_WORKSPACE_KEY_CHAIN_LINKS {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "workspace manifest key_chain exceeds maximum allowed links ({MAX_WORKSPACE_KEY_CHAIN_LINKS})"
+            )));
+        }
+        let mut seen_pairs = BTreeSet::new();
+        for link in &self.key_chain {
+            link.validate()?;
+            if link.workspace_id != self.workspace_id.as_str() {
+                return Err(CryptoError::InvalidMetadata(format!(
+                    "key_chain link workspace_id `{}` does not match manifest workspace_id `{}`",
+                    link.workspace_id, self.workspace_id
+                )));
+            }
+            if !seen_pairs.insert((link.parent_wk_version, link.wrapped_wk_version)) {
+                return Err(CryptoError::InvalidMetadata(format!(
+                    "duplicate WKEK chain link ({} -> {}) in workspace manifest",
+                    link.parent_wk_version, link.wrapped_wk_version
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1107,6 +1133,33 @@ impl WorkspaceManifest {
         let path = virtual_path.into();
         validate_virtual_path(&path)?;
         self.entries.insert(path, blob_name);
+        Ok(())
+    }
+
+    /// Validates and records a [`WrappedWorkspaceKeyLink`] in `self.key_chain`, deduplicating
+    /// by `(parent_wk_version, wrapped_wk_version)` and enforcing `MAX_WORKSPACE_KEY_CHAIN_LINKS`.
+    pub fn record_wkek_link(&mut self, link: WrappedWorkspaceKeyLink) -> Result<(), CryptoError> {
+        link.validate()?;
+        if link.workspace_id != self.workspace_id.as_str() {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "key_chain link workspace_id `{}` does not match manifest workspace_id `{}`",
+                link.workspace_id, self.workspace_id
+            )));
+        }
+        if let Some(existing) = self.key_chain.iter_mut().find(|existing| {
+            existing.parent_wk_version == link.parent_wk_version
+                && existing.wrapped_wk_version == link.wrapped_wk_version
+        }) {
+            existing.zeroize();
+            *existing = link;
+            return Ok(());
+        }
+        if self.key_chain.len() >= MAX_WORKSPACE_KEY_CHAIN_LINKS {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "workspace manifest key_chain exceeds maximum allowed links ({MAX_WORKSPACE_KEY_CHAIN_LINKS})"
+            )));
+        }
+        self.key_chain.push(link);
         Ok(())
     }
 
@@ -1124,7 +1177,7 @@ impl WorkspaceManifest {
         Ok(())
     }
 
-    /// Immediately scrubs all sensitive fields, timestamps, entries, and custom attributes.
+    /// Immediately scrubs all sensitive fields, timestamps, entries, custom attributes, and key chain links.
     pub fn purge(&mut self) {
         self.zeroize();
     }
@@ -1137,6 +1190,7 @@ impl WorkspaceManifest {
             && self.revision == 0
             && self.entries.is_empty()
             && self.custom_attributes.is_empty()
+            && self.key_chain.is_empty()
     }
 }
 
@@ -1153,6 +1207,9 @@ impl Zeroize for WorkspaceManifest {
         while let Some((mut key, mut val)) = self.custom_attributes.pop_first() {
             key.zeroize();
             val.zeroize();
+        }
+        while let Some(mut link) = self.key_chain.pop() {
+            link.zeroize();
         }
     }
 }
@@ -1185,6 +1242,7 @@ impl fmt::Debug for WorkspaceManifest {
             .field("modified_at", &self.modified_at)
             .field("entries_count", &self.entries.len())
             .field("custom_attributes_count", &self.custom_attributes.len())
+            .field("key_chain_count", &self.key_chain.len())
             .finish()
     }
 }
@@ -1729,6 +1787,11 @@ fn read_exact_slice<'a>(cursor: &mut &'a [u8], len: usize) -> Result<&'a [u8], C
     Ok(head)
 }
 
+fn read_u16_be(cursor: &mut &[u8]) -> Result<u16, CryptoError> {
+    let b = read_exact_slice(cursor, 2)?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
+}
+
 fn read_u32_be(cursor: &mut &[u8]) -> Result<u32, CryptoError> {
     let b = read_exact_slice(cursor, 4)?;
     Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
@@ -1904,7 +1967,11 @@ fn serialize_and_pad_metadata(
     Ok(padded)
 }
 
-const INNER_WORKSPACE_MANIFEST_VERSION: u8 = 1;
+const INNER_WORKSPACE_MANIFEST_VERSION_V1: u8 = 1;
+const INNER_WORKSPACE_MANIFEST_VERSION_V2: u8 = 2;
+// format_version (2) + parent_wk_version (4) + wrapped_wk_version (4) + wrap_cipher_suite (1)
+// + nonce (12) + wrapped_wk_ciphertext (32 + 16)
+const ENCODED_KEY_CHAIN_LINK_LEN: usize = 2 + 4 + 4 + 1 + NONCE_LEN + KEY_LEN + TAG_LEN;
 
 fn unpad_from_block(padded: &[u8]) -> Result<&[u8], CryptoError> {
     if padded.len() < METADATA_PADDING_BLOCK || padded.len() % METADATA_PADDING_BLOCK != 0 {
@@ -1948,7 +2015,7 @@ fn unpad_and_deserialize_metadata(padded: &[u8]) -> Result<DocumentMetadata, Cry
 fn encoded_workspace_manifest_binary_len(
     manifest: &WorkspaceManifest,
 ) -> Result<usize, CryptoError> {
-    let mut total = 1usize; // INNER_WORKSPACE_MANIFEST_VERSION
+    let mut total = 1usize; // INNER_WORKSPACE_MANIFEST_VERSION_V1 or V2
     for field in [
         manifest.workspace_id.as_str(),
         manifest.display_name.as_str(),
@@ -1998,6 +2065,27 @@ fn encoded_workspace_manifest_binary_len(
             })?;
     }
 
+    if !manifest.key_chain.is_empty() {
+        if manifest.key_chain.len() > MAX_WORKSPACE_KEY_CHAIN_LINKS {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "workspace manifest key_chain exceeds maximum allowed links ({MAX_WORKSPACE_KEY_CHAIN_LINKS})"
+            )));
+        }
+        let chain_bytes = manifest
+            .key_chain
+            .len()
+            .checked_mul(ENCODED_KEY_CHAIN_LINK_LEN)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "serialized workspace manifest key_chain length overflow".to_owned(),
+                )
+            })?;
+        total = total.checked_add(chain_bytes).ok_or_else(|| {
+            CryptoError::InvalidMetadata("serialized workspace manifest length overflow".to_owned())
+        })?;
+    }
+
     Ok(total)
 }
 
@@ -2030,8 +2118,14 @@ fn serialize_and_pad_workspace_manifest(
     let dst = padded.as_mut_slice();
     let mut offset = 0usize;
 
+    let inner_version = if manifest.key_chain.is_empty() {
+        INNER_WORKSPACE_MANIFEST_VERSION_V1
+    } else {
+        INNER_WORKSPACE_MANIFEST_VERSION_V2
+    };
+
     write_slice_bytes(dst, &mut offset, &payload_len_u32.to_be_bytes())?;
-    write_slice_bytes(dst, &mut offset, &[INNER_WORKSPACE_MANIFEST_VERSION])?;
+    write_slice_bytes(dst, &mut offset, &[inner_version])?;
     write_len_prefixed_str_to_slice(dst, &mut offset, manifest.workspace_id.as_str())?;
     write_len_prefixed_str_to_slice(dst, &mut offset, &manifest.display_name)?;
     write_slice_bytes(dst, &mut offset, &manifest.revision.to_be_bytes())?;
@@ -2074,13 +2168,29 @@ fn serialize_and_pad_workspace_manifest(
         write_len_prefixed_str_to_slice(dst, &mut offset, val)?;
     }
 
+    if !manifest.key_chain.is_empty() {
+        let link_count = u32::try_from(manifest.key_chain.len()).map_err(|_| {
+            CryptoError::InvalidMetadata("workspace key_chain count overflows u32".to_owned())
+        })?;
+        write_slice_bytes(dst, &mut offset, &link_count.to_be_bytes())?;
+        for link in &manifest.key_chain {
+            link.validate()?;
+            write_slice_bytes(dst, &mut offset, &link.format_version.to_be_bytes())?;
+            write_slice_bytes(dst, &mut offset, &link.parent_wk_version.to_be_bytes())?;
+            write_slice_bytes(dst, &mut offset, &link.wrapped_wk_version.to_be_bytes())?;
+            write_slice_bytes(dst, &mut offset, &[link.wrap_cipher_suite.id()])?;
+            write_slice_bytes(dst, &mut offset, &link.nonce)?;
+            write_slice_bytes(dst, &mut offset, &link.wrapped_wk_ciphertext)?;
+        }
+    }
+
     debug_assert_eq!(offset, unpadded_len);
     Ok(padded)
 }
 
 fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManifest, CryptoError> {
     let ver = read_exact_slice(&mut cursor, 1)?[0];
-    if ver != INNER_WORKSPACE_MANIFEST_VERSION {
+    if ver != INNER_WORKSPACE_MANIFEST_VERSION_V1 && ver != INNER_WORKSPACE_MANIFEST_VERSION_V2 {
         return Err(CryptoError::UnsupportedFormat(format!(
             "unsupported inner workspace manifest encoding v{ver}"
         )));
@@ -2099,6 +2209,7 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
         modified_at: DateTime::UNIX_EPOCH,
         entries: BTreeMap::new(),
         custom_attributes: BTreeMap::new(),
+        key_chain: Vec::new(),
     };
 
     manifest.display_name = read_len_prefixed_string(&mut cursor)?;
@@ -2130,6 +2241,52 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
             return Err(CryptoError::MalformedStream(
                 "duplicate custom attribute key in workspace manifest".to_owned(),
             ));
+        }
+    }
+
+    if ver == INNER_WORKSPACE_MANIFEST_VERSION_V2 {
+        let link_count = read_u32_be(&mut cursor)?;
+        let link_count_usize = usize::try_from(link_count).map_err(|_| {
+            CryptoError::MalformedStream(
+                "workspace manifest key_chain count overflows usize".to_owned(),
+            )
+        })?;
+        if link_count_usize > MAX_WORKSPACE_KEY_CHAIN_LINKS {
+            return Err(CryptoError::MalformedStream(format!(
+                "workspace manifest key_chain count ({link_count_usize}) exceeds maximum ({MAX_WORKSPACE_KEY_CHAIN_LINKS})"
+            )));
+        }
+        let mut seen_pairs = BTreeSet::new();
+        manifest.key_chain.reserve(link_count_usize);
+        for _ in 0..link_count_usize {
+            let format_version = read_u16_be(&mut cursor)?;
+            let parent_wk_version = read_u32_be(&mut cursor)?;
+            let wrapped_wk_version = read_u32_be(&mut cursor)?;
+            let suite_id = read_exact_slice(&mut cursor, 1)?[0];
+            let wrap_cipher_suite = CipherSuite::from_id(suite_id).ok_or_else(|| {
+                CryptoError::UnsupportedFormat(format!(
+                    "unknown cipher suite id {suite_id} in workspace manifest key_chain"
+                ))
+            })?;
+            let nonce = read_exact_slice(&mut cursor, NONCE_LEN)?.to_vec();
+            let wrapped_wk_ciphertext = read_exact_slice(&mut cursor, KEY_LEN + TAG_LEN)?.to_vec();
+            let link = WrappedWorkspaceKeyLink {
+                format_version,
+                workspace_id: manifest.workspace_id.as_str().to_owned(),
+                parent_wk_version,
+                wrapped_wk_version,
+                wrap_cipher_suite,
+                nonce,
+                wrapped_wk_ciphertext,
+            };
+            link.validate()?;
+            if !seen_pairs.insert((link.parent_wk_version, link.wrapped_wk_version)) {
+                return Err(CryptoError::MalformedStream(format!(
+                    "duplicate WKEK chain link ({} -> {}) in binary workspace manifest",
+                    link.parent_wk_version, link.wrapped_wk_version
+                )));
+            }
+            manifest.key_chain.push(link);
         }
     }
 
@@ -3076,5 +3233,128 @@ mod tests {
                 Err(CryptoError::AuthenticationFailed)
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn workspace_manifest_key_chain_v1_compat_v2_round_trip_and_zeroization() {
+        use crate::envelope::{
+            WorkspaceWrappedDek, WrappedWorkspaceKeyLink, generate_symmetric_key,
+            resolve_workspace_key_version,
+        };
+
+        let policy = MemoryLockPolicy::BestEffort;
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+
+        // Empty key_chain encodes with INNER_WORKSPACE_MANIFEST_VERSION_V1.
+        let v1_manifest = WorkspaceManifest::new(ws_id.clone(), "Team Alpha", 1, now, now).unwrap();
+        let v1_padded = serialize_and_pad_workspace_manifest(&v1_manifest, policy).unwrap();
+        assert_eq!(v1_padded.as_slice()[4], INNER_WORKSPACE_MANIFEST_VERSION_V1);
+        let decoded_v1 = unpad_and_deserialize_workspace_manifest(v1_padded.as_slice()).unwrap();
+        assert_eq!(decoded_v1, v1_manifest);
+        assert_eq!(decoded_v1.key_chain.len(), 0);
+
+        // Multi-hop WKEK chain v1 -> v2 -> v3 encodes as v2 and resolves seamlessly.
+        let wk1 = generate_symmetric_key(policy).unwrap();
+        let wk2 = generate_symmetric_key(policy).unwrap();
+        let wk3 = generate_symmetric_key(policy).unwrap();
+        let doc_dek = generate_symmetric_key(policy).unwrap();
+
+        let wrapped_dek_v1 = WorkspaceWrappedDek::wrap(
+            &doc_dek,
+            &wk1,
+            ws_id.as_str(),
+            "res_doc_old",
+            CipherSuite::Aes256Gcm,
+            CipherSuite::ChaCha20Poly1305,
+            1,
+            1,
+        )
+        .unwrap();
+
+        let link_2_1 =
+            WrappedWorkspaceKeyLink::wrap(&wk1, &wk2, ws_id.as_str(), 1, 2, CipherSuite::Aes256Gcm)
+                .unwrap();
+        let link_3_2 = WrappedWorkspaceKeyLink::wrap(
+            &wk2,
+            &wk3,
+            ws_id.as_str(),
+            2,
+            3,
+            CipherSuite::ChaCha20Poly1305,
+        )
+        .unwrap();
+
+        let mut v2_manifest =
+            WorkspaceManifest::new(ws_id.clone(), "Team Alpha", 3, now, now).unwrap();
+        v2_manifest.record_wkek_link(link_2_1.clone()).unwrap();
+        v2_manifest.record_wkek_link(link_3_2).unwrap();
+        // Recording same (parent, wrapped) pair replaces cleanly rather than duplicating.
+        v2_manifest.record_wkek_link(link_2_1).unwrap();
+        assert_eq!(v2_manifest.key_chain.len(), 2);
+
+        // Cross-workspace link is rejected.
+        let foreign_ws = WorkspaceId::random();
+        let foreign_link = WrappedWorkspaceKeyLink::wrap(
+            &wk1,
+            &wk2,
+            foreign_ws.as_str(),
+            1,
+            2,
+            CipherSuite::Aes256Gcm,
+        )
+        .unwrap();
+        assert!(matches!(
+            v2_manifest.record_wkek_link(foreign_link),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        let v2_padded = serialize_and_pad_workspace_manifest(&v2_manifest, policy).unwrap();
+        assert_eq!(v2_padded.as_slice()[4], INNER_WORKSPACE_MANIFEST_VERSION_V2);
+
+        let wk3_payload_key = PayloadKey::from_secret_buffer(wk3.try_clone().unwrap()).unwrap();
+        let sealed = EncryptedWorkspaceManifest::seal(
+            &ws_id,
+            &v2_manifest,
+            CipherSuite::Aes256Gcm,
+            &wk3_payload_key,
+            b"manifest-aad",
+        )
+        .unwrap();
+        let wire = sealed.to_bytes().unwrap();
+        let parsed = EncryptedWorkspaceManifest::from_bytes(&wire).unwrap();
+        let mut opened = parsed
+            .open(&ws_id, &wk3_payload_key, b"manifest-aad")
+            .unwrap();
+        assert_eq!(opened, v2_manifest);
+
+        // Remaining teammate holding WKEK v3 resolves WKEK v1 and unwraps old DEK.
+        let resolved_wk1 =
+            resolve_workspace_key_version(&wk3, 3, 1, ws_id.as_str(), &opened.key_chain, policy)
+                .unwrap();
+        let recovered_dek = wrapped_dek_v1
+            .unwrap_expected(&resolved_wk1, ws_id.as_str(), "res_doc_old", 1, 1, policy)
+            .unwrap();
+        assert_eq!(recovered_dek, doc_dek);
+
+        // Redacted Debug shows count without leaking display_name or ciphertext bytes.
+        let dbg_out = format!("{opened:?}");
+        assert!(dbg_out.contains("key_chain_count: 2"));
+        assert!(!dbg_out.contains("Team Alpha"));
+
+        // Duplicate pairs in manifest fail validate().
+        let mut dup_manifest = opened.clone();
+        dup_manifest.key_chain.push(opened.key_chain[0].clone());
+        assert!(matches!(
+            dup_manifest.validate(),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        // Purge scrubs key_chain and marks manifest purged.
+        assert!(!opened.is_purged());
+        opened.purge();
+        assert!(opened.is_purged());
+        assert_eq!(opened.key_chain.len(), 0);
     }
 }

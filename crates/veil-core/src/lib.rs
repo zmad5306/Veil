@@ -11,7 +11,11 @@ pub mod domain;
 pub mod error;
 
 pub use config::ClientEnvironmentConfig;
-pub use domain::{DeviceId, ResourceId, UserId, WorkspaceId, WrappedKeyEnvelopeDescriptor};
+pub use domain::{
+    DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
+    WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, WorkspaceWrappedDekDescriptor,
+    WrappedKeyEnvelopeDescriptor, is_workspace_manifest_resource_id,
+};
 pub use error::CoreError;
 pub use veil_crypto as crypto;
 pub use veil_storage as storage;
