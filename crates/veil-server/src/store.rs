@@ -4965,6 +4965,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
         let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
+        let mut seen_devices = std::collections::HashSet::new();
         for env in &new_envelopes {
             if env.workspace_id != *workspace_id
                 || env.resource_id != *resource_id
@@ -4975,6 +4976,12 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                     message:
                         "all rotated envelopes must match target workspace, resource, and key_version"
                             .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in key rotation batch".to_owned(),
                 });
             }
             validate_wrapped_envelope(env)?;

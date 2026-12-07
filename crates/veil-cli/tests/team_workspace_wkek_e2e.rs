@@ -1377,6 +1377,7 @@ struct FaultHookState {
     deny_device_keys_403: std::sync::atomic::AtomicBool,
     share_manifest_override_code: std::sync::Mutex<Option<String>>,
     mutate_manifest_on_list_roles: std::sync::Mutex<Option<PathBuf>>,
+    fail_nth_exchange_403: std::sync::Mutex<Option<(u32, String)>>,
 }
 
 impl M5CliHarness {
@@ -1451,6 +1452,35 @@ impl M5CliHarness {
                                     "error": {
                                         "code": code,
                                         "message": "injected 409 conflict code"
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
+                    if method == axum::http::Method::POST && path == "/v1/keys/exchange/session" {
+                        let maybe_code = {
+                            let mut guard = faults.fail_nth_exchange_403.lock().unwrap();
+                            if let Some((remaining, code)) = guard.as_mut() {
+                                if *remaining == 1 {
+                                    let c = code.clone();
+                                    *guard = None;
+                                    Some(c)
+                                } else {
+                                    *remaining -= 1;
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(code) = maybe_code {
+                            return (
+                                AxumStatus::FORBIDDEN,
+                                axum::Json(json!({
+                                    "error": {
+                                        "code": code,
+                                        "message": "injected mid-batch caller 403 error"
                                     }
                                 })),
                             )
@@ -2074,4 +2104,39 @@ async fn m5_followup_cli_403_fail_closed_409_codes_rotate_all_403_and_lost_updat
         allow_open["plaintext_sha256"],
         sha256_hex(b"ALLOWED_TEAM_DOC")
     );
+
+    // [Review Major #1] Verify caller-wide 403 codes (`TOTP_STEP_UP_EXPIRED`, `ACCOUNT_REVOKED`)
+    // arriving mid-batch during `rotate-all` FAIL CLOSED instead of being swallowed into `skipped_forbidden`!
+    for fatal_code in ["TOTP_STEP_UP_EXPIRED", "ACCOUNT_REVOKED"] {
+        // Call #1 is manifest exchange (succeeds); Call #2 is first document exchange (injects fatal 403).
+        *faults.fail_nth_exchange_403.lock().unwrap() = Some((2, fatal_code.to_owned()));
+        h.advance_totp_window();
+        let mut fatal_in = ScriptedSecretInput::from_stdin_lines([
+            owner.passphrase.clone(),
+            h.generate_totp_code(&owner.totp_secret),
+        ]);
+        let fatal_err = h
+            .run_cli(
+                &owner.config_dir,
+                &[
+                    "--json",
+                    "workspace",
+                    "rotate-all",
+                    "--workspace-id",
+                    &workspace_id,
+                    "--force",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut fatal_in,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(fatal_err.http_status(), Some(403));
+        assert_eq!(
+            fatal_err.server_code(),
+            Some(fatal_code),
+            "rotate-all MUST fail closed on mid-batch {fatal_code}, got: {fatal_err:?}"
+        );
+    }
 }

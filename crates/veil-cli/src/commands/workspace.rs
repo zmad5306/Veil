@@ -519,6 +519,16 @@ fn revoked_envelope_readd_error(
     ))
 }
 
+fn is_per_document_forbidden_code(code: &str) -> bool {
+    matches!(
+        code,
+        "EXPLICIT_ABAC_DENY"
+            | "ABAC_POLICY_NOT_SATISFIED"
+            | "VIEW_ONLY_CONSTRAINT"
+            | "ROLE_INSUFFICIENT"
+    )
+}
+
 async fn verify_blob_version_unchanged_before_rotate(
     backend: &veil_storage::NextcloudSyncBackend,
     storage_ws_id: &veil_storage::WorkspaceId,
@@ -1556,14 +1566,7 @@ async fn rotate_all_inner(
                 status: 403,
                 ref code,
                 ..
-            }) if !matches!(
-                code.as_str(),
-                "ACCOUNT_INACTIVE"
-                    | "DEVICE_REVOKED"
-                    | "DEVICE_NOT_FOUND"
-                    | "DEVICE_OWNERSHIP_MISMATCH"
-            ) =>
-            {
+            }) if is_per_document_forbidden_code(code) => {
                 skipped_forbidden += 1;
                 continue;
             }
@@ -1767,6 +1770,13 @@ async fn rotate_all_inner(
             Ok(rev) => {
                 rotated_documents += 1;
                 last_manifest_revision = rev;
+            }
+            Err(CliError::Server {
+                status: 403,
+                ref code,
+                ..
+            }) if is_per_document_forbidden_code(code) => {
+                skipped_forbidden += 1;
             }
             Err(err) => {
                 mctx.purge_now();

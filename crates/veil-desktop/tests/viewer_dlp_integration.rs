@@ -685,7 +685,7 @@ async fn view_only_binary_ipc_delivers_exact_raw_bytes_for_pdf_png_jpeg_webp_wit
         .await;
     let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
 
-    // Assign `editor` briefly to upload encrypted blobs, then downgrade to `viewer`
+    // Assign `owner` briefly to initialize workspace & upload encrypted blobs, then downgrade to `viewer`
     // so desktop opens documents under a real server-enforced `ViewOnly` capability.
     h.assign_role(&mut admin, &workspace_id, &alice_user_id, "owner")
         .await;
