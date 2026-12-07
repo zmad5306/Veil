@@ -222,9 +222,79 @@
           "revoked_at": { "type": "string", "format": "date-time" }
         }
       },
+      "WorkspaceWrappedDekInput": {
+        "type": "object",
+        "required": [
+          "key_version",
+          "wk_version",
+          "wrap_algorithm",
+          "payload_cipher_suite",
+          "nonce_b64",
+          "wrapped_dek_ciphertext_b64",
+          "integrity_tag_b64",
+          "aad_context_b64"
+        ],
+        "properties": {
+          "wrapped_dek_id": { "type": "string", "format": "uuid" },
+          "key_version": { "type": "integer", "minimum": 1 },
+          "wk_version": { "type": "integer", "minimum": 1 },
+          "wrap_algorithm": {
+            "type": "string",
+            "enum": ["aes-256-gcm", "chacha20-poly1305"]
+          },
+          "payload_cipher_suite": {
+            "type": "string",
+            "enum": ["aes-256-gcm", "chacha20-poly1305"]
+          },
+          "nonce_b64": { "type": "string", "format": "byte" },
+          "wrapped_dek_ciphertext_b64": { "type": "string", "format": "byte" },
+          "integrity_tag_b64": { "type": "string", "format": "byte" },
+          "aad_context_b64": { "type": "string", "format": "byte" }
+        }
+      },
+      "WorkspaceWrappedDekResponse": {
+        "type": "object",
+        "required": [
+          "wrapped_dek_id",
+          "workspace_id",
+          "resource_id",
+          "key_version",
+          "wk_version",
+          "wrap_algorithm",
+          "payload_cipher_suite",
+          "nonce_b64",
+          "wrapped_dek_ciphertext_b64",
+          "integrity_tag_b64",
+          "aad_context_b64",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "wrapped_dek_id": { "type": "string", "format": "uuid" },
+          "workspace_id": { "type": "string" },
+          "resource_id": { "type": "string" },
+          "key_version": { "type": "integer", "minimum": 1 },
+          "wk_version": { "type": "integer", "minimum": 1 },
+          "wrap_algorithm": {
+            "type": "string",
+            "enum": ["aes-256-gcm", "chacha20-poly1305"]
+          },
+          "payload_cipher_suite": {
+            "type": "string",
+            "enum": ["aes-256-gcm", "chacha20-poly1305"]
+          },
+          "nonce_b64": { "type": "string", "format": "byte" },
+          "wrapped_dek_ciphertext_b64": { "type": "string", "format": "byte" },
+          "integrity_tag_b64": { "type": "string", "format": "byte" },
+          "aad_context_b64": { "type": "string", "format": "byte" },
+          "status": { "type": "string", "enum": ["active", "revoked"] },
+          "created_at": { "type": "string", "format": "date-time" },
+          "revoked_at": { "type": "string", "format": "date-time" }
+        }
+      },
       "CreateResourceEnvelopesRequest": {
         "type": "object",
-        "required": ["current_blob_id", "device_id", "envelopes"],
+        "required": ["current_blob_id", "device_id"],
         "properties": {
           "current_blob_id": { "type": "string" },
           "key_version": { "type": "integer", "minimum": 1, "default": 1 },
@@ -232,9 +302,9 @@
           "device_id": { "type": "string" },
           "envelopes": {
             "type": "array",
-            "minItems": 1,
             "items": { "$ref": "#/components/schemas/WrappedEnvelopeInput" }
-          }
+          },
+          "workspace_wrapped_dek": { "$ref": "#/components/schemas/WorkspaceWrappedDekInput" }
         }
       },
       "CreateResourceEnvelopesResponse": {
@@ -247,6 +317,7 @@
           "classification_tags",
           "stored_envelopes",
           "envelope_ids",
+          "workspace_wrapped",
           "created_at"
         ],
         "properties": {
@@ -255,11 +326,14 @@
           "current_blob_id": { "type": "string" },
           "current_key_version": { "type": "integer", "minimum": 1 },
           "classification_tags": { "type": "array", "items": { "type": "string" } },
-          "stored_envelopes": { "type": "integer", "minimum": 1 },
+          "stored_envelopes": { "type": "integer", "minimum": 0 },
           "envelope_ids": {
             "type": "array",
             "items": { "type": "string", "format": "uuid" }
           },
+          "workspace_wrapped": { "type": "boolean" },
+          "workspace_wrapped_dek_id": { "type": "string", "format": "uuid" },
+          "wk_version": { "type": "integer", "minimum": 1 },
           "created_at": { "type": "string", "format": "date-time" }
         }
       },
@@ -340,6 +414,8 @@
             "type": "array",
             "items": { "$ref": "#/components/schemas/WrappedKeyEnvelopeResponse" }
           },
+          "workspace_wrapped_dek": { "$ref": "#/components/schemas/WorkspaceWrappedDekResponse" },
+          "current_wk_version": { "type": "integer", "minimum": 1 },
           "capability_claim": { "$ref": "#/components/schemas/SignedCapabilityClaim" },
           "active_recipient_user_ids": {
             "type": "array",
@@ -386,20 +462,20 @@
           "resource_id",
           "new_blob_id",
           "new_key_version",
-          "device_id",
-          "envelopes"
+          "device_id"
         ],
         "properties": {
           "workspace_id": { "type": "string" },
           "resource_id": { "type": "string" },
           "new_blob_id": { "type": "string" },
           "new_key_version": { "type": "integer", "minimum": 1 },
+          "expected_current_key_version": { "type": "integer", "minimum": 1 },
           "device_id": { "type": "string" },
           "envelopes": {
             "type": "array",
-            "minItems": 1,
             "items": { "$ref": "#/components/schemas/WrappedEnvelopeInput" }
-          }
+          },
+          "workspace_wrapped_dek": { "$ref": "#/components/schemas/WorkspaceWrappedDekInput" }
         }
       },
       "KeyRotateResponse": {
@@ -419,7 +495,10 @@
           "current_blob_id": { "type": "string" },
           "current_key_version": { "type": "integer", "minimum": 1 },
           "revoked_previous_envelopes": { "type": "integer", "minimum": 0 },
-          "stored_new_envelopes": { "type": "integer", "minimum": 1 },
+          "stored_new_envelopes": { "type": "integer", "minimum": 0 },
+          "revoked_previous_workspace_wrapped_deks": { "type": "integer", "minimum": 0 },
+          "workspace_wrapped_dek_id": { "type": "string", "format": "uuid" },
+          "wk_version": { "type": "integer", "minimum": 1 },
           "updated_at": { "type": "string", "format": "date-time" }
         }
       },

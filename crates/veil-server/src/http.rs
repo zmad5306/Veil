@@ -26,7 +26,7 @@ use serde_json::json;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 use veil_core::storage::BlobId;
-use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
 
 use crate::audit::{AuditLogEntry, NewAuditEvent};
 use crate::auth::{
@@ -43,9 +43,10 @@ use crate::health::HealthStatus;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
     HardwareIsolationPosture, OpaqueResourceRecord, WRAP_NONCE_LEN, WRAP_TAG_LEN,
-    WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, decode_and_validate_x25519_b64,
-    parse_cipher_suite_input, parse_wrap_algorithm_input, validate_classification_tags,
-    validate_device_label, validate_wrapped_envelope,
+    WorkspaceWrappedDekRecord, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
+    decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_symmetric_wrap_algorithm_input,
+    parse_wrap_algorithm_input, validate_classification_tags, validate_device_label,
+    validate_workspace_wrapped_dek, validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
@@ -618,6 +619,97 @@ impl From<&WrappedKeyEnvelopeRecord> for WrappedKeyEnvelopeResponse {
     }
 }
 
+#[derive(Deserialize)]
+struct WorkspaceWrappedDekInput {
+    #[serde(default)]
+    wrapped_dek_id: Option<Uuid>,
+    key_version: u32,
+    wk_version: u32,
+    wrap_algorithm: String,
+    payload_cipher_suite: String,
+    nonce_b64: String,
+    wrapped_dek_ciphertext_b64: String,
+    integrity_tag_b64: String,
+    aad_context_b64: String,
+}
+
+impl fmt::Debug for WorkspaceWrappedDekInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceWrappedDekInput")
+            .field("wrapped_dek_id", &self.wrapped_dek_id)
+            .field("key_version", &self.key_version)
+            .field("wk_version", &self.wk_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("nonce_b64", &"[REDACTED]")
+            .field("wrapped_dek_ciphertext_b64", &"[REDACTED]")
+            .field("integrity_tag_b64", &"[REDACTED]")
+            .field("aad_context_b64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
+struct WorkspaceWrappedDekResponse {
+    wrapped_dek_id: Uuid,
+    workspace_id: String,
+    resource_id: String,
+    key_version: u32,
+    wk_version: u32,
+    wrap_algorithm: String,
+    payload_cipher_suite: String,
+    nonce_b64: String,
+    wrapped_dek_ciphertext_b64: String,
+    integrity_tag_b64: String,
+    aad_context_b64: String,
+    status: WrappedEnvelopeStatus,
+    created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for WorkspaceWrappedDekResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceWrappedDekResponse")
+            .field("wrapped_dek_id", &self.wrapped_dek_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("key_version", &self.key_version)
+            .field("wk_version", &self.wk_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("nonce_b64", &"[REDACTED]")
+            .field("wrapped_dek_ciphertext_b64", &"[REDACTED]")
+            .field("integrity_tag_b64", &"[REDACTED]")
+            .field("aad_context_b64", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+impl From<&WorkspaceWrappedDekRecord> for WorkspaceWrappedDekResponse {
+    fn from(rec: &WorkspaceWrappedDekRecord) -> Self {
+        Self {
+            wrapped_dek_id: rec.wrapped_dek_id,
+            workspace_id: rec.workspace_id.as_str().to_owned(),
+            resource_id: rec.resource_id.as_str().to_owned(),
+            key_version: rec.key_version,
+            wk_version: rec.wk_version,
+            wrap_algorithm: rec.wrap_algorithm.as_str().to_owned(),
+            payload_cipher_suite: rec.payload_cipher_suite.as_str().to_owned(),
+            nonce_b64: BASE64_STANDARD.encode(rec.nonce),
+            wrapped_dek_ciphertext_b64: BASE64_STANDARD.encode(&rec.wrapped_dek_ciphertext),
+            integrity_tag_b64: BASE64_STANDARD.encode(rec.integrity_tag),
+            aad_context_b64: BASE64_STANDARD.encode(&rec.aad_context),
+            status: rec.status,
+            created_at: rec.created_at,
+            revoked_at: rec.revoked_at,
+        }
+    }
+}
+
 const fn default_key_version_one() -> u32 {
     1
 }
@@ -630,7 +722,10 @@ struct CreateResourceEnvelopesRequest {
     #[serde(default)]
     classification_tags: Vec<String>,
     device_id: String,
+    #[serde(default)]
     envelopes: Vec<WrappedEnvelopeInput>,
+    #[serde(default)]
+    workspace_wrapped_dek: Option<WorkspaceWrappedDekInput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -642,6 +737,11 @@ struct CreateResourceEnvelopesResponse {
     classification_tags: Vec<String>,
     stored_envelopes: u64,
     envelope_ids: Vec<Uuid>,
+    workspace_wrapped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_wrapped_dek_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wk_version: Option<u32>,
     created_at: DateTime<Utc>,
 }
 
@@ -735,8 +835,13 @@ struct KeyRotateRequest {
     new_blob_id: String,
     #[serde(alias = "target_key_version")]
     new_key_version: u32,
+    #[serde(default)]
+    expected_current_key_version: Option<u32>,
     device_id: String,
+    #[serde(default)]
     envelopes: Vec<WrappedEnvelopeInput>,
+    #[serde(default)]
+    workspace_wrapped_dek: Option<WorkspaceWrappedDekInput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -747,6 +852,12 @@ struct KeyRotateResponse {
     current_key_version: u32,
     revoked_previous_envelopes: u64,
     stored_new_envelopes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_previous_workspace_wrapped_deks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_wrapped_dek_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wk_version: Option<u32>,
     updated_at: DateTime<Utc>,
 }
 
@@ -1015,6 +1126,10 @@ struct KeyEnvelopeAccessResponse {
     totp_verified: bool,
     totp_verified_at: DateTime<Utc>,
     envelopes: Vec<WrappedKeyEnvelopeResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_wrapped_dek: Option<WorkspaceWrappedDekResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_wk_version: Option<u32>,
     capability_claim: SignedCapabilityClaim,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     active_recipient_user_ids: Vec<String>,
@@ -1178,12 +1293,9 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
             require_session,
         ));
 
-    // Sensitive administrative policy endpoints require Admin role + fresh TOTP step-up MFA (#18).
-    let sensitive_policy_routes = Router::new()
-        .route(
-            "/v1/policies/{workspace_id}",
-            get(get_workspace_policy_handler).put(replace_workspace_policy_handler),
-        )
+    // Workspace membership role routes allow Global Admin OR Workspace Owner/Admin
+    // (`PolicyAction::WorkspaceManage`) with mandatory fresh TOTP step-up MFA.
+    let sensitive_workspace_role_routes = Router::new()
         .route(
             "/v1/policies/{workspace_id}/roles",
             get(list_workspace_roles_handler).post(assign_workspace_role_handler),
@@ -1195,6 +1307,21 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/v1/policies/{workspace_id}/roles/{user_id}",
             delete(revoke_workspace_role_delete_handler),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_totp_step_up,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ));
+
+    // Sensitive administrative policy endpoints require Admin role + fresh TOTP step-up MFA (#18).
+    let sensitive_policy_routes = Router::new()
+        .route(
+            "/v1/policies/{workspace_id}",
+            get(get_workspace_policy_handler).put(replace_workspace_policy_handler),
         )
         .route(
             "/v1/policies/{workspace_id}/rules",
@@ -1216,6 +1343,7 @@ fn sensitive_routes(state: &AppState) -> Router<AppState> {
 
     Router::new()
         .merge(sensitive_user_routes)
+        .merge(sensitive_workspace_role_routes)
         .merge(sensitive_policy_routes)
 }
 
@@ -1874,15 +2002,145 @@ async fn replace_workspace_policy_handler(
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceRoleManagerPrivilege {
+    GlobalAdmin,
+    WorkspaceOwner,
+    WorkspaceAdmin,
+}
+
+async fn authorize_workspace_role_manager(
+    state: &AppState,
+    actor: &SessionClaims,
+    step_up: &StepUpClaims,
+    client_ip: Option<IpAddr>,
+    workspace_id: &WorkspaceId,
+    now: DateTime<Utc>,
+) -> Result<WorkspaceRoleManagerPrivilege, ServerError> {
+    if actor.role == AccountRole::Admin {
+        return Ok(WorkspaceRoleManagerPrivilege::GlobalAdmin);
+    }
+
+    let scope = PolicyScope::Workspace {
+        workspace_id: workspace_id.clone(),
+    };
+    let decision = evaluate_request_policy(
+        state,
+        actor,
+        step_up,
+        client_ip,
+        None,
+        PolicyAction::WorkspaceManage,
+        &scope,
+        Vec::new(),
+        now,
+    )
+    .await?;
+
+    match decision {
+        PolicyDecision::Allow { .. } => {
+            let assignments = state
+                .policy_store
+                .list_user_role_assignments(workspace_id, &actor.user_id)
+                .await?;
+            let highest_ws_role = assignments
+                .iter()
+                .filter(|r| r.resource_id.is_none() && r.revoked_at.is_none())
+                .map(|r| r.role)
+                .max();
+            match highest_ws_role {
+                Some(WorkspaceRole::Owner) => Ok(WorkspaceRoleManagerPrivilege::WorkspaceOwner),
+                Some(WorkspaceRole::Admin) => Ok(WorkspaceRoleManagerPrivilege::WorkspaceAdmin),
+                _ => Err(ServerError::AdminRequired),
+            }
+        }
+        PolicyDecision::Deny {
+            reason,
+            matched_rule_ids,
+        } => {
+            let _ = audit_policy_denial(
+                state,
+                actor,
+                None,
+                &scope,
+                PolicyAction::WorkspaceManage,
+                reason,
+                &matched_rule_ids,
+                client_ip,
+                now,
+            )
+            .await?;
+            Err(ServerError::AdminRequired)
+        }
+    }
+}
+
 async fn assign_workspace_role_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<AssignRoleRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
+    let now = state.clock.now();
+
+    let privilege =
+        authorize_workspace_role_manager(&state, &actor, &step_up, client_ip, &workspace_id, now)
+            .await?;
+
+    if privilege != WorkspaceRoleManagerPrivilege::GlobalAdmin {
+        if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin
+            && payload.role == WorkspaceRole::Owner
+        {
+            return Err(ServerError::PolicyDenied {
+                code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                message: "only workspace owners or global administrators may grant the owner role"
+                    .to_owned(),
+            });
+        }
+        if resource_id.is_none() {
+            let active_roles = state
+                .policy_store
+                .list_role_assignments(&workspace_id, false)
+                .await?;
+            let target_is_owner = active_roles.iter().any(|r| {
+                r.resource_id.is_none()
+                    && r.revoked_at.is_none()
+                    && r.user_id == target_user_id
+                    && r.role == WorkspaceRole::Owner
+            });
+            if target_is_owner {
+                if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin {
+                    return Err(ServerError::PolicyDenied {
+                        code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                        message: "only workspace owners or global administrators may modify a workspace owner's role"
+                            .to_owned(),
+                    });
+                }
+                if payload.role != WorkspaceRole::Owner {
+                    let active_owner_count = active_roles
+                        .iter()
+                        .filter(|r| {
+                            r.resource_id.is_none()
+                                && r.revoked_at.is_none()
+                                && r.role == WorkspaceRole::Owner
+                        })
+                        .count();
+                    if active_owner_count <= 1 {
+                        return Err(ServerError::Conflict {
+                            code: "LAST_WORKSPACE_OWNER",
+                            message: "cannot demote the last active owner of a workspace"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     if state
         .store
@@ -1895,7 +2153,6 @@ async fn assign_workspace_role_handler(
         ));
     }
 
-    let now = state.clock.now();
     let binding = WorkspaceRoleAssignment {
         workspace_id: workspace_id.clone(),
         resource_id: resource_id.clone(),
@@ -1934,10 +2191,18 @@ async fn assign_workspace_role_handler(
 
 async fn list_workspace_roles_handler(
     State(state): State<AppState>,
+    Extension(actor): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Query(query): Query<IncludeAllQuery>,
 ) -> Result<Json<WorkspaceRolesListResponse>, ServerError> {
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
+    let now = state.clock.now();
+    let _ =
+        authorize_workspace_role_manager(&state, &actor, &step_up, client_ip, &workspace_id, now)
+            .await?;
+
     let roles = state
         .policy_store
         .list_role_assignments(&workspace_id, query.include_revoked)
@@ -1951,35 +2216,99 @@ async fn list_workspace_roles_handler(
 async fn revoke_workspace_role_delete_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
     Path((raw_workspace_id, raw_user_id)): Path<(String, String)>,
     Query(query): Query<RoleScopeQuery>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let user_id = UserId::new(raw_user_id)?;
     let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
-    execute_role_revocation(&state, &actor, workspace_id, resource_id, user_id).await
+    execute_role_revocation(
+        &state,
+        &actor,
+        &step_up,
+        client_ip,
+        workspace_id,
+        resource_id,
+        user_id,
+    )
+    .await
 }
 
 async fn revoke_workspace_role_post_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
+    Extension(step_up): Extension<StepUpClaims>,
+    ObservedClientIp(client_ip): ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<RevokeRoleRequest>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
-    execute_role_revocation(&state, &actor, workspace_id, resource_id, user_id).await
+    execute_role_revocation(
+        &state,
+        &actor,
+        &step_up,
+        client_ip,
+        workspace_id,
+        resource_id,
+        user_id,
+    )
+    .await
 }
 
 async fn execute_role_revocation(
     state: &AppState,
     actor: &SessionClaims,
+    step_up: &StepUpClaims,
+    client_ip: Option<IpAddr>,
     workspace_id: WorkspaceId,
     resource_id: Option<ResourceId>,
     target_user_id: UserId,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
     let now = state.clock.now();
+    let privilege =
+        authorize_workspace_role_manager(state, actor, step_up, client_ip, &workspace_id, now)
+            .await?;
+
+    if privilege != WorkspaceRoleManagerPrivilege::GlobalAdmin && resource_id.is_none() {
+        let active_roles = state
+            .policy_store
+            .list_role_assignments(&workspace_id, false)
+            .await?;
+        let target_is_owner = active_roles.iter().any(|r| {
+            r.resource_id.is_none()
+                && r.revoked_at.is_none()
+                && r.user_id == target_user_id
+                && r.role == WorkspaceRole::Owner
+        });
+        if target_is_owner {
+            if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin {
+                return Err(ServerError::PolicyDenied {
+                    code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                    message: "only workspace owners or global administrators may revoke a workspace owner"
+                        .to_owned(),
+                });
+            }
+            let active_owner_count = active_roles
+                .iter()
+                .filter(|r| {
+                    r.resource_id.is_none()
+                        && r.revoked_at.is_none()
+                        && r.role == WorkspaceRole::Owner
+                })
+                .count();
+            if active_owner_count <= 1 {
+                return Err(ServerError::Conflict {
+                    code: "LAST_WORKSPACE_OWNER",
+                    message: "cannot revoke the last active owner of a workspace".to_owned(),
+                });
+            }
+        }
+    }
+
     let revoked = state
         .policy_store
         .revoke_role_assignment(&workspace_id, resource_id.as_ref(), &target_user_id, now)
@@ -2279,6 +2608,43 @@ fn parse_wrapped_envelope_input(
         revoked_at: None,
     };
     validate_wrapped_envelope(&record)?;
+    Ok(record)
+}
+
+fn parse_workspace_wrapped_dek_input(
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    input: WorkspaceWrappedDekInput,
+    now: DateTime<Utc>,
+) -> Result<WorkspaceWrappedDekRecord, ServerError> {
+    let wrap_algorithm = parse_symmetric_wrap_algorithm_input(&input.wrap_algorithm)?;
+    let payload_cipher_suite = parse_cipher_suite_input(&input.payload_cipher_suite)?;
+    let nonce = decode_b64_fixed::<WRAP_NONCE_LEN>(&input.nonce_b64, "nonce_b64")?;
+    let wrapped_dek_ciphertext = decode_b64_vec(
+        &input.wrapped_dek_ciphertext_b64,
+        "wrapped_dek_ciphertext_b64",
+    )?;
+    let integrity_tag =
+        decode_b64_fixed::<WRAP_TAG_LEN>(&input.integrity_tag_b64, "integrity_tag_b64")?;
+    let aad_context = decode_b64_vec(&input.aad_context_b64, "aad_context_b64")?;
+
+    let record = WorkspaceWrappedDekRecord {
+        wrapped_dek_id: input.wrapped_dek_id.unwrap_or_else(Uuid::new_v4),
+        workspace_id: workspace_id.clone(),
+        resource_id: resource_id.clone(),
+        key_version: input.key_version,
+        wk_version: input.wk_version,
+        wrap_algorithm,
+        payload_cipher_suite,
+        nonce,
+        wrapped_dek_ciphertext,
+        integrity_tag,
+        aad_context,
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    validate_workspace_wrapped_dek(&record)?;
     Ok(record)
 }
 
@@ -2679,7 +3045,48 @@ async fn execute_envelope_retrieval(
 
     let claim_id = Uuid::new_v4();
 
-    // Step 5 (Allow): Record allow decision in tamper-evident AuditStore BEFORE releasing envelopes.
+    // Step 7 (part A, strictly AFTER PolicyDecision::Allow): Fetch recipient's active per-device
+    // wrapped envelopes, optional team-pool `workspace_wrapped_dek`, and workspace `current_wk_version`.
+    let envelopes: Vec<WrappedKeyEnvelopeResponse> = state
+        .key_vault
+        .list_wrapped_envelopes(
+            &params.workspace_id,
+            &params.resource_id,
+            Some(&claims.user_id),
+            true,
+        )
+        .await?
+        .iter()
+        .filter(|env| env.recipient_device_id == params.device_id)
+        .map(WrappedKeyEnvelopeResponse::from)
+        .collect();
+
+    let workspace_wrapped_dek_record =
+        if is_workspace_manifest_resource_id(params.resource_id.as_str()) {
+            None
+        } else {
+            state
+                .key_vault
+                .find_active_workspace_wrapped_dek(
+                    &params.workspace_id,
+                    &params.resource_id,
+                    Some(resource.current_key_version),
+                )
+                .await?
+        };
+    let current_wk_version = state
+        .key_vault
+        .find_workspace_current_wk_version(&params.workspace_id)
+        .await?;
+
+    let key_mode = if workspace_wrapped_dek_record.is_some() {
+        "workspace_wrapped_dek"
+    } else {
+        "device_envelopes"
+    };
+    let wrapped_dek_wk_version = workspace_wrapped_dek_record.as_ref().map(|w| w.wk_version);
+
+    // Step 5 (Allow): Record allow decision in tamper-evident AuditStore BEFORE releasing key material.
     // Never log key ciphertext, nonces, tags, or capability signatures.
     state
         .audit_store
@@ -2693,6 +3100,9 @@ async fn execute_envelope_retrieval(
                 json!({
                     "claim_id": claim_id,
                     "key_version": resource.current_key_version,
+                    "key_mode": key_mode,
+                    "wk_version": wrapped_dek_wk_version,
+                    "current_wk_version": current_wk_version,
                     "access_mode": capabilities.access_mode,
                     "watermark_required": capabilities.watermark_required,
                     "watermark_label": capabilities.watermark_label,
@@ -2709,60 +3119,49 @@ async fn execute_envelope_retrieval(
         )
         .await?;
 
-    // Step 7: Fetch recipient's active wrapped envelopes strictly for this active device
-    // and return alongside an Ed25519 SignedCapabilityClaim bound to the retrieval nonce.
-    let envelopes: Vec<WrappedKeyEnvelopeResponse> = state
-        .key_vault
-        .list_wrapped_envelopes(
-            &params.workspace_id,
-            &params.resource_id,
-            Some(&claims.user_id),
-            true,
-        )
-        .await?
-        .iter()
-        .filter(|env| env.recipient_device_id == params.device_id)
-        .map(WrappedKeyEnvelopeResponse::from)
-        .collect();
+    let workspace_wrapped_dek = workspace_wrapped_dek_record
+        .as_ref()
+        .map(WorkspaceWrappedDekResponse::from);
 
-    // When the caller holds Editable + KeyRotate authorization, include the distinct opaque
-    // user IDs holding active, non-revoked envelopes at `current_key_version` so key rotation
-    // preserves the document owner and all existing authorized collaborators without exposing
-    // any other user's ciphertext envelopes or keys.
-    let active_recipient_user_ids = if capabilities.access_mode == AccessMode::Editable {
-        let can_rotate = matches!(
-            evaluate_request_policy(
-                state,
-                claims,
-                step_up,
-                client_ip,
-                Some(&device),
-                PolicyAction::KeyRotate,
-                &scope,
-                resource.classification_tags.clone(),
-                now,
-            )
-            .await?,
-            PolicyDecision::Allow { .. }
-        );
-        if can_rotate {
-            let mut distinct_users = std::collections::BTreeSet::new();
-            let all_active = state
-                .key_vault
-                .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, true)
-                .await?;
-            for env in &all_active {
-                if env.key_version == resource.current_key_version {
-                    distinct_users.insert(env.recipient_user_id.as_str().to_owned());
+    // When the caller holds Editable + KeyRotate authorization on a per-device wrapped resource
+    // (restricted doc or workspace manifest), include the distinct opaque user IDs holding active,
+    // non-revoked envelopes at `current_key_version` so key rotation preserves all existing
+    // authorized collaborators without exposing any other user's ciphertext envelopes or keys.
+    let active_recipient_user_ids =
+        if workspace_wrapped_dek.is_none() && capabilities.access_mode == AccessMode::Editable {
+            let can_rotate = matches!(
+                evaluate_request_policy(
+                    state,
+                    claims,
+                    step_up,
+                    client_ip,
+                    Some(&device),
+                    PolicyAction::KeyRotate,
+                    &scope,
+                    resource.classification_tags.clone(),
+                    now,
+                )
+                .await?,
+                PolicyDecision::Allow { .. }
+            );
+            if can_rotate {
+                let mut distinct_users = std::collections::BTreeSet::new();
+                let all_active = state
+                    .key_vault
+                    .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, true)
+                    .await?;
+                for env in &all_active {
+                    if env.key_version == resource.current_key_version {
+                        distinct_users.insert(env.recipient_user_id.as_str().to_owned());
+                    }
                 }
+                distinct_users.into_iter().collect()
+            } else {
+                Vec::new()
             }
-            distinct_users.into_iter().collect()
         } else {
             Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
+        };
 
     let capability_claim = state.capability_signer.issue_signed_claim(
         CapabilityClaimInput {
@@ -2789,6 +3188,8 @@ async fn execute_envelope_retrieval(
         totp_verified: claims.totp_verified,
         totp_verified_at: step_up.verified_at,
         envelopes,
+        workspace_wrapped_dek,
+        current_wk_version,
         capability_claim,
         active_recipient_user_ids,
     }))
@@ -3084,6 +3485,7 @@ async fn parse_and_verify_envelope_batch(
     Ok(envelopes)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn create_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -3097,6 +3499,23 @@ async fn create_resource_envelopes_handler(
     let current_blob_id = parse_blob_id(payload.current_blob_id, "current_blob_id")?;
     ensure_nonzero_key_version(payload.key_version, "key_version")?;
     validate_classification_tags(&payload.classification_tags)?;
+
+    let has_envelopes = !payload.envelopes.is_empty();
+    let has_workspace_wrapped_dek = payload.workspace_wrapped_dek.is_some();
+    if has_envelopes == has_workspace_wrapped_dek {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_KEY_ENVELOPE_MODE",
+            message: "provide either non-empty `envelopes` (per-device mode) or `workspace_wrapped_dek` (team-pool mode), never both or neither"
+                .to_owned(),
+        });
+    }
+    if has_workspace_wrapped_dek && is_workspace_manifest_resource_id(resource_id.as_str()) {
+        return Err(ServerError::BadRequest {
+            code: "MANIFEST_REQUIRES_DEVICE_ENVELOPES",
+            message: "workspace manifest resources must use per-device X25519 envelopes, not workspace_wrapped_dek"
+                .to_owned(),
+        });
+    }
 
     let now = state.clock.now();
     let scope = PolicyScope::Resource {
@@ -3127,15 +3546,6 @@ async fn create_resource_envelopes_handler(
     )
     .await?;
 
-    let envelopes = parse_and_verify_envelope_batch(
-        &state,
-        &workspace_id,
-        &resource_id,
-        payload.envelopes,
-        Some(payload.key_version),
-        now,
-    )
-    .await?;
     let resource = OpaqueResourceRecord {
         workspace_id: workspace_id.clone(),
         resource_id: resource_id.clone(),
@@ -3146,6 +3556,76 @@ async fn create_resource_envelopes_handler(
         created_at: now,
         updated_at: now,
     };
+
+    if let Some(raw_wrapped_dek) = payload.workspace_wrapped_dek {
+        let parsed_dek =
+            parse_workspace_wrapped_dek_input(&workspace_id, &resource_id, raw_wrapped_dek, now)?;
+        if parsed_dek.key_version != payload.key_version {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_MISMATCH",
+                message: format!(
+                    "workspace_wrapped_dek key_version {} must match resource key_version {}",
+                    parsed_dek.key_version, payload.key_version
+                ),
+            });
+        }
+        let (created_resource, persisted_dek) = state
+            .key_vault
+            .create_resource_with_workspace_wrapped_dek(resource, parsed_dek)
+            .await?;
+
+        state
+            .audit_store
+            .append_audit_event(
+                NewAuditEvent::new(
+                    now,
+                    claims.user_id,
+                    "key_wrap_create",
+                    "allow",
+                    "CREATED",
+                    json!({
+                        "key_mode": "workspace_wrapped_dek",
+                        "key_version": created_resource.current_key_version,
+                        "wk_version": persisted_dek.wk_version,
+                        "workspace_wrapped_dek_id": persisted_dek.wrapped_dek_id,
+                        "stored_envelopes": 0,
+                        "matched_rule_ids": matched_rule_ids,
+                        "client_ip": client_ip.map(|ip| ip.to_string()),
+                    }),
+                )
+                .with_device(Some(caller_device.device_id))
+                .with_workspace(Some(workspace_id))
+                .with_resource(Some(resource_id)),
+            )
+            .await?;
+
+        return Ok((
+            StatusCode::CREATED,
+            Json(CreateResourceEnvelopesResponse {
+                workspace_id: created_resource.workspace_id.as_str().to_owned(),
+                resource_id: created_resource.resource_id.as_str().to_owned(),
+                current_blob_id: created_resource.current_blob_id.as_str().to_owned(),
+                current_key_version: created_resource.current_key_version,
+                classification_tags: created_resource.classification_tags,
+                stored_envelopes: 0,
+                envelope_ids: Vec::new(),
+                workspace_wrapped: true,
+                workspace_wrapped_dek_id: Some(persisted_dek.wrapped_dek_id),
+                wk_version: Some(persisted_dek.wk_version),
+                created_at: created_resource.created_at,
+            }),
+        ));
+    }
+
+    let envelopes = parse_and_verify_envelope_batch(
+        &state,
+        &workspace_id,
+        &resource_id,
+        payload.envelopes,
+        Some(payload.key_version),
+        now,
+    )
+    .await?;
     let (created_resource, persisted_envelopes) = state
         .key_vault
         .create_resource_with_envelopes(resource, envelopes)
@@ -3163,6 +3643,7 @@ async fn create_resource_envelopes_handler(
                 "allow",
                 "CREATED",
                 json!({
+                    "key_mode": "device_envelopes",
                     "key_version": created_resource.current_key_version,
                     "stored_envelopes": stored_envelopes,
                     "matched_rule_ids": matched_rule_ids,
@@ -3185,6 +3666,9 @@ async fn create_resource_envelopes_handler(
             classification_tags: created_resource.classification_tags,
             stored_envelopes,
             envelope_ids,
+            workspace_wrapped: false,
+            workspace_wrapped_dek_id: None,
+            wk_version: None,
             created_at: created_resource.created_at,
         }),
     ))
@@ -3296,6 +3780,7 @@ async fn share_resource_envelopes_handler(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn rotate_keys_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -3307,6 +3792,24 @@ async fn rotate_keys_handler(
     let resource_id = ResourceId::new(payload.resource_id)?;
     let new_blob_id = parse_blob_id(payload.new_blob_id, "new_blob_id")?;
     ensure_nonzero_key_version(payload.new_key_version, "new_key_version")?;
+
+    let has_envelopes = !payload.envelopes.is_empty();
+    let has_workspace_wrapped_dek = payload.workspace_wrapped_dek.is_some();
+    if has_envelopes == has_workspace_wrapped_dek {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_KEY_ENVELOPE_MODE",
+            message: "provide either non-empty `envelopes` (per-device mode) or `workspace_wrapped_dek` (team-pool mode), never both or neither"
+                .to_owned(),
+        });
+    }
+    let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
+    if has_workspace_wrapped_dek && is_manifest {
+        return Err(ServerError::BadRequest {
+            code: "MANIFEST_REQUIRES_DEVICE_ENVELOPES",
+            message: "workspace manifest resources must use per-device X25519 envelopes, not workspace_wrapped_dek"
+                .to_owned(),
+        });
+    }
 
     let now = state.clock.now();
     let scope = PolicyScope::Resource {
@@ -3333,7 +3836,7 @@ async fn rotate_keys_handler(
         .as_ref()
         .map_or_else(Vec::new, |r| r.classification_tags.clone());
 
-    let (_, matched_rule_ids) = enforce_policy_allow(
+    let rotate_decision = evaluate_request_policy(
         &state,
         &claims,
         &step_up,
@@ -3341,38 +3844,182 @@ async fn rotate_keys_handler(
         Some(&caller_device),
         PolicyAction::KeyRotate,
         &scope,
-        resource_tags,
+        resource_tags.clone(),
         now,
     )
     .await?;
 
-    if maybe_resource.is_none() {
-        return Err(ServerError::NotFound(
-            "opaque resource not found".to_owned(),
-        ));
+    let matched_rule_ids = match rotate_decision {
+        PolicyDecision::Allow {
+            matched_rule_ids, ..
+        } => matched_rule_ids,
+        PolicyDecision::Deny {
+            reason,
+            matched_rule_ids,
+        } => {
+            // Editor lazy DEK rotation fallback: strictly when KeyRotate denied SOLELY due to
+            // `ROLE_INSUFFICIENT` (never ABAC deny), target is an EXISTING non-manifest team-pool
+            // `workspace_wrapped_dek` resource, and incoming `wk_version` matches the workspace's
+            // active manifest `wk_version`.
+            let eligible_for_editor_team_pool_rotation = if reason == "ROLE_INSUFFICIENT"
+                && !is_manifest
+                && let (Some(existing_res), Some(incoming_wwd)) = (
+                    maybe_resource.as_ref(),
+                    payload.workspace_wrapped_dek.as_ref(),
+                ) {
+                let existing_wwd = state
+                    .key_vault
+                    .find_active_workspace_wrapped_dek(
+                        &workspace_id,
+                        &resource_id,
+                        Some(existing_res.current_key_version),
+                    )
+                    .await?;
+                let active_wk = state
+                    .key_vault
+                    .find_workspace_current_wk_version(&workspace_id)
+                    .await?;
+                existing_wwd.is_some() && active_wk == Some(incoming_wwd.wk_version)
+            } else {
+                false
+            };
+
+            if eligible_for_editor_team_pool_rotation {
+                let (_, edit_rule_ids) = enforce_policy_allow(
+                    &state,
+                    &claims,
+                    &step_up,
+                    client_ip,
+                    Some(&caller_device),
+                    PolicyAction::KeyUnwrapEdit,
+                    &scope,
+                    resource_tags,
+                    now,
+                )
+                .await?;
+                edit_rule_ids
+            } else {
+                return Err(audit_policy_denial(
+                    &state,
+                    &claims,
+                    Some(&caller_device),
+                    &scope,
+                    PolicyAction::KeyRotate,
+                    reason,
+                    &matched_rule_ids,
+                    client_ip,
+                    now,
+                )
+                .await?);
+            }
+        }
+    };
+
+    let existing_resource = maybe_resource
+        .ok_or_else(|| ServerError::NotFound("opaque resource not found".to_owned()))?;
+
+    if let Some(expected_current) = payload.expected_current_key_version
+        && expected_current != existing_resource.current_key_version
+    {
+        return Err(ServerError::Conflict {
+            code: if is_manifest {
+                "STALE_WORKSPACE_KEY_VERSION"
+            } else {
+                "KEY_VERSION_CONFLICT"
+            },
+            message: format!(
+                "expected current_key_version {expected_current}, but server has {}",
+                existing_resource.current_key_version
+            ),
+        });
     }
 
-    let envelopes = parse_and_verify_envelope_batch(
-        &state,
-        &workspace_id,
-        &resource_id,
-        payload.envelopes,
-        None,
-        now,
-    )
-    .await?;
-
-    let result = state
-        .key_vault
-        .rotate_resource_keys(
+    let (result, key_mode) = if let Some(raw_wrapped_dek) = payload.workspace_wrapped_dek {
+        let parsed_dek =
+            parse_workspace_wrapped_dek_input(&workspace_id, &resource_id, raw_wrapped_dek, now)?;
+        if parsed_dek.key_version != payload.new_key_version {
+            return Err(ServerError::Conflict {
+                code: "KEY_VERSION_MISMATCH",
+                message: format!(
+                    "workspace_wrapped_dek key_version {} must match new_key_version {}",
+                    parsed_dek.key_version, payload.new_key_version
+                ),
+            });
+        }
+        let rotated = state
+            .key_vault
+            .rotate_resource_workspace_wrapped_dek(
+                &workspace_id,
+                &resource_id,
+                new_blob_id,
+                payload.new_key_version,
+                parsed_dek,
+                now,
+            )
+            .await?;
+        (rotated, "workspace_wrapped_dek")
+    } else {
+        let envelopes = parse_and_verify_envelope_batch(
+            &state,
             &workspace_id,
             &resource_id,
-            new_blob_id,
-            payload.new_key_version,
-            envelopes,
+            payload.envelopes,
+            None,
             now,
         )
         .await?;
+
+        // Manifest WKEK rotation guard: verify every envelope recipient currently holds an active
+        // role in `workspace_id` so a revoked member can never be re-issued `WKEK(v+1)`.
+        if is_manifest {
+            let active_roles = state
+                .policy_store
+                .list_role_assignments(&workspace_id, false)
+                .await?;
+            let active_members: std::collections::HashSet<&str> = active_roles
+                .iter()
+                .filter(|r| r.revoked_at.is_none())
+                .map(|r| r.user_id.as_str())
+                .collect();
+            for env in &envelopes {
+                if !active_members.contains(env.recipient_user_id.as_str()) {
+                    return Err(ServerError::Conflict {
+                        code: "RECIPIENT_NOT_IN_WORKSPACE",
+                        message: format!(
+                            "recipient user `{}` does not hold an active role in workspace `{}`",
+                            env.recipient_user_id, workspace_id
+                        ),
+                    });
+                }
+            }
+        }
+
+        let rotated = state
+            .key_vault
+            .rotate_resource_keys(
+                &workspace_id,
+                &resource_id,
+                new_blob_id,
+                payload.new_key_version,
+                envelopes,
+                now,
+            )
+            .await?;
+        (rotated, "device_envelopes")
+    };
+
+    let workspace_wrapped_dek_id = result
+        .workspace_wrapped_dek
+        .as_ref()
+        .map(|w| w.wrapped_dek_id);
+    let wk_version = result.workspace_wrapped_dek.as_ref().map(|w| w.wk_version);
+    let revoked_previous_workspace_wrapped_deks =
+        if result.revoked_previous_workspace_wrapped_deks > 0 || workspace_wrapped_dek_id.is_some()
+        {
+            Some(result.revoked_previous_workspace_wrapped_deks)
+        } else {
+            None
+        };
 
     state
         .audit_store
@@ -3384,8 +4031,12 @@ async fn rotate_keys_handler(
                 "allow",
                 "ROTATED",
                 json!({
+                    "key_mode": key_mode,
                     "new_key_version": result.resource.current_key_version,
+                    "wk_version": wk_version,
+                    "workspace_wrapped_dek_id": workspace_wrapped_dek_id,
                     "revoked_previous_envelopes": result.revoked_previous_envelopes,
+                    "revoked_previous_workspace_wrapped_deks": result.revoked_previous_workspace_wrapped_deks,
                     "stored_new_envelopes": result.stored_new_envelopes,
                     "matched_rule_ids": matched_rule_ids,
                     "client_ip": client_ip.map(|ip| ip.to_string()),
@@ -3404,6 +4055,9 @@ async fn rotate_keys_handler(
         current_key_version: result.resource.current_key_version,
         revoked_previous_envelopes: result.revoked_previous_envelopes,
         stored_new_envelopes: result.stored_new_envelopes,
+        revoked_previous_workspace_wrapped_deks,
+        workspace_wrapped_dek_id,
+        wk_version,
         updated_at: result.resource.updated_at,
     }))
 }

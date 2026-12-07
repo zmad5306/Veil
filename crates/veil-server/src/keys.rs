@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use veil_core::crypto::{CipherSuite, KeyWrapAlgorithm};
 use veil_core::storage::BlobId;
-use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
 use x25519_dalek::{PublicKey as DalekPublicKey, StaticSecret};
 
 use crate::error::ServerError;
@@ -413,6 +413,67 @@ pub struct WrappedKeyEnvelopeRecord {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// Single `O(1)` `WKEK -> DEK` wrapped file key record stored in `workspace_wrapped_deks`.
+///
+/// Contains strictly AEAD-wrapped ciphertext and integrity/version metadata — never
+/// unwrapped workspace keys or unwrapped per-file document keys. Redacts cryptographic
+/// bytes in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkspaceWrappedDekRecord {
+    /// Unique wrapped DEK identifier.
+    pub wrapped_dek_id: Uuid,
+    /// Opaque workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Opaque document/resource identifier (never the workspace manifest resource).
+    pub resource_id: ResourceId,
+    /// Monotonic per-document DEK version (`>= 1`).
+    pub key_version: u32,
+    /// Workspace key (`WKEK`) version (`>= 1`) under which this DEK was wrapped.
+    pub wk_version: u32,
+    /// Symmetric AEAD wrapping suite (`aes-256-gcm` or `chacha20-poly1305`).
+    pub wrap_algorithm: CipherSuite,
+    /// Symmetric AEAD suite protecting the underlying opaque document blob.
+    pub payload_cipher_suite: CipherSuite,
+    /// 96-bit AEAD nonce used when wrapping the document key.
+    pub nonce: [u8; WRAP_NONCE_LEN],
+    /// Ciphertext bytes of the wrapped 256-bit document key (minimum 32 bytes).
+    pub wrapped_dek_ciphertext: Vec<u8>,
+    /// 128-bit AEAD authentication tag verifying ciphertext + AAD integrity.
+    pub integrity_tag: [u8; WRAP_TAG_LEN],
+    /// Canonical Associated Authenticated Data bytes binding workspace/resource/versions/suites.
+    pub aad_context: Vec<u8>,
+    /// Lifecycle status (`active` or `revoked`).
+    pub status: WrappedEnvelopeStatus,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Revocation timestamp (`None` while active).
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for WorkspaceWrappedDekRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceWrappedDekRecord")
+            .field("wrapped_dek_id", &self.wrapped_dek_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("resource_id", &self.resource_id)
+            .field("key_version", &self.key_version)
+            .field("wk_version", &self.wk_version)
+            .field("wrap_algorithm", &self.wrap_algorithm)
+            .field("payload_cipher_suite", &self.payload_cipher_suite)
+            .field("nonce_len", &self.nonce.len())
+            .field(
+                "wrapped_dek_ciphertext_len",
+                &self.wrapped_dek_ciphertext.len(),
+            )
+            .field("integrity_tag_len", &self.integrity_tag.len())
+            .field("aad_context_len", &self.aad_context.len())
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
 /// Result of atomically revoking a registered device key and its target envelopes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceRevocationResult {
@@ -435,15 +496,19 @@ pub struct UserKeyRevocationResult {
     pub revoked_envelopes: u64,
 }
 
-/// Result of atomically rotating a resource's key version and wrapped envelopes.
+/// Result of atomically rotating a resource's key version and wrapped envelopes / wrapped DEK.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRotationResult {
     /// Updated opaque resource record with advanced `current_key_version`.
     pub resource: OpaqueResourceRecord,
-    /// Number of superseded active envelopes revoked.
+    /// Number of superseded active per-device envelopes revoked.
     pub revoked_previous_envelopes: u64,
-    /// Number of newly stored active envelopes for `new_key_version`.
+    /// Number of newly stored active per-device envelopes for `new_key_version`.
     pub stored_new_envelopes: u64,
+    /// Number of superseded active `workspace_wrapped_deks` rows revoked.
+    pub revoked_previous_workspace_wrapped_deks: u64,
+    /// Newly persisted active `workspace_wrapped_dek` record if rotated into team-pool mode.
+    pub workspace_wrapped_dek: Option<WorkspaceWrappedDekRecord>,
 }
 
 /// Validates a raw 32-byte X25519 public key, rejecting wrong lengths, the
@@ -674,6 +739,82 @@ pub fn parse_cipher_suite_input(raw: &str) -> Result<CipherSuite, ServerError> {
     }
 }
 
+/// Validates cryptographic structural and lifecycle invariants of a
+/// [`WorkspaceWrappedDekRecord`] before persistence (matching the PostgreSQL
+/// `CHECK` constraints in migration `0005_workspace_wrapped_file_keys.sql`).
+pub fn validate_workspace_wrapped_dek(
+    wrapped_dek: &WorkspaceWrappedDekRecord,
+) -> Result<(), ServerError> {
+    if wrapped_dek.key_version == 0 {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_KEY_VERSION",
+            message: "workspace_wrapped_dek key_version must be >= 1".to_owned(),
+        });
+    }
+    if wrapped_dek.wk_version == 0 {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WK_VERSION",
+            message: "workspace_wrapped_dek wk_version must be >= 1".to_owned(),
+        });
+    }
+    if is_workspace_manifest_resource_id(wrapped_dek.resource_id.as_str()) {
+        return Err(ServerError::BadRequest {
+            code: "MANIFEST_REQUIRES_DEVICE_ENVELOPES",
+            message: "workspace manifest resources must use per-device X25519 envelopes, not workspace_wrapped_dek".to_owned(),
+        });
+    }
+    if wrapped_dek.wrapped_dek_ciphertext.len() < MIN_WRAPPED_KEY_CIPHERTEXT_LEN {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WORKSPACE_WRAPPED_DEK",
+            message: format!(
+                "wrapped_dek_ciphertext must be at least {MIN_WRAPPED_KEY_CIPHERTEXT_LEN} bytes"
+            ),
+        });
+    }
+    if wrapped_dek.aad_context.is_empty() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WORKSPACE_WRAPPED_DEK",
+            message: "aad_context must not be empty".to_owned(),
+        });
+    }
+    match (wrapped_dek.status, wrapped_dek.revoked_at) {
+        (WrappedEnvelopeStatus::Active, None) | (WrappedEnvelopeStatus::Revoked, Some(_)) => Ok(()),
+        (WrappedEnvelopeStatus::Active, Some(_)) => Err(ServerError::BadRequest {
+            code: "INVALID_WORKSPACE_WRAPPED_DEK",
+            message: "active workspace_wrapped_dek must not have revoked_at set".to_owned(),
+        }),
+        (WrappedEnvelopeStatus::Revoked, None) => Err(ServerError::BadRequest {
+            code: "INVALID_WORKSPACE_WRAPPED_DEK",
+            message: "revoked workspace_wrapped_dek must have revoked_at set".to_owned(),
+        }),
+    }
+}
+
+/// Parses a database symmetric `WKEK -> DEK` wrap algorithm string.
+pub fn parse_symmetric_wrap_algorithm(raw: &str) -> Result<CipherSuite, ServerError> {
+    match raw {
+        "aes-256-gcm" => Ok(CipherSuite::Aes256Gcm),
+        "chacha20-poly1305" => Ok(CipherSuite::ChaCha20Poly1305),
+        other => Err(ServerError::Internal(format!(
+            "unknown symmetric wrap_algorithm in database: `{other}`"
+        ))),
+    }
+}
+
+/// Parses a client-supplied symmetric `WKEK -> DEK` wrap algorithm identifier string.
+pub fn parse_symmetric_wrap_algorithm_input(raw: &str) -> Result<CipherSuite, ServerError> {
+    match raw.trim() {
+        "aes-256-gcm" => Ok(CipherSuite::Aes256Gcm),
+        "chacha20-poly1305" => Ok(CipherSuite::ChaCha20Poly1305),
+        other => Err(ServerError::BadRequest {
+            code: "INVALID_WRAP_ALGORITHM",
+            message: format!(
+                "unsupported symmetric wrap_algorithm `{other}`; expected `aes-256-gcm` or `chacha20-poly1305`"
+            ),
+        }),
+    }
+}
+
 /// Returns the SHA-256 hex fingerprint of a 32-byte X25519 public key.
 #[must_use]
 pub fn public_key_fingerprint_hex(key: &[u8; X25519_PUBLIC_KEY_LEN]) -> String {
@@ -733,5 +874,77 @@ mod tests {
         assert!(validate_classification_tags(&[String::new()]).is_err());
         assert!(validate_classification_tags(&["bad tag with spaces".to_owned()]).is_err());
         assert!(validate_classification_tags(&["../traversal".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn validates_workspace_wrapped_dek_record_and_redacts_debug() {
+        let now = Utc::now();
+        let valid = WorkspaceWrappedDekRecord {
+            wrapped_dek_id: Uuid::new_v4(),
+            workspace_id: WorkspaceId::new("ws_unit_01").unwrap(),
+            resource_id: ResourceId::new("res_doc_01").unwrap(),
+            key_version: 1,
+            wk_version: 1,
+            wrap_algorithm: CipherSuite::Aes256Gcm,
+            payload_cipher_suite: CipherSuite::ChaCha20Poly1305,
+            nonce: [0xAB; WRAP_NONCE_LEN],
+            wrapped_dek_ciphertext: vec![0xCD; MIN_WRAPPED_KEY_CIPHERTEXT_LEN],
+            integrity_tag: [0xEF; WRAP_TAG_LEN],
+            aad_context: b"canonical-aad".to_vec(),
+            status: WrappedEnvelopeStatus::Active,
+            created_at: now,
+            revoked_at: None,
+        };
+        assert!(validate_workspace_wrapped_dek(&valid).is_ok());
+
+        // Redacted Debug never prints raw ciphertext/nonce/tag bytes.
+        let dbg = format!("{valid:?}");
+        assert!(dbg.contains("wrapped_dek_ciphertext_len: 32"));
+        assert!(!dbg.contains("205, 205, 205"));
+
+        // Reject manifest resource IDs (both canonical and legacy).
+        for manifest_id in ["res_workspace_manifest", "__workspace_manifest__"] {
+            let mut bad = valid.clone();
+            bad.resource_id = ResourceId::new(manifest_id).unwrap();
+            assert!(matches!(
+                validate_workspace_wrapped_dek(&bad),
+                Err(ServerError::BadRequest {
+                    code: "MANIFEST_REQUIRES_DEVICE_ENVELOPES",
+                    ..
+                })
+            ));
+        }
+
+        // Reject zero key_version / wk_version / short ciphertext / empty AAD / bad status.
+        let mut zero_key_ver = valid.clone();
+        zero_key_ver.key_version = 0;
+        assert!(validate_workspace_wrapped_dek(&zero_key_ver).is_err());
+
+        let mut zero_wk_ver = valid.clone();
+        zero_wk_ver.wk_version = 0;
+        assert!(validate_workspace_wrapped_dek(&zero_wk_ver).is_err());
+
+        let mut short_ct = valid.clone();
+        short_ct.wrapped_dek_ciphertext = vec![1; 31];
+        assert!(validate_workspace_wrapped_dek(&short_ct).is_err());
+
+        let mut empty_aad = valid.clone();
+        empty_aad.aad_context.clear();
+        assert!(validate_workspace_wrapped_dek(&empty_aad).is_err());
+
+        let mut bad_status = valid;
+        bad_status.status = WrappedEnvelopeStatus::Revoked;
+        assert!(validate_workspace_wrapped_dek(&bad_status).is_err());
+
+        // Symmetric wrap algorithm parser.
+        assert_eq!(
+            parse_symmetric_wrap_algorithm_input("aes-256-gcm").unwrap(),
+            CipherSuite::Aes256Gcm
+        );
+        assert_eq!(
+            parse_symmetric_wrap_algorithm_input("chacha20-poly1305").unwrap(),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert!(parse_symmetric_wrap_algorithm_input("x25519-hkdf-sha256-aes-256-gcm").is_err());
     }
 }

@@ -49,6 +49,9 @@ pub const MIN_KDF_SALT_LEN: usize = 16;
 /// Maximum HKDF-SHA256 output length in bytes (`255 * 32 = 8160`).
 pub const MAX_HKDF_OUTPUT_LEN: usize = 255 * 32;
 
+/// Maximum number of historical `WKEK` chain links allowed in a single resolution or manifest.
+pub const MAX_WORKSPACE_KEY_CHAIN_LINKS: usize = 1024;
+
 const CLIENT_KEYPAIR_HKDF_SALT: &[u8] = b"veil-v1-client-x25519-salt";
 const CLIENT_KEYPAIR_HKDF_LABEL: &[u8] = b"veil-v1-client-x25519-keypair";
 const KEM_HKDF_SALT: &[u8] = b"veil-v1-x25519-kem-salt";
@@ -57,6 +60,7 @@ const ENVELOPE_AAD_DOMAIN: &[u8] = b"veil-v1-wrapped-key-envelope-aad";
 const WORKSPACE_AAD_DOMAIN: &[u8] = b"veil-v1-workspace-key-envelope";
 const FILE_AAD_DOMAIN: &[u8] = b"veil-v1-file-key-envelope";
 const WORKSPACE_FILE_WRAP_DOMAIN: &[u8] = b"veil-v1-workspace-wrapped-file-key";
+const WORKSPACE_KEY_CHAIN_WRAP_DOMAIN: &[u8] = b"veil-v1-workspace-key-chain-link";
 
 /// Validated Argon2id parameters for client-side master key derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1221,6 +1225,452 @@ impl WorkspaceFileKeyEnvelope {
 
         Ok(unwrapped)
     }
+
+    /// Fail-closed version-pinned unwrap verifying expected `workspace_id`, `resource_id`,
+    /// `workspace_key_version`, and `file_key_version` before performing AEAD decryption.
+    ///
+    /// Prevents a compromised server from substituting a valid older-version wrapped DEK
+    /// envelope.
+    pub fn unwrap_expected(
+        &self,
+        workspace_key: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
+        expected_workspace_key_version: u32,
+        expected_file_key_version: u32,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        if expected_workspace_key_version == 0 || expected_file_key_version == 0 {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "expected workspace_key_version and file_key_version must be >= 1".to_owned(),
+            ));
+        }
+        if self.workspace_key_version != expected_workspace_key_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "workspace_key_version mismatch: expected {expected_workspace_key_version}, envelope contained {}",
+                self.workspace_key_version
+            )));
+        }
+        if self.file_key_version != expected_file_key_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "file_key_version mismatch: expected {expected_file_key_version}, envelope contained {}",
+                self.file_key_version
+            )));
+        }
+        self.unwrap(
+            workspace_key,
+            expected_workspace_id,
+            expected_resource_id,
+            policy,
+        )
+    }
+
+    /// Returns the canonical domain-separated AEAD Associated Data (AAD) bytes bound to this
+    /// wrapped DEK envelope.
+    #[must_use]
+    pub fn canonical_aad(&self) -> Vec<u8> {
+        build_workspace_file_aad(
+            self.format_version,
+            &self.workspace_id,
+            &self.resource_id,
+            self.wrap_cipher_suite,
+            self.payload_cipher_suite,
+            self.workspace_key_version,
+            self.file_key_version,
+        )
+    }
+
+    /// Splits `wrapped_dek_ciphertext` (`KEY_LEN + TAG_LEN` bytes) into detached
+    /// `(ciphertext_body, integrity_tag)` references for server persistence/wire DTOs.
+    pub fn split_ciphertext_and_tag(&self) -> Result<(&[u8], &[u8; TAG_LEN]), CryptoError> {
+        if self.wrapped_dek_ciphertext.len() != KEY_LEN + TAG_LEN {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        let (ct_body, tag_slice) = self.wrapped_dek_ciphertext.split_at(KEY_LEN);
+        let tag_ref: &[u8; TAG_LEN] = tag_slice
+            .try_into()
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        Ok((ct_body, tag_ref))
+    }
+
+    /// Reconstructs a [`WorkspaceFileKeyEnvelope`] from detached wire/persistence components
+    /// (`nonce`, 32-byte `ciphertext_body`, 16-byte `integrity_tag`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_detached_parts(
+        workspace_id: impl Into<String>,
+        resource_id: impl Into<String>,
+        wrap_cipher_suite: CipherSuite,
+        payload_cipher_suite: CipherSuite,
+        workspace_key_version: u32,
+        file_key_version: u32,
+        nonce: [u8; NONCE_LEN],
+        ciphertext_body: &[u8],
+        integrity_tag: [u8; TAG_LEN],
+    ) -> Result<Self, CryptoError> {
+        let workspace_id = workspace_id.into();
+        let resource_id = resource_id.into();
+        validate_non_empty_id("workspace_id", &workspace_id)?;
+        validate_non_empty_id("resource_id", &resource_id)?;
+        if workspace_key_version == 0 || file_key_version == 0 {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "workspace_key_version and file_key_version must be >= 1".to_owned(),
+            ));
+        }
+        if ciphertext_body.len() != KEY_LEN {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "wrapped DEK ciphertext body must be {KEY_LEN} bytes, got {}",
+                ciphertext_body.len()
+            )));
+        }
+
+        let mut wrapped_dek_ciphertext = Vec::with_capacity(KEY_LEN + TAG_LEN);
+        wrapped_dek_ciphertext.extend_from_slice(ciphertext_body);
+        wrapped_dek_ciphertext.extend_from_slice(&integrity_tag);
+
+        Ok(Self {
+            format_version: KEY_ENVELOPE_VERSION,
+            workspace_id,
+            resource_id,
+            wrap_cipher_suite,
+            payload_cipher_suite,
+            workspace_key_version,
+            file_key_version,
+            nonce: nonce.to_vec(),
+            wrapped_dek_ciphertext,
+        })
+    }
+}
+
+/// Semantic alias for [`WorkspaceFileKeyEnvelope`] representing a single `O(1)` `WKEK -> DEK`
+/// wrapped document key for team-pool resources.
+pub type WorkspaceWrappedDek = WorkspaceFileKeyEnvelope;
+
+/// Authenticated historical workspace-key chain link sealing a prior `WKEK(wrapped_wk_version)`
+/// under a newer `WKEK(parent_wk_version)` (`parent_wk_version > wrapped_wk_version >= 1`).
+///
+/// Stored strictly inside the AEAD-encrypted [`crate::WorkspaceManifest`] so remaining
+/// teammates holding the latest `WKEK` can resolve older `wk_version` keys in `O(1)` pinned
+/// memory pages without eagerly re-encrypting every document blob on member revocation.
+/// Never stores plaintext key material and redacts raw ciphertext/nonce bytes in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedWorkspaceKeyLink {
+    /// Envelope structure version (`KEY_ENVELOPE_VERSION`).
+    pub format_version: u16,
+    /// Opaque workspace identifier owning both keys.
+    pub workspace_id: String,
+    /// Newer WKEK version (`>= 2`, strictly `> wrapped_wk_version`) that wraps the prior key.
+    pub parent_wk_version: u32,
+    /// Prior WKEK version (`>= 1`, strictly `< parent_wk_version`) sealed inside ciphertext.
+    pub wrapped_wk_version: u32,
+    /// Symmetric AEAD suite used to authenticate and wrap the prior WKEK.
+    #[serde(with = "cipher_suite_wire_serde")]
+    pub wrap_cipher_suite: CipherSuite,
+    /// 12-byte fresh CSPRNG AEAD nonce.
+    pub nonce: Vec<u8>,
+    /// Authenticated wrapped prior WKEK ciphertext (`KEY_LEN + TAG_LEN` bytes).
+    pub wrapped_wk_ciphertext: Vec<u8>,
+}
+
+impl WrappedWorkspaceKeyLink {
+    /// Validates structural invariants of this key chain link (version ordering, non-empty
+    /// workspace ID, exact nonce and ciphertext+tag lengths).
+    pub fn validate(&self) -> Result<(), CryptoError> {
+        if self.format_version != KEY_ENVELOPE_VERSION {
+            return Err(CryptoError::UnsupportedFormat(format!(
+                "unsupported WrappedWorkspaceKeyLink version {} (expected {KEY_ENVELOPE_VERSION})",
+                self.format_version
+            )));
+        }
+        validate_non_empty_id("workspace_id", &self.workspace_id)?;
+        if self.wrapped_wk_version == 0 || self.parent_wk_version <= self.wrapped_wk_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "invalid WKEK chain link versions: parent_wk_version ({}) must be > wrapped_wk_version ({}) >= 1",
+                self.parent_wk_version, self.wrapped_wk_version
+            )));
+        }
+        if self.nonce.len() != NONCE_LEN {
+            return Err(CryptoError::InvalidNonceLength {
+                expected: NONCE_LEN,
+                actual: self.nonce.len(),
+            });
+        }
+        if self.wrapped_wk_ciphertext.len() != KEY_LEN + TAG_LEN {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        Ok(())
+    }
+
+    /// Returns the canonical domain-separated AEAD AAD bound to this WKEK chain link.
+    #[must_use]
+    pub fn canonical_aad(&self) -> Vec<u8> {
+        build_workspace_key_chain_aad(
+            self.format_version,
+            self.wrap_cipher_suite,
+            self.parent_wk_version,
+            self.wrapped_wk_version,
+            &self.workspace_id,
+        )
+    }
+
+    /// Authenticates and wraps a prior 256-bit `prior_wkek` (`wrapped_wk_version`) under a
+    /// newer 256-bit `parent_wkek` (`parent_wk_version`) strictly inside swap-pinned
+    /// [`SecretBuffer`] memory preserving `MemoryLockPolicy::strictest`.
+    pub fn wrap(
+        prior_wkek: &SecretBuffer,
+        parent_wkek: &SecretBuffer,
+        workspace_id: impl Into<String>,
+        wrapped_wk_version: u32,
+        parent_wk_version: u32,
+        wrap_cipher_suite: CipherSuite,
+    ) -> Result<Self, CryptoError> {
+        let workspace_id = workspace_id.into();
+        validate_non_empty_id("workspace_id", &workspace_id)?;
+        if wrapped_wk_version == 0 || parent_wk_version <= wrapped_wk_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "invalid WKEK chain link versions: parent_wk_version ({parent_wk_version}) must be > wrapped_wk_version ({wrapped_wk_version}) >= 1"
+            )));
+        }
+
+        let prior_bytes = prior_wkek.try_as_array::<KEY_LEN>()?;
+        let _ = parent_wkek.try_as_array::<KEY_LEN>()?;
+        let effective_policy = prior_wkek.policy().strictest(parent_wkek.policy());
+
+        let hkdf_info = build_workspace_key_chain_hkdf_info(
+            parent_wk_version,
+            wrapped_wk_version,
+            &workspace_id,
+        );
+        let subkey = derive_subkey(
+            parent_wkek,
+            Some(WORKSPACE_KEY_CHAIN_WRAP_DOMAIN),
+            &hkdf_info,
+            KEY_LEN,
+            effective_policy,
+        )?;
+
+        let aad = build_workspace_key_chain_aad(
+            KEY_ENVELOPE_VERSION,
+            wrap_cipher_suite,
+            parent_wk_version,
+            wrapped_wk_version,
+            &workspace_id,
+        );
+
+        let mut nonce = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+
+        let mut seal_buf = SecretBuffer::with_policy(prior_bytes, effective_policy)?;
+        let alg = cipher_suite_to_wrap_alg(wrap_cipher_suite);
+        let tag = aead_encrypt_in_place(alg, &subkey, &nonce, &aad, seal_buf.as_mut_slice())?;
+
+        let mut wrapped_wk_ciphertext = Vec::with_capacity(KEY_LEN + TAG_LEN);
+        wrapped_wk_ciphertext.extend_from_slice(seal_buf.as_slice());
+        wrapped_wk_ciphertext.extend_from_slice(&tag);
+
+        Ok(Self {
+            format_version: KEY_ENVELOPE_VERSION,
+            workspace_id,
+            parent_wk_version,
+            wrapped_wk_version,
+            wrap_cipher_suite,
+            nonce: nonce.to_vec(),
+            wrapped_wk_ciphertext,
+        })
+    }
+
+    /// Verifies expected workspace and version metadata and unwraps the prior `WKEK` directly
+    /// into a swap-pinned [`SecretBuffer`] under `policy`.
+    pub fn unwrap(
+        &self,
+        parent_wkek: &SecretBuffer,
+        expected_workspace_id: &str,
+        expected_parent_wk_version: u32,
+        expected_wrapped_wk_version: Option<u32>,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        self.validate()?;
+        validate_non_empty_id("expected_workspace_id", expected_workspace_id)?;
+        validate_expected_id("workspace_id", expected_workspace_id, &self.workspace_id)?;
+
+        if expected_parent_wk_version < 2 || self.parent_wk_version != expected_parent_wk_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "parent_wk_version mismatch: expected {expected_parent_wk_version}, link contained {}",
+                self.parent_wk_version
+            )));
+        }
+        if let Some(expected_wrapped) = expected_wrapped_wk_version {
+            if expected_wrapped == 0 || self.wrapped_wk_version != expected_wrapped {
+                return Err(CryptoError::EnvelopeValidationFailed(format!(
+                    "wrapped_wk_version mismatch: expected {expected_wrapped}, link contained {}",
+                    self.wrapped_wk_version
+                )));
+            }
+        }
+
+        let _ = parent_wkek.try_as_array::<KEY_LEN>()?;
+        let intermediate_policy = policy.strictest(parent_wkek.policy());
+
+        let hkdf_info = build_workspace_key_chain_hkdf_info(
+            self.parent_wk_version,
+            self.wrapped_wk_version,
+            expected_workspace_id,
+        );
+        let subkey = derive_subkey(
+            parent_wkek,
+            Some(WORKSPACE_KEY_CHAIN_WRAP_DOMAIN),
+            &hkdf_info,
+            KEY_LEN,
+            intermediate_policy,
+        )?;
+
+        let aad = build_workspace_key_chain_aad(
+            self.format_version,
+            self.wrap_cipher_suite,
+            self.parent_wk_version,
+            self.wrapped_wk_version,
+            expected_workspace_id,
+        );
+
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&self.nonce);
+
+        let (ct_body, tag_slice) = self.wrapped_wk_ciphertext.split_at(KEY_LEN);
+        let mut tag = [0u8; TAG_LEN];
+        tag.copy_from_slice(tag_slice);
+
+        let mut unwrapped = SecretBuffer::with_policy(ct_body, policy)?;
+        let alg = cipher_suite_to_wrap_alg(self.wrap_cipher_suite);
+        aead_decrypt_in_place(alg, &subkey, &nonce, &aad, unwrapped.as_mut_slice(), &tag)?;
+
+        Ok(unwrapped)
+    }
+}
+
+impl Zeroize for WrappedWorkspaceKeyLink {
+    fn zeroize(&mut self) {
+        self.format_version.zeroize();
+        self.workspace_id.zeroize();
+        self.parent_wk_version.zeroize();
+        self.wrapped_wk_version.zeroize();
+        self.nonce.zeroize();
+        self.wrapped_wk_ciphertext.zeroize();
+    }
+}
+
+impl fmt::Debug for WrappedWorkspaceKeyLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WrappedWorkspaceKeyLink")
+            .field("format_version", &self.format_version)
+            .field("workspace_id", &self.workspace_id)
+            .field("parent_wk_version", &self.parent_wk_version)
+            .field("wrapped_wk_version", &self.wrapped_wk_version)
+            .field("wrap_cipher_suite", &self.wrap_cipher_suite)
+            .field("nonce_len", &self.nonce.len())
+            .field(
+                "wrapped_wk_ciphertext_len",
+                &self.wrapped_wk_ciphertext.len(),
+            )
+            .finish()
+    }
+}
+
+/// Resolves a target historical (or current) `WKEK` version (`1 <= target_wk_version <=
+/// current_wk_version`) from `current_wkek` and an authenticated slice of
+/// [`WrappedWorkspaceKeyLink`] entries using `O(1)` simultaneous swap-pinned memory pages.
+///
+/// Each intermediate [`SecretBuffer`] is dropped and zeroized immediately upon stepping to
+/// the next version, ensuring constant pinned-page pressure regardless of chain length
+/// (bounded by [`MAX_WORKSPACE_KEY_CHAIN_LINKS`]).
+pub fn resolve_workspace_key_version(
+    current_wkek: &SecretBuffer,
+    current_wk_version: u32,
+    target_wk_version: u32,
+    expected_workspace_id: &str,
+    links: &[WrappedWorkspaceKeyLink],
+    policy: MemoryLockPolicy,
+) -> Result<SecretBuffer, CryptoError> {
+    validate_non_empty_id("expected_workspace_id", expected_workspace_id)?;
+    if current_wk_version == 0 || target_wk_version == 0 {
+        return Err(CryptoError::EnvelopeValidationFailed(
+            "current_wk_version and target_wk_version must be >= 1".to_owned(),
+        ));
+    }
+    if target_wk_version > current_wk_version {
+        return Err(CryptoError::EnvelopeValidationFailed(format!(
+            "target_wk_version ({target_wk_version}) exceeds current_wk_version ({current_wk_version})"
+        )));
+    }
+    if links.len() > MAX_WORKSPACE_KEY_CHAIN_LINKS {
+        return Err(CryptoError::EnvelopeValidationFailed(format!(
+            "workspace key chain exceeds maximum allowed links ({MAX_WORKSPACE_KEY_CHAIN_LINKS})"
+        )));
+    }
+
+    // Fail-closed structural validation across all provided links to reject cycles or corrupted entries.
+    for link in links {
+        link.validate()?;
+    }
+
+    let current_bytes = current_wkek.try_as_array::<KEY_LEN>()?;
+    if target_wk_version == current_wk_version {
+        return SecretBuffer::with_policy(current_bytes, policy);
+    }
+
+    let intermediate_policy = policy.strictest(current_wkek.policy());
+    let mut cursor_version = current_wk_version;
+    let mut owned_intermediate: Option<SecretBuffer> = None;
+    let mut hops = 0usize;
+
+    while cursor_version > target_wk_version {
+        if hops >= MAX_WORKSPACE_KEY_CHAIN_LINKS {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "workspace key chain resolution exceeded maximum hop limit".to_owned(),
+            ));
+        }
+
+        // Greedy shortest downward step: prefers a direct link to `target_wk_version` if present,
+        // otherwise takes the deepest strictly-decreasing link `>= target_wk_version`.
+        let next_link = links
+            .iter()
+            .filter(|link| {
+                link.workspace_id == expected_workspace_id
+                    && link.parent_wk_version == cursor_version
+                    && link.wrapped_wk_version < cursor_version
+                    && link.wrapped_wk_version >= target_wk_version
+            })
+            .min_by_key(|link| link.wrapped_wk_version)
+            .ok_or_else(|| {
+                CryptoError::EnvelopeValidationFailed(format!(
+                    "missing WKEK chain link to step down from v{cursor_version} toward v{target_wk_version} in workspace `{expected_workspace_id}`"
+                ))
+            })?;
+
+        let next_step_policy = if next_link.wrapped_wk_version == target_wk_version {
+            policy
+        } else {
+            intermediate_policy
+        };
+
+        let parent_ref = owned_intermediate.as_ref().unwrap_or(current_wkek);
+        let unwrapped_next = next_link.unwrap(
+            parent_ref,
+            expected_workspace_id,
+            cursor_version,
+            Some(next_link.wrapped_wk_version),
+            next_step_policy,
+        )?;
+
+        // Immediately drop and zeroize the previous intermediate key before advancing.
+        owned_intermediate = Some(unwrapped_next);
+        cursor_version = next_link.wrapped_wk_version;
+        hops = hops.saturating_add(1);
+    }
+
+    owned_intermediate.ok_or_else(|| {
+        CryptoError::EnvelopeValidationFailed(
+            "workspace key chain resolution terminated without target key".to_owned(),
+        )
+    })
 }
 
 const fn cipher_suite_to_wrap_alg(suite: CipherSuite) -> KeyWrapAlgorithm {
@@ -1364,6 +1814,37 @@ fn build_workspace_file_aad(
     out.extend_from_slice(&file_key_version.to_be_bytes());
     append_len_prefixed(&mut out, workspace_id.as_bytes());
     append_len_prefixed(&mut out, resource_id.as_bytes());
+    out
+}
+
+fn build_workspace_key_chain_hkdf_info(
+    parent_wk_version: u32,
+    wrapped_wk_version: u32,
+    workspace_id: &str,
+) -> Vec<u8> {
+    let mut info = Vec::with_capacity(8 + 8 + workspace_id.len());
+    info.extend_from_slice(&parent_wk_version.to_be_bytes());
+    info.extend_from_slice(&wrapped_wk_version.to_be_bytes());
+    append_len_prefixed(&mut info, workspace_id.as_bytes());
+    info
+}
+
+fn build_workspace_key_chain_aad(
+    format_version: u16,
+    wrap_cipher_suite: CipherSuite,
+    parent_wk_version: u32,
+    wrapped_wk_version: u32,
+    workspace_id: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        WORKSPACE_KEY_CHAIN_WRAP_DOMAIN.len() + 2 + 1 + 4 + 4 + 8 + workspace_id.len(),
+    );
+    out.extend_from_slice(WORKSPACE_KEY_CHAIN_WRAP_DOMAIN);
+    out.extend_from_slice(&format_version.to_be_bytes());
+    out.push(wrap_cipher_suite.id());
+    out.extend_from_slice(&parent_wk_version.to_be_bytes());
+    out.extend_from_slice(&wrapped_wk_version.to_be_bytes());
+    append_len_prefixed(&mut out, workspace_id.as_bytes());
     out
 }
 
@@ -2072,5 +2553,458 @@ mod tests {
                 Err(CryptoError::SecretPurged)
             );
         });
+    }
+
+    #[test]
+    fn workspace_wrapped_dek_unwrap_expected_and_detached_parts_round_trip() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let wkek = generate_symmetric_key(policy).unwrap();
+        let dek = generate_symmetric_key(policy).unwrap();
+
+        for (wrap_suite, payload_suite) in [
+            (CipherSuite::Aes256Gcm, CipherSuite::Aes256Gcm),
+            (CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305),
+            (CipherSuite::ChaCha20Poly1305, CipherSuite::Aes256Gcm),
+            (CipherSuite::ChaCha20Poly1305, CipherSuite::ChaCha20Poly1305),
+        ] {
+            let wrapped = WorkspaceWrappedDek::wrap(
+                &dek,
+                &wkek,
+                "ws_team_alpha",
+                "res_doc_42",
+                wrap_suite,
+                payload_suite,
+                3,
+                7,
+            )
+            .unwrap();
+
+            assert_ne!(wrapped.canonical_aad().len(), 0);
+            let (ct_body, tag) = wrapped.split_ciphertext_and_tag().unwrap();
+            assert_eq!(ct_body.len(), KEY_LEN);
+            let nonce: [u8; NONCE_LEN] = wrapped.nonce.as_slice().try_into().unwrap();
+
+            let reconstructed = WorkspaceWrappedDek::from_detached_parts(
+                "ws_team_alpha",
+                "res_doc_42",
+                wrap_suite,
+                payload_suite,
+                3,
+                7,
+                nonce,
+                ct_body,
+                *tag,
+            )
+            .unwrap();
+            assert_eq!(reconstructed, wrapped);
+            assert_eq!(reconstructed.canonical_aad(), wrapped.canonical_aad());
+
+            let unwrapped = reconstructed
+                .unwrap_expected(&wkek, "ws_team_alpha", "res_doc_42", 3, 7, policy)
+                .unwrap();
+            assert_eq!(unwrapped, dek);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn workspace_wrapped_dek_rejects_version_context_cipher_and_ciphertext_tampering() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let wkek = generate_symmetric_key(policy).unwrap();
+        let wrong_wkek = generate_symmetric_key(policy).unwrap();
+        let dek = generate_symmetric_key(policy).unwrap();
+
+        let wrapped = WorkspaceWrappedDek::wrap(
+            &dek,
+            &wkek,
+            "ws_alpha",
+            "res_doc_1",
+            CipherSuite::Aes256Gcm,
+            CipherSuite::ChaCha20Poly1305,
+            2,
+            5,
+        )
+        .unwrap();
+
+        // Wrong expected wk_version / dek_version / zero versions fail closed before AEAD.
+        assert!(matches!(
+            wrapped.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 1, 5, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            wrapped.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 2, 4, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            wrapped.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 0, 5, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            wrapped.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 2, 0, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        // Wrong workspace_id / resource_id.
+        assert!(matches!(
+            wrapped.unwrap_expected(&wkek, "ws_beta", "res_doc_1", 2, 5, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            wrapped.unwrap_expected(&wkek, "ws_alpha", "res_doc_2", 2, 5, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        // Wrong WKEK.
+        assert_eq!(
+            wrapped.unwrap_expected(&wrong_wkek, "ws_alpha", "res_doc_1", 2, 5, policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        // Tampered metadata fields bound in AAD (even if caller passes matching expected values).
+        let mut tampered_wk_ver = wrapped.clone();
+        tampered_wk_ver.workspace_key_version = 3;
+        assert_eq!(
+            tampered_wk_ver.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 3, 5, policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut tampered_dek_ver = wrapped.clone();
+        tampered_dek_ver.file_key_version = 6;
+        assert_eq!(
+            tampered_dek_ver.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 2, 6, policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut swapped_wrap_suite = wrapped.clone();
+        swapped_wrap_suite.wrap_cipher_suite = CipherSuite::ChaCha20Poly1305;
+        assert_eq!(
+            swapped_wrap_suite.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 2, 5, policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut swapped_payload_suite = wrapped.clone();
+        swapped_payload_suite.payload_cipher_suite = CipherSuite::Aes256Gcm;
+        assert_eq!(
+            swapped_payload_suite.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 2, 5, policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        // Tampered ciphertext body, tag, and nonce.
+        let mut tampered_ct = wrapped.clone();
+        tampered_ct.wrapped_dek_ciphertext[0] ^= 0x80;
+        assert_eq!(
+            tampered_ct.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 2, 5, policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut tampered_tag = wrapped.clone();
+        let last_idx = tampered_tag.wrapped_dek_ciphertext.len() - 1;
+        tampered_tag.wrapped_dek_ciphertext[last_idx] ^= 0x01;
+        assert_eq!(
+            tampered_tag.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 2, 5, policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut tampered_nonce = wrapped.clone();
+        tampered_nonce.nonce[0] ^= 0x40;
+        assert_eq!(
+            tampered_nonce.unwrap_expected(&wkek, "ws_alpha", "res_doc_1", 2, 5, policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        // Invalid detached ciphertext length.
+        let nonce: [u8; NONCE_LEN] = wrapped.nonce.as_slice().try_into().unwrap();
+        assert!(matches!(
+            WorkspaceWrappedDek::from_detached_parts(
+                "ws_alpha",
+                "res_doc_1",
+                CipherSuite::Aes256Gcm,
+                CipherSuite::Aes256Gcm,
+                2,
+                5,
+                nonce,
+                &[0u8; 31],
+                [0u8; TAG_LEN],
+            ),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wrapped_workspace_key_link_multi_hop_chain_and_tamper_rejection() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let wk1 = generate_symmetric_key(policy).unwrap();
+        let wk2 = generate_symmetric_key(policy).unwrap();
+        let wk3 = generate_symmetric_key(policy).unwrap();
+        let wk4 = generate_symmetric_key(policy).unwrap();
+
+        let link_2_1 =
+            WrappedWorkspaceKeyLink::wrap(&wk1, &wk2, "ws_chain", 1, 2, CipherSuite::Aes256Gcm)
+                .unwrap();
+        let link_3_2 = WrappedWorkspaceKeyLink::wrap(
+            &wk2,
+            &wk3,
+            "ws_chain",
+            2,
+            3,
+            CipherSuite::ChaCha20Poly1305,
+        )
+        .unwrap();
+        let link_4_3 =
+            WrappedWorkspaceKeyLink::wrap(&wk3, &wk4, "ws_chain", 3, 4, CipherSuite::Aes256Gcm)
+                .unwrap();
+
+        // Debug must redact ciphertext/nonce bytes while keeping structural metadata.
+        let dbg_str = format!("{link_2_1:?}");
+        assert!(dbg_str.contains("WrappedWorkspaceKeyLink"));
+        assert!(dbg_str.contains("nonce_len"));
+        assert!(dbg_str.contains("wrapped_wk_ciphertext_len"));
+        assert!(!dbg_str.contains(&format!("{:?}", link_2_1.wrapped_wk_ciphertext)));
+
+        let chain = vec![link_2_1.clone(), link_3_2.clone(), link_4_3.clone()];
+
+        // Resolve every historical and current version from v4.
+        assert_eq!(
+            resolve_workspace_key_version(&wk4, 4, 4, "ws_chain", &chain, policy).unwrap(),
+            wk4
+        );
+        assert_eq!(
+            resolve_workspace_key_version(&wk4, 4, 3, "ws_chain", &chain, policy).unwrap(),
+            wk3
+        );
+        assert_eq!(
+            resolve_workspace_key_version(&wk4, 4, 2, "ws_chain", &chain, policy).unwrap(),
+            wk2
+        );
+        assert_eq!(
+            resolve_workspace_key_version(&wk4, 4, 1, "ws_chain", &chain, policy).unwrap(),
+            wk1
+        );
+
+        // Skip link (v4 -> v1) also works directly.
+        let skip_4_1 = WrappedWorkspaceKeyLink::wrap(
+            &wk1,
+            &wk4,
+            "ws_chain",
+            1,
+            4,
+            CipherSuite::ChaCha20Poly1305,
+        )
+        .unwrap();
+        let mut chain_with_skip = chain.clone();
+        chain_with_skip.push(skip_4_1);
+        assert_eq!(
+            resolve_workspace_key_version(&wk4, 4, 1, "ws_chain", &chain_with_skip, policy)
+                .unwrap(),
+            wk1
+        );
+
+        // Invalid versions, cycles, and missing links fail closed.
+        assert!(matches!(
+            WrappedWorkspaceKeyLink::wrap(&wk1, &wk2, "ws_chain", 0, 2, CipherSuite::Aes256Gcm),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            WrappedWorkspaceKeyLink::wrap(&wk2, &wk2, "ws_chain", 2, 2, CipherSuite::Aes256Gcm),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            WrappedWorkspaceKeyLink::wrap(&wk3, &wk2, "ws_chain", 3, 2, CipherSuite::Aes256Gcm),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            resolve_workspace_key_version(&wk4, 4, 5, "ws_chain", &chain, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            resolve_workspace_key_version(&wk4, 4, 0, "ws_chain", &chain, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            resolve_workspace_key_version(&wk4, 4, 1, "ws_other", &chain, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        // Corrupting a link into a cycle rejects resolution fail-closed.
+        let mut cyclic_chain = chain.clone();
+        cyclic_chain[0].parent_wk_version = cyclic_chain[0].wrapped_wk_version;
+        assert!(matches!(
+            resolve_workspace_key_version(&wk4, 4, 3, "ws_chain", &cyclic_chain, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        // Tamper tests on a single link: wrong workspace, wrong parent_wk_version, swapped cipher,
+        // bit-flipped ciphertext/tag/nonce.
+        assert!(matches!(
+            link_2_1.unwrap(&wk2, "ws_wrong", 2, Some(1), policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            link_2_1.unwrap(&wk2, "ws_chain", 3, Some(1), policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            link_2_1.unwrap(&wk2, "ws_chain", 2, Some(2), policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert_eq!(
+            link_2_1.unwrap(&wk3, "ws_chain", 2, Some(1), policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut swapped_cipher = link_2_1.clone();
+        swapped_cipher.wrap_cipher_suite = CipherSuite::ChaCha20Poly1305;
+        assert_eq!(
+            swapped_cipher.unwrap(&wk2, "ws_chain", 2, Some(1), policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut flipped_ct = link_2_1.clone();
+        flipped_ct.wrapped_wk_ciphertext[0] ^= 0x01;
+        assert_eq!(
+            flipped_ct.unwrap(&wk2, "ws_chain", 2, Some(1), policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut flipped_tag = link_2_1.clone();
+        let last = flipped_tag.wrapped_wk_ciphertext.len() - 1;
+        flipped_tag.wrapped_wk_ciphertext[last] ^= 0x80;
+        assert_eq!(
+            flipped_tag.unwrap(&wk2, "ws_chain", 2, Some(1), policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let mut flipped_nonce = link_2_1.clone();
+        flipped_nonce.nonce[3] ^= 0x10;
+        assert_eq!(
+            flipped_nonce.unwrap(&wk2, "ws_chain", 2, Some(1), policy),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        // Zeroize scrubs all fields.
+        let mut scrubbed = link_2_1;
+        scrubbed.zeroize();
+        assert_eq!(scrubbed.format_version, 0);
+        assert_eq!(scrubbed.workspace_id, "");
+        assert_eq!(scrubbed.parent_wk_version, 0);
+        assert_eq!(scrubbed.wrapped_wk_version, 0);
+        assert!(scrubbed.nonce.iter().all(|&b| b == 0));
+        assert!(scrubbed.wrapped_wk_ciphertext.iter().all(|&b| b == 0));
+
+        // Purged parent key fails closed.
+        let registry = PurgeRegistry::new();
+        let managed = registry.register_secret(wk4);
+        registry.on_file_close();
+        managed.with_lock(|purged| {
+            assert_eq!(
+                resolve_workspace_key_version(purged, 4, 1, "ws_chain", &chain, policy),
+                Err(CryptoError::SecretPurged)
+            );
+        });
+    }
+
+    mod prop_wkek_hierarchy {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_suite() -> impl Strategy<Value = CipherSuite> {
+            prop_oneof![
+                Just(CipherSuite::Aes256Gcm),
+                Just(CipherSuite::ChaCha20Poly1305),
+            ]
+        }
+
+        fn arb_id() -> impl Strategy<Value = String> {
+            "[a-zA-Z0-9_-]{1,32}"
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn workspace_wrapped_dek_round_trip_and_detached_parity(
+                ws_id in arb_id(),
+                res_id in arb_id(),
+                wrap_suite in arb_suite(),
+                payload_suite in arb_suite(),
+                wk_ver in 1u32..1000,
+                dek_ver in 1u32..1000,
+                wk_bytes in any::<[u8; KEY_LEN]>(),
+                dek_bytes in any::<[u8; KEY_LEN]>(),
+            ) {
+                let policy = MemoryLockPolicy::BestEffort;
+                let wkek = SecretBuffer::with_policy(wk_bytes, policy).unwrap();
+                let dek = SecretBuffer::with_policy(dek_bytes, policy).unwrap();
+
+                let wrapped = WorkspaceWrappedDek::wrap(
+                    &dek,
+                    &wkek,
+                    &ws_id,
+                    &res_id,
+                    wrap_suite,
+                    payload_suite,
+                    wk_ver,
+                    dek_ver,
+                )
+                .unwrap();
+
+                let (ct_body, tag) = wrapped.split_ciphertext_and_tag().unwrap();
+                let nonce: [u8; NONCE_LEN] = wrapped.nonce.as_slice().try_into().unwrap();
+                let rebuilt = WorkspaceWrappedDek::from_detached_parts(
+                    &ws_id,
+                    &res_id,
+                    wrap_suite,
+                    payload_suite,
+                    wk_ver,
+                    dek_ver,
+                    nonce,
+                    ct_body,
+                    *tag,
+                )
+                .unwrap();
+
+                let recovered = rebuilt
+                    .unwrap_expected(&wkek, &ws_id, &res_id, wk_ver, dek_ver, policy)
+                    .unwrap();
+                prop_assert_eq!(recovered.as_slice(), &dek_bytes);
+            }
+
+            #[test]
+            fn wrapped_workspace_key_link_round_trip(
+                ws_id in arb_id(),
+                wrap_suite in arb_suite(),
+                wrapped_ver in 1u32..500,
+                delta in 1u32..500,
+                prior_bytes in any::<[u8; KEY_LEN]>(),
+                parent_bytes in any::<[u8; KEY_LEN]>(),
+            ) {
+                let policy = MemoryLockPolicy::BestEffort;
+                let parent_ver = wrapped_ver + delta;
+                let prior_wk = SecretBuffer::with_policy(prior_bytes, policy).unwrap();
+                let parent_wk = SecretBuffer::with_policy(parent_bytes, policy).unwrap();
+
+                let link = WrappedWorkspaceKeyLink::wrap(
+                    &prior_wk,
+                    &parent_wk,
+                    &ws_id,
+                    wrapped_ver,
+                    parent_ver,
+                    wrap_suite,
+                )
+                .unwrap();
+
+                let resolved = resolve_workspace_key_version(
+                    &parent_wk,
+                    parent_ver,
+                    wrapped_ver,
+                    &ws_id,
+                    &[link],
+                    policy,
+                )
+                .unwrap();
+                prop_assert_eq!(resolved.as_slice(), &prior_bytes);
+            }
+        }
     }
 }

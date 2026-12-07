@@ -1578,3 +1578,300 @@ async fn live_http_envelope_retrieve_gated_by_hardware_isolation_posture_and_neg
         "expected policy allow audit entry with device_hardware_isolation=windows_vbs_enclave"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL via VEIL_TEST_DATABASE_URL"]
+async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
+    use veil_core::{LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, WORKSPACE_MANIFEST_RESOURCE_ID};
+    use veil_server::{
+        DevicePublicKeyAlgorithm, DevicePublicKeyRecord, IdentityStore as _, PostgresIdentityStore,
+        PostgresKeyVaultStore, WorkspaceWrappedDekRecord,
+    };
+
+    let db_url = std::env::var("VEIL_TEST_DATABASE_URL")
+        .expect("VEIL_TEST_DATABASE_URL must be set for ignored Postgres integration test");
+    let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+
+    let id_store = PostgresIdentityStore::new(pool.clone());
+    id_store.migrate().await.unwrap();
+    // Re-running migrate() must be strictly idempotent.
+    id_store.migrate().await.unwrap();
+
+    let vault = PostgresKeyVaultStore::new(pool);
+    let now = Utc::now();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let user_id = UserId::new(format!("usr_pg_{suffix}")).unwrap();
+    let device_id = DeviceId::new(format!("dev_pg_{suffix}")).unwrap();
+    let ws_id = WorkspaceId::new(format!("ws_pg_{suffix}")).unwrap();
+    let manifest_res = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let legacy_manifest_res = ResourceId::new(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let doc_res = ResourceId::new(format!("res_doc_{suffix}")).unwrap();
+
+    id_store
+        .create_account(veil_server::store::AccountRecord {
+            user_id: user_id.clone(),
+            username: format!("pguser_{suffix}"),
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHlzYWx0$aGFzaA".to_owned(),
+            role: AccountRole::User,
+            status: AccountStatus::Active,
+            status_changed_at: None,
+            credentials_version: 1,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let sk = StaticSecret::from([0x23; 32]);
+    let pk = *DalekPublicKey::from(&sk).as_bytes();
+    vault
+        .register_device_key(DevicePublicKeyRecord {
+            device_id: device_id.clone(),
+            user_id: user_id.clone(),
+            public_key_x25519: pk,
+            algorithm: DevicePublicKeyAlgorithm::X25519,
+            trust_posture: DeviceTrustPosture::Trusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: Some("pg-test".to_owned()),
+            status: DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Uninitialized workspace fails closed on create_resource_with_workspace_wrapped_dek.
+    assert_eq!(
+        vault
+            .find_workspace_current_wk_version(&ws_id)
+            .await
+            .unwrap(),
+        None
+    );
+    let make_dek = |key_ver: u32, wk_ver: u32| WorkspaceWrappedDekRecord {
+        wrapped_dek_id: Uuid::new_v4(),
+        workspace_id: ws_id.clone(),
+        resource_id: doc_res.clone(),
+        key_version: key_ver,
+        wk_version: wk_ver,
+        wrap_algorithm: CipherSuite::Aes256Gcm,
+        payload_cipher_suite: CipherSuite::ChaCha20Poly1305,
+        nonce: [0x11; 12],
+        wrapped_dek_ciphertext: vec![0x22; 32],
+        integrity_tag: [0x33; 16],
+        aad_context: b"pg-aad".to_vec(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    let doc_record = OpaqueResourceRecord {
+        workspace_id: ws_id.clone(),
+        resource_id: doc_res.clone(),
+        current_blob_id: BlobId::new("blob_pg_doc_v1").unwrap(),
+        current_key_version: 1,
+        classification_tags: vec!["tier:team".to_owned()],
+        created_by: user_id.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(matches!(
+        vault
+            .create_resource_with_workspace_wrapped_dek(doc_record.clone(), make_dek(1, 1))
+            .await,
+        Err(ServerError::Conflict {
+            code: "WORKSPACE_KEY_NOT_INITIALIZED",
+            ..
+        })
+    ));
+
+    // Create workspace manifest v1 and verify manifest alias exclusivity.
+    let manifest_env = WrappedKeyEnvelopeRecord {
+        envelope_id: Uuid::new_v4(),
+        workspace_id: ws_id.clone(),
+        resource_id: manifest_res.clone(),
+        recipient_user_id: user_id.clone(),
+        recipient_device_id: device_id.clone(),
+        key_version: 1,
+        wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: pk,
+        nonce: [0x44; 12],
+        wrapped_key_ciphertext: vec![0x55; 32],
+        integrity_tag: [0x66; 16],
+        aad_context: b"manifest-v1".to_vec(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    let manifest_record = OpaqueResourceRecord {
+        workspace_id: ws_id.clone(),
+        resource_id: manifest_res.clone(),
+        current_blob_id: BlobId::new("blob_pg_manifest_v1").unwrap(),
+        current_key_version: 1,
+        classification_tags: Vec::new(),
+        created_by: user_id.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    vault
+        .create_resource_with_envelopes(manifest_record, vec![manifest_env])
+        .await
+        .unwrap();
+    assert_eq!(
+        vault
+            .find_workspace_current_wk_version(&ws_id)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    let dup_legacy = OpaqueResourceRecord {
+        workspace_id: ws_id.clone(),
+        resource_id: legacy_manifest_res,
+        current_blob_id: BlobId::new("blob_pg_manifest_dup").unwrap(),
+        current_key_version: 1,
+        classification_tags: Vec::new(),
+        created_by: user_id.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(matches!(
+        vault.create_opaque_resource(dup_legacy).await,
+        Err(ServerError::Conflict {
+            code: "WORKSPACE_MANIFEST_ALREADY_EXISTS",
+            ..
+        })
+    ));
+
+    // Create team-pool doc with wk_version=1, verify find/list and share conflict guard.
+    let (_, persisted_dek) = vault
+        .create_resource_with_workspace_wrapped_dek(doc_record, make_dek(1, 1))
+        .await
+        .unwrap();
+    assert_eq!(persisted_dek.wk_version, 1);
+    let found = vault
+        .find_active_workspace_wrapped_dek(&ws_id, &doc_res, Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.wrapped_dek_id, persisted_dek.wrapped_dek_id);
+
+    let conflict_env = WrappedKeyEnvelopeRecord {
+        envelope_id: Uuid::new_v4(),
+        workspace_id: ws_id.clone(),
+        resource_id: doc_res.clone(),
+        recipient_user_id: user_id.clone(),
+        recipient_device_id: device_id.clone(),
+        key_version: 1,
+        wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: pk,
+        nonce: [0x77; 12],
+        wrapped_key_ciphertext: vec![0x88; 32],
+        integrity_tag: [0x99; 16],
+        aad_context: b"doc-share".to_vec(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    assert!(matches!(
+        vault
+            .store_wrapped_envelopes_batch(&ws_id, &doc_res, vec![conflict_env])
+            .await,
+        Err(ServerError::Conflict {
+            code: "TEAM_POOL_RESOURCE_SHARE_CONFLICT",
+            ..
+        })
+    ));
+
+    // Rotate manifest WKEK v1 -> v2 (strict +1 step), reject stale wk_version=1 on doc rotate,
+    // succeed with wk_version=2, and verify emergency revoke_resource_envelopes revokes active WWD.
+    let manifest_env_v2 = WrappedKeyEnvelopeRecord {
+        envelope_id: Uuid::new_v4(),
+        workspace_id: ws_id.clone(),
+        resource_id: manifest_res.clone(),
+        recipient_user_id: user_id.clone(),
+        recipient_device_id: device_id.clone(),
+        key_version: 2,
+        wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: pk,
+        nonce: [0x45; 12],
+        wrapped_key_ciphertext: vec![0x56; 32],
+        integrity_tag: [0x67; 16],
+        aad_context: b"manifest-v2".to_vec(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    vault
+        .rotate_resource_keys(
+            &ws_id,
+            &manifest_res,
+            BlobId::new("blob_pg_manifest_v2").unwrap(),
+            2,
+            vec![manifest_env_v2],
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        vault
+            .find_workspace_current_wk_version(&ws_id)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    assert!(matches!(
+        vault
+            .rotate_resource_workspace_wrapped_dek(
+                &ws_id,
+                &doc_res,
+                BlobId::new("blob_pg_doc_v2").unwrap(),
+                2,
+                make_dek(2, 1),
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "STALE_WORKSPACE_KEY_VERSION",
+            ..
+        })
+    ));
+
+    let rotated = vault
+        .rotate_resource_workspace_wrapped_dek(
+            &ws_id,
+            &doc_res,
+            BlobId::new("blob_pg_doc_v2").unwrap(),
+            2,
+            make_dek(2, 2),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.resource.current_key_version, 2);
+    assert_eq!(rotated.revoked_previous_workspace_wrapped_deks, 1);
+    assert_eq!(
+        vault
+            .list_workspace_wrapped_deks(&ws_id, &doc_res, false)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let revoked = vault
+        .revoke_resource_envelopes(&ws_id, &doc_res, None, None, None, now)
+        .await
+        .unwrap();
+    assert_eq!(revoked, 1);
+    assert_eq!(
+        vault
+            .find_active_workspace_wrapped_dek(&ws_id, &doc_res, None)
+            .await
+            .unwrap(),
+        None
+    );
+}

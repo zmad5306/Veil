@@ -449,3 +449,96 @@ fn linux_proc_mem_scan_proves_zero_residual_sentinel_bytes_after_close_and_drop(
     assert_eq!(count_sentinel_in_process_memory(&dek_sentinel), 0);
     assert_eq!(count_sentinel_in_process_memory(&pt_sentinel), 0);
 }
+
+#[test]
+fn wkek_key_chain_and_workspace_wrapped_dek_scrub_cleanly_under_purge_registry() {
+    use veil_crypto::{
+        EncryptedWorkspaceManifest, WorkspaceManifest, WorkspaceWrappedDek,
+        WrappedWorkspaceKeyLink, resolve_workspace_key_version,
+    };
+
+    let policy = MemoryLockPolicy::BestEffort;
+    let ws_id = WorkspaceId::random();
+    let now = Utc::now();
+
+    let wk1 = veil_crypto::generate_symmetric_key(policy).unwrap();
+    let wk2 = veil_crypto::generate_symmetric_key(policy).unwrap();
+    let wk3 = veil_crypto::generate_symmetric_key(policy).unwrap();
+    let dek = veil_crypto::generate_symmetric_key(policy).unwrap();
+
+    let wrapped_dek = WorkspaceWrappedDek::wrap(
+        &dek,
+        &wk1,
+        ws_id.as_str(),
+        "res_wkek_chain_doc",
+        CipherSuite::Aes256Gcm,
+        CipherSuite::ChaCha20Poly1305,
+        1,
+        1,
+    )
+    .unwrap();
+    let link_2_1 =
+        WrappedWorkspaceKeyLink::wrap(&wk1, &wk2, ws_id.as_str(), 1, 2, CipherSuite::Aes256Gcm)
+            .unwrap();
+    let link_3_2 = WrappedWorkspaceKeyLink::wrap(
+        &wk2,
+        &wk3,
+        ws_id.as_str(),
+        2,
+        3,
+        CipherSuite::ChaCha20Poly1305,
+    )
+    .unwrap();
+
+    let mut manifest = WorkspaceManifest::new(ws_id.clone(), "Chain Vault", 3, now, now).unwrap();
+    manifest.record_wkek_link(link_2_1).unwrap();
+    manifest.record_wkek_link(link_3_2).unwrap();
+
+    let wk3_payload = PayloadKey::from_secret_buffer(wk3.try_clone().unwrap()).unwrap();
+    let sealed_manifest = EncryptedWorkspaceManifest::seal(
+        &ws_id,
+        &manifest,
+        CipherSuite::Aes256Gcm,
+        &wk3_payload,
+        b"ws-chain-aad",
+    )
+    .unwrap();
+    drop(wk1);
+    drop(wk2);
+
+    let opened_manifest = sealed_manifest
+        .open(&ws_id, &wk3_payload, b"ws-chain-aad")
+        .unwrap();
+    let resolved_wk1 = resolve_workspace_key_version(
+        &wk3,
+        3,
+        1,
+        ws_id.as_str(),
+        &opened_manifest.key_chain,
+        policy,
+    )
+    .unwrap();
+    let recovered_dek = wrapped_dek
+        .unwrap_expected(
+            &resolved_wk1,
+            ws_id.as_str(),
+            "res_wkek_chain_doc",
+            1,
+            1,
+            policy,
+        )
+        .unwrap();
+    assert_eq!(recovered_dek, dek);
+
+    let registry = PurgeRegistry::new();
+    let h_wk3 = registry.register_secret(wk3);
+    let h_wk1 = registry.register_secret(resolved_wk1);
+    let h_dek = registry.register_secret(recovered_dek);
+    let h_manifest = registry.register_secret(opened_manifest);
+    let report = registry.on_file_close();
+    assert_eq!(report.purged_targets, 4);
+    assert!(h_wk3.is_purged());
+    assert!(h_wk1.is_purged());
+    assert!(h_dek.is_purged());
+    assert!(h_manifest.is_purged());
+}
