@@ -824,6 +824,8 @@ const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_policy_and_key
 const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_ephemeral_exchange_sessions.sql");
 const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_device_hardware_isolation.sql");
 const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_workspace_wrapped_file_keys.sql");
+const MIGRATION_0006_SQL: &str =
+    include_str!("../migrations/0006_workspace_wrapped_deks_non_manifest_check.sql");
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
@@ -831,6 +833,11 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (3, "0003_ephemeral_exchange_sessions", MIGRATION_0003_SQL),
     (4, "0004_device_hardware_isolation", MIGRATION_0004_SQL),
     (5, "0005_workspace_wrapped_file_keys", MIGRATION_0005_SQL),
+    (
+        6,
+        "0006_workspace_wrapped_deks_non_manifest_check",
+        MIGRATION_0006_SQL,
+    ),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -2098,6 +2105,19 @@ impl PolicyStore for InMemoryPolicyStore {
         now: DateTime<Utc>,
     ) -> Result<bool, ServerError> {
         let mut guard = self.state.write().await;
+        if resource_id.is_none() {
+            let mut revoked_any = false;
+            for binding in guard.roles.values_mut() {
+                if binding.workspace_id == *workspace_id
+                    && binding.user_id == *user_id
+                    && binding.revoked_at.is_none()
+                {
+                    binding.revoked_at = Some(now);
+                    revoked_any = true;
+                }
+            }
+            return Ok(revoked_any);
+        }
         let key = (
             workspace_id.as_str().to_owned(),
             role_scope_sentinel(resource_id),
@@ -2414,13 +2434,19 @@ fn validate_envelope_for_state(
             message: "cannot store wrapped key envelope for a revoked device".to_owned(),
         });
     }
-    let duplicate_slot = state.envelopes.values().any(|existing| {
+    if let Some(existing) = state.envelopes.values().find(|existing| {
         existing.workspace_id == envelope.workspace_id
             && existing.resource_id == envelope.resource_id
             && existing.recipient_device_id == envelope.recipient_device_id
             && existing.key_version == envelope.key_version
-    });
-    if duplicate_slot {
+    }) {
+        if existing.status == WrappedEnvelopeStatus::Revoked {
+            return Err(ServerError::Conflict {
+                code: "ENVELOPE_REVOKED_AT_VERSION",
+                message: "an envelope for this resource, device, and key_version was previously revoked; rotate the resource or workspace key version before re-granting access"
+                    .to_owned(),
+            });
+        }
         return Err(ServerError::Conflict {
             code: "ENVELOPE_VERSION_CONFLICT",
             message: "an envelope already exists for this resource, device, and key_version"
@@ -2672,13 +2698,13 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             &envelope.resource_id,
             current_version,
         )?;
-        validate_envelope_for_state(&guard, &envelope, current_version)?;
         if guard.envelopes.contains_key(&envelope.envelope_id) {
             return Err(ServerError::Conflict {
                 code: "ENVELOPE_ALREADY_EXISTS",
                 message: "envelope_id already exists".to_owned(),
             });
         }
+        validate_envelope_for_state(&guard, &envelope, current_version)?;
         guard
             .envelopes
             .insert(envelope.envelope_id, envelope.clone());
@@ -2743,6 +2769,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
 
         // Validate every incoming envelope before mutating state (all-or-nothing atomicity).
         let mut seen_devices = std::collections::HashSet::new();
+        let mut seen_ids = std::collections::HashSet::new();
         for env in &new_envelopes {
             if env.workspace_id != *workspace_id
                 || env.resource_id != *resource_id
@@ -2759,6 +2786,12 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 return Err(ServerError::Conflict {
                     code: "ENVELOPE_VERSION_CONFLICT",
                     message: "duplicate recipient_device_id in key rotation batch".to_owned(),
+                });
+            }
+            if !seen_ids.insert(env.envelope_id) || guard.envelopes.contains_key(&env.envelope_id) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
                 });
             }
             validate_envelope_for_state(&guard, env, new_key_version)?;
@@ -3907,19 +3940,33 @@ impl PolicyStore for PostgresPolicyStore {
         user_id: &UserId,
         now: DateTime<Utc>,
     ) -> Result<bool, ServerError> {
-        let resource_sentinel = role_scope_sentinel(resource_id);
-        let affected = sqlx::query(
-            "UPDATE workspace_roles SET revoked_at = $4 \
-             WHERE workspace_id = $1 AND resource_id = $2 AND user_id = $3 AND revoked_at IS NULL",
-        )
-        .bind(workspace_id.as_str())
-        .bind(&resource_sentinel)
-        .bind(user_id.as_str())
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| map_sqlx_err("revoke_role_assignment", &e))?
-        .rows_affected();
+        let affected = if resource_id.is_none() {
+            sqlx::query(
+                "UPDATE workspace_roles SET revoked_at = $3 \
+                 WHERE workspace_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(workspace_id.as_str())
+            .bind(user_id.as_str())
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_err("revoke_role_assignment", &e))?
+            .rows_affected()
+        } else {
+            let resource_sentinel = role_scope_sentinel(resource_id);
+            sqlx::query(
+                "UPDATE workspace_roles SET revoked_at = $4 \
+                 WHERE workspace_id = $1 AND resource_id = $2 AND user_id = $3 AND revoked_at IS NULL",
+            )
+            .bind(workspace_id.as_str())
+            .bind(&resource_sentinel)
+            .bind(user_id.as_str())
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_err("revoke_role_assignment", &e))?
+            .rows_affected()
+        };
 
         Ok(affected > 0)
     }
@@ -4167,6 +4214,50 @@ async fn pg_insert_envelope_tx(
     envelope: &WrappedKeyEnvelopeRecord,
 ) -> Result<WrappedKeyEnvelopeRecord, ServerError> {
     let ver_i32 = u32_to_pg_i32(envelope.key_version, "key_version")?;
+
+    let existing_rows = sqlx::query(
+        "SELECT envelope_id, status FROM wrapped_key_envelopes \
+         WHERE envelope_id = $1 \
+            OR (workspace_id = $2 AND resource_id = $3 AND recipient_device_id = $4 AND key_version = $5)",
+    )
+    .bind(envelope.envelope_id)
+    .bind(envelope.workspace_id.as_str())
+    .bind(envelope.resource_id.as_str())
+    .bind(envelope.recipient_device_id.as_str())
+    .bind(ver_i32)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("check existing wrapped_key_envelope", &e))?;
+
+    for existing in &existing_rows {
+        let existing_id: Uuid = existing
+            .try_get("envelope_id")
+            .map_err(|e| map_sqlx_err("read existing envelope_id", &e))?;
+        if existing_id == envelope.envelope_id {
+            return Err(ServerError::Conflict {
+                code: "ENVELOPE_ALREADY_EXISTS",
+                message: "envelope_id already exists".to_owned(),
+            });
+        }
+    }
+    if let Some(existing) = existing_rows.first() {
+        let status_str: String = existing
+            .try_get("status")
+            .map_err(|e| map_sqlx_err("read existing envelope status", &e))?;
+        if WrappedEnvelopeStatus::from_db_str(&status_str)? == WrappedEnvelopeStatus::Revoked {
+            return Err(ServerError::Conflict {
+                code: "ENVELOPE_REVOKED_AT_VERSION",
+                message: "an envelope for this resource, device, and key_version was previously revoked; rotate the resource or workspace key version before re-granting access"
+                    .to_owned(),
+            });
+        }
+        return Err(ServerError::Conflict {
+            code: "ENVELOPE_VERSION_CONFLICT",
+            message: "an envelope already exists for this resource, device, and key_version"
+                .to_owned(),
+        });
+    }
+
     let row = sqlx::query(
         "INSERT INTO wrapped_key_envelopes \
          (envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
@@ -4197,10 +4288,17 @@ async fn pg_insert_envelope_tx(
     .await
     .map_err(|err| {
         if is_unique_violation(&err) {
-            ServerError::Conflict {
-                code: "ENVELOPE_VERSION_CONFLICT",
-                message: "an envelope already exists for this resource, device, and key_version"
-                    .to_owned(),
+            if unique_violation_constraint(&err) == Some("wrapped_key_envelopes_pkey") {
+                ServerError::Conflict {
+                    code: "ENVELOPE_ALREADY_EXISTS",
+                    message: "envelope_id already exists".to_owned(),
+                }
+            } else {
+                ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "an envelope already exists for this resource, device, and key_version"
+                        .to_owned(),
+                }
             }
         } else {
             map_sqlx_err("insert wrapped_key_envelope", &err)
@@ -4867,6 +4965,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
         let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
+        let mut seen_devices = std::collections::HashSet::new();
         for env in &new_envelopes {
             if env.workspace_id != *workspace_id
                 || env.resource_id != *resource_id
@@ -4877,6 +4976,12 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                     message:
                         "all rotated envelopes must match target workspace, resource, and key_version"
                             .to_owned(),
+                });
+            }
+            if !seen_devices.insert(env.recipient_device_id.as_str().to_owned()) {
+                return Err(ServerError::Conflict {
+                    code: "ENVELOPE_VERSION_CONFLICT",
+                    message: "duplicate recipient_device_id in key rotation batch".to_owned(),
                 });
             }
             validate_wrapped_envelope(env)?;
@@ -6042,7 +6147,7 @@ mod tests {
 
     #[test]
     fn migration_0004_adds_hardware_isolation_posture_with_zero_plaintext_columns() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 5);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 6);
         assert_eq!(EMBEDDED_MIGRATIONS[3].0, 4);
         assert_eq!(EMBEDDED_MIGRATIONS[3].1, "0004_device_hardware_isolation");
 
@@ -6147,5 +6252,31 @@ mod tests {
                 "migration 0005 must never contain column `{forbidden_col}`"
             );
         }
+    }
+
+    #[test]
+    fn migration_0006_forbids_manifest_resources_in_workspace_wrapped_deks() {
+        assert_eq!(EMBEDDED_MIGRATIONS[5].0, 6);
+        assert_eq!(
+            EMBEDDED_MIGRATIONS[5].1,
+            "0006_workspace_wrapped_deks_non_manifest_check"
+        );
+
+        let statements = split_sql_statements(MIGRATION_0006_SQL);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].starts_with("ALTER TABLE workspace_wrapped_deks"));
+        assert!(statements[1].starts_with("ALTER TABLE workspace_wrapped_deks"));
+
+        let sql_without_comments: String = MIGRATION_0006_SQL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+
+        assert!(sql_without_comments.contains("chk_workspace_wrapped_deks_non_manifest_resource"));
+        assert!(sql_without_comments.contains(
+            "check (resource_id not in ('res_workspace_manifest', '__workspace_manifest__'))"
+        ));
     }
 }

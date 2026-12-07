@@ -503,8 +503,65 @@ pub struct WorkspaceRotateAllOutput {
     pub skipped_already_current: usize,
     /// Count of `--restricted` / per-device documents skipped cleanly without altering ACLs.
     pub skipped_restricted: usize,
+    /// Count of documents skipped because policy denied editable access (`403` / `view_only`).
+    pub skipped_forbidden: usize,
     /// Latest workspace manifest revision after rotation.
     pub manifest_revision: u64,
+}
+
+fn revoked_envelope_readd_error(
+    core_ws_id: &WorkspaceId,
+    target_user_id: &UserId,
+    wk_version: u32,
+) -> CliError {
+    CliError::InvalidInput(format!(
+        "cannot re-wrap WKEK v{wk_version} for `{target_user_id}` because an envelope at this version was previously revoked; run `veil workspace rotate-wkek --workspace-id {core_ws_id}` before re-adding this member or device"
+    ))
+}
+
+fn is_per_document_forbidden_code(code: &str) -> bool {
+    matches!(
+        code,
+        "EXPLICIT_ABAC_DENY"
+            | "ABAC_POLICY_NOT_SATISFIED"
+            | "VIEW_ONLY_CONSTRAINT"
+            | "ROLE_INSUFFICIENT"
+    )
+}
+
+async fn verify_blob_version_unchanged_before_rotate(
+    backend: &veil_storage::NextcloudSyncBackend,
+    storage_ws_id: &veil_storage::WorkspaceId,
+    old_blob_id: &str,
+    expected_old_version: &veil_storage::VersionToken,
+    new_blob_addr: &BlobAddress,
+    new_blob_version: &veil_storage::VersionToken,
+) -> Result<(), CliError> {
+    let pre_rotate_blobs = match backend.list_blobs(storage_ws_id).await {
+        Ok(blobs) => blobs,
+        Err(err) => {
+            let _ = backend
+                .delete_blob(new_blob_addr, Some(new_blob_version))
+                .await;
+            return Err(CliError::Storage(err));
+        }
+    };
+    let pre_rotate_remote_version = pre_rotate_blobs
+        .iter()
+        .find(|m| m.id.as_str() == old_blob_id)
+        .map(|m| m.version.clone());
+    if pre_rotate_remote_version.as_ref() != Some(expected_old_version) {
+        let _ = backend
+            .delete_blob(new_blob_addr, Some(new_blob_version))
+            .await;
+        return Err(CliError::Storage(veil_storage::StorageError::Conflict {
+            workspace_id: storage_ws_id.as_str().to_owned(),
+            blob_id: old_blob_id.to_owned(),
+            expected: Some(expected_old_version.as_str().to_owned()),
+            actual: pre_rotate_remote_version.map(|v| v.as_str().to_owned()),
+        }));
+    }
+    Ok(())
 }
 
 /// Executes `veil workspace add-member --workspace-id <WS_ID> --user-id <USER_ID> [--role <ROLE>]`.
@@ -663,8 +720,23 @@ async fn add_member_inner(
         .await
     {
         Ok(resp) => resp.shared_envelopes,
-        Err(CliError::Server { status: 409, .. }) => {
-            // Idempotent fallback when a subset of target devices already holds WKEK at wk_version.
+        Err(CliError::Server {
+            status: 409,
+            ref code,
+            ..
+        }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
+            return Err(revoked_envelope_readd_error(
+                core_ws_id,
+                target_user_id,
+                wk_version,
+            ));
+        }
+        Err(CliError::Server {
+            status: 409,
+            ref code,
+            ..
+        }) if code == "ENVELOPE_VERSION_CONFLICT" => {
+            // Idempotent fallback when a subset of target devices already holds an active WKEK at wk_version.
             let mut total = 0u64;
             for env in &wrapped_envelopes {
                 match ctx
@@ -680,7 +752,22 @@ async fn add_member_inner(
                     .await
                 {
                     Ok(resp) => total = total.saturating_add(resp.shared_envelopes),
-                    Err(CliError::Server { status: 409, .. }) => {}
+                    Err(CliError::Server {
+                        status: 409,
+                        ref code,
+                        ..
+                    }) if code == "ENVELOPE_VERSION_CONFLICT" => {}
+                    Err(CliError::Server {
+                        status: 409,
+                        ref code,
+                        ..
+                    }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
+                        return Err(revoked_envelope_readd_error(
+                            core_ws_id,
+                            target_user_id,
+                            wk_version,
+                        ));
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -885,8 +972,23 @@ async fn add_device_inner(
                 shared_envelopes = shared_envelopes.saturating_add(resp.shared_envelopes);
                 wrapped_device_ids.push(rec_dev_id);
             }
-            Err(CliError::Server { status: 409, .. }) => {
+            Err(CliError::Server {
+                status: 409,
+                ref code,
+                ..
+            }) if code == "ENVELOPE_VERSION_CONFLICT" => {
                 already_wrapped_device_ids.push(rec_dev_id);
+            }
+            Err(CliError::Server {
+                status: 409,
+                ref code,
+                ..
+            }) if code == "ENVELOPE_REVOKED_AT_VERSION" => {
+                return Err(revoked_envelope_readd_error(
+                    core_ws_id,
+                    &target_user_id,
+                    wk_version,
+                ));
             }
             Err(err) => return Err(err),
         }
@@ -1175,10 +1277,8 @@ async fn rotate_wkek_inner(
                     }
                 }
             }
-            Err(CliError::Server {
-                status: 403 | 404, ..
-            }) => {
-                // Member revoked or suspended concurrently; do not wrap new WKEK for them.
+            Err(CliError::Server { status: 404, .. }) => {
+                // Member no longer in workspace; do not wrap new WKEK for them.
             }
             Err(err) => {
                 new_wkek_buf_handle.purge_now();
@@ -1215,15 +1315,28 @@ async fn rotate_wkek_inner(
     // Step 6: Write updated manifest blob under a fresh opaque blob ID (`IfNotExists`).
     let new_manifest_blob_name = OpaqueBlobName::random();
     let new_manifest_blob_id = BlobId::new(new_manifest_blob_name.as_str())?;
-    let new_manifest_addr = BlobAddress::new(storage_ws_id, new_manifest_blob_id);
+    let new_manifest_addr = BlobAddress::new(storage_ws_id.clone(), new_manifest_blob_id);
 
-    backend
+    let new_manifest_meta = backend
         .put_blob_atomic(
             &new_manifest_addr,
             BlobStream::from_bytes(new_manifest_wire),
             WriteCondition::IfNotExists,
         )
         .await?;
+
+    // Re-verify `old_manifest_addr`'s VersionToken right before calling `POST /v1/keys/rotate`
+    // so any concurrent manifest update landing mid-rotation fails closed instead of silently
+    // clobbering newly added/updated workspace entries.
+    verify_blob_version_unchanged_before_rotate(
+        &backend,
+        &storage_ws_id,
+        &retrieved.current_blob_id,
+        &old_manifest_meta.version,
+        &new_manifest_addr,
+        &new_manifest_meta.version,
+    )
+    .await?;
 
     // Step 7: Commit atomically via `POST /v1/keys/rotate` on `res_workspace_manifest`;
     // delete new uncommitted manifest blob on ANY server failure!
@@ -1244,7 +1357,9 @@ async fn rotate_wkek_inner(
     {
         Ok(resp) => resp,
         Err(err) => {
-            let _ = backend.delete_blob(&new_manifest_addr, None).await;
+            let _ = backend
+                .delete_blob(&new_manifest_addr, Some(&new_manifest_meta.version))
+                .await;
             return Err(err);
         }
     };
@@ -1431,6 +1546,7 @@ async fn rotate_all_inner(
     let mut rotated_documents = 0usize;
     let mut skipped_already_current = 0usize;
     let mut skipped_restricted = 0usize;
+    let mut skipped_forbidden = 0usize;
 
     for (vpath, raw_res_id) in candidates {
         let doc_res_id = ResourceId::new(&raw_res_id)?;
@@ -1446,12 +1562,29 @@ async fn rotate_all_inner(
         {
             Ok(r) => r,
             Err(CliError::Server { status: 404, .. }) => continue,
+            Err(CliError::Server {
+                status: 403,
+                ref code,
+                ..
+            }) if is_per_document_forbidden_code(code) => {
+                skipped_forbidden += 1;
+                continue;
+            }
+            Err(CliError::CapabilityDenied(_)) => {
+                skipped_forbidden += 1;
+                continue;
+            }
             Err(err) => {
                 mctx.purge_now();
                 keypair_handle.purge_now();
                 return Err(err);
             }
         };
+
+        if doc_retrieved.capability_claim.claims.access_mode != CapabilityAccessMode::Editable {
+            skipped_forbidden += 1;
+            continue;
+        }
 
         let Some(ref wwd) = doc_retrieved.workspace_wrapped_dek else {
             skipped_restricted += 1;
@@ -1565,13 +1698,26 @@ async fn rotate_all_inner(
             })?;
             new_dek_buf_handle.purge_now();
 
-            backend
+            let new_blob_meta = backend
                 .put_blob_atomic(
                     &new_blob_addr,
                     BlobStream::from_bytes(new_ciphertext),
                     WriteCondition::IfNotExists,
                 )
                 .await?;
+
+            // Re-verify `old_blob_addr`'s VersionToken right before `POST /v1/keys/rotate`
+            // so a concurrent same-DEK edit landing mid-rotation triggers rollback + Conflict
+            // instead of silent lost-update clobber.
+            verify_blob_version_unchanged_before_rotate(
+                &backend,
+                &storage_ws_id,
+                old_blob_name.as_str(),
+                &old_blob_meta.version,
+                &new_blob_addr,
+                &new_blob_meta.version,
+            )
+            .await?;
 
             if let Err(err) = ctx
                 .api
@@ -1588,7 +1734,9 @@ async fn rotate_all_inner(
                 )
                 .await
             {
-                let _ = backend.delete_blob(&new_blob_addr, None).await;
+                let _ = backend
+                    .delete_blob(&new_blob_addr, Some(&new_blob_meta.version))
+                    .await;
                 return Err(err);
             }
 
@@ -1623,6 +1771,13 @@ async fn rotate_all_inner(
                 rotated_documents += 1;
                 last_manifest_revision = rev;
             }
+            Err(CliError::Server {
+                status: 403,
+                ref code,
+                ..
+            }) if is_per_document_forbidden_code(code) => {
+                skipped_forbidden += 1;
+            }
             Err(err) => {
                 mctx.purge_now();
                 keypair_handle.purge_now();
@@ -1640,6 +1795,7 @@ async fn rotate_all_inner(
         rotated_documents,
         skipped_already_current,
         skipped_restricted,
+        skipped_forbidden,
         manifest_revision: last_manifest_revision,
     };
 
@@ -1649,6 +1805,7 @@ async fn rotate_all_inner(
         rotated_documents = output.rotated_documents,
         skipped_already_current = output.skipped_already_current,
         skipped_restricted = output.skipped_restricted,
+        skipped_forbidden = output.skipped_forbidden,
         "completed eager workspace rotate-all"
     );
 
@@ -1683,6 +1840,11 @@ async fn rotate_all_inner(
         )?;
         writeln!(
             ctx.stdout,
+            "  skipped_forbidden:       {}",
+            output.skipped_forbidden
+        )?;
+        writeln!(
+            ctx.stdout,
             "  manifest_revision:       {}",
             output.manifest_revision
         )?;
@@ -1690,4 +1852,85 @@ async fn rotate_all_inner(
     }
 
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veil_storage::{NextcloudSyncBackend, NextcloudSyncConfig, StorageError};
+
+    #[tokio::test]
+    async fn verify_blob_version_unchanged_before_rotate_rolls_back_on_concurrent_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_id = veil_storage::WorkspaceId::new("ws_cli_cas_unit").unwrap();
+        let backend = NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+            dir.path().to_path_buf(),
+        ))
+        .unwrap();
+        backend.mount_workspace(&ws_id).await.unwrap();
+
+        let old_addr = BlobAddress::new(ws_id.clone(), BlobId::new("blob_old_v1").unwrap());
+        let old_meta = backend
+            .put_blob_atomic(
+                &old_addr,
+                BlobStream::from_bytes(b"initial-ciphertext".to_vec()),
+                WriteCondition::IfNotExists,
+            )
+            .await
+            .unwrap();
+
+        let new_addr = BlobAddress::new(ws_id.clone(), BlobId::new("blob_new_v2").unwrap());
+        let new_meta = backend
+            .put_blob_atomic(
+                &new_addr,
+                BlobStream::from_bytes(b"uncommitted-rotated-ciphertext".to_vec()),
+                WriteCondition::IfNotExists,
+            )
+            .await
+            .unwrap();
+
+        // Happy path: unchanged old blob version passes cleanly and keeps new_addr intact.
+        verify_blob_version_unchanged_before_rotate(
+            &backend,
+            &ws_id,
+            "blob_old_v1",
+            &old_meta.version,
+            &new_addr,
+            &new_meta.version,
+        )
+        .await
+        .unwrap();
+
+        // Simulate a concurrent in-place write modifying `old_addr` before POST /v1/keys/rotate.
+        backend
+            .put_blob_atomic(
+                &old_addr,
+                BlobStream::from_bytes(b"concurrent-edit-ciphertext-longer".to_vec()),
+                WriteCondition::IfMatch(old_meta.version.clone()),
+            )
+            .await
+            .unwrap();
+
+        let err = verify_blob_version_unchanged_before_rotate(
+            &backend,
+            &ws_id,
+            "blob_old_v1",
+            &old_meta.version,
+            &new_addr,
+            &new_meta.version,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, CliError::Storage(StorageError::Conflict { .. })),
+            "expected StorageError::Conflict, got {err:?}"
+        );
+
+        // Uncommitted new blob MUST have been rolled back (deleted).
+        let remaining = backend.list_blobs(&ws_id).await.unwrap();
+        assert!(
+            !remaining.iter().any(|b| b.id.as_str() == "blob_new_v2"),
+            "uncommitted new blob must be deleted on VersionToken conflict"
+        );
+    }
 }

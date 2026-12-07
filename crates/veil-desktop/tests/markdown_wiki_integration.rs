@@ -1029,7 +1029,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
         .create_workspace(viewer_cfg.path(), &viewer_totp, "ReadOnly Wiki")
         .await;
     harness
-        .assign_role(&mut admin, &ws_id, &viewer_uid, "editor")
+        .assign_role(&mut admin, &ws_id, &viewer_uid, "owner")
         .await;
 
     let md_body = "# Confidential Policy\n\n- [ ] Read only task\n";

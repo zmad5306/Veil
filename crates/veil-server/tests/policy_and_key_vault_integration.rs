@@ -2286,4 +2286,340 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             ));
         }
     }
+
+    // [Item 4 & Item 5] Verify Postgres `pg_insert_envelope_tx` distinguishes:
+    // - `ENVELOPE_ALREADY_EXISTS` on duplicate `envelope_id` PK (including across rotate_resource_keys)
+    // - `ENVELOPE_VERSION_CONFLICT` on active slot collision
+    // - `ENVELOPE_REVOKED_AT_VERSION` on revoked slot collision
+    let pg_dup_res = ResourceId::new("res_pg_env_parity").unwrap();
+    let pg_res_rec = OpaqueResourceRecord {
+        workspace_id: ws_id.clone(),
+        resource_id: pg_dup_res.clone(),
+        current_blob_id: BlobId::new("blob_pg_dup_v1").unwrap(),
+        current_key_version: 1,
+        classification_tags: vec![],
+        created_by: user_id.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    let dev2_id = DeviceId::new(format!("dev_pg_parity_2_{suffix}")).unwrap();
+    vault
+        .register_device_key(DevicePublicKeyRecord {
+            device_id: dev2_id.clone(),
+            user_id: user_id.clone(),
+            public_key_x25519: pk,
+            algorithm: DevicePublicKeyAlgorithm::X25519,
+            trust_posture: DeviceTrustPosture::Trusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: Some("PG Parity Device 2".to_owned()),
+            status: DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    let env_v1_id = Uuid::new_v4();
+    let env_v1 = WrappedKeyEnvelopeRecord {
+        envelope_id: env_v1_id,
+        workspace_id: ws_id.clone(),
+        resource_id: pg_dup_res.clone(),
+        recipient_user_id: user_id.clone(),
+        recipient_device_id: device_id.clone(),
+        key_version: 1,
+        wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: pk,
+        nonce: [0x71; 12],
+        wrapped_key_ciphertext: vec![0x72; 32],
+        integrity_tag: [0x73; 16],
+        aad_context: b"pg-dup-v1".to_vec(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    vault
+        .create_resource_with_envelopes(pg_res_rec, vec![env_v1.clone()])
+        .await
+        .unwrap();
+
+    // Active slot collision -> ENVELOPE_VERSION_CONFLICT
+    let mut active_slot_dup = env_v1.clone();
+    active_slot_dup.envelope_id = Uuid::new_v4();
+    assert!(matches!(
+        vault.store_wrapped_envelope(active_slot_dup).await,
+        Err(ServerError::Conflict {
+            code: "ENVELOPE_VERSION_CONFLICT",
+            ..
+        })
+    ));
+
+    // PK collision on a DIFFERENT device slot -> ENVELOPE_ALREADY_EXISTS
+    let mut pk_dup = env_v1.clone();
+    pk_dup.recipient_device_id = dev2_id.clone();
+    assert!(matches!(
+        vault.store_wrapped_envelope(pk_dup).await,
+        Err(ServerError::Conflict {
+            code: "ENVELOPE_ALREADY_EXISTS",
+            ..
+        })
+    ));
+
+    // Revoke v1 envelope on dev1 -> re-inserting at v1 returns ENVELOPE_REVOKED_AT_VERSION
+    vault
+        .revoke_resource_envelopes(&ws_id, &pg_dup_res, None, Some(&device_id), Some(1), now)
+        .await
+        .unwrap();
+    let mut revoked_slot_dup = env_v1.clone();
+    revoked_slot_dup.envelope_id = Uuid::new_v4();
+    assert!(matches!(
+        vault.store_wrapped_envelope(revoked_slot_dup).await,
+        Err(ServerError::Conflict {
+            code: "ENVELOPE_REVOKED_AT_VERSION",
+            ..
+        })
+    ));
+
+    // rotate_resource_keys with colliding envelope_id -> ENVELOPE_ALREADY_EXISTS
+    let mut rot_pk_dup = env_v1.clone();
+    rot_pk_dup.key_version = 2;
+    assert!(matches!(
+        vault
+            .rotate_resource_keys(
+                &ws_id,
+                &pg_dup_res,
+                BlobId::new("blob_pg_dup_v2").unwrap(),
+                2,
+                Some(1),
+                vec![rot_pk_dup],
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "ENVELOPE_ALREADY_EXISTS",
+            ..
+        })
+    ));
+
+    // [Item 3] PostgresPolicyStore::revoke_role_assignment(resource_id = None) cascade-revokes resource roles!
+    let policy = veil_server::PostgresPolicyStore::new(pool.clone());
+    let cascade_ws = WorkspaceId::new(format!("ws_pg_cascade_revoke_{suffix}")).unwrap();
+    policy
+        .upsert_role_assignment(veil_server::WorkspaceRoleAssignment {
+            workspace_id: cascade_ws.clone(),
+            resource_id: None,
+            user_id: user_id.clone(),
+            role: WorkspaceRole::Editor,
+            granted_by: user_id.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    policy
+        .upsert_role_assignment(veil_server::WorkspaceRoleAssignment {
+            workspace_id: cascade_ws.clone(),
+            resource_id: Some(ResourceId::new("res_pg_child").unwrap()),
+            user_id: user_id.clone(),
+            role: WorkspaceRole::Owner,
+            granted_by: user_id.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        policy
+            .revoke_role_assignment(&cascade_ws, None, &user_id, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        policy
+            .list_user_role_assignments(&cascade_ws, &user_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "Postgres workspace-level role revocation MUST cascade-revoke all resource-scoped roles"
+    );
+
+    // [Item 8] Migration 0006 DB CHECK constraint rejects manifest resource_id in workspace_wrapped_deks!
+    let manifest_check_err = sqlx::query(
+        "INSERT INTO workspace_wrapped_deks \
+         (wrapped_dek_id, workspace_id, resource_id, key_version, wk_version, \
+          wrap_algorithm, payload_cipher_suite, nonce, wrapped_dek_ciphertext, \
+          integrity_tag, aad_context, status, created_at, revoked_at) \
+         VALUES ($1, $2, $3, 1, 1, 'aes-256-gcm', 'aes-256-gcm', $4, $5, $6, $7, 'active', $8, NULL)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(ws_id.as_str())
+    .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+    .bind([0x11u8; 12].as_slice())
+    .bind(vec![0x22u8; 32])
+    .bind([0x33u8; 16].as_slice())
+    .bind(b"manifest-check".as_slice())
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert!(
+        manifest_check_err
+            .to_string()
+            .contains("chk_workspace_wrapped_deks_non_manifest_resource"),
+        "expected migration 0006 CHECK violation, got: {manifest_check_err}"
+    );
+}
+
+#[tokio::test]
+async fn in_memory_key_vault_envelope_id_uniqueness_revoked_slot_and_role_cascade() {
+    let srv = PolicyVaultTestServer::spawn().await;
+    let now = Utc::now();
+    let ws = WorkspaceId::new("ws_mem_parity_fix").unwrap();
+    let res = ResourceId::new("res_mem_parity_fix").unwrap();
+    let uid = UserId::new("usr_mem_parity_fix").unwrap();
+    let dev1 = DeviceId::new("dev_mem_parity_1").unwrap();
+    let dev2 = DeviceId::new("dev_mem_parity_2").unwrap();
+
+    for dev in [&dev1, &dev2] {
+        srv.key_vault
+            .register_device_key(veil_server::DevicePublicKeyRecord {
+                device_id: dev.clone(),
+                user_id: uid.clone(),
+                public_key_x25519: [0x21; 32],
+                algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
+                trust_posture: DeviceTrustPosture::Trusted,
+                hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                label: None,
+                status: DeviceKeyStatus::Active,
+                enrolled_at: now,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let env1 = make_envelope(&ws, &res, &uid, &dev1, 1, 0x41, now);
+    let env1_id = env1.envelope_id;
+    srv.key_vault
+        .create_resource_with_envelopes(
+            OpaqueResourceRecord {
+                workspace_id: ws.clone(),
+                resource_id: res.clone(),
+                current_blob_id: BlobId::new("blob_v1").unwrap(),
+                current_key_version: 1,
+                classification_tags: vec![],
+                created_by: uid.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            vec![env1.clone()],
+        )
+        .await
+        .unwrap();
+
+    // 1. rotate_resource_keys with duplicate envelope_id INSIDE batch -> ENVELOPE_ALREADY_EXISTS.
+    let shared_id = Uuid::new_v4();
+    let mut r1 = make_envelope(&ws, &res, &uid, &dev1, 2, 0x42, now);
+    let mut r2 = make_envelope(&ws, &res, &uid, &dev2, 2, 0x43, now);
+    r1.envelope_id = shared_id;
+    r2.envelope_id = shared_id;
+    assert!(matches!(
+        srv.key_vault
+            .rotate_resource_keys(
+                &ws,
+                &res,
+                BlobId::new("blob_v2_bad").unwrap(),
+                2,
+                Some(1),
+                vec![r1, r2],
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "ENVELOPE_ALREADY_EXISTS",
+            ..
+        })
+    ));
+
+    // 2. rotate_resource_keys colliding with EXISTING env1_id -> ENVELOPE_ALREADY_EXISTS and env1 untouched.
+    let mut colliding = make_envelope(&ws, &res, &uid, &dev1, 2, 0x44, now);
+    colliding.envelope_id = env1_id;
+    assert!(matches!(
+        srv.key_vault
+            .rotate_resource_keys(
+                &ws,
+                &res,
+                BlobId::new("blob_v2_collide").unwrap(),
+                2,
+                Some(1),
+                vec![colliding],
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "ENVELOPE_ALREADY_EXISTS",
+            ..
+        })
+    ));
+    let still_v1 = srv
+        .key_vault
+        .find_opaque_resource(&ws, &res)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_v1.current_key_version, 1);
+
+    // 3. Revoking env1 and re-inserting at v1 returns ENVELOPE_REVOKED_AT_VERSION (not ENVELOPE_VERSION_CONFLICT).
+    srv.key_vault
+        .revoke_resource_envelopes(&ws, &res, None, Some(&dev1), Some(1), now)
+        .await
+        .unwrap();
+    assert!(matches!(
+        srv.key_vault
+            .store_wrapped_envelope(make_envelope(&ws, &res, &uid, &dev1, 1, 0x45, now))
+            .await,
+        Err(ServerError::Conflict {
+            code: "ENVELOPE_REVOKED_AT_VERSION",
+            ..
+        })
+    ));
+
+    // 4. InMemoryPolicyStore workspace-level role revocation cascade-revokes resource-scoped roles.
+    srv.policy_store
+        .upsert_role_assignment(veil_server::WorkspaceRoleAssignment {
+            workspace_id: ws.clone(),
+            resource_id: None,
+            user_id: uid.clone(),
+            role: WorkspaceRole::Editor,
+            granted_by: uid.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    srv.policy_store
+        .upsert_role_assignment(veil_server::WorkspaceRoleAssignment {
+            workspace_id: ws.clone(),
+            resource_id: Some(res.clone()),
+            user_id: uid.clone(),
+            role: WorkspaceRole::Owner,
+            granted_by: uid.clone(),
+            granted_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        srv.policy_store
+            .revoke_role_assignment(&ws, None, &uid, now)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        srv.policy_store
+            .list_user_role_assignments(&ws, &uid)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
 }

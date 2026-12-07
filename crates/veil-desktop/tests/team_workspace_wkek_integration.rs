@@ -1070,3 +1070,346 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
     assert!(after_access_expiry.session_id.is_none());
     assert_eq!(after_access_expiry.open_document_sessions.len(), 0);
 }
+
+#[tokio::test]
+async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_restricted_wiki_leaf()
+ {
+    let h = M5DesktopHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let owner_b = h
+        .provision_user(
+            "owner_b_nd",
+            "owner_b_nd@veil.test",
+            "OwnerBNdPass!2026",
+            "dev_nd_owner_b",
+            "OwnerBNdKey!2026",
+        )
+        .await;
+    let editor_c = h
+        .provision_user(
+            "editor_c_nd",
+            "editor_c_nd@veil.test",
+            "EditorCNdPass!2026",
+            "dev_nd_editor_c",
+            "EditorCNdKey!2026",
+        )
+        .await;
+    let editor_a = h
+        .provision_user(
+            "editor_a_nd",
+            "editor_a_nd@veil.test",
+            "EditorANdPass!2026",
+            "dev_nd_editor_a",
+            "EditorANdKey!2026",
+        )
+        .await;
+
+    // Owner B creates & mounts workspace.
+    h.advance_totp_window();
+    let mut create_ws_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner_b.totp_secret)]);
+    let ws_id = h
+        .run_cli(
+            &owner_b.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Restricted Non-Downgrade WS",
+                "--totp-stdin",
+            ],
+            &mut create_ws_in,
+        )
+        .await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.assign_role(&mut admin, &ws_id, &owner_b.user_id, "owner")
+        .await;
+
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner_b.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &owner_b.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await;
+
+    // Onboard Editor C and Editor A as workspace editors (both hold WKEK).
+    for member in [&editor_c, &editor_a] {
+        h.advance_totp_window();
+        let mut add_in = ScriptedSecretInput::from_stdin_lines([
+            owner_b.passphrase.clone(),
+            h.generate_totp_code(&owner_b.totp_secret),
+        ]);
+        let _ = h
+            .run_cli(
+                &owner_b.config_dir,
+                &[
+                    "workspace",
+                    "add-member",
+                    "--workspace-id",
+                    &ws_id,
+                    "--user-id",
+                    &member.user_id,
+                    "--role",
+                    "editor",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut add_in,
+            )
+            .await;
+    }
+
+    // Owner B uploads a `--restricted` document and shares it ONLY with Editor C (NOT Editor A).
+    let (restr_res_id, _) = h
+        .upload_doc(
+            &owner_b,
+            &ws_id,
+            "exec_secret.txt",
+            "/Exec/Secret.txt",
+            b"Restricted secret v1",
+            true,
+        )
+        .await;
+
+    h.advance_totp_window();
+    let mut share_in = ScriptedSecretInput::from_stdin_lines([
+        owner_b.passphrase.clone(),
+        h.generate_totp_code(&owner_b.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &owner_b.config_dir,
+            &[
+                "share",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &restr_res_id,
+                "--recipient-user",
+                &editor_c.user_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut share_in,
+        )
+        .await;
+
+    // Rotate workspace WKEK v1 -> v2 so `current_wk_version` advances past the doc's creation.
+    h.advance_totp_window();
+    let mut rot_ws_in = ScriptedSecretInput::from_stdin_lines([
+        owner_b.passphrase.clone(),
+        h.generate_totp_code(&owner_b.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &owner_b.config_dir,
+            &[
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_ws_in,
+        )
+        .await;
+
+    // Owner B opens, edits, and saves the `--restricted` doc on Desktop (both standard save AND rotate_key: true).
+    let state_b = h.desktop_state(&owner_b.config_dir);
+    let sid_b = h.login_desktop(&state_b, &owner_b).await;
+    let editor_b = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook_b = editor_b.attach_to_desktop_state(&state_b);
+    let io_b = Arc::new(EditorIoService::new());
+    let _io_hook_b = io_b.attach_to_desktop_state(&state_b);
+
+    let opened_b = io_b
+        .open_editable_document(
+            &state_b,
+            &editor_b,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: restr_res_id.clone(),
+                device_id: Some(owner_b.device_id.clone()),
+                passphrase: SecretText::new(owner_b.passphrase.clone()),
+                expected_session_id: Some(sid_b),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        opened_b.document.wk_version.is_none(),
+        "restricted doc must open in DeviceKeyWrapped mode (wk_version = None)"
+    );
+
+    let doc_b_id = opened_b.document.document_session_id;
+    let _ = editor_b
+        .apply_edit(
+            &state_b,
+            EditorApplyEditRequest {
+                document_session_id: doc_b_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Restricted secret v2 (saved post-WKEK-rotation)".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    // Standard save (`rotate_key: false`): MUST NOT downgrade or lazily switch to `workspace_wrapped_dek`!
+    h.refresh_step_up(&state_b, &owner_b).await;
+    let saved_std = io_b
+        .save_document(
+            &state_b,
+            &editor_b,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_b_id,
+                passphrase: SecretText::new(owner_b.passphrase.clone()),
+                device_id: Some(owner_b.device_id.clone()),
+                expected_session_id: Some(sid_b),
+                rotate_key: false,
+                additional_recipient_users: vec![],
+                cipher_suite: None,
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!saved_std.rotated);
+    assert_eq!(saved_std.key_version, 1);
+
+    // Explicit key-rotation save (`rotate_key: true`): MUST preserve `DeviceKeyWrapped` (never `workspace_wrapped_dek`)!
+    let _ = editor_b
+        .apply_edit(
+            &state_b,
+            EditorApplyEditRequest {
+                document_session_id: doc_b_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "Restricted secret v3 (rotated in DeviceKeyWrapped mode)".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    h.refresh_step_up(&state_b, &owner_b).await;
+    let saved_rot = io_b
+        .save_document(
+            &state_b,
+            &editor_b,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_b_id,
+                passphrase: SecretText::new(owner_b.passphrase.clone()),
+                device_id: Some(owner_b.device_id.clone()),
+                expected_session_id: Some(sid_b),
+                rotate_key: true,
+                additional_recipient_users: vec![],
+                cipher_suite: None,
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(saved_rot.rotated);
+    assert_eq!(saved_rot.key_version, 2);
+
+    // Verify Editor C (authorized restricted collaborator) opens v2 in DeviceKeyWrapped mode (`wk_version == None`)!
+    let state_c = h.desktop_state(&editor_c.config_dir);
+    let sid_c = h.login_desktop(&state_c, &editor_c).await;
+    let c_open = state_c
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: restr_res_id.clone(),
+            device_id: Some(editor_c.device_id.clone()),
+            passphrase: SecretText::new(editor_c.passphrase.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(c_open.key_version, 2);
+    assert!(
+        c_open.wk_version.is_none(),
+        "rotated restricted doc MUST stay DeviceKeyWrapped (wk_version = None)"
+    );
+    assert_eq!(
+        c_open.key_wrapping_mode.as_deref(),
+        Some("restricted_device_envelopes")
+    );
+    let _ = state_c.close_document_session(c_open.document_session_id);
+
+    // Verify Editor A (holds WKEK v2!) STILL CANNOT open the rotated restricted document!
+    let state_a = h.desktop_state(&editor_a.config_dir);
+    let _sid_a = h.login_desktop(&state_a, &editor_a).await;
+    let a_err = state_a
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: restr_res_id.clone(),
+            device_id: Some(editor_a.device_id.clone()),
+            passphrase: SecretText::new(editor_a.passphrase.clone()),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(a_err, DesktopError::CapabilityDenied(_)),
+        "WKEK-holding Editor A must NOT decrypt rotated restricted doc, got: {a_err:?}"
+    );
+
+    // [Item 8] Restricted Wiki leaf promotion guard:
+    // Owner B creates a `--restricted` Wiki leaf page shared with Editor C.
+    // Non-Admin Editor C attempting `+ New Subpage` promoting that restricted leaf MUST fail closed
+    // with `DesktopError::CapabilityDenied` instead of locking out Owner B!
+    h.refresh_step_up(&state_b, &owner_b).await;
+    let restr_wiki = wiki_create_page_inner(
+        &state_b,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/ExecWiki/BoardPlan.md".to_owned(),
+            initial_content: SecretText::new("# Restricted Board Plan\n".to_owned()),
+            passphrase: SecretText::new(owner_b.passphrase.clone()),
+            device_id: Some(owner_b.device_id.clone()),
+            expected_session_id: Some(sid_b),
+            cipher_suite: None,
+            restricted: true,
+            additional_recipient_users: vec![editor_c.user_id.clone()],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        restr_wiki.key_wrapping_mode.as_deref(),
+        Some("restricted_device_envelopes")
+    );
+
+    h.refresh_step_up(&state_c, &editor_c).await;
+    let promote_err = wiki_create_subpage_inner(
+        &state_c,
+        CreateWikiSubpageRequest {
+            workspace_id: ws_id.clone(),
+            parent_virtual_path: restr_wiki.virtual_path.clone(),
+            subpage_title: "SubNote".to_owned(),
+            initial_content: SecretText::new("# SubNote\n".to_owned()),
+            passphrase: SecretText::new(editor_c.passphrase.clone()),
+            device_id: Some(editor_c.device_id.clone()),
+            expected_session_id: Some(sid_c),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: vec![],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(promote_err, DesktopError::CapabilityDenied(ref msg) if msg.contains("server-authoritative recipient metadata")),
+        "non-Admin Editor promoting restricted Wiki leaf MUST fail closed, got: {promote_err:?}"
+    );
+}

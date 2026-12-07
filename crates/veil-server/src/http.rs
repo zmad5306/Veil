@@ -3061,6 +3061,9 @@ async fn execute_envelope_retrieval(
         .map(WrappedKeyEnvelopeResponse::from)
         .collect();
 
+    let has_workspace_role =
+        user_has_active_workspace_role(state, &params.workspace_id, &claims.user_id).await?;
+
     let workspace_wrapped_dek_record =
         if is_workspace_manifest_resource_id(params.resource_id.as_str()) {
             None
@@ -3074,10 +3077,28 @@ async fn execute_envelope_retrieval(
                 )
                 .await?
         };
-    let current_wk_version = state
-        .key_vault
-        .find_workspace_current_wk_version(&params.workspace_id)
-        .await?;
+    if workspace_wrapped_dek_record.is_some() && !has_workspace_role {
+        return Err(audit_policy_denial(
+            state,
+            claims,
+            Some(&device),
+            &scope,
+            action,
+            "WORKSPACE_MEMBERSHIP_REQUIRED",
+            &matched_rule_ids,
+            client_ip,
+            now,
+        )
+        .await?);
+    }
+    let current_wk_version = if has_workspace_role {
+        state
+            .key_vault
+            .find_workspace_current_wk_version(&params.workspace_id)
+            .await?
+    } else {
+        None
+    };
 
     let key_mode = if workspace_wrapped_dek_record.is_some() {
         "workspace_wrapped_dek"
@@ -3485,6 +3506,20 @@ async fn parse_and_verify_envelope_batch(
     Ok(envelopes)
 }
 
+async fn user_has_active_workspace_role(
+    state: &AppState,
+    workspace_id: &WorkspaceId,
+    user_id: &UserId,
+) -> Result<bool, ServerError> {
+    let roles = state
+        .policy_store
+        .list_user_role_assignments(workspace_id, user_id)
+        .await?;
+    Ok(roles
+        .iter()
+        .any(|r| r.resource_id.is_none() && r.revoked_at.is_none()))
+}
+
 async fn verify_manifest_recipients_are_workspace_members(
     state: &AppState,
     workspace_id: &WorkspaceId,
@@ -3545,11 +3580,29 @@ async fn create_resource_envelopes_handler(
                 .to_owned(),
         });
     }
+    if is_manifest && payload.key_version != 1 {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_KEY_VERSION",
+            message: "initial workspace manifest key_version must be 1".to_owned(),
+        });
+    }
 
     let now = state.clock.now();
-    let scope = PolicyScope::Resource {
-        workspace_id: workspace_id.clone(),
-        resource_id: resource_id.clone(),
+    let (policy_action, scope) = if is_manifest {
+        (
+            PolicyAction::WorkspaceManage,
+            PolicyScope::Workspace {
+                workspace_id: workspace_id.clone(),
+            },
+        )
+    } else {
+        (
+            PolicyAction::KeyWrapCreate,
+            PolicyScope::Resource {
+                workspace_id: workspace_id.clone(),
+                resource_id: resource_id.clone(),
+            },
+        )
     };
     let caller_device = resolve_required_caller_device(
         &state,
@@ -3568,12 +3621,28 @@ async fn create_resource_envelopes_handler(
         &step_up,
         client_ip,
         Some(&caller_device),
-        PolicyAction::KeyWrapCreate,
+        policy_action,
         &scope,
         payload.classification_tags.clone(),
         now,
     )
     .await?;
+    if has_workspace_wrapped_dek
+        && !user_has_active_workspace_role(&state, &workspace_id, &claims.user_id).await?
+    {
+        return Err(audit_policy_denial(
+            &state,
+            &claims,
+            Some(&caller_device),
+            &scope,
+            policy_action,
+            "WORKSPACE_MEMBERSHIP_REQUIRED",
+            &matched_rule_ids,
+            client_ip,
+            now,
+        )
+        .await?);
+    }
 
     let resource = OpaqueResourceRecord {
         workspace_id: workspace_id.clone(),
@@ -3827,6 +3896,9 @@ async fn rotate_keys_handler(
     let resource_id = ResourceId::new(payload.resource_id)?;
     let new_blob_id = parse_blob_id(payload.new_blob_id, "new_blob_id")?;
     ensure_nonzero_key_version(payload.new_key_version, "new_key_version")?;
+    if let Some(expected_current) = payload.expected_current_key_version {
+        ensure_nonzero_key_version(expected_current, "expected_current_key_version")?;
+    }
 
     let has_envelopes = !payload.envelopes.is_empty();
     let has_workspace_wrapped_dek = payload.workspace_wrapped_dek.is_some();
@@ -3930,6 +4002,23 @@ async fn rotate_keys_handler(
             }
         }
     };
+
+    if has_workspace_wrapped_dek
+        && !user_has_active_workspace_role(&state, &workspace_id, &claims.user_id).await?
+    {
+        return Err(audit_policy_denial(
+            &state,
+            &claims,
+            Some(&caller_device),
+            &scope,
+            PolicyAction::KeyRotate,
+            "WORKSPACE_MEMBERSHIP_REQUIRED",
+            &matched_rule_ids,
+            client_ip,
+            now,
+        )
+        .await?);
+    }
 
     let (result, key_mode) = if let Some(raw_wrapped_dek) = payload.workspace_wrapped_dek {
         let parsed_dek =
