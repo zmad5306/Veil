@@ -454,11 +454,60 @@ fn build_hardened_child_command(spec: &SandboxSpawnSpec, policy: &SandboxPolicy)
         )
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    seed_windows_os_baseline_env(&mut cmd, &spec.env_allowlist);
     if let Some(dir) = &spec.working_dir {
         cmd.current_dir(dir);
     }
     configure_os_child_hardening(&mut cmd, policy);
     cmd
+}
+
+/// Computes the minimal non-secret Windows OS baseline variables (`SystemRoot`,
+/// `WINDIR`, `SystemDrive`) missing from `allowlist` (matched case-insensitively).
+#[cfg(any(windows, test))]
+fn windows_os_baseline_env_entries(
+    raw_win_dir: Option<&str>,
+    allowlist: &[(String, String)],
+) -> Vec<(&'static str, String)> {
+    let trimmed = raw_win_dir
+        .map(|v| v.trim().trim_end_matches(['\\', '/']))
+        .filter(|v| !v.is_empty());
+    let win_dir = trimmed.unwrap_or(r"C:\Windows");
+    let drive_bytes = win_dir.as_bytes();
+    let system_drive =
+        if drive_bytes.len() >= 2 && drive_bytes[0].is_ascii_alphabetic() && drive_bytes[1] == b':'
+        {
+            &win_dir[..2]
+        } else {
+            "C:"
+        };
+
+    let mut out = Vec::with_capacity(3);
+    for (key, value) in [
+        ("SystemRoot", win_dir),
+        ("WINDIR", win_dir),
+        ("SystemDrive", system_drive),
+    ] {
+        let already_present = allowlist
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(key));
+        if !already_present {
+            out.push((key, value.to_owned()));
+        }
+    }
+    out
+}
+
+/// Seeds only the minimal non-secret Windows OS baseline variables (`SystemRoot`,
+/// `WINDIR`, `SystemDrive`) required by Win32 DLL loaders, DirectWrite, and
+/// `LibreOfficeKit` after `env_clear()`, preserving any caller-supplied overrides.
+#[cfg(windows)]
+fn seed_windows_os_baseline_env(cmd: &mut Command, allowlist: &[(String, String)]) {
+    let raw_win_dir = std::env::var("SystemRoot").ok();
+    for (key, value) in windows_os_baseline_env_entries(raw_win_dir.as_deref(), allowlist) {
+        cmd.env(key, value);
+    }
 }
 
 #[derive(Debug)]
@@ -1447,5 +1496,39 @@ mod tests {
             "orphaned grandchild pid {gc_pid} must be terminated before leader reap"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod windows_env_tests {
+    use super::windows_os_baseline_env_entries;
+
+    #[test]
+    fn windows_baseline_env_seeds_defaults_and_preserves_case_insensitive_overrides() {
+        let allowlist = vec![
+            ("systemroot".to_owned(), r"E:\CustomWin".to_owned()),
+            (
+                "VEIL_LOK_PROGRAM_PATH".to_owned(),
+                r"C:\LO\program".to_owned(),
+            ),
+        ];
+        let seeded = windows_os_baseline_env_entries(Some(r"D:\Windows\"), &allowlist);
+        assert_eq!(
+            seeded,
+            vec![
+                ("WINDIR", r"D:\Windows".to_owned()),
+                ("SystemDrive", "D:".to_owned()),
+            ]
+        );
+
+        let fallback = windows_os_baseline_env_entries(None, &[]);
+        assert_eq!(
+            fallback,
+            vec![
+                ("SystemRoot", r"C:\Windows".to_owned()),
+                ("WINDIR", r"C:\Windows".to_owned()),
+                ("SystemDrive", "C:".to_owned()),
+            ]
+        );
     }
 }

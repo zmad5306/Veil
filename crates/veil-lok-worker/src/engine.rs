@@ -176,6 +176,7 @@ struct ActiveRealDocument {
     doc_type: LokDocumentType,
     active_part: i32,
     dirty_async_events: bool,
+    input_dispatch_event_seq: u64,
 }
 
 // Rust drops struct fields strictly in declaration order, guaranteeing:
@@ -329,12 +330,14 @@ impl LokEngine for RealLokEngine {
             }
         };
 
+        let initial_event_seq = doc.event_seq();
         guard.active = Some(ActiveRealDocument {
             doc,
             open_scratch_path: scratch_path,
             doc_type,
             active_part: metadata.active_part,
             dirty_async_events: false,
+            input_dispatch_event_seq: initial_event_seq,
         });
 
         Ok(metadata)
@@ -521,6 +524,9 @@ impl LokEngine for RealLokEngine {
             LokKeyEventType::KeyInput => LOK_KEYEVENT_KEYINPUT,
             LokKeyEventType::KeyUp => LOK_KEYEVENT_KEYUP,
         };
+        if !active.dirty_async_events {
+            active.input_dispatch_event_seq = active.doc.event_seq();
+        }
         active.doc.post_key_event(c_type, char_code, key_code)?;
         active.dirty_async_events = true;
         Ok(())
@@ -534,6 +540,9 @@ impl LokEngine for RealLokEngine {
             LokMouseEventType::MouseButtonUp => LOK_MOUSEEVENT_MOUSEBUTTONUP,
             LokMouseEventType::MouseMove => LOK_MOUSEEVENT_MOUSEMOVE,
         };
+        if !active.dirty_async_events {
+            active.input_dispatch_event_seq = active.doc.event_seq();
+        }
         active.doc.post_mouse_event(
             c_type,
             params.x_twips,
@@ -551,6 +560,9 @@ impl LokEngine for RealLokEngine {
             .map_err(|err| LokError::UnoCommandRejected(err.to_string()))?;
         let mut guard = self.lock_state()?;
         let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        if !active.dirty_async_events {
+            active.input_dispatch_event_seq = active.doc.event_seq();
+        }
         active.doc.post_uno_command(command, arguments_json, true)?;
         active.dirty_async_events = true;
         Ok(())
@@ -759,7 +771,7 @@ fn flush_if_dirty(active: &mut ActiveRealDocument) -> LokResult<()> {
     if active.dirty_async_events {
         let _ = active
             .doc
-            .flush_pending_input_events(VCL_EVENT_FLUSH_TIMEOUT)?;
+            .flush_pending_input_events(active.input_dispatch_event_seq, VCL_EVENT_FLUSH_TIMEOUT)?;
         active.dirty_async_events = false;
     }
     Ok(())

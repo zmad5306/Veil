@@ -1144,6 +1144,8 @@ impl fmt::Debug for RawLokCallback {
 struct CallbackQueueState {
     events: VecDeque<RawLokCallback>,
     barrier_ack_seq: u64,
+    event_seq: u64,
+    barrier_unsupported: bool,
 }
 
 pub(crate) struct CallbackQueue {
@@ -1164,6 +1166,8 @@ impl CallbackQueue {
             state: Mutex::new(CallbackQueueState {
                 events: VecDeque::new(),
                 barrier_ack_seq: 0,
+                event_seq: 0,
+                barrier_unsupported: false,
             }),
             uno_result_cv: Condvar::new(),
         }
@@ -1175,22 +1179,43 @@ impl CallbackQueue {
         if let Ok(mut guard) = self.state.lock() {
             if is_barrier_ack {
                 guard.barrier_ack_seq = guard.barrier_ack_seq.saturating_add(1);
+                guard.barrier_unsupported = false;
             } else {
                 if guard.events.len() >= MAX_QUEUED_CALLBACKS {
                     let _ = guard.events.pop_front();
                 }
                 guard.events.push_back(event);
+                guard.event_seq = guard.event_seq.saturating_add(1);
             }
         }
-        if is_barrier_ack {
-            self.uno_result_cv.notify_all();
-        }
+        self.uno_result_cv.notify_all();
     }
 
     fn barrier_ack_seq(&self) -> u64 {
         match self.state.lock() {
             Ok(guard) => guard.barrier_ack_seq,
             Err(poisoned) => poisoned.into_inner().barrier_ack_seq,
+        }
+    }
+
+    fn event_seq(&self) -> u64 {
+        match self.state.lock() {
+            Ok(guard) => guard.event_seq,
+            Err(poisoned) => poisoned.into_inner().event_seq,
+        }
+    }
+
+    fn is_barrier_unsupported(&self) -> bool {
+        match self.state.lock() {
+            Ok(guard) => guard.barrier_unsupported,
+            Err(poisoned) => poisoned.into_inner().barrier_unsupported,
+        }
+    }
+
+    fn mark_barrier_unsupported(&self) {
+        match self.state.lock() {
+            Ok(mut guard) => guard.barrier_unsupported = true,
+            Err(poisoned) => poisoned.into_inner().barrier_unsupported = true,
         }
     }
 
@@ -1221,6 +1246,71 @@ impl CallbackQueue {
             };
         }
         true
+    }
+
+    /// Waits briefly for asynchronous `LibreOffice` VCL callbacks to arrive and
+    /// settle when the active `LibreOffice` build does not emit
+    /// `LOK_CALLBACK_UNO_COMMAND_RESULT` for `.uno:ModifiedStatus`.
+    fn wait_for_events_to_settle(
+        &self,
+        since_event_seq: u64,
+        initial_wait: Duration,
+        quiet_window: Duration,
+        max_total: Duration,
+    ) {
+        let start = Instant::now();
+        let hard_deadline = start + max_total;
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        // Phase 1: wait up to `initial_wait` for at least one callback to arrive.
+        let initial_deadline = (start + initial_wait).min(hard_deadline);
+        while guard.event_seq <= since_event_seq {
+            let Some(remaining) = initial_deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            if remaining.is_zero() {
+                return;
+            }
+            guard = match self.uno_result_cv.wait_timeout(guard, remaining) {
+                Ok((g, wait_res)) => {
+                    if g.event_seq > since_event_seq {
+                        g
+                    } else if wait_res.timed_out() {
+                        return;
+                    } else {
+                        g
+                    }
+                }
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+
+        // Phase 2: once callbacks start arriving, wait for a short quiet window
+        // so sibling callbacks (e.g. `InvalidateTiles` + `InvalidateVisibleCursor`)
+        // are coalesced cleanly without stalling interactive typing.
+        loop {
+            let observed_seq = guard.event_seq;
+            let now = Instant::now();
+            let Some(until_hard) = hard_deadline.checked_duration_since(now) else {
+                return;
+            };
+            if until_hard.is_zero() {
+                return;
+            }
+            let wait_for = quiet_window.min(until_hard);
+            guard = match self.uno_result_cv.wait_timeout(guard, wait_for) {
+                Ok((g, wait_res)) => {
+                    if g.event_seq == observed_seq && wait_res.timed_out() {
+                        return;
+                    }
+                    g
+                }
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
     }
 
     pub(crate) fn drain(&self) -> Vec<RawLokCallback> {
@@ -1410,6 +1500,8 @@ impl LokInstance {
         };
 
         doc.initialize_for_rendering();
+        #[cfg(windows)]
+        doc.activate_current_view();
         doc.register_callback_queue(queue)?;
         Ok(doc)
     }
@@ -1463,6 +1555,39 @@ impl LokDocument {
             // SAFETY: `self.raw` is a live `LibreOfficeKitDocument*` and
             // `empty_json` is a valid static NUL-terminated JSON string.
             unsafe { init_fn(self.raw, empty_json.as_ptr()) };
+        }
+    }
+
+    /// On Windows headless VCL, `xDesktop->getActiveFrame()` remains NULL after
+    /// `documentLoadWithOptions`, and `SfxLokHelper::setView(orig)` early-returns
+    /// when `pViewShell == SfxViewShell::Current()`. Bouncing through a temporary
+    /// view forces `SfxLokHelper::setView(orig)` to execute `MakeActive_Impl` and
+    /// `xDesktop->setActiveFrame(xFrame)` so `postUnoCommand` dispatches properly.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn activate_current_view(&self) {
+        if let (Ok(get_view), Ok(create_view), Ok(set_view), Ok(destroy_view)) = (
+            load_doc_fn!(self.raw, get_view, "getView"),
+            load_doc_fn!(self.raw, create_view, "createView"),
+            load_doc_fn!(self.raw, set_view, "setView"),
+            load_doc_fn!(self.raw, destroy_view, "destroyView"),
+        ) {
+            // SAFETY: `self.raw` is a live `LibreOfficeKitDocument*` and `getView`
+            // was bounds-checked against `n_size`.
+            let orig_view = unsafe { get_view(self.raw) };
+            // SAFETY: `self.raw` is a live `LibreOfficeKitDocument*` and `createView`
+            // was bounds-checked against `n_size`.
+            let tmp_view = unsafe { create_view(self.raw) };
+            if tmp_view >= 0 && tmp_view != orig_view {
+                // SAFETY: `tmp_view` was just created for `self.raw`.
+                unsafe { set_view(self.raw, tmp_view) };
+                if orig_view >= 0 {
+                    // SAFETY: `orig_view` is still alive on `self.raw`.
+                    unsafe { set_view(self.raw, orig_view) };
+                }
+                // SAFETY: `tmp_view` is no longer active and is valid to destroy.
+                unsafe { destroy_view(self.raw, tmp_view) };
+            }
         }
     }
 
@@ -1714,10 +1839,47 @@ impl LokDocument {
     ///
     /// Returns `Ok(true)` if the barrier completed within `timeout`, or
     /// `Ok(false)` if the bounded wait elapsed (never hangs indefinitely).
-    pub(crate) fn flush_pending_input_events(&self, timeout: Duration) -> LokResult<bool> {
+    pub(crate) fn event_seq(&self) -> u64 {
+        self.callback_queue.event_seq()
+    }
+
+    pub(crate) fn flush_pending_input_events(
+        &self,
+        since_event_seq: u64,
+        timeout: Duration,
+    ) -> LokResult<bool> {
+        if self.callback_queue.is_barrier_unsupported() {
+            self.callback_queue.wait_for_events_to_settle(
+                since_event_seq,
+                Duration::from_millis(20),
+                Duration::from_millis(10),
+                timeout.min(Duration::from_millis(100)),
+            );
+            return Ok(false);
+        }
+
         let prev_seq = self.callback_queue.barrier_ack_seq();
         self.post_uno_command(VCL_QUEUE_BARRIER_UNO_COMMAND, None, true)?;
-        Ok(self.callback_queue.wait_for_barrier_ack(prev_seq, timeout))
+        let probe_timeout = timeout.min(Duration::from_millis(250));
+        if self
+            .callback_queue
+            .wait_for_barrier_ack(prev_seq, probe_timeout)
+        {
+            return Ok(true);
+        }
+
+        // Some LibreOffice builds (e.g. LibreOffice 26 on Windows) do not emit
+        // `LOK_CALLBACK_UNO_COMMAND_RESULT` for `.uno:ModifiedStatus`. Switch to
+        // bounded callback settling so interactive input stays responsive (~15 ms)
+        // instead of stalling on every keystroke/click.
+        self.callback_queue.mark_barrier_unsupported();
+        self.callback_queue.wait_for_events_to_settle(
+            since_event_seq,
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+            timeout.min(Duration::from_millis(100)),
+        );
+        Ok(false)
     }
 
     #[allow(unsafe_code)]
@@ -2052,6 +2214,48 @@ mod tests {
         let drained = queue.drain();
         assert_eq!(drained.len(), 1);
         assert!(drained[0].payload.contains(".uno:Bold"));
+    }
+
+    #[test]
+    fn callback_queue_settles_on_events_and_recovers_barrier_flag() {
+        let queue = Arc::new(CallbackQueue::new());
+        assert!(!queue.is_barrier_unsupported());
+        queue.mark_barrier_unsupported();
+        assert!(queue.is_barrier_unsupported());
+
+        let since_seq = queue.event_seq();
+        let producer = Arc::clone(&queue);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            producer.push(RawLokCallback {
+                n_type: LOK_CALLBACK_INVALIDATE_TILES,
+                payload: Zeroizing::new("0, 0, 1000, 500, 0".to_owned()),
+            });
+        });
+
+        let start = Instant::now();
+        queue.wait_for_events_to_settle(
+            since_seq,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            Duration::from_millis(250),
+        );
+        let elapsed = start.elapsed();
+        assert!(handle.join().is_ok());
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "event settling should return promptly after quiet window, took {elapsed:?}"
+        );
+        assert_eq!(queue.drain().len(), 1);
+
+        // If a barrier ack later arrives, `barrier_unsupported` clears automatically.
+        queue.push(RawLokCallback {
+            n_type: LOK_CALLBACK_UNO_COMMAND_RESULT,
+            payload: Zeroizing::new(
+                r#"{ "commandName": ".uno:ModifiedStatus", "success": true }"#.to_owned(),
+            ),
+        });
+        assert!(!queue.is_barrier_unsupported());
     }
 
     #[cfg(unix)]

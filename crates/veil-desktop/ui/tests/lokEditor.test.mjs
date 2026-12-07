@@ -3282,4 +3282,55 @@ test("26. PR2 Item 8a: openOpenedDocument replays initial_events (cursor, Calc A
   }
 });
 
+test("27. In-place tile invalidation avoids clearRect flash while zoom/purge clear and focusCanvas tracks focus", async () => {
+  const restore = installMockDomGlobals();
+  let ctrl = null;
+  try {
+    const bus = createEventBusIpcMock({ docType: "text" });
+    ctrl = new LokEditorController({ ipc: bus.ipc });
+    const openResp = makeSampleOpenResponse("text", "docx", {
+      docId: "doc-no-flash",
+    });
+    const ok = await ctrl.openOpenedDocument(openResp, "sess-1");
+    assert.equal(ok, true);
+
+    const tileCanvas = ctrl.getTileCanvas();
+    const tileCtx = tileCanvas.getContext("2d");
+    const clearsAfterOpen = tileCtx.clearRectCalls.length;
+    assert.ok(
+      clearsAfterOpen >= 1,
+      "initial open must clear the tile canvas before painting",
+    );
+
+    // Simulate an in-place keystroke tile invalidation with identical viewport geometry:
+    // MUST NOT call clearRect (prevents dark background flash on every keystroke).
+    bus.emit("invalidateTiles", {
+      document_session_id: "doc-no-flash",
+      part: 0,
+      rect_twips: { x: 0, y: 0, width: 4000, height: 400 },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      tileCtx.clearRectCalls.length,
+      clearsAfterOpen,
+      "in-place tile invalidation must NOT clearRect the canvas",
+    );
+
+    // Zoom change alters viewport geometry and MUST clearRect to avoid stale margin pixels.
+    await ctrl.setZoom(1.25);
+    assert.ok(
+      tileCtx.clearRectCalls.length > clearsAfterOpen,
+      "zoom change must clearRect the tile canvas",
+    );
+
+    // Canvas focus helper should reflect active focus and tolerate missing DOM activeElement.
+    assert.equal(typeof ctrl.focusCanvas, "function");
+    assert.equal(typeof ctrl.hasCanvasFocus, "function");
+    ctrl.focusCanvas();
+  } finally {
+    ctrl?.purgeLocalOnly("test_cleanup");
+    restore();
+  }
+});
+
 

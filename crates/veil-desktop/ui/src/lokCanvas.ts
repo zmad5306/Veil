@@ -208,6 +208,7 @@ export class LokEditorController {
   private caretTimerId: ReturnType<typeof setInterval> | null = null;
   private inFlightTileKeys = new Set<string>();
   private inFlightPreviewParts = new Set<string>();
+  private lastPaintedViewportKey: string | null = null;
   private isComposing = false;
   private isPointerDragging = false;
   private lastMouseMoveTs = 0;
@@ -492,6 +493,24 @@ export class LokEditorController {
 
   getActiveDocument(): OpenDocumentSessionDto | null {
     return this.activeDocument;
+  }
+
+  hasCanvasFocus(): boolean {
+    return (
+      typeof document !== "undefined" &&
+      document.activeElement === this.canvasViewportEl
+    );
+  }
+
+  focusCanvas(): void {
+    if (!this.activeDocument || !this.isWatermarkGatePassing()) {
+      return;
+    }
+    try {
+      this.canvasViewportEl.focus?.({ preventScroll: true });
+    } catch {
+      this.canvasViewportEl.focus?.();
+    }
   }
 
   getActiveFormat(): LokDocumentFormat | null {
@@ -853,6 +872,7 @@ export class LokEditorController {
       );
       return false;
     }
+    this.focusCanvas();
     return true;
   }
 
@@ -1079,9 +1099,18 @@ export class LokEditorController {
       }
       if (command !== ".uno:Copy" && command !== ".uno:SelectAll") {
         this.markDirty();
+        // Some UNO commands (e.g. `.uno:StyleApply`, `.uno:CenterPara`) mutate
+        // document pixels without emitting `LOK_CALLBACK_INVALIDATE_TILES`.
+        // Invalidate the active part's tile cache so visible tiles refresh cleanly
+        // in place without clearing the canvas.
+        this.renderGeneration += 1;
+        this.inFlightTileKeys.clear();
+        this.tileCache.invalidatePart(this.activeMetadata?.active_part ?? 0);
       }
-      // Refresh visible tiles after state-mutating UNO command.
+      // Refresh visible tiles after state-mutating UNO command and return focus
+      // to the document canvas so keyboard typing resumes immediately.
       await this.renderVisibleTiles();
+      this.focusCanvas();
     } catch (err) {
       if (
         seq === this.loadSequence &&
@@ -1156,8 +1185,12 @@ export class LokEditorController {
       dpr,
     });
 
+    const viewportKey = `${docId}:${this.activeMetadata.active_part}:${zoomBucketKey(this.zoom, dpr)}:${Math.round(this.scrollXCss)}:${Math.round(this.scrollYCss)}:${this.activeMetadata.width_twips}x${this.activeMetadata.height_twips}:${this.tileCanvasEl.width}x${this.tileCanvasEl.height}`;
+    const viewportLayoutChanged = this.lastPaintedViewportKey !== viewportKey;
+    this.lastPaintedViewportKey = viewportKey;
+
     const ctx = this.tileCanvasEl.getContext("2d");
-    if (ctx) {
+    if (ctx && viewportLayoutChanged) {
       ctx.clearRect(0, 0, this.tileCanvasEl.width, this.tileCanvasEl.height);
     }
 
@@ -1693,7 +1726,8 @@ export class LokEditorController {
       if (!this.isWatermarkGatePassing() || !this.activeDocument) {
         return;
       }
-      this.canvasViewportEl.focus?.();
+      evt.preventDefault?.();
+      this.focusCanvas();
       this.isPointerDragging = true;
       const { xTwips, yTwips } = this.pointerEventToTwips(evt);
       const count = evt.detail >= 2 ? 2 : 1;
@@ -2428,6 +2462,7 @@ export class LokEditorController {
     this.stopCaretBlinkTimer();
     this.inFlightTileKeys.clear();
     this.inFlightPreviewParts.clear();
+    this.lastPaintedViewportKey = null;
     const tilePurge = this.tileCache.purgeAll();
     const previewPurge = this.previewCache.purgeAll();
     clearCanvas2d(this.tileCanvasEl);

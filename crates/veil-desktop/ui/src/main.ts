@@ -1677,6 +1677,7 @@ function render(): void {
     return;
   }
   const prevRendering = isRendering;
+  const hadLokCanvasFocus = lokController.hasCanvasFocus();
   isRendering = true;
   try {
     destroyAllWatermarks(false);
@@ -1759,6 +1760,9 @@ function render(): void {
     const activeLokDocId = lokController.getDisplayedDocumentSessionId();
     if (activeLokDocId) {
       mountLokWatermarkForDocument(activeLokDocId);
+      if (hadLokCanvasFocus) {
+        lokController.focusCanvas();
+      }
     }
 
     if (state.session?.status === "authenticated") {
