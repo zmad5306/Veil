@@ -33,14 +33,16 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
     WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, find_active_device_envelope,
-    manifest_resource_attr_key, unwrap_file_dek_from_server, unwrap_workspace_key_from_server,
+    manifest_resource_attr_key, unwrap_document_dek_dual_mode, unwrap_workspace_key_from_server,
 };
 use veil_cli::{
     CapabilityAccessMode, CliClock, EncryptedDeviceKeystore, LocalSession, SESSION_SCHEMA_VERSION,
     SecretText, SessionProfileDto, SessionStore, VeilApiClient, WorkspaceStateStore,
     ephemeral_retrieve_verified,
 };
-use veil_core::{ClientEnvironmentConfig, DeviceId, ResourceId, WorkspaceId};
+use veil_core::{
+    ClientEnvironmentConfig, DeviceId, ResourceId, WorkspaceId, is_workspace_manifest_resource_id,
+};
 use veil_crypto::{
     CipherSuite, ClientKeyPair, DocumentMetadata, ENVELOPE_FORMAT_VERSION,
     EncryptedWorkspaceManifest, KdfParams, MemoryLockPolicy, OpaqueBlobName, PayloadKey,
@@ -1042,6 +1044,8 @@ impl Drop for ScopedFileCloseGuard {
 struct ActiveDocumentSession {
     summary: OpenDocumentSessionDto,
     blob_version: VersionToken,
+    is_workspace_wrapped: bool,
+    wrapped_wk_version: Option<u32>,
     doc_registry: PurgeRegistry,
     _metadata_handle: SharedSecretHandle<DocumentMetadata>,
     _plaintext_handle: SharedSecretHandle<ZeroizingPlaintext>,
@@ -1053,6 +1057,8 @@ pub(crate) struct EditableSaveSnapshot {
     pub(crate) expected_session_id: Uuid,
     pub(crate) summary: OpenDocumentSessionDto,
     pub(crate) expected_blob_version: VersionToken,
+    pub(crate) is_workspace_wrapped: bool,
+    pub(crate) wrapped_wk_version: Option<u32>,
     pub(crate) metadata_handle: SharedSecretHandle<DocumentMetadata>,
     pub(crate) initial_switch_epoch: u64,
 }
@@ -1064,6 +1070,8 @@ pub(crate) struct SavedDocumentCommit {
     pub(crate) blob_version: VersionToken,
     pub(crate) key_version: u32,
     pub(crate) cipher_suite: String,
+    pub(crate) is_workspace_wrapped: bool,
+    pub(crate) wrapped_wk_version: Option<u32>,
     pub(crate) metadata: DocumentMetadata,
     pub(crate) plaintext: ZeroizingPlaintext,
     pub(crate) plaintext_bytes: u64,
@@ -1407,20 +1415,112 @@ impl DesktopAppState {
         }
     }
 
-    /// Returns the current non-secret session lifecycle snapshot (`session_state`).
+    /// Returns the current non-secret session lifecycle snapshot (`session_state`),
+    /// enforcing `access_expires_at` on `Authenticated`/`PendingTotp` sessions and
+    /// pruning expired `claim_expires_at` document sessions deterministically.
+    ///
+    /// Preserves strictly acyclic lock order (`session` -> `active_documents`) and drops
+    /// BOTH locks before invoking purge or per-document close hooks.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn session_state(&self) -> SessionStateDto {
         let now = self.now();
         // Acquire `session` -> `active_documents` in canonical lock order for a consistent snapshot.
-        let slot = lock_unpoisoned(&self.session);
-        let open_document_sessions: Vec<OpenDocumentSessionDto> =
-            lock_unpoisoned(&self.active_documents)
+        let mut slot = lock_unpoisoned(&self.session);
+
+        // Enforce `access_expires_at` fail-closed before reporting session state.
+        match &*slot {
+            SessionSlot::Authenticated {
+                access_expires_at, ..
+            } if now >= *access_expires_at => {
+                let drained = self.transition_expired_session_locked(&mut slot);
+                let locked_dto = match &*slot {
+                    SessionSlot::Locked {
+                        user_id,
+                        username,
+                        role,
+                        totp_enrolled,
+                        active_device_id,
+                    } => SessionStateDto {
+                        status: SessionLifecycleStatus::Locked,
+                        server_url: self.api.base_url().to_owned(),
+                        user_id: Some(user_id.clone()),
+                        username: Some(username.clone()),
+                        session_id: None,
+                        role: Some(role.clone()),
+                        totp_enrolled: *totp_enrolled,
+                        totp_verified: false,
+                        step_up_valid: false,
+                        access_expires_at: None,
+                        step_up_expires_at: None,
+                        active_device_id: active_device_id.clone(),
+                        open_document_sessions: Vec::new(),
+                    },
+                    _ => unreachable!(
+                        "transition_expired_session_locked transitions Authenticated to Locked"
+                    ),
+                };
+                drop(slot);
+                self.finalize_expired_session_purge(drained);
+                return locked_dto;
+            }
+            SessionSlot::PendingTotp {
+                handle,
+                access_expires_at,
+                ..
+            } if now >= *access_expires_at => {
+                handle.purge_now();
+                *slot = SessionSlot::Unauthenticated;
+                let drained = {
+                    let mut docs = lock_unpoisoned(&self.active_documents);
+                    drain_active_documents_locked(&mut docs)
+                };
+                drop(slot);
+                self.finalize_expired_session_purge(drained);
+                return SessionStateDto {
+                    status: SessionLifecycleStatus::Unauthenticated,
+                    server_url: self.api.base_url().to_owned(),
+                    user_id: None,
+                    username: None,
+                    session_id: None,
+                    role: None,
+                    totp_enrolled: false,
+                    totp_verified: false,
+                    step_up_valid: false,
+                    access_expires_at: None,
+                    step_up_expires_at: None,
+                    active_device_id: None,
+                    open_document_sessions: Vec::new(),
+                };
+            }
+            _ => {}
+        }
+
+        // Enforce `claim_expires_at` across all open documents under canonical lock order,
+        // collecting expired sessions to purge strictly AFTER dropping both locks.
+        let (open_document_sessions, expired_docs) = {
+            let mut docs_state = lock_unpoisoned(&self.active_documents);
+            let expired_ids: Vec<Uuid> = docs_state
+                .docs
+                .iter()
+                .filter(|(_, doc)| now >= doc.summary.claim_expires_at)
+                .map(|(id, _)| *id)
+                .collect();
+            let mut expired = Vec::with_capacity(expired_ids.len());
+            for doc_id in expired_ids {
+                if let Some(doc) = docs_state.docs.remove(&doc_id) {
+                    expired.push((doc_id, doc));
+                }
+            }
+            let active_summaries: Vec<OpenDocumentSessionDto> = docs_state
                 .docs
                 .values()
                 .map(|doc| doc.summary.clone())
                 .collect();
+            (active_summaries, expired)
+        };
 
-        match &*slot {
+        let dto = match &*slot {
             SessionSlot::Unauthenticated => SessionStateDto {
                 status: SessionLifecycleStatus::Unauthenticated,
                 server_url: self.api.base_url().to_owned(),
@@ -1510,7 +1610,16 @@ impl DesktopAppState {
                 active_device_id: active_device_id.clone(),
                 open_document_sessions,
             },
+        };
+        drop(slot);
+
+        for (doc_id, expired_doc) in expired_docs {
+            let _ = expired_doc.purge_and_close();
+            drop(expired_doc);
+            let _ = self.notify_document_closed(doc_id);
         }
+
+        dto
     }
 
     /// Authenticates against `veil-server` (`login`), keeping all issued session
@@ -2154,9 +2263,10 @@ impl DesktopAppState {
         let crypto_ws_id = veil_crypto::WorkspaceId::parse(&request.workspace_id)?;
         let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
         let resource_id = ResourceId::new(&request.resource_id)?;
-        if resource_id.as_str() == WORKSPACE_MANIFEST_RESOURCE_ID {
+        if is_workspace_manifest_resource_id(resource_id.as_str()) {
             return Err(DesktopError::InvalidInput(format!(
-                "resource_id `{WORKSPACE_MANIFEST_RESOURCE_ID}` is reserved for workspace manifests"
+                "resource_id `{}` is reserved for workspace manifests",
+                resource_id.as_str()
             )));
         }
 
@@ -2204,28 +2314,48 @@ impl DesktopAppState {
             )));
         }
 
-        let envelope_dto = find_active_device_envelope(
-            &retrieved.envelopes,
-            device_id.as_str(),
-            retrieved.current_key_version,
-        )?;
-        let (dek_buf, cipher_suite) = keypair_handle.with_lock(|kp| {
-            unwrap_file_dek_from_server(
-                envelope_dto,
-                kp.secret_key(),
-                core_ws_id.as_str(),
-                resource_id.as_str(),
-                device_id.as_str(),
-                retrieved.current_key_version,
-                MemoryLockPolicy::BestEffort,
-            )
-        })?;
-        keypair_handle.purge_now();
-
-        let dek_key = PayloadKey::from_secret_buffer(dek_buf)?;
-        let dek_handle = op_registry.register_secret(dek_key);
+        // Verify session continuity BEFORE making any secondary manifest/WKEK network request
+        // so lock/logout/account-switch races fail closed immediately with `SessionLocked`.
+        if !self.is_authenticated_session(expected_session_id) {
+            keypair_handle.purge_now();
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked, logged out, or switched during document open".to_owned(),
+            ));
+        }
 
         let backend = self.resolve_mounted_storage_backend(&core_ws_id).await?;
+        let unwrapped = {
+            let session_snapshot = session_handle.with_lock(|v| v.clone());
+            let res = unwrap_document_dek_dual_mode(
+                &self.api,
+                &self.store,
+                &session_snapshot,
+                self.config.pinned_capability_key_fingerprint.as_deref(),
+                backend.as_ref(),
+                &op_registry,
+                &core_ws_id,
+                &resource_id,
+                &device_id,
+                &retrieved,
+                &keypair_handle,
+                None,
+                self.now(),
+                MemoryLockPolicy::BestEffort,
+            )
+            .await;
+            drop(session_snapshot);
+            res?
+        };
+        keypair_handle.purge_now();
+
+        let cipher_suite = unwrapped.cipher_suite;
+        let is_workspace_wrapped = unwrapped.mode.is_workspace_wrapped();
+        let wrapped_wk_version = unwrapped.mode.wk_version();
+        let wrapping_mode_label = unwrapped.mode.as_str().to_owned();
+
+        let dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
+        let dek_handle = op_registry.register_secret(dek_key);
+
         let storage_ws_id = core_ws_id.to_storage_id()?;
         let blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
         let blob_id = BlobId::new(blob_name.as_str())?;
@@ -2281,11 +2411,15 @@ impl DesktopAppState {
             modified_at: meta.modified_at,
             opened_at,
             claim_expires_at: claim.expires_at,
+            key_wrapping_mode: Some(wrapping_mode_label),
+            wk_version: wrapped_wk_version,
         });
 
         let active_doc = ActiveDocumentSession {
             summary: summary.clone(),
             blob_version: blob_meta.version,
+            is_workspace_wrapped,
+            wrapped_wk_version,
             doc_registry,
             _metadata_handle: metadata_handle,
             _plaintext_handle: plaintext_handle,
@@ -3767,6 +3901,8 @@ impl DesktopAppState {
             expected_session_id: active_session_id,
             summary: doc.summary.clone(),
             expected_blob_version: doc.blob_version.clone(),
+            is_workspace_wrapped: doc.is_workspace_wrapped,
+            wrapped_wk_version: doc.wrapped_wk_version,
             metadata_handle,
             initial_switch_epoch: docs_state.workspace_switch_epoch,
         })
@@ -4113,9 +4249,17 @@ impl DesktopAppState {
         }
 
         doc.blob_version = commit.blob_version;
+        doc.is_workspace_wrapped = commit.is_workspace_wrapped;
+        doc.wrapped_wk_version = commit.wrapped_wk_version;
         doc.summary.opaque_blob_id = commit.opaque_blob_id;
         doc.summary.key_version = commit.key_version;
         doc.summary.cipher_suite = commit.cipher_suite;
+        doc.summary.key_wrapping_mode = Some(if commit.is_workspace_wrapped {
+            "workspace_wrapped".to_owned()
+        } else {
+            "restricted_device_envelopes".to_owned()
+        });
+        doc.summary.wk_version = commit.wrapped_wk_version;
         doc.summary.document_version = commit.metadata.version;
         doc.summary.plaintext_bytes = commit.plaintext_bytes;
         doc.summary.plaintext_sha256 = commit.plaintext_sha256;
@@ -4290,11 +4434,15 @@ impl DesktopAppState {
             created_at: now,
             modified_at: now,
             opened_at: now,
-            claim_expires_at: now,
+            claim_expires_at: now + chrono::Duration::seconds(300),
+            key_wrapping_mode: None,
+            wk_version: None,
         };
         let active = ActiveDocumentSession {
             summary,
             blob_version: VersionToken::from_revision(1),
+            is_workspace_wrapped: false,
+            wrapped_wk_version: None,
             doc_registry,
             _metadata_handle: meta_handle.clone(),
             _plaintext_handle: pt_handle.clone(),
@@ -5506,10 +5654,14 @@ mod tests {
             modified_at: base_time,
             opened_at: base_time,
             claim_expires_at,
+            key_wrapping_mode: None,
+            wk_version: None,
         };
         let active_doc = ActiveDocumentSession {
             summary,
             blob_version: VersionToken::new("v1").unwrap(),
+            is_workspace_wrapped: false,
+            wrapped_wk_version: None,
             doc_registry,
             _metadata_handle: meta_handle,
             _plaintext_handle: pt_handle,
@@ -5686,6 +5838,8 @@ mod tests {
                 blob_version: VersionToken::new("v2").unwrap(),
                 key_version: 2,
                 cipher_suite: "aes-256-gcm".to_owned(),
+                is_workspace_wrapped: false,
+                wrapped_wk_version: None,
                 metadata: DocumentMetadata::new(
                     "secret.md".to_owned(),
                     "/Docs/secret.md".to_owned(),
@@ -5775,6 +5929,8 @@ mod tests {
                 blob_version: VersionToken::new("v2").unwrap(),
                 key_version: 2,
                 cipher_suite: "aes-256-gcm".to_owned(),
+                is_workspace_wrapped: false,
+                wrapped_wk_version: None,
                 metadata: DocumentMetadata::new(
                     "secret.md".to_owned(),
                     "/Docs/secret.md".to_owned(),
@@ -5797,6 +5953,88 @@ mod tests {
                 .commit_saved_document_state(sid, doc_id, switch_epoch, commit)
                 .unwrap_err();
             assert!(matches!(err, DesktopError::CapabilityDenied(_)));
+            assert_eq!(state.open_document_session_count(), 0);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn session_state_enforces_access_and_claim_expiry_and_fires_purge_hooks() {
+        use std::sync::atomic::Ordering;
+
+        let base = DateTime::<Utc>::from_timestamp(1_760_000_000, 0).unwrap();
+
+        // 1. Expired Authenticated session transitions to Locked, purges active docs, fires hooks.
+        {
+            let (_tmp, state, clock, _sid, _doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 300);
+            let before = state.session_state();
+            assert_eq!(before.status, SessionLifecycleStatus::Authenticated);
+            assert_eq!(before.open_document_sessions.len(), 1);
+
+            clock.store(base.timestamp() + 60, Ordering::SeqCst);
+            let after = state.session_state();
+            assert_eq!(after.status, SessionLifecycleStatus::Locked);
+            assert_eq!(after.open_document_sessions.len(), 0);
+            assert!(after.session_id.is_none());
+            assert_eq!(state.open_document_session_count(), 0);
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 2. Expired PendingTotp session transitions to Unauthenticated and purges handles.
+        {
+            let (_tmp, state, clock, _sid, _doc_id, sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 60, 300);
+            {
+                let mut slot = lock_unpoisoned(&state.session);
+                let pending_session = LocalSession {
+                    version: SESSION_SCHEMA_VERSION,
+                    server_url: "http://127.0.0.1:9".to_owned(),
+                    user_id: "usr_pending".to_owned(),
+                    username: "pending@veil.test".to_owned(),
+                    role: "user".to_owned(),
+                    session_id: Uuid::new_v4(),
+                    access_token: SecretText::new("pending_token".to_owned()),
+                    refresh_token: SecretText::new("pending_refresh".to_owned()),
+                    access_expires_at: base + chrono::Duration::seconds(45),
+                    refresh_expires_at: base + chrono::Duration::seconds(3600),
+                    totp_enrolled: true,
+                    step_up_token: None,
+                    step_up_verified_at: None,
+                    step_up_expires_at: None,
+                    active_device_id: None,
+                };
+                let handle = state.session_registry.register_secret(pending_session);
+                *slot = SessionSlot::PendingTotp {
+                    handle,
+                    user_id: "usr_pending".to_owned(),
+                    username: "pending@veil.test".to_owned(),
+                    session_id: Uuid::new_v4(),
+                    role: "user".to_owned(),
+                    totp_enrolled: true,
+                    access_expires_at: base + chrono::Duration::seconds(45),
+                    active_device_id: None,
+                };
+            }
+            clock.store(base.timestamp() + 45, Ordering::SeqCst);
+            let after = state.session_state();
+            assert_eq!(after.status, SessionLifecycleStatus::Unauthenticated);
+            assert_eq!(after.open_document_sessions.len(), 0);
+            assert!(after.user_id.is_none());
+            assert!(sp_hits.load(Ordering::SeqCst) >= 1);
+            assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 3. Expired document claim_expires_at is pruned & purged while live session stays Authenticated.
+        {
+            let (_tmp, state, clock, sid, _doc_id, _sp_hits, dc_hits) =
+                build_seeded_desktop_state(base, 3600, 30);
+            clock.store(base.timestamp() + 30, Ordering::SeqCst);
+            let after = state.session_state();
+            assert_eq!(after.status, SessionLifecycleStatus::Authenticated);
+            assert_eq!(after.session_id, Some(sid));
+            assert_eq!(after.open_document_sessions.len(), 0);
             assert_eq!(state.open_document_session_count(), 0);
             assert_eq!(dc_hits.load(Ordering::SeqCst), 1);
         }
@@ -5861,10 +6099,14 @@ mod tests {
                 modified_at: base,
                 opened_at: base,
                 claim_expires_at,
+                key_wrapping_mode: None,
+                wk_version: None,
             };
             let candidate = ActiveDocumentSession {
                 summary,
                 blob_version: VersionToken::new("v1").unwrap(),
+                is_workspace_wrapped: false,
+                wrapped_wk_version: None,
                 doc_registry,
                 _metadata_handle: meta_handle,
                 _plaintext_handle: pt_handle,

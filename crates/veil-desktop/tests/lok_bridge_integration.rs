@@ -493,6 +493,52 @@ impl LokIntegrationHarness {
         )
     }
 
+    async fn upload_restricted_document(
+        &self,
+        config_dir: &Path,
+        workspace_id: &str,
+        passphrase: &str,
+        totp_secret: &str,
+        filename: &str,
+        virtual_path: &str,
+        payload: &[u8],
+    ) -> (String, String) {
+        let staging_dir = tempfile::tempdir().unwrap();
+        let local_file = staging_dir.path().join(filename);
+        fs::write(&local_file, payload).unwrap();
+
+        self.advance_totp_window();
+        let totp_code = self.generate_totp_code(totp_secret);
+        let mut up_in = ScriptedSecretInput::from_stdin_lines([passphrase.to_owned(), totp_code]);
+        let normalized_vpath = if virtual_path.starts_with('/') {
+            virtual_path.to_owned()
+        } else {
+            format!("/{virtual_path}")
+        };
+        let up = self
+            .run_cli(
+                config_dir,
+                &[
+                    "encrypt",
+                    "--workspace-id",
+                    workspace_id,
+                    "--input",
+                    local_file.to_str().unwrap(),
+                    "--virtual-path",
+                    &normalized_vpath,
+                    "--restricted",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut up_in,
+            )
+            .await;
+        (
+            up["resource_id"].as_str().unwrap().to_owned(),
+            up["opaque_blob_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
     fn desktop_state(&self, config_dir: &Path) -> Arc<DesktopAppState> {
         self.desktop_state_with_server_url(config_dir, &self.server_url)
     }
@@ -1704,7 +1750,7 @@ async fn lok_save_document_fresh_nonces_key_rotation_and_http_404_vs_403_handlin
     h.assign_role(&mut admin, &ws_id, &bob_id, "editor").await;
 
     let (docx_res, initial_blob_id) = h
-        .upload_encrypted_document(
+        .upload_restricted_document(
             &alice_cfg,
             &ws_id,
             "alice-save-ks-99",

@@ -106,6 +106,8 @@ export interface OpenDocumentSessionDto {
   modified_at: string;
   opened_at: string;
   claim_expires_at: string;
+  key_wrapping_mode?: string;
+  wk_version?: number;
 }
 
 export interface SessionStateDto {

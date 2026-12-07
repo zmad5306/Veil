@@ -8,17 +8,25 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chrono::{DateTime, Utc};
+pub use veil_core::WORKSPACE_MANIFEST_RESOURCE_ID;
+use veil_core::{DeviceId, ResourceId, WorkspaceId};
 use veil_crypto::{
-    CipherSuite, EnvelopeScope, FileKeyEnvelope, KEY_ENVELOPE_VERSION, KEY_LEN, KeyWrapAlgorithm,
-    MemoryLockPolicy, NONCE_LEN, SecretBuffer, TAG_LEN, WorkspaceKeyEnvelope, WrappedKeyEnvelope,
-    X25519_PUBLIC_KEY_LEN, X25519PublicKey, X25519SecretKey,
+    CipherSuite, ClientKeyPair, EncryptedWorkspaceManifest, EnvelopeScope, FileKeyEnvelope,
+    KEY_ENVELOPE_VERSION, KEY_LEN, KeyWrapAlgorithm, MemoryLockPolicy, NONCE_LEN, PayloadKey,
+    PurgeRegistry, SecretBuffer, SharedSecretHandle, TAG_LEN, WorkspaceKeyEnvelope,
+    WorkspaceWrappedDek, WrappedKeyEnvelope, X25519_PUBLIC_KEY_LEN, X25519PublicKey,
+    X25519SecretKey, resolve_workspace_key_version,
 };
+use veil_storage::{BlobAddress, BlobId, StorageBackend};
 
-use crate::client::{WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto};
+use crate::capability::ephemeral_retrieve_verified;
+use crate::client::{
+    KeyEnvelopeAccessResponseDto, VeilApiClient, WorkspaceWrappedDekDto,
+    WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
+};
 use crate::error::CliError;
-
-/// Canonical opaque resource identifier for a workspace's encrypted manifest key envelope.
-pub const WORKSPACE_MANIFEST_RESOURCE_ID: &str = "res_workspace_manifest";
+use crate::session::{LocalSession, SessionStore};
 
 /// Canonical context AAD bound into `EncryptedWorkspaceManifest` sealing/opening.
 pub const WORKSPACE_MANIFEST_AAD_CONTEXT: &[u8] = b"veil-cli-workspace-manifest-v1";
@@ -212,6 +220,427 @@ pub fn unwrap_workspace_key_from_server(
         policy,
     )?;
     Ok((wkek, payload_cipher_suite))
+}
+
+/// Symmetrically wraps a per-file 256-bit DEK (`SecretBuffer`) ONCE under the workspace key
+/// (`WKEK`) via [`WorkspaceWrappedDek::wrap`] and encodes it into the `veil-server`
+/// [`WorkspaceWrappedDekInputDto`] wire format (`O(1)` team-pool upload/rotation).
+#[allow(clippy::too_many_arguments)]
+pub fn wrap_dek_with_workspace_key_for_server(
+    dek: &SecretBuffer,
+    workspace_key: &SecretBuffer,
+    workspace_id: &str,
+    resource_id: &str,
+    wrap_cipher_suite: CipherSuite,
+    payload_cipher_suite: CipherSuite,
+    wk_version: u32,
+    key_version: u32,
+) -> Result<WorkspaceWrappedDekInputDto, CliError> {
+    let envelope = WorkspaceWrappedDek::wrap(
+        dek,
+        workspace_key,
+        workspace_id,
+        resource_id,
+        wrap_cipher_suite,
+        payload_cipher_suite,
+        wk_version,
+        key_version,
+    )?;
+    let (ct_body, tag) = envelope.split_ciphertext_and_tag()?;
+    let canonical_aad = envelope.canonical_aad();
+
+    Ok(WorkspaceWrappedDekInputDto {
+        wrapped_dek_id: None,
+        key_version,
+        wk_version,
+        wrap_algorithm: wrap_cipher_suite.as_str().to_owned(),
+        payload_cipher_suite: payload_cipher_suite.as_str().to_owned(),
+        nonce_b64: BASE64_STANDARD.encode(&envelope.nonce),
+        wrapped_dek_ciphertext_b64: BASE64_STANDARD.encode(ct_body),
+        integrity_tag_b64: BASE64_STANDARD.encode(tag),
+        aad_context_b64: BASE64_STANDARD.encode(&canonical_aad),
+    })
+}
+
+/// Reconstructs a [`WorkspaceWrappedDek`] from a server [`WorkspaceWrappedDekDto`],
+/// verifies status, version pinning, and canonical AAD binding, and unwraps the 256-bit DEK
+/// directly into a swap-pinned [`SecretBuffer`] via [`WorkspaceWrappedDek::unwrap_expected`].
+#[allow(clippy::too_many_arguments)]
+pub fn unwrap_dek_with_workspace_key_from_server(
+    dto: &WorkspaceWrappedDekDto,
+    workspace_key: &SecretBuffer,
+    expected_workspace_id: &str,
+    expected_resource_id: &str,
+    expected_key_version: u32,
+    expected_wk_version: u32,
+    policy: MemoryLockPolicy,
+) -> Result<(SecretBuffer, CipherSuite), CliError> {
+    if dto.status != "active" {
+        return Err(CliError::CapabilityDenied(format!(
+            "workspace wrapped DEK is not active (status `{}`)",
+            dto.status
+        )));
+    }
+    if dto.key_version != expected_key_version {
+        return Err(CliError::CapabilityDenied(format!(
+            "workspace wrapped DEK key_version mismatch: expected {expected_key_version}, got {}",
+            dto.key_version
+        )));
+    }
+    if dto.wk_version != expected_wk_version {
+        return Err(CliError::CapabilityDenied(format!(
+            "workspace wrapped DEK wk_version mismatch: expected {expected_wk_version}, got {}",
+            dto.wk_version
+        )));
+    }
+
+    let wrap_cipher_suite = parse_cipher_suite_str(&dto.wrap_algorithm)?;
+    let payload_cipher_suite = parse_cipher_suite_str(&dto.payload_cipher_suite)?;
+
+    let nonce_vec = BASE64_STANDARD.decode(dto.nonce_b64.trim()).map_err(|_| {
+        CliError::Serialization("wrapped DEK nonce_b64 is invalid Base64".to_owned())
+    })?;
+    let nonce: [u8; NONCE_LEN] = nonce_vec
+        .try_into()
+        .map_err(|_| CliError::Serialization("wrapped DEK nonce length mismatch".to_owned()))?;
+
+    let ct_body = BASE64_STANDARD
+        .decode(dto.wrapped_dek_ciphertext_b64.trim())
+        .map_err(|_| {
+            CliError::Serialization(
+                "wrapped DEK wrapped_dek_ciphertext_b64 is invalid Base64".to_owned(),
+            )
+        })?;
+    let tag_vec = BASE64_STANDARD
+        .decode(dto.integrity_tag_b64.trim())
+        .map_err(|_| {
+            CliError::Serialization("wrapped DEK integrity_tag_b64 is invalid Base64".to_owned())
+        })?;
+    let tag: [u8; TAG_LEN] = tag_vec.try_into().map_err(|_| {
+        CliError::Serialization("wrapped DEK integrity_tag length mismatch".to_owned())
+    })?;
+
+    let aad_context = BASE64_STANDARD
+        .decode(dto.aad_context_b64.trim())
+        .map_err(|_| {
+            CliError::Serialization("wrapped DEK aad_context_b64 is invalid Base64".to_owned())
+        })?;
+
+    let envelope = WorkspaceWrappedDek::from_detached_parts(
+        dto.workspace_id.as_str(),
+        dto.resource_id.as_str(),
+        wrap_cipher_suite,
+        payload_cipher_suite,
+        dto.wk_version,
+        dto.key_version,
+        nonce,
+        &ct_body,
+        tag,
+    )?;
+
+    if aad_context != envelope.canonical_aad() {
+        return Err(CliError::CapabilityDenied(
+            "workspace wrapped DEK aad_context does not match canonical AEAD AAD".to_owned(),
+        ));
+    }
+
+    let dek = envelope.unwrap_expected(
+        workspace_key,
+        expected_workspace_id,
+        expected_resource_id,
+        expected_wk_version,
+        expected_key_version,
+        policy,
+    )?;
+    Ok((dek, payload_cipher_suite))
+}
+
+/// Key-wrapping topology discovered when unwrapping a document DEK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DekWrappingMode {
+    /// Team-pool `O(1)` `WKEK -> DEK` wrapped under workspace key version `wk_version`.
+    WorkspaceWrapped {
+        /// Workspace key (`WKEK`) version under which the active DEK is currently wrapped.
+        wk_version: u32,
+    },
+    /// Legacy or `--restricted` per-device X25519 [`FileKeyEnvelope`] wrapping.
+    PerDeviceEnvelope,
+}
+
+impl DekWrappingMode {
+    /// Returns `true` if this document uses team-pool `WKEK -> DEK` wrapping.
+    #[must_use]
+    pub const fn is_workspace_wrapped(self) -> bool {
+        matches!(self, Self::WorkspaceWrapped { .. })
+    }
+
+    /// Returns the wrapping `wk_version` when `self` is [`Self::WorkspaceWrapped`].
+    #[must_use]
+    pub const fn wk_version(self) -> Option<u32> {
+        match self {
+            Self::WorkspaceWrapped { wk_version } => Some(wk_version),
+            Self::PerDeviceEnvelope => None,
+        }
+    }
+
+    /// Canonical non-secret wire/UI string label for this wrapping mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceWrapped { .. } => "workspace_wrapped",
+            Self::PerDeviceEnvelope => "restricted_device_envelopes",
+        }
+    }
+}
+
+/// Result of dual-mode document DEK unwrapping (`workspace_wrapped_dek` or per-device envelope).
+pub struct UnwrappedDocumentDek {
+    /// Unwrapped 256-bit document DEK inside swap-pinned memory.
+    pub dek: SecretBuffer,
+    /// Payload AEAD cipher suite authenticated inside the wrapped envelope.
+    pub cipher_suite: CipherSuite,
+    /// Detected wrapping mode (`WorkspaceWrapped` vs `PerDeviceEnvelope`).
+    pub mode: DekWrappingMode,
+    /// Authoritative current workspace key (`WKEK`) version observed (if available).
+    pub current_wk_version: Option<u32>,
+}
+
+impl core::fmt::Debug for UnwrappedDocumentDek {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UnwrappedDocumentDek")
+            .field("dek", &"[REDACTED]")
+            .field("cipher_suite", &self.cipher_suite)
+            .field("mode", &self.mode)
+            .field("current_wk_version", &self.current_wk_version)
+            .finish()
+    }
+}
+
+/// Optional already-unlocked current workspace key context to avoid redundant manifest
+/// retrieval round-trips when the caller has already unlocked `res_workspace_manifest`.
+pub struct PreUnlockedWorkspaceKey {
+    /// Current active 256-bit `WKEK` held in a [`PurgeRegistry`]-tracked [`SecretBuffer`].
+    pub wkek_handle: SharedSecretHandle<SecretBuffer>,
+    /// Version (`>= 1`) of `wkek_handle`.
+    pub wk_version: u32,
+    /// Opaque blob identifier of the encrypted `WorkspaceManifest` for historical chain lookups.
+    pub manifest_blob_id: String,
+}
+
+impl core::fmt::Debug for PreUnlockedWorkspaceKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PreUnlockedWorkspaceKey")
+            .field("wkek_handle", &"[REDACTED]")
+            .field("wk_version", &self.wk_version)
+            .field("manifest_blob_id", &self.manifest_blob_id)
+            .finish()
+    }
+}
+
+/// Dual-mode document DEK unwrapper shared across `veil-cli` and `veil-desktop`.
+///
+/// - When `retrieved.workspace_wrapped_dek` is `Some(wwd)`:
+///   1. Reuses `pre_unlocked_wkek` if supplied, otherwise retrieves `res_workspace_manifest`
+///      via [`ephemeral_retrieve_verified`] and unwraps current `WKEK(current_wk_version)`
+///      into `op_registry`-tracked swap-pinned memory.
+///   2. If `wwd.wk_version == current_wk_version`, unwraps DEK directly under current `WKEK`.
+///   3. If `wwd.wk_version < current_wk_version`, fetches and decrypts `EncryptedWorkspaceManifest`
+///      from `backend`, walks the authenticated historical WKEK chain via
+///      [`resolve_workspace_key_version`] in `O(1)` pinned pages, unwraps DEK, and immediately
+///      scrubs the decrypted manifest and intermediate keys via `op_registry`.
+///   4. Fails closed if `wwd.wk_version > current_wk_version` or if any authentication fails.
+/// - When `retrieved.workspace_wrapped_dek` is `None`:
+///   - Unwraps via per-device X25519 [`FileKeyEnvelope`] (failing closed if the caller does not
+///     hold an active device envelope, preserving strict `--restricted` isolation).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn unwrap_document_dek_dual_mode(
+    api: &VeilApiClient,
+    store: &SessionStore,
+    session: &LocalSession,
+    pinned_capability_key_fingerprint: Option<&str>,
+    backend: &dyn StorageBackend,
+    op_registry: &PurgeRegistry,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    device_id: &DeviceId,
+    retrieved: &KeyEnvelopeAccessResponseDto,
+    keypair_handle: &SharedSecretHandle<ClientKeyPair>,
+    pre_unlocked_wkek: Option<&PreUnlockedWorkspaceKey>,
+    now: DateTime<Utc>,
+    policy: MemoryLockPolicy,
+) -> Result<UnwrappedDocumentDek, CliError> {
+    if let Some(wwd) = &retrieved.workspace_wrapped_dek {
+        if wwd.status != "active" {
+            return Err(CliError::CapabilityDenied(format!(
+                "workspace wrapped DEK is not active (status `{}`)",
+                wwd.status
+            )));
+        }
+        if wwd.key_version != retrieved.current_key_version {
+            return Err(CliError::CapabilityDenied(format!(
+                "workspace wrapped DEK key_version mismatch: expected {}, got {}",
+                retrieved.current_key_version, wwd.key_version
+            )));
+        }
+
+        let mut owned_wkek_handle: Option<SharedSecretHandle<SecretBuffer>> = None;
+        let (wkek_ref_handle, current_wk_version, manifest_blob_id) =
+            if let Some(pre) = pre_unlocked_wkek {
+                (
+                    &pre.wkek_handle,
+                    pre.wk_version,
+                    pre.manifest_blob_id.clone(),
+                )
+            } else {
+                let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+                let manifest_retrieved = ephemeral_retrieve_verified(
+                    api,
+                    store,
+                    session,
+                    pinned_capability_key_fingerprint,
+                    workspace_id,
+                    &manifest_res_id,
+                    device_id,
+                    None,
+                    now,
+                )
+                .await?;
+                let manifest_env = find_active_device_envelope(
+                    &manifest_retrieved.envelopes,
+                    device_id.as_str(),
+                    manifest_retrieved.current_key_version,
+                )?;
+                let (wkek_buf, _) = keypair_handle.with_lock(|kp| {
+                    unwrap_workspace_key_from_server(
+                        manifest_env,
+                        kp.secret_key(),
+                        workspace_id.as_str(),
+                        device_id.as_str(),
+                        manifest_retrieved.current_key_version,
+                        policy,
+                    )
+                })?;
+                let h = op_registry.register_secret(wkek_buf);
+                let h_ref: &SharedSecretHandle<SecretBuffer> = owned_wkek_handle.insert(h);
+                (
+                    h_ref,
+                    manifest_retrieved.current_key_version,
+                    manifest_retrieved.current_blob_id,
+                )
+            };
+
+        let unwrap_res: Result<(SecretBuffer, CipherSuite), CliError> = match wwd
+            .wk_version
+            .cmp(&current_wk_version)
+        {
+            core::cmp::Ordering::Greater => Err(CliError::CapabilityDenied(format!(
+                "document wrapped under future wk_version {} exceeding caller's active wk_version {current_wk_version}",
+                wwd.wk_version
+            ))),
+            core::cmp::Ordering::Equal => wkek_ref_handle.with_lock(|wkek| {
+                unwrap_dek_with_workspace_key_from_server(
+                    wwd,
+                    wkek,
+                    workspace_id.as_str(),
+                    resource_id.as_str(),
+                    retrieved.current_key_version,
+                    wwd.wk_version,
+                    policy,
+                )
+            }),
+            core::cmp::Ordering::Less => {
+                // Historical WKEK chain resolution: decrypt manifest under current WKEK,
+                // walk `key_chain` in O(1) pinned memory pages, unwrap DEK, and scrub immediately.
+                let crypto_ws_id = workspace_id.to_crypto_id()?;
+                let storage_ws_id = workspace_id.to_storage_id()?;
+                let manifest_addr =
+                    BlobAddress::new(storage_ws_id, BlobId::new(&manifest_blob_id)?);
+
+                let (manifest_bytes, _) =
+                    backend.get_blob(&manifest_addr).await?.into_bytes().await?;
+                let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
+
+                let manifest_key = wkek_ref_handle.with_lock(|wkek| {
+                    let cloned = wkek.try_clone()?;
+                    PayloadKey::from_secret_buffer(cloned)
+                })?;
+                let manifest_key_handle = op_registry.register_secret(manifest_key);
+                let opened_manifest = manifest_key_handle.with_lock(|key| {
+                    encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
+                });
+                manifest_key_handle.purge_now();
+                let manifest = opened_manifest?;
+                let manifest_handle = op_registry.register_secret(manifest);
+
+                let resolved_wkek_res = manifest_handle.with_lock(|m| {
+                    wkek_ref_handle.with_lock(|current_wkek| {
+                        resolve_workspace_key_version(
+                            current_wkek,
+                            current_wk_version,
+                            wwd.wk_version,
+                            workspace_id.as_str(),
+                            &m.key_chain,
+                            policy,
+                        )
+                    })
+                });
+                manifest_handle.purge_now();
+
+                let historical_wkek = resolved_wkek_res?;
+                let historical_wkek_handle = op_registry.register_secret(historical_wkek);
+                let dek_res = historical_wkek_handle.with_lock(|hist_wkek| {
+                    unwrap_dek_with_workspace_key_from_server(
+                        wwd,
+                        hist_wkek,
+                        workspace_id.as_str(),
+                        resource_id.as_str(),
+                        retrieved.current_key_version,
+                        wwd.wk_version,
+                        policy,
+                    )
+                });
+                historical_wkek_handle.purge_now();
+                dek_res
+            }
+        };
+
+        if let Some(owned) = owned_wkek_handle {
+            owned.purge_now();
+        }
+
+        let (dek, cipher_suite) = unwrap_res?;
+        Ok(UnwrappedDocumentDek {
+            dek,
+            cipher_suite,
+            mode: DekWrappingMode::WorkspaceWrapped {
+                wk_version: wwd.wk_version,
+            },
+            current_wk_version: retrieved.current_wk_version.or(Some(current_wk_version)),
+        })
+    } else {
+        let envelope_dto = find_active_device_envelope(
+            &retrieved.envelopes,
+            device_id.as_str(),
+            retrieved.current_key_version,
+        )?;
+        let (dek, cipher_suite) = keypair_handle.with_lock(|kp| {
+            unwrap_file_dek_from_server(
+                envelope_dto,
+                kp.secret_key(),
+                workspace_id.as_str(),
+                resource_id.as_str(),
+                device_id.as_str(),
+                retrieved.current_key_version,
+                policy,
+            )
+        })?;
+        Ok(UnwrappedDocumentDek {
+            dek,
+            cipher_suite,
+            mode: DekWrappingMode::PerDeviceEnvelope,
+            current_wk_version: retrieved.current_wk_version,
+        })
+    }
 }
 
 fn encode_wrapped_key_for_server(
@@ -457,6 +886,114 @@ mod tests {
                 "ws_alpha",
                 "dev_alice_01",
                 2,
+                MemoryLockPolicy::NoLock,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+    }
+
+    #[test]
+    fn workspace_wrapped_dek_codec_roundtrip_and_tamper_rejection() {
+        let wkek = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+        let dek = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+
+        let input = wrap_dek_with_workspace_key_for_server(
+            &dek,
+            &wkek,
+            "ws_team_alpha",
+            "res_doc_42",
+            CipherSuite::Aes256Gcm,
+            CipherSuite::ChaCha20Poly1305,
+            3,
+            2,
+        )
+        .unwrap();
+
+        let dbg = format!("{input:?}");
+        assert!(!dbg.contains(&input.wrapped_dek_ciphertext_b64));
+        assert!(!dbg.contains(&input.nonce_b64));
+
+        let dto = WorkspaceWrappedDekDto {
+            wrapped_dek_id: Uuid::new_v4(),
+            workspace_id: "ws_team_alpha".to_owned(),
+            resource_id: "res_doc_42".to_owned(),
+            key_version: input.key_version,
+            wk_version: input.wk_version,
+            wrap_algorithm: input.wrap_algorithm,
+            payload_cipher_suite: input.payload_cipher_suite,
+            nonce_b64: input.nonce_b64,
+            wrapped_dek_ciphertext_b64: input.wrapped_dek_ciphertext_b64,
+            integrity_tag_b64: input.integrity_tag_b64,
+            aad_context_b64: input.aad_context_b64,
+            status: "active".to_owned(),
+            created_at: Utc::now(),
+            revoked_at: None,
+        };
+
+        let (recovered, payload_suite) = unwrap_dek_with_workspace_key_from_server(
+            &dto,
+            &wkek,
+            "ws_team_alpha",
+            "res_doc_42",
+            2,
+            3,
+            MemoryLockPolicy::NoLock,
+        )
+        .unwrap();
+        assert_eq!(payload_suite, CipherSuite::ChaCha20Poly1305);
+        assert_eq!(recovered.as_slice(), dek.as_slice());
+
+        assert!(matches!(
+            unwrap_dek_with_workspace_key_from_server(
+                &dto,
+                &wkek,
+                "ws_team_alpha",
+                "res_doc_42",
+                2,
+                4,
+                MemoryLockPolicy::NoLock,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        assert!(matches!(
+            unwrap_dek_with_workspace_key_from_server(
+                &dto,
+                &wkek,
+                "ws_team_alpha",
+                "res_doc_42",
+                99,
+                3,
+                MemoryLockPolicy::NoLock,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        let mut revoked = dto.clone();
+        revoked.status = "revoked".to_owned();
+        assert!(matches!(
+            unwrap_dek_with_workspace_key_from_server(
+                &revoked,
+                &wkek,
+                "ws_team_alpha",
+                "res_doc_42",
+                2,
+                3,
+                MemoryLockPolicy::NoLock,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        let mut tampered_aad = dto.clone();
+        tampered_aad.aad_context_b64 = BASE64_STANDARD.encode(b"forged-aad");
+        assert!(matches!(
+            unwrap_dek_with_workspace_key_from_server(
+                &tampered_aad,
+                &wkek,
+                "ws_team_alpha",
+                "res_doc_42",
+                2,
+                3,
                 MemoryLockPolicy::NoLock,
             ),
             Err(CliError::CapabilityDenied(_))

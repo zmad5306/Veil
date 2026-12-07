@@ -47,10 +47,10 @@ use sha2::{Digest as _, Sha256};
 use tauri::State;
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
-    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, decode_x25519_public_key_b64,
-    find_active_device_envelope, manifest_resource_attr_key, parse_cipher_suite_str,
-    unwrap_file_dek_from_server, unwrap_workspace_key_from_server, wrap_algorithm_for_cipher,
-    wrap_file_dek_for_server,
+    PreUnlockedWorkspaceKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
+    decode_x25519_public_key_b64, find_active_device_envelope, manifest_resource_attr_key,
+    parse_cipher_suite_str, unwrap_document_dek_dual_mode, unwrap_workspace_key_from_server,
+    wrap_algorithm_for_cipher, wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
 };
 use veil_cli::{CapabilityAccessMode, LocalSession, SecretText, ephemeral_retrieve_verified};
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
@@ -829,6 +829,12 @@ pub struct EditorSaveDocumentResponseDto {
     pub closed_after_save: bool,
     /// Total number of `Purgeable` secret targets zeroized during save/close cleanup.
     pub purged_targets: usize,
+    /// Non-secret key-wrapping mode (`"workspace_wrapped"` or `"restricted_device_envelopes"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_wrapping_mode: Option<String>,
+    /// Workspace key (`WKEK`) version bound to the saved DEK (team-pool docs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wk_version: Option<u32>,
 }
 
 /// Request payload for `editor_io_close_document`.
@@ -990,16 +996,56 @@ impl EditorIoService {
         lock_unpoisoned(&self.policy).clone()
     }
 
-    /// Attaches a `Weak` purge hook to `state.session_purge_registry()` so `lock_session`,
-    /// `logout`, login switch, window close, and application exit immediately zeroize all
-    /// active in-memory I/O channels and per-channel authentication tokens.
+    /// Attaches `Weak` teardown hooks to `state.session_purge_registry()`,
+    /// `state.watermark_state()` (`#44` fail-closed), `state.register_document_loss_hook`
+    /// (`#46`/`#47` display-protection loss), and `state.register_document_close_hook` so
+    /// lock, logout, login switch, watermark tampering, display-capture protection loss,
+    /// document close, window close, and application exit immediately zeroize active in-memory
+    /// I/O channels and per-channel authentication tokens.
     pub fn attach_to_desktop_state(self: &Arc<Self>, state: &DesktopAppState) -> u64 {
-        let weak = Arc::downgrade(self);
-        state.session_purge_registry().register_hook(move |reason| {
-            if let Some(svc) = weak.upgrade() {
+        let weak_session = Arc::downgrade(self);
+        let hook_id = state.session_purge_registry().register_hook(move |reason| {
+            if let Some(svc) = weak_session.upgrade() {
                 let _ = svc.purge_all_channels(&format!("session_purge:{reason:?}"));
             }
-        })
+        });
+
+        let weak_wm = Arc::downgrade(self);
+        state
+            .watermark_state()
+            .register_fail_closed_hook(move |doc_id, reason| {
+                if let Some(svc) = weak_wm.upgrade() {
+                    let (was_open, _, _) = svc.close_channel(doc_id);
+                    if was_open {
+                        tracing::warn!(
+                            document_session_id = %doc_id,
+                            reason = reason,
+                            "closed and zeroized editor I/O channel on watermark fail-closed"
+                        );
+                    }
+                }
+            });
+
+        let weak_loss = Arc::downgrade(self);
+        state.register_document_loss_hook(move || {
+            if let Some(svc) = weak_loss.upgrade() {
+                svc.purge_all_channels("display_protection_loss")
+            } else {
+                0
+            }
+        });
+
+        let weak_close = Arc::downgrade(self);
+        state.register_document_close_hook(move |doc_id| {
+            if let Some(svc) = weak_close.upgrade() {
+                let (_, purged, _) = svc.close_channel(doc_id);
+                purged
+            } else {
+                0
+            }
+        });
+
+        hook_id
     }
 
     /// Returns the number of currently active in-memory editor I/O channels.
@@ -1684,23 +1730,57 @@ impl EditorIoService {
         }
 
         let current_key_version = retrieved.current_key_version;
-        let current_env = find_active_device_envelope(
-            &retrieved.envelopes,
-            device_id.as_str(),
-            current_key_version,
-        )?;
-        let (current_dek_buf, existing_cipher) = keypair_handle.with_lock(|kp| {
-            unwrap_file_dek_from_server(
-                current_env,
-                kp.secret_key(),
-                core_ws_id.as_str(),
-                resource_id.as_str(),
-                device_id.as_str(),
-                current_key_version,
+        let backend = state.resolve_mounted_storage_backend(&core_ws_id).await?;
+        state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+
+        // Dual-mode DEK unwrap (supporting both team-pool `workspace_wrapped_dek` with current
+        // or historical WKEK chain resolution AND restricted per-device X25519 `FileKeyEnvelope`).
+        let unwrapped = {
+            let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
+            let res = unwrap_document_dek_dual_mode(
+                state.api_client(),
+                state.session_store(),
+                &session_snapshot,
+                state.pinned_capability_key_fingerprint(),
+                backend.as_ref(),
+                &op_registry,
+                &core_ws_id,
+                &resource_id,
+                &device_id,
+                &retrieved,
+                &keypair_handle,
+                None,
+                state.now(),
                 MemoryLockPolicy::BestEffort,
             )
-        })?;
-        let current_dek_key = PayloadKey::from_secret_buffer(current_dek_buf)?;
+            .await;
+            drop(session_snapshot);
+            res?
+        };
+        state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+
+        let existing_cipher = unwrapped.cipher_suite;
+        let is_workspace_wrapped = unwrapped.mode.is_workspace_wrapped();
+        let doc_wk_version = unwrapped.mode.wk_version();
+        let observed_current_wk_version = unwrapped
+            .current_wk_version
+            .or(retrieved.current_wk_version);
+
+        // Fail closed if wrapping mode or wrapped wk_version changed out-of-band.
+        if (save_ctx.is_workspace_wrapped != is_workspace_wrapped
+            && save_ctx.summary.key_wrapping_mode.is_some())
+            || (save_ctx.wrapped_wk_version.is_some()
+                && doc_wk_version.is_some()
+                && save_ctx.wrapped_wk_version != doc_wk_version)
+        {
+            keypair_handle.purge_now();
+            return Err(DesktopError::Conflict(
+                "document key-wrapping mode or wk_version changed out-of-band; close and re-open the document"
+                    .to_owned(),
+            ));
+        }
+
+        let current_dek_key = PayloadKey::from_secret_buffer(unwrapped.dek)?;
         let current_dek_handle = op_registry.register_secret(current_dek_key);
 
         // Step 4: Increment DocumentMetadata revision in memory (clamping against clock skew).
@@ -1716,12 +1796,16 @@ impl EditorIoService {
                 ))
             })?;
 
-        let effective_rotate = self
-            .save_policy()
-            .should_rotate(request.rotate_key, updated_doc_version);
-
-        let backend = state.resolve_mounted_storage_backend(&core_ws_id).await?;
-        state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+        // Lazy DEK rotation trigger: whenever `wk_version` has advanced for a team-pool document
+        // since this document's DEK was wrapped, force fresh DEK rotation under the latest WKEK!
+        let wk_advanced = match (doc_wk_version, observed_current_wk_version) {
+            (Some(doc_wk), Some(latest_wk)) => latest_wk > doc_wk,
+            _ => false,
+        };
+        let effective_rotate = wk_advanced
+            || self
+                .save_policy()
+                .should_rotate(request.rotate_key, updated_doc_version);
 
         let storage_ws_id = core_ws_id.to_storage_id()?;
         let old_blob_name = OpaqueBlobName::parse(&save_ctx.summary.opaque_blob_id)?;
@@ -1733,6 +1817,7 @@ impl EditorIoService {
             committed_blob_meta,
             final_key_version,
             final_cipher,
+            final_wk_version,
             ciphertext_bytes,
             revoked_previous_envelopes,
             stored_new_envelopes,
@@ -1741,6 +1826,15 @@ impl EditorIoService {
             // -------------------------------------------------------------------
             // Branch A: Crash-Safe Key Rotation Save + POST /v1/keys/rotate + Rollback
             // -------------------------------------------------------------------
+            if is_workspace_wrapped && !request.additional_recipient_users.is_empty() {
+                keypair_handle.purge_now();
+                current_dek_handle.purge_now();
+                return Err(DesktopError::InvalidInput(
+                    "additional_recipient_users is only valid for restricted per-device documents; team-pool documents inherit workspace membership via WKEK"
+                        .to_owned(),
+                ));
+            }
+
             let new_key_version = current_key_version.checked_add(1).ok_or_else(|| {
                 DesktopError::InvalidInput(
                     "resource key_version overflow during rotation".to_owned(),
@@ -1772,7 +1866,7 @@ impl EditorIoService {
                 }));
             }
 
-            // Unlock workspace manifest (if present) so collaborators & opaque blob reference update cleanly.
+            // Unlock workspace manifest (required for team-pool WKEK->DEK rotation; optional for legacy).
             let manifest_ctx = unlock_manifest_for_rotation(
                 state,
                 &op_registry,
@@ -1792,51 +1886,75 @@ impl EditorIoService {
                 initial_switch_epoch,
             )?;
 
-            // Treat server-authoritative `active_recipient_user_ids` as the exclusive source
-            // of active collaborators whenever present so collaborators revoked on this resource
-            // (whose stale IDs may still remain in `WorkspaceManifest` `shares:<resource_id>`)
-            // are never resurrected with a fresh rotated DEK envelope. Only fall back to reading
-            // `WorkspaceManifest` `shares:<resource_id>` when `active_recipient_user_ids` is empty
-            // (e.g., backwards compatibility with a legacy server that omits the field).
-            let tracked_collaborators: BTreeSet<String> =
-                if !retrieved.active_recipient_user_ids.is_empty() {
-                    retrieved
-                        .active_recipient_user_ids
-                        .iter()
-                        .cloned()
-                        .collect()
-                } else if let Some(mctx) = &manifest_ctx {
-                    let from_manifest = read_tracked_collaborators(
-                        backend.as_ref(),
-                        &op_registry,
-                        &crypto_ws_id,
-                        mctx,
-                        resource_id.as_str(),
-                    )
-                    .await?;
-                    state.verify_save_session_continuity(
-                        expected_session_id,
-                        doc_id,
-                        initial_switch_epoch,
-                    )?;
-                    from_manifest
-                } else {
-                    BTreeSet::new()
+            if is_workspace_wrapped {
+                let Some(mctx) = manifest_ctx.as_ref() else {
+                    return Err(DesktopError::Config(
+                        "workspace manifest is required to rotate a team-pool WKEK-wrapped document"
+                            .to_owned(),
+                    ));
                 };
+                if let Some(prev_wk) = doc_wk_version
+                    && mctx.wk_version < prev_wk
+                {
+                    mctx.purge_now();
+                    return Err(DesktopError::Conflict(format!(
+                        "unlocked workspace wk_version {} is older than document wk_version {prev_wk}",
+                        mctx.wk_version
+                    )));
+                }
+            }
 
-            let (target_recipients, surviving_collaborators) = collect_target_device_pubkeys(
-                state,
-                &save_ctx.session_handle,
-                expected_session_id,
-                doc_id,
-                initial_switch_epoch,
-                &core_ws_id,
-                &resource_id,
-                &device_id,
-                &request.additional_recipient_users,
-                &tracked_collaborators,
-            )
-            .await?;
+            // Only restricted per-device docs collect collaborator device pubkeys.
+            // Team-pool docs wrap ONCE under latest WKEK (O(1), zero fan-out!).
+            let (target_recipients, surviving_collaborators) = if is_workspace_wrapped {
+                (Vec::new(), BTreeSet::new())
+            } else {
+                // Treat server-authoritative `active_recipient_user_ids` as the exclusive source
+                // of active collaborators whenever present so collaborators revoked on this resource
+                // (whose stale IDs may still remain in `WorkspaceManifest` `shares:<resource_id>`)
+                // are never resurrected with a fresh rotated DEK envelope. Only fall back to reading
+                // `WorkspaceManifest` `shares:<resource_id>` when `active_recipient_user_ids` is empty
+                // (e.g., backwards compatibility with a legacy server that omits the field).
+                let tracked_collaborators: BTreeSet<String> =
+                    if !retrieved.active_recipient_user_ids.is_empty() {
+                        retrieved
+                            .active_recipient_user_ids
+                            .iter()
+                            .cloned()
+                            .collect()
+                    } else if let Some(mctx) = &manifest_ctx {
+                        let from_manifest = read_tracked_collaborators(
+                            backend.as_ref(),
+                            &op_registry,
+                            &crypto_ws_id,
+                            mctx,
+                            resource_id.as_str(),
+                        )
+                        .await?;
+                        state.verify_save_session_continuity(
+                            expected_session_id,
+                            doc_id,
+                            initial_switch_epoch,
+                        )?;
+                        from_manifest
+                    } else {
+                        BTreeSet::new()
+                    };
+
+                collect_target_device_pubkeys(
+                    state,
+                    &save_ctx.session_handle,
+                    expected_session_id,
+                    doc_id,
+                    initial_switch_epoch,
+                    &core_ws_id,
+                    &resource_id,
+                    &device_id,
+                    &request.additional_recipient_users,
+                    &tracked_collaborators,
+                )
+                .await?
+            };
 
             state.verify_save_session_continuity(
                 expected_session_id,
@@ -1875,23 +1993,49 @@ impl EditorIoService {
             })?;
             let ct_len = u64::try_from(rotated_ciphertext.len()).unwrap_or(u64::MAX);
 
-            let mut rotated_envelopes = Vec::with_capacity(target_recipients.len());
-            for (recipient_user, recipient_dev, recipient_pk) in &target_recipients {
-                let wrapped = new_dek_buf_handle.with_lock(|dek| {
-                    wrap_file_dek_for_server(
-                        dek,
-                        core_ws_id.as_str(),
-                        resource_id.as_str(),
-                        recipient_user,
-                        recipient_dev,
-                        new_cipher,
-                        new_key_version,
-                        wrap_alg,
-                        recipient_pk,
-                    )
-                })?;
-                rotated_envelopes.push(wrapped);
-            }
+            let (rotated_envelopes, rotated_workspace_dek, target_wk_version) =
+                if is_workspace_wrapped {
+                    let mctx = manifest_ctx.as_ref().ok_or_else(|| {
+                        DesktopError::Config(
+                            "workspace manifest is required to rotate a team-pool WKEK-wrapped document"
+                                .to_owned(),
+                        )
+                    })?;
+                    let wwd = new_dek_buf_handle.with_lock(|dek| {
+                        mctx.wkek_buf_handle.with_lock(|wkek| {
+                            wrap_dek_with_workspace_key_for_server(
+                                dek,
+                                wkek,
+                                core_ws_id.as_str(),
+                                resource_id.as_str(),
+                                mctx.manifest_cipher,
+                                new_cipher,
+                                mctx.wk_version,
+                                new_key_version,
+                            )
+                        })
+                    })?;
+                    (Vec::new(), Some(wwd), Some(mctx.wk_version))
+                } else {
+                    let mut envelopes = Vec::with_capacity(target_recipients.len());
+                    for (recipient_user, recipient_dev, recipient_pk) in &target_recipients {
+                        let wrapped = new_dek_buf_handle.with_lock(|dek| {
+                            wrap_file_dek_for_server(
+                                dek,
+                                core_ws_id.as_str(),
+                                resource_id.as_str(),
+                                recipient_user,
+                                recipient_dev,
+                                new_cipher,
+                                new_key_version,
+                                wrap_alg,
+                                recipient_pk,
+                            )
+                        })?;
+                        envelopes.push(wrapped);
+                    }
+                    (envelopes, None, None)
+                };
 
             // Immediately scrub rotated DEK before network/storage I/O.
             new_dek_key_handle.purge_now();
@@ -1991,23 +2135,41 @@ impl EditorIoService {
                 }));
             }
 
-            // Step A2: Submit rotated wrapped envelopes to veil-server; on ANY failure,
-            // immediately roll back and delete the uncommitted new blob!
+            // Step A2: Submit rotated wrapped DEK (O(1) WKEK->DEK or restricted per-device)
+            // to veil-server; on ANY failure, immediately roll back and delete the uncommitted new blob!
             let rotate_res = {
                 let session_snapshot = save_ctx.session_handle.with_lock(|s| s.clone());
-                let res = state
-                    .api_client()
-                    .rotate_keys(
-                        &session_snapshot.access_token,
-                        session_snapshot.step_up_token.as_ref(),
-                        &core_ws_id,
-                        &resource_id,
-                        new_blob_name.as_str(),
-                        new_key_version,
-                        &device_id,
-                        &rotated_envelopes,
-                    )
-                    .await;
+                let res = if let Some(ref wwd) = rotated_workspace_dek {
+                    state
+                        .api_client()
+                        .rotate_workspace_wrapped_dek(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &core_ws_id,
+                            &resource_id,
+                            new_blob_name.as_str(),
+                            new_key_version,
+                            Some(current_key_version),
+                            &device_id,
+                            wwd,
+                        )
+                        .await
+                } else {
+                    state
+                        .api_client()
+                        .rotate_keys_checked(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &core_ws_id,
+                            &resource_id,
+                            new_blob_name.as_str(),
+                            new_key_version,
+                            Some(current_key_version),
+                            &device_id,
+                            &rotated_envelopes,
+                        )
+                        .await
+                };
                 drop(session_snapshot);
                 res
             };
@@ -2025,6 +2187,7 @@ impl EditorIoService {
                     return Err(err.into());
                 }
             };
+            let committed_wk_version = rotate_resp.wk_version.or(target_wk_version);
 
             // Step A3: Update WorkspaceManifest with optimistic-concurrency retry.
             // Because `POST /v1/keys/rotate` has already committed on `veil-server`, if manifest
@@ -2044,16 +2207,18 @@ impl EditorIoService {
                             manifest_resource_attr_key(&doc_virtual_path),
                             resource_id.as_str().to_owned(),
                         );
-                        set_manifest_shares(
-                            manifest,
-                            resource_id.as_str(),
-                            &surviving_collaborators,
-                        );
+                        if !is_workspace_wrapped {
+                            set_manifest_shares(
+                                manifest,
+                                resource_id.as_str(),
+                                &surviving_collaborators,
+                            );
+                        }
                         Ok(())
                     },
                 )
                 .await;
-                mctx.wkek_handle.purge_now();
+                mctx.purge_now();
                 match rev_res {
                     Ok(rev) => Some(rev),
                     Err(manifest_err) => {
@@ -2076,6 +2241,8 @@ impl EditorIoService {
                                     blob_version: committed_meta.version.clone(),
                                     key_version: rotate_resp.current_key_version,
                                     cipher_suite: new_cipher.as_str().to_owned(),
+                                    is_workspace_wrapped,
+                                    wrapped_wk_version: committed_wk_version,
                                     metadata: next_meta,
                                     plaintext: next_plaintext,
                                     plaintext_bytes: plaintext_len_u64,
@@ -2126,6 +2293,7 @@ impl EditorIoService {
                 committed_meta,
                 rotate_resp.current_key_version,
                 new_cipher,
+                committed_wk_version,
                 ct_len,
                 rotate_resp.revoked_previous_envelopes,
                 rotate_resp.stored_new_envelopes,
@@ -2185,6 +2353,7 @@ impl EditorIoService {
                 committed_meta,
                 current_key_version,
                 target_cipher,
+                doc_wk_version,
                 ct_len,
                 0u64,
                 0u64,
@@ -2223,6 +2392,8 @@ impl EditorIoService {
                     blob_version: committed_blob_meta.version.clone(),
                     key_version: final_key_version,
                     cipher_suite: final_cipher.as_str().to_owned(),
+                    is_workspace_wrapped,
+                    wrapped_wk_version: final_wk_version,
                     metadata: next_meta,
                     plaintext: next_plaintext,
                     plaintext_bytes: plaintext_len_u64,
@@ -2245,12 +2416,20 @@ impl EditorIoService {
         let op_report = op_registry.on_file_close();
         purged_targets = purged_targets.saturating_add(op_report.purged_targets);
 
+        let key_wrapping_mode = if is_workspace_wrapped {
+            "workspace_wrapped".to_owned()
+        } else {
+            "restricted_device_envelopes".to_owned()
+        };
+
         tracing::info!(
             document_session_id = %doc_id,
             workspace_id = %core_ws_id,
             resource_id = %resource_id,
             rotated = effective_rotate,
+            lazy_wk_rotation = wk_advanced,
             key_version = final_key_version,
+            wk_version = ?final_wk_version,
             document_version = updated_doc_version,
             closed_after_save = request.close_after_save,
             "committed in-memory editor save atomically to blind storage"
@@ -2278,6 +2457,8 @@ impl EditorIoService {
             manifest_revision,
             closed_after_save: request.close_after_save,
             purged_targets,
+            key_wrapping_mode: Some(key_wrapping_mode),
+            wk_version: final_wk_version,
         })
     }
 
@@ -2355,8 +2536,25 @@ impl Drop for EditorIoService {
 
 pub(crate) struct UnlockedManifestContext {
     pub(crate) wkek_handle: SharedSecretHandle<PayloadKey>,
+    pub(crate) wkek_buf_handle: SharedSecretHandle<SecretBuffer>,
+    pub(crate) wk_version: u32,
     pub(crate) manifest_addr: BlobAddress,
     pub(crate) manifest_cipher: CipherSuite,
+}
+
+impl UnlockedManifestContext {
+    pub(crate) fn purge_now(&self) {
+        self.wkek_handle.purge_now();
+        self.wkek_buf_handle.purge_now();
+    }
+
+    pub(crate) fn pre_unlocked_wkek(&self) -> PreUnlockedWorkspaceKey {
+        PreUnlockedWorkspaceKey {
+            wkek_handle: self.wkek_buf_handle.clone(),
+            wk_version: self.wk_version,
+            manifest_blob_id: self.manifest_addr.blob_id.as_str().to_owned(),
+        }
+    }
 }
 
 fn manifest_shares_attr_key(resource_id: &str) -> String {
@@ -2472,11 +2670,14 @@ pub(crate) async fn unlock_manifest_with_mode(
                     MemoryLockPolicy::BestEffort,
                 )
             })?;
-            let wkek_key = PayloadKey::from_secret_buffer(wkek_buf)?;
+            let wkek_key = PayloadKey::from_secret_buffer(wkek_buf.try_clone()?)?;
             let wkek_handle = op_registry.register_secret(wkek_key);
+            let wkek_buf_handle = op_registry.register_secret(wkek_buf);
             let manifest_blob_id = BlobId::new(&resp.current_blob_id)?;
             Ok(Some(UnlockedManifestContext {
                 wkek_handle,
+                wkek_buf_handle,
+                wk_version: resp.current_key_version,
                 manifest_addr: BlobAddress::new(storage_ws_id.clone(), manifest_blob_id),
                 manifest_cipher,
             }))
@@ -2593,7 +2794,7 @@ pub(crate) async fn rollback_uncommitted_blob(
         let _ = backend.delete_blob(new_blob_addr, None).await;
     }
     if let Some(mctx) = manifest_ctx {
-        mctx.wkek_handle.purge_now();
+        mctx.purge_now();
     }
 }
 

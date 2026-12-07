@@ -829,7 +829,7 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
         .await;
     let resource_id = enc_out["resource_id"].as_str().unwrap().to_owned();
 
-    // Share with Bob (viewer -> ViewOnly capability).
+    // Onboard Bob (viewer -> ViewOnly capability) with O(1) WKEK wrap.
     h.advance_totp_window();
     let mut share_in = ScriptedSecretInput::from_stdin_lines([
         "Alice2Passphrase!2026".to_owned(),
@@ -839,12 +839,11 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
         .run_cli(
             &alice_cfg,
             &[
-                "share",
+                "workspace",
+                "add-member",
                 "--workspace-id",
                 &workspace_id,
-                "--resource-id",
-                &resource_id,
-                "--recipient-user",
+                "--user-id",
                 &bob_user_id,
                 "--passphrase-stdin",
                 "--totp-stdin",

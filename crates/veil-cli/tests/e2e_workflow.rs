@@ -677,6 +677,7 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
                 "/Board/2026/Q4_Acquisition_Term_Sheet.docx",
                 "--cipher",
                 "aes256gcm",
+                "--restricted",
                 "--passphrase-stdin",
                 "--totp-stdin",
             ],
@@ -690,6 +691,7 @@ async fn full_three_tier_alice_bob_lifecycle_rotation_sharing_and_revocation() {
     assert_eq!(enc_json["key_version"], 1);
     assert_eq!(enc_json["cipher_suite"], "aes-256-gcm");
     assert_eq!(enc_json["stored_envelopes"], 1);
+    assert_eq!(enc_json["wrapping_mode"], "restricted_device_envelopes");
     assert_eq!(enc_json["manifest_revision"], 2);
 
     // Zero-knowledge assertion: Nextcloud sync dir has ZERO plaintext filenames, extensions, or payload bytes.
