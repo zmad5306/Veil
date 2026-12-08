@@ -14,7 +14,7 @@ Veil layers independent controls across dependency resolution, build execution, 
 
 | Threat Vector | Concrete Risk to Veil | Repository Control | Enforcement Mechanism |
 | --- | --- | --- | --- |
-| **Compromised / Vulnerable Rust Crate** | Known CVE, yanked release, or unmaintained/unsound crate compiled into `veil-cli`, `veil-desktop`, `veil-lok-worker`, or `veil-server`. | `deny.toml` (`[advisories]`), `.cargo/audit.toml` | `cargo deny --locked check` (`yanked = "deny"`, `unmaintained = "all"`, `unsound = "all"`) and `cargo audit --deny warnings` in CI (`supply-chain-audit`) and `release.yml` (`security-gates`). Any temporary transitive ignore requires an explicit justification and expiration date. |
+| **Compromised / Vulnerable Rust Crate** | Known CVE, yanked release, or unmaintained/unsound crate compiled into `veil-cli`, `veil-desktop`, `veil-lok-worker`, or `veil-server`. | `deny.toml` (`[advisories]`), `.cargo/audit.toml` | `cargo deny check` (`yanked = "deny"`, `unmaintained = "all"`, `unsound = "all"`) and `cargo audit` in `.github/workflows/ci.yml` (`supply-chain-audit`), and `cargo deny --locked check` + `cargo audit --deny warnings` in `.github/workflows/release.yml` (`security-gates`). Any temporary transitive ignore requires an explicit justification and expiration date. |
 | **Cryptographic Crate Confusion / Duplication** | Silent duplicate versions of critical cryptographic crates causing inconsistent verification or missed security fixes. | `deny.toml` (`[bans]`) | `wildcards = "deny"`, `allow-wildcard-paths = true` (with `publish = false` across workspace crates), and per-crate `deny-multiple-versions = true` for `fips203`, `aes-gcm`, `x25519-dalek`, `ed25519-dalek`, `argon2`, `zeroize`, `rustls`, and `ring`. |
 | **Rogue Registry / Git Override / License Drift** | Dependency hijacked via third-party registry, mutable git URL, or incompatible license. | `deny.toml` (`[sources]`, `[licenses]`) | `unknown-registry = "deny"`, `unknown-git = "deny"`, `allow-registry = ["https://github.com/rust-lang/crates.io-index"]`, minimal verified SPDX allow-list (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `CDLA-Permissive-2.0`) plus crate-scoped `MPL-2.0` exceptions for existing Tauri transitive crates only. |
 | **Compiler / Lockfile Drift** | Silent `Cargo.lock` mutation or floating Rust toolchain introducing unreviewed code or behavior changes. | `rust-toolchain.toml`, `Cargo.lock` | Exact toolchain pin (`channel = "1.100.1"` with `rustfmt` and `clippy`) and mandatory `--locked` on every Cargo command in `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `scripts/verify-memory-scrubbing.sh`. |
@@ -254,14 +254,16 @@ for asset in SHA256SUMS veil-rust-workspace.cdx.json veil-desktop-ui.cdx.json; d
 done
 ```
 
-For air-gapped enterprise environments, export the attestation bundle on an internet-connected staging host (`gh attestation download "${ARCHIVE}" --repo zmad5306/Veil`) and verify offline with `gh attestation verify "${ARCHIVE}" --bundle <bundle.jsonl> --repo zmad5306/Veil --custom-trusted-root <trusted_root.json>`.
+For air-gapped enterprise environments, export the attestation bundle on an internet-connected staging host (`gh attestation download "${ARCHIVE}" --repo zmad5306/Veil`) and verify offline with `gh attestation verify "${ARCHIVE}" --bundle <bundle.jsonl> --repo zmad5306/Veil --custom-trusted-root <trusted_root.jsonl>`.
 
 ### 6.2 Verify `SHA256SUMS` (and Optional GPG Signature)
 
 ```bash
-# Linux / macOS
+# Linux (GNU coreutils) / macOS
 gpg --verify SHA256SUMS.asc SHA256SUMS   # if detached GPG signature is attached
 sha256sum -c --ignore-missing SHA256SUMS
+# On stock macOS without GNU coreutils, use:
+# shasum -a 256 -c --ignore-missing SHA256SUMS
 ```
 
 ```powershell
@@ -281,7 +283,7 @@ Get-Content .\SHA256SUMS | ForEach-Object {
 Every Rust release binary (`veil-cli`, `veil-desktop`, `veil-lok-worker`, `veil-server`) is compiled with `cargo auditable build --release --locked`, embedding a compressed JSON dependency manifest inside the executable (`.dep-v0` section):
 
 ```bash
-# Install rust-audit-info (or use cargo-audit --bin)
+# Install rust-audit-info (or use cargo audit bin)
 cargo install --locked rust-audit-info
 
 # Extract and inspect the exact crate tree compiled into a release binary
@@ -338,7 +340,7 @@ node --version       # Expected: v22.23.5
 # 3. Rebuild frontend with zero lifecycle scripts & verify non-placeholder bundle
 npm --prefix crates/veil-desktop/ui ci --ignore-scripts
 npm --prefix crates/veil-desktop/ui run build
-grep -qv "Veil — Frontend Not Built" crates/veil-desktop/ui/dist/index.html
+! grep -q "Veil — Frontend Not Built" crates/veil-desktop/ui/dist/index.html
 
 # 4. Rebuild Rust release binaries with identical flags
 CARGO_INCREMENTAL=0 cargo auditable build --release --locked \
@@ -360,7 +362,7 @@ While `cargo-deny` and `cargo-audit` block known CVEs, yanked crates, disallowed
 | Phase | Milestone | Scope & Exit Criteria |
 | --- | --- | --- |
 | **Phase 1: Bootstrap & Trusted Imports** | Initialize `supply-chain/` | Run `cargo vet init`, configure `supply-chain/config.toml` importing Mozilla, Google, and Bytecode Alliance audit sets, and record baseline unaudited exemptions in `supply-chain/config.toml` (guarded by `.github/CODEOWNERS`). |
-| **Phase 2: Tier-1 Critical Crate Audits** | Eliminate exemptions on high-risk crates | Prioritize human audits (`safe-to-run` / `safe-to-deploy` / `crypto-safe`) for: (a) **all `build.rs` build scripts and `proc-macro` crates** (which execute arbitrary code during compilation), (b) **`veil-crypto` dependencies** (`fips203`, `aes-gcm`, `chacha20poly1305`, `x25519-dalek`, `ed25519-dalek`, `argon2`, `hkdf`, `sha2`, `zeroize`), and (c) **`veil-sandbox` FFI crates** (`libc`, `windows-sys`, `core-foundation`, `security-framework`). |
+| **Phase 2: Tier-1 Critical Crate Audits** | Eliminate exemptions on high-risk crates | Prioritize human audits (`safe-to-run` / `safe-to-deploy` / `crypto-safe`) for: (a) **all `build.rs` build scripts and `proc-macro` crates** (which execute arbitrary code during compilation), (b) **`veil-crypto` dependencies** (`fips203`, `aes-gcm`, `chacha20poly1305`, `x25519-dalek`, `ed25519-dalek`, `argon2`, `hkdf`, `sha2`, `zeroize`), and (c) **`veil-sandbox` FFI crates** (`libc`, `windows-sys`, `windows`, `core-foundation`, `objc2`, `objc2-app-kit`, `objc2-foundation`). |
 | **Phase 3: CI & Release Gate Enforcement** | Ratchet — zero new unaudited crates | Add `cargo vet --locked` to `.github/workflows/ci.yml` (`supply-chain-audit`) and `.github/workflows/release.yml` (`security-gates`). Every Dependabot or manual `Cargo.lock` bump MUST be covered by an imported audit or an explicit `cargo vet diff <crate> <old> <new>` review commit. |
 | **Phase 4: Full Workspace Burn-Down** | Zero exemptions on shipped client crates | Retire remaining baseline exemptions across networking, Tauri runtime, and storage crates; publish Veil's own `supply-chain/audits.toml` for ecosystem reuse. |
 
@@ -373,13 +375,13 @@ While `cargo-deny` and `cargo-audit` block known CVEs, yanked crates, disallowed
 version = "0.10"
 
 [imports.mozilla]
-url = "https://raw.githubusercontent.com/mozilla/cargo-vet/main/audits.toml"
+url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 
 [imports.google]
 url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
 
 [imports.bytecode-alliance]
-url = "https://raw.githubusercontent.com/bytecodealliance/cargo-vet/main/audits.toml"
+url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-chain/audits.toml"
 
 # Enforce strict `crypto-safe` criteria on Veil's cryptographic core
 [policy.veil-crypto]

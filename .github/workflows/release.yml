@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Safe dry-run mode (runs gates, builds, entitlement checks, SBOMs, checksums, and provenance without publishing a GitHub Release or needing Apple/Windows signing secrets)"
+        description: "Safe dry-run mode (workflow_dispatch strictly supports dry_run=true; production GitHub Releases must be triggered by pushing a v* tag)"
         required: true
         type: boolean
         default: true
@@ -53,9 +53,14 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           if [ "$EVENT_NAME" = "push" ]; then
             LABEL="$REF_NAME"
           else
+            if [[ "${DRY_RUN:-}" != "true" ]]; then
+              echo "::error::workflow_dispatch only supports dry_run=true; production GitHub Releases must be triggered by pushing a v* tag." >&2
+              exit 1
+            fi
             RAW_LABEL="${INPUT_LABEL:-dry-run}"
             SHORT_SHA="${COMMIT_SHA:0:12}"
             LABEL="${RAW_LABEL}-${SHORT_SHA}"
@@ -330,8 +335,7 @@ jobs:
                   licenses: [{ expression: "MIT OR Apache-2.0" }],
                   externalReferences: [
                     { type: "vcs", url: "https://github.com/zmad5306/Veil" }
-                  ],
-                  components: [.[].metadata.component | del(.components)]
+                  ]
                 },
                 properties: .[0].metadata.properties
               },
@@ -376,7 +380,12 @@ jobs:
               echo "::error::SBOM file missing or empty: $sbom" >&2
               exit 1
             fi
-            jq -e '.bomFormat == "CycloneDX" and (.components | type == "array") and (.components | length > 0)' "$sbom" >/dev/null
+            jq -e '
+              .bomFormat == "CycloneDX"
+              and (.components | type == "array")
+              and (.components | length > 0)
+              and (([.. | objects | ."bom-ref"? // empty] | length) == ([.. | objects | ."bom-ref"? // empty] | unique | length))
+            ' "$sbom" >/dev/null
             echo "Validated $sbom: specVersion=$(jq -r '.specVersion' "$sbom"), components=$(jq '.components | length' "$sbom")"
           done
 
