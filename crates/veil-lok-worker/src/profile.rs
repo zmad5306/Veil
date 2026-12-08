@@ -1379,7 +1379,9 @@ mod tests {
     fn windows_canonicalize_reparse_check_accepts_clean_dir_and_rejects_unc_or_mismatch()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let clean = canonical_test_base(root.path());
+        let canon = fs::canonicalize(root.path())?;
+        let canon_str = canon.to_string_lossy();
+        let clean = PathBuf::from(canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str));
         verify_windows_no_reparse_ancestors_via_canonicalize(&clean)?;
 
         assert_eq!(
