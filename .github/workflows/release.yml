@@ -1,0 +1,505 @@
+name: Release (Verifiable Build & SLSA Provenance)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Safe dry-run mode (runs gates, builds, entitlement checks, SBOMs, checksums, and provenance without publishing a GitHub Release or needing Apple/Windows signing secrets)"
+        required: true
+        type: boolean
+        default: true
+      release_label:
+        description: "Optional version label for workflow_dispatch archive filenames (alphanumeric, '.', '_', '-' only)"
+        required: false
+        type: string
+        default: "dry-run"
+
+# Deny-by-default: each job grants only the minimal permissions it requires.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Disable incremental compilation for clean, deterministic release builds.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  security-gates:
+    name: Pre-Release Security Gates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version_label: ${{ steps.resolve-version.outputs.version_label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve and sanitize release version label
+        id: resolve-version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          INPUT_LABEL: ${{ inputs.release_label }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            LABEL="$REF_NAME"
+          else
+            RAW_LABEL="${INPUT_LABEL:-dry-run}"
+            SHORT_SHA="${COMMIT_SHA:0:12}"
+            LABEL="${RAW_LABEL}-${SHORT_SHA}"
+          fi
+          if [[ ! "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "::error::Invalid release version label: '$LABEL' (allowed: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$)" >&2
+            exit 1
+          fi
+          echo "version_label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version label: $LABEL (event=$EVENT_NAME, dry_run=${DRY_RUN:-false})"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.23.5"
+          package-manager-cache: false
+
+      - name: Run cargo-deny policy check (advisories, bans, licenses, sources)
+        shell: bash
+        run: cargo deny --locked check
+
+      - name: Run cargo-audit RustSec check
+        shell: bash
+        run: cargo audit --deny warnings
+
+      - name: Install, audit, and test desktop UI (zero lifecycle scripts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix crates/veil-desktop/ui ci --ignore-scripts
+          npm --prefix crates/veil-desktop/ui audit --audit-level=high
+          npm --prefix crates/veil-desktop/ui test
+
+      - name: Audit unsafe-code boundaries
+        shell: bash
+        run: bash scripts/audit-unsafe.sh
+
+      - name: Verify macOS entitlement manifests and Seatbelt profile
+        shell: bash
+        run: bash scripts/verify-macos-entitlements.sh --manifest-only
+
+  build-artifacts:
+    name: Build Release Artifacts (${{ matrix.target }})
+    needs:
+      - security-gates
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            bin_ext: ""
+          - os: macos-latest
+            target: macos-aarch64
+            bin_ext: ""
+          - os: windows-latest
+            target: windows-x86_64
+            bin_ext: ".exe"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux Tauri v2 system dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            pkg-config
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.23.5"
+          package-manager-cache: false
+
+      - name: Build desktop UI and verify non-placeholder bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix crates/veil-desktop/ui ci --ignore-scripts
+          npm --prefix crates/veil-desktop/ui run build
+
+          INDEX_HTML="crates/veil-desktop/ui/dist/index.html"
+          ASSETS_DIR="crates/veil-desktop/ui/dist/assets"
+          if [ ! -f "$INDEX_HTML" ]; then
+            echo "::error::Expected built UI file missing: $INDEX_HTML" >&2
+            exit 1
+          fi
+          if grep -q "Veil — Frontend Not Built" "$INDEX_HTML"; then
+            echo "::error::Placeholder UI detected in $INDEX_HTML; refusing to package release" >&2
+            exit 1
+          fi
+          if [ ! -d "$ASSETS_DIR" ] || [ -z "$(ls -A "$ASSETS_DIR")" ]; then
+            echo "::error::Built UI assets directory is missing or empty: $ASSETS_DIR" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-auditable@0.7.8
+
+      - name: Build auditable release binaries (--release --locked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo auditable build --release --locked \
+            --bin veil-cli \
+            --bin veil-desktop \
+            --bin veil-lok-worker \
+            --bin veil-server
+
+      - name: Embed and verify macOS App Sandbox entitlements
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/verify-macos-entitlements.sh --manifest-only
+          # Ad-hoc sign with repository entitlements manifests so dry-runs and
+          # unsigned CI builds verify exact embedded entitlement plists without
+          # requiring commercial Apple Developer ID secrets.
+          codesign --force --sign - \
+            --entitlements crates/veil-sandbox/profiles/macos/veil-desktop.entitlements \
+            target/release/veil-desktop
+          codesign --force --sign - \
+            --entitlements crates/veil-sandbox/profiles/macos/veil-helper.entitlements \
+            target/release/veil-lok-worker
+          bash scripts/verify-macos-entitlements.sh --binary target/release/veil-desktop --role desktop
+          bash scripts/verify-macos-entitlements.sh --binary target/release/veil-lok-worker --role helper
+
+      - name: Stage release artifacts
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ needs.security-gates.outputs.version_label }}
+          TARGET_NAME: ${{ matrix.target }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="veil-${VERSION_LABEL}-${TARGET_NAME}"
+          STAGE_DIR="release-stage/${BUNDLE_NAME}"
+          rm -rf release-stage release-out
+          mkdir -p "$STAGE_DIR" release-out
+
+          for bin in veil-cli veil-desktop veil-lok-worker veil-server; do
+            SRC="target/release/${bin}${BIN_EXT}"
+            if [ ! -f "$SRC" ]; then
+              echo "::error::Expected release binary missing: $SRC" >&2
+              exit 1
+            fi
+            cp "$SRC" "$STAGE_DIR/"
+          done
+
+          cp -R crates/veil-sandbox/profiles "$STAGE_DIR/profiles"
+          cp README.md "$STAGE_DIR/"
+          shopt -s nullglob
+          for lic in LICENSE*; do
+            cp "$lic" "$STAGE_DIR/"
+          done
+
+      - name: Package Unix release archive (.tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ needs.security-gates.outputs.version_label }}
+          TARGET_NAME: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="veil-${VERSION_LABEL}-${TARGET_NAME}"
+          tar -czf "release-out/${BUNDLE_NAME}.tar.gz" -C release-stage "$BUNDLE_NAME"
+          ls -lh "release-out/${BUNDLE_NAME}.tar.gz"
+
+      - name: Package Windows release archive (.zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION_LABEL: ${{ needs.security-gates.outputs.version_label }}
+          TARGET_NAME: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleName = "veil-$($env:VERSION_LABEL)-$($env:TARGET_NAME)"
+          $stageDir = Join-Path "release-stage" $bundleName
+          $archivePath = Join-Path "release-out" "$bundleName.zip"
+          Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
+          Get-Item $archivePath
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-archive-${{ matrix.target }}
+          path: release-out/veil-*
+          if-no-files-found: error
+          retention-days: 14
+
+  sbom:
+    name: Generate CycloneDX SBOMs (Rust + Desktop UI)
+    needs:
+      - security-gates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-cyclonedx@0.5.10
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.23.5"
+          package-manager-cache: false
+
+      - name: Generate Rust workspace CycloneDX 1.5 JSON SBOM
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ needs.security-gates.outputs.version_label }}
+        run: |
+          set -euo pipefail
+          mkdir -p sbom-out
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          cargo cyclonedx --format json --spec-version 1.5 --target all
+
+          mapfile -t CRATE_SBOMS < <(LC_ALL=C find crates -maxdepth 2 -name '*.cdx.json' | LC_ALL=C sort)
+          if [ "${#CRATE_SBOMS[@]}" -eq 0 ]; then
+            echo "::error::cargo cyclonedx produced zero per-crate SBOM files" >&2
+            exit 1
+          fi
+
+          # Deterministically aggregate all workspace crate SBOMs into a single
+          # CycloneDX 1.5 workspace document preserving component and dependency graphs.
+          jq -s --arg version "$VERSION_LABEL" '
+            {
+              "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+              bomFormat: "CycloneDX",
+              specVersion: "1.5",
+              version: 1,
+              metadata: {
+                timestamp: .[0].metadata.timestamp,
+                tools: .[0].metadata.tools,
+                authors: .[0].metadata.authors,
+                component: {
+                  type: "application",
+                  "bom-ref": "veil-rust-workspace",
+                  name: "veil",
+                  version: $version,
+                  licenses: [{ expression: "MIT OR Apache-2.0" }],
+                  externalReferences: [
+                    { type: "vcs", url: "https://github.com/zmad5306/Veil" }
+                  ],
+                  components: [.[].metadata.component | del(.components)]
+                },
+                properties: .[0].metadata.properties
+              },
+              components: (
+                ([.[].metadata.component | del(.components)] + [.[].components[]?])
+                | unique_by(."bom-ref")
+              ),
+              dependencies: (
+                [
+                  {
+                    ref: "veil-rust-workspace",
+                    dependsOn: ([.[].metadata.component."bom-ref"] | unique)
+                  }
+                ] + (
+                  [.[].dependencies[]?]
+                  | group_by(.ref)
+                  | map({
+                      ref: .[0].ref,
+                      dependsOn: ([.[].dependsOn[]?] | unique)
+                    })
+                )
+              )
+            }
+          ' "${CRATE_SBOMS[@]}" > sbom-out/veil-rust-workspace.cdx.json
+
+          rm -f "${CRATE_SBOMS[@]}"
+
+      - name: Generate Desktop UI CycloneDX JSON SBOM (zero lifecycle scripts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p sbom-out
+          npm --prefix crates/veil-desktop/ui ci --ignore-scripts
+          npm --prefix crates/veil-desktop/ui sbom --sbom-format=cyclonedx --omit=dev > sbom-out/veil-desktop-ui.cdx.json
+
+      - name: Validate CycloneDX SBOM JSON files
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sbom in sbom-out/veil-rust-workspace.cdx.json sbom-out/veil-desktop-ui.cdx.json; do
+            if [ ! -s "$sbom" ]; then
+              echo "::error::SBOM file missing or empty: $sbom" >&2
+              exit 1
+            fi
+            jq -e '.bomFormat == "CycloneDX" and (.components | type == "array") and (.components | length > 0)' "$sbom" >/dev/null
+            echo "Validated $sbom: specVersion=$(jq -r '.specVersion' "$sbom"), components=$(jq '.components | length' "$sbom")"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sboms
+          path: sbom-out/*.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
+  checksums-and-attest:
+    name: Generate SHA256SUMS & SLSA Build Provenance Attestations
+    needs:
+      - security-gates
+      - build-artifacts
+      - sbom
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: release-dist
+          merge-multiple: true
+
+      - name: Verify expected release artifacts and generate SHA256SUMS
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ needs.security-gates.outputs.version_label }}
+        run: |
+          set -euo pipefail
+          expected_files=(
+            "veil-${VERSION_LABEL}-linux-x86_64.tar.gz"
+            "veil-${VERSION_LABEL}-macos-aarch64.tar.gz"
+            "veil-${VERSION_LABEL}-windows-x86_64.zip"
+            "veil-rust-workspace.cdx.json"
+            "veil-desktop-ui.cdx.json"
+          )
+
+          cd release-dist
+          for f in "${expected_files[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Expected release asset missing or empty: $f" >&2
+              exit 1
+            fi
+          done
+
+          LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\n' \
+            | LC_ALL=C sort \
+            | xargs -r sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Mint GitHub SLSA Build Provenance attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-dist/*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veil-release-bundle
+          path: release-dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - checksums-and-attest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: veil-release-bundle
+          path: release-dist
+
+      - name: Verify SHA256SUMS prior to publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-dist
+          sha256sum -c SHA256SUMS
+
+      - name: Create GitHub Release and attach verified artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat <<EOF > release-notes.md
+          ### Artifact & SLSA Provenance Verification
+
+          Verify checksums and GitHub SLSA Build Provenance attestations before running any binary:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          gh attestation verify "veil-${RELEASE_TAG}-linux-x86_64.tar.gz" \\
+            --repo "${REPO_SLUG}" \\
+            --signer-workflow "${REPO_SLUG}/.github/workflows/release.yml" \\
+            --source-ref "refs/tags/${RELEASE_TAG}"
+          \`\`\`
+
+          Includes CycloneDX SBOMs (\`veil-rust-workspace.cdx.json\`, \`veil-desktop-ui.cdx.json\`) and \`cargo auditable\` dependency metadata embedded in all Rust binaries. See \`docs/security/supply-chain-and-release-signing.md\` for full enterprise verification and signing documentation.
+          EOF
+
+          EXTRA_ARGS=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "$RELEASE_TAG" \
+            --repo "$REPO_SLUG" \
+            --verify-tag \
+            --title "$RELEASE_TAG" \
+            --notes-file release-notes.md \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}" \
+            release-dist/*
