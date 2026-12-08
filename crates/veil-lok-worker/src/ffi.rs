@@ -1843,6 +1843,7 @@ impl LokDocument {
         if hash.is_empty() { None } else { Some(hash) }
     }
 
+    #[cfg(target_os = "macos")]
     #[allow(unsafe_code)]
     pub(crate) fn get_part_page_rectangles(&self) -> Option<String> {
         let f = load_doc_fn!(self.raw, get_part_page_rectangles, "getPartPageRectangles").ok()?;

@@ -87,7 +87,7 @@ pub fn claim_private_ipc_stdout_for_worker() -> LokResult<std::fs::File> {
 /// AFTER all Rust destructors complete ensures a clean exit code `0` with zero
 /// macOS `CrashReporter` diagnostics. On Linux/Windows this returns normally via
 /// `ExitCode`.
-#[must_use]
+#[must_use = "return the worker ExitCode from main"]
 pub fn finish_real_lok_worker_exit(status: u8) -> std::process::ExitCode {
     #[cfg(target_os = "macos")]
     {

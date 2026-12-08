@@ -1503,6 +1503,6 @@ mod tests {
                 (284.0, 16_408.0, 12_240.0, 15_840.0),
             ]
         );
-        assert!(parse_page_rectangles_twips("").is_empty());
+        assert_eq!(parse_page_rectangles_twips(""), Vec::new());
     }
 }
