@@ -218,6 +218,8 @@ pub mod nr_x86_64 {
     pub const GETEUID: u32 = 107;
     pub const GETEGID: u32 = 108;
     pub const GETPPID: u32 = 110;
+    pub const GETPGRP: u32 = 111;
+    pub const GETPGID: u32 = 121;
     pub const SIGALTSTACK: u32 = 131;
     pub const FSTATFS: u32 = 138;
     pub const MLOCK: u32 = 149;
@@ -334,6 +336,7 @@ pub mod nr_aarch64 {
     pub const RT_SIGACTION: u32 = 134;
     pub const RT_SIGPROCMASK: u32 = 135;
     pub const RT_SIGRETURN: u32 = 139;
+    pub const GETPGID: u32 = 155;
     pub const UNAME: u32 = 160;
     pub const PRCTL: u32 = 167;
     pub const GETTIMEOFDAY: u32 = 169;
@@ -446,6 +449,8 @@ const ALLOWED_SYSCALLS_X86_64: &[u32] = &[
     nr_x86_64::GETGID,
     nr_x86_64::GETEGID,
     nr_x86_64::GETPPID,
+    nr_x86_64::GETPGRP,
+    nr_x86_64::GETPGID,
     nr_x86_64::CLOCK_GETTIME,
     nr_x86_64::CLOCK_GETRES,
     nr_x86_64::CLOCK_NANOSLEEP,
@@ -515,6 +520,7 @@ const ALLOWED_SYSCALLS_AARCH64: &[u32] = &[
     nr_aarch64::GETGID,
     nr_aarch64::GETEGID,
     nr_aarch64::GETPPID,
+    nr_aarch64::GETPGID,
     nr_aarch64::CLOCK_GETTIME,
     nr_aarch64::CLOCK_GETRES,
     nr_aarch64::CLOCK_NANOSLEEP,
