@@ -1481,6 +1481,8 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
     const ATTACK_SUBSTITUTE_X25519_LIST_DEVICES: u8 = 2;
     const ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES: u8 = 3;
     const ATTACK_DOWNGRADE_ENROLL: u8 = 4;
+    const ATTACK_OMIT_CALLER_DEVICE: u8 = 5;
+    const ATTACK_REVOKE_CALLER_DEVICE: u8 = 6;
 
     let attack_mode = Arc::new(AtomicU8::new(ATTACK_NONE));
     let attacker_x25519_b64 = BASE64_STANDARD.encode(
@@ -1549,6 +1551,8 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                         ATTACK_DOWNGRADE_LIST_DEVICES
                             | ATTACK_SUBSTITUTE_X25519_LIST_DEVICES
                             | ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES
+                            | ATTACK_OMIT_CALLER_DEVICE
+                            | ATTACK_REVOKE_CALLER_DEVICE
                     ))
                     || (method == Method::POST
                         && path == "/v1/devices/enroll"
@@ -1561,19 +1565,28 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                 let mut body: Value = serde_json::from_slice(&bytes).unwrap();
                 if path == "/v1/devices" {
                     if let Some(devices) = body["devices"].as_array_mut() {
-                        for dev in devices {
-                            match active_mode {
-                                ATTACK_DOWNGRADE_LIST_DEVICES => {
-                                    dev["algorithm"] = json!("x25519");
-                                    dev["public_key_mlkem768_b64"] = Value::Null;
+                        if active_mode == ATTACK_OMIT_CALLER_DEVICE {
+                            devices.retain(|dev| dev["device_id"] != "dev_alice_pin_v2");
+                        } else {
+                            for dev in devices {
+                                if dev["device_id"] == "dev_alice_pin_v2" {
+                                    match active_mode {
+                                        ATTACK_DOWNGRADE_LIST_DEVICES => {
+                                            dev["algorithm"] = json!("x25519");
+                                            dev["public_key_mlkem768_b64"] = Value::Null;
+                                        }
+                                        ATTACK_SUBSTITUTE_X25519_LIST_DEVICES => {
+                                            dev["public_key_b64"] = json!(sub_x25519);
+                                        }
+                                        ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES => {
+                                            dev["public_key_mlkem768_b64"] = json!(sub_mlkem);
+                                        }
+                                        ATTACK_REVOKE_CALLER_DEVICE => {
+                                            dev["status"] = json!("revoked");
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                ATTACK_SUBSTITUTE_X25519_LIST_DEVICES => {
-                                    dev["public_key_b64"] = json!(sub_x25519);
-                                }
-                                ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES => {
-                                    dev["public_key_mlkem768_b64"] = json!(sub_mlkem);
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -1621,8 +1634,31 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         )
         .await;
 
-    // Create a legitimate workspace first while server is honest so add-device, rotate-wkek,
-    // and encrypt --restricted can be tested under malicious server responses.
+    // Enroll a second active PQ device for Alice so omitting/revoking `dev_alice_pin_v2` in
+    // `GET /v1/devices` still leaves another active device returned by the malicious server.
+    h.advance_totp_window();
+    let mut second_dev_in = ScriptedSecretInput::from_stdin_lines([
+        "AlicePinSecondKs!2026".to_owned(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_alice_pin_v2_second",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut second_dev_in,
+        )
+        .await
+        .unwrap();
+
+    // Create a legitimate workspace using `dev_alice_pin_v2` while server is honest so
+    // add-device, rotate-wkek, and encrypt can be tested under malicious server responses.
     h.advance_totp_window();
     let mut ws_create_input =
         ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
@@ -1634,6 +1670,8 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                 "create",
                 "--name",
                 "Pinned Vault",
+                "--device-id",
+                "dev_alice_pin_v2",
                 "--totp-stdin",
             ],
             &mut ws_create_input,
@@ -1657,6 +1695,8 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                 "mount",
                 "--workspace-id",
                 &ws_id,
+                "--device-id",
+                "dev_alice_pin_v2",
                 "--totp-stdin",
             ],
             &mut mount_in,
@@ -1664,7 +1704,7 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         .await
         .unwrap();
 
-    // --- Item #2: Down-level server response to `veil device enroll` fails closed & writes ZERO keystore file ---
+    // --- Item #2 (PR #121): Down-level server response to `veil device enroll` fails closed & writes ZERO keystore file ---
     attack_mode.store(ATTACK_DOWNGRADE_ENROLL, Ordering::SeqCst);
     h.advance_totp_window();
     let mut bad_enroll_in = ScriptedSecretInput::from_stdin_lines([
@@ -1698,15 +1738,19 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         "mismatched/downgraded enroll MUST write zero local keystore file"
     );
 
-    // --- Item #1: Malicious server downgrading or substituting caller's v2 PQ device fails closed across ALL CLI wrapping paths ---
+    // --- Malicious server downgrading, substituting, omitting, or marking caller's v2 PQ device
+    //     non-active MUST fail closed across ALL CLI wrapping paths with ZERO committed envelopes ---
     let staging = tempfile::tempdir().unwrap();
     let secret_file = staging.path().join("restricted.txt");
     fs::write(&secret_file, b"Top secret pinned doc").unwrap();
+    let core_ws_id = WorkspaceId::new(&ws_id).unwrap();
 
     for mode in [
         ATTACK_DOWNGRADE_LIST_DEVICES,
         ATTACK_SUBSTITUTE_X25519_LIST_DEVICES,
         ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES,
+        ATTACK_OMIT_CALLER_DEVICE,
+        ATTACK_REVOKE_CALLER_DEVICE,
     ] {
         attack_mode.store(mode, Ordering::SeqCst);
 
@@ -1722,6 +1766,8 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                     "create",
                     "--name",
                     "Should Fail Closed",
+                    "--device-id",
+                    "dev_alice_pin_v2",
                     "--totp-stdin",
                 ],
                 &mut create_in,
@@ -1747,6 +1793,8 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                     "add-device",
                     "--workspace-id",
                     &ws_id,
+                    "--device-id",
+                    "dev_alice_pin_v2",
                     "--passphrase-stdin",
                     "--totp-stdin",
                 ],
@@ -1773,6 +1821,8 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                     "rotate-wkek",
                     "--workspace-id",
                     &ws_id,
+                    "--device-id",
+                    "dev_alice_pin_v2",
                     "--passphrase-stdin",
                     "--totp-stdin",
                 ],
@@ -1784,8 +1834,18 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
             matches!(rot_err, CliError::CapabilityDenied(_)),
             "mode {mode}: workspace rotate-wkek must fail closed, got {rot_err:?}"
         );
+        // Manifest MUST remain at wk_version == 1 (zero committed rotation).
+        assert_eq!(
+            h.key_vault
+                .find_workspace_current_wk_version(&core_ws_id)
+                .await
+                .unwrap(),
+            Some(1),
+            "mode {mode}: failed rotate-wkek must not advance wk_version"
+        );
 
         // 1d. `encrypt --restricted` (`collect_target_device_pubkeys`)
+        let blocked_res_id = format!("res_blocked_pin_mode_{mode}");
         h.advance_totp_window();
         let mut enc_in = ScriptedSecretInput::from_stdin_lines([
             alice.passphrase.clone(),
@@ -1798,11 +1858,15 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
                     "encrypt",
                     "--workspace-id",
                     &ws_id,
+                    "--resource-id",
+                    &blocked_res_id,
                     "--input",
                     &secret_file.display().to_string(),
                     "--virtual-path",
-                    "/Restricted/Pinned.txt",
+                    &format!("/Restricted/Pinned_{mode}.txt"),
                     "--restricted",
+                    "--device-id",
+                    "dev_alice_pin_v2",
                     "--passphrase-stdin",
                     "--totp-stdin",
                 ],
@@ -1813,6 +1877,62 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
         assert!(
             matches!(enc_err, CliError::CapabilityDenied(_)),
             "mode {mode}: encrypt --restricted must fail closed, got {enc_err:?}"
+        );
+        assert!(
+            h.key_vault
+                .list_wrapped_envelopes(
+                    &core_ws_id,
+                    &ResourceId::new(&blocked_res_id).unwrap(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "mode {mode}: failed encrypt --restricted must commit zero envelopes"
+        );
+
+        // 1e. Team-pool `encrypt --require-pq` (`ensure_workspace_members_pq_only`)
+        let blocked_team_res_id = format!("res_blocked_team_pin_mode_{mode}");
+        h.advance_totp_window();
+        let mut team_enc_in = ScriptedSecretInput::from_stdin_lines([
+            alice.passphrase.clone(),
+            h.generate_totp_code(&alice.totp_secret),
+        ]);
+        let team_enc_err = h
+            .run_cli(
+                &alice.config_dir,
+                &[
+                    "encrypt",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    &blocked_team_res_id,
+                    "--input",
+                    &secret_file.display().to_string(),
+                    "--virtual-path",
+                    &format!("/Team/Pinned_{mode}.txt"),
+                    "--require-pq",
+                    "--device-id",
+                    "dev_alice_pin_v2",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut team_enc_in,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(team_enc_err, CliError::CapabilityDenied(_)),
+            "mode {mode}: team-pool encrypt --require-pq must fail closed, got {team_enc_err:?}"
+        );
+        assert!(
+            h.key_vault
+                .find_opaque_resource(&core_ws_id, &ResourceId::new(&blocked_team_res_id).unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "mode {mode}: failed team-pool encrypt --require-pq must commit zero resources"
         );
     }
 }

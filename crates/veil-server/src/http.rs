@@ -3303,10 +3303,16 @@ async fn execute_envelope_retrieval(
     // (restricted doc or workspace manifest), include the distinct opaque user IDs holding active,
     // non-revoked envelopes at `current_key_version` so key rotation preserves all existing
     // authorized collaborators without exposing any other user's ciphertext envelopes or keys.
+    // On workspace manifest retrievals (both Editable and ViewOnly/ReadOnly), also compute the
+    // non-secret `all_active_envelopes_pq_hybrid` posture flag: `true` iff at least one active
+    // PQ-hybrid WKEK envelope exists and zero active or revoked classical envelopes exist at
+    // `current_key_version` (preventing HNDL-tainted WKEKs from appearing PQ-clean).
     let is_manifest = is_workspace_manifest_resource_id(params.resource_id.as_str());
-    let (active_recipient_user_ids, all_active_envelopes_pq_hybrid) =
-        if workspace_wrapped_dek.is_none() && capabilities.access_mode == AccessMode::Editable {
-            let can_rotate = matches!(
+    let (active_recipient_user_ids, all_active_envelopes_pq_hybrid) = if workspace_wrapped_dek
+        .is_none()
+    {
+        let can_rotate = if capabilities.access_mode == AccessMode::Editable {
+            matches!(
                 evaluate_request_policy(
                     state,
                     claims,
@@ -3320,39 +3326,60 @@ async fn execute_envelope_retrieval(
                 )
                 .await?,
                 PolicyDecision::Allow { .. }
-            );
-            if can_rotate || is_manifest {
-                let all_active = state
-                    .key_vault
-                    .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, true)
-                    .await?;
-                let mut distinct_users = std::collections::BTreeSet::new();
-                let mut saw_current_version_envelope = false;
-                let mut all_pq_hybrid = true;
-                for env in &all_active {
-                    if env.key_version == resource.current_key_version {
-                        saw_current_version_envelope = true;
-                        if !env.wrap_algorithm.is_hybrid() {
-                            all_pq_hybrid = false;
-                        }
-                        if can_rotate {
-                            distinct_users.insert(env.recipient_user_id.as_str().to_owned());
-                        }
-                    }
+            )
+        } else {
+            false
+        };
+        if is_manifest {
+            // Include revoked envelopes so HNDL-tainted classical wraps at `current_key_version`
+            // are still detected until WKEK is rotated to a fresh `wk_version + 1`.
+            let all_manifest_envelopes = state
+                .key_vault
+                .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, false)
+                .await?;
+            let mut distinct_users = std::collections::BTreeSet::new();
+            let mut has_active_pq_hybrid = false;
+            let mut has_any_classical = false;
+            for env in &all_manifest_envelopes {
+                if env.key_version != resource.current_key_version {
+                    continue;
                 }
-                let users = if can_rotate {
-                    distinct_users.into_iter().collect()
-                } else {
-                    Vec::new()
-                };
-                let pq_only = is_manifest.then_some(saw_current_version_envelope && all_pq_hybrid);
-                (users, pq_only)
-            } else {
-                (Vec::new(), None)
+                if !env.wrap_algorithm.is_hybrid() {
+                    has_any_classical = true;
+                } else if env.status == WrappedEnvelopeStatus::Active && env.revoked_at.is_none() {
+                    has_active_pq_hybrid = true;
+                }
+                if can_rotate
+                    && env.status == WrappedEnvelopeStatus::Active
+                    && env.revoked_at.is_none()
+                {
+                    distinct_users.insert(env.recipient_user_id.as_str().to_owned());
+                }
             }
+            let users = if can_rotate {
+                distinct_users.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            (users, Some(has_active_pq_hybrid && !has_any_classical))
+        } else if can_rotate {
+            let all_active = state
+                .key_vault
+                .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, true)
+                .await?;
+            let mut distinct_users = std::collections::BTreeSet::new();
+            for env in &all_active {
+                if env.key_version == resource.current_key_version {
+                    distinct_users.insert(env.recipient_user_id.as_str().to_owned());
+                }
+            }
+            (distinct_users.into_iter().collect(), None)
         } else {
             (Vec::new(), None)
-        };
+        }
+    } else {
+        (Vec::new(), None)
+    };
 
     let capability_claim = state.capability_signer.issue_signed_claim(
         CapabilityClaimInput {

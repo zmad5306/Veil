@@ -905,6 +905,8 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
     const ATTACK_DOWNGRADE_LIST_DEVICES: u8 = 1;
     const ATTACK_SUBSTITUTE_X25519_LIST_DEVICES: u8 = 2;
     const ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES: u8 = 3;
+    const ATTACK_OMIT_CALLER_DEVICE: u8 = 4;
+    const ATTACK_REVOKE_CALLER_DEVICE: u8 = 5;
 
     let attack_mode = Arc::new(AtomicU8::new(ATTACK_NONE));
     let attacker_registry = PurgeRegistry::new();
@@ -972,20 +974,27 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
                 let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
                 let mut body: Value = serde_json::from_slice(&bytes).unwrap();
                 if let Some(devices) = body["devices"].as_array_mut() {
-                    for dev in devices {
-                        if dev["device_id"] == "dev_desk_multi_v2" {
-                            match active_mode {
-                                ATTACK_DOWNGRADE_LIST_DEVICES => {
-                                    dev["algorithm"] = json!("x25519");
-                                    dev["public_key_mlkem768_b64"] = Value::Null;
+                    if active_mode == ATTACK_OMIT_CALLER_DEVICE {
+                        devices.retain(|dev| dev["device_id"] != "dev_desk_multi_v2");
+                    } else {
+                        for dev in devices {
+                            if dev["device_id"] == "dev_desk_multi_v2" {
+                                match active_mode {
+                                    ATTACK_DOWNGRADE_LIST_DEVICES => {
+                                        dev["algorithm"] = json!("x25519");
+                                        dev["public_key_mlkem768_b64"] = Value::Null;
+                                    }
+                                    ATTACK_SUBSTITUTE_X25519_LIST_DEVICES => {
+                                        dev["public_key_b64"] = json!(sub_x25519);
+                                    }
+                                    ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES => {
+                                        dev["public_key_mlkem768_b64"] = json!(sub_mlkem);
+                                    }
+                                    ATTACK_REVOKE_CALLER_DEVICE => {
+                                        dev["status"] = json!("revoked");
+                                    }
+                                    _ => {}
                                 }
-                                ATTACK_SUBSTITUTE_X25519_LIST_DEVICES => {
-                                    dev["public_key_b64"] = json!(sub_x25519);
-                                }
-                                ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES => {
-                                    dev["public_key_mlkem768_b64"] = json!(sub_mlkem);
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -1133,9 +1142,8 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
         Some("x25519-mlkem768")
     );
 
-    // --- Item #1: Malicious server downgrading or substituting caller's v2 PQ device fails closed
-    //     on desktop wrapping paths (`wiki_create_page_inner` & `EditorIoService::save_document`) ---
-    // First create a legitimate restricted document while server is honest so we can test save rotation.
+    // --- Malicious server downgrading, substituting, omitting, or revoking caller's v2 PQ device
+    //     (while `dev_desk_multi_v1` remains active) MUST fail closed on desktop wrapping paths ---
     let legit_page = wiki_create_page_inner(
         &desktop_state,
         CreateWikiPageRequest {
@@ -1184,10 +1192,15 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
         )
         .unwrap();
 
+    let core_ws_id = WorkspaceId::new(&ws_id).unwrap();
+    let legit_res_id = ResourceId::new(&legit_page.resource_id).unwrap();
+
     for mode in [
         ATTACK_DOWNGRADE_LIST_DEVICES,
         ATTACK_SUBSTITUTE_X25519_LIST_DEVICES,
         ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES,
+        ATTACK_OMIT_CALLER_DEVICE,
+        ATTACK_REVOKE_CALLER_DEVICE,
     ] {
         attack_mode.store(mode, Ordering::SeqCst);
 
@@ -1210,7 +1223,9 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
         .unwrap_err();
         let wiki_msg = wiki_err.to_string();
         assert!(
-            wiki_msg.contains("mismatch") || wiki_msg.contains("downgrade"),
+            wiki_msg.contains("mismatch")
+                || wiki_msg.contains("downgrade")
+                || wiki_msg.contains("omitted"),
             "mode {mode}: expected local keystore pinning rejection on wiki create, got `{wiki_msg}`"
         );
 
@@ -1234,8 +1249,22 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
             .unwrap_err();
         let save_msg = save_err.to_string();
         assert!(
-            save_msg.contains("mismatch") || save_msg.contains("downgrade"),
+            save_msg.contains("mismatch")
+                || save_msg.contains("downgrade")
+                || save_msg.contains("omitted"),
             "mode {mode}: expected local keystore pinning rejection on editor save rotation, got `{save_msg}`"
+        );
+
+        // Verify zero rotation was committed on `legit_page` (still key_version == 1).
+        let legit_rec = h
+            .key_vault
+            .find_opaque_resource(&core_ws_id, &legit_res_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            legit_rec.current_key_version, 1,
+            "mode {mode}: failed editor save rotation must not advance key_version"
         );
     }
 }

@@ -244,6 +244,12 @@ pub fn verify_server_device_against_local_keystore(
     active_device_id: &DeviceId,
     dto: &DeviceKeyDto,
 ) -> Result<RecipientDevicePublicKey, CliError> {
+    let parsed_dev_id = DeviceId::new(&dto.device_id).map_err(|_| {
+        CliError::CapabilityDenied(format!(
+            "server returned malformed device_id `{}` in device key directory",
+            dto.device_id
+        ))
+    })?;
     if dto.user_id != expected_user_id {
         return Err(CliError::CapabilityDenied(format!(
             "server returned device `{}` belonging to unexpected user `{}` (expected `{expected_user_id}`)",
@@ -252,7 +258,7 @@ pub fn verify_server_device_against_local_keystore(
     }
     let server_pk = RecipientDevicePublicKey::from_device_key_dto(dto)?;
 
-    let local_keystore = if dto.device_id == active_device_id.as_str() {
+    let local_keystore = if parsed_dev_id == *active_device_id {
         let path = store.device_keystore_path(active_device_id);
         let ks = EncryptedDeviceKeystore::load(&path).map_err(|err| {
             CliError::CapabilityDenied(format!(
@@ -266,20 +272,18 @@ pub fn verify_server_device_against_local_keystore(
             )));
         }
         Some(ks)
-    } else if let Ok(other_dev_id) = DeviceId::new(&dto.device_id) {
-        let path = store.device_keystore_path(&other_dev_id);
+    } else {
+        let path = store.device_keystore_path(&parsed_dev_id);
         if path.exists() {
             let ks = EncryptedDeviceKeystore::load(&path).map_err(|err| {
                 CliError::CapabilityDenied(format!(
-                    "failed to load local keystore for device `{other_dev_id}` while verifying server key directory: {err}"
+                    "failed to load local keystore for device `{parsed_dev_id}` while verifying server key directory: {err}"
                 ))
             })?;
             (ks.user_id == expected_user_id).then_some(ks)
         } else {
             None
         }
-    } else {
-        None
     };
 
     if let Some(ks) = local_keystore {
@@ -319,6 +323,45 @@ pub fn verify_server_device_against_local_keystore(
     }
 
     Ok(server_pk)
+}
+
+/// Verifies and collects all `"active"` devices returned by `GET /v1/devices` for
+/// `expected_user_id`, pinning every locally present AEAD-authenticated keystore AND
+/// failing closed if `active_device_id` is omitted or marked non-active by the server.
+pub fn collect_verified_caller_active_devices(
+    store: &SessionStore,
+    expected_user_id: &str,
+    active_device_id: &DeviceId,
+    devices: &[DeviceKeyDto],
+    require_pq: bool,
+) -> Result<Vec<(String, String, RecipientDevicePublicKey)>, CliError> {
+    let mut seen_devices = std::collections::BTreeSet::new();
+    let mut verified = Vec::new();
+    let mut saw_active_caller_device = false;
+
+    for dev in devices {
+        if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
+            let pk = verify_server_device_against_local_keystore(
+                store,
+                expected_user_id,
+                active_device_id,
+                dev,
+            )?;
+            pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
+            if dev.device_id == active_device_id.as_str() {
+                saw_active_caller_device = true;
+            }
+            verified.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+        }
+    }
+
+    if !saw_active_caller_device {
+        return Err(CliError::CapabilityDenied(format!(
+            "active caller device `{active_device_id}` was omitted or not active in server GET /v1/devices response (refusing to bypass local keystore pinning)"
+        )));
+    }
+
+    Ok(verified)
 }
 
 /// Decodes a Base64-encoded 32-byte X25519 public key returned by the Orchestration Server.
@@ -1610,5 +1653,107 @@ mod tests {
             ),
             Err(CliError::CapabilityDenied(_))
         ));
+    }
+
+    #[test]
+    fn local_keystore_pinning_rejects_malformed_device_id_and_omitted_or_revoked_caller_device() {
+        use crate::secret::SecretText;
+        use veil_core::UserId;
+        use veil_crypto::KdfParams;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let registry = PurgeRegistry::new();
+        let user_id = UserId::new("usr_pin_unit").unwrap();
+        let active_dev = DeviceId::new("dev_active_pq").unwrap();
+        let other_dev = DeviceId::new("dev_other_pq").unwrap();
+
+        let active_ks = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &active_dev,
+            &SecretText::new("PinUnitPass!2026"),
+            KdfParams::new(1024, 1, 1).unwrap(),
+            &registry,
+        )
+        .unwrap();
+        active_ks
+            .save(&store.device_keystore_path(&active_dev))
+            .unwrap();
+
+        let other_ks = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &other_dev,
+            &SecretText::new("PinUnitPass!2026"),
+            KdfParams::new(1024, 1, 1).unwrap(),
+            &registry,
+        )
+        .unwrap();
+        other_ks
+            .save(&store.device_keystore_path(&other_dev))
+            .unwrap();
+
+        let make_dto = |device_id: &str, ks: &EncryptedDeviceKeystore, status: &str| DeviceKeyDto {
+            device_id: device_id.to_owned(),
+            user_id: user_id.as_str().to_owned(),
+            public_key_b64: ks.public_key_b64.clone(),
+            algorithm: ks.algorithm.clone(),
+            public_key_mlkem768_b64: ks.public_key_mlkem768_b64.clone(),
+            trust_posture: "managed".to_owned(),
+            hardware_isolation_posture: "unverified".to_owned(),
+            label: None,
+            status: status.to_owned(),
+            enrolled_at: Utc::now(),
+            revoked_at: None,
+        };
+
+        // Item #3: malformed dto.device_id MUST fail closed unconditionally.
+        let malformed_dto = make_dto("../dev_active_pq", &active_ks, "active");
+        assert!(matches!(
+            verify_server_device_against_local_keystore(
+                &store,
+                user_id.as_str(),
+                &active_dev,
+                &malformed_dto,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        // Item #2: omitting active_dev when another device is active MUST fail closed.
+        let other_active_dto = make_dto(other_dev.as_str(), &other_ks, "active");
+        assert!(matches!(
+            collect_verified_caller_active_devices(
+                &store,
+                user_id.as_str(),
+                &active_dev,
+                std::slice::from_ref(&other_active_dto),
+                false,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        // Item #2: marking active_dev as "revoked" while other_dev is active MUST fail closed.
+        let active_revoked_dto = make_dto(active_dev.as_str(), &active_ks, "revoked");
+        assert!(matches!(
+            collect_verified_caller_active_devices(
+                &store,
+                user_id.as_str(),
+                &active_dev,
+                &[active_revoked_dto, other_active_dto.clone()],
+                false,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        // Happy path: active_dev + other_dev both active and matching local keystores succeed.
+        let active_ok_dto = make_dto(active_dev.as_str(), &active_ks, "active");
+        let verified = collect_verified_caller_active_devices(
+            &store,
+            user_id.as_str(),
+            &active_dev,
+            &[active_ok_dto, other_active_dto],
+            true,
+        )
+        .unwrap();
+        assert_eq!(verified.len(), 2);
     }
 }

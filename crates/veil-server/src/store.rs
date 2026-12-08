@@ -2376,6 +2376,44 @@ fn memory_workspace_current_wk_version(
         .map(|rec| rec.current_key_version)
 }
 
+fn ensure_memory_wkek_pq_hybrid_only(
+    state: &MemoryKeyVaultState,
+    workspace_id: &WorkspaceId,
+    wk_version: u32,
+) -> Result<(), ServerError> {
+    let mut has_active_pq_hybrid = false;
+    let mut has_any_classical = false;
+    for env in state.envelopes.values() {
+        if env.workspace_id == *workspace_id
+            && is_workspace_manifest_resource_id(env.resource_id.as_str())
+            && env.key_version == wk_version
+        {
+            if !env.wrap_algorithm.is_hybrid() {
+                has_any_classical = true;
+            } else if env.status == WrappedEnvelopeStatus::Active && env.revoked_at.is_none() {
+                has_active_pq_hybrid = true;
+            }
+        }
+    }
+    if has_any_classical {
+        return Err(ServerError::BadRequest {
+            code: "PQ_HYBRID_KEM_REQUIRED",
+            message: format!(
+                "workspace `{workspace_id}` WKEK v{wk_version} has classical key envelopes (active or previously revoked, leaving this WKEK version exposed to HNDL); rotate the workspace key (`veil workspace rotate-wkek`) to a fresh Post-Quantum Hybrid `x25519-mlkem768` version before writing team-pool documents"
+            ),
+        });
+    }
+    if !has_active_pq_hybrid {
+        return Err(ServerError::BadRequest {
+            code: "PQ_HYBRID_KEM_REQUIRED",
+            message: format!(
+                "workspace `{workspace_id}` WKEK v{wk_version} has no active Post-Quantum Hybrid `x25519-mlkem768` key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) before writing team-pool documents"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn ensure_no_conflicting_manifest_alias_mem(
     state: &MemoryKeyVaultState,
     workspace_id: &WorkspaceId,
@@ -3196,22 +3234,11 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         let active_wk = memory_workspace_current_wk_version(&guard, &resource.workspace_id);
         validate_wk_version_against_manifest(active_wk, wrapped_dek.wk_version)?;
         if require_pq_hybrid_wkek {
-            let has_active_classical_wkek = guard.envelopes.values().any(|env| {
-                env.workspace_id == resource.workspace_id
-                    && is_workspace_manifest_resource_id(env.resource_id.as_str())
-                    && env.key_version == wrapped_dek.wk_version
-                    && env.status == WrappedEnvelopeStatus::Active
-                    && !env.wrap_algorithm.is_hybrid()
-            });
-            if has_active_classical_wkek {
-                return Err(ServerError::BadRequest {
-                    code: "PQ_HYBRID_KEM_REQUIRED",
-                    message: format!(
-                        "workspace `{}` WKEK v{} still has active classical key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) to Post-Quantum Hybrid `x25519-mlkem768` before writing team-pool documents",
-                        resource.workspace_id, wrapped_dek.wk_version
-                    ),
-                });
-            }
+            ensure_memory_wkek_pq_hybrid_only(
+                &guard,
+                &resource.workspace_id,
+                wrapped_dek.wk_version,
+            )?;
         }
 
         let res_key = (
@@ -3323,22 +3350,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         let active_wk = memory_workspace_current_wk_version(&guard, workspace_id);
         validate_wk_version_against_manifest(active_wk, new_wrapped_dek.wk_version)?;
         if require_pq_hybrid_wkek {
-            let has_active_classical_wkek = guard.envelopes.values().any(|env| {
-                env.workspace_id == *workspace_id
-                    && is_workspace_manifest_resource_id(env.resource_id.as_str())
-                    && env.key_version == new_wrapped_dek.wk_version
-                    && env.status == WrappedEnvelopeStatus::Active
-                    && !env.wrap_algorithm.is_hybrid()
-            });
-            if has_active_classical_wkek {
-                return Err(ServerError::BadRequest {
-                    code: "PQ_HYBRID_KEM_REQUIRED",
-                    message: format!(
-                        "workspace `{workspace_id}` WKEK v{} still has active classical key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) to Post-Quantum Hybrid `x25519-mlkem768` before writing team-pool documents",
-                        new_wrapped_dek.wk_version
-                    ),
-                });
-            }
+            ensure_memory_wkek_pq_hybrid_only(&guard, workspace_id, new_wrapped_dek.wk_version)?;
         }
 
         if new_key_version <= existing_version {
@@ -4593,6 +4605,55 @@ async fn pg_lock_workspace_manifest_wk_version_tx(
     }
 }
 
+async fn pg_ensure_wkek_pq_hybrid_only_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &WorkspaceId,
+    wk_version: u32,
+) -> Result<(), ServerError> {
+    let wk_ver_i32 = u32_to_pg_i32(wk_version, "wk_version")?;
+    let row = sqlx::query(
+        "SELECT \
+           COALESCE(BOOL_OR(status = 'active' AND revoked_at IS NULL AND wrap_algorithm LIKE 'x25519-mlkem768-%'), FALSE) AS has_active_pq_hybrid, \
+           COALESCE(BOOL_OR(wrap_algorithm NOT LIKE 'x25519-mlkem768-%'), FALSE) AS has_any_classical \
+         FROM wrapped_key_envelopes \
+         WHERE workspace_id = $1 \
+           AND resource_id IN ($2, $3) \
+           AND key_version = $4",
+    )
+    .bind(workspace_id.as_str())
+    .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+    .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+    .bind(wk_ver_i32)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| map_sqlx_err("check manifest WKEK PQ hybrid exclusivity", &e))?;
+
+    let has_active_pq_hybrid: bool = row
+        .try_get("has_active_pq_hybrid")
+        .map_err(|e| map_sqlx_err("read has_active_pq_hybrid", &e))?;
+    let has_any_classical: bool = row
+        .try_get("has_any_classical")
+        .map_err(|e| map_sqlx_err("read has_any_classical", &e))?;
+
+    if has_any_classical {
+        return Err(ServerError::BadRequest {
+            code: "PQ_HYBRID_KEM_REQUIRED",
+            message: format!(
+                "workspace `{workspace_id}` WKEK v{wk_version} has classical key envelopes (active or previously revoked, leaving this WKEK version exposed to HNDL); rotate the workspace key (`veil workspace rotate-wkek`) to a fresh Post-Quantum Hybrid `x25519-mlkem768` version before writing team-pool documents"
+            ),
+        });
+    }
+    if !has_active_pq_hybrid {
+        return Err(ServerError::BadRequest {
+            code: "PQ_HYBRID_KEM_REQUIRED",
+            message: format!(
+                "workspace `{workspace_id}` WKEK v{wk_version} has no active Post-Quantum Hybrid `x25519-mlkem768` key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) before writing team-pool documents"
+            ),
+        });
+    }
+    Ok(())
+}
+
 async fn pg_ensure_no_conflicting_manifest_alias_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: &WorkspaceId,
@@ -5735,33 +5796,12 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             pg_lock_workspace_manifest_wk_version_tx(&mut tx, &resource.workspace_id).await?;
         validate_wk_version_against_manifest(active_wk, wrapped_dek.wk_version)?;
         if require_pq_hybrid_wkek {
-            let wk_ver_i32 = u32_to_pg_i32(wrapped_dek.wk_version, "wk_version")?;
-            let has_active_classical_wkek = sqlx::query(
-                "SELECT 1 FROM wrapped_key_envelopes \
-                 WHERE workspace_id = $1 \
-                   AND resource_id IN ($2, $3) \
-                   AND key_version = $4 \
-                   AND status = 'active' \
-                   AND wrap_algorithm NOT LIKE 'x25519-mlkem768-%' \
-                 LIMIT 1",
+            pg_ensure_wkek_pq_hybrid_only_tx(
+                &mut tx,
+                &resource.workspace_id,
+                wrapped_dek.wk_version,
             )
-            .bind(resource.workspace_id.as_str())
-            .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
-            .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
-            .bind(wk_ver_i32)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_err("check active classical manifest WKEK envelopes", &e))?
-            .is_some();
-            if has_active_classical_wkek {
-                return Err(ServerError::BadRequest {
-                    code: "PQ_HYBRID_KEM_REQUIRED",
-                    message: format!(
-                        "workspace `{}` WKEK v{} still has active classical key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) to Post-Quantum Hybrid `x25519-mlkem768` before writing team-pool documents",
-                        resource.workspace_id, wrapped_dek.wk_version
-                    ),
-                });
-            }
+            .await?;
         }
 
         let row = sqlx::query(
@@ -5892,33 +5932,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
         validate_wk_version_against_manifest(active_wk, new_wrapped_dek.wk_version)?;
         if require_pq_hybrid_wkek {
-            let wk_ver_i32 = u32_to_pg_i32(new_wrapped_dek.wk_version, "wk_version")?;
-            let has_active_classical_wkek = sqlx::query(
-                "SELECT 1 FROM wrapped_key_envelopes \
-                 WHERE workspace_id = $1 \
-                   AND resource_id IN ($2, $3) \
-                   AND key_version = $4 \
-                   AND status = 'active' \
-                   AND wrap_algorithm NOT LIKE 'x25519-mlkem768-%' \
-                 LIMIT 1",
-            )
-            .bind(workspace_id.as_str())
-            .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
-            .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
-            .bind(wk_ver_i32)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_sqlx_err("check active classical manifest WKEK envelopes", &e))?
-            .is_some();
-            if has_active_classical_wkek {
-                return Err(ServerError::BadRequest {
-                    code: "PQ_HYBRID_KEM_REQUIRED",
-                    message: format!(
-                        "workspace `{workspace_id}` WKEK v{} still has active classical key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) to Post-Quantum Hybrid `x25519-mlkem768` before writing team-pool documents",
-                        new_wrapped_dek.wk_version
-                    ),
-                });
-            }
+            pg_ensure_wkek_pq_hybrid_only_tx(&mut tx, workspace_id, new_wrapped_dek.wk_version)
+                .await?;
         }
 
         if new_key_version <= current_ver {

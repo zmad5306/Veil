@@ -26,10 +26,9 @@ use crate::commands::{
 };
 use crate::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
-    envelope_is_pq_hybrid, find_active_device_envelope, manifest_resource_attr_key,
-    unwrap_document_dek_dual_mode, unwrap_workspace_key_from_server,
-    verify_server_device_against_local_keystore, wrap_dek_with_workspace_key_for_server,
-    wrap_workspace_key_for_server,
+    collect_verified_caller_active_devices, envelope_is_pq_hybrid, find_active_device_envelope,
+    manifest_resource_attr_key, unwrap_document_dek_dual_mode, unwrap_workspace_key_from_server,
+    wrap_dek_with_workspace_key_for_server, wrap_workspace_key_for_server,
 };
 use crate::error::CliError;
 use crate::workspace_state::{LocalWorkspaceState, WORKSPACE_STATE_VERSION, WorkspaceStateStore};
@@ -123,32 +122,26 @@ async fn create_inner(
 ) -> Result<WorkspaceCreateOutput, CliError> {
     let device_id = resolve_device_id(session, args.device_id.as_deref())?;
     let keystore = load_device_keystore(ctx, session, &device_id)?;
-    let local_pubkey = RecipientDevicePublicKey::from_keystore(&keystore)?;
+    let _local_pubkey = RecipientDevicePublicKey::from_keystore(&keystore)?;
 
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
     // Collect all active enrolled devices for the authenticated user so every active device
     // receives a wrapped WKEK envelope (hybrid PQ devices always receive hybrid envelopes),
-    // pinning every locally present device keystore fail-closed against server responses.
+    // pinning every locally present device keystore fail-closed and asserting `device_id` is
+    // present and active in GET /v1/devices.
     let device_list = ctx.api.list_devices(&session.access_token).await?;
-    let mut target_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
-    for dev in &device_list.devices {
-        if dev.status == "active" {
-            let pk = verify_server_device_against_local_keystore(
-                &ctx.store,
-                &session.user_id,
-                &device_id,
-                dev,
-            )?;
-            target_devices.push((dev.device_id.clone(), pk));
-        }
-    }
-    if !target_devices
-        .iter()
-        .any(|(id, _)| id == device_id.as_str())
-    {
-        target_devices.push((device_id.as_str().to_owned(), local_pubkey));
-    }
+    let target_devices: Vec<(String, RecipientDevicePublicKey)> =
+        collect_verified_caller_active_devices(
+            &ctx.store,
+            &session.user_id,
+            &device_id,
+            &device_list.devices,
+            args.require_pq,
+        )?
+        .into_iter()
+        .map(|(_, dev_id, pk)| (dev_id, pk))
+        .collect();
 
     // Generate 256-bit WKEK inside swap-pinned SecretBuffer and register with PurgeRegistry.
     let wkek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
@@ -976,16 +969,14 @@ async fn add_device_inner(
     let mut candidate_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
     if target_user_id.as_str() == session.user_id.as_str() {
         let own_devices = ctx.api.list_devices(&session.access_token).await?;
-        for dev in &own_devices.devices {
-            if dev.status == "active" {
-                let pk = verify_server_device_against_local_keystore(
-                    &ctx.store,
-                    &session.user_id,
-                    &device_id,
-                    dev,
-                )?;
-                candidate_devices.push((dev.device_id.clone(), pk));
-            }
+        for (_, dev_id, pk) in collect_verified_caller_active_devices(
+            &ctx.store,
+            &session.user_id,
+            &device_id,
+            &own_devices.devices,
+            false,
+        )? {
+            candidate_devices.push((dev_id, pk));
         }
     } else {
         let user_devices = ctx
@@ -1223,19 +1214,17 @@ async fn collect_rotate_wkek_target_devices(
     let mut target_devices: Vec<(String, String, RecipientDevicePublicKey)> = Vec::new();
 
     // Always include all active devices of the authenticated caller, verifying any locally
-    // present device keystore fail-closed against server responses.
+    // present device keystore fail-closed and asserting `caller_device_id` is active.
     let own_devices = ctx.api.list_devices(&session.access_token).await?;
-    for dev in &own_devices.devices {
-        if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = verify_server_device_against_local_keystore(
-                &ctx.store,
-                &session.user_id,
-                caller_device_id,
-                dev,
-            )?;
-            pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
-            target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
-        }
+    for (uid, dev_id, pk) in collect_verified_caller_active_devices(
+        &ctx.store,
+        &session.user_id,
+        caller_device_id,
+        &own_devices.devices,
+        require_pq,
+    )? {
+        seen_devices.insert(dev_id.clone());
+        target_devices.push((uid, dev_id, pk));
     }
 
     for member_uid_str in &remaining_member_ids {

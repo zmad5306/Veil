@@ -51,11 +51,11 @@ pub use crate::client::{
 pub use crate::commands::{CliClock, CommandContext};
 pub use crate::envelope_codec::{
     DekWrappingMode, PreUnlockedWorkspaceKey, RecipientDevicePublicKey, UnwrappedDocumentDek,
-    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, envelope_is_pq_hybrid,
-    find_active_device_envelope, manifest_resource_attr_key,
-    unwrap_dek_with_workspace_key_from_server, unwrap_document_dek_dual_mode,
-    verify_server_device_against_local_keystore, wrap_algorithm_for_recipient,
-    wrap_dek_with_workspace_key_for_server,
+    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
+    collect_verified_caller_active_devices, envelope_is_pq_hybrid, find_active_device_envelope,
+    manifest_resource_attr_key, unwrap_dek_with_workspace_key_from_server,
+    unwrap_document_dek_dual_mode, verify_server_device_against_local_keystore,
+    wrap_algorithm_for_recipient, wrap_dek_with_workspace_key_for_server,
 };
 pub use crate::error::CliError;
 pub use crate::keystore::{

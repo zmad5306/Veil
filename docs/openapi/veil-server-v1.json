@@ -437,7 +437,7 @@
           },
           "all_active_envelopes_pq_hybrid": {
             "type": "boolean",
-            "description": "Emitted on workspace manifest retrievals: true iff every active WKEK envelope at current_key_version uses Post-Quantum Hybrid x25519-mlkem768-* wrapping."
+            "description": "Emitted on workspace manifest retrievals (both editable and view_only): true iff at least one active Post-Quantum Hybrid x25519-mlkem768-* WKEK envelope exists and zero active or revoked classical envelopes exist at current_key_version."
           }
         }
       },

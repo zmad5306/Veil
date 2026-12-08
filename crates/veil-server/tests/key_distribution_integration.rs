@@ -5758,7 +5758,238 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
         "PQ_HYBRID_KEM_REQUIRED"
     );
 
-    // 3. Rotate WKEK manifest v1 -> v2 with hybrid-only envelopes (revoking Bob's classical v1 envelope).
+    // 2b. HNDL taint check (Item #1): Revoking Bob's classical device WITHOUT rotating WKEK v1
+    //     leaves ONLY Alice's active hybrid envelope at wk_version=1, yet wk_version=1's 256-bit
+    //     WKEK was already exposed to a classical envelope. Both create & rotate MUST STILL fail
+    //     closed with 400 PQ_HYBRID_KEM_REQUIRED, and manifest retrieval MUST report
+    //     `all_active_envelopes_pq_hybrid == false`!
+    srv.key_vault
+        .revoke_device_key(&bob_device_id, srv.clock.now())
+        .await
+        .unwrap();
+
+    let tainted_manifest_resp = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_id}&device_id=dev_alice_pq_wkek"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tainted_manifest_resp.status(), StatusCode::OK);
+    let tainted_manifest_body: Value = tainted_manifest_resp.json().await.unwrap();
+    assert_eq!(
+        tainted_manifest_body["all_active_envelopes_pq_hybrid"], false,
+        "revoking classical device without rotating WKEK leaves wk_version=1 HNDL-tainted"
+    );
+
+    let reject_tainted_create = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/res_tainted_team_doc/envelopes"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_tainted_team_doc_v1",
+            "key_version": 1,
+            "classification_tags": [],
+            "device_id": "dev_alice_pq_wkek",
+            "workspace_wrapped_dek": {
+                "key_version": 1,
+                "wk_version": 1,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x54u8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x55u8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x56u8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"tainted-doc-v1"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_tainted_create.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reject_tainted_create.json::<Value>().await.unwrap()["error"]["code"],
+        "PQ_HYBRID_KEM_REQUIRED"
+    );
+
+    let reject_tainted_rotate = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": "res_existing_team_doc",
+            "new_blob_id": "blob_existing_team_doc_v2_tainted",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_alice_pq_wkek",
+            "workspace_wrapped_dek": {
+                "key_version": 2,
+                "wk_version": 1,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x57u8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x58u8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x59u8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"existing-doc-v2-tainted"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_tainted_rotate.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reject_tainted_rotate.json::<Value>().await.unwrap()["error"]["code"],
+        "PQ_HYBRID_KEM_REQUIRED"
+    );
+
+    // 2c. 0-active-envelopes check (Item #1): A workspace whose manifest v1 has ZERO active
+    //     envelopes MUST ALSO fail closed with 400 PQ_HYBRID_KEM_REQUIRED on create & rotate!
+    let ws_zero_id = "ws_pq_zero_active_wkek";
+    let ws_zero = WorkspaceId::new(ws_zero_id).unwrap();
+    srv.assign_role(&admin, ws_zero_id, &alice.user_id, "owner")
+        .await;
+    let zero_doc_res = ResourceId::new("res_zero_existing_doc").unwrap();
+    srv.key_vault
+        .create_opaque_resource(OpaqueResourceRecord {
+            workspace_id: ws_zero.clone(),
+            resource_id: manifest_res.clone(),
+            current_blob_id: BlobId::new("blob_zero_manifest_v1").unwrap(),
+            current_key_version: 1,
+            classification_tags: vec![],
+            created_by: alice_uid.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    srv.key_vault
+        .create_resource_with_workspace_wrapped_dek(
+            OpaqueResourceRecord {
+                workspace_id: ws_zero.clone(),
+                resource_id: zero_doc_res.clone(),
+                current_blob_id: BlobId::new("blob_zero_doc_v1").unwrap(),
+                current_key_version: 1,
+                classification_tags: vec![],
+                created_by: alice_uid.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            WorkspaceWrappedDekRecord {
+                wrapped_dek_id: uuid::Uuid::new_v4(),
+                workspace_id: ws_zero.clone(),
+                resource_id: zero_doc_res.clone(),
+                key_version: 1,
+                wk_version: 1,
+                wrap_algorithm: CipherSuite::Aes256Gcm,
+                payload_cipher_suite: CipherSuite::Aes256Gcm,
+                nonce: [0x12; 12],
+                wrapped_dek_ciphertext: vec![0x23; 32],
+                integrity_tag: [0x34; 16],
+                aad_context: b"zero-existing-doc-v1".to_vec(),
+                status: WrappedEnvelopeStatus::Active,
+                created_at: now,
+                revoked_at: None,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    let reject_zero_create = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_zero_id}/resources/res_zero_new_doc/envelopes"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_zero_new_doc_v1",
+            "key_version": 1,
+            "classification_tags": [],
+            "device_id": "dev_alice_pq_wkek",
+            "workspace_wrapped_dek": {
+                "key_version": 1,
+                "wk_version": 1,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x5au8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x5bu8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x5cu8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"zero-new-doc-v1"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_zero_create.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reject_zero_create.json::<Value>().await.unwrap()["error"]["code"],
+        "PQ_HYBRID_KEM_REQUIRED"
+    );
+
+    let reject_zero_rotate = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_zero_id,
+            "resource_id": "res_zero_existing_doc",
+            "new_blob_id": "blob_zero_doc_v2",
+            "new_key_version": 2,
+            "expected_current_key_version": 1,
+            "device_id": "dev_alice_pq_wkek",
+            "workspace_wrapped_dek": {
+                "key_version": 2,
+                "wk_version": 1,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x5du8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x5eu8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x5fu8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"zero-doc-v2"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_zero_rotate.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reject_zero_rotate.json::<Value>().await.unwrap()["error"]["code"],
+        "PQ_HYBRID_KEM_REQUIRED"
+    );
+
+    // 3. Provision a ReadOnly Viewer with a hybrid PQ device and rotate WKEK manifest v1 -> v2
+    //    with hybrid-only envelopes (fresh WKEK version cleanly replacing tainted v1).
+    let viewer = srv
+        .provision_actor("viewer_wkek_pq@veil.test", "ViewerWkekPq!2026", false)
+        .await;
+    let viewer_kp = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let enroll_viewer = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&viewer.access_token)
+        .header(STEP_UP_HEADER, &viewer.step_up_token)
+        .json(&json!({
+            "device_id": "dev_viewer_pq_wkek",
+            "algorithm": "x25519-mlkem768",
+            "public_key_b64": BASE64_STANDARD.encode(viewer_kp.public_key().x25519.as_bytes()),
+            "public_key_mlkem768_b64": BASE64_STANDARD.encode(viewer_kp.public_key().ml_kem_768.as_bytes()),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enroll_viewer.status(), StatusCode::OK);
+    srv.assign_role(&admin, ws_id, &viewer.user_id, "viewer")
+        .await;
+
     let wkek_v2 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
     let alice_aad_v2 = format!("{ws_id}:res_workspace_manifest:dev_alice_pq_wkek:v2");
     let alice_wrap_v2 = wrap_key_hybrid_with_options(
@@ -5775,6 +6006,21 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
     .unwrap();
     let (alice_ct_v2, alice_tag_v2) = alice_wrap_v2.wrapped_key_ciphertext.split_at(32);
 
+    let viewer_aad_v2 = format!("{ws_id}:res_workspace_manifest:dev_viewer_pq_wkek:v2");
+    let viewer_wrap_v2 = wrap_key_hybrid_with_options(
+        &wkek_v2,
+        viewer_kp.public_key(),
+        WrapOptions {
+            algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            scope: EnvelopeScope::Workspace,
+            key_version: 2,
+            aad: viewer_aad_v2.as_bytes(),
+            lock_policy: Some(MemoryLockPolicy::BestEffort),
+        },
+    )
+    .unwrap();
+    let (viewer_ct_v2, viewer_tag_v2) = viewer_wrap_v2.wrapped_key_ciphertext.split_at(32);
+
     let rotate_manifest = srv
         .client
         .post(srv.url("/v1/keys/rotate"))
@@ -5787,24 +6033,60 @@ async fn require_pq_hybrid_kem_rejects_workspace_wrapped_dek_writes_until_wkek_r
             "new_key_version": 2,
             "expected_current_key_version": 1,
             "device_id": "dev_alice_pq_wkek",
-            "envelopes": [{
-                "recipient_user_id": alice.user_id,
-                "recipient_device_id": "dev_alice_pq_wkek",
-                "key_version": 2,
-                "wrap_algorithm": "x25519-mlkem768-hkdf-sha256-aes-256-gcm",
-                "payload_cipher_suite": "aes-256-gcm",
-                "ephemeral_public_key_b64": BASE64_STANDARD.encode(&alice_wrap_v2.ephemeral_public_key),
-                "kem_ciphertext_b64": BASE64_STANDARD.encode(alice_wrap_v2.kem_ciphertext.as_ref().unwrap()),
-                "nonce_b64": BASE64_STANDARD.encode(&alice_wrap_v2.nonce),
-                "wrapped_key_ciphertext_b64": BASE64_STANDARD.encode(alice_ct_v2),
-                "integrity_tag_b64": BASE64_STANDARD.encode(alice_tag_v2),
-                "aad_context_b64": BASE64_STANDARD.encode(alice_aad_v2.as_bytes()),
-            }],
+            "envelopes": [
+                {
+                    "recipient_user_id": alice.user_id,
+                    "recipient_device_id": "dev_alice_pq_wkek",
+                    "key_version": 2,
+                    "wrap_algorithm": "x25519-mlkem768-hkdf-sha256-aes-256-gcm",
+                    "payload_cipher_suite": "aes-256-gcm",
+                    "ephemeral_public_key_b64": BASE64_STANDARD.encode(&alice_wrap_v2.ephemeral_public_key),
+                    "kem_ciphertext_b64": BASE64_STANDARD.encode(alice_wrap_v2.kem_ciphertext.as_ref().unwrap()),
+                    "nonce_b64": BASE64_STANDARD.encode(&alice_wrap_v2.nonce),
+                    "wrapped_key_ciphertext_b64": BASE64_STANDARD.encode(alice_ct_v2),
+                    "integrity_tag_b64": BASE64_STANDARD.encode(alice_tag_v2),
+                    "aad_context_b64": BASE64_STANDARD.encode(alice_aad_v2.as_bytes()),
+                },
+                {
+                    "recipient_user_id": viewer.user_id,
+                    "recipient_device_id": "dev_viewer_pq_wkek",
+                    "key_version": 2,
+                    "wrap_algorithm": "x25519-mlkem768-hkdf-sha256-aes-256-gcm",
+                    "payload_cipher_suite": "aes-256-gcm",
+                    "ephemeral_public_key_b64": BASE64_STANDARD.encode(&viewer_wrap_v2.ephemeral_public_key),
+                    "kem_ciphertext_b64": BASE64_STANDARD.encode(viewer_wrap_v2.kem_ciphertext.as_ref().unwrap()),
+                    "nonce_b64": BASE64_STANDARD.encode(&viewer_wrap_v2.nonce),
+                    "wrapped_key_ciphertext_b64": BASE64_STANDARD.encode(viewer_ct_v2),
+                    "integrity_tag_b64": BASE64_STANDARD.encode(viewer_tag_v2),
+                    "aad_context_b64": BASE64_STANDARD.encode(viewer_aad_v2.as_bytes()),
+                }
+            ],
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(rotate_manifest.status(), StatusCode::OK);
+
+    // 3b. ReadOnly Viewer manifest retrieval MUST also emit `all_active_envelopes_pq_hybrid: true`
+    //     while omitting `active_recipient_user_ids` (Item #4).
+    let viewer_manifest_resp = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws_id}&device_id=dev_viewer_pq_wkek"
+        )))
+        .bearer_auth(&viewer.access_token)
+        .header(STEP_UP_HEADER, &viewer.step_up_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_manifest_resp.status(), StatusCode::OK);
+    let viewer_manifest_body: Value = viewer_manifest_resp.json().await.unwrap();
+    assert_eq!(viewer_manifest_body["all_active_envelopes_pq_hybrid"], true);
+    assert!(
+        viewer_manifest_body
+            .get("active_recipient_user_ids")
+            .is_none()
+    );
 
     // 4. Both create and rotate workspace_wrapped_dek now succeed immediately at wk_version=2!
     let allow_create = srv

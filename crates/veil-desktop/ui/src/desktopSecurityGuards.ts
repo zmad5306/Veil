@@ -579,7 +579,10 @@ export function describeCryptoPosture(
   }
 
   const badgeLabel = "Ready";
-  const detail = "Sign in to verify device protection";
+  const detail =
+    session?.status === "authenticated"
+      ? "Open a workspace to verify active device protection"
+      : "Sign in to verify device protection";
   return {
     badgeLabel,
     detail,

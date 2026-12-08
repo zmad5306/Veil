@@ -565,7 +565,7 @@ impl MlKem768PublicKey {
                 "invalid ML-KEM-768 encapsulation key (FIPS 203 §7.2 check failed): {err}"
             ))
         })?;
-        let res = {
+        let res = (|| {
             let (ssk, ct) = ek.try_encaps_with_rng(&mut OsRng).map_err(|err| {
                 CryptoError::KeyDerivationFailed(format!("ML-KEM-768 encapsulation failed: {err}"))
             })?;
@@ -575,7 +575,7 @@ impl MlKem768PublicKey {
                 MlKem768Ciphertext::from_bytes(ct.into_bytes()),
                 shared_secret,
             ))
-        };
+        })();
         scrub_stack_frame();
         res
     }

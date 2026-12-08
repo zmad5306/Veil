@@ -1955,19 +1955,16 @@ pub(crate) async fn ensure_workspace_members_pq_only(
         )));
     }
 
-    // Verify every active device of the caller (pinned against local AEAD keystores).
+    // Verify every active device of the caller (pinned against local AEAD keystores, failing
+    // closed if `caller_device_id` is omitted or non-active in GET /v1/devices).
     let own_devices = ctx.api.list_devices(&session.access_token).await?;
-    for dev in &own_devices.devices {
-        if dev.status == "active" {
-            let pk = crate::envelope_codec::verify_server_device_against_local_keystore(
-                &ctx.store,
-                &session.user_id,
-                caller_device_id,
-                dev,
-            )?;
-            pk.ensure_pq_if_required(&dev.device_id, true)?;
-        }
-    }
+    let _ = crate::envelope_codec::collect_verified_caller_active_devices(
+        &ctx.store,
+        &session.user_id,
+        caller_device_id,
+        &own_devices.devices,
+        true,
+    )?;
 
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let mut member_ids: BTreeSet<String> = active_recipient_user_ids.iter().cloned().collect();
@@ -2246,19 +2243,17 @@ async fn collect_target_device_pubkeys(
     let mut surviving_collaborators = BTreeSet::new();
 
     // Always include all active devices of the authenticated caller, verifying any locally
-    // present device keystore fail-closed against server-returned metadata.
+    // present device keystore fail-closed and asserting `caller_device_id` is active.
     let own_devices = ctx.api.list_devices(&session.access_token).await?;
-    for dev in &own_devices.devices {
-        if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = crate::envelope_codec::verify_server_device_against_local_keystore(
-                &ctx.store,
-                &session.user_id,
-                caller_device_id,
-                dev,
-            )?;
-            pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
-            recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
-        }
+    for (uid, dev_id, pk) in crate::envelope_codec::collect_verified_caller_active_devices(
+        &ctx.store,
+        &session.user_id,
+        caller_device_id,
+        &own_devices.devices,
+        require_pq,
+    )? {
+        seen_devices.insert(dev_id.clone());
+        recipients.push((uid, dev_id, pk));
     }
 
     let explicit_set: BTreeSet<String> = explicit_recipient_users

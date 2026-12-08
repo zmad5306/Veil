@@ -110,7 +110,14 @@ test("describeCryptoPosture handles unauthenticated and pending active device st
   );
   assert.equal(authPendingDevice.tone, "pending");
   assert.equal(authPendingDevice.badgeLabel, "Ready");
-  assert.equal(authPendingDevice.detail, "Sign in to verify device protection");
+  assert.equal(
+    authPendingDevice.detail,
+    "Open a workspace to verify active device protection",
+  );
+  assert.equal(
+    authPendingDevice.summary,
+    "Ready — Open a workspace to verify active device protection",
+  );
 
   const unknownFallback = describeCryptoPosture(null, null);
   assert.equal(unknownFallback.tone, "pending");
