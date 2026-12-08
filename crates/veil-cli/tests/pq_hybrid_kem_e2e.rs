@@ -1,0 +1,1467 @@
+//! End-to-end multi-user CLI integration tests for Milestone 6 Story #115:
+//! Post-Quantum Hybrid `X25519 + ML-KEM-768` (NIST FIPS 203) device keystore v2,
+//! default hybrid enrollment, automatic no-downgrade hybrid wrapping, mixed legacy v1 + PQ v2
+//! interoperability, 1-step workspace PQ upgrade via `rotate-wkek`, client `--require-pq` and
+//! server `VEIL_REQUIRE_PQ_HYBRID_KEM=true` fail-closed enforcement, and 1-byte `kem_ciphertext`
+//! tamper rejection.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::large_futures
+)]
+
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chrono::Utc;
+use clap::Parser as _;
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use totp_rs::{Algorithm, Secret, TOTP};
+use veil_cli::envelope_codec::{
+    find_active_device_envelope, unwrap_file_dek_from_server, unwrap_workspace_key_from_server,
+};
+use veil_cli::{
+    Cli, CliClock, CliError, EncryptedDeviceKeystore, KEYSTORE_FORMAT_VERSION_V1,
+    KEYSTORE_FORMAT_VERSION_V2, ScriptedSecretInput, SecretText, SessionStore,
+    WORKSPACE_MANIFEST_RESOURCE_ID, run_cli_with_io_and_clock,
+};
+use veil_core::{DeviceId, ResourceId, WorkspaceId};
+use veil_crypto::{
+    CryptoError, KdfParams, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, MemoryLockPolicy,
+    PurgeRegistry,
+};
+use veil_server::{
+    AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
+    InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore as _,
+    STEP_UP_HEADER, SecretBytes32, SecretString, ServerConfig, TestClock, build_router,
+};
+
+const BOOTSTRAP_SECRET: &str = "veil-m6-pq-cli-e2e-bootstrap-2026";
+
+#[derive(Debug)]
+struct CmdOutput {
+    stdout: String,
+    stderr: String,
+}
+
+impl CmdOutput {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout).unwrap_or_else(|err| {
+            panic!(
+                "expected valid JSON stdout, got error {err}\nstdout:\n{}\nstderr:\n{}",
+                self.stdout, self.stderr
+            )
+        })
+    }
+}
+
+struct AdminActor {
+    access_token: String,
+    step_up_token: String,
+    totp_secret: String,
+}
+
+struct EnrolledUser {
+    user_id: String,
+    device_id: String,
+    totp_secret: String,
+    passphrase: String,
+    config_dir: PathBuf,
+}
+
+struct PqCliHarness {
+    server_url: String,
+    clock: Arc<TestClock>,
+    key_vault: Arc<InMemoryKeyVaultStore>,
+    http: Client,
+    sync_root: TempDir,
+    work_dir: TempDir,
+    _server_handle: tokio::task::JoinHandle<()>,
+}
+
+impl PqCliHarness {
+    async fn spawn(require_pq_hybrid_kem: bool) -> Self {
+        let initial_time = Utc::now();
+        let clock = Arc::new(TestClock::new(initial_time));
+        let identity_store = Arc::new(InMemoryIdentityStore::new());
+        let policy_store = Arc::new(InMemoryPolicyStore::new());
+        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+        let audit_store = Arc::new(InMemoryAuditStore::new());
+
+        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        config.argon2 = Argon2Config::fast_for_tests();
+        config.totp_encryption_key = SecretBytes32::new([0x5c; 32]);
+        config.using_dev_totp_key = false;
+        config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+        config.access_token_ttl_secs = 3600;
+        config.refresh_token_ttl_secs = 7200;
+        config.step_up_ttl_secs = 300;
+        config.capability_claim_ttl_secs = 120;
+        config.totp_max_attempts = 10;
+        config.totp_rate_limit_window_secs = 180;
+        config.require_pq_hybrid_kem = require_pq_hybrid_kem;
+
+        let state = AppState::with_stores(
+            Arc::new(config),
+            identity_store,
+            policy_store,
+            Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
+            audit_store,
+            Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+        )
+        .unwrap();
+
+        let router = build_router(state);
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            server_url: format!("http://{addr}"),
+            clock,
+            key_vault,
+            http: Client::new(),
+            sync_root: tempfile::tempdir().unwrap(),
+            work_dir: tempfile::tempdir().unwrap(),
+            _server_handle: server_handle,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.server_url)
+    }
+
+    fn cli_clock(&self) -> CliClock {
+        let clock = Arc::clone(&self.clock);
+        Arc::new(move || clock.now())
+    }
+
+    fn advance_totp_window(&self) {
+        self.clock.advance_secs(31);
+    }
+
+    fn generate_totp_code(&self, base32_secret: &str) -> String {
+        let secret_bytes = Secret::Encoded(base32_secret.to_owned())
+            .to_bytes()
+            .unwrap();
+        let totp = TOTP::new_unchecked(
+            Algorithm::SHA1,
+            6,
+            1,
+            30,
+            secret_bytes,
+            Some("Veil".to_owned()),
+            "pq@veil.test".to_owned(),
+        );
+        let now_u64 = u64::try_from(self.clock.now().timestamp()).unwrap();
+        totp.generate(now_u64)
+    }
+
+    async fn run_cli(
+        &self,
+        config_dir: &Path,
+        subargs: &[&str],
+        input: &mut ScriptedSecretInput,
+    ) -> Result<CmdOutput, CliError> {
+        let mut argv = vec![
+            "veil".to_owned(),
+            "--json".to_owned(),
+            "--server-url".to_owned(),
+            self.server_url.clone(),
+            "--config-dir".to_owned(),
+            config_dir.display().to_string(),
+            "--sync-root".to_owned(),
+            self.sync_root.path().display().to_string(),
+        ];
+        argv.extend(subargs.iter().map(|s| (*s).to_owned()));
+
+        let cli = Cli::parse_from(argv);
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        run_cli_with_io_and_clock(
+            cli,
+            KdfParams::new(1024, 1, 1).unwrap(),
+            self.cli_clock(),
+            input,
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .await?;
+
+        Ok(CmdOutput {
+            stdout: String::from_utf8(stdout_buf).unwrap(),
+            stderr: String::from_utf8(stderr_buf).unwrap(),
+        })
+    }
+
+    async fn bootstrap_admin(&self) -> AdminActor {
+        let resp = self
+            .http
+            .post(self.url("/v1/admin/bootstrap"))
+            .header(BOOTSTRAP_TOKEN_HEADER, BOOTSTRAP_SECRET)
+            .json(&json!({
+                "username": "pq_admin@veil.test",
+                "password": "AdminPqPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let login: Value = self
+            .http
+            .post(self.url("/v1/auth/login"))
+            .json(&json!({
+                "username": "pq_admin@veil.test",
+                "password": "AdminPqPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let access_token = login["access_token"].as_str().unwrap().to_owned();
+
+        let enroll: Value = self
+            .http
+            .post(self.url("/v1/auth/totp/enroll"))
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let totp_secret = enroll["secret_base32"].as_str().unwrap().to_owned();
+        let code = self.generate_totp_code(&totp_secret);
+        let confirm: Value = self
+            .http
+            .post(self.url("/v1/auth/totp/confirm"))
+            .bearer_auth(&access_token)
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let step_up_token = confirm["step_up_token"].as_str().unwrap().to_owned();
+
+        AdminActor {
+            access_token,
+            step_up_token,
+            totp_secret,
+        }
+    }
+
+    async fn assign_role(
+        &self,
+        admin: &mut AdminActor,
+        workspace_id: &str,
+        user_id: &str,
+        role: &str,
+    ) {
+        self.advance_totp_window();
+        let code = self.generate_totp_code(&admin.totp_secret);
+        let step_up: Value = self
+            .http
+            .post(self.url("/v1/auth/totp/verify"))
+            .bearer_auth(&admin.access_token)
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        step_up["step_up_token"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut admin.step_up_token);
+
+        let resp = self
+            .http
+            .post(self.url(&format!("/v1/policies/{workspace_id}/roles")))
+            .bearer_auth(&admin.access_token)
+            .header(STEP_UP_HEADER, &admin.step_up_token)
+            .json(&json!({
+                "user_id": user_id,
+                "role": role
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    async fn enroll_user(
+        &self,
+        label: &str,
+        email: &str,
+        password: &str,
+        device_id: &str,
+        passphrase: &str,
+        classical_only: bool,
+    ) -> EnrolledUser {
+        let config_dir = self.work_dir.path().join(format!("cli_{label}"));
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+        let reg = self
+            .run_cli(
+                &config_dir,
+                &["register", "--email", email, "--password-stdin"],
+                &mut reg_in,
+            )
+            .await
+            .unwrap()
+            .json();
+        let user_id = reg["user_id"].as_str().unwrap().to_owned();
+
+        let mut login_in = ScriptedSecretInput::from_stdin_lines([password]);
+        let _ = self
+            .run_cli(
+                &config_dir,
+                &["login", "--email", email, "--password-stdin"],
+                &mut login_in,
+            )
+            .await
+            .unwrap();
+
+        let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+        let enroll = self
+            .run_cli(&config_dir, &["totp", "enroll"], &mut empty_in)
+            .await
+            .unwrap()
+            .json();
+        let totp_secret = enroll["secret_base32"].as_str().unwrap().to_owned();
+
+        let code = self.generate_totp_code(&totp_secret);
+        let mut confirm_in = ScriptedSecretInput::from_stdin_lines([code]);
+        let _ = self
+            .run_cli(
+                &config_dir,
+                &["totp", "confirm", "--code-stdin"],
+                &mut confirm_in,
+            )
+            .await
+            .unwrap();
+
+        self.advance_totp_window();
+        let dev_code = self.generate_totp_code(&totp_secret);
+        let mut dev_in = ScriptedSecretInput::from_stdin_lines([passphrase.to_owned(), dev_code]);
+        let mut enroll_args = vec![
+            "device",
+            "enroll",
+            "--device-id",
+            device_id,
+            "--totp-stdin",
+            "--passphrase-stdin",
+        ];
+        if classical_only {
+            enroll_args.push("--classical-only");
+        }
+        let dev_json = self
+            .run_cli(&config_dir, &enroll_args, &mut dev_in)
+            .await
+            .unwrap()
+            .json();
+
+        let ks_path = PathBuf::from(dev_json["keystore_path"].as_str().unwrap());
+        let ks = EncryptedDeviceKeystore::load(&ks_path).unwrap();
+        if classical_only {
+            assert_eq!(dev_json["algorithm"], "x25519");
+            assert!(dev_json.get("public_key_mlkem768_b64").is_none());
+            assert_eq!(ks.format_version, KEYSTORE_FORMAT_VERSION_V1);
+        } else {
+            assert_eq!(dev_json["algorithm"], "x25519-mlkem768");
+            let mlkem_b64 = dev_json["public_key_mlkem768_b64"].as_str().unwrap();
+            assert_eq!(
+                BASE64_STANDARD.decode(mlkem_b64).unwrap().len(),
+                ML_KEM_768_PUBLIC_KEY_LEN
+            );
+            assert_eq!(ks.format_version, KEYSTORE_FORMAT_VERSION_V2);
+        }
+
+        EnrolledUser {
+            user_id,
+            device_id: device_id.to_owned(),
+            totp_secret,
+            passphrase: passphrase.to_owned(),
+            config_dir,
+        }
+    }
+}
+
+#[tokio::test]
+async fn pq_native_team_workspace_wkek_restricted_add_member_and_edit_e2e() {
+    let h = PqCliHarness::spawn(false).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    // Default enrollment creates v2 Hybrid X25519 + ML-KEM-768 devices.
+    let user_b = h
+        .enroll_user(
+            "pq_owner_b",
+            "pq_owner_b@veil.test",
+            "OwnerBPq!2026",
+            "dev_b_pq_01",
+            "OwnerBPqKey!2026",
+            false,
+        )
+        .await;
+    let user_a = h
+        .enroll_user(
+            "pq_editor_a",
+            "pq_editor_a@veil.test",
+            "EditorAPq!2026",
+            "dev_a_pq_01",
+            "EditorAPqKey!2026",
+            false,
+        )
+        .await;
+
+    // 1. User B creates workspace with `--require-pq` and mounts it.
+    h.advance_totp_window();
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let ws_json = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "PQ Native Vault",
+                "--require-pq",
+                "--totp-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let ws_id = ws_json["workspace_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &ws_id, &user_b.user_id, "owner")
+        .await;
+
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await
+        .unwrap();
+
+    // 2. User B uploads BOTH a team-pool (`WKEK -> DEK`) doc and a `--restricted` doc with `--require-pq`.
+    let staging = tempfile::tempdir().unwrap();
+    let team_file = staging.path().join("roadmap.txt");
+    fs::write(&team_file, b"PQ team-pool roadmap v1").unwrap();
+    h.advance_totp_window();
+    let mut up_team_in = ScriptedSecretInput::from_stdin_lines([
+        user_b.passphrase.clone(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let team_res_id = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "upload",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &team_file.display().to_string(),
+                "--virtual-path",
+                "/Team/Roadmap.txt",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut up_team_in,
+        )
+        .await
+        .unwrap()
+        .json()["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let restricted_file = staging.path().join("board.txt");
+    fs::write(&restricted_file, b"PQ restricted board memo v1").unwrap();
+    h.advance_totp_window();
+    let mut up_res_in = ScriptedSecretInput::from_stdin_lines([
+        user_b.passphrase.clone(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let restricted_res_id = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "upload",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &restricted_file.display().to_string(),
+                "--virtual-path",
+                "/Exec/Board.txt",
+                "--restricted",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut up_res_in,
+        )
+        .await
+        .unwrap()
+        .json()["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 3. User B onboards User A via O(1) `workspace add-member --require-pq` and shares restricted doc.
+    h.advance_totp_window();
+    let mut add_in = ScriptedSecretInput::from_stdin_lines([
+        user_b.passphrase.clone(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let add_out = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &ws_id,
+                "--user-id",
+                &user_a.user_id,
+                "--role",
+                "editor",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut add_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(add_out["shared_envelopes"], 1);
+
+    h.advance_totp_window();
+    let mut share_in = ScriptedSecretInput::from_stdin_lines([
+        user_b.passphrase.clone(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let share_out = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "share",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &restricted_res_id,
+                "--recipient-user",
+                &user_a.user_id,
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut share_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(share_out["shared_envelopes"], 1);
+
+    // 4. Inspect EVERY active wrapped_key_envelope in the server vault: ALL MUST be hybrid
+    //    `x25519-mlkem768-hkdf-sha256-*` with exact 1,088-byte `kem_ciphertext`.
+    let core_ws_id = WorkspaceId::new(&ws_id).unwrap();
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let manifest_envs = h
+        .key_vault
+        .list_wrapped_envelopes(&core_ws_id, &manifest_res_id, None, true)
+        .await
+        .unwrap();
+    assert_eq!(manifest_envs.len(), 2);
+    for env in &manifest_envs {
+        assert!(
+            env.wrap_algorithm
+                .as_str()
+                .starts_with("x25519-mlkem768-hkdf-sha256-"),
+            "expected PQ hybrid WKEK envelope, got `{}`",
+            env.wrap_algorithm
+        );
+        assert_eq!(
+            env.kem_ciphertext.as_deref().map(<[u8]>::len),
+            Some(ML_KEM_768_CIPHERTEXT_LEN)
+        );
+    }
+
+    let restricted_envs = h
+        .key_vault
+        .list_wrapped_envelopes(
+            &core_ws_id,
+            &ResourceId::new(&restricted_res_id).unwrap(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(restricted_envs.len(), 2);
+    for env in &restricted_envs {
+        assert!(
+            env.wrap_algorithm
+                .as_str()
+                .starts_with("x25519-mlkem768-hkdf-sha256-"),
+            "expected PQ hybrid restricted DEK envelope, got `{}`",
+            env.wrap_algorithm
+        );
+        assert_eq!(
+            env.kem_ciphertext.as_deref().map(<[u8]>::len),
+            Some(ML_KEM_768_CIPHERTEXT_LEN)
+        );
+    }
+
+    // 5. User A (Editor) opens and updates the team-pool doc (`WKEK -> DEK`), while Owner B
+    //    updates the `--restricted` doc with `--require-pq` and User A opens the rotated PQ doc!
+    let out_dir = tempfile::tempdir().unwrap();
+    let team_out_path = out_dir.path().join("team_opened.txt");
+    h.advance_totp_window();
+    let mut open_team_in = ScriptedSecretInput::from_stdin_lines([
+        user_a.passphrase.clone(),
+        h.generate_totp_code(&user_a.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &user_a.config_dir,
+            &[
+                "open",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &team_res_id,
+                "--output",
+                &team_out_path.display().to_string(),
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut open_team_in,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(&team_out_path).unwrap(),
+        b"PQ team-pool roadmap v1"
+    );
+
+    let updated_team = staging.path().join("roadmap_v2.txt");
+    fs::write(&updated_team, b"PQ team-pool roadmap v2 by User A").unwrap();
+    h.advance_totp_window();
+    let mut team_update_input = ScriptedSecretInput::from_stdin_lines([
+        user_a.passphrase.clone(),
+        h.generate_totp_code(&user_a.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &user_a.config_dir,
+            &[
+                "update",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &team_res_id,
+                "--input",
+                &updated_team.display().to_string(),
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut team_update_input,
+        )
+        .await
+        .unwrap();
+
+    let updated_restricted = staging.path().join("board_v2.txt");
+    fs::write(
+        &updated_restricted,
+        b"PQ restricted board memo v2 by Owner B",
+    )
+    .unwrap();
+    h.advance_totp_window();
+    let mut upd_in = ScriptedSecretInput::from_stdin_lines([
+        user_b.passphrase.clone(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "update",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &restricted_res_id,
+                "--input",
+                &updated_restricted.display().to_string(),
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut upd_in,
+        )
+        .await
+        .unwrap();
+
+    // Verify rotated restricted envelopes (key_version 2) for BOTH User A and User B remain hybrid PQ!
+    let rotated_envs = h
+        .key_vault
+        .list_wrapped_envelopes(
+            &core_ws_id,
+            &ResourceId::new(&restricted_res_id).unwrap(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated_envs.len(), 2);
+    for env in &rotated_envs {
+        assert_eq!(env.key_version, 2);
+        assert!(
+            env.wrap_algorithm
+                .as_str()
+                .starts_with("x25519-mlkem768-hkdf-sha256-")
+        );
+        assert_eq!(
+            env.kem_ciphertext.as_deref().map(<[u8]>::len),
+            Some(ML_KEM_768_CIPHERTEXT_LEN)
+        );
+    }
+
+    // User A opens Owner B's PQ-rotated restricted update seamlessly.
+    let a_verify_path = out_dir.path().join("board_v2_verified.txt");
+    h.advance_totp_window();
+    let mut open_a_in = ScriptedSecretInput::from_stdin_lines([
+        user_a.passphrase.clone(),
+        h.generate_totp_code(&user_a.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &user_a.config_dir,
+            &[
+                "open",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &restricted_res_id,
+                "--output",
+                &a_verify_path.display().to_string(),
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut open_a_in,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(&a_verify_path).unwrap(),
+        b"PQ restricted board memo v2 by Owner B"
+    );
+}
+
+#[tokio::test]
+async fn mixed_fleet_legacy_v1_pq_v2_interop_and_one_step_rotate_wkek_upgrade() {
+    let h = PqCliHarness::spawn(false).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    // 1. User B starts with a legacy classical v1 device (`--classical-only`).
+    let user_b = h
+        .enroll_user(
+            "legacy_b",
+            "legacy_owner_b@veil.test",
+            "LegacyOwner!2026",
+            "dev_b_classic_v1",
+            "LegacyPass!2026",
+            true,
+        )
+        .await;
+
+    // Legacy v1 device creates workspace -> WKEK(v1) is classically wrapped.
+    h.advance_totp_window();
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let ws_id = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Pre-PQ Legacy Vault",
+                "--totp-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap()
+        .json()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.assign_role(&mut admin, &ws_id, &user_b.user_id, "owner")
+        .await;
+
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await
+        .unwrap();
+
+    // Upload a pre-PQ historical document wrapped under WKEK(v1).
+    let staging = tempfile::tempdir().unwrap();
+    let pre_pq_file = staging.path().join("historical.txt");
+    fs::write(
+        &pre_pq_file,
+        b"Historical document created before PQ upgrade",
+    )
+    .unwrap();
+    h.advance_totp_window();
+    let mut up_in = ScriptedSecretInput::from_stdin_lines([
+        user_b.passphrase.clone(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let pre_pq_res_id = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "upload",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &pre_pq_file.display().to_string(),
+                "--virtual-path",
+                "/Archive/Historical.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut up_in,
+        )
+        .await
+        .unwrap()
+        .json()["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Confirm WKEK(v1) envelope for legacy device is classical `x25519-hkdf-sha256-*`.
+    let core_ws_id = WorkspaceId::new(&ws_id).unwrap();
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let v1_envs = h
+        .key_vault
+        .list_wrapped_envelopes(&core_ws_id, &manifest_res_id, None, true)
+        .await
+        .unwrap();
+    assert_eq!(v1_envs.len(), 1);
+    assert_eq!(
+        v1_envs[0].wrap_algorithm.as_str(),
+        "x25519-hkdf-sha256-aes-256-gcm"
+    );
+    assert!(v1_envs[0].kem_ciphertext.is_none());
+
+    // 2. User B enrolls a new v2 PQ hybrid device (`dev_b_pq_v2`) on the same account!
+    let pq_passphrase = "PqDevicePass!2026";
+    h.advance_totp_window();
+    let mut enroll_pq_in = ScriptedSecretInput::from_stdin_lines([
+        pq_passphrase.to_owned(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let enroll_pq_json = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_b_pq_v2",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enroll_pq_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(enroll_pq_json["algorithm"], "x25519-mlkem768");
+
+    // 3. Legacy v1 device runs `workspace add-device` for `dev_b_pq_v2` -> even though the caller
+    //    is a v1 classical device, `dev_b_pq_v2` MUST automatically receive a PQ HYBRID envelope!
+    h.advance_totp_window();
+    let mut add_dev_in = ScriptedSecretInput::from_stdin_lines([
+        user_b.passphrase.clone(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "workspace",
+                "add-device",
+                "--workspace-id",
+                &ws_id,
+                "--device-id",
+                &user_b.device_id,
+                "--target-device-id",
+                "dev_b_pq_v2",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut add_dev_in,
+        )
+        .await
+        .unwrap();
+
+    let mixed_envs = h
+        .key_vault
+        .list_wrapped_envelopes(&core_ws_id, &manifest_res_id, None, true)
+        .await
+        .unwrap();
+    assert_eq!(mixed_envs.len(), 2);
+    let pq_v1_env = mixed_envs
+        .iter()
+        .find(|e| e.recipient_device_id.as_str() == "dev_b_pq_v2")
+        .expect("PQ device must have active WKEK v1 envelope");
+    assert_eq!(
+        pq_v1_env.wrap_algorithm.as_str(),
+        "x25519-mlkem768-hkdf-sha256-aes-256-gcm"
+    );
+    assert_eq!(
+        pq_v1_env.kem_ciphertext.as_deref().map(<[u8]>::len),
+        Some(ML_KEM_768_CIPHERTEXT_LEN)
+    );
+
+    // 4. Revoke legacy classical device and run 1-step `workspace rotate-wkek --require-pq` from `dev_b_pq_v2`.
+    h.advance_totp_window();
+    let mut revoke_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user_b.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "device",
+                "revoke",
+                "--device-id",
+                &user_b.device_id,
+                "--totp-stdin",
+            ],
+            &mut revoke_in,
+        )
+        .await
+        .unwrap();
+
+    h.advance_totp_window();
+    let mut rot_in = ScriptedSecretInput::from_stdin_lines([
+        pq_passphrase.to_owned(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let rot_json = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &ws_id,
+                "--device-id",
+                "dev_b_pq_v2",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_json["new_wk_version"], 2);
+
+    // 5. Verify WKEK(v2) is strictly PQ-hybrid-wrapped (0 classical envelopes active) AND `dev_b_pq_v2`
+    //    still reads the historical pre-PQ document via the `WKEK v2 -> v1` chain with ZERO blob re-encryption!
+    let v2_envs = h
+        .key_vault
+        .list_wrapped_envelopes(&core_ws_id, &manifest_res_id, None, true)
+        .await
+        .unwrap();
+    assert_eq!(v2_envs.len(), 1);
+    assert_eq!(v2_envs[0].recipient_device_id.as_str(), "dev_b_pq_v2");
+    assert_eq!(v2_envs[0].key_version, 2);
+    assert_eq!(
+        v2_envs[0].wrap_algorithm.as_str(),
+        "x25519-mlkem768-hkdf-sha256-aes-256-gcm"
+    );
+    assert_eq!(
+        v2_envs[0].kem_ciphertext.as_deref().map(<[u8]>::len),
+        Some(ML_KEM_768_CIPHERTEXT_LEN)
+    );
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let recovered_path = out_dir.path().join("historical_recovered.txt");
+    h.advance_totp_window();
+    let mut open_in = ScriptedSecretInput::from_stdin_lines([
+        pq_passphrase.to_owned(),
+        h.generate_totp_code(&user_b.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &user_b.config_dir,
+            &[
+                "open",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &pre_pq_res_id,
+                "--device-id",
+                "dev_b_pq_v2",
+                "--output",
+                &recovered_path.display().to_string(),
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut open_in,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(&recovered_path).unwrap(),
+        b"Historical document created before PQ upgrade"
+    );
+}
+
+#[tokio::test]
+async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejection() {
+    // Part A: Client `--require-pq` rejects classical devices fail-closed across workspace & doc commands.
+    let h = PqCliHarness::spawn(false).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let pq_owner = h
+        .enroll_user(
+            "pq_owner",
+            "pq_policy_owner@veil.test",
+            "PqPolicyOwner!2026",
+            "dev_policy_pq",
+            "PqPolicyKey!2026",
+            false,
+        )
+        .await;
+    let classic_user = h
+        .enroll_user(
+            "classic_user",
+            "classic_policy@veil.test",
+            "ClassicPolicy!2026",
+            "dev_policy_classic",
+            "ClassicPolicyKey!2026",
+            true,
+        )
+        .await;
+
+    // Classical user attempting `workspace create --require-pq` MUST fail closed.
+    h.advance_totp_window();
+    let mut classic_ws_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&classic_user.totp_secret)]);
+    let classic_ws_err = h
+        .run_cli(
+            &classic_user.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Blocked Classical PQ WS",
+                "--require-pq",
+                "--totp-stdin",
+            ],
+            &mut classic_ws_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(classic_ws_err, CliError::CapabilityDenied(_)));
+
+    // PQ owner creates workspace & mounts.
+    h.advance_totp_window();
+    let mut pq_ws_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&pq_owner.totp_secret)]);
+    let ws_id = h
+        .run_cli(
+            &pq_owner.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Strict PQ Workspace",
+                "--require-pq",
+                "--totp-stdin",
+            ],
+            &mut pq_ws_in,
+        )
+        .await
+        .unwrap()
+        .json()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.assign_role(&mut admin, &ws_id, &pq_owner.user_id, "owner")
+        .await;
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&pq_owner.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &pq_owner.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await
+        .unwrap();
+
+    // PQ owner attempting `workspace add-member --require-pq` for classical-only user MUST fail closed!
+    h.advance_totp_window();
+    let mut add_classic_in = ScriptedSecretInput::from_stdin_lines([
+        pq_owner.passphrase.clone(),
+        h.generate_totp_code(&pq_owner.totp_secret),
+    ]);
+    let add_classic_err = h
+        .run_cli(
+            &pq_owner.config_dir,
+            &[
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &ws_id,
+                "--user-id",
+                &classic_user.user_id,
+                "--role",
+                "editor",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut add_classic_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(add_classic_err, CliError::CapabilityDenied(_)));
+
+    // Grant classical user membership without --require-pq, then verify `--restricted --require-pq`
+    // and `rotate-wkek --require-pq` BOTH reject the classical recipient fail-closed!
+    h.assign_role(&mut admin, &ws_id, &classic_user.user_id, "editor")
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+    let secret_file = staging.path().join("strict.txt");
+    fs::write(&secret_file, b"strict PQ restricted payload").unwrap();
+    h.advance_totp_window();
+    let mut up_classic_rec_in = ScriptedSecretInput::from_stdin_lines([
+        pq_owner.passphrase.clone(),
+        h.generate_totp_code(&pq_owner.totp_secret),
+    ]);
+    let up_err = h
+        .run_cli(
+            &pq_owner.config_dir,
+            &[
+                "upload",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &secret_file.display().to_string(),
+                "--virtual-path",
+                "/Strict/Doc.txt",
+                "--restricted",
+                "--require-pq",
+                "--recipient-user",
+                &classic_user.user_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut up_classic_rec_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(up_err, CliError::CapabilityDenied(_)));
+
+    h.advance_totp_window();
+    let mut rot_classic_in = ScriptedSecretInput::from_stdin_lines([
+        pq_owner.passphrase.clone(),
+        h.generate_totp_code(&pq_owner.totp_secret),
+    ]);
+    let rot_err = h
+        .run_cli(
+            &pq_owner.config_dir,
+            &[
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &ws_id,
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_classic_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(rot_err, CliError::CapabilityDenied(_)));
+
+    // Part B: 1-byte `kem_ciphertext` tamper MUST fail closed with `AuthenticationFailed`,
+    //         and a legacy v1 keystore MUST fail closed on a hybrid envelope.
+    let store = SessionStore::new(pq_owner.config_dir.clone());
+    let pq_keystore = EncryptedDeviceKeystore::load(
+        &store.device_keystore_path(&DeviceId::new(&pq_owner.device_id).unwrap()),
+    )
+    .unwrap();
+    let registry = PurgeRegistry::new();
+    let pq_keypair = pq_keystore
+        .unlock(&SecretText::new(&pq_owner.passphrase), &registry)
+        .unwrap();
+
+    let classic_store = SessionStore::new(classic_user.config_dir.clone());
+    let classic_keystore = EncryptedDeviceKeystore::load(
+        &classic_store.device_keystore_path(&DeviceId::new(&classic_user.device_id).unwrap()),
+    )
+    .unwrap();
+    let classic_keypair = classic_keystore
+        .unlock(&SecretText::new(&classic_user.passphrase), &registry)
+        .unwrap();
+
+    // Retrieve the live server WKEK envelope via VeilApiClient and tamper 1 byte of kem_ciphertext_b64.
+    let mut owner_session = store.load_for_server(&h.server_url).unwrap();
+    let api = veil_cli::VeilApiClient::new(&h.server_url).unwrap();
+    let retrieved = veil_cli::ephemeral_retrieve_verified(
+        &api,
+        &store,
+        &owner_session,
+        None,
+        &WorkspaceId::new(&ws_id).unwrap(),
+        &ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap(),
+        &DeviceId::new(&pq_owner.device_id).unwrap(),
+        None,
+        h.clock.now(),
+    )
+    .await
+    .unwrap();
+    owner_session.purge();
+
+    let live_env = find_active_device_envelope(
+        &retrieved.envelopes,
+        &pq_owner.device_id,
+        retrieved.current_key_version,
+    )
+    .unwrap();
+    assert!(live_env.wrap_algorithm.starts_with("x25519-mlkem768-"));
+
+    // Untampered unwrap succeeds.
+    assert!(
+        unwrap_workspace_key_from_server(
+            live_env,
+            &pq_keypair,
+            &ws_id,
+            &pq_owner.device_id,
+            retrieved.current_key_version,
+            MemoryLockPolicy::NoLock,
+        )
+        .is_ok()
+    );
+
+    // Classical v1 keystore fails closed on hybrid envelope.
+    assert!(matches!(
+        unwrap_workspace_key_from_server(
+            live_env,
+            &classic_keypair,
+            &ws_id,
+            &pq_owner.device_id,
+            retrieved.current_key_version,
+            MemoryLockPolicy::NoLock,
+        ),
+        Err(CliError::CapabilityDenied(_))
+    ));
+
+    // Flipping 1 byte in `kem_ciphertext_b64` MUST fail closed (`AuthenticationFailed`).
+    let mut tampered = live_env.clone();
+    let mut kem_bytes = BASE64_STANDARD
+        .decode(tampered.kem_ciphertext_b64.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(kem_bytes.len(), ML_KEM_768_CIPHERTEXT_LEN);
+    kem_bytes[0] ^= 0x80;
+    tampered.kem_ciphertext_b64 = Some(BASE64_STANDARD.encode(&kem_bytes));
+    assert!(matches!(
+        unwrap_workspace_key_from_server(
+            &tampered,
+            &pq_keypair,
+            &ws_id,
+            &pq_owner.device_id,
+            retrieved.current_key_version,
+            MemoryLockPolicy::NoLock,
+        ),
+        Err(CliError::Crypto(CryptoError::AuthenticationFailed))
+    ));
+    // Also verify tampered hybrid file envelope fails closed when unwrapped via unwrap_file_dek_from_server.
+    assert!(matches!(
+        unwrap_file_dek_from_server(
+            &tampered,
+            &pq_keypair,
+            &ws_id,
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            &pq_owner.device_id,
+            retrieved.current_key_version,
+            MemoryLockPolicy::NoLock,
+        ),
+        Err(CliError::Crypto(CryptoError::AuthenticationFailed))
+    ));
+
+    // Part C: Server `VEIL_REQUIRE_PQ_HYBRID_KEM=true` rejects `--classical-only` device enrollment
+    //         fail-closed with HTTP 400 `PQ_HYBRID_KEM_REQUIRED`, while default hybrid enroll succeeds.
+    let strict_srv = PqCliHarness::spawn(true).await;
+    let config_dir = strict_srv.work_dir.path().join("strict_srv_user");
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let mut reg_in = ScriptedSecretInput::from_stdin_lines(["StrictSrvPw!2026"]);
+    let _ = strict_srv
+        .run_cli(
+            &config_dir,
+            &[
+                "register",
+                "--email",
+                "strict_srv@veil.test",
+                "--password-stdin",
+            ],
+            &mut reg_in,
+        )
+        .await
+        .unwrap();
+    let mut login_in = ScriptedSecretInput::from_stdin_lines(["StrictSrvPw!2026"]);
+    let _ = strict_srv
+        .run_cli(
+            &config_dir,
+            &[
+                "login",
+                "--email",
+                "strict_srv@veil.test",
+                "--password-stdin",
+            ],
+            &mut login_in,
+        )
+        .await
+        .unwrap();
+    let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+    let totp_secret = strict_srv
+        .run_cli(&config_dir, &["totp", "enroll"], &mut empty_in)
+        .await
+        .unwrap()
+        .json()["secret_base32"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut confirm_in =
+        ScriptedSecretInput::from_stdin_lines([strict_srv.generate_totp_code(&totp_secret)]);
+    let _ = strict_srv
+        .run_cli(
+            &config_dir,
+            &["totp", "confirm", "--code-stdin"],
+            &mut confirm_in,
+        )
+        .await
+        .unwrap();
+
+    // `--classical-only` MUST be rejected with HTTP 400 `PQ_HYBRID_KEM_REQUIRED`!
+    strict_srv.advance_totp_window();
+    let mut classic_enroll_in = ScriptedSecretInput::from_stdin_lines([
+        "ClassicRejected!2026".to_owned(),
+        strict_srv.generate_totp_code(&totp_secret),
+    ]);
+    let classic_enroll_err = strict_srv
+        .run_cli(
+            &config_dir,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_rejected_classic",
+                "--classical-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut classic_enroll_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        classic_enroll_err,
+        CliError::Server {
+            status: 400,
+            ref code,
+            ..
+        } if code == "PQ_HYBRID_KEM_REQUIRED"
+    ));
+
+    // Default hybrid enrollment MUST succeed on the strict PQ server!
+    strict_srv.advance_totp_window();
+    let mut hybrid_enroll_in = ScriptedSecretInput::from_stdin_lines([
+        "HybridAccepted!2026".to_owned(),
+        strict_srv.generate_totp_code(&totp_secret),
+    ]);
+    let hybrid_enroll_json = strict_srv
+        .run_cli(
+            &config_dir,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_accepted_pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut hybrid_enroll_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(hybrid_enroll_json["algorithm"], "x25519-mlkem768");
+}

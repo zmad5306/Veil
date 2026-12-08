@@ -13,10 +13,12 @@
 
 import {
   formatIpcError,
+  type AppStatusDto,
   type DesktopSecurityPostureDto,
   type DisplayProtectionSnapshotDto,
   type OpenDocumentSessionDto,
   type SessionPurgeEventDto,
+  type SessionStateDto,
 } from "./ipc.ts";
 import type {
   GetDocumentWatermarkSpecRequest,
@@ -531,3 +533,91 @@ export function formatSecurityPostureSummary(
   }
   return `${posture.active_confinement_tier} (${posture.enforcement_mode}, ${posture.active_executor_name})`;
 }
+
+export type CryptoPostureTone = "pq-hybrid" | "classical" | "pending";
+
+export interface CryptoPostureDisplay {
+  badgeLabel: string;
+  detail: string;
+  summary: string;
+  tone: CryptoPostureTone;
+}
+
+export function describeCryptoPosture(
+  session: Pick<
+    SessionStateDto,
+    "status" | "active_device_id" | "crypto_posture" | "device_key_algorithm"
+  > | null,
+  status?: Pick<AppStatusDto, "key_wrap_algorithms"> | null,
+): CryptoPostureDisplay {
+  const posture = session?.crypto_posture ?? null;
+  const algorithm = session?.device_key_algorithm ?? null;
+  const deviceId = session?.active_device_id ?? null;
+
+  if (
+    posture === "pq_hybrid_x25519_mlkem768" ||
+    algorithm === "x25519-mlkem768"
+  ) {
+    const badgeLabel = "PQ Hybrid (X25519 + ML-KEM-768)";
+    const detail = deviceId
+      ? `Active device ${deviceId} · NIST FIPS 203`
+      : "NIST FIPS 203 hybrid KEM active";
+    return {
+      badgeLabel,
+      detail,
+      summary: deviceId ? `${badgeLabel} · ${deviceId}` : badgeLabel,
+      tone: "pq-hybrid",
+    };
+  }
+
+  if (posture === "classical_x25519" || algorithm === "x25519") {
+    const badgeLabel = "Classical (X25519)";
+    const detail = deviceId
+      ? `Legacy v1 device ${deviceId} · upgrade via v2 hybrid enrollment`
+      : "Legacy v1 classical compatibility mode";
+    return {
+      badgeLabel,
+      detail,
+      summary: deviceId
+        ? `${badgeLabel} · ${deviceId} · legacy compatibility`
+        : `${badgeLabel} · legacy compatibility`,
+      tone: "classical",
+    };
+  }
+
+  const pqSupported = Boolean(
+    status?.key_wrap_algorithms?.some((alg) =>
+      alg.startsWith("x25519-mlkem768-"),
+    ),
+  );
+  if (pqSupported) {
+    const detail =
+      session && session.status === "authenticated"
+        ? "Pending active device keystore"
+        : "Sign in to inspect active device keystore";
+    return {
+      badgeLabel: "PQ Hybrid Ready",
+      detail,
+      summary: `PQ Hybrid Ready (X25519 + ML-KEM-768) · ${detail}`,
+      tone: "pending",
+    };
+  }
+
+  return {
+    badgeLabel: "Pending Device",
+    detail: "Sign in or enroll a device",
+    summary: "Pending active device",
+    tone: "pending",
+  };
+}
+
+export function formatCryptoPostureSummary(
+  session: Pick<
+    SessionStateDto,
+    "status" | "active_device_id" | "crypto_posture" | "device_key_algorithm"
+  > | null,
+  status?: Pick<AppStatusDto, "key_wrap_algorithms"> | null,
+): string {
+  return describeCryptoPosture(session, status).summary;
+}
+

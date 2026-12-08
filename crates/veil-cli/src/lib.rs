@@ -48,14 +48,17 @@ pub use crate::client::{
 };
 pub use crate::commands::{CliClock, CommandContext};
 pub use crate::envelope_codec::{
-    DekWrappingMode, PreUnlockedWorkspaceKey, UnwrappedDocumentDek, WORKSPACE_MANIFEST_AAD_CONTEXT,
-    WORKSPACE_MANIFEST_RESOURCE_ID, find_active_device_envelope, manifest_resource_attr_key,
+    DekWrappingMode, PreUnlockedWorkspaceKey, RecipientDevicePublicKey, UnwrappedDocumentDek,
+    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, envelope_is_pq_hybrid,
+    find_active_device_envelope, manifest_resource_attr_key,
     unwrap_dek_with_workspace_key_from_server, unwrap_document_dek_dual_mode,
-    wrap_dek_with_workspace_key_for_server,
+    wrap_algorithm_for_recipient, wrap_dek_with_workspace_key_for_server,
 };
 pub use crate::error::CliError;
 pub use crate::keystore::{
-    EncryptedDeviceKeystore, KEYSTORE_FORMAT_VERSION, KEYSTORE_SALT_LEN, KeystoreKdfMetadata,
+    CRYPTO_POSTURE_CLASSICAL_X25519, CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768,
+    EncryptedDeviceKeystore, KEYSTORE_FORMAT_VERSION, KEYSTORE_FORMAT_VERSION_V1,
+    KEYSTORE_FORMAT_VERSION_V2, KEYSTORE_SALT_LEN, KeystoreKdfMetadata, UnlockedDeviceKeypair,
 };
 pub use crate::secret::{ScriptedSecretInput, SecretInput, SecretText, StdioSecretInput};
 pub use crate::session::{
@@ -282,6 +285,12 @@ pub struct DeviceEnrollArgs {
     #[arg(long)]
     pub label: Option<String>,
 
+    /// Enroll a legacy classical `x25519` (`version: 1`) device instead of the default
+    /// Post-Quantum Hybrid `x25519-mlkem768` (`version: 2`) keystore (for legacy interop testing only;
+    /// rejected when the server enforces `VEIL_REQUIRE_PQ_HYBRID_KEM=true`).
+    #[arg(long, default_value_t = false)]
+    pub classical_only: bool,
+
     /// Read the local keystore encryption passphrase from stdin instead of a hidden interactive prompt.
     #[arg(long, alias = "password-stdin", default_value_t = false)]
     pub passphrase_stdin: bool,
@@ -351,6 +360,11 @@ pub struct WorkspaceCreateArgs {
     #[arg(long, value_enum, default_value_t = CliCipherSuite::Aes256Gcm)]
     pub cipher: CliCipherSuite,
 
+    /// Fail closed if any target recipient device is classical-only (`x25519`) instead of
+    /// Post-Quantum Hybrid (`x25519-mlkem768`).
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
+
     /// Override the active local device identifier.
     #[arg(long)]
     pub device_id: Option<String>,
@@ -391,6 +405,11 @@ pub struct WorkspaceAddMemberArgs {
     #[arg(long)]
     pub role: Option<String>,
 
+    /// Fail closed if any target recipient device is classical-only (`x25519`) instead of
+    /// Post-Quantum Hybrid (`x25519-mlkem768`).
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
+
     /// Override the active local device identifier.
     #[arg(long)]
     pub device_id: Option<String>,
@@ -419,6 +438,11 @@ pub struct WorkspaceAddDeviceArgs {
     #[arg(long)]
     pub target_device_id: Option<String>,
 
+    /// Fail closed if any target recipient device is classical-only (`x25519`) instead of
+    /// Post-Quantum Hybrid (`x25519-mlkem768`).
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
+
     /// Override the active local device identifier used to unwrap the current WKEK.
     #[arg(long)]
     pub device_id: Option<String>,
@@ -446,6 +470,11 @@ pub struct WorkspaceRotateWkekArgs {
     /// Optional AEAD cipher suite override for the rotated workspace manifest (defaults to existing suite).
     #[arg(long, value_enum)]
     pub cipher: Option<CliCipherSuite>,
+
+    /// Fail closed if any remaining target recipient device is classical-only (`x25519`)
+    /// instead of Post-Quantum Hybrid (`x25519-mlkem768`).
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
 
     /// Override the active local device identifier.
     #[arg(long)]
@@ -490,6 +519,7 @@ pub struct WorkspaceRotateAllArgs {
 
 /// Arguments for `veil encrypt` (alias `upload`).
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct EncryptArgs {
     /// Opaque workspace identifier owning this document.
     #[arg(long)]
@@ -519,10 +549,15 @@ pub struct EncryptArgs {
     #[arg(long = "tag")]
     pub tags: Vec<String>,
 
-    /// Opt out of team-pool `WKEK -> DEK` wrapping and use direct per-device X25519 envelopes
+    /// Opt out of team-pool `WKEK -> DEK` wrapping and use direct per-device asymmetric envelopes
     /// so general workspace members holding `WKEK` cannot unwrap this document.
     #[arg(long, default_value_t = false)]
     pub restricted: bool,
+
+    /// Fail closed if any `--restricted` recipient device is classical-only (`x25519`), or
+    /// (for team-pool uploads) if the unlocked workspace WKEK envelope is not Post-Quantum Hybrid.
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
 
     /// Optional additional authorized recipient user ID(s) whose active device keys should also receive
     /// per-device wrapped DEKs (requires `--restricted`).
@@ -613,6 +648,11 @@ pub struct UpdateArgs {
     #[arg(long, value_enum)]
     pub cipher: Option<CliCipherSuite>,
 
+    /// Fail closed if any recipient device is classical-only (`x25519`), or (for team-pool docs)
+    /// if the workspace WKEK envelope is not Post-Quantum Hybrid.
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
+
     /// Optional additional authorized recipient user ID(s) whose active devices should receive rotated envelopes.
     #[arg(long = "recipient-user")]
     pub recipient_user: Vec<String>,
@@ -644,6 +684,11 @@ pub struct ShareArgs {
     /// Target authorized recipient Veil user identifier.
     #[arg(long)]
     pub recipient_user: String,
+
+    /// Fail closed if any target recipient device is classical-only (`x25519`) instead of
+    /// Post-Quantum Hybrid (`x25519-mlkem768`).
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
 
     /// Override the active local device identifier.
     #[arg(long)]
@@ -1223,6 +1268,169 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clap_parses_pq_hybrid_flags_and_preserves_secret_flag_ban() {
+        let classic_enroll = Cli::try_parse_from([
+            "veil",
+            "device",
+            "enroll",
+            "--device-id",
+            "dev_legacy",
+            "--classical-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            classic_enroll.command,
+            Commands::Device(DeviceArgs {
+                command: DeviceCommand::Enroll(DeviceEnrollArgs {
+                    classical_only: true,
+                    ..
+                })
+            })
+        ));
+
+        let ws_create = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "create",
+            "--name",
+            "PQ Vault",
+            "--require-pq",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ws_create.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::Create(WorkspaceCreateArgs {
+                    require_pq: true,
+                    ..
+                })
+            })
+        ));
+
+        let add_member = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "add-member",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--user-id",
+            "usr_bob",
+            "--require-pq",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_member.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::AddMember(WorkspaceAddMemberArgs {
+                    require_pq: true,
+                    ..
+                })
+            })
+        ));
+
+        let add_device = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "add-device",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--require-pq",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_device.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::AddDevice(WorkspaceAddDeviceArgs {
+                    require_pq: true,
+                    ..
+                })
+            })
+        ));
+
+        let rotate_wkek = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "rotate-wkek",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--require-pq",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rotate_wkek.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::RotateWkek(WorkspaceRotateWkekArgs {
+                    require_pq: true,
+                    ..
+                })
+            })
+        ));
+
+        let upload = Cli::try_parse_from([
+            "veil",
+            "upload",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--input",
+            "/tmp/a.pdf",
+            "--virtual-path",
+            "/a.pdf",
+            "--restricted",
+            "--require-pq",
+        ])
+        .unwrap();
+        assert!(matches!(
+            upload.command,
+            Commands::Encrypt(EncryptArgs {
+                restricted: true,
+                require_pq: true,
+                ..
+            })
+        ));
+
+        let update = Cli::try_parse_from([
+            "veil",
+            "update",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--resource-id",
+            "res_doc_1",
+            "--input",
+            "/tmp/a.pdf",
+            "--require-pq",
+        ])
+        .unwrap();
+        assert!(matches!(
+            update.command,
+            Commands::Update(UpdateArgs {
+                require_pq: true,
+                ..
+            })
+        ));
+
+        let share = Cli::try_parse_from([
+            "veil",
+            "share",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--resource-id",
+            "res_doc_1",
+            "--recipient-user",
+            "usr_bob",
+            "--require-pq",
+        ])
+        .unwrap();
+        assert!(matches!(
+            share.command,
+            Commands::Share(ShareArgs {
+                require_pq: true,
+                ..
+            })
+        ));
     }
 
     #[test]

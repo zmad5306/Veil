@@ -14,14 +14,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use veil_core::{DeviceId, ResourceId, WorkspaceId};
-use veil_crypto::{ClientKeyPair, KdfParams, PurgeRegistry, SharedSecretHandle};
+use veil_crypto::{KdfParams, PurgeRegistry, SharedSecretHandle};
 use veil_storage::{NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend as _};
 
 use crate::capability::CapabilityAccessMode;
 use crate::client::{KeyEnvelopeAccessResponseDto, VeilApiClient};
 use crate::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID;
 use crate::error::CliError;
-use crate::keystore::EncryptedDeviceKeystore;
+use crate::keystore::{EncryptedDeviceKeystore, UnlockedDeviceKeypair};
 use crate::secret::SecretInput;
 use crate::session::{LocalSession, SessionStore};
 use crate::workspace_state::WorkspaceStateStore;
@@ -194,14 +194,15 @@ pub(crate) fn load_device_keystore(
     Ok(keystore)
 }
 
-/// Prompts for the local device keystore passphrase, unlocks the X25519 [`ClientKeyPair`]
-/// into swap-pinned memory registered with `ctx.registry`, and immediately purges the passphrase.
+/// Prompts for the local device keystore passphrase, unlocks the [`UnlockedDeviceKeypair`]
+/// (v2 hybrid `X25519 + ML-KEM-768` or v1 classical `X25519`) into swap-pinned memory
+/// registered with `ctx.registry`, and immediately purges the passphrase.
 pub(crate) fn unlock_device_keypair(
     ctx: &mut CommandContext<'_>,
     session: &LocalSession,
     device_id: &DeviceId,
     passphrase_stdin: bool,
-) -> Result<SharedSecretHandle<ClientKeyPair>, CliError> {
+) -> Result<SharedSecretHandle<UnlockedDeviceKeypair>, CliError> {
     let keystore = load_device_keystore(ctx, session, device_id)?;
     let passphrase =
         ctx.input

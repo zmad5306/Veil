@@ -27,6 +27,7 @@ import "./viewerPanel.css";
 import "./watermarkOverlay.css";
 import {
   applyDisplayProtectionPolicySnapshot,
+  describeCryptoPosture,
   DesktopWatermarkCoordinator,
   formatDisplayProtectionSummary,
   formatSecurityPostureSummary,
@@ -1135,6 +1136,21 @@ function renderStatusCard(): HTMLElement {
     item.appendChild(el("dd", "meta-val", v));
     grid.appendChild(item);
   }
+
+  const cryptoPosture = describeCryptoPosture(state.session, state.status);
+  const cryptoItem = el("div", "meta-item");
+  cryptoItem.appendChild(el("dt", "meta-key", "Cryptographic Posture"));
+  const cryptoVal = el("dd", "meta-val crypto-posture-wrap");
+  cryptoVal.appendChild(
+    el(
+      "span",
+      `crypto-posture-badge crypto-posture-${cryptoPosture.tone}`,
+      cryptoPosture.badgeLabel,
+    ),
+  );
+  cryptoVal.appendChild(el("span", "crypto-posture-detail", cryptoPosture.detail));
+  cryptoItem.appendChild(cryptoVal);
+  grid.appendChild(cryptoItem);
 
   card.appendChild(grid);
   return card;

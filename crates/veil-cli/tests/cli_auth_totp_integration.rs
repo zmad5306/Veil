@@ -415,15 +415,19 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
     let dev_json = dev_out.json();
     assert_eq!(dev_json["device_id"], "dev_laptop_01");
     assert_eq!(dev_json["user_id"], user_id);
-    assert_eq!(dev_json["algorithm"], "x25519");
+    assert_eq!(dev_json["algorithm"], "x25519-mlkem768");
     assert_eq!(dev_json["trust_posture"], "trusted");
     assert_eq!(dev_json["status"], "active");
     let reported_pubkey_b64 = dev_json["public_key_b64"].as_str().unwrap().to_owned();
+    let reported_mlkem_b64 = dev_json["public_key_mlkem768_b64"]
+        .as_str()
+        .expect("default hybrid enrollment must report public_key_mlkem768_b64")
+        .to_owned();
     let keystore_path = PathBuf::from(dev_json["keystore_path"].as_str().unwrap());
     non_enroll_stdout.push_str(&dev_out.stdout);
     all_stderr.push_str(&dev_out.stderr);
 
-    // Verify server received ONLY the exact 32-byte X25519 public key.
+    // Verify server received ONLY the exact 32-byte X25519 + 1,184-byte ML-KEM-768 public keys.
     let server_device = harness
         .key_vault
         .find_device_key(&DeviceId::new("dev_laptop_01").unwrap())
@@ -431,10 +435,14 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
         .unwrap()
         .expect("device key must be persisted in server key vault");
     assert_eq!(server_device.public_key_b64(), reported_pubkey_b64);
+    assert_eq!(
+        server_device.public_key_mlkem768_b64().as_deref(),
+        Some(reported_mlkem_b64.as_str())
+    );
 
     // Verify local encrypted keystore file has 0o600 permissions, unlocks cleanly with the
-    // passphrase to the exact ClientKeyPair, rejects wrong passphrases, and contains ZERO
-    // raw private key bytes on disk.
+    // passphrase to the exact HybridClientKeyPair, rejects wrong passphrases, and contains ZERO
+    // raw private key or ML-KEM seed bytes on disk.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -444,17 +452,29 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
 
     let raw_keystore_disk_bytes = fs::read(&keystore_path).unwrap();
     let loaded_keystore = EncryptedDeviceKeystore::load(&keystore_path).unwrap();
+    assert_eq!(loaded_keystore.format_version, 2);
+    assert_eq!(loaded_keystore.algorithm, "x25519-mlkem768");
     let registry = PurgeRegistry::new();
     let unlocked_pair = loaded_keystore
         .unlock(&SecretText::new(keystore_passphrase), &registry)
         .unwrap();
+    assert!(unlocked_pair.is_hybrid());
     assert_eq!(
-        unlocked_pair.public_key().as_bytes(),
+        unlocked_pair.x25519_public_key().as_bytes(),
         &server_device.public_key_x25519
     );
+    assert_eq!(
+        unlocked_pair
+            .hybrid_public_key()
+            .unwrap()
+            .ml_kem_768
+            .as_bytes()
+            .as_slice(),
+        server_device.public_key_mlkem768.as_deref().unwrap()
+    );
 
-    // Decrypt the raw 32-byte private scalar solely for test assertions to prove
-    // zero raw private key bytes exist on disk or on the server.
+    // Decrypt the raw 96-byte private secret (32B X25519 scalar || 64B ML-KEM-768 seed) solely
+    // for test assertions to prove zero raw private key bytes exist on disk or on the server.
     let salt = BASE64_STANDARD
         .decode(&loaded_keystore.kdf.salt_b64)
         .unwrap();
@@ -475,16 +495,25 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
     )
     .unwrap();
     let aad = format!(
-        "veil-cli:device-keystore:v1:{}:{}:{}",
-        loaded_keystore.user_id, loaded_keystore.device_id, loaded_keystore.public_key_b64
+        "veil-cli:device-keystore:v2:{}:{}:{}:{}:{}",
+        loaded_keystore.user_id,
+        loaded_keystore.device_id,
+        loaded_keystore.algorithm,
+        loaded_keystore.public_key_b64,
+        loaded_keystore.public_key_mlkem768_b64.as_deref().unwrap()
     );
     let ct = BASE64_STANDARD
         .decode(&loaded_keystore.encrypted_private_key_b64)
         .unwrap();
-    let raw_private_scalar = decrypt_bytes(&wrapping_key, aad.as_bytes(), &ct).unwrap();
-    let raw_scalar_slice = raw_private_scalar.try_as_slice().unwrap();
+    let raw_private_material = decrypt_bytes(&wrapping_key, aad.as_bytes(), &ct).unwrap();
+    let raw_material_slice = raw_private_material.try_as_slice().unwrap();
+    assert_eq!(raw_material_slice.len(), 96);
+    let raw_scalar_slice = &raw_material_slice[..32];
+    let raw_mlkem_seed_slice = &raw_material_slice[32..];
     let raw_scalar_b64 = BASE64_STANDARD.encode(raw_scalar_slice);
     let raw_scalar_hex = hex::encode(raw_scalar_slice);
+    let raw_seed_b64 = BASE64_STANDARD.encode(raw_mlkem_seed_slice);
+    let raw_seed_hex = hex::encode(raw_mlkem_seed_slice);
 
     assert_ne!(
         server_device.public_key_x25519.as_slice(),
@@ -493,7 +522,11 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
     );
     assert!(
         !contains_subsequence(&raw_keystore_disk_bytes, raw_scalar_slice),
-        "encrypted keystore on disk must contain zero raw private key bytes"
+        "encrypted keystore on disk must contain zero raw X25519 scalar bytes"
+    );
+    assert!(
+        !contains_subsequence(&raw_keystore_disk_bytes, raw_mlkem_seed_slice),
+        "encrypted keystore on disk must contain zero raw ML-KEM-768 seed bytes"
     );
     assert!(
         !contains_subsequence(&raw_keystore_disk_bytes, raw_scalar_b64.as_bytes()),
@@ -502,6 +535,14 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
     assert!(
         !contains_subsequence(&raw_keystore_disk_bytes, raw_scalar_hex.as_bytes()),
         "encrypted keystore on disk must not contain hex private key scalar"
+    );
+    assert!(
+        !contains_subsequence(&raw_keystore_disk_bytes, raw_seed_b64.as_bytes()),
+        "encrypted keystore on disk must not contain base64 ML-KEM-768 seed"
+    );
+    assert!(
+        !contains_subsequence(&raw_keystore_disk_bytes, raw_seed_hex.as_bytes()),
+        "encrypted keystore on disk must not contain hex ML-KEM-768 seed"
     );
     assert!(
         !contains_subsequence(&raw_keystore_disk_bytes, keystore_passphrase.as_bytes()),

@@ -37,17 +37,16 @@ use veil_cli::envelope_codec::{
 };
 use veil_cli::{
     CapabilityAccessMode, CliClock, EncryptedDeviceKeystore, LocalSession, SESSION_SCHEMA_VERSION,
-    SecretText, SessionProfileDto, SessionStore, VeilApiClient, WorkspaceStateStore,
-    ephemeral_retrieve_verified,
+    SecretText, SessionProfileDto, SessionStore, UnlockedDeviceKeypair, VeilApiClient,
+    WorkspaceStateStore, ephemeral_retrieve_verified,
 };
 use veil_core::{
     ClientEnvironmentConfig, DeviceId, ResourceId, WorkspaceId, is_workspace_manifest_resource_id,
 };
 use veil_crypto::{
-    CipherSuite, ClientKeyPair, DocumentMetadata, ENVELOPE_FORMAT_VERSION,
-    EncryptedWorkspaceManifest, KdfParams, MemoryLockPolicy, OpaqueBlobName, PayloadKey,
-    PurgeRegistry, SealedBlob, SharedSecretHandle, TerminationPurgeGuard, WorkspaceManifest,
-    ZeroizingPlaintext,
+    CipherSuite, DocumentMetadata, ENVELOPE_FORMAT_VERSION, EncryptedWorkspaceManifest, KdfParams,
+    KeyWrapAlgorithm, MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, SealedBlob,
+    SharedSecretHandle, TerminationPurgeGuard, WorkspaceManifest, ZeroizingPlaintext,
 };
 use veil_sandbox::SandboxEnforcementMode;
 use veil_storage::{
@@ -1405,6 +1404,20 @@ impl DesktopAppState {
                 CipherSuite::Aes256Gcm.as_str().to_owned(),
                 CipherSuite::ChaCha20Poly1305.as_str().to_owned(),
             ],
+            key_wrap_algorithms: vec![
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm
+                    .as_str()
+                    .to_owned(),
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305
+                    .as_str()
+                    .to_owned(),
+                KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm
+                    .as_str()
+                    .to_owned(),
+                KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305
+                    .as_str()
+                    .to_owned(),
+            ],
             server_url: self.api.base_url().to_owned(),
             nextcloud_url: self.config.nextcloud_url.clone(),
             storage_backend: self.config.storage_backend.kind().to_owned(),
@@ -1420,7 +1433,8 @@ impl DesktopAppState {
     /// pruning expired `claim_expires_at` document sessions deterministically.
     ///
     /// Preserves strictly acyclic lock order (`session` -> `active_documents`) and drops
-    /// BOTH locks before invoking purge or per-document close hooks.
+    /// BOTH locks before invoking purge, per-document close hooks, or non-secret keystore
+    /// posture probing.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn session_state(&self) -> SessionStateDto {
@@ -1434,7 +1448,7 @@ impl DesktopAppState {
                 access_expires_at, ..
             } if now >= *access_expires_at => {
                 let drained = self.transition_expired_session_locked(&mut slot);
-                let locked_dto = match &*slot {
+                let mut locked_dto = match &*slot {
                     SessionSlot::Locked {
                         user_id,
                         username,
@@ -1454,6 +1468,8 @@ impl DesktopAppState {
                         access_expires_at: None,
                         step_up_expires_at: None,
                         active_device_id: active_device_id.clone(),
+                        crypto_posture: None,
+                        device_key_algorithm: None,
                         open_document_sessions: Vec::new(),
                     },
                     _ => unreachable!(
@@ -1462,6 +1478,7 @@ impl DesktopAppState {
                 };
                 drop(slot);
                 self.finalize_expired_session_purge(drained);
+                self.populate_session_crypto_posture(&mut locked_dto);
                 return locked_dto;
             }
             SessionSlot::PendingTotp {
@@ -1490,6 +1507,8 @@ impl DesktopAppState {
                     access_expires_at: None,
                     step_up_expires_at: None,
                     active_device_id: None,
+                    crypto_posture: None,
+                    device_key_algorithm: None,
                     open_document_sessions: Vec::new(),
                 };
             }
@@ -1520,7 +1539,7 @@ impl DesktopAppState {
             (active_summaries, expired)
         };
 
-        let dto = match &*slot {
+        let mut dto = match &*slot {
             SessionSlot::Unauthenticated => SessionStateDto {
                 status: SessionLifecycleStatus::Unauthenticated,
                 server_url: self.api.base_url().to_owned(),
@@ -1534,6 +1553,8 @@ impl DesktopAppState {
                 access_expires_at: None,
                 step_up_expires_at: None,
                 active_device_id: None,
+                crypto_posture: None,
+                device_key_algorithm: None,
                 open_document_sessions,
             },
             SessionSlot::PendingTotp {
@@ -1558,6 +1579,8 @@ impl DesktopAppState {
                 access_expires_at: Some(*access_expires_at),
                 step_up_expires_at: None,
                 active_device_id: active_device_id.clone(),
+                crypto_posture: None,
+                device_key_algorithm: None,
                 open_document_sessions,
             },
             SessionSlot::Authenticated {
@@ -1586,6 +1609,8 @@ impl DesktopAppState {
                     access_expires_at: Some(*access_expires_at),
                     step_up_expires_at: *step_up_expires_at,
                     active_device_id: active_device_id.clone(),
+                    crypto_posture: None,
+                    device_key_algorithm: None,
                     open_document_sessions,
                 }
             }
@@ -1608,6 +1633,8 @@ impl DesktopAppState {
                 access_expires_at: None,
                 step_up_expires_at: None,
                 active_device_id: active_device_id.clone(),
+                crypto_posture: None,
+                device_key_algorithm: None,
                 open_document_sessions,
             },
         };
@@ -1619,7 +1646,33 @@ impl DesktopAppState {
             let _ = self.notify_document_closed(doc_id);
         }
 
+        self.populate_session_crypto_posture(&mut dto);
         dto
+    }
+
+    /// Inspects strictly non-secret local keystore metadata for `dto.active_device_id`
+    /// without unlocking any private key bytes, populating `crypto_posture` and
+    /// `device_key_algorithm` on `dto`.
+    fn populate_session_crypto_posture(&self, dto: &mut SessionStateDto) {
+        let (Some(user_id), Some(raw_dev_id)) =
+            (dto.user_id.as_deref(), dto.active_device_id.as_deref())
+        else {
+            return;
+        };
+        let Ok(device_id) = DeviceId::new(raw_dev_id) else {
+            return;
+        };
+        let path = self.store.device_keystore_path(&device_id);
+        let Ok(ks) = EncryptedDeviceKeystore::load(&path) else {
+            return;
+        };
+        if ks.user_id != user_id || ks.device_id != device_id.as_str() {
+            return;
+        }
+        if let (Ok(posture), Ok(alg)) = (ks.crypto_posture(), ks.device_key_algorithm()) {
+            dto.crypto_posture = Some(posture.to_owned());
+            dto.device_key_algorithm = Some(alg.as_str().to_owned());
+        }
     }
 
     /// Authenticates against `veil-server` (`login`), keeping all issued session
@@ -2097,7 +2150,7 @@ impl DesktopAppState {
         let (wkek_buf, _) = keypair_handle.with_lock(|kp| {
             unwrap_workspace_key_from_server(
                 manifest_env,
-                kp.secret_key(),
+                kp,
                 core_ws_id.as_str(),
                 device_id.as_str(),
                 retrieved.current_key_version,
@@ -3710,7 +3763,7 @@ impl DesktopAppState {
         device_id: &DeviceId,
         passphrase_handle: &SharedSecretHandle<SecretText>,
         op_registry: &PurgeRegistry,
-    ) -> Result<SharedSecretHandle<ClientKeyPair>, DesktopError> {
+    ) -> Result<SharedSecretHandle<UnlockedDeviceKeypair>, DesktopError> {
         let is_empty = passphrase_handle.with_lock(|pw| pw.is_empty());
         if is_empty {
             return Err(DesktopError::InvalidInput(
@@ -3908,15 +3961,16 @@ impl DesktopAppState {
         })
     }
 
-    /// Resolves the target [`DeviceId`] and unlocks the local encrypted X25519 keypair
-    /// into `op_registry` without retaining the passphrase.
+    /// Resolves the target [`DeviceId`] and unlocks the local encrypted device keypair
+    /// (v2 hybrid `X25519 + ML-KEM-768` or v1 classical `X25519`) into `op_registry`
+    /// without retaining the passphrase.
     pub(crate) fn resolve_and_unlock_device_keypair(
         &self,
         session_handle: &SharedSecretHandle<LocalSession>,
         explicit_device_id: Option<&str>,
         passphrase_handle: &SharedSecretHandle<SecretText>,
         op_registry: &PurgeRegistry,
-    ) -> Result<(DeviceId, SharedSecretHandle<ClientKeyPair>), DesktopError> {
+    ) -> Result<(DeviceId, SharedSecretHandle<UnlockedDeviceKeypair>), DesktopError> {
         let device_id =
             session_handle.with_lock(|session| resolve_device_id(session, explicit_device_id))?;
         let keypair_handle =

@@ -19,8 +19,11 @@ pub struct DeviceEnrollOutput {
     pub user_id: String,
     /// Registered 32-byte X25519 public key (standard Base64).
     pub public_key_b64: String,
-    /// Asymmetric algorithm (`x25519`).
+    /// Asymmetric algorithm (`x25519-mlkem768` by default, or `x25519` with `--classical-only`).
     pub algorithm: String,
+    /// Registered 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (standard Base64; present for hybrid devices).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key_mlkem768_b64: Option<String>,
     /// Server-assigned device trust posture.
     pub trust_posture: String,
     /// Optional non-secret device label.
@@ -46,12 +49,17 @@ pub struct DeviceListOutput {
 
 /// Executes `veil device enroll --device-id <ID>`.
 ///
-/// Generates a fresh X25519 keypair in swap-pinned [`veil_crypto::SecretBuffer`]
-/// memory via [`veil_crypto::ClientKeyPair`], encrypts the private scalar under an
-/// Argon2id key derived from the user's passphrase, immediately purges the in-memory
-/// private key and wrapping key, enrolls ONLY the 32-byte public key with
-/// `POST /v1/devices/enroll` using a fresh TOTP step-up assertion, and atomically
-/// persists the encrypted keystore (`0o600`) only after server acceptance.
+/// By default, generates a fresh Post-Quantum Hybrid `X25519 + ML-KEM-768` (`version: 2`)
+/// keypair strictly inside swap-pinned [`veil_crypto::SecretBuffer`] memory, seals the
+/// 32-byte X25519 scalar + 64-byte FIPS 203 ML-KEM-768 `(d || z)` seed under an Argon2id key
+/// derived from the user's passphrase, immediately purges all in-memory secrets, enrolls ONLY
+/// the public keys with `POST /v1/devices/enroll` using a fresh TOTP step-up assertion, and
+/// atomically persists the encrypted keystore (`0o600`) only after server acceptance.
+///
+/// Passing `--classical-only` generates a legacy `version: 1` (`x25519`) keystore strictly
+/// for backward-compatibility testing (rejected when the server enforces
+/// `VEIL_REQUIRE_PQ_HYBRID_KEM=true`).
+#[allow(clippy::too_many_lines)]
 pub async fn enroll(
     ctx: &mut CommandContext<'_>,
     args: &DeviceEnrollArgs,
@@ -92,15 +100,25 @@ pub async fn enroll(
         return Err(err);
     }
 
-    // Generate X25519 keypair in pinned memory, seal private scalar with Argon2id + AEAD,
+    // Generate device keypair in swap-pinned memory, seal private material with Argon2id + AEAD,
     // and purge private key + wrapping key before making the network request.
-    let sealed_res = EncryptedDeviceKeystore::generate_and_seal(
-        &user_id,
-        &device_id,
-        &passphrase,
-        ctx.kdf_params,
-        &ctx.registry,
-    );
+    let sealed_res = if args.classical_only {
+        EncryptedDeviceKeystore::generate_and_seal_classical(
+            &user_id,
+            &device_id,
+            &passphrase,
+            ctx.kdf_params,
+            &ctx.registry,
+        )
+    } else {
+        EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &device_id,
+            &passphrase,
+            ctx.kdf_params,
+            &ctx.registry,
+        )
+    };
     passphrase.purge();
     let keystore = match sealed_res {
         Ok(ks) => ks,
@@ -110,14 +128,16 @@ pub async fn enroll(
         }
     };
 
-    // Transmit strictly the 32-byte X25519 public key (never private key material).
+    // Transmit strictly public key material (never private scalars or ML-KEM seeds).
     let enrolled = match ctx
         .api
-        .enroll_device(
+        .enroll_device_with_algorithm(
             &session.access_token,
             session.step_up_token.as_ref(),
             &device_id,
             &keystore.public_key_b64,
+            Some(&keystore.algorithm),
+            keystore.public_key_mlkem768_b64.as_deref(),
             args.label.as_deref(),
         )
         .await
@@ -145,6 +165,7 @@ pub async fn enroll(
         user_id: enrolled.user_id,
         public_key_b64: enrolled.public_key_b64,
         algorithm: enrolled.algorithm,
+        public_key_mlkem768_b64: enrolled.public_key_mlkem768_b64,
         trust_posture: enrolled.trust_posture,
         label: enrolled.label,
         status: enrolled.status,
@@ -155,6 +176,7 @@ pub async fn enroll(
     tracing::info!(
         user_id = %output.user_id,
         device_id = %output.device_id,
+        algorithm = %output.algorithm,
         "enrolled device public key and sealed local keystore"
     );
 
@@ -221,6 +243,12 @@ fn render_device_enroll_output(
     writeln!(ctx.stdout, "  trust_posture: {}", output.trust_posture)?;
     writeln!(ctx.stdout, "  status:        {}", output.status)?;
     writeln!(ctx.stdout, "  public_key:    {}", output.public_key_b64)?;
+    if output.public_key_mlkem768_b64.is_some() {
+        writeln!(
+            ctx.stdout,
+            "  mlkem768_pk:   present (1184 bytes, FIPS 203)"
+        )?;
+    }
     if let Some(label) = &output.label {
         writeln!(ctx.stdout, "  label:         {label}")?;
     }
