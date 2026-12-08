@@ -1031,3 +1031,89 @@ fn real_lok_end_to_end_docx_xlsx_pptx_uno_guard_and_zero_disk_leakage()
 
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn real_lok_worker_executes_inside_windows_appcontainer_with_isolated_desktop()
+-> Result<(), Box<dyn std::error::Error>> {
+    use veil_sandbox::windows::AppContainerSandboxExecutor;
+
+    let Some(program_dir) = resolve_real_lok_program_dir() else {
+        eprintln!(
+            "skipping Windows AppContainer real-LOK test ({VEIL_LOK_PROGRAM_PATH_ENV} unset and {REQUIRE_REAL_ENV}!=1)"
+        );
+        return Ok(());
+    };
+
+    let scratch_temp = tempfile::tempdir()?;
+    let canon_scratch = fs::canonicalize(scratch_temp.path())?;
+    let canon_str = canon_scratch.to_string_lossy();
+    let scratch_dir = PathBuf::from(canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str));
+
+    let bin_path = env!("CARGO_BIN_EXE_veil-lok-worker");
+    let executor = AppContainerSandboxExecutor::new()
+        .with_io_timeout(Duration::from_secs(60))
+        .with_isolated_desktop(true)
+        .with_writable_scratch_dir(&scratch_dir);
+
+    let mut policy = lok_default_sandbox_policy();
+    policy.mitigations.disable_dynamic_code = false;
+
+    let spec = SandboxSpawnSpec::new(bin_path, "veil-lok-worker-ac-real")
+        .with_env(
+            VEIL_LOK_PROGRAM_PATH_ENV,
+            program_dir.to_string_lossy().into_owned(),
+        )
+        .with_env(
+            veil_lok_worker::VEIL_LOK_SCRATCH_DIR_ENV,
+            scratch_dir.to_string_lossy().into_owned(),
+        );
+
+    let purge_registry = PurgeRegistry::new();
+    let process = executor.spawn(spec, &policy, &purge_registry)?;
+    let mut client = LokWorkerClient::from_process(process);
+
+    // Open, render, edit via UNO + keyboard input, save, validate, and re-open real `.docx`
+    // strictly inside a zero-capability Windows `AppContainer` with an isolated desktop and
+    // per-session SID scratch ACL.
+    let docx_bytes = build_real_docx_fixture("AppContainer Writer")?;
+    let docx_meta = client.open_document(LokDocumentFormat::Docx, docx_bytes)?;
+    assert_eq!(docx_meta.doc_type, LokDocumentType::Text);
+    assert!(docx_meta.width_twips > 0 && docx_meta.height_twips > 0);
+
+    let docx_tile = client.render_tile(RenderTileParams {
+        part: 0,
+        canvas_width_px: 256,
+        canvas_height_px: 256,
+        tile_pos_x_twips: 0,
+        tile_pos_y_twips: 0,
+        tile_width_twips: 12_240,
+        tile_height_twips: 12_240,
+    })?;
+    assert_non_uniform_rgba(&docx_tile.rgba_bytes, "AppContainer .docx tile");
+
+    client.post_uno_command(".uno:Bold", None)?;
+    for ch in "ACWIN ".chars() {
+        let code = i32::from(ch as u8);
+        client.post_key_event(LokKeyEventType::KeyInput, code, 0)?;
+        client.post_key_event(LokKeyEventType::KeyUp, code, 0)?;
+    }
+    let saved_docx = client.save_document(LokDocumentFormat::Docx)?;
+    validate_ooxml_archive(LokDocumentFormat::Docx, &saved_docx)?;
+    let saved_xml = String::from_utf8(read_zip_entry(&saved_docx, "word/document.xml")?)?;
+    assert!(
+        saved_xml.contains("ACWIN"),
+        "AppContainer-saved word/document.xml did not contain typed text"
+    );
+
+    let reopened = client.open_document(LokDocumentFormat::Docx, saved_docx.to_vec())?;
+    assert_eq!(reopened.doc_type, LokDocumentType::Text);
+
+    client.close_document()?;
+    let exit = client.shutdown_and_reap()?;
+    assert!(
+        exit.reaped,
+        "AppContainer LOK worker must be cleanly reaped: {exit:?}"
+    );
+    Ok(())
+}

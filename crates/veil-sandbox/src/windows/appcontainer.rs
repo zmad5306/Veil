@@ -16,7 +16,7 @@
 //!   the associated [`SharedMemoryRegion`].
 
 use core::fmt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -338,6 +338,39 @@ fn validate_env_entry(key: &str, value: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
+fn validate_appcontainer_scratch_dir_path(dir: &Path) -> Result<(), SandboxError> {
+    let dir_str = dir.to_str().ok_or_else(|| {
+        SandboxError::InvalidSpawnSpec(
+            "AppContainer writable scratch directory path must be valid UTF-8".to_owned(),
+        )
+    })?;
+    if dir_str.trim().is_empty() || dir_str.contains('\0') || !dir.is_absolute() {
+        return Err(SandboxError::InvalidSpawnSpec(
+            "AppContainer writable scratch directory must be a non-empty absolute path without NUL characters"
+                .to_owned(),
+        ));
+    }
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(SandboxError::InvalidSpawnSpec(
+            "AppContainer writable scratch directory must not contain parent traversal (`..`)"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Generates a unique, CSPRNG-suffixed private Win32 desktop name (`veil_ac_<16-hex>`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn generate_isolated_desktop_name() -> Result<String, SandboxError> {
+    let random_key = generate_symmetric_key(MemoryLockPolicy::NoLock)?;
+    let random_bytes = random_key.try_as_slice()?;
+    let mut hex_suffix = String::with_capacity(16);
+    for byte in random_bytes.iter().take(8) {
+        let _ = fmt::Write::write_fmt(&mut hex_suffix, format_args!("{byte:02x}"));
+    }
+    Ok(format!("veil_ac_{hex_suffix}"))
+}
+
 /// Seeds only the 7 deterministic, non-secret OS baseline environment keys required by
 /// Windows `kernelbase!BasepAppContainerEnvironmentExtension` when launching an
 /// `AppContainer` child with a custom `CREATE_UNICODE_ENVIRONMENT` block, without ever
@@ -419,6 +452,8 @@ pub struct AppContainerSandboxExecutor {
     shared_memory_bytes: usize,
     io_timeout_override: Option<Duration>,
     ipc_binding: AppContainerIpcBinding,
+    writable_scratch_dir: Option<PathBuf>,
+    isolated_desktop: bool,
 }
 
 impl Default for AppContainerSandboxExecutor {
@@ -436,6 +471,8 @@ impl AppContainerSandboxExecutor {
             shared_memory_bytes: DEFAULT_WORKER_SHM_BYTES,
             io_timeout_override: None,
             ipc_binding: AppContainerIpcBinding::Stdio,
+            writable_scratch_dir: None,
+            isolated_desktop: false,
         }
     }
 
@@ -461,10 +498,43 @@ impl AppContainerSandboxExecutor {
         self
     }
 
+    /// Grants the freshly generated per-session `AppContainer` SID (and ONLY that SID,
+    /// never `ALL APPLICATION PACKAGES`) read/write/delete access to an existing host-owned
+    /// non-symlink ephemeral scratch directory before spawning the worker.
+    #[must_use]
+    pub fn with_writable_scratch_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.writable_scratch_dir = Some(dir.into());
+        self
+    }
+
+    /// Spawns the worker on a freshly created, hidden per-session Win32 desktop whose DACL
+    /// grants minimal windowing rights exclusively to this worker's per-session `AppContainer`
+    /// SID.
+    ///
+    /// Required for workers that load `user32.dll` (such as headless `LibreOfficeKit`),
+    /// while isolating them completely from the user's interactive desktop windows.
+    #[must_use]
+    pub const fn with_isolated_desktop(mut self, enabled: bool) -> Self {
+        self.isolated_desktop = enabled;
+        self
+    }
+
     /// Returns the active [`AppContainerIpcBinding`].
     #[must_use]
     pub const fn ipc_binding(&self) -> &AppContainerIpcBinding {
         &self.ipc_binding
+    }
+
+    /// Returns the configured per-session writable scratch directory, if any.
+    #[must_use]
+    pub fn writable_scratch_dir(&self) -> Option<&Path> {
+        self.writable_scratch_dir.as_deref()
+    }
+
+    /// Returns whether per-session isolated desktop creation is enabled.
+    #[must_use]
+    pub const fn isolated_desktop(&self) -> bool {
+        self.isolated_desktop
     }
 }
 
@@ -503,6 +573,15 @@ impl SandboxExecutor for AppContainerSandboxExecutor {
                 policy.allowed_inherited_fds
             )));
         }
+        if self.isolated_desktop && policy.mitigations.disallow_win32k_system_calls {
+            return Err(SandboxError::InvalidPolicy(
+                "AppContainer isolated desktop requires Win32k system calls (disallow_win32k_system_calls = false)"
+                    .to_owned(),
+            ));
+        }
+        if let Some(dir) = &self.writable_scratch_dir {
+            validate_appcontainer_scratch_dir_path(dir)?;
+        }
         spec.validate()?;
         let _ = build_windows_command_line(&spec.program, &spec.args)?;
 
@@ -531,9 +610,13 @@ impl SandboxExecutor for AppContainerSandboxExecutor {
                 spec,
                 policy,
                 purge_registry,
-                self.shared_memory_bytes,
-                self.io_timeout_override,
-                &self.ipc_binding,
+                &win32_appcontainer::AppContainerSpawnOptions {
+                    shared_memory_bytes: self.shared_memory_bytes,
+                    io_timeout_override: self.io_timeout_override,
+                    ipc_binding: &self.ipc_binding,
+                    writable_scratch_dir: self.writable_scratch_dir.as_deref(),
+                    isolated_desktop: self.isolated_desktop,
+                },
             )
         }
 
@@ -592,6 +675,7 @@ mod win32_appcontainer {
     use core::fmt;
     use core::mem::{MaybeUninit, size_of};
     use core::ptr;
+    use std::fs;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -601,13 +685,14 @@ mod win32_appcontainer {
 
     use veil_crypto::{PurgeRegistry, SharedSecretHandle};
     use windows_sys::Win32::Foundation::{
-        ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
-        HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FreeLibrary, HANDLE,
+        HANDLE_FLAG_INHERIT, HLOCAL, HMODULE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -619,7 +704,9 @@ mod win32_appcontainer {
         TOKEN_QUERY, TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer,
         WinBuiltinAnyPackageSid,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
         JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -634,7 +721,14 @@ mod win32_appcontainer {
         JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS,
+        DESKTOP_WRITEOBJECTS, HDESK, UOI_NAME,
+    };
     use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows_sys::Win32::System::Threading::{
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
@@ -656,11 +750,14 @@ mod win32_appcontainer {
     use super::{
         AppContainerIpcBinding, AppContainerTokenInfo, build_unicode_environment_block,
         build_windows_command_line, compute_mitigation_flags, generate_appcontainer_profile_name,
-        parse_token_groups_count, seed_appcontainer_baseline_env,
+        generate_isolated_desktop_name, parse_token_groups_count, seed_appcontainer_baseline_env,
     };
 
     const STILL_ACTIVE_EXIT_CODE: u32 = 259;
     const MAX_PROFILE_CREATE_ATTEMPTS: usize = 4;
+    /// Full owner desktop access (`STANDARD_RIGHTS_REQUIRED | 0x01FF`) used by the host
+    /// to manage the private desktop's DACL and close it on worker teardown.
+    const DESKTOP_OWNER_ALL_ACCESS: u32 = 0x000F_01FF;
     const HRESULT_ALREADY_EXISTS: i32 =
         i32::from_ne_bytes((0x8007_0000_u32 | ERROR_ALREADY_EXISTS).to_ne_bytes());
 
@@ -829,10 +926,155 @@ mod win32_appcontainer {
         }
     }
 
+    type GetProcessWindowStationFn = unsafe extern "system" fn() -> HANDLE;
+    type GetUserObjectInformationWFn =
+        unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> i32;
+    type CreateDesktopWFn = unsafe extern "system" fn(
+        *const u16,
+        *const u16,
+        *const c_void,
+        u32,
+        u32,
+        *const SECURITY_ATTRIBUTES,
+    ) -> HDESK;
+    type CloseDesktopFn = unsafe extern "system" fn(HDESK) -> i32;
+
+    /// Dynamically resolved `user32.dll` desktop management API.
+    ///
+    /// Loaded via `LoadLibraryExW("user32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)` strictly
+    /// when `isolated_desktop = true` so `veil-sandbox` never adds a static `user32.dll`
+    /// IAT dependency to binaries spawned inside `AppContainer` without an isolated desktop.
+    struct User32DesktopLib {
+        module: HMODULE,
+        get_process_window_station: GetProcessWindowStationFn,
+        get_user_object_information_w: GetUserObjectInformationWFn,
+        create_desktop_w: CreateDesktopWFn,
+        close_desktop: CloseDesktopFn,
+    }
+
+    // SAFETY: `HMODULE` and resolved Win32 function pointers in `user32.dll` are process-wide
+    // immutable values that may be moved across threads and released via `FreeLibrary` on drop.
+    #[allow(unsafe_code)]
+    unsafe impl Send for User32DesktopLib {}
+
+    impl User32DesktopLib {
+        fn load() -> Result<Self, SandboxError> {
+            let dll_wide = encode_wide_nul("user32.dll");
+            let module = os_load_system32_dll(&dll_wide)?;
+            let guard = DynamicModuleGuard { module };
+            let get_process_window_station = os_resolve_get_process_window_station(guard.module)?;
+            let get_user_object_information_w =
+                os_resolve_get_user_object_information_w(guard.module)?;
+            let create_desktop_w = os_resolve_create_desktop_w(guard.module)?;
+            let close_desktop = os_resolve_close_desktop(guard.module)?;
+            let raw_module = guard.into_raw();
+            Ok(Self {
+                module: raw_module,
+                get_process_window_station,
+                get_user_object_information_w,
+                create_desktop_w,
+                close_desktop,
+            })
+        }
+    }
+
+    impl Drop for User32DesktopLib {
+        fn drop(&mut self) {
+            if !self.module.is_null() {
+                let module = self.module;
+                self.module = ptr::null_mut();
+                os_free_library(module);
+            }
+        }
+    }
+
+    struct DynamicModuleGuard {
+        module: HMODULE,
+    }
+
+    impl DynamicModuleGuard {
+        fn into_raw(mut self) -> HMODULE {
+            let module = self.module;
+            self.module = ptr::null_mut();
+            module
+        }
+    }
+
+    impl Drop for DynamicModuleGuard {
+        fn drop(&mut self) {
+            if !self.module.is_null() {
+                let module = self.module;
+                self.module = ptr::null_mut();
+                os_free_library(module);
+            }
+        }
+    }
+
+    /// RAII guard for a hidden per-session Win32 desktop whose DACL grants minimal
+    /// windowing rights exclusively to the worker's per-session `AppContainer` SID.
+    struct IsolatedDesktopGuard {
+        handle: HDESK,
+        user32: User32DesktopLib,
+        desktop_spec_wide: Vec<u16>,
+    }
+
+    // SAFETY: A Win32 `HDESK` handle owned exclusively by the host (never assigned to a
+    // host thread via `SetThreadDesktop`) may be passed across threads and closed via
+    // `CloseDesktop` on any thread.
+    #[allow(unsafe_code)]
+    unsafe impl Send for IsolatedDesktopGuard {}
+
+    impl fmt::Debug for IsolatedDesktopGuard {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("IsolatedDesktopGuard")
+                .field("open", &(!self.handle.is_null()))
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl IsolatedDesktopGuard {
+        fn create_for_sid(appcontainer_sid: PSID) -> Result<Self, SandboxError> {
+            let user32 = User32DesktopLib::load()?;
+            let desktop_name = generate_isolated_desktop_name()?;
+            let desktop_name_wide = encode_wide_nul(&desktop_name);
+            let winsta_name = os_current_window_station_name(&user32);
+            let desktop_spec_wide = encode_wide_nul(&format!("{winsta_name}\\{desktop_name}"));
+
+            let handle = os_create_desktop(&user32, &desktop_name_wide)?;
+            let guard = Self {
+                handle,
+                user32,
+                desktop_spec_wide,
+            };
+
+            grant_sid_minimal_desktop_access(guard.handle, appcontainer_sid)?;
+            Ok(guard)
+        }
+
+        fn desktop_spec_wide(&self) -> &[u16] {
+            &self.desktop_spec_wide
+        }
+
+        fn cleanup(&mut self) {
+            if !self.handle.is_null() {
+                let handle = self.handle;
+                self.handle = ptr::null_mut();
+                os_close_desktop(&self.user32, handle);
+            }
+        }
+    }
+
+    impl Drop for IsolatedDesktopGuard {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
     #[derive(Debug)]
     struct AppContainerChildState {
         process_handle: Option<OwnedHandle>,
         job_handle: Option<OwnedHandle>,
+        isolated_desktop: Option<IsolatedDesktopGuard>,
         profile: Option<AppContainerProfileGuard>,
         pid: u32,
         exit_status: Option<SandboxExitStatus>,
@@ -908,6 +1150,9 @@ mod win32_appcontainer {
                 });
                 drop(guard.process_handle.take());
                 drop(guard.job_handle.take());
+                if let Some(mut desktop) = guard.isolated_desktop.take() {
+                    desktop.cleanup();
+                }
                 if let Some(mut profile) = guard.profile.take() {
                     profile.cleanup();
                 }
@@ -954,24 +1199,30 @@ mod win32_appcontainer {
         }
     }
 
+    pub(super) struct AppContainerSpawnOptions<'a> {
+        pub shared_memory_bytes: usize,
+        pub io_timeout_override: Option<Duration>,
+        pub ipc_binding: &'a AppContainerIpcBinding,
+        pub writable_scratch_dir: Option<&'a Path>,
+        pub isolated_desktop: bool,
+    }
+
     pub(super) fn spawn_appcontainer_process(
         spec: SandboxSpawnSpec,
         policy: &SandboxPolicy,
         purge_registry: &PurgeRegistry,
-        shared_memory_bytes: usize,
-        io_timeout_override: Option<Duration>,
-        ipc_binding: &AppContainerIpcBinding,
+        options: &AppContainerSpawnOptions<'_>,
     ) -> Result<Box<dyn SandboxProcess>, SandboxError> {
         let mut pipe_config = MemoryPipeConfig::from_policy(policy)?;
-        if let Some(timeout) = io_timeout_override {
+        if let Some(timeout) = options.io_timeout_override {
             pipe_config.io_timeout = timeout;
             pipe_config.validate()?;
         }
 
-        let shm = SharedMemoryRegion::allocate(shared_memory_bytes)?;
+        let shm = SharedMemoryRegion::allocate(options.shared_memory_bytes)?;
         let shared_memory = shm.register_with_purge_registry(purge_registry);
 
-        let spawned = match spawn_appcontainer_inner(spec, policy, pipe_config, ipc_binding) {
+        let spawned = match spawn_appcontainer_inner(spec, policy, pipe_config, options) {
             Ok(s) => s,
             Err(err) => {
                 shared_memory.with_lock(SharedMemoryRegion::scrub);
@@ -985,6 +1236,7 @@ mod win32_appcontainer {
         let child_state = Arc::new(Mutex::new(AppContainerChildState {
             process_handle: Some(spawned.process_handle),
             job_handle: Some(spawned.job_handle),
+            isolated_desktop: spawned.isolated_desktop,
             profile: Some(spawned.profile),
             pid,
             exit_status: None,
@@ -1021,6 +1273,7 @@ mod win32_appcontainer {
         pid: u32,
         process_handle: OwnedHandle,
         job_handle: OwnedHandle,
+        isolated_desktop: Option<IsolatedDesktopGuard>,
         profile: AppContainerProfileGuard,
         channel: MemoryPipeChannel,
     }
@@ -1043,6 +1296,7 @@ mod win32_appcontainer {
         child_read_raw: HANDLE,
         child_write_raw: HANDLE,
         ipc_binding: &AppContainerIpcBinding,
+        isolated_desktop_spec: Option<&[u16]>,
     ) -> Result<PROCESS_INFORMATION, SandboxError> {
         let mut env_entries = spec.env_allowlist.clone();
         if let AppContainerIpcBinding::InheritedHandleEnv {
@@ -1108,9 +1362,14 @@ mod win32_appcontainer {
             )?;
         }
 
+        let mut desktop_spec_buf: Option<Vec<u16>> = isolated_desktop_spec.map(ToOwned::to_owned);
+
         let mut startup_ex = zeroed_startup_info_ex();
         startup_ex.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>())
             .map_err(|_| SandboxError::SpawnFailed("STARTUPINFOEXW size overflow".to_owned()))?;
+        if let Some(desktop_wide) = desktop_spec_buf.as_mut() {
+            startup_ex.StartupInfo.lpDesktop = desktop_wide.as_mut_ptr();
+        }
         startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         if matches!(ipc_binding, AppContainerIpcBinding::Stdio) {
             startup_ex.StartupInfo.hStdInput = child_read_raw;
@@ -1147,10 +1406,20 @@ mod win32_appcontainer {
         spec: SandboxSpawnSpec,
         policy: &SandboxPolicy,
         pipe_config: MemoryPipeConfig,
-        ipc_binding: &AppContainerIpcBinding,
+        options: &AppContainerSpawnOptions<'_>,
     ) -> Result<SpawnedAppContainer, SandboxError> {
         let profile = AppContainerProfileGuard::create(&spec.label)?;
         let appcontainer_sid = profile.sid_ptr()?;
+
+        if let Some(scratch_dir) = options.writable_scratch_dir {
+            grant_sid_writable_directory(scratch_dir, appcontainer_sid)?;
+        }
+
+        let isolated_desktop = if options.isolated_desktop {
+            Some(IsolatedDesktopGuard::create_for_sid(appcontainer_sid)?)
+        } else {
+            None
+        };
 
         let (parent_write_overlapped, child_read_inheritable) =
             crate::ipc::create_windows_child_stdin_pipe(pipe_config.max_frame_bytes)?;
@@ -1166,7 +1435,10 @@ mod win32_appcontainer {
             appcontainer_sid,
             child_read_raw,
             child_write_raw,
-            ipc_binding,
+            options.ipc_binding,
+            isolated_desktop
+                .as_ref()
+                .map(IsolatedDesktopGuard::desktop_spec_wide),
         )?;
 
         // Close parent copies of child pipe endpoints immediately so EOF propagates cleanly.
@@ -1218,6 +1490,7 @@ mod win32_appcontainer {
             pid,
             process_handle,
             job_handle,
+            isolated_desktop,
             profile,
             channel,
         })
@@ -1233,6 +1506,9 @@ mod win32_appcontainer {
 
         let Some(process_handle) = state.process_handle.take() else {
             drop(state.job_handle.take());
+            if let Some(mut desktop) = state.isolated_desktop.take() {
+                desktop.cleanup();
+            }
             if let Some(mut profile) = state.profile.take() {
                 profile.cleanup();
             }
@@ -1265,6 +1541,9 @@ mod win32_appcontainer {
             let err = io::Error::last_os_error();
             drop(process_handle);
             drop(state.job_handle.take());
+            if let Some(mut desktop) = state.isolated_desktop.take() {
+                desktop.cleanup();
+            }
             if let Some(mut profile) = state.profile.take() {
                 profile.cleanup();
             }
@@ -1276,9 +1555,13 @@ mod win32_appcontainer {
 
         let code = os_get_exit_code_process(raw_proc).unwrap_or(None);
 
-        // Close process & job handles strictly BEFORE deleting the AppContainer profile.
+        // Close process & job handles strictly BEFORE closing the isolated desktop and
+        // deleting the AppContainer profile.
         drop(process_handle);
         drop(state.job_handle.take());
+        if let Some(mut desktop) = state.isolated_desktop.take() {
+            desktop.cleanup();
+        }
         if let Some(mut profile) = state.profile.take() {
             profile.cleanup();
         }
@@ -1383,6 +1666,63 @@ mod win32_appcontainer {
 
         os_assign_process_to_job(job_ptr, process_handle)?;
         Ok(job_handle)
+    }
+
+    fn grant_sid_writable_directory(path: &Path, sid: PSID) -> Result<(), SandboxError> {
+        let meta = fs::symlink_metadata(path).map_err(|err| {
+            SandboxError::SpawnFailed(format!(
+                "AppContainer scratch directory inaccessible ({}): {err}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(SandboxError::InvalidSpawnSpec(format!(
+                "AppContainer writable scratch path must be a real non-symlink directory: {}",
+                path.display()
+            )));
+        }
+
+        let path_wide = encode_os_str_wide_nul(path.as_os_str());
+        let (old_dacl, _sd_guard) = os_get_named_dacl(&path_wide)?;
+        let explicit_access = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_GENERIC_READ
+                | FILE_GENERIC_WRITE
+                | FILE_GENERIC_EXECUTE
+                | DELETE,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: sid.cast::<u16>(),
+            },
+        };
+        let (new_dacl, _new_dacl_guard) = os_set_entries_in_acl(&explicit_access, old_dacl)?;
+        os_set_named_dacl(&path_wide, new_dacl)
+    }
+
+    fn grant_sid_minimal_desktop_access(desktop: HDESK, sid: PSID) -> Result<(), SandboxError> {
+        let (old_dacl, _sd_guard) = os_get_window_object_dacl(desktop)?;
+        let explicit_access = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: DESKTOP_READOBJECTS
+                | DESKTOP_WRITEOBJECTS
+                | DESKTOP_CREATEWINDOW
+                | DESKTOP_CREATEMENU
+                | DESKTOP_ENUMERATE,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: sid.cast::<u16>(),
+            },
+        };
+        let (new_dacl, _new_dacl_guard) = os_set_entries_in_acl(&explicit_access, old_dacl)?;
+        os_set_window_object_dacl(desktop, new_dacl)
     }
 
     pub(super) fn grant_all_app_packages_read_execute_impl(
@@ -1858,6 +2198,209 @@ mod win32_appcontainer {
     }
 
     #[allow(unsafe_code)]
+    fn os_load_system32_dll(name_wide: &[u16]) -> Result<HMODULE, SandboxError> {
+        // SAFETY: `name_wide` is NUL-terminated and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts
+        // lookup strictly to `%SystemRoot%\System32`.
+        let module = unsafe {
+            LoadLibraryExW(
+                name_wide.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(SandboxError::SpawnFailed(format!(
+                "LoadLibraryExW(user32.dll) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(module)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_free_library(module: HMODULE) {
+        // SAFETY: `module` was returned by `LoadLibraryExW` and has not yet been freed.
+        let _ = unsafe { FreeLibrary(module) };
+    }
+
+    #[allow(unsafe_code)]
+    fn os_get_proc_address(
+        module: HMODULE,
+        symbol: &[u8],
+    ) -> Result<unsafe extern "system" fn() -> isize, SandboxError> {
+        // SAFETY: `module` is a loaded `user32.dll` handle and `symbol` is a NUL-terminated ASCII name.
+        let proc = unsafe { GetProcAddress(module, symbol.as_ptr()) };
+        proc.ok_or_else(|| {
+            SandboxError::SpawnFailed(format!(
+                "GetProcAddress failed for user32 symbol: {}",
+                io::Error::last_os_error()
+            ))
+        })
+    }
+
+    #[allow(unsafe_code)]
+    fn os_resolve_get_process_window_station(
+        module: HMODULE,
+    ) -> Result<GetProcessWindowStationFn, SandboxError> {
+        let raw = os_get_proc_address(module, b"GetProcessWindowStation\0")?;
+        // SAFETY: `GetProcessWindowStation` in `user32.dll` has the exact Win32 C ABI
+        // signature `() -> HANDLE`.
+        Ok(unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, GetProcessWindowStationFn>(
+                raw,
+            )
+        })
+    }
+
+    #[allow(unsafe_code)]
+    fn os_resolve_get_user_object_information_w(
+        module: HMODULE,
+    ) -> Result<GetUserObjectInformationWFn, SandboxError> {
+        let raw = os_get_proc_address(module, b"GetUserObjectInformationW\0")?;
+        // SAFETY: `GetUserObjectInformationW` in `user32.dll` has the exact Win32 C ABI
+        // signature `(HANDLE, i32, *mut c_void, u32, *mut u32) -> i32`.
+        Ok(unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, GetUserObjectInformationWFn>(
+                raw,
+            )
+        })
+    }
+
+    #[allow(unsafe_code)]
+    fn os_resolve_create_desktop_w(module: HMODULE) -> Result<CreateDesktopWFn, SandboxError> {
+        let raw = os_get_proc_address(module, b"CreateDesktopW\0")?;
+        // SAFETY: `CreateDesktopW` in `user32.dll` has the exact Win32 C ABI signature
+        // `(*const u16, *const u16, *const c_void, u32, u32, *const SECURITY_ATTRIBUTES) -> HDESK`.
+        Ok(unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, CreateDesktopWFn>(raw)
+        })
+    }
+
+    #[allow(unsafe_code)]
+    fn os_resolve_close_desktop(module: HMODULE) -> Result<CloseDesktopFn, SandboxError> {
+        let raw = os_get_proc_address(module, b"CloseDesktop\0")?;
+        // SAFETY: `CloseDesktop` in `user32.dll` has the exact Win32 C ABI signature
+        // `(HDESK) -> i32`.
+        Ok(unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, CloseDesktopFn>(raw)
+        })
+    }
+
+    #[allow(unsafe_code)]
+    fn os_current_window_station_name(user32: &User32DesktopLib) -> String {
+        // SAFETY: `GetProcessWindowStation` returns the process's non-owning current window station handle.
+        let winsta = unsafe { (user32.get_process_window_station)() };
+        if winsta.is_null() {
+            return "WinSta0".to_owned();
+        }
+        let mut buf = vec![0u16; 260];
+        let mut needed: u32 = 0;
+        let byte_len = u32::try_from(buf.len().saturating_mul(size_of::<u16>())).unwrap_or(520);
+        // SAFETY: `winsta` is a valid window station handle and `buf` is a writable `byte_len`-byte buffer.
+        let ok = unsafe {
+            (user32.get_user_object_information_w)(
+                winsta,
+                UOI_NAME,
+                buf.as_mut_ptr().cast(),
+                byte_len,
+                &raw mut needed,
+            )
+        };
+        if ok == 0 {
+            return "WinSta0".to_owned();
+        }
+        let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let resolved = String::from_utf16_lossy(&buf[..nul_pos]);
+        if resolved.trim().is_empty() {
+            "WinSta0".to_owned()
+        } else {
+            resolved
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn os_create_desktop(
+        user32: &User32DesktopLib,
+        name_wide: &[u16],
+    ) -> Result<HDESK, SandboxError> {
+        // SAFETY: `name_wide` is NUL-terminated; creates a new private hidden desktop on the
+        // current process window station owned by the caller.
+        let handle = unsafe {
+            (user32.create_desktop_w)(
+                name_wide.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                DESKTOP_OWNER_ALL_ACCESS,
+                ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(SandboxError::SpawnFailed(format!(
+                "CreateDesktopW failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(handle)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_close_desktop(user32: &User32DesktopLib, handle: HDESK) {
+        // SAFETY: `handle` is an open `HDESK` created by `CreateDesktopW` and not yet closed.
+        let _ = unsafe { (user32.close_desktop)(handle) };
+    }
+
+    #[allow(unsafe_code)]
+    fn os_get_window_object_dacl(
+        handle: HDESK,
+    ) -> Result<(*mut ACL, LocalFreeGuard), SandboxError> {
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `handle` is a valid `HDESK`; `sd` is freed by the returned `LocalFreeGuard`.
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle.cast(),
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut dacl,
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        let guard = LocalFreeGuard { ptr: sd };
+        if rc != ERROR_SUCCESS {
+            return Err(SandboxError::SpawnFailed(format!(
+                "GetSecurityInfo(SE_WINDOW_OBJECT) failed with Win32 error {rc}"
+            )));
+        }
+        Ok((dacl, guard))
+    }
+
+    #[allow(unsafe_code)]
+    fn os_set_window_object_dacl(handle: HDESK, new_dacl: *const ACL) -> Result<(), SandboxError> {
+        // SAFETY: `handle` is a valid `HDESK` and `new_dacl` is a valid ACL returned by `SetEntriesInAclW`.
+        let rc = unsafe {
+            SetSecurityInfo(
+                handle.cast(),
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                new_dacl,
+                ptr::null(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(SandboxError::SpawnFailed(format!(
+                "SetSecurityInfo(SE_WINDOW_OBJECT) failed with Win32 error {rc}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
     fn os_set_named_dacl(path_wide: &[u16], new_dacl: *const ACL) -> Result<(), SandboxError> {
         // SAFETY: `path_wide` is NUL-terminated and `new_dacl` is a valid ACL returned by `SetEntriesInAclW`.
         let rc = unsafe {
@@ -2121,5 +2664,39 @@ mod tests {
         // Combined entries must produce a valid sorted UTF-16 environment block.
         let block = build_unicode_environment_block(&entries).expect("valid seeded env block");
         assert!(block.ends_with(&[0, 0]));
+    }
+
+    #[test]
+    fn validate_appcontainer_scratch_dir_path_rejects_relative_parent_traversal_and_nul() {
+        assert!(validate_appcontainer_scratch_dir_path(Path::new("")).is_err());
+        assert!(validate_appcontainer_scratch_dir_path(Path::new("relative/dir")).is_err());
+        let abs_with_parent = if cfg!(windows) {
+            Path::new(r"C:\Temp\..\Other")
+        } else {
+            Path::new("/tmp/../other")
+        };
+        assert!(validate_appcontainer_scratch_dir_path(abs_with_parent).is_err());
+        let abs_with_nul = if cfg!(windows) {
+            Path::new("C:\\Temp\\bad\0dir")
+        } else {
+            Path::new("/tmp/bad\0dir")
+        };
+        assert!(validate_appcontainer_scratch_dir_path(abs_with_nul).is_err());
+        let valid_abs = if cfg!(windows) {
+            Path::new(r"C:\Temp\vh-1234567890ab")
+        } else {
+            Path::new("/tmp/vh-1234567890ab")
+        };
+        assert!(validate_appcontainer_scratch_dir_path(valid_abs).is_ok());
+    }
+
+    #[test]
+    fn generate_isolated_desktop_name_is_unique_and_well_formed() {
+        let a = generate_isolated_desktop_name().expect("desktop name a");
+        let b = generate_isolated_desktop_name().expect("desktop name b");
+        assert!(a.starts_with("veil_ac_"));
+        assert_eq!(a.len(), "veil_ac_".len() + 16);
+        assert!(a["veil_ac_".len()..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 }

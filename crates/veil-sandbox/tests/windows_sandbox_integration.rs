@@ -251,6 +251,26 @@ fn appcontainer_executor_rejects_unhardened_policies_and_insufficient_fds() {
         Err(SandboxError::InvalidSpawnSpec(_))
     ));
 
+    // Isolated desktop conflicts with Win32k syscall blocking and MUST fail closed.
+    let desktop_exec = AppContainerSandboxExecutor::new().with_isolated_desktop(true);
+    assert!(desktop_exec.isolated_desktop());
+    let mut no_win32k = SandboxPolicy::hardened_default();
+    no_win32k.mitigations.disallow_win32k_system_calls = true;
+    assert!(matches!(
+        desktop_exec.spawn(spec.clone(), &no_win32k, &registry),
+        Err(SandboxError::InvalidPolicy(_))
+    ));
+
+    // Relative / parent-traversing writable scratch directories MUST fail closed.
+    for bad_dir in ["", "relative/scratch", "/tmp/../escape"] {
+        let bad_scratch_exec =
+            AppContainerSandboxExecutor::new().with_writable_scratch_dir(bad_dir);
+        assert!(matches!(
+            bad_scratch_exec.spawn(spec.clone(), &SandboxPolicy::hardened_default(), &registry),
+            Err(SandboxError::InvalidSpawnSpec(_))
+        ));
+    }
+
     #[cfg(not(target_os = "windows"))]
     {
         assert!(matches!(
@@ -1456,6 +1476,7 @@ mod windows_live_tests {
     const ENV_LOOPBACK_PORT: &str = "VEIL_AC_TEST_LOOPBACK_PORT";
     const ENV_HOST_SECRET_FILE: &str = "VEIL_AC_TEST_HOST_SECRET";
     const ENV_RO_DIR: &str = "VEIL_AC_TEST_RO_DIR";
+    const ENV_SCRATCH_DIR: &str = "VEIL_AC_TEST_SCRATCH_DIR";
     const CF_UNICODETEXT: u32 = 13;
     const ERROR_ACCESS_DENIED_WIN32: i32 = 5;
     const ERROR_DLL_INIT_FAILED_WIN32: i32 = 1114;
@@ -2025,6 +2046,188 @@ mod windows_live_tests {
         assert!(matches!(post_read, Err(SandboxError::SharedMemoryPurged)));
         drop(listener);
         let _ = registry.trigger(PurgeReason::AppTermination);
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[allow(clippy::struct_excessive_bools)]
+    struct DesktopScratchProbeReport {
+        is_appcontainer: bool,
+        capability_count: usize,
+        user32_loaded: bool,
+        user32_error: String,
+        clipboard_denied: bool,
+        scratch_write_ok: bool,
+        scratch_read_ok: bool,
+        scratch_error: String,
+    }
+
+    #[test]
+    fn appcontainer_desktop_and_scratch_child_probe() {
+        let Ok(read_addr_str) = std::env::var(ENV_READ_HANDLE) else {
+            return;
+        };
+        let Ok(write_addr_str) = std::env::var(ENV_WRITE_HANDLE) else {
+            return;
+        };
+        let Ok(scratch_dir) = std::env::var(ENV_SCRATCH_DIR) else {
+            return;
+        };
+
+        let read_addr: usize = read_addr_str.parse().expect("parse read handle");
+        let write_addr: usize = write_addr_str.parse().expect("parse write handle");
+        let _reader = owned_file_from_handle_addr(read_addr);
+        let mut writer = owned_file_from_handle_addr(write_addr);
+
+        let token = query_current_process_appcontainer_status().expect("query token");
+        let (user32_loaded, user32_error) = match os_load_library_system32("user32.dll") {
+            Ok(_guard) => (true, String::new()),
+            Err(err) => (false, format!("{err}")),
+        };
+        let (clipboard_denied, _) = probe_clipboard_denial();
+
+        let scratch_file = PathBuf::from(&scratch_dir).join("session_probe.txt");
+        let (scratch_write_ok, scratch_read_ok, scratch_error) =
+            match std::fs::write(&scratch_file, b"PER_SESSION_DATA") {
+                Ok(()) => match std::fs::read(&scratch_file) {
+                    Ok(bytes) => {
+                        let _ = std::fs::remove_file(&scratch_file);
+                        (true, bytes == b"PER_SESSION_DATA", String::new())
+                    }
+                    Err(err) => (true, false, format!("read failed: {err}")),
+                },
+                Err(err) => {
+                    let existing_read_ok =
+                        std::fs::read(PathBuf::from(&scratch_dir).join("seeded.txt")).is_ok();
+                    (false, existing_read_ok, format!("write failed: {err}"))
+                }
+            };
+
+        let report = DesktopScratchProbeReport {
+            is_appcontainer: token.is_appcontainer,
+            capability_count: token.capability_count,
+            user32_loaded,
+            user32_error,
+            clipboard_denied,
+            scratch_write_ok,
+            scratch_read_ok,
+            scratch_error,
+        };
+        let payload = serde_json::to_vec(&report).expect("serialize desktop/scratch report");
+        let frame = IpcFrame::new(1, payload);
+        write_frame_to_writer(&mut writer, &frame, 64 * 1024).expect("write report frame");
+    }
+
+    #[test]
+    fn windows_appcontainer_isolated_desktop_and_per_session_scratch_isolation_test() {
+        let test_bin_dir = tempfile::tempdir().expect("temp test bin dir");
+        grant_all_app_packages_read_execute(test_bin_dir.path())
+            .expect("grant ALL APPLICATION PACKAGES RX on test_bin_dir");
+        let child_exe = test_bin_dir.path().join("veil_ac_desktop_child.exe");
+        let current_exe = std::env::current_exe().expect("current_exe");
+        std::fs::copy(&current_exe, &child_exe).expect("copy test binary");
+        grant_all_app_packages_read_execute(&child_exe)
+            .expect("grant ALL APPLICATION PACKAGES RX on child_exe");
+
+        let scratch_dir = tempfile::tempdir().expect("per-session scratch dir");
+        std::fs::write(scratch_dir.path().join("seeded.txt"), b"SESSION_A_ONLY")
+            .expect("seed scratch file");
+
+        // 1. Child A with `with_isolated_desktop(true)` AND `with_writable_scratch_dir(scratch_dir)`
+        //    MUST load `user32.dll`, stay denied on host clipboard, and read/write its scratch dir.
+        {
+            let spec = SandboxSpawnSpec::new(&child_exe, "ac-desktop-a")
+                .with_args([
+                    "--exact",
+                    "windows_live_tests::appcontainer_desktop_and_scratch_child_probe",
+                    "--test-threads=1",
+                    "--quiet",
+                ])
+                .with_env(
+                    ENV_SCRATCH_DIR,
+                    scratch_dir.path().to_string_lossy().into_owned(),
+                );
+            let executor = AppContainerSandboxExecutor::new()
+                .with_ipc_binding(AppContainerIpcBinding::InheritedHandleEnv {
+                    read_handle_env: ENV_READ_HANDLE.to_owned(),
+                    write_handle_env: ENV_WRITE_HANDLE.to_owned(),
+                })
+                .with_isolated_desktop(true)
+                .with_writable_scratch_dir(scratch_dir.path())
+                .with_io_timeout(Duration::from_secs(15));
+            let registry = PurgeRegistry::new();
+            let policy = SandboxPolicy::hardened_default();
+            let mut proc = executor
+                .spawn(spec, &policy, &registry)
+                .expect("spawn Child A with isolated desktop and scratch dir");
+            let reply = proc.channel().recv_frame().expect("recv Child A report");
+            let report: DesktopScratchProbeReport =
+                serde_json::from_slice(reply.payload()).expect("parse Child A report");
+            let status = proc.terminate_and_reap().expect("reap Child A");
+            assert!(status.reaped);
+
+            assert!(report.is_appcontainer);
+            assert_eq!(report.capability_count, 0);
+            assert!(
+                report.user32_loaded,
+                "isolated desktop AppContainer MUST load user32.dll cleanly: {}",
+                report.user32_error
+            );
+            assert!(
+                report.clipboard_denied,
+                "isolated desktop AppContainer MUST still deny host clipboard access"
+            );
+            assert!(
+                report.scratch_write_ok && report.scratch_read_ok,
+                "Child A MUST have read/write access to its own per-session scratch dir: {}",
+                report.scratch_error
+            );
+        }
+
+        // 2. Child B (distinct per-session AppContainer SID, WITHOUT `with_writable_scratch_dir`)
+        //    MUST be denied both read and write on Child A's scratch directory (proving the ACL
+        //    was scoped strictly to Child A's SID and NEVER `ALL APPLICATION PACKAGES`).
+        {
+            let spec = SandboxSpawnSpec::new(&child_exe, "ac-desktop-b")
+                .with_args([
+                    "--exact",
+                    "windows_live_tests::appcontainer_desktop_and_scratch_child_probe",
+                    "--test-threads=1",
+                    "--quiet",
+                ])
+                .with_env(
+                    ENV_SCRATCH_DIR,
+                    scratch_dir.path().to_string_lossy().into_owned(),
+                );
+            let executor = AppContainerSandboxExecutor::new()
+                .with_ipc_binding(AppContainerIpcBinding::InheritedHandleEnv {
+                    read_handle_env: ENV_READ_HANDLE.to_owned(),
+                    write_handle_env: ENV_WRITE_HANDLE.to_owned(),
+                })
+                .with_isolated_desktop(true)
+                .with_io_timeout(Duration::from_secs(15));
+            let registry = PurgeRegistry::new();
+            let policy = SandboxPolicy::hardened_default();
+            let mut proc = executor
+                .spawn(spec, &policy, &registry)
+                .expect("spawn Child B without scratch grant");
+            let reply = proc.channel().recv_frame().expect("recv Child B report");
+            let report: DesktopScratchProbeReport =
+                serde_json::from_slice(reply.payload()).expect("parse Child B report");
+            let status = proc.terminate_and_reap().expect("reap Child B");
+            assert!(status.reaped);
+
+            assert!(report.is_appcontainer);
+            assert_eq!(report.capability_count, 0);
+            assert!(report.user32_loaded);
+            assert!(
+                !report.scratch_write_ok,
+                "distinct AppContainer SID (Child B) MUST NOT be able to write to Child A's scratch dir"
+            );
+            assert!(
+                !report.scratch_read_ok,
+                "distinct AppContainer SID (Child B) MUST NOT be able to read Child A's scratch dir"
+            );
+        }
     }
 
     #[test]

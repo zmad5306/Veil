@@ -643,12 +643,22 @@ fn reject_ancestor_symlinks(path: &Path) -> LokResult<()> {
                 ));
             }
             Component::Normal(_) => {
-                let meta = fs::symlink_metadata(&current).map_err(|err| {
-                    LokError::InvalidPath(format!(
-                        "scratch path component inaccessible ({}): {err}",
-                        current.display()
-                    ))
-                })?;
+                let meta = match fs::symlink_metadata(&current) {
+                    Ok(meta) => meta,
+                    #[cfg(windows)]
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::PermissionDenied
+                            && current != path =>
+                    {
+                        return verify_windows_no_reparse_ancestors_via_canonicalize(path);
+                    }
+                    Err(err) => {
+                        return Err(LokError::InvalidPath(format!(
+                            "scratch path component inaccessible ({}): {err}",
+                            current.display()
+                        )));
+                    }
+                };
                 if meta.file_type().is_symlink() {
                     return Err(LokError::InvalidPath(format!(
                         "scratch path contains symlink component: {}",
@@ -657,6 +667,62 @@ fn reject_ancestor_symlinks(path: &Path) -> LokResult<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn normalize_windows_dos_path_for_compare(raw: &str) -> Option<String> {
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\.\") {
+        return None;
+    }
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let normalized = stripped.replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[cfg(windows)]
+fn verify_windows_no_reparse_ancestors_via_canonicalize(path: &Path) -> LokResult<()> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        LokError::InvalidPath(format!(
+            "scratch path inaccessible ({}): {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(LokError::InvalidPath(format!(
+            "scratch path contains symlink component: {}",
+            path.display()
+        )));
+    }
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        LokError::InvalidPath(format!(
+            "scratch path canonicalization failed ({}): {err}",
+            path.display()
+        ))
+    })?;
+    let canon_str = canonical.to_string_lossy();
+    let Some(canon_norm) = normalize_windows_dos_path_for_compare(&canon_str) else {
+        return Err(LokError::InvalidPath(format!(
+            "scratch path resolved to non-local canonical path: {canon_str}"
+        )));
+    };
+    let path_str = path.to_string_lossy();
+    let Some(path_norm) = normalize_windows_dos_path_for_compare(&path_str) else {
+        return Err(LokError::InvalidPath(format!(
+            "scratch path is not a local DOS path: {}",
+            path.display()
+        )));
+    };
+    if !canon_norm.eq_ignore_ascii_case(&path_norm) {
+        return Err(LokError::InvalidPath(format!(
+            "scratch path traverses a symlink, junction, or reparse point: {} -> {canon_norm}",
+            path.display(),
+        )));
     }
     Ok(())
 }
@@ -1306,5 +1372,28 @@ mod tests {
         assert!(is_safe_linux_shm_target_owner_and_mode(euid, euid, 0o1777));
         // Current user + world-writable WITHOUT sticky (0o777) -> REJECT
         assert!(!is_safe_linux_shm_target_owner_and_mode(euid, euid, 0o777));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_canonicalize_reparse_check_accepts_clean_dir_and_rejects_unc_or_mismatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let clean = canonical_test_base(root.path());
+        verify_windows_no_reparse_ancestors_via_canonicalize(&clean)?;
+
+        assert_eq!(
+            normalize_windows_dos_path_for_compare(r"\\?\C:\Temp\vh-1234\"),
+            Some(r"C:\Temp\vh-1234".to_owned())
+        );
+        assert_eq!(
+            normalize_windows_dos_path_for_compare(r"\\?\UNC\server\share\dir"),
+            None
+        );
+        assert_eq!(
+            normalize_windows_dos_path_for_compare(r"\\.\PhysicalDrive0"),
+            None
+        );
+        Ok(())
     }
 }
