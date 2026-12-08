@@ -37,7 +37,7 @@ tauri-build = { version = "2", features = [] }
 aes = { version = "0.8", features = ["zeroize"] }
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
-ghash = { version = "0.5", features = ["zeroize"] }
+ghash = { version = "0.6", features = ["zeroize"] }
 argon2 = { version = "0.5", features = ["zeroize"] }
 hkdf = "0.12"
 sha2 = "0.10"
