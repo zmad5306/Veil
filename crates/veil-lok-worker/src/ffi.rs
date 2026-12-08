@@ -80,6 +80,7 @@ pub(crate) const LOK_CALLBACK_CELL_ADDRESS: c_int = 34;
 ///
 /// Intentionally NOT in `uno_guard::ALLOWED_UNO_COMMANDS`, so client commands
 /// can never emit a competing `.uno:ModifiedStatus` completion callback.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const VCL_QUEUE_BARRIER_UNO_COMMAND: &str = ".uno:ModifiedStatus";
 
 /// Maximum buffered LOK callbacks retained before dropping oldest entries.
@@ -116,6 +117,19 @@ type LokHook2Fn = unsafe extern "C" fn(
     install_path: *const c_char,
     user_profile_url: *const c_char,
 ) -> *mut LibreOfficeKit;
+
+#[cfg(target_os = "macos")]
+type LokPreinit2Fn = unsafe extern "C" fn(
+    install_path: *const c_char,
+    user_profile_url: *const c_char,
+    kit: *mut *mut LibreOfficeKit,
+) -> c_int;
+
+#[cfg(target_os = "macos")]
+type MacOsProcessEventsToIdleFn = unsafe extern "C" fn();
+
+#[cfg(target_os = "macos")]
+type MacOsRescheduleFn = unsafe extern "C" fn(bool);
 
 #[repr(C)]
 struct LibreOfficeKit {
@@ -827,6 +841,12 @@ fn parse_proc_status_threads(status: &str) -> Option<u32> {
 struct LoadedLokLibrary {
     program_dir: PathBuf,
     hook_2: LokHook2Fn,
+    #[cfg(target_os = "macos")]
+    preinit_2: Option<LokPreinit2Fn>,
+    #[cfg(target_os = "macos")]
+    process_events_to_idle: Option<MacOsProcessEventsToIdleFn>,
+    #[cfg(target_os = "macos")]
+    reschedule: Option<MacOsRescheduleFn>,
     /// Process-lifetime OS dynamic library handle (`dlopen` / `LoadLibraryExW`).
     /// Intentionally never unloaded (`LibreOfficeKitInit.h` requirement).
     _handle: usize,
@@ -904,12 +924,116 @@ fn load_lok_library_once(program_dir: &Path) -> LokResult<LoadedLokLibrary> {
             lib_path.display()
         )));
     };
+    #[cfg(target_os = "macos")]
+    let preinit_2 = lookup_macos_preinit2(handle);
+    #[cfg(target_os = "macos")]
+    let process_events_to_idle = lookup_macos_process_events_to_idle(handle);
+    #[cfg(target_os = "macos")]
+    let reschedule = lookup_macos_reschedule(handle);
 
     Ok(LoadedLokLibrary {
         program_dir: program_dir.to_path_buf(),
         hook_2,
+        #[cfg(target_os = "macos")]
+        preinit_2,
+        #[cfg(target_os = "macos")]
+        process_events_to_idle,
+        #[cfg(target_os = "macos")]
+        reschedule,
         _handle: handle as usize,
     })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn lookup_macos_preinit2(handle: *mut c_void) -> Option<LokPreinit2Fn> {
+    let sym_name = c"lok_preinit_2";
+    // SAFETY: `handle` is a live `dlopen` handle and `sym_name` is a valid
+    // static NUL-terminated C symbol name.
+    let sym = unsafe { libc::dlsym(handle, sym_name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: POSIX `dlsym` returns the function address for `lok_preinit_2`,
+    // whose C ABI signature matches `LokPreinit2Fn`.
+    let func: LokPreinit2Fn = unsafe { core::mem::transmute::<*mut c_void, LokPreinit2Fn>(sym) };
+    Some(func)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn lookup_macos_process_events_to_idle(handle: *mut c_void) -> Option<MacOsProcessEventsToIdleFn> {
+    let sym_name = c"_ZN9Scheduler19ProcessEventsToIdleEv";
+    // SAFETY: `handle` is a live `dlopen` handle and `sym_name` is a valid
+    // static NUL-terminated symbol name for `Scheduler::ProcessEventsToIdle()`.
+    let sym = unsafe { libc::dlsym(handle, sym_name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: `Scheduler::ProcessEventsToIdle()` is a static `void()` function
+    // with zero parameters and no return value, matching `MacOsProcessEventsToIdleFn`.
+    let func: MacOsProcessEventsToIdleFn =
+        unsafe { core::mem::transmute::<*mut c_void, MacOsProcessEventsToIdleFn>(sym) };
+    Some(func)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn lookup_macos_reschedule(handle: *mut c_void) -> Option<MacOsRescheduleFn> {
+    let sym_name = c"_ZN11Application10RescheduleEb";
+    // SAFETY: `handle` is a live `dlopen` handle and `sym_name` is a valid
+    // static NUL-terminated symbol name for `Application::Reschedule(bool)`.
+    let sym = unsafe { libc::dlsym(handle, sym_name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: `Application::Reschedule(bool)` is a static `void(bool)` function
+    // matching `MacOsRescheduleFn`.
+    let func: MacOsRescheduleFn =
+        unsafe { core::mem::transmute::<*mut c_void, MacOsRescheduleFn>(sym) };
+    Some(func)
+}
+
+/// Exits the `veil-lok-worker` process immediately after Rust teardown on macOS
+/// to bypass `libmergedlo.dylib`'s C++ `atexit` destructors (which SIGSEGV after
+/// `lok_preinit_2` initialization when `lo_startmain` was never spawned).
+///
+/// Must only be invoked AFTER `WorkerLoop`, `RealLokEngine`, `EphemeralLokWorkspace`,
+/// and all IPC pipes have been deterministically flushed and dropped.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) fn exit_cleanly_after_lok_shutdown(status: i32) -> ! {
+    // SAFETY: All Rust destructors (`LokDocument`, `EphemeralLokWorkspace`, and
+    // IPC pipe flush/close) have already completed before calling `_exit`.
+    unsafe { libc::_exit(status) }
+}
+
+/// Synchronously pumps `LibreOffice`'s VCL `Scheduler` / `PostUserEvent` queue
+/// on the macOS main thread.
+///
+/// Because macOS initializes `LibreOfficeKit` via `lok_preinit_2` on the main
+/// thread (avoiding `AppKit`'s background-thread `NSWindow` crash), there is no
+/// background `lo_startmain` VCL thread running `Application::Execute()`. Calling
+/// `Scheduler::ProcessEventsToIdle()` (with fallback to `Application::Reschedule(true)`)
+/// deterministically executes queued `postKeyEvent`, `postMouseEvent`,
+/// `postUnoCommand`, layout, and callback flush jobs before returning.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) fn pump_macos_vcl_events() {
+    let Some(lib) = LOADED_LOK_LIBRARY.get() else {
+        return;
+    };
+    if let Some(process_idle) = lib.process_events_to_idle {
+        // SAFETY: `process_idle` is `Scheduler::ProcessEventsToIdle()` loaded
+        // from the active process-lifetime `libmergedlo.dylib`, invoked on the
+        // main thread after `lok_preinit_2` initialized VCL.
+        unsafe { process_idle() };
+    } else if let Some(reschedule) = lib.reschedule {
+        // SAFETY: `reschedule` is `Application::Reschedule(bool)` loaded from
+        // the active process-lifetime `libmergedlo.dylib`, invoked on the main
+        // thread after `lok_preinit_2` initialized VCL.
+        unsafe { reschedule(true) };
+    }
 }
 
 #[cfg(unix)]
@@ -1191,6 +1315,7 @@ impl CallbackQueue {
         self.uno_result_cv.notify_all();
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn barrier_ack_seq(&self) -> u64 {
         match self.state.lock() {
             Ok(guard) => guard.barrier_ack_seq,
@@ -1205,6 +1330,7 @@ impl CallbackQueue {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn is_barrier_unsupported(&self) -> bool {
         match self.state.lock() {
             Ok(guard) => guard.barrier_unsupported,
@@ -1212,6 +1338,7 @@ impl CallbackQueue {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn mark_barrier_unsupported(&self) {
         match self.state.lock() {
             Ok(mut guard) => guard.barrier_unsupported = true,
@@ -1219,6 +1346,7 @@ impl CallbackQueue {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn wait_for_barrier_ack(&self, prev_seq: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut guard = match self.state.lock() {
@@ -1251,6 +1379,7 @@ impl CallbackQueue {
     /// Waits briefly for asynchronous `LibreOffice` VCL callbacks to arrive and
     /// settle when the active `LibreOffice` build does not emit
     /// `LOK_CALLBACK_UNO_COMMAND_RESULT` for `.uno:ModifiedStatus`.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn wait_for_events_to_settle(
         &self,
         since_event_seq: u64,
@@ -1376,6 +1505,40 @@ unsafe impl Send for LokInstance {}
 #[allow(unsafe_code)]
 unsafe impl Sync for LokInstance {}
 
+#[allow(unsafe_code)]
+fn init_lok_handle(
+    lib: &LoadedLokLibrary,
+    c_prog: &CString,
+    c_profile: &CString,
+) -> LokResult<*mut LibreOfficeKit> {
+    #[cfg(target_os = "macos")]
+    if let Some(preinit2) = lib.preinit_2 {
+        let mut raw: *mut LibreOfficeKit = ptr::null_mut();
+        // SAFETY: `c_prog` and `c_profile` are valid NUL-terminated C strings,
+        // `raw` is a valid aligned out-pointer, and `preinit2` is the verified
+        // `lok_preinit_2` entry point invoked on the main thread.
+        let rc = unsafe { preinit2(c_prog.as_ptr(), c_profile.as_ptr(), &raw mut raw) };
+        if rc != 0 || raw.is_null() {
+            return Err(LokError::InitializationFailed(format!(
+                "lok_preinit_2 failed on macOS (rc={rc}, kit_null={})",
+                raw.is_null()
+            )));
+        }
+        return Ok(raw);
+    }
+
+    let hook2 = lib.hook_2;
+    // SAFETY: `c_prog` and `c_profile` are valid NUL-terminated C strings
+    // and `hook2` is the verified `libreofficekit_hook_2` entry point.
+    let raw = unsafe { hook2(c_prog.as_ptr(), c_profile.as_ptr()) };
+    if raw.is_null() {
+        return Err(LokError::InitializationFailed(
+            "libreofficekit_hook_2 returned NULL".to_owned(),
+        ));
+    }
+    Ok(raw)
+}
+
 impl LokInstance {
     /// Dynamically loads `LibreOfficeKit` from `program_dir` and initializes an
     /// instance bound to the mandatory ephemeral `user_profile_url`.
@@ -1398,19 +1561,17 @@ impl LokInstance {
         let c_profile = CString::new(user_profile_url)
             .map_err(|_| LokError::InvalidPath("user_profile_url contains NUL byte".to_owned()))?;
 
-        // Security invariant: ALWAYS invoke `libreofficekit_hook_2` with a
-        // non-empty ephemeral `user_profile_url` (never `libreofficekit_hook`
+        // Security invariant: ALWAYS invoke `lok_preinit_2` / `libreofficekit_hook_2`
+        // with a non-empty ephemeral `user_profile_url` (never `libreofficekit_hook`
         // or NULL profile URL, which would write into host `$HOME`).
-        let hook2 = lib.hook_2;
-        // SAFETY: `c_prog` and `c_profile` are valid NUL-terminated C strings
-        // and `hook2` is the verified `libreofficekit_hook_2` entry point.
-        let raw = unsafe { hook2(c_prog.as_ptr(), c_profile.as_ptr()) };
-
-        if raw.is_null() {
-            return Err(LokError::InitializationFailed(
-                "libreofficekit_hook_2 returned NULL".to_owned(),
-            ));
-        }
+        //
+        // On macOS, `libreofficekit_hook_2` spawns `lo_startmain` on a background
+        // pthread, which crashes AppKit (`NSWindow should only be instantiated on
+        // the main thread!`) when `AquaSalInstance` initializes VCL. Calling
+        // `lok_preinit_2` initializes VCL synchronously on the calling main thread
+        // and returns the live `LibreOfficeKit*` handle without spawning a background
+        // VCL thread.
+        let raw = init_lok_handle(lib, &c_prog, &c_profile)?;
 
         let instance = Self { raw };
         // Enable part index in `LOK_CALLBACK_INVALIDATE_TILES` payloads; never
@@ -1503,6 +1664,8 @@ impl LokInstance {
         #[cfg(windows)]
         doc.activate_current_view();
         doc.register_callback_queue(queue)?;
+        #[cfg(target_os = "macos")]
+        pump_macos_vcl_events();
         Ok(doc)
     }
 }
@@ -1513,6 +1676,14 @@ impl Drop for LokInstance {
         if self.raw.is_null() {
             return;
         }
+        // On macOS, `lok_preinit_2` initializes VCL on the main thread without
+        // spawning `lo_startmain`. Calling `LibreOfficeKit::destroy()` invokes
+        // `DeInitVCL()` while AppKit / `libmergedlo.dylib` static destructors
+        // still reference VCL state at process exit, causing a post-exit
+        // SIGSEGV. All `LokDocument` handles have already been destroyed and
+        // unregistered before `LokInstance::drop`, and `veil-lok-worker` exits
+        // immediately after `Shutdown` cleans up the ephemeral workspace.
+        #[cfg(not(target_os = "macos"))]
         if let Ok(destroy_fn) = load_kit_fn!(self.raw, destroy, "LibreOfficeKit::destroy") {
             // SAFETY: `self.raw` is a live `LibreOfficeKit*` being destroyed
             // exactly once on drop after all child `LokDocument`s have dropped.
@@ -1670,6 +1841,23 @@ impl LokDocument {
         let hash = copy_c_string_capped(raw_str, 256);
         self.free_lok_string(raw_str);
         if hash.is_empty() { None } else { Some(hash) }
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn get_part_page_rectangles(&self) -> Option<String> {
+        let f = load_doc_fn!(self.raw, get_part_page_rectangles, "getPartPageRectangles").ok()?;
+        // SAFETY: `self.raw` is a live `LibreOfficeKitDocument*`.
+        let raw_str = unsafe { f(self.raw) };
+        if raw_str.is_null() {
+            return None;
+        }
+        let rects = copy_c_string_capped(raw_str, MAX_COMMAND_VALUES_BYTES);
+        self.free_lok_string(raw_str);
+        if rects.trim().is_empty() {
+            None
+        } else {
+            Some(rects)
+        }
     }
 
     #[allow(unsafe_code)]
@@ -1843,43 +2031,57 @@ impl LokDocument {
         self.callback_queue.event_seq()
     }
 
+    #[cfg_attr(
+        target_os = "macos",
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
     pub(crate) fn flush_pending_input_events(
         &self,
         since_event_seq: u64,
         timeout: Duration,
     ) -> LokResult<bool> {
-        if self.callback_queue.is_barrier_unsupported() {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (since_event_seq, timeout);
+            pump_macos_vcl_events();
+            Ok(true)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            if self.callback_queue.is_barrier_unsupported() {
+                self.callback_queue.wait_for_events_to_settle(
+                    since_event_seq,
+                    Duration::from_millis(20),
+                    Duration::from_millis(10),
+                    timeout.min(Duration::from_millis(100)),
+                );
+                return Ok(false);
+            }
+
+            let prev_seq = self.callback_queue.barrier_ack_seq();
+            self.post_uno_command(VCL_QUEUE_BARRIER_UNO_COMMAND, None, true)?;
+            let probe_timeout = timeout.min(Duration::from_millis(250));
+            if self
+                .callback_queue
+                .wait_for_barrier_ack(prev_seq, probe_timeout)
+            {
+                return Ok(true);
+            }
+
+            // Some LibreOffice builds (e.g. LibreOffice 26 on Windows) do not emit
+            // `LOK_CALLBACK_UNO_COMMAND_RESULT` for `.uno:ModifiedStatus`. Switch to
+            // bounded callback settling so interactive input stays responsive (~15 ms)
+            // instead of stalling on every keystroke/click.
+            self.callback_queue.mark_barrier_unsupported();
             self.callback_queue.wait_for_events_to_settle(
                 since_event_seq,
                 Duration::from_millis(20),
                 Duration::from_millis(10),
                 timeout.min(Duration::from_millis(100)),
             );
-            return Ok(false);
+            Ok(false)
         }
-
-        let prev_seq = self.callback_queue.barrier_ack_seq();
-        self.post_uno_command(VCL_QUEUE_BARRIER_UNO_COMMAND, None, true)?;
-        let probe_timeout = timeout.min(Duration::from_millis(250));
-        if self
-            .callback_queue
-            .wait_for_barrier_ack(prev_seq, probe_timeout)
-        {
-            return Ok(true);
-        }
-
-        // Some LibreOffice builds (e.g. LibreOffice 26 on Windows) do not emit
-        // `LOK_CALLBACK_UNO_COMMAND_RESULT` for `.uno:ModifiedStatus`. Switch to
-        // bounded callback settling so interactive input stays responsive (~15 ms)
-        // instead of stalling on every keystroke/click.
-        self.callback_queue.mark_barrier_unsupported();
-        self.callback_queue.wait_for_events_to_settle(
-            since_event_seq,
-            Duration::from_millis(20),
-            Duration::from_millis(10),
-            timeout.min(Duration::from_millis(100)),
-        );
-        Ok(false)
     }
 
     #[allow(unsafe_code)]
@@ -1941,17 +2143,33 @@ impl LokDocument {
         Ok(())
     }
 
-    #[allow(unsafe_code)]
     pub(crate) fn save_as(&self, file_uri: &str, format: &str) -> LokResult<()> {
+        self.save_as_with_options(file_uri, format, None)
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn save_as_with_options(
+        &self,
+        file_uri: &str,
+        format: &str,
+        filter_options: Option<&str>,
+    ) -> LokResult<()> {
         let c_uri = CString::new(file_uri)
             .map_err(|_| LokError::InvalidPath("save file URI contains NUL".to_owned()))?;
         let c_fmt = CString::new(format)
             .map_err(|_| LokError::InvalidArgument("save format contains NUL".to_owned()))?;
+        let c_opts = match filter_options {
+            Some(opts) => Some(CString::new(opts).map_err(|_| {
+                LokError::InvalidArgument("save filter options contain NUL".to_owned())
+            })?),
+            None => None,
+        };
+        let opts_ptr = c_opts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
         let f = load_doc_fn!(self.raw, save_as, "saveAs")?;
         // SAFETY: `self.raw` is a live `LibreOfficeKitDocument*`, `c_uri` and
-        // `c_fmt` are valid NUL-terminated C strings, and NULL filter options
-        // is explicitly accepted by LOK `saveAs`.
-        let ok = unsafe { f(self.raw, c_uri.as_ptr(), c_fmt.as_ptr(), ptr::null()) };
+        // `c_fmt` are valid NUL-terminated C strings, and `opts_ptr` is either
+        // NULL or a valid NUL-terminated filter-options string for the call duration.
+        let ok = unsafe { f(self.raw, c_uri.as_ptr(), c_fmt.as_ptr(), opts_ptr) };
         if ok == 0 {
             return Err(LokError::EngineFailure(
                 "LibreOfficeKit saveAs failed".to_owned(),
@@ -2057,6 +2275,477 @@ fn verify_paint_buffer_len(
         )));
     }
     Ok(())
+}
+
+/// In-memory CoreGraphics PDF tile rasterizer for macOS `LibreOffice.app`
+/// builds where upstream `doc_paintTile` is compiled out (`#ifndef MACOSX`)
+/// and `AquaSalVirtualDevice::SetSizeUsingBuffer` returns `false`.
+///
+/// Security invariants:
+/// - Consumes PDF bytes strictly from memory via `CGDataProviderCreateWithData`
+///   backed by a `Zeroizing<Vec<u8>>` buffer (zero persistent files on disk).
+/// - Strict drop ordering releases `CGPDFDocumentRef` before `Zeroizing<Vec<u8>>`
+///   zeroizes and frees the underlying PDF bytes.
+/// - Every CoreGraphics resource (`CGDataProvider`, `CGColorSpace`, `CGContext`)
+///   is owned by an RAII guard to prevent leaks on any code path.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) mod macos_pdf_render {
+    use core::ffi::{c_int, c_void};
+    use core::ptr;
+
+    use zeroize::Zeroizing;
+
+    use crate::error::{LokError, LokResult};
+
+    /// Opaque CoreGraphics / CoreFoundation object pointer.
+    #[repr(C)]
+    pub(super) struct CGObject {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    /// `kCGImageAlphaPremultipliedLast` (`1`) | `kCGBitmapByteOrder32Big` (`4 << 12 = 16384`).
+    /// Produces big-endian `[R, G, B, A]` bytes per pixel (identical to HTML `<canvas>` RGBA8
+    /// when rendered onto an opaque background where alpha = 255).
+    const CG_BITMAP_INFO_RGBA8: u32 = 1 | (4 << 12);
+    const CG_PDF_MEDIA_BOX: c_int = 0;
+
+    /// Twips per typographic point (`1440 twips/inch / 72 pt/inch = 20 twips/pt`).
+    pub(crate) const TWIPS_PER_POINT: f64 = 20.0;
+
+    /// Requested output canvas and source twip rectangle for PDF tile rasterization.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct PdfTileViewport {
+        pub(crate) canvas_width: u32,
+        pub(crate) canvas_height: u32,
+        pub(crate) origin_x_twips: f64,
+        pub(crate) origin_y_twips: f64,
+        pub(crate) span_width_twips: f64,
+        pub(crate) span_height_twips: f64,
+    }
+
+    /// Placement of one 0-indexed PDF page within the LOK top-down twip canvas.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct PdfPagePlacement {
+        /// 0-indexed PDF page index (`0` = first page).
+        pub(crate) page_index: usize,
+        /// Left origin in LOK document twips.
+        pub(crate) left_twips: f64,
+        /// Top origin in LOK document twips.
+        pub(crate) top_twips: f64,
+        /// Width in LOK document twips.
+        pub(crate) width_twips: f64,
+        /// Height in LOK document twips.
+        pub(crate) height_twips: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>,
+        ) -> *mut CGObject;
+        fn CGDataProviderRelease(provider: *mut CGObject);
+
+        fn CGPDFDocumentCreateWithProvider(provider: *mut CGObject) -> *mut CGObject;
+        fn CGPDFDocumentRelease(document: *mut CGObject);
+        fn CGPDFDocumentGetNumberOfPages(document: *mut CGObject) -> usize;
+        fn CGPDFDocumentGetPage(document: *mut CGObject, page_number: usize) -> *mut CGObject;
+        fn CGPDFPageGetBoxRect(page: *mut CGObject, box_kind: c_int) -> CGRect;
+
+        fn CGColorSpaceCreateDeviceRGB() -> *mut CGObject;
+        fn CGColorSpaceRelease(space: *mut CGObject);
+
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut CGObject,
+            bitmap_info: u32,
+        ) -> *mut CGObject;
+        fn CGContextRelease(context: *mut CGObject);
+        fn CGContextSaveGState(context: *mut CGObject);
+        fn CGContextRestoreGState(context: *mut CGObject);
+        fn CGContextClipToRect(context: *mut CGObject, rect: CGRect);
+        fn CGContextSetRGBFillColor(
+            context: *mut CGObject,
+            red: f64,
+            green: f64,
+            blue: f64,
+            alpha: f64,
+        );
+        fn CGContextFillRect(context: *mut CGObject, rect: CGRect);
+        fn CGContextSetRGBStrokeColor(
+            context: *mut CGObject,
+            red: f64,
+            green: f64,
+            blue: f64,
+            alpha: f64,
+        );
+        fn CGContextSetLineWidth(context: *mut CGObject, width: f64);
+        fn CGContextStrokeRect(context: *mut CGObject, rect: CGRect);
+        fn CGContextTranslateCTM(context: *mut CGObject, tx: f64, ty: f64);
+        fn CGContextScaleCTM(context: *mut CGObject, sx: f64, sy: f64);
+        fn CGContextDrawPDFPage(context: *mut CGObject, page: *mut CGObject);
+    }
+
+    struct ColorSpaceGuard(*mut CGObject);
+    impl Drop for ColorSpaceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `CGColorSpaceCreateDeviceRGB`
+                // and is released exactly once on drop.
+                unsafe { CGColorSpaceRelease(self.0) };
+            }
+        }
+    }
+
+    struct BitmapContextGuard(*mut CGObject);
+    impl Drop for BitmapContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `CGBitmapContextCreate` and
+                // is released exactly once on drop before the pixel buffer borrows end.
+                unsafe { CGContextRelease(self.0) };
+            }
+        }
+    }
+
+    struct DataProviderGuard(*mut CGObject);
+    impl Drop for DataProviderGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `CGDataProviderCreateWithData`
+                // and is released once on drop (CoreGraphics retains its own ref
+                // inside `CGPDFDocument` if document creation succeeded).
+                unsafe { CGDataProviderRelease(self.0) };
+            }
+        }
+    }
+
+    /// Cached in-memory `CGPDFDocument` paired with its zeroizing backing buffer.
+    pub(crate) struct MacOsPdfSurface {
+        pdf_doc: *mut CGObject,
+        page_count: usize,
+        /// Heap-allocated PDF bytes referenced by `CGDataProviderCreateWithData`.
+        /// Never mutated or reallocated after construction; declared AFTER `pdf_doc`
+        /// and released AFTER `Drop::drop` calls `CGPDFDocumentRelease`.
+        _pdf_bytes: Zeroizing<Vec<u8>>,
+    }
+
+    // SAFETY: `MacOsPdfSurface` is exclusively stored inside `RealLokEngine`'s
+    // `Mutex<OrderedRealLokState>`, so all reads and drops are strictly serialized.
+    unsafe impl Send for MacOsPdfSurface {}
+    // SAFETY: Access is strictly serialized behind `RealLokEngine`'s `Mutex`.
+    unsafe impl Sync for MacOsPdfSurface {}
+
+    impl Drop for MacOsPdfSurface {
+        fn drop(&mut self) {
+            if !self.pdf_doc.is_null() {
+                // SAFETY: `self.pdf_doc` is a valid `CGPDFDocumentRef` released
+                // strictly before `self._pdf_bytes` is zeroized and deallocated.
+                unsafe { CGPDFDocumentRelease(self.pdf_doc) };
+                self.pdf_doc = ptr::null_mut();
+            }
+        }
+    }
+
+    impl MacOsPdfSurface {
+        /// Builds an in-memory `CGPDFDocument` directly from PDF bytes without
+        /// writing any persistent file to disk.
+        pub(crate) fn from_pdf_bytes(pdf_bytes: Zeroizing<Vec<u8>>) -> LokResult<Self> {
+            if pdf_bytes.is_empty() {
+                return Err(LokError::EngineFailure(
+                    "macOS PDF tile export produced empty payload".to_owned(),
+                ));
+            }
+
+            let data_ptr = pdf_bytes.as_ptr().cast::<c_void>();
+            let data_len = pdf_bytes.len();
+            // SAFETY: `data_ptr` points to `pdf_bytes`'s immutable heap buffer of
+            // length `data_len`; `release_data` is `None` because `MacOsPdfSurface`
+            // owns `_pdf_bytes` and releases `pdf_doc` strictly before dropping `_pdf_bytes`.
+            let provider_raw =
+                unsafe { CGDataProviderCreateWithData(ptr::null_mut(), data_ptr, data_len, None) };
+            if provider_raw.is_null() {
+                return Err(LokError::EngineFailure(
+                    "CGDataProviderCreateWithData returned NULL".to_owned(),
+                ));
+            }
+            let provider = DataProviderGuard(provider_raw);
+
+            // SAFETY: `provider.0` is a valid non-null `CGDataProviderRef`.
+            let pdf_doc = unsafe { CGPDFDocumentCreateWithProvider(provider.0) };
+            drop(provider);
+            if pdf_doc.is_null() {
+                return Err(LokError::EngineFailure(
+                    "CGPDFDocumentCreateWithProvider returned NULL".to_owned(),
+                ));
+            }
+
+            // SAFETY: `pdf_doc` is a valid non-null `CGPDFDocumentRef`.
+            let page_count = unsafe { CGPDFDocumentGetNumberOfPages(pdf_doc) };
+            Ok(Self {
+                pdf_doc,
+                page_count,
+                _pdf_bytes: pdf_bytes,
+            })
+        }
+
+        #[must_use]
+        pub(crate) const fn page_count(&self) -> usize {
+            self.page_count
+        }
+
+        /// Returns `(width_twips, height_twips)` of 0-indexed `page_index` from
+        /// its PDF `MediaBox`, or `None` if out of range.
+        pub(crate) fn page_size_twips(&self, page_index: usize) -> Option<(f64, f64)> {
+            let page = self.get_page(page_index)?;
+            // SAFETY: `page` is a valid `CGPDFPageRef` owned by `self.pdf_doc`.
+            let rect = unsafe { CGPDFPageGetBoxRect(page, CG_PDF_MEDIA_BOX) };
+            if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+                return None;
+            }
+            Some((
+                rect.size.width * TWIPS_PER_POINT,
+                rect.size.height * TWIPS_PER_POINT,
+            ))
+        }
+
+        fn get_page(&self, page_index: usize) -> Option<*mut CGObject> {
+            let page_num_1_based = page_index.checked_add(1)?;
+            if page_num_1_based > self.page_count || self.pdf_doc.is_null() {
+                return None;
+            }
+            // SAFETY: `self.pdf_doc` is live and `1 <= page_num_1_based <= self.page_count`.
+            let page = unsafe { CGPDFDocumentGetPage(self.pdf_doc, page_num_1_based) };
+            if page.is_null() { None } else { Some(page) }
+        }
+
+        /// Rasterizes the requested LOK twip tile into `buffer` as straight RGBA8.
+        pub(crate) fn render_tile_rgba(
+            &self,
+            buffer: &mut [u8],
+            viewport: PdfTileViewport,
+            backdrop_rgb: (f64, f64, f64),
+            placements: &[PdfPagePlacement],
+            draw_page_border: bool,
+        ) -> LokResult<()> {
+            if viewport.canvas_width == 0
+                || viewport.canvas_height == 0
+                || viewport.span_width_twips <= 0.0
+                || viewport.span_height_twips <= 0.0
+            {
+                return Err(LokError::InvalidArgument(
+                    "tile dimensions must be strictly positive".to_owned(),
+                ));
+            }
+            let ctx =
+                create_rgba_bitmap_context(buffer, viewport.canvas_width, viewport.canvas_height)?;
+
+            let out_width = f64::from(viewport.canvas_width);
+            let out_height = f64::from(viewport.canvas_height);
+            let full_rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: out_width,
+                    height: out_height,
+                },
+            };
+
+            // Fill opaque backdrop (alpha = 1.0 guarantees straight RGBA8 equivalence).
+            // SAFETY: `ctx.0` is a live `CGContextRef`.
+            unsafe {
+                CGContextSetRGBFillColor(
+                    ctx.0,
+                    backdrop_rgb.0,
+                    backdrop_rgb.1,
+                    backdrop_rgb.2,
+                    1.0,
+                );
+            }
+            // SAFETY: `ctx.0` is a live `CGContextRef`.
+            unsafe { CGContextFillRect(ctx.0, full_rect) };
+
+            let scale_x = out_width / viewport.span_width_twips;
+            let scale_y = out_height / viewport.span_height_twips;
+            let tile_right = viewport.origin_x_twips + viewport.span_width_twips;
+            let tile_bottom = viewport.origin_y_twips + viewport.span_height_twips;
+
+            for placement in placements {
+                if placement.width_twips <= 0.0 || placement.height_twips <= 0.0 {
+                    continue;
+                }
+                let page_right = placement.left_twips + placement.width_twips;
+                let page_bottom = placement.top_twips + placement.height_twips;
+                if page_right <= viewport.origin_x_twips
+                    || placement.left_twips >= tile_right
+                    || page_bottom <= viewport.origin_y_twips
+                    || placement.top_twips >= tile_bottom
+                {
+                    continue;
+                }
+                let Some(page) = self.get_page(placement.page_index) else {
+                    continue;
+                };
+                // Map top-down LOK twips rect -> top-down image pixels -> CG bottom-up rect.
+                let dest_left = (placement.left_twips - viewport.origin_x_twips) * scale_x;
+                let dest_top = (placement.top_twips - viewport.origin_y_twips) * scale_y;
+                let dest_width = placement.width_twips * scale_x;
+                let dest_height = placement.height_twips * scale_y;
+                let cg_rect = CGRect {
+                    origin: CGPoint {
+                        x: dest_left,
+                        y: out_height - (dest_top + dest_height),
+                    },
+                    size: CGSize {
+                        width: dest_width,
+                        height: dest_height,
+                    },
+                };
+                draw_pdf_page_into_context(ctx.0, page, cg_rect, draw_page_border);
+            }
+
+            drop(ctx);
+            Ok(())
+        }
+    }
+
+    fn create_rgba_bitmap_context(
+        buffer: &mut [u8],
+        canvas_width: u32,
+        canvas_height: u32,
+    ) -> LokResult<BitmapContextGuard> {
+        let width_usize = usize::try_from(canvas_width)
+            .map_err(|_| LokError::InvalidArgument("canvas_width overflows usize".to_owned()))?;
+        let height_usize = usize::try_from(canvas_height)
+            .map_err(|_| LokError::InvalidArgument("canvas_height overflows usize".to_owned()))?;
+        let bytes_per_row = width_usize
+            .checked_mul(4)
+            .ok_or_else(|| LokError::InvalidArgument("tile row stride overflow".to_owned()))?;
+        let required_len = bytes_per_row
+            .checked_mul(height_usize)
+            .ok_or_else(|| LokError::InvalidArgument("tile buffer size overflow".to_owned()))?;
+        if buffer.len() < required_len {
+            return Err(LokError::InvalidArgument(format!(
+                "tile buffer len {} smaller than required {required_len}",
+                buffer.len()
+            )));
+        }
+
+        // SAFETY: `CGColorSpaceCreateDeviceRGB` takes no parameters and returns
+        // a newly retained `CGColorSpaceRef` (or NULL on OOM).
+        let cs_raw = unsafe { CGColorSpaceCreateDeviceRGB() };
+        if cs_raw.is_null() {
+            return Err(LokError::EngineFailure(
+                "CGColorSpaceCreateDeviceRGB returned NULL".to_owned(),
+            ));
+        }
+        let color_space = ColorSpaceGuard(cs_raw);
+
+        let buf_ptr = buffer.as_mut_ptr().cast::<c_void>();
+        // SAFETY: `buf_ptr` uniquely borrows at least `bytes_per_row * height_usize`
+        // writable bytes, `color_space.0` is valid, and caller drops the returned
+        // `BitmapContextGuard` before `buffer`'s borrow ends.
+        let ctx_raw = unsafe {
+            CGBitmapContextCreate(
+                buf_ptr,
+                width_usize,
+                height_usize,
+                8,
+                bytes_per_row,
+                color_space.0,
+                CG_BITMAP_INFO_RGBA8,
+            )
+        };
+        drop(color_space);
+        if ctx_raw.is_null() {
+            return Err(LokError::EngineFailure(
+                "CGBitmapContextCreate returned NULL".to_owned(),
+            ));
+        }
+        Ok(BitmapContextGuard(ctx_raw))
+    }
+
+    fn draw_pdf_page_into_context(
+        ctx: *mut CGObject,
+        page: *mut CGObject,
+        cg_rect: CGRect,
+        draw_page_border: bool,
+    ) {
+        // SAFETY: `page` is a valid `CGPDFPageRef` owned by the live `CGPDFDocumentRef`.
+        let media_box = unsafe { CGPDFPageGetBoxRect(page, CG_PDF_MEDIA_BOX) };
+        if media_box.size.width <= 0.0 || media_box.size.height <= 0.0 {
+            return;
+        }
+
+        // SAFETY: `ctx` is a live `CGContextRef`; matched with `CGContextRestoreGState`.
+        unsafe { CGContextSaveGState(ctx) };
+        // SAFETY: `ctx` is a live `CGContextRef`.
+        unsafe { CGContextClipToRect(ctx, cg_rect) };
+        // SAFETY: `ctx` is a live `CGContextRef`.
+        unsafe { CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0) };
+        // SAFETY: `ctx` is a live `CGContextRef`.
+        unsafe { CGContextFillRect(ctx, cg_rect) };
+        // SAFETY: `ctx` is a live `CGContextRef`.
+        unsafe { CGContextTranslateCTM(ctx, cg_rect.origin.x, cg_rect.origin.y) };
+        // SAFETY: `ctx` is a live `CGContextRef`.
+        unsafe {
+            CGContextScaleCTM(
+                ctx,
+                cg_rect.size.width / media_box.size.width,
+                cg_rect.size.height / media_box.size.height,
+            );
+        }
+        if media_box.origin.x != 0.0 || media_box.origin.y != 0.0 {
+            // SAFETY: `ctx` is a live `CGContextRef`.
+            unsafe {
+                CGContextTranslateCTM(ctx, -media_box.origin.x, -media_box.origin.y);
+            }
+        }
+        // SAFETY: `ctx` is a live `CGContextRef` and `page` is a valid `CGPDFPageRef`.
+        unsafe { CGContextDrawPDFPage(ctx, page) };
+        // SAFETY: `ctx` is a live `CGContextRef`; matches `CGContextSaveGState`.
+        unsafe { CGContextRestoreGState(ctx) };
+
+        if draw_page_border {
+            // SAFETY: `ctx` is a live `CGContextRef`.
+            unsafe { CGContextSaveGState(ctx) };
+            // SAFETY: `ctx` is a live `CGContextRef`.
+            unsafe { CGContextSetRGBStrokeColor(ctx, 0.72, 0.72, 0.74, 1.0) };
+            // SAFETY: `ctx` is a live `CGContextRef`.
+            unsafe { CGContextSetLineWidth(ctx, 1.0) };
+            // SAFETY: `ctx` is a live `CGContextRef`.
+            unsafe { CGContextStrokeRect(ctx, cg_rect) };
+            // SAFETY: `ctx` is a live `CGContextRef`.
+            unsafe { CGContextRestoreGState(ctx) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2336,5 +3025,17 @@ mod tests {
         let mode_after_file = std::fs::metadata(&target)?.permissions().mode() & 0o777;
         assert_eq!(mode_after_file, 0o600);
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pdf_surface_rejects_empty_and_corrupt_bytes_safely() {
+        let empty = macos_pdf_render::MacOsPdfSurface::from_pdf_bytes(Zeroizing::new(Vec::new()));
+        assert!(matches!(empty, Err(LokError::EngineFailure(_))));
+
+        let corrupt = macos_pdf_render::MacOsPdfSurface::from_pdf_bytes(Zeroizing::new(
+            b"not a valid pdf payload".to_vec(),
+        ));
+        assert!(matches!(corrupt, Err(LokError::EngineFailure(_))));
     }
 }

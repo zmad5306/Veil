@@ -53,13 +53,15 @@ desktop-ui-test: ## Run desktop frontend unit and CSP verification tests
 server-run: ## Run veil-server locally against the isolated Docker PostgreSQL stack
 	set -a && source $(ENV_FILE) && set +a && cargo run -p veil-server
 
-desktop-run: ## Build desktop UI bundle and launch veil-desktop standalone with local dev env
+desktop-run: ## Build desktop UI bundle, LOK worker binary, and launch veil-desktop standalone with local dev env
 	@if [ ! -d crates/veil-desktop/ui/node_modules ]; then npm --prefix crates/veil-desktop/ui ci; fi
 	npm --prefix crates/veil-desktop/ui run build
+	cargo build -p veil-lok-worker --bin veil-lok-worker
 	set -a && source $(ENV_FILE) && set +a && cargo run -p veil-desktop
 
 desktop-dev: ## Run Vite HMR dev server alongside veil-desktop (--no-default-features)
 	@if [ ! -d crates/veil-desktop/ui/node_modules ]; then npm --prefix crates/veil-desktop/ui ci; fi
+	cargo build -p veil-lok-worker --bin veil-lok-worker
 	@set -euo pipefail; \
 	set -a && source $(ENV_FILE) && set +a; \
 	npm --prefix crates/veil-desktop/ui run dev & \

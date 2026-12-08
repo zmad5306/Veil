@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 use veil_lok_worker::{
     LOK_IPC_MAX_FRAME_BYTES, MockLokEngine, RealLokEngine, WorkerLoop,
-    claim_private_ipc_stdout_for_worker,
+    claim_private_ipc_stdout_for_worker, finish_real_lok_worker_exit,
 };
 
 struct CliConfig {
@@ -95,8 +95,12 @@ fn main() -> ExitCode {
     };
 
     let mut worker = WorkerLoop::new(real_engine, config.max_frame_bytes);
-    match worker.run_stdio(&mut ipc_stdin, &mut ipc_stdout) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::from(6),
-    }
+    let status = match worker.run_stdio(&mut ipc_stdin, &mut ipc_stdout) {
+        Ok(()) => 0,
+        Err(_) => 6,
+    };
+    drop(worker);
+    drop(ipc_stdout);
+    drop(ipc_stdin);
+    finish_real_lok_worker_exit(status)
 }

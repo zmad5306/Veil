@@ -78,3 +78,23 @@ pub use worker::WorkerLoop;
 pub fn claim_private_ipc_stdout_for_worker() -> LokResult<std::fs::File> {
     ffi::claim_private_ipc_stdout()
 }
+
+/// Completes worker process exit after a real `LibreOfficeKit` session has
+/// deterministically flushed IPC and wiped its ephemeral workspace.
+///
+/// On macOS, `libmergedlo.dylib` registers C++ `atexit` handlers that SIGSEGV
+/// during process teardown after `lok_preinit_2`; invoking `_exit` strictly
+/// AFTER all Rust destructors complete ensures a clean exit code `0` with zero
+/// macOS `CrashReporter` diagnostics. On Linux/Windows this returns normally via
+/// `ExitCode`.
+#[must_use]
+pub fn finish_real_lok_worker_exit(status: u8) -> std::process::ExitCode {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::exit_cleanly_after_lok_shutdown(i32::from(status))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::ExitCode::from(status)
+    }
+}

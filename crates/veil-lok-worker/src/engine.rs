@@ -17,6 +17,8 @@ use crate::discovery::{
     validate_libreoffice_program_dir,
 };
 use crate::error::{LokError, LokResult};
+#[cfg(target_os = "macos")]
+use crate::ffi::macos_pdf_render::{MacOsPdfSurface, PdfPagePlacement, PdfTileViewport};
 use crate::ffi::{
     LOK_CALLBACK_CELL_ADDRESS, LOK_CALLBACK_CELL_FORMULA, LOK_CALLBACK_DOCUMENT_SIZE_CHANGED,
     LOK_CALLBACK_HYPERLINK_CLICKED, LOK_CALLBACK_INVALIDATE_TILES,
@@ -177,6 +179,12 @@ struct ActiveRealDocument {
     active_part: i32,
     dirty_async_events: bool,
     input_dispatch_event_seq: u64,
+    #[cfg(target_os = "macos")]
+    macos_pdf_surface: Option<MacOsPdfSurface>,
+    #[cfg(target_os = "macos")]
+    macos_pdf_dirty: bool,
+    #[cfg(target_os = "macos")]
+    macos_synth_invalidate_pending: bool,
 }
 
 // Rust drops struct fields strictly in declaration order, guaranteeing:
@@ -187,6 +195,8 @@ struct OrderedRealLokState {
     active: Option<ActiveRealDocument>,
     instance: Option<Arc<LokInstance>>,
     workspace: EphemeralLokWorkspace,
+    #[cfg(target_os = "macos")]
+    native_paint_tile_supported: Option<bool>,
 }
 
 /// Real `LibreOfficeKit` engine backed by dynamically loaded `libsofficeapp` /
@@ -242,6 +252,8 @@ impl RealLokEngine {
                 active: None,
                 instance: Some(instance),
                 workspace,
+                #[cfg(target_os = "macos")]
+                native_paint_tile_supported: None,
             }),
         })
     }
@@ -338,6 +350,12 @@ impl LokEngine for RealLokEngine {
             active_part: metadata.active_part,
             dirty_async_events: false,
             input_dispatch_event_seq: initial_event_seq,
+            #[cfg(target_os = "macos")]
+            macos_pdf_surface: None,
+            #[cfg(target_os = "macos")]
+            macos_pdf_dirty: true,
+            #[cfg(target_os = "macos")]
+            macos_synth_invalidate_pending: false,
         });
 
         Ok(metadata)
@@ -361,7 +379,14 @@ impl LokEngine for RealLokEngine {
         }
 
         let mut guard = self.lock_state()?;
-        let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        let OrderedRealLokState {
+            active,
+            workspace,
+            #[cfg(target_os = "macos")]
+            native_paint_tile_supported,
+            ..
+        } = &mut *guard;
+        let active = active.as_mut().ok_or(LokError::NoDocumentOpen)?;
         flush_if_dirty(active)?;
 
         let total_parts = active.doc.get_parts()?.max(1);
@@ -379,42 +404,25 @@ impl LokEngine for RealLokEngine {
         })?;
 
         let mut buffer = Zeroizing::new(vec![0u8; byte_len]);
-        let painted_via_part = if params.part == active.active_part {
-            false
-        } else {
-            active
-                .doc
-                .paint_part_tile(
-                    buffer.as_mut_slice(),
-                    params.part,
-                    LOK_PARTMODE_SLIDES,
-                    canvas_w,
-                    canvas_h,
-                    params.tile_pos_x_twips,
-                    params.tile_pos_y_twips,
-                    params.tile_width_twips,
-                    params.tile_height_twips,
-                )
-                .is_ok()
-        };
+        let painted_via_pdf = paint_with_macos_pdf_fallback(
+            active,
+            workspace,
+            #[cfg(target_os = "macos")]
+            native_paint_tile_supported,
+            buffer.as_mut_slice(),
+            params.part,
+            params.canvas_width_px,
+            params.canvas_height_px,
+            params.tile_pos_x_twips,
+            params.tile_pos_y_twips,
+            params.tile_width_twips,
+            params.tile_height_twips,
+            |doc_active, buf| {
+                paint_tile_native_into_buffer(doc_active, &params, canvas_w, canvas_h, buf)
+            },
+        )?;
 
-        if !painted_via_part {
-            if params.part != active.active_part {
-                active.doc.set_part(params.part)?;
-                active.active_part = params.part;
-            }
-            active.doc.paint_tile(
-                buffer.as_mut_slice(),
-                canvas_w,
-                canvas_h,
-                params.tile_pos_x_twips,
-                params.tile_pos_y_twips,
-                params.tile_width_twips,
-                params.tile_height_twips,
-            )?;
-        }
-
-        if active.doc.get_tile_mode() == LOK_TILEMODE_BGRA {
+        if !painted_via_pdf && active.doc.get_tile_mode() == LOK_TILEMODE_BGRA {
             bgra_to_rgba_in_place(buffer.as_mut_slice());
         }
 
@@ -439,7 +447,14 @@ impl LokEngine for RealLokEngine {
         }
 
         let mut guard = self.lock_state()?;
-        let active = guard.active.as_mut().ok_or(LokError::NoDocumentOpen)?;
+        let OrderedRealLokState {
+            active,
+            workspace,
+            #[cfg(target_os = "macos")]
+            native_paint_tile_supported,
+            ..
+        } = &mut *guard;
+        let active = active.as_mut().ok_or(LokError::NoDocumentOpen)?;
         flush_if_dirty(active)?;
 
         let total_parts = active.doc.get_parts()?.max(1);
@@ -473,35 +488,52 @@ impl LokEngine for RealLokEngine {
             c_int::try_from(clamped_height.min(i64::from(c_int::MAX))).unwrap_or(c_int::MAX);
 
         let mut buffer = Zeroizing::new(vec![0u8; byte_len]);
-        let paint_res = active.doc.paint_part_tile(
+        let paint_res = paint_with_macos_pdf_fallback(
+            active,
+            workspace,
+            #[cfg(target_os = "macos")]
+            native_paint_tile_supported,
             buffer.as_mut_slice(),
             part,
-            LOK_PARTMODE_SLIDES,
-            canvas_width,
-            canvas_height,
+            preview_width,
+            preview_height,
             0,
             0,
             src_width_twips,
             src_height_twips,
+            |doc_active, buf| {
+                if doc_active
+                    .doc
+                    .paint_part_tile(
+                        buf,
+                        part,
+                        LOK_PARTMODE_SLIDES,
+                        canvas_width,
+                        canvas_height,
+                        0,
+                        0,
+                        src_width_twips,
+                        src_height_twips,
+                    )
+                    .is_err()
+                {
+                    doc_active.doc.paint_tile(
+                        buf,
+                        canvas_width,
+                        canvas_height,
+                        0,
+                        0,
+                        src_width_twips,
+                        src_height_twips,
+                    )?;
+                }
+                Ok(())
+            },
         );
-        if paint_res.is_err() {
-            active.doc.paint_tile(
-                buffer.as_mut_slice(),
-                canvas_width,
-                canvas_height,
-                0,
-                0,
-                src_width_twips,
-                src_height_twips,
-            )?;
-        }
+        restore_active_part(active, prev_part, part, total_parts);
+        let painted_via_pdf = paint_res?;
 
-        if prev_part != part && prev_part >= 0 && prev_part < total_parts {
-            let _ = active.doc.set_part(prev_part);
-            active.active_part = prev_part;
-        }
-
-        if active.doc.get_tile_mode() == LOK_TILEMODE_BGRA {
+        if !painted_via_pdf && active.doc.get_tile_mode() == LOK_TILEMODE_BGRA {
             bgra_to_rgba_in_place(buffer.as_mut_slice());
         }
 
@@ -529,6 +561,11 @@ impl LokEngine for RealLokEngine {
         }
         active.doc.post_key_event(c_type, char_code, key_code)?;
         active.dirty_async_events = true;
+        #[cfg(target_os = "macos")]
+        if event_type == LokKeyEventType::KeyInput {
+            active.macos_pdf_dirty = true;
+            active.macos_synth_invalidate_pending = true;
+        }
         Ok(())
     }
 
@@ -552,6 +589,10 @@ impl LokEngine for RealLokEngine {
             params.modifier,
         )?;
         active.dirty_async_events = true;
+        #[cfg(target_os = "macos")]
+        if params.event_type != LokMouseEventType::MouseMove {
+            active.macos_pdf_dirty = true;
+        }
         Ok(())
     }
 
@@ -565,6 +606,11 @@ impl LokEngine for RealLokEngine {
         }
         active.doc.post_uno_command(command, arguments_json, true)?;
         active.dirty_async_events = true;
+        #[cfg(target_os = "macos")]
+        {
+            active.macos_pdf_dirty = true;
+            active.macos_synth_invalidate_pending = true;
+        }
         Ok(())
     }
 
@@ -744,8 +790,12 @@ impl LokEngine for RealLokEngine {
         let Some(active) = guard.active.as_mut() else {
             return Vec::new();
         };
+        #[cfg(target_os = "macos")]
+        let _ = flush_if_dirty(active);
         let raw_events = active.doc.drain_raw_callbacks();
         let mut out = Vec::with_capacity(raw_events.len());
+        #[cfg(target_os = "macos")]
+        let mut saw_invalidate = false;
         for raw in raw_events {
             if raw.n_type == LOK_CALLBACK_SET_PART
                 && let Ok(new_part) = raw.payload.trim().parse::<i32>()
@@ -760,11 +810,317 @@ impl LokEngine for RealLokEngine {
                 continue;
             }
             if let Some(parsed) = parse_lok_callback(&raw) {
+                #[cfg(target_os = "macos")]
+                if matches!(parsed, LokCallbackEvent::InvalidateTiles { .. }) {
+                    saw_invalidate = true;
+                }
                 out.push(parsed);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if active.macos_synth_invalidate_pending {
+            active.macos_synth_invalidate_pending = false;
+            if !saw_invalidate {
+                out.push(LokCallbackEvent::InvalidateTiles {
+                    part: Some(active.active_part),
+                    rect_twips: None,
+                });
             }
         }
         out
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_with_macos_pdf_fallback<F>(
+    active: &mut ActiveRealDocument,
+    workspace: &mut EphemeralLokWorkspace,
+    #[cfg(target_os = "macos")] native_paint_tile_supported: &mut Option<bool>,
+    buffer: &mut [u8],
+    part: i32,
+    canvas_width_px: u32,
+    canvas_height_px: u32,
+    left_twips: i32,
+    top_twips: i32,
+    span_width_twips: i32,
+    span_height_twips: i32,
+    paint_native: F,
+) -> LokResult<bool>
+where
+    F: FnOnce(&mut ActiveRealDocument, &mut [u8]) -> LokResult<()>,
+{
+    #[cfg(target_os = "macos")]
+    {
+        let viewport = PdfTileViewport {
+            canvas_width: canvas_width_px,
+            canvas_height: canvas_height_px,
+            origin_x_twips: f64::from(left_twips),
+            origin_y_twips: f64::from(top_twips),
+            span_width_twips: f64::from(span_width_twips),
+            span_height_twips: f64::from(span_height_twips),
+        };
+        if *native_paint_tile_supported == Some(false) {
+            render_macos_pdf_tile(active, workspace, buffer, part, viewport)?;
+            return Ok(true);
+        }
+        let probing = native_paint_tile_supported.is_none();
+        if probing {
+            buffer.fill(MACOS_PAINT_PROBE_SENTINEL);
+        }
+        paint_native(active, buffer)?;
+        if probing {
+            let wrote = buffer.iter().any(|&b| b != MACOS_PAINT_PROBE_SENTINEL);
+            *native_paint_tile_supported = Some(wrote);
+            if !wrote {
+                buffer.fill(0);
+                render_macos_pdf_tile(active, workspace, buffer, part, viewport)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            workspace,
+            part,
+            canvas_width_px,
+            canvas_height_px,
+            left_twips,
+            top_twips,
+            span_width_twips,
+            span_height_twips,
+        );
+        paint_native(active, buffer)?;
+        Ok(false)
+    }
+}
+
+fn paint_tile_native_into_buffer(
+    active: &mut ActiveRealDocument,
+    params: &RenderTileParams,
+    canvas_w: c_int,
+    canvas_h: c_int,
+    buffer: &mut [u8],
+) -> LokResult<()> {
+    let painted_via_part = if params.part == active.active_part {
+        false
+    } else {
+        active
+            .doc
+            .paint_part_tile(
+                buffer,
+                params.part,
+                LOK_PARTMODE_SLIDES,
+                canvas_w,
+                canvas_h,
+                params.tile_pos_x_twips,
+                params.tile_pos_y_twips,
+                params.tile_width_twips,
+                params.tile_height_twips,
+            )
+            .is_ok()
+    };
+
+    if !painted_via_part {
+        if params.part != active.active_part {
+            active.doc.set_part(params.part)?;
+            active.active_part = params.part;
+        }
+        active.doc.paint_tile(
+            buffer,
+            canvas_w,
+            canvas_h,
+            params.tile_pos_x_twips,
+            params.tile_pos_y_twips,
+            params.tile_width_twips,
+            params.tile_height_twips,
+        )?;
+    }
+    Ok(())
+}
+
+fn restore_active_part(
+    active: &mut ActiveRealDocument,
+    prev_part: i32,
+    part: i32,
+    total_parts: i32,
+) {
+    if prev_part != part && prev_part >= 0 && prev_part < total_parts {
+        let _ = active.doc.set_part(prev_part);
+        active.active_part = prev_part;
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_PAINT_PROBE_SENTINEL: u8 = 0xA5;
+
+/// Parses `LibreOfficeKit`'s `getPartPageRectangles()` payload
+/// (`"x, y, w, h; x2, y2, w2, h2; ..."`) into `(x, y, w, h)` twip tuples.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_page_rectangles_twips(raw: &str) -> Vec<(f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    for entry in raw.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut nums = trimmed.split(',').map(|tok| tok.trim().parse::<i32>());
+        if let (Some(Ok(x)), Some(Ok(y)), Some(Ok(w)), Some(Ok(h))) =
+            (nums.next(), nums.next(), nums.next(), nums.next())
+            && w > 0
+            && h > 0
+        {
+            out.push((f64::from(x), f64::from(y), f64::from(w), f64::from(h)));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn twips_i64_to_f64(value: i64) -> f64 {
+    let clamped = i32::try_from(value.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX);
+    f64::from(clamped)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_pdf_surface<'a>(
+    active: &'a mut ActiveRealDocument,
+    workspace: &mut EphemeralLokWorkspace,
+) -> LokResult<&'a MacOsPdfSurface> {
+    if active.macos_pdf_dirty || active.macos_pdf_surface.is_none() {
+        let (pdf_path, pdf_uri) = workspace.allocate_work_target("render", "pdf")?;
+        let calc_opts = if active.doc_type == LokDocumentType::Spreadsheet {
+            Some(r#"{"SinglePageSheets":{"type":"boolean","value":true}}"#)
+        } else {
+            None
+        };
+        let save_res = active
+            .doc
+            .save_as_with_options(&pdf_uri, "pdf", calc_opts)
+            .or_else(|_| active.doc.save_as(&pdf_uri, "pdf"));
+        let bytes_res = save_res.and_then(|()| read_bounded_file_zeroizing(&pdf_path));
+        // Security invariant: unconditionally zero-overwrite and unlink the
+        // ephemeral PDF file BEFORE parsing into memory or returning any error.
+        let _ = workspace.scrub_and_remove_file(&pdf_path);
+        let pdf_bytes = bytes_res?;
+        let surface = MacOsPdfSurface::from_pdf_bytes(pdf_bytes)?;
+        active.macos_pdf_surface = Some(surface);
+        active.macos_pdf_dirty = false;
+    }
+
+    active.macos_pdf_surface.as_ref().ok_or_else(|| {
+        LokError::EngineFailure("macOS PDF tile surface cache unexpectedly empty".to_owned())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn render_macos_pdf_tile(
+    active: &mut ActiveRealDocument,
+    workspace: &mut EphemeralLokWorkspace,
+    buffer: &mut [u8],
+    part: i32,
+    viewport: PdfTileViewport,
+) -> LokResult<()> {
+    let doc_type = active.doc_type;
+    let page_rects_raw = if doc_type == LokDocumentType::Text {
+        active.doc.get_part_page_rectangles()
+    } else {
+        None
+    };
+    let doc_size = active.doc.get_document_size().unwrap_or((12_240, 15_840));
+    let surface = ensure_macos_pdf_surface(active, workspace)?;
+    let page_count = surface.page_count();
+
+    let (backdrop_rgb, draw_page_border, placements) = match doc_type {
+        LokDocumentType::Text => {
+            let parsed = page_rects_raw
+                .as_deref()
+                .map(parse_page_rectangles_twips)
+                .unwrap_or_default();
+            let mut list = Vec::new();
+            if !parsed.is_empty() {
+                for (page_idx, (left, top, width, height)) in parsed.into_iter().enumerate() {
+                    if page_idx >= page_count {
+                        break;
+                    }
+                    list.push(PdfPagePlacement {
+                        page_index: page_idx,
+                        left_twips: left,
+                        top_twips: top,
+                        width_twips: width,
+                        height_twips: height,
+                    });
+                }
+            } else if page_count > 0 {
+                let (width, height) = surface.page_size_twips(0).unwrap_or_else(|| {
+                    (
+                        twips_i64_to_f64(doc_size.0.max(1)),
+                        twips_i64_to_f64(doc_size.1.max(1)),
+                    )
+                });
+                list.push(PdfPagePlacement {
+                    page_index: 0,
+                    left_twips: 0.0,
+                    top_twips: 0.0,
+                    width_twips: width,
+                    height_twips: height,
+                });
+            }
+            // Writer page gutter backdrop (#dfdfde) with subtle page border.
+            ((0.8745, 0.8745, 0.8706), true, list)
+        }
+        LokDocumentType::Presentation | LokDocumentType::Drawing => {
+            let page_idx = usize::try_from(part.max(0)).unwrap_or(0);
+            let mut list = Vec::new();
+            if page_idx < page_count {
+                let (width, height) = if doc_size.0 > 0 && doc_size.1 > 0 {
+                    (twips_i64_to_f64(doc_size.0), twips_i64_to_f64(doc_size.1))
+                } else {
+                    surface
+                        .page_size_twips(page_idx)
+                        .unwrap_or((14_400.0, 10_800.0))
+                };
+                list.push(PdfPagePlacement {
+                    page_index: page_idx,
+                    left_twips: 0.0,
+                    top_twips: 0.0,
+                    width_twips: width,
+                    height_twips: height,
+                });
+            }
+            ((1.0, 1.0, 1.0), false, list)
+        }
+        LokDocumentType::Spreadsheet | LokDocumentType::Other => {
+            let page_idx = usize::try_from(part.max(0)).unwrap_or(0);
+            let mut list = Vec::new();
+            if page_idx < page_count {
+                let (width, height) = surface.page_size_twips(page_idx).unwrap_or_else(|| {
+                    (
+                        twips_i64_to_f64(doc_size.0.max(1)),
+                        twips_i64_to_f64(doc_size.1.max(1)),
+                    )
+                });
+                list.push(PdfPagePlacement {
+                    page_index: page_idx,
+                    left_twips: 0.0,
+                    top_twips: 0.0,
+                    width_twips: width,
+                    height_twips: height,
+                });
+            }
+            ((1.0, 1.0, 1.0), false, list)
+        }
+    };
+
+    surface.render_tile_rgba(
+        buffer,
+        viewport,
+        backdrop_rgb,
+        &placements,
+        draw_page_border,
+    )
 }
 
 fn flush_if_dirty(active: &mut ActiveRealDocument) -> LokResult<()> {
@@ -1130,5 +1486,23 @@ mod tests {
             parse_lok_callback_parts(LOK_CALLBACK_HYPERLINK_CLICKED, "https://evil.example"),
             None
         );
+    }
+
+    #[test]
+    fn parse_page_rectangles_twips_handles_single_multi_and_malformed_entries() {
+        assert_eq!(
+            parse_page_rectangles_twips("284, 284, 12240, 15840"),
+            vec![(284.0, 284.0, 12_240.0, 15_840.0)]
+        );
+        assert_eq!(
+            parse_page_rectangles_twips(
+                "284, 284, 12240, 15840; 284, 16408, 12240, 15840; bad; 0,0,0,100; "
+            ),
+            vec![
+                (284.0, 284.0, 12_240.0, 15_840.0),
+                (284.0, 16_408.0, 12_240.0, 15_840.0),
+            ]
+        );
+        assert!(parse_page_rectangles_twips("").is_empty());
     }
 }
