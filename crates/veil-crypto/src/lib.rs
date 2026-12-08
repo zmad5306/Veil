@@ -16,9 +16,9 @@ pub use aead::{
     ChunkDecryptor, ChunkEncryptor, CipherSuite, DEFAULT_CHUNK_SIZE, ENVELOPE_FORMAT_VERSION,
     HEADER_LEN, KEY_LEN, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, NONCE_LEN, PAYLOAD_CONTENT_TYPE,
     PayloadKey, STREAM_MAGIC, StreamHeader, TAG_LEN, ZeroizingPlaintext, decrypt_bytes,
-    decrypt_stream, derive_chunk_nonce, encrypt_bytes, encrypt_bytes_chunked, encrypt_stream,
-    generate_nonce, inspect_header, reencrypt_with_nonce_rotation, rotate_payload_key,
-    rotate_stream,
+    decrypt_bytes_pinned, decrypt_stream, derive_chunk_nonce, encrypt_bytes, encrypt_bytes_chunked,
+    encrypt_bytes_pinned, encrypt_stream, generate_nonce, inspect_header,
+    reencrypt_with_nonce_rotation, rotate_payload_key, rotate_stream,
 };
 pub use envelope::{
     ClientKeyPair, EnvelopeScope, FileKeyEnvelope, HybridClientKeyPair, HybridPublicKey,

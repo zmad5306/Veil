@@ -16,7 +16,9 @@ use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend as _, WriteCo
 
 use crate::capability::CapabilityAccessMode;
 use crate::client::WrappedEnvelopeInputDto;
-use crate::commands::documents::{UnlockedManifestContext, update_workspace_manifest_with_retry};
+use crate::commands::documents::{
+    UnlockedManifestContext, ensure_workspace_members_pq_only, update_workspace_manifest_with_retry,
+};
 use crate::commands::{
     CommandContext, ensure_step_up, ephemeral_retrieve_verified, load_device_keystore,
     open_mounted_nextcloud, resolve_device_id, sync_pending_workspace_manifest_envelope,
@@ -24,8 +26,9 @@ use crate::commands::{
 };
 use crate::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
-    find_active_device_envelope, manifest_resource_attr_key, unwrap_document_dek_dual_mode,
-    unwrap_workspace_key_from_server, wrap_dek_with_workspace_key_for_server,
+    envelope_is_pq_hybrid, find_active_device_envelope, manifest_resource_attr_key,
+    unwrap_document_dek_dual_mode, unwrap_workspace_key_from_server,
+    verify_server_device_against_local_keystore, wrap_dek_with_workspace_key_for_server,
     wrap_workspace_key_for_server,
 };
 use crate::error::CliError;
@@ -125,12 +128,18 @@ async fn create_inner(
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
     // Collect all active enrolled devices for the authenticated user so every active device
-    // receives a wrapped WKEK envelope (hybrid PQ devices always receive hybrid envelopes).
+    // receives a wrapped WKEK envelope (hybrid PQ devices always receive hybrid envelopes),
+    // pinning every locally present device keystore fail-closed against server responses.
     let device_list = ctx.api.list_devices(&session.access_token).await?;
     let mut target_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
     for dev in &device_list.devices {
         if dev.status == "active" {
-            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
+            let pk = verify_server_device_against_local_keystore(
+                &ctx.store,
+                &session.user_id,
+                &device_id,
+                dev,
+            )?;
             target_devices.push((dev.device_id.clone(), pk));
         }
     }
@@ -969,7 +978,12 @@ async fn add_device_inner(
         let own_devices = ctx.api.list_devices(&session.access_token).await?;
         for dev in &own_devices.devices {
             if dev.status == "active" {
-                let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
+                let pk = verify_server_device_against_local_keystore(
+                    &ctx.store,
+                    &session.user_id,
+                    &device_id,
+                    dev,
+                )?;
                 candidate_devices.push((dev.device_id.clone(), pk));
             }
         }
@@ -1129,17 +1143,20 @@ async fn add_device_inner(
 /// Executes `veil workspace rotate-wkek --workspace-id <WS_ID> [--remove-member <USER_ID>...]`.
 ///
 /// Crash-safe `WKEK(v -> v+1)` rotation & member removal workflow:
-/// 1. Revokes every `--remove-member` workspace RBAC role & old WKEK envelopes on `veil-server`.
-/// 2. Unwraps `old_wkek` (`wk_version`), opens current `WorkspaceManifest`.
-/// 3. Generates fresh 256-bit `new_wkek` (`wk_version + 1`), wraps `old_wkek` into the
+/// 1. Pre-flights remaining active members' device keys (excluding `--remove-member`), pinning
+///    all locally present caller device keystores and enforcing `--require-pq` BEFORE revoking
+///    any workspace member.
+/// 2. Revokes every `--remove-member` workspace RBAC role & old WKEK envelopes on `veil-server`.
+/// 3. Unwraps `old_wkek` (`wk_version`), opens current `WorkspaceManifest`.
+/// 4. Generates fresh 256-bit `new_wkek` (`wk_version + 1`), wraps `old_wkek` into the
 ///    manifest's encrypted `key_chain` (`record_wkek_link`) preserving all prior links.
-/// 4. Seals updated `WorkspaceManifest` under `new_wkek` into a fresh `OpaqueBlobName::random()`
+/// 5. Seals updated `WorkspaceManifest` under `new_wkek` into a fresh `OpaqueBlobName::random()`
 ///    (`IfNotExists`).
-/// 5. Wraps `new_wkek` ONCE per active device of remaining active workspace members (strictly
+/// 6. Wraps `new_wkek` ONCE per active device of remaining active workspace members (strictly
 ///    excluding removed members; always including caller's active devices), scrubs keys.
-/// 6. Commits atomically via `POST /v1/keys/rotate` on `res_workspace_manifest` with
+/// 7. Commits atomically via `POST /v1/keys/rotate` on `res_workspace_manifest` with
 ///    `expected_current_key_version` (deleting the new manifest blob on ANY server error!).
-/// 7. Updates local `WorkspaceStateStore` and deletes the superseded manifest blob only after
+/// 8. Updates local `WorkspaceStateStore` and deletes the superseded manifest blob only after
 ///    server commit succeeds.
 pub async fn rotate_wkek(
     ctx: &mut CommandContext<'_>,
@@ -1172,6 +1189,99 @@ pub async fn rotate_wkek(
     res
 }
 
+async fn collect_rotate_wkek_target_devices(
+    ctx: &CommandContext<'_>,
+    session: &crate::session::LocalSession,
+    core_ws_id: &WorkspaceId,
+    manifest_res_id: &ResourceId,
+    caller_device_id: &DeviceId,
+    removed_set: &BTreeSet<String>,
+    require_pq: bool,
+) -> Result<Vec<(String, String, RecipientDevicePublicKey)>, CliError> {
+    let roles_resp = ctx
+        .api
+        .list_workspace_roles(
+            &session.access_token,
+            session.step_up_token.as_ref(),
+            core_ws_id,
+            false,
+        )
+        .await?;
+
+    let mut remaining_member_ids = BTreeSet::new();
+    for assignment in &roles_resp.roles {
+        if assignment.resource_id.is_none()
+            && assignment.revoked_at.is_none()
+            && !removed_set.contains(&assignment.user_id)
+        {
+            remaining_member_ids.insert(assignment.user_id.clone());
+        }
+    }
+    remaining_member_ids.insert(session.user_id.clone());
+
+    let mut seen_devices = BTreeSet::new();
+    let mut target_devices: Vec<(String, String, RecipientDevicePublicKey)> = Vec::new();
+
+    // Always include all active devices of the authenticated caller, verifying any locally
+    // present device keystore fail-closed against server responses.
+    let own_devices = ctx.api.list_devices(&session.access_token).await?;
+    for dev in &own_devices.devices {
+        if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
+            let pk = verify_server_device_against_local_keystore(
+                &ctx.store,
+                &session.user_id,
+                caller_device_id,
+                dev,
+            )?;
+            pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
+            target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+        }
+    }
+
+    for member_uid_str in &remaining_member_ids {
+        if member_uid_str == &session.user_id {
+            continue;
+        }
+        let Ok(member_uid) = UserId::new(member_uid_str) else {
+            continue;
+        };
+        match ctx
+            .api
+            .get_user_device_public_keys(
+                &session.access_token,
+                session.step_up_token.as_ref(),
+                &member_uid,
+                core_ws_id,
+                Some(manifest_res_id),
+                caller_device_id,
+            )
+            .await
+        {
+            Ok(resp) => {
+                for dev in &resp.devices {
+                    if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
+                        let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
+                        pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
+                        target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
+                    }
+                }
+            }
+            Err(CliError::Server { status: 404, .. }) => {
+                // Member no longer in workspace; do not wrap new WKEK for them.
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if target_devices.is_empty() {
+        return Err(CliError::Config(
+            "no active enrolled devices available to wrap rotated WKEK".to_owned(),
+        ));
+    }
+
+    Ok(target_devices)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn rotate_wkek_inner(
     ctx: &mut CommandContext<'_>,
@@ -1193,7 +1303,29 @@ async fn rotate_wkek_inner(
     let keypair_handle = unlock_device_keypair(ctx, session, &device_id, args.passphrase_stdin)?;
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
-    // Step 1: Immediately revoke each removed member's workspace role & WKEK envelopes.
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+
+    // Step 1 (Pre-flight): When revoking workspace members (`--remove-member`), validate
+    // remaining workspace members' active device keys (and local keystore pins + `--require-pq`)
+    // BEFORE calling `revoke_workspace_role` so a `--require-pq` or key-verification failure
+    // NEVER leaves members partially revoked.
+    if !removed_user_ids.is_empty()
+        && let Err(err) = collect_rotate_wkek_target_devices(
+            ctx,
+            session,
+            core_ws_id,
+            &manifest_res_id,
+            &device_id,
+            removed_set,
+            args.require_pq,
+        )
+        .await
+    {
+        keypair_handle.purge_now();
+        return Err(err);
+    }
+
+    // Step 2: Revoke each removed member's workspace role & WKEK envelopes.
     for removed_uid in removed_user_ids {
         let _ = ctx
             .api
@@ -1207,8 +1339,7 @@ async fn rotate_wkek_inner(
             .await?;
     }
 
-    // Step 2: Retrieve current manifest envelope & unwrap old WKEK.
-    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    // Step 3: Retrieve current manifest envelope & unwrap old WKEK.
     let retrieved = ephemeral_retrieve_verified(
         ctx,
         session,
@@ -1253,7 +1384,7 @@ async fn rotate_wkek_inner(
     let old_wkek_buf_handle = ctx.registry.register_secret(old_wkek_buf);
     let old_wkek_key_handle = ctx.registry.register_secret(old_wkek_key);
 
-    // Step 3: Fetch & decrypt current WorkspaceManifest blob.
+    // Step 4: Fetch & decrypt current WorkspaceManifest blob.
     let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
     let storage_ws_id = core_ws_id.to_storage_id()?;
     let old_manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
@@ -1271,7 +1402,7 @@ async fn rotate_wkek_inner(
     old_wkek_key_handle.purge_now();
     let manifest_handle = ctx.registry.register_secret(manifest);
 
-    // Step 4: Generate fresh 256-bit new_wkek, wrap old_wkek into key_chain, and seal updated manifest.
+    // Step 5: Generate fresh 256-bit new_wkek, wrap old_wkek into key_chain, and seal updated manifest.
     let new_wkek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
     let new_wkek_key = PayloadKey::from_secret_buffer(new_wkek_buf.try_clone()?)?;
     let new_wkek_buf_handle = ctx.registry.register_secret(new_wkek_buf);
@@ -1312,83 +1443,25 @@ async fn rotate_wkek_inner(
     manifest_handle.purge_now();
     new_wkek_key_handle.purge_now();
 
-    // Step 5: Collect remaining active workspace members' active devices (strictly excluding removed members).
-    let roles_resp = ctx
-        .api
-        .list_workspace_roles(
-            &session.access_token,
-            session.step_up_token.as_ref(),
-            core_ws_id,
-            false,
-        )
-        .await?;
-
-    let mut remaining_member_ids = BTreeSet::new();
-    for assignment in &roles_resp.roles {
-        if assignment.resource_id.is_none()
-            && assignment.revoked_at.is_none()
-            && !removed_set.contains(&assignment.user_id)
-        {
-            remaining_member_ids.insert(assignment.user_id.clone());
+    // Step 6: Refresh remaining active workspace members' active devices (strictly excluding
+    // removed members, with local keystore pinning and `--require-pq` re-verified).
+    let target_devices = match collect_rotate_wkek_target_devices(
+        ctx,
+        session,
+        core_ws_id,
+        &manifest_res_id,
+        &device_id,
+        removed_set,
+        args.require_pq,
+    )
+    .await
+    {
+        Ok(devices) => devices,
+        Err(err) => {
+            new_wkek_buf_handle.purge_now();
+            return Err(err);
         }
-    }
-    remaining_member_ids.insert(session.user_id.clone());
-
-    let mut seen_devices = BTreeSet::new();
-    let mut target_devices: Vec<(String, String, RecipientDevicePublicKey)> = Vec::new();
-
-    // Always include all active devices of the authenticated caller.
-    let own_devices = ctx.api.list_devices(&session.access_token).await?;
-    for dev in &own_devices.devices {
-        if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
-            target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
-        }
-    }
-
-    for member_uid_str in &remaining_member_ids {
-        if member_uid_str == &session.user_id {
-            continue;
-        }
-        let Ok(member_uid) = UserId::new(member_uid_str) else {
-            continue;
-        };
-        match ctx
-            .api
-            .get_user_device_public_keys(
-                &session.access_token,
-                session.step_up_token.as_ref(),
-                &member_uid,
-                core_ws_id,
-                Some(&manifest_res_id),
-                &device_id,
-            )
-            .await
-        {
-            Ok(resp) => {
-                for dev in &resp.devices {
-                    if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                        let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
-                        target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
-                    }
-                }
-            }
-            Err(CliError::Server { status: 404, .. }) => {
-                // Member no longer in workspace; do not wrap new WKEK for them.
-            }
-            Err(err) => {
-                new_wkek_buf_handle.purge_now();
-                return Err(err);
-            }
-        }
-    }
-
-    if target_devices.is_empty() {
-        new_wkek_buf_handle.purge_now();
-        return Err(CliError::Config(
-            "no active enrolled devices available to wrap rotated WKEK".to_owned(),
-        ));
-    }
+    };
 
     let mut new_envelopes = Vec::with_capacity(target_devices.len());
     for (rec_user_id, rec_dev_id, rec_pk) in &target_devices {
@@ -1539,7 +1612,7 @@ async fn rotate_wkek_inner(
     Ok(output)
 }
 
-/// Executes `veil workspace rotate-all --workspace-id <WS_ID> [--force]`.
+/// Executes `veil workspace rotate-all --workspace-id <WS_ID> [--force] [--require-pq]`.
 ///
 /// Eagerly rotates every team-pool document DEK whose `wk_version < current_wk_version`
 /// (or ALL team-pool documents when `--force` is set) to a fresh 256-bit DEK + fresh opaque
@@ -1594,6 +1667,28 @@ async fn rotate_all_inner(
         device_id.as_str(),
         current_wk_version,
     )?;
+    if args.require_pq {
+        if !envelope_is_pq_hybrid(manifest_env)? {
+            keypair_handle.purge_now();
+            return Err(CliError::CapabilityDenied(format!(
+                "workspace `{core_ws_id}` active WKEK envelope uses classical `{}` which is rejected under `--require-pq`; run `veil workspace rotate-wkek --workspace-id {core_ws_id} --require-pq` first",
+                manifest_env.wrap_algorithm
+            )));
+        }
+        if let Err(err) = ensure_workspace_members_pq_only(
+            ctx,
+            session,
+            core_ws_id,
+            &device_id,
+            &manifest_retrieved.active_recipient_user_ids,
+            manifest_retrieved.all_active_envelopes_pq_hybrid,
+        )
+        .await
+        {
+            keypair_handle.purge_now();
+            return Err(err);
+        }
+    }
     let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
         unwrap_workspace_key_from_server(
             manifest_env,

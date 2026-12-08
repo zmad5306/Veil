@@ -224,6 +224,103 @@ pub const fn wrap_algorithm_for_recipient(
     }
 }
 
+/// Verifies a server-returned [`DeviceKeyDto`] belonging to `expected_user_id` against any
+/// matching AEAD-authenticated local [`EncryptedDeviceKeystore`] present on disk under `store`.
+///
+/// # Security Invariants (Stop Server-Driven Downgrade / Key Substitution)
+/// - If `dto.user_id != expected_user_id`, fails closed with [`CliError::CapabilityDenied`].
+/// - If `dto.device_id == active_device_id.as_str()`, the caller's active local keystore MUST
+///   exist and belong to `expected_user_id`.
+/// - If `dto.device_id` matches any other local device keystore on disk whose `user_id` equals
+///   `expected_user_id`, that local keystore is also pinned and verified fail-closed.
+/// - Whenever a matching local keystore exists, exact equality of `user_id`, `device_id`,
+///   `algorithm`, `public_key_b64` (trimmed), `public_key_mlkem768_b64` (trimmed), and parsed
+///   [`RecipientDevicePublicKey`] is enforced. Any server-driven downgrade (e.g., stripping
+///   `public_key_mlkem768_b64` or advertising `"x25519"` for a local PQ v2 keystore) or key
+///   substitution fails closed with [`CliError::CapabilityDenied`].
+pub fn verify_server_device_against_local_keystore(
+    store: &SessionStore,
+    expected_user_id: &str,
+    active_device_id: &DeviceId,
+    dto: &DeviceKeyDto,
+) -> Result<RecipientDevicePublicKey, CliError> {
+    if dto.user_id != expected_user_id {
+        return Err(CliError::CapabilityDenied(format!(
+            "server returned device `{}` belonging to unexpected user `{}` (expected `{expected_user_id}`)",
+            dto.device_id, dto.user_id
+        )));
+    }
+    let server_pk = RecipientDevicePublicKey::from_device_key_dto(dto)?;
+
+    let local_keystore = if dto.device_id == active_device_id.as_str() {
+        let path = store.device_keystore_path(active_device_id);
+        let ks = EncryptedDeviceKeystore::load(&path).map_err(|err| {
+            CliError::CapabilityDenied(format!(
+                "failed to load local AEAD-authenticated keystore for active device `{active_device_id}` while verifying server key directory: {err}"
+            ))
+        })?;
+        if ks.user_id != expected_user_id {
+            return Err(CliError::CapabilityDenied(format!(
+                "local keystore for active device `{active_device_id}` belongs to user `{}`, not `{expected_user_id}`",
+                ks.user_id
+            )));
+        }
+        Some(ks)
+    } else if let Ok(other_dev_id) = DeviceId::new(&dto.device_id) {
+        let path = store.device_keystore_path(&other_dev_id);
+        if path.exists() {
+            let ks = EncryptedDeviceKeystore::load(&path).map_err(|err| {
+                CliError::CapabilityDenied(format!(
+                    "failed to load local keystore for device `{other_dev_id}` while verifying server key directory: {err}"
+                ))
+            })?;
+            (ks.user_id == expected_user_id).then_some(ks)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(ks) = local_keystore {
+        if ks.device_id != dto.device_id || ks.user_id != dto.user_id {
+            return Err(CliError::CapabilityDenied(format!(
+                "server device key directory identity mismatch for local device `{}`",
+                ks.device_id
+            )));
+        }
+        if ks.algorithm != dto.algorithm {
+            return Err(CliError::CapabilityDenied(format!(
+                "server attempted algorithm downgrade/mismatch for locally pinned device `{}`: local keystore expects `{}`, server advertised `{}`",
+                ks.device_id, ks.algorithm, dto.algorithm
+            )));
+        }
+        if ks.public_key_b64.trim() != dto.public_key_b64.trim() {
+            return Err(CliError::CapabilityDenied(format!(
+                "server X25519 public key mismatch for locally pinned device `{}` (possible key substitution)",
+                ks.device_id
+            )));
+        }
+        if ks.public_key_mlkem768_b64.as_deref().map(str::trim)
+            != dto.public_key_mlkem768_b64.as_deref().map(str::trim)
+        {
+            return Err(CliError::CapabilityDenied(format!(
+                "server ML-KEM-768 public key mismatch for locally pinned device `{}` (possible PQ downgrade or key substitution)",
+                ks.device_id
+            )));
+        }
+        let local_pk = RecipientDevicePublicKey::from_keystore(&ks)?;
+        if local_pk != server_pk {
+            return Err(CliError::CapabilityDenied(format!(
+                "server decoded public key mismatch for locally pinned device `{}`",
+                ks.device_id
+            )));
+        }
+    }
+
+    Ok(server_pk)
+}
+
 /// Decodes a Base64-encoded 32-byte X25519 public key returned by the Orchestration Server.
 pub fn decode_x25519_public_key_b64(encoded: &str) -> Result<X25519PublicKey, CliError> {
     let raw = BASE64_STANDARD.decode(encoded.trim()).map_err(|_| {
@@ -340,11 +437,12 @@ pub fn unwrap_file_dek_from_server(
                 dto.wrap_algorithm
             ))
         })?;
-        envelope.unwrap_hybrid(
+        envelope.unwrap_hybrid_expected(
             hybrid_kp,
             expected_workspace_id,
             expected_resource_id,
             expected_device_id,
+            expected_key_version,
             policy,
         )?
     } else {
@@ -448,7 +546,13 @@ pub fn unwrap_workspace_key_from_server(
                 dto.wrap_algorithm
             ))
         })?;
-        envelope.unwrap_hybrid(hybrid_kp, expected_workspace_id, expected_device_id, policy)?
+        envelope.unwrap_hybrid_expected(
+            hybrid_kp,
+            expected_workspace_id,
+            expected_device_id,
+            expected_key_version,
+            policy,
+        )?
     } else {
         envelope.unwrap(
             client_keypair.x25519_secret_key(),

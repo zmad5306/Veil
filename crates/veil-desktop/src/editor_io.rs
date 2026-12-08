@@ -2871,7 +2871,12 @@ where
     let mut own_added = 0usize;
     for dev in &own_devices.devices {
         if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
+            let pk = veil_cli::verify_server_device_against_local_keystore(
+                state.session_store(),
+                &caller_user_id,
+                caller_device_id,
+                dev,
+            )?;
             recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
             own_added += 1;
         }

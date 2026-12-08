@@ -890,3 +890,352 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
         Err(CliError::Crypto(CryptoError::AuthenticationFailed))
     ));
 }
+
+#[tokio::test]
+async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_explicit_unlock() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, header};
+    use axum::middleware::{self, Next};
+    use axum::response::Response;
+    use veil_core::UserId;
+
+    const ATTACK_NONE: u8 = 0;
+    const ATTACK_DOWNGRADE_LIST_DEVICES: u8 = 1;
+    const ATTACK_SUBSTITUTE_X25519_LIST_DEVICES: u8 = 2;
+    const ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES: u8 = 3;
+
+    let attack_mode = Arc::new(AtomicU8::new(ATTACK_NONE));
+    let attacker_registry = PurgeRegistry::new();
+    let attacker_ks = EncryptedDeviceKeystore::generate_and_seal(
+        &UserId::new("usr_attacker_desk").unwrap(),
+        &DeviceId::new("dev_attacker_desk").unwrap(),
+        &SecretText::new("AttackerPass!2026"),
+        KdfParams::new(1024, 1, 1).unwrap(),
+        &attacker_registry,
+    )
+    .unwrap();
+    let attacker_x25519_b64 = attacker_ks.public_key_b64;
+    let attacker_mlkem_b64 = attacker_ks.public_key_mlkem768_b64.unwrap();
+
+    let initial_time = Utc::now();
+    let clock = Arc::new(TestClock::new(initial_time));
+    let identity_store = Arc::new(InMemoryIdentityStore::new());
+    let policy_store = Arc::new(InMemoryPolicyStore::new());
+    let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+
+    let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x8e; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+    config.access_token_ttl_secs = 3600;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 120;
+    config.totp_max_attempts = 10;
+    config.totp_rate_limit_window_secs = 180;
+
+    let state = AppState::with_stores(
+        Arc::new(config),
+        identity_store,
+        policy_store,
+        Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
+        audit_store,
+        Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+    )
+    .unwrap();
+
+    let mode_for_mw = Arc::clone(&attack_mode);
+    let x25519_for_mw = attacker_x25519_b64.clone();
+    let mlkem_for_mw = attacker_mlkem_b64.clone();
+    let router = build_router(state).layer(middleware::from_fn(
+        move |req: Request<Body>, next: Next| {
+            let mode = Arc::clone(&mode_for_mw);
+            let sub_x25519 = x25519_for_mw.clone();
+            let sub_mlkem = mlkem_for_mw.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_owned();
+                let resp = next.run(req).await;
+                let active_mode = mode.load(Ordering::SeqCst);
+                if active_mode == ATTACK_NONE
+                    || !resp.status().is_success()
+                    || method != Method::GET
+                    || path != "/v1/devices"
+                {
+                    return resp;
+                }
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(devices) = body["devices"].as_array_mut() {
+                    for dev in devices {
+                        if dev["device_id"] == "dev_desk_multi_v2" {
+                            match active_mode {
+                                ATTACK_DOWNGRADE_LIST_DEVICES => {
+                                    dev["algorithm"] = json!("x25519");
+                                    dev["public_key_mlkem768_b64"] = Value::Null;
+                                }
+                                ATTACK_SUBSTITUTE_X25519_LIST_DEVICES => {
+                                    dev["public_key_b64"] = json!(sub_x25519);
+                                }
+                                ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES => {
+                                    dev["public_key_mlkem768_b64"] = json!(sub_mlkem);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let encoded = serde_json::to_vec(&body).unwrap();
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(encoded))
+                    .unwrap()
+            }
+        },
+    ));
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let h = PqDesktopHarness {
+        server_url: format!("http://{addr}"),
+        clock,
+        key_vault,
+        http: Client::new(),
+        sync_root: tempfile::tempdir().unwrap(),
+        work_dir: tempfile::tempdir().unwrap(),
+        _server_handle: server_handle,
+    };
+
+    let mut admin = h.bootstrap_admin().await;
+
+    // Provision a user with a v2 PQ device AND enroll a second v1 classical device in the same
+    // config_dir so multiple keystores coexist locally.
+    let user = h
+        .provision_user(
+            "desk_multi",
+            "desk_multi@veil.test",
+            "DeskMultiPw!2026",
+            "dev_desk_multi_v2",
+            "DeskMultiKs!2026",
+            false,
+        )
+        .await;
+
+    h.advance_totp_window();
+    let mut enroll_v1_in = ScriptedSecretInput::from_stdin_lines([
+        user.passphrase.clone(),
+        h.generate_totp_code(&user.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &user.config_dir,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_desk_multi_v1",
+                "--classical-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enroll_v1_in,
+        )
+        .await;
+
+    // Create and mount a workspace with the v2 PQ device.
+    h.advance_totp_window();
+    let mut create_ws_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user.totp_secret)]);
+    let ws_id = h
+        .run_cli(
+            &user.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Desktop Pinning Vault",
+                "--device-id",
+                "dev_desk_multi_v2",
+                "--totp-stdin",
+            ],
+            &mut create_ws_in,
+        )
+        .await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.assign_role(&mut admin, &ws_id, &user.user_id, "owner")
+        .await;
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&user.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &user.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--device-id",
+                "dev_desk_multi_v2",
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await;
+
+    // Clear CLI session.json so DesktopAppState sees 2 local keystores with no active_device_id hint.
+    let cli_store = SessionStore::new(user.config_dir.clone());
+    cli_store.clear().unwrap();
+
+    // --- Item #8: Multi-keystore desktop login starts with active_device_id=None, then updates
+    //     immediately upon explicit `device_id` unlock so Quantum Protection reflects the v2 device ---
+    let desktop_state = h.desktop_state(&user.config_dir);
+    let sid = h.login_desktop(&desktop_state, &user).await;
+    let initial_snap = desktop_state.session_state();
+    assert_eq!(initial_snap.active_device_id, None);
+    assert_eq!(initial_snap.crypto_posture, None);
+
+    h.refresh_step_up(&desktop_state, &user).await;
+    let _ = desktop_state
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: ws_id.clone(),
+            device_id: Some("dev_desk_multi_v2".to_owned()),
+            passphrase: SecretText::new(user.passphrase.clone()),
+        })
+        .await
+        .unwrap();
+
+    let after_unlock = desktop_state.session_state();
+    assert_eq!(
+        after_unlock.active_device_id.as_deref(),
+        Some("dev_desk_multi_v2")
+    );
+    assert_eq!(
+        after_unlock.crypto_posture.as_deref(),
+        Some(CRYPTO_POSTURE_PQ_HYBRID_X25519_MLKEM768)
+    );
+    assert_eq!(
+        after_unlock.device_key_algorithm.as_deref(),
+        Some("x25519-mlkem768")
+    );
+
+    // --- Item #1: Malicious server downgrading or substituting caller's v2 PQ device fails closed
+    //     on desktop wrapping paths (`wiki_create_page_inner` & `EditorIoService::save_document`) ---
+    // First create a legitimate restricted document while server is honest so we can test save rotation.
+    let legit_page = wiki_create_page_inner(
+        &desktop_state,
+        CreateWikiPageRequest {
+            workspace_id: ws_id.clone(),
+            virtual_path: "/Pinned/Legit.md".to_owned(),
+            initial_content: SecretText::new("# Legit\nInitial restricted page.\n".to_owned()),
+            passphrase: SecretText::new(user.passphrase.clone()),
+            device_id: Some("dev_desk_multi_v2".to_owned()),
+            expected_session_id: Some(sid),
+            cipher_suite: None,
+            restricted: true,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let editor = Arc::new(EditorRuntimeManager::new_default().unwrap());
+    let _ed_hook = editor.attach_to_desktop_state(&desktop_state);
+    let io = Arc::new(EditorIoService::new());
+    let _io_hook = io.attach_to_desktop_state(&desktop_state);
+    let opened = io
+        .open_editable_document(
+            &desktop_state,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: ws_id.clone(),
+                resource_id: legit_page.resource_id.clone(),
+                device_id: Some("dev_desk_multi_v2".to_owned()),
+                passphrase: SecretText::new(user.passphrase.clone()),
+                expected_session_id: Some(sid),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = editor
+        .apply_edit(
+            &desktop_state,
+            EditorApplyEditRequest {
+                document_session_id: opened.document.document_session_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "# Legit\nEdited content awaiting rotation.\n".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+    for mode in [
+        ATTACK_DOWNGRADE_LIST_DEVICES,
+        ATTACK_SUBSTITUTE_X25519_LIST_DEVICES,
+        ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES,
+    ] {
+        attack_mode.store(mode, Ordering::SeqCst);
+
+        // Wiki restricted create (`collect_target_device_pubkeys_with_guard`) must fail closed.
+        let wiki_err = wiki_create_page_inner(
+            &desktop_state,
+            CreateWikiPageRequest {
+                workspace_id: ws_id.clone(),
+                virtual_path: format!("/Pinned/Blocked_{mode}.md"),
+                initial_content: SecretText::new("# Blocked\nShould never wrap.\n".to_owned()),
+                passphrase: SecretText::new(user.passphrase.clone()),
+                device_id: Some("dev_desk_multi_v2".to_owned()),
+                expected_session_id: Some(sid),
+                cipher_suite: None,
+                restricted: true,
+                additional_recipient_users: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        let wiki_msg = wiki_err.to_string();
+        assert!(
+            wiki_msg.contains("mismatch") || wiki_msg.contains("downgrade"),
+            "mode {mode}: expected local keystore pinning rejection on wiki create, got `{wiki_msg}`"
+        );
+
+        // Editor save with `rotate_key: true` (`collect_target_device_pubkeys_with_guard`) must fail closed.
+        let save_err = io
+            .save_document(
+                &desktop_state,
+                &editor,
+                EditorSaveDocumentRequest {
+                    document_session_id: opened.document.document_session_id,
+                    passphrase: SecretText::new(user.passphrase.clone()),
+                    device_id: Some("dev_desk_multi_v2".to_owned()),
+                    expected_session_id: Some(sid),
+                    rotate_key: true,
+                    cipher_suite: None,
+                    additional_recipient_users: Vec::new(),
+                    close_after_save: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        let save_msg = save_err.to_string();
+        assert!(
+            save_msg.contains("mismatch") || save_msg.contains("downgrade"),
+            "mode {mode}: expected local keystore pinning rejection on editor save rotation, got `{save_msg}`"
+        );
+    }
+}

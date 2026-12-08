@@ -564,6 +564,12 @@ pub struct KeyEnvelopeAccessResponseDto {
     /// (populated by `veil-server` only when the caller holds `Editable` + `KeyRotate` capability).
     #[serde(default)]
     pub active_recipient_user_ids: Vec<String>,
+    /// Non-secret aggregate flag emitted by `veil-server` on workspace manifest retrievals
+    /// indicating whether EVERY active WKEK envelope at `current_key_version` uses Post-Quantum
+    /// Hybrid `x25519-mlkem768-*` wrapping (`Some(true)`) or at least one active classical
+    /// envelope remains (`Some(false)`).
+    #[serde(default)]
+    pub all_active_envelopes_pq_hybrid: Option<bool>,
 }
 
 /// Response returned by `POST /v1/keys/rotate`.

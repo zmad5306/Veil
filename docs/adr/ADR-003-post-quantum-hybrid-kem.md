@@ -55,15 +55,16 @@ Veil's zero-knowledge architecture protects confidentiality across three distinc
                                 │ Sender wraps WKEK / restricted DEK
                                 ▼
 ┌───────────────────────────────────────────────────────────────────────────┐
-│ IND-CCA2 Hybrid KEM Combiner (veil-crypto — #![forbid(unsafe_code)])      │
+│ IND-CCA2 Hybrid KEM Combiner (veil-crypto — workspace unsafe_code="deny") │
 │  1. Ephemeral-static X25519 ECDH (contributory check)  -> ss_x25519 (32B) │
 │  2. ML-KEM-768 Encaps(pk_mlkem) -> (ct_mlkem 1,088B, ss_mlkem 32B)        │
 │  3. Swap-pinned SecretBuffer: ikm = ss_mlkem (32B) || ss_x25519 (32B)     │
 │  4. HKDF-SHA256(salt, ikm, info) -> 32B AEAD KEK                          │
-│     info binds: domain || [alg_id] || SHA256(ct_mlkem) || SHA256(pk_mlkem)│
+│     info binds: domain || env_ver (u16 BE) || [alg_id] || [scope_id]      │
+│                 || SHA256(ct_mlkem) || SHA256(pk_mlkem)                   │
 │                 || eph_x25519_pk || rec_x25519_pk                         │
 │  5. AEAD(KEK, fresh 96-bit nonce, canonical length-prefixed AAD, WKEK/DEK)│
-│  6. Immediate zeroization of ss_mlkem, ss_x25519, ikm, KEK, and dk        │
+│  6. Immediate zeroization of ss_mlkem, ss_x25519, ikm, KEK, dk + stack    │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -88,7 +89,7 @@ Veil's zero-knowledge architecture protects confidentiality across three distinc
   - Pure Rust, `#![deny(unsafe_code)]`, `#![no_std]`, **zero heap allocations**, MSRV `1.85` (exact match with Veil workspace), MIT OR Apache-2.0 dual-licensed.
   - Constant-time arithmetic (`subtle`), zeroize-enabled (`zeroize`, `sha3/zeroize`), compatible with Veil's `rand = "0.8"` / `rand_core 0.6`, tested against NIST ACVP, Wycheproof, and CCTV test vectors.
   - Enforces FIPS 203 §7.2 encapsulation-key validation (`EncapsKey::try_from_bytes`) rejecting any non-canonical 12-bit polynomial coefficient `>= q = 3329`.
-- `crates/veil-crypto` keeps all `unsafe` strictly confined to `crates/veil-crypto/src/memory.rs` (zero additions to `scripts/audit-unsafe.sh` `AUDITED_FILES`), and `veil-storage` continues to have **zero** dependency on `veil-crypto`.
+- `crates/veil-crypto` inherits the workspace `unsafe_code = "deny"` lint and keeps all `unsafe` strictly confined to `crates/veil-crypto/src/memory.rs` (zero additions to `scripts/audit-unsafe.sh` `AUDITED_FILES`), while `veil-core`, `veil-server`, `veil-cli`, `veil-desktop`, and `veil-storage` enforce `#![forbid(unsafe_code)]` and `veil-storage` continues to have **zero** dependency on `veil-crypto`.
 
 ### 3.2 Exact IND-CCA2 Hybrid KEM Combiner Specification
 To achieve IND-CCA2 security and prevent key-substitution, ciphertext-malleability, and cross-suite downgrade attacks, `wrap_key_hybrid_with_options` and `unwrap_key_hybrid_with_policy` execute the following exact steps:
@@ -105,9 +106,9 @@ To achieve IND-CCA2 security and prevent key-substitution, ciphertext-malleabili
    - Immediately zeroize and drop both 32-byte component shared secrets.
 3. **Domain-Separated Context-Bound HKDF-SHA256 Key Derivation:**
    - `salt = b"veil-v1-hybrid-x25519-mlkem768-kem-salt"`
-   - `info = b"veil-v1-hybrid-x25519-mlkem768-kem-wrap" || [algorithm.id()] || SHA256(ct_mlkem) || SHA256(pk_mlkem) || eph_x25519_pk || rec_x25519_pk`
-   - Expand a 32-byte AEAD wrapping KEK directly into a swap-pinned `SecretBuffer`, then immediately drop and zeroize `ikm`.
-   - Note: Binding `SHA256(ct_mlkem)`, `SHA256(pk_mlkem)`, `eph_x25519_pk`, `rec_x25519_pk`, and `[algorithm.id()]` directly into HKDF `info` (in addition to AEAD AAD) ensures that any 1-bit modification to either ciphertext or public key produces both ML-KEM implicit rejection (pseudorandom `ss_mlkem'`) and a completely distinct derived KEK.
+   - `info = b"veil-v1-hybrid-x25519-mlkem768-kem-wrap" || envelope_version (u16 BE) || [algorithm.id()] || [scope.id()] || SHA256(ct_mlkem) || SHA256(pk_mlkem) || eph_x25519_pk || rec_x25519_pk`
+   - Expand a 32-byte AEAD wrapping KEK directly into a swap-pinned `SecretBuffer`, zeroize the temporary HKDF PRK, scrub the transient stack frame, and immediately drop and zeroize `ikm`.
+   - **Combiner & SHA-256 Pre-Hash Collision Bound Note:** Including `envelope_version` and `scope.id()` aligns HKDF `info` domain separation with the classical `derive_kem_wrapping_key` layout. Pre-hashing the fixed-length 1,088-byte `ct_mlkem` and 1,184-byte `pk_mlkem` with SHA-256 keeps `info` compact (172 bytes) with a 128-bit classical collision bound (~85-bit quantum BHT bound, well above practical attack feasibility and reinforced because ML-KEM-768 itself provides IND-CCA2 implicit rejection on any 1-bit ciphertext modification and AEAD AAD also binds the full envelope header and caller context).
 4. **Authenticated Key Wrapping with Canonical Length-Prefixed AAD:**
    - Generate a fresh 96-bit CSPRNG nonce (`OsRng`).
    - Construct canonical AAD binding:
@@ -125,7 +126,7 @@ To achieve IND-CCA2 security and prevent key-substitution, ciphertext-malleabili
 - Storing **only the 64-byte `(d || z)` seed** in `MlKem768SecretSeed` (swap-pinned `SecretBuffer`, `Zeroize`, `ZeroizeOnDrop`, `Purgeable`, `ConstantTimeEq`, redacted `Debug`, NEVER `Serialize`):
   1. Keeps device private key material ultra-compact (32B X25519 scalar + 64B ML-KEM seed = 96 bytes total in `version: 2` `.keystore.json` — a single OS memory page).
   2. Guarantees by construction that `dk` is always mathematically consistent with `ek` and `z` (eliminating malformed or tampered 2,400-byte `dk` injection attacks).
-  3. Expands `DecapsKey` strictly on demand on the stack inside a private decapsulation helper (`KG::keygen_from_seed(d, z)`), invokes `dk.try_decaps(&ct)`, copies the 32B shared secret into a swap-pinned `SecretBuffer`, and immediately zeroizes `d`, `z`, `DecapsKey`, and the temporary shared-secret array before returning.
+  3. Expands `DecapsKey` strictly on demand on the stack inside a private decapsulation helper (`KG::keygen_from_seed(d, z)`), invokes `dk.try_decaps(&ct)`, copies the 32B shared secret into a swap-pinned `SecretBuffer`, and immediately zeroizes `d`, `z`, `DecapsKey`, the temporary shared-secret array, and the transient stack frame (`#[inline(never)] scrub_stack_frame()`) before returning.
   4. Supports deterministic derivation from a client master key (`HybridClientKeyPair::derive_from_master_key`) as well as fresh OS CSPRNG generation (`HybridClientKeyPair::generate`).
 
 ### 3.4 Unified `WrappedKeyEnvelope` & Wire/Database Backward Compatibility
@@ -145,22 +146,22 @@ To achieve IND-CCA2 security and prevent key-substitution, ciphertext-malleabili
    - Both `InMemoryKeyVaultStore` and `PostgresKeyVaultStore` validate recipient device algorithm against envelope `wrap_algorithm` on every envelope write (`create`, `share`, `rotate`):
      - Hybrid wrap targeting a classical `x25519` device -> **ALWAYS REJECTED** (`400 WRAP_ALGORITHM_DEVICE_MISMATCH`).
      - Classical wrap targeting a hybrid `x25519-mlkem768` device -> **ALWAYS REJECTED** (`400 WRAP_ALGORITHM_DEVICE_MISMATCH`).
-   - A newly enrolled hybrid device can never be silently downgraded to classical key wrapping even during mixed-fleet rolling migration.
+   - Clients additionally pin and verify their own local devices returned by `GET /v1/devices` (and `POST /v1/devices/enroll`) against the local AEAD-authenticated `EncryptedDeviceKeystore` so a compromised server cannot silently downgrade or substitute a local device's public key.
 2. **Fail-Closed Organization PQ Policy (`VEIL_REQUIRE_PQ_HYBRID_KEM`):**
    - Defaults to `false` to support zero-downtime rolling upgrades of existing classical fleets.
    - When `VEIL_REQUIRE_PQ_HYBRID_KEM=true`:
      - Classical `x25519` device enrollments are rejected with HTTP `400`, error code `"PQ_HYBRID_KEM_REQUIRED"`.
      - Classical `x25519-*` envelope writes (`create`, `share`, `rotate`) are rejected with HTTP `400`, error code `"PQ_HYBRID_KEM_REQUIRED"`.
-     - Symmetric `workspace_wrapped_dek` (`WKEK -> DEK`) operations continue uninterrupted because symmetric AEAD is already quantum-safe.
+     - Team-pool `workspace_wrapped_dek` (`WKEK -> DEK`) creates and rotations verify atomically that `res_workspace_manifest` at `wk_version` has zero active classical `x25519-*` envelopes (failing closed with `400 PQ_HYBRID_KEM_REQUIRED` until the workspace WKEK is rotated to hybrid-only envelopes).
 3. **Zero Secret Leakage in Logs, Audit Trails & Debug Output:**
    - `MlKem768SecretSeed` and `HybridClientKeyPair` implement redacted `Debug` and NEVER implement `Serialize`.
    - `WrappedEnvelopeInput` and `WrappedKeyEnvelopeResponse` redact `kem_ciphertext_b64` in `Debug`.
    - Server audit events record only `public_key_mlkem768_sha256` (never raw public-key or ciphertext bytes).
    - Server validates every submitted `public_key_mlkem768_b64` via `MlKem768PublicKey::try_from_slice` (FIPS 203 §7.2 encapsulation-key check) prior to storage.
 4. **Memory Scrubbing & Valgrind Scenario 7:**
-   - `crates/veil-crypto/examples/memory_scrub_harness.rs` Scenario 7 (`scenario_hybrid_pq_kem_scrubbing`) and `crates/veil-crypto/tests/memory_scrub_verification.rs` prove via XOR-masked sentinels, Linux `/proc/self/mem` full-process scanning, `mlock`/`MADV_DONTDUMP`, `PurgeRegistry`, and Valgrind `memcheck` that:
-     - 64-byte ML-KEM-768 `(d || z)` seed, 32-byte X25519 secret key, expanded `DecapsKey`, `ss_mlkem`, `ss_x25519`, combined `ikm`, wrapping KEK, WKEK, and DEK leave **0 residual bytes** after purge and drop (both on success paths and on 1-bit `kem_ciphertext` tamper failure paths).
-     - Valgrind reports `0 errors from 0 contexts`, `0` lost bytes, and `0` `veil_crypto` frames.
+   - `crates/veil-crypto/examples/memory_scrub_harness.rs` Scenario 7 (`scenario_hybrid_pq_kem_scrubbing`) and `crates/veil-crypto/tests/memory_scrub_verification.rs` combine two complementary verification layers:
+     - **Linux `/proc/self/mem` writable heap/anonymous/data scan:** Scans all readable-writable private process mappings (`[heap]`, anonymous `mmap` arenas, `LockedBuffer` pages, and writable data/bss segments — explicitly excluding the active execution `[stack]` mapping where the scanner itself executes) using XOR-masked 32-byte sentinels for `d`, `z`, deterministic `DecapsKey` slices, `x25519_sk`, `wkek`, and `dek`. Proves positive-control detection while secrets are live and **0 residual bytes** across heap/anonymous/data memory after purge and drop (both on success paths and on 1-bit `kem_ciphertext` tamper failure paths), and proves transient `DecapsKey` slices never spill to heap/anonymous memory even while the keypair is live.
+     - **Stack-frame scrubbing + Valgrind `memcheck`:** An `#[inline(never)]` stack-frame scrub overwrites transient stack intermediates immediately after `ml_kem_768::KG::keygen_from_seed`, `try_encaps_with_rng`, `try_decaps`, and `derive_subkey`, while Valgrind `memcheck` independently verifies `0 errors from 0 contexts`, `0` lost bytes (no leaked secret allocations), and `0` uninitialized reads across all `veil_crypto` and `fips203` frames.
 
 ---
 
@@ -176,7 +177,7 @@ To achieve IND-CCA2 security and prevent key-substitution, ciphertext-malleabili
 
 ## 6. Consequences & Trade-Offs
 
-- **Positive:** Eliminates HNDL exposure on Veil's key vault while preserving classical X25519 security floor, zero blob re-encryption on workspace upgrade, `#![forbid(unsafe_code)]` outside `memory.rs`, zero heap allocations in `fips203`, and 100% rolling backward compatibility.
+- **Positive:** Eliminates HNDL exposure on Veil's key vault while preserving classical X25519 security floor, zero blob re-encryption on workspace upgrade, workspace `unsafe_code = "deny"` with all `unsafe` confined to `memory.rs` (`#![forbid(unsafe_code)]` on all other workspace crates), zero heap allocations in `fips203`, and 100% rolling backward compatibility.
 - **Trade-Offs:**
   - Hybrid device public keys grow from 32B to `32B + 1,184B = 1,216B`, and hybrid wrapped envelopes grow by `1,088B` (`kem_ciphertext`). Because envelopes are stored once per device per `WKEK` (or restricted `DEK`), database storage overhead is negligible (~1.1 KiB per device envelope).
   - On-demand `DecapsKey` expansion from the 64B `(d || z)` seed adds ~20–40 microseconds per decapsulation, an imperceptible cost on document/workspace open in exchange for compact 64B pinned secret storage and minimal attack surface.

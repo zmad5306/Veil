@@ -184,6 +184,16 @@ pub fn derive_master_key(
     Ok(master_key)
 }
 
+/// Overwrites a 4 KiB stack frame with zeroes to scrub transient cryptographic intermediates
+/// (such as expanded FIPS 203 ML-KEM-768 decapsulation keys and HKDF/HMAC state) from the
+/// active call stack immediately after sensitive operations return.
+#[inline(never)]
+fn scrub_stack_frame() {
+    let mut scratch = [0u8; 4096];
+    scratch.zeroize();
+    std::hint::black_box(&scratch);
+}
+
 /// Derives a domain-separated subkey of `output_len` bytes from `input_key_material`
 /// using HKDF-SHA256 directly into a swap-pinned [`SecretBuffer`].
 pub fn derive_subkey(
@@ -205,9 +215,15 @@ pub fn derive_subkey(
         )));
     }
 
-    let hkdf = Hkdf::<Sha256>::new(salt, ikm_slice);
     let mut derived = SecretBuffer::zeroed(output_len, policy)?;
-    hkdf.expand(info, derived.as_mut_slice()).map_err(|_| {
+    let expand_res = {
+        let (mut prk, hkdf) = Hkdf::<Sha256>::extract(salt, ikm_slice);
+        let res = hkdf.expand(info, derived.as_mut_slice());
+        prk.as_mut_slice().zeroize();
+        res
+    };
+    scrub_stack_frame();
+    expand_res.map_err(|_| {
         CryptoError::KeyDerivationFailed("HKDF-SHA256 expand rejected output length".to_owned())
     })?;
     Ok(derived)
@@ -475,6 +491,12 @@ impl Zeroize for ClientKeyPair {
     }
 }
 
+impl Drop for ClientKeyPair {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl ZeroizeOnDrop for ClientKeyPair {}
 
 impl Purgeable for ClientKeyPair {
@@ -543,15 +565,19 @@ impl MlKem768PublicKey {
                 "invalid ML-KEM-768 encapsulation key (FIPS 203 §7.2 check failed): {err}"
             ))
         })?;
-        let (ssk, ct) = ek.try_encaps_with_rng(&mut OsRng).map_err(|err| {
-            CryptoError::KeyDerivationFailed(format!("ML-KEM-768 encapsulation failed: {err}"))
-        })?;
-        let ssk_bytes = Zeroizing::new(ssk.into_bytes());
-        let shared_secret = SecretBuffer::with_policy(ssk_bytes.as_slice(), policy)?;
-        Ok((
-            MlKem768Ciphertext::from_bytes(ct.into_bytes()),
-            shared_secret,
-        ))
+        let res = {
+            let (ssk, ct) = ek.try_encaps_with_rng(&mut OsRng).map_err(|err| {
+                CryptoError::KeyDerivationFailed(format!("ML-KEM-768 encapsulation failed: {err}"))
+            })?;
+            let ssk_bytes = Zeroizing::new(ssk.into_bytes());
+            let shared_secret = SecretBuffer::with_policy(ssk_bytes.as_slice(), policy)?;
+            Ok((
+                MlKem768Ciphertext::from_bytes(ct.into_bytes()),
+                shared_secret,
+            ))
+        };
+        scrub_stack_frame();
+        res
     }
 }
 
@@ -738,47 +764,57 @@ impl MlKem768SecretSeed {
     }
 
     /// Expands the 64-byte `(d || z)` seed on demand and returns the corresponding
-    /// [`MlKem768PublicKey`], immediately zeroizing the expanded decapsulation key.
+    /// [`MlKem768PublicKey`], immediately zeroizing the expanded decapsulation key and
+    /// scrubbing the transient stack frame.
     pub fn public_key(&self) -> Result<MlKem768PublicKey, CryptoError> {
         let seed_arr = self.seed.try_as_array::<ML_KEM_768_SEED_LEN>()?;
-        let mut d = Zeroizing::new([0u8; 32]);
-        let mut z = Zeroizing::new([0u8; 32]);
-        d.copy_from_slice(&seed_arr[..32]);
-        z.copy_from_slice(&seed_arr[32..]);
+        let ek_bytes = {
+            let mut d = Zeroizing::new([0u8; 32]);
+            let mut z = Zeroizing::new([0u8; 32]);
+            d.copy_from_slice(&seed_arr[..32]);
+            z.copy_from_slice(&seed_arr[32..]);
 
-        let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
-        drop(dk);
-        Ok(MlKem768PublicKey(ek.into_bytes()))
+            let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
+            drop(dk);
+            ek.into_bytes()
+        };
+        scrub_stack_frame();
+        Ok(MlKem768PublicKey(ek_bytes))
     }
 
     /// Expands the 2,400-byte ML-KEM-768 decapsulation key strictly on demand, decapsulates
     /// `ciphertext`, copies the 32-byte shared secret directly into a swap-pinned
-    /// [`SecretBuffer`], and immediately zeroizes `d`, `z`, `DecapsKey`, and the temporary
-    /// shared-secret array.
+    /// [`SecretBuffer`], and immediately zeroizes `d`, `z`, `DecapsKey`, the temporary
+    /// shared-secret array, and the transient stack frame.
     fn decapsulate(
         &self,
         ciphertext: &MlKem768Ciphertext,
         policy: MemoryLockPolicy,
     ) -> Result<SecretBuffer, CryptoError> {
         let seed_arr = self.seed.try_as_array::<ML_KEM_768_SEED_LEN>()?;
-        let mut d = Zeroizing::new([0u8; 32]);
-        let mut z = Zeroizing::new([0u8; 32]);
-        d.copy_from_slice(&seed_arr[..32]);
-        z.copy_from_slice(&seed_arr[32..]);
-
-        let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
-        drop(ek);
-
         let ct = ml_kem_768::CipherText::try_from_bytes(*ciphertext.as_bytes()).map_err(|err| {
             CryptoError::EnvelopeValidationFailed(format!("invalid ML-KEM-768 ciphertext: {err}"))
         })?;
-        let ssk = dk.try_decaps(&ct).map_err(|err| {
-            CryptoError::KeyDerivationFailed(format!("ML-KEM-768 decapsulation failed: {err}"))
-        })?;
-        drop(dk);
 
-        let ssk_bytes = Zeroizing::new(ssk.into_bytes());
-        SecretBuffer::with_policy(ssk_bytes.as_slice(), policy)
+        let res = (|| {
+            let mut d = Zeroizing::new([0u8; 32]);
+            let mut z = Zeroizing::new([0u8; 32]);
+            d.copy_from_slice(&seed_arr[..32]);
+            z.copy_from_slice(&seed_arr[32..]);
+
+            let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
+            drop(ek);
+
+            let ssk = dk.try_decaps(&ct).map_err(|err| {
+                CryptoError::KeyDerivationFailed(format!("ML-KEM-768 decapsulation failed: {err}"))
+            })?;
+            drop(dk);
+
+            let ssk_bytes = Zeroizing::new(ssk.into_bytes());
+            SecretBuffer::with_policy(ssk_bytes.as_slice(), policy)
+        })();
+        scrub_stack_frame();
+        res
     }
 
     /// Returns `true` if the backing seed page is pinned in physical RAM.
@@ -982,6 +1018,12 @@ impl Zeroize for HybridClientKeyPair {
         self.ml_kem_768.zeroize();
         self.public_key.x25519.0.zeroize();
         self.public_key.ml_kem_768.0.zeroize();
+    }
+}
+
+impl Drop for HybridClientKeyPair {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -1418,8 +1460,9 @@ pub fn wrap_key_hybrid(
 ///    (`(ct_mlkem, ss_mlkem)`).
 /// 2. Swap-pinned combined IKM: `ikm = ss_mlkem (32B) || ss_x25519 (32B)`.
 /// 3. HKDF-SHA256 (`salt = "veil-v1-hybrid-x25519-mlkem768-kem-salt"`,
-///    `info = "veil-v1-hybrid-x25519-mlkem768-kem-wrap" || [algorithm.id()] || SHA256(ct_mlkem) ||
-///    SHA256(pk_mlkem) || eph_x25519_pk || rec_x25519_pk`) -> 256-bit AEAD KEK.
+///    `info = "veil-v1-hybrid-x25519-mlkem768-kem-wrap" || envelope_version (u16 BE) ||
+///    [algorithm.id()] || [scope.id()] || SHA256(ct_mlkem) || SHA256(pk_mlkem) ||
+///    eph_x25519_pk || rec_x25519_pk`) -> 256-bit AEAD KEK.
 /// 4. AEAD seal with fresh 96-bit CSPRNG nonce and canonical length-prefixed AAD binding
 ///    `algorithm`, `scope`, `key_version`, `eph_x25519_pk`, `rec_x25519_pk`, `SHA256(ct_mlkem)`,
 ///    `SHA256(pk_mlkem)`, and caller context `aad`.
@@ -1479,7 +1522,9 @@ pub fn wrap_key_hybrid_with_options(
 
     let wrapping_key = derive_hybrid_kem_wrapping_key(
         &ikm,
+        KEY_ENVELOPE_VERSION,
         options.algorithm,
+        options.scope,
         &ct_mlkem_sha256,
         &pk_mlkem_sha256,
         &ephemeral_public,
@@ -1620,7 +1665,9 @@ pub fn unwrap_key_hybrid_with_policy(
 
     let wrapping_key = derive_hybrid_kem_wrapping_key(
         &ikm,
+        envelope.envelope_version,
         envelope.algorithm,
+        envelope.scope,
         &ct_mlkem_sha256,
         &pk_mlkem_sha256,
         &ephemeral_public,
@@ -1865,6 +1912,36 @@ impl WorkspaceKeyEnvelope {
             self.workspace_key_version,
         );
         unwrap_key_hybrid_with_policy(&self.wrapped_key, client_keypair, &aad, policy)
+    }
+
+    /// Fail-closed version-pinned hybrid unwrap verifying expected `workspace_id`,
+    /// `device_id`, and `workspace_key_version` before performing KEM decapsulation and
+    /// AEAD decryption.
+    pub fn unwrap_hybrid_expected(
+        &self,
+        client_keypair: &HybridClientKeyPair,
+        expected_workspace_id: &str,
+        expected_device_id: &str,
+        expected_workspace_key_version: u32,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        if expected_workspace_key_version == 0 {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "expected workspace_key_version must be >= 1".to_owned(),
+            ));
+        }
+        if self.workspace_key_version != expected_workspace_key_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "workspace_key_version mismatch: expected {expected_workspace_key_version}, envelope contained {}",
+                self.workspace_key_version
+            )));
+        }
+        self.unwrap_hybrid(
+            client_keypair,
+            expected_workspace_id,
+            expected_device_id,
+            policy,
+        )
     }
 }
 
@@ -2124,6 +2201,38 @@ impl FileKeyEnvelope {
             self.file_key_version,
         );
         unwrap_key_hybrid_with_policy(&self.wrapped_key, client_keypair, &aad, policy)
+    }
+
+    /// Fail-closed version-pinned hybrid unwrap verifying expected `workspace_id`,
+    /// `resource_id`, `device_id`, and `file_key_version` before performing KEM
+    /// decapsulation and AEAD decryption.
+    pub fn unwrap_hybrid_expected(
+        &self,
+        client_keypair: &HybridClientKeyPair,
+        expected_workspace_id: &str,
+        expected_resource_id: &str,
+        expected_device_id: &str,
+        expected_file_key_version: u32,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, CryptoError> {
+        if expected_file_key_version == 0 {
+            return Err(CryptoError::EnvelopeValidationFailed(
+                "expected file_key_version must be >= 1".to_owned(),
+            ));
+        }
+        if self.file_key_version != expected_file_key_version {
+            return Err(CryptoError::EnvelopeValidationFailed(format!(
+                "file_key_version mismatch: expected {expected_file_key_version}, envelope contained {}",
+                self.file_key_version
+            )));
+        }
+        self.unwrap_hybrid(
+            client_keypair,
+            expected_workspace_id,
+            expected_resource_id,
+            expected_device_id,
+            policy,
+        )
     }
 }
 
@@ -2882,18 +2991,23 @@ fn derive_kem_wrapping_key(
     derive_subkey(shared_secret, Some(KEM_HKDF_SALT), &info, KEY_LEN, policy)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_hybrid_kem_wrapping_key(
     combined_ikm: &SecretBuffer,
+    envelope_version: u16,
     algorithm: KeyWrapAlgorithm,
+    scope: EnvelopeScope,
     ct_mlkem_sha256: &[u8; 32],
     pk_mlkem_sha256: &[u8; 32],
     ephemeral_x25519_public: &X25519PublicKey,
     recipient_x25519_public: &X25519PublicKey,
     policy: MemoryLockPolicy,
 ) -> Result<SecretBuffer, CryptoError> {
-    let mut info = Vec::with_capacity(HYBRID_KEM_HKDF_LABEL.len() + 1 + 32 + 32 + 32 + 32);
+    let mut info = Vec::with_capacity(HYBRID_KEM_HKDF_LABEL.len() + 2 + 1 + 1 + 32 + 32 + 32 + 32);
     info.extend_from_slice(HYBRID_KEM_HKDF_LABEL);
+    info.extend_from_slice(&envelope_version.to_be_bytes());
     info.push(algorithm.id());
+    info.push(scope.id());
     info.extend_from_slice(ct_mlkem_sha256);
     info.extend_from_slice(pk_mlkem_sha256);
     info.extend_from_slice(ephemeral_x25519_public.as_bytes());
@@ -4622,5 +4736,109 @@ mod tests {
             unwrap_key_hybrid(&short_ct, &recipient, b"aad"),
             Err(CryptoError::EnvelopeValidationFailed(_))
         ));
+    }
+
+    #[test]
+    fn hybrid_unwrap_expected_enforces_version_pinning_fail_closed() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let recipient = HybridClientKeyPair::generate(policy).unwrap();
+        let wkek = generate_symmetric_key(policy).unwrap();
+        let dek = generate_symmetric_key(policy).unwrap();
+
+        let ws_env = WorkspaceKeyEnvelope::wrap_hybrid(
+            &wkek,
+            "ws_pin",
+            "dev_pin",
+            3,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            recipient.public_key(),
+        )
+        .unwrap();
+        let recovered_wk = ws_env
+            .unwrap_hybrid_expected(&recipient, "ws_pin", "dev_pin", 3, policy)
+            .unwrap();
+        assert_eq!(recovered_wk, wkek);
+        assert!(matches!(
+            ws_env.unwrap_hybrid_expected(&recipient, "ws_pin", "dev_pin", 2, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            ws_env.unwrap_hybrid_expected(&recipient, "ws_pin", "dev_pin", 0, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+
+        let file_env = FileKeyEnvelope::wrap_hybrid(
+            &dek,
+            "ws_pin",
+            "res_pin",
+            "dev_pin",
+            CipherSuite::ChaCha20Poly1305,
+            5,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305,
+            recipient.public_key(),
+        )
+        .unwrap();
+        let recovered_dek = file_env
+            .unwrap_hybrid_expected(&recipient, "ws_pin", "res_pin", "dev_pin", 5, policy)
+            .unwrap();
+        assert_eq!(recovered_dek, dek);
+        assert!(matches!(
+            file_env.unwrap_hybrid_expected(&recipient, "ws_pin", "res_pin", "dev_pin", 4, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+        assert!(matches!(
+            file_env.unwrap_hybrid_expected(&recipient, "ws_pin", "res_pin", "dev_pin", 0, policy),
+            Err(CryptoError::EnvelopeValidationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn hybrid_hkdf_combiner_binds_envelope_version_and_scope() {
+        let policy = MemoryLockPolicy::BestEffort;
+        let ikm = SecretBuffer::with_policy([0xABu8; 64], policy).unwrap();
+        let ct_sha = [0x11u8; 32];
+        let pk_sha = [0x22u8; 32];
+        let eph = X25519PublicKey::from_bytes([0x33u8; 32]);
+        let rec = X25519PublicKey::from_bytes([0x44u8; 32]);
+
+        let k_ws_v1 = derive_hybrid_kem_wrapping_key(
+            &ikm,
+            1,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            EnvelopeScope::Workspace,
+            &ct_sha,
+            &pk_sha,
+            &eph,
+            &rec,
+            policy,
+        )
+        .unwrap();
+        let k_file_v1 = derive_hybrid_kem_wrapping_key(
+            &ikm,
+            1,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            EnvelopeScope::File,
+            &ct_sha,
+            &pk_sha,
+            &eph,
+            &rec,
+            policy,
+        )
+        .unwrap();
+        let k_ws_v2 = derive_hybrid_kem_wrapping_key(
+            &ikm,
+            2,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            EnvelopeScope::Workspace,
+            &ct_sha,
+            &pk_sha,
+            &eph,
+            &rec,
+            policy,
+        )
+        .unwrap();
+
+        assert_ne!(k_ws_v1, k_file_v1);
+        assert_ne!(k_ws_v1, k_ws_v2);
     }
 }

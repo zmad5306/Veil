@@ -547,65 +547,43 @@ export function describeCryptoPosture(
     SessionStateDto,
     "status" | "active_device_id" | "crypto_posture" | "device_key_algorithm"
   > | null,
-  status?: Pick<AppStatusDto, "key_wrap_algorithms"> | null,
+  _status?: Pick<AppStatusDto, "key_wrap_algorithms"> | null,
 ): CryptoPostureDisplay {
   const posture = session?.crypto_posture ?? null;
   const algorithm = session?.device_key_algorithm ?? null;
-  const deviceId = session?.active_device_id ?? null;
 
   if (
     posture === "pq_hybrid_x25519_mlkem768" ||
     algorithm === "x25519-mlkem768"
   ) {
-    const badgeLabel = "PQ Hybrid (X25519 + ML-KEM-768)";
-    const detail = deviceId
-      ? `Active device ${deviceId} · NIST FIPS 203`
-      : "NIST FIPS 203 hybrid KEM active";
+    const badgeLabel = "Post-Quantum Protected";
+    const detail = "Hybrid quantum-resistant encryption active";
     return {
       badgeLabel,
       detail,
-      summary: deviceId ? `${badgeLabel} · ${deviceId}` : badgeLabel,
+      summary: `${badgeLabel} — ${detail}`,
       tone: "pq-hybrid",
     };
   }
 
   if (posture === "classical_x25519" || algorithm === "x25519") {
-    const badgeLabel = "Classical (X25519)";
-    const detail = deviceId
-      ? `Legacy v1 device ${deviceId} · upgrade via v2 hybrid enrollment`
-      : "Legacy v1 classical compatibility mode";
+    const badgeLabel = "Standard Encryption";
+    const detail =
+      "Legacy device key — re-enroll this device via CLI for post-quantum protection";
     return {
       badgeLabel,
       detail,
-      summary: deviceId
-        ? `${badgeLabel} · ${deviceId} · legacy compatibility`
-        : `${badgeLabel} · legacy compatibility`,
+      summary: `${badgeLabel} — ${detail}`,
       tone: "classical",
     };
   }
 
-  const pqSupported = Boolean(
-    status?.key_wrap_algorithms?.some((alg) =>
-      alg.startsWith("x25519-mlkem768-"),
-    ),
-  );
-  if (pqSupported) {
-    const detail =
-      session && session.status === "authenticated"
-        ? "Pending active device keystore"
-        : "Sign in to inspect active device keystore";
-    return {
-      badgeLabel: "PQ Hybrid Ready",
-      detail,
-      summary: `PQ Hybrid Ready (X25519 + ML-KEM-768) · ${detail}`,
-      tone: "pending",
-    };
-  }
-
+  const badgeLabel = "Ready";
+  const detail = "Sign in to verify device protection";
   return {
-    badgeLabel: "Pending Device",
-    detail: "Sign in or enroll a device",
-    summary: "Pending active device",
+    badgeLabel,
+    detail,
+    summary: `${badgeLabel} — ${detail}`,
     tone: "pending",
   };
 }

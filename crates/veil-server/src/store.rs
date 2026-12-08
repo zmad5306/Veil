@@ -33,12 +33,12 @@ use crate::capability::{EphemeralExchangeSession, ExchangeSessionBinding, Exchan
 use crate::error::ServerError;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
-    DeviceTrustPosture, HardwareIsolationPosture, KeyRotationResult, OpaqueResourceRecord,
-    UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
-    WrappedKeyEnvelopeRecord, parse_cipher_suite, parse_symmetric_wrap_algorithm,
-    parse_wrap_algorithm, validate_classification_tags, validate_device_record,
-    validate_envelope_device_algorithm_compatibility, validate_workspace_wrapped_dek,
-    validate_wrapped_envelope,
+    DeviceTrustPosture, HardwareIsolationPosture, KeyRotationResult, MLKEM768_CIPHERTEXT_LEN,
+    MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord, UserKeyRevocationResult,
+    WorkspaceWrappedDekRecord, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, parse_cipher_suite,
+    parse_symmetric_wrap_algorithm, parse_wrap_algorithm, validate_classification_tags,
+    validate_device_record, validate_envelope_device_algorithm_compatibility,
+    validate_workspace_wrapped_dek, validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
@@ -1945,17 +1945,22 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
     /// Atomically creates a new opaque resource and persists its single `O(1)`
     /// `WKEK -> DEK` wrapped key after verifying `wrapped_dek.wk_version` matches the
     /// workspace's active manifest `wk_version` fail-closed.
+    ///
+    /// When `require_pq_hybrid_wkek` is `true`, additionally verifies atomically that the
+    /// workspace manifest at `wrapped_dek.wk_version` has zero active classical (`x25519-*`)
+    /// WKEK envelopes, failing closed with `400 PQ_HYBRID_KEM_REQUIRED` otherwise.
     async fn create_resource_with_workspace_wrapped_dek(
         &self,
         resource: OpaqueResourceRecord,
         wrapped_dek: WorkspaceWrappedDekRecord,
+        require_pq_hybrid_wkek: bool,
     ) -> Result<(OpaqueResourceRecord, WorkspaceWrappedDekRecord), ServerError>;
 
     /// Atomically rotates an existing resource to `new_key_version` with a fresh `O(1)`
-    /// `WKEK -> DEK` wrapped key (optionally enforcing `require_existing_team_pool` and
-    /// `expected_current_key_version` inside the locked transaction, verifying
-    /// `new_wrapped_dek.wk_version == active_wk_version`, and revoking all prior active
-    /// per-device envelopes AND prior `workspace_wrapped_deks`).
+    /// `WKEK -> DEK` wrapped key (optionally enforcing `require_existing_team_pool`,
+    /// `require_pq_hybrid_wkek`, and `expected_current_key_version` inside the locked
+    /// transaction, verifying `new_wrapped_dek.wk_version == active_wk_version`, and revoking
+    /// all prior active per-device envelopes AND prior `workspace_wrapped_deks`).
     #[allow(clippy::too_many_arguments)]
     async fn rotate_resource_workspace_wrapped_dek(
         &self,
@@ -1965,6 +1970,7 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         new_key_version: u32,
         expected_current_key_version: Option<u32>,
         require_existing_team_pool: bool,
+        require_pq_hybrid_wkek: bool,
         new_wrapped_dek: WorkspaceWrappedDekRecord,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError>;
@@ -3155,6 +3161,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         &self,
         resource: OpaqueResourceRecord,
         wrapped_dek: WorkspaceWrappedDekRecord,
+        require_pq_hybrid_wkek: bool,
     ) -> Result<(OpaqueResourceRecord, WorkspaceWrappedDekRecord), ServerError> {
         if resource.current_key_version == 0 {
             return Err(ServerError::BadRequest {
@@ -3188,6 +3195,24 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         let mut guard = self.state.write().await;
         let active_wk = memory_workspace_current_wk_version(&guard, &resource.workspace_id);
         validate_wk_version_against_manifest(active_wk, wrapped_dek.wk_version)?;
+        if require_pq_hybrid_wkek {
+            let has_active_classical_wkek = guard.envelopes.values().any(|env| {
+                env.workspace_id == resource.workspace_id
+                    && is_workspace_manifest_resource_id(env.resource_id.as_str())
+                    && env.key_version == wrapped_dek.wk_version
+                    && env.status == WrappedEnvelopeStatus::Active
+                    && !env.wrap_algorithm.is_hybrid()
+            });
+            if has_active_classical_wkek {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message: format!(
+                        "workspace `{}` WKEK v{} still has active classical key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) to Post-Quantum Hybrid `x25519-mlkem768` before writing team-pool documents",
+                        resource.workspace_id, wrapped_dek.wk_version
+                    ),
+                });
+            }
+        }
 
         let res_key = (
             resource.workspace_id.as_str().to_owned(),
@@ -3237,6 +3262,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         new_key_version: u32,
         expected_current_key_version: Option<u32>,
         require_existing_team_pool: bool,
+        require_pq_hybrid_wkek: bool,
         new_wrapped_dek: WorkspaceWrappedDekRecord,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
@@ -3296,6 +3322,24 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
 
         let active_wk = memory_workspace_current_wk_version(&guard, workspace_id);
         validate_wk_version_against_manifest(active_wk, new_wrapped_dek.wk_version)?;
+        if require_pq_hybrid_wkek {
+            let has_active_classical_wkek = guard.envelopes.values().any(|env| {
+                env.workspace_id == *workspace_id
+                    && is_workspace_manifest_resource_id(env.resource_id.as_str())
+                    && env.key_version == new_wrapped_dek.wk_version
+                    && env.status == WrappedEnvelopeStatus::Active
+                    && !env.wrap_algorithm.is_hybrid()
+            });
+            if has_active_classical_wkek {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message: format!(
+                        "workspace `{workspace_id}` WKEK v{} still has active classical key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) to Post-Quantum Hybrid `x25519-mlkem768` before writing team-pool documents",
+                        new_wrapped_dek.wk_version
+                    ),
+                });
+            }
+        }
 
         if new_key_version <= existing_version {
             return Err(ServerError::Conflict {
@@ -3647,12 +3691,37 @@ fn parse_device_key_row(row: &sqlx::postgres::PgRow) -> Result<DevicePublicKeyRe
         .try_get("status")
         .map_err(|e| map_sqlx_err("read device_public_keys.status", &e))?;
 
+    let algorithm = DevicePublicKeyAlgorithm::from_db_str(&raw_algo)?;
+    match (algorithm, public_key_mlkem768.as_deref()) {
+        (DevicePublicKeyAlgorithm::X25519, None) => {}
+        (DevicePublicKeyAlgorithm::X25519, Some(_)) => {
+            return Err(ServerError::Internal(
+                "corrupted device_public_keys row: classical x25519 device unexpectedly has public_key_mlkem768"
+                    .to_owned(),
+            ));
+        }
+        (DevicePublicKeyAlgorithm::X25519MlKem768, Some(bytes))
+            if bytes.len() == MLKEM768_PUBLIC_KEY_LEN => {}
+        (DevicePublicKeyAlgorithm::X25519MlKem768, Some(bytes)) => {
+            return Err(ServerError::Internal(format!(
+                "corrupted device_public_keys.public_key_mlkem768 length: expected {MLKEM768_PUBLIC_KEY_LEN}, got {}",
+                bytes.len()
+            )));
+        }
+        (DevicePublicKeyAlgorithm::X25519MlKem768, None) => {
+            return Err(ServerError::Internal(
+                "corrupted device_public_keys row: hybrid x25519-mlkem768 device missing public_key_mlkem768"
+                    .to_owned(),
+            ));
+        }
+    }
+
     Ok(DevicePublicKeyRecord {
         device_id: DeviceId::new(raw_device)?,
         user_id: UserId::new(raw_user)?,
         public_key_x25519: bytes_to_array(&pk_vec, "public_key_x25519")?,
         public_key_mlkem768,
-        algorithm: DevicePublicKeyAlgorithm::from_db_str(&raw_algo)?,
+        algorithm,
         trust_posture: DeviceTrustPosture::from_db_str(&raw_posture)?,
         hardware_isolation_posture: HardwareIsolationPosture::from_db_str(&raw_hw_posture)?,
         label: row
@@ -3754,6 +3823,30 @@ fn parse_wrapped_envelope_row(
         .try_get("status")
         .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.status", &e))?;
 
+    let wrap_algorithm = parse_wrap_algorithm(&raw_wrap)?;
+    match (wrap_algorithm.is_hybrid(), kem_ciphertext.as_deref()) {
+        (false, None) => {}
+        (false, Some(_)) => {
+            return Err(ServerError::Internal(
+                "corrupted wrapped_key_envelopes row: classical envelope unexpectedly has kem_ciphertext"
+                    .to_owned(),
+            ));
+        }
+        (true, Some(bytes)) if bytes.len() == MLKEM768_CIPHERTEXT_LEN => {}
+        (true, Some(bytes)) => {
+            return Err(ServerError::Internal(format!(
+                "corrupted wrapped_key_envelopes.kem_ciphertext length: expected {MLKEM768_CIPHERTEXT_LEN}, got {}",
+                bytes.len()
+            )));
+        }
+        (true, None) => {
+            return Err(ServerError::Internal(
+                "corrupted wrapped_key_envelopes row: hybrid envelope missing kem_ciphertext"
+                    .to_owned(),
+            ));
+        }
+    }
+
     Ok(WrappedKeyEnvelopeRecord {
         envelope_id: row
             .try_get("envelope_id")
@@ -3763,7 +3856,7 @@ fn parse_wrapped_envelope_row(
         recipient_user_id: UserId::new(raw_user)?,
         recipient_device_id: DeviceId::new(raw_dev)?,
         key_version: pg_i32_to_u32(raw_ver, "key_version")?,
-        wrap_algorithm: parse_wrap_algorithm(&raw_wrap)?,
+        wrap_algorithm,
         payload_cipher_suite: parse_cipher_suite(&raw_suite)?,
         ephemeral_public_key: bytes_to_array(&eph_vec, "ephemeral_public_key")?,
         kem_ciphertext,
@@ -5597,6 +5690,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         &self,
         resource: OpaqueResourceRecord,
         wrapped_dek: WorkspaceWrappedDekRecord,
+        require_pq_hybrid_wkek: bool,
     ) -> Result<(OpaqueResourceRecord, WorkspaceWrappedDekRecord), ServerError> {
         if resource.current_key_version == 0 {
             return Err(ServerError::BadRequest {
@@ -5640,6 +5734,35 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let active_wk =
             pg_lock_workspace_manifest_wk_version_tx(&mut tx, &resource.workspace_id).await?;
         validate_wk_version_against_manifest(active_wk, wrapped_dek.wk_version)?;
+        if require_pq_hybrid_wkek {
+            let wk_ver_i32 = u32_to_pg_i32(wrapped_dek.wk_version, "wk_version")?;
+            let has_active_classical_wkek = sqlx::query(
+                "SELECT 1 FROM wrapped_key_envelopes \
+                 WHERE workspace_id = $1 \
+                   AND resource_id IN ($2, $3) \
+                   AND key_version = $4 \
+                   AND status = 'active' \
+                   AND wrap_algorithm NOT LIKE 'x25519-mlkem768-%' \
+                 LIMIT 1",
+            )
+            .bind(resource.workspace_id.as_str())
+            .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+            .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+            .bind(wk_ver_i32)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check active classical manifest WKEK envelopes", &e))?
+            .is_some();
+            if has_active_classical_wkek {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message: format!(
+                        "workspace `{}` WKEK v{} still has active classical key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) to Post-Quantum Hybrid `x25519-mlkem768` before writing team-pool documents",
+                        resource.workspace_id, wrapped_dek.wk_version
+                    ),
+                });
+            }
+        }
 
         let row = sqlx::query(
             "INSERT INTO opaque_resources \
@@ -5684,6 +5807,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         new_key_version: u32,
         expected_current_key_version: Option<u32>,
         require_existing_team_pool: bool,
+        require_pq_hybrid_wkek: bool,
         new_wrapped_dek: WorkspaceWrappedDekRecord,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
@@ -5767,6 +5891,35 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         }
 
         validate_wk_version_against_manifest(active_wk, new_wrapped_dek.wk_version)?;
+        if require_pq_hybrid_wkek {
+            let wk_ver_i32 = u32_to_pg_i32(new_wrapped_dek.wk_version, "wk_version")?;
+            let has_active_classical_wkek = sqlx::query(
+                "SELECT 1 FROM wrapped_key_envelopes \
+                 WHERE workspace_id = $1 \
+                   AND resource_id IN ($2, $3) \
+                   AND key_version = $4 \
+                   AND status = 'active' \
+                   AND wrap_algorithm NOT LIKE 'x25519-mlkem768-%' \
+                 LIMIT 1",
+            )
+            .bind(workspace_id.as_str())
+            .bind(WORKSPACE_MANIFEST_RESOURCE_ID)
+            .bind(LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID)
+            .bind(wk_ver_i32)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check active classical manifest WKEK envelopes", &e))?
+            .is_some();
+            if has_active_classical_wkek {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message: format!(
+                        "workspace `{workspace_id}` WKEK v{} still has active classical key envelopes; rotate the workspace key (`veil workspace rotate-wkek`) to Post-Quantum Hybrid `x25519-mlkem768` before writing team-pool documents",
+                        new_wrapped_dek.wk_version
+                    ),
+                });
+            }
+        }
 
         if new_key_version <= current_ver {
             return Err(ServerError::Conflict {

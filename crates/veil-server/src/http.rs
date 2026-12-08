@@ -1167,6 +1167,8 @@ struct KeyEnvelopeAccessResponse {
     capability_claim: SignedCapabilityClaim,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     active_recipient_user_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    all_active_envelopes_pq_hybrid: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3301,7 +3303,8 @@ async fn execute_envelope_retrieval(
     // (restricted doc or workspace manifest), include the distinct opaque user IDs holding active,
     // non-revoked envelopes at `current_key_version` so key rotation preserves all existing
     // authorized collaborators without exposing any other user's ciphertext envelopes or keys.
-    let active_recipient_user_ids =
+    let is_manifest = is_workspace_manifest_resource_id(params.resource_id.as_str());
+    let (active_recipient_user_ids, all_active_envelopes_pq_hybrid) =
         if workspace_wrapped_dek.is_none() && capabilities.access_mode == AccessMode::Editable {
             let can_rotate = matches!(
                 evaluate_request_policy(
@@ -3318,23 +3321,37 @@ async fn execute_envelope_retrieval(
                 .await?,
                 PolicyDecision::Allow { .. }
             );
-            if can_rotate {
-                let mut distinct_users = std::collections::BTreeSet::new();
+            if can_rotate || is_manifest {
                 let all_active = state
                     .key_vault
                     .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, true)
                     .await?;
+                let mut distinct_users = std::collections::BTreeSet::new();
+                let mut saw_current_version_envelope = false;
+                let mut all_pq_hybrid = true;
                 for env in &all_active {
                     if env.key_version == resource.current_key_version {
-                        distinct_users.insert(env.recipient_user_id.as_str().to_owned());
+                        saw_current_version_envelope = true;
+                        if !env.wrap_algorithm.is_hybrid() {
+                            all_pq_hybrid = false;
+                        }
+                        if can_rotate {
+                            distinct_users.insert(env.recipient_user_id.as_str().to_owned());
+                        }
                     }
                 }
-                distinct_users.into_iter().collect()
+                let users = if can_rotate {
+                    distinct_users.into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+                let pq_only = is_manifest.then_some(saw_current_version_envelope && all_pq_hybrid);
+                (users, pq_only)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
 
     let capability_claim = state.capability_signer.issue_signed_claim(
@@ -3366,6 +3383,7 @@ async fn execute_envelope_retrieval(
         current_wk_version,
         capability_claim,
         active_recipient_user_ids,
+        all_active_envelopes_pq_hybrid,
     }))
 }
 
@@ -3739,7 +3757,7 @@ async fn create_resource_envelopes_handler(
     if has_workspace_wrapped_dek && is_manifest {
         return Err(ServerError::BadRequest {
             code: "MANIFEST_REQUIRES_DEVICE_ENVELOPES",
-            message: "workspace manifest resources must use per-device X25519 envelopes, not workspace_wrapped_dek"
+            message: "workspace manifest resources must use per-device asymmetric envelopes, not workspace_wrapped_dek"
                 .to_owned(),
         });
     }
@@ -3832,7 +3850,11 @@ async fn create_resource_envelopes_handler(
         }
         let (created_resource, persisted_dek) = state
             .key_vault
-            .create_resource_with_workspace_wrapped_dek(resource, parsed_dek)
+            .create_resource_with_workspace_wrapped_dek(
+                resource,
+                parsed_dek,
+                state.config.require_pq_hybrid_kem,
+            )
             .await?;
 
         state
@@ -4091,7 +4113,7 @@ async fn rotate_keys_handler(
     if has_workspace_wrapped_dek && is_manifest {
         return Err(ServerError::BadRequest {
             code: "MANIFEST_REQUIRES_DEVICE_ENVELOPES",
-            message: "workspace manifest resources must use per-device X25519 envelopes, not workspace_wrapped_dek"
+            message: "workspace manifest resources must use per-device asymmetric envelopes, not workspace_wrapped_dek"
                 .to_owned(),
         });
     }
@@ -4216,6 +4238,7 @@ async fn rotate_keys_handler(
                 payload.new_key_version,
                 payload.expected_current_key_version,
                 require_existing_team_pool,
+                state.config.require_pq_hybrid_kem,
                 parsed_dek,
                 now,
             )

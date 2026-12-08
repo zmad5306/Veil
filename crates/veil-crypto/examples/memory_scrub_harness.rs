@@ -21,6 +21,8 @@ use std::io::Cursor;
 use std::process::ExitCode;
 
 use chrono::Utc;
+use fips203::ml_kem_768;
+use fips203::traits::{KeyGen as _, SerDes as _};
 use sha2::{Digest, Sha256};
 use veil_crypto::{
     BlobNamingKey, ChunkDecryptor, ChunkEncryptor, CipherSuite, ClientKeyPair, CryptoError,
@@ -32,6 +34,7 @@ use veil_crypto::{
     decrypt_bytes, encrypt_bytes_chunked, encrypt_stream, record_termination_signal,
     resolve_workspace_key_version, rotate_stream,
 };
+use zeroize::{Zeroize as _, Zeroizing};
 
 const EXIT_OK: u8 = 0;
 const EXIT_HARNESS_ERROR: u8 = 1;
@@ -71,15 +74,10 @@ impl MaskedSentinel {
         }
     }
 
-    /// Derives a unique 64-byte binary sentinel (e.g. FIPS 203 ML-KEM-768 `(d || z)` seed)
-    /// from two domain-separated SHA-256 digests and stores it strictly XOR-masked with `mask`.
-    fn binary_64(label: &'static str, domain_d: &[u8], domain_z: &[u8], mask: u8) -> Self {
-        let d: [u8; 32] = Sha256::digest(domain_d).into();
-        let z: [u8; 32] = Sha256::digest(domain_z).into();
-        let mut masked = Vec::with_capacity(64);
-        for &b in d.iter().chain(z.iter()) {
-            masked.push(b ^ mask);
-        }
+    /// Stores an arbitrary slice strictly in XOR-masked form (e.g. deterministic ML-KEM-768
+    /// `DecapsKey` slices derived once from `(d, z)` and immediately scrubbed).
+    fn from_raw_masked(label: &'static str, raw: &[u8], mask: u8) -> Self {
+        let masked = raw.iter().map(|&b| b ^ mask).collect();
         Self {
             label,
             mask,
@@ -115,6 +113,36 @@ impl MaskedSentinel {
             .map_err(|e| format!("failed to allocate SecretBuffer for {}: {e}", self.label))?;
         for (dst, &m) in buf.as_mut_slice().iter_mut().zip(self.masked.iter()) {
             *dst = m ^ self.mask;
+        }
+        Ok(buf)
+    }
+
+    /// Materializes two concatenated sentinels (`first || second`, e.g. FIPS 203 `d || z`)
+    /// directly into a single page-pinned [`SecretBuffer`].
+    fn materialize_pair_secret(
+        first: &Self,
+        second: &Self,
+        policy: MemoryLockPolicy,
+    ) -> Result<SecretBuffer, String> {
+        let total_len = first.masked.len() + second.masked.len();
+        let mut buf = SecretBuffer::zeroed(total_len, policy).map_err(|e| {
+            format!(
+                "failed to allocate {total_len}-byte SecretBuffer for {}+{}: {e}",
+                first.label, second.label
+            )
+        })?;
+        let slice = buf.as_mut_slice();
+        for (dst, &m) in slice[..first.masked.len()]
+            .iter_mut()
+            .zip(first.masked.iter())
+        {
+            *dst = m ^ first.mask;
+        }
+        for (dst, &m) in slice[first.masked.len()..]
+            .iter_mut()
+            .zip(second.masked.iter())
+        {
+            *dst = m ^ second.mask;
         }
         Ok(buf)
     }
@@ -1352,6 +1380,42 @@ fn scenario_wkek_chain_and_wrapped_dek(
     Ok(())
 }
 
+#[inline(never)]
+fn scrub_harness_stack_frame() {
+    let mut scratch = [0u8; 4096];
+    scratch.zeroize();
+    std::hint::black_box(&scratch);
+}
+
+/// Derives two XOR-masked 32-byte sentinels from the deterministic FIPS 203 ML-KEM-768
+/// expanded `DecapsKey` (`s` secret polynomial bytes) for `(d, z)`, immediately zeroizing
+/// all raw key material and scrubbing the stack frame before returning.
+#[inline(never)]
+fn derive_mlkem_dk_slice_sentinels(
+    d_sentinel: &MaskedSentinel,
+    z_sentinel: &MaskedSentinel,
+) -> (MaskedSentinel, MaskedSentinel) {
+    let sentinels = {
+        let mut d = Zeroizing::new([0u8; 32]);
+        let mut z = Zeroizing::new([0u8; 32]);
+        for (dst, &m) in d.iter_mut().zip(d_sentinel.masked.iter()) {
+            *dst = m ^ d_sentinel.mask;
+        }
+        for (dst, &m) in z.iter_mut().zip(z_sentinel.masked.iter()) {
+            *dst = m ^ z_sentinel.mask;
+        }
+        let (_ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
+        let dk_bytes = Zeroizing::new(dk.into_bytes());
+        let dk_head =
+            MaskedSentinel::from_raw_masked("hybrid_mlkem768_dk_head", &dk_bytes[..32], 0xD5);
+        let dk_mid =
+            MaskedSentinel::from_raw_masked("hybrid_mlkem768_dk_mid", &dk_bytes[512..544], 0xE6);
+        (dk_head, dk_mid)
+    };
+    scrub_harness_stack_frame();
+    sentinels
+}
+
 /// Scenario 7: Post-Quantum Hybrid `X25519 + ML-KEM-768` (FIPS 203) wrap/unwrap,
 /// 1-bit `kem_ciphertext` tamper failure path, `mlock`/`MADV_DONTDUMP`, `PurgeRegistry`,
 /// and zero-residual `/proc/self/mem` + Valgrind verification.
@@ -1364,19 +1428,39 @@ fn scenario_hybrid_pq_kem_scrubbing(
         "[Scenario 7] Hybrid X25519 + ML-KEM-768 (FIPS 203) KEM wrap/unwrap, tamper & purge scrubbing"
     );
 
-    let mlkem_seed_sentinel = MaskedSentinel::binary_64(
-        "hybrid_mlkem768_seed",
+    let mlkem_d_sentinel = MaskedSentinel::binary_32(
+        "hybrid_mlkem768_seed_d",
         b"veil-m6-s7-mlkem768-seed-d",
-        b"veil-m6-s7-mlkem768-seed-z",
         0x91,
     );
+    let mlkem_reject_z_sentinel = MaskedSentinel::binary_32(
+        "hybrid_mlkem768_seed_z",
+        b"veil-m6-s7-mlkem768-seed-z",
+        0x97,
+    );
+    let (mlkem_dk_head_sentinel, mlkem_dk_mid_sentinel) =
+        derive_mlkem_dk_slice_sentinels(&mlkem_d_sentinel, &mlkem_reject_z_sentinel);
     let x25519_sk_sentinel =
         MaskedSentinel::binary_32("hybrid_x25519_sk", b"veil-m6-s7-x25519-sk", 0xA2);
     let wkek_sentinel = MaskedSentinel::binary_32("hybrid_wkek", b"veil-m6-s7-wkek", 0xB3);
     let dek_sentinel = MaskedSentinel::binary_32("hybrid_dek", b"veil-m6-s7-dek", 0xC4);
 
+    let all_zero_residual_sentinels: [&MaskedSentinel; 7] = [
+        &mlkem_d_sentinel,
+        &mlkem_reject_z_sentinel,
+        &mlkem_dk_head_sentinel,
+        &mlkem_dk_mid_sentinel,
+        &x25519_sk_sentinel,
+        &wkek_sentinel,
+        &dek_sentinel,
+    ];
+
     let (ws_env, file_env) = {
-        let seed_buf = mlkem_seed_sentinel.materialize_secret(policy)?;
+        let seed_buf = MaskedSentinel::materialize_pair_secret(
+            &mlkem_d_sentinel,
+            &mlkem_reject_z_sentinel,
+            policy,
+        )?;
         let x25519_buf = x25519_sk_sentinel.materialize_secret(policy)?;
         if policy == MemoryLockPolicy::Required
             && !(seed_buf.is_locked()
@@ -1428,18 +1512,17 @@ fn scenario_hybrid_pq_kem_scrubbing(
     if scan_memory {
         assert_zero_residual(
             "scenario-7-post-wrap-ciphertexts-live",
-            &[
-                &mlkem_seed_sentinel,
-                &x25519_sk_sentinel,
-                &wkek_sentinel,
-                &dek_sentinel,
-            ],
+            &all_zero_residual_sentinels,
         )?;
     }
 
     let registry = PurgeRegistry::new();
     {
-        let seed_buf = mlkem_seed_sentinel.materialize_secret(policy)?;
+        let seed_buf = MaskedSentinel::materialize_pair_secret(
+            &mlkem_d_sentinel,
+            &mlkem_reject_z_sentinel,
+            policy,
+        )?;
         let x25519_buf = x25519_sk_sentinel.materialize_secret(policy)?;
         let kp = HybridClientKeyPair::from_secret_keys(
             X25519SecretKey::from_secret_buffer(x25519_buf)
@@ -1483,10 +1566,17 @@ fn scenario_hybrid_pq_kem_scrubbing(
         }
 
         if scan_memory {
+            // Transient expanded DecapsKey slices must NOT linger in heap/anonymous memory even
+            // while the 64-byte (d || z) seed and unwrapped keys are live.
+            assert_zero_residual(
+                "scenario-7-live-transient-dk-scrubbed",
+                &[&mlkem_dk_head_sentinel, &mlkem_dk_mid_sentinel],
+            )?;
             assert_positive_control(
                 "scenario-7-live-hybrid-secrets",
                 &[
-                    &mlkem_seed_sentinel,
+                    &mlkem_d_sentinel,
+                    &mlkem_reject_z_sentinel,
                     &x25519_sk_sentinel,
                     &wkek_sentinel,
                     &dek_sentinel,
@@ -1522,15 +1612,7 @@ fn scenario_hybrid_pq_kem_scrubbing(
     if scan_memory {
         std::hint::black_box(&ws_env.wrapped_key.kem_ciphertext);
         std::hint::black_box(&file_env.wrapped_key.kem_ciphertext);
-        assert_zero_residual(
-            "scenario-7-post-close",
-            &[
-                &mlkem_seed_sentinel,
-                &x25519_sk_sentinel,
-                &wkek_sentinel,
-                &dek_sentinel,
-            ],
-        )?;
+        assert_zero_residual("scenario-7-post-close", &all_zero_residual_sentinels)?;
     }
 
     Ok(())

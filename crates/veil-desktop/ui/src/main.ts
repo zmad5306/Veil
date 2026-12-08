@@ -1155,7 +1155,7 @@ function renderStatusCard(): HTMLElement {
 
   const cryptoPosture = describeCryptoPosture(state.session, state.status);
   const cryptoItem = el("div", "meta-item");
-  cryptoItem.appendChild(el("dt", "meta-key", "Cryptographic Posture"));
+  cryptoItem.appendChild(el("dt", "meta-key", "Quantum Protection"));
   const cryptoVal = el("dd", "meta-val crypto-posture-wrap");
   cryptoVal.appendChild(
     el(
