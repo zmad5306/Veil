@@ -1,0 +1,13 @@
+# Supply-chain and security-critical manifest ownership (Issue #127)
+# Require explicit review from the repository maintainer on dependency
+# manifests, lockfiles, toolchain pins, audit policies, scripts, and CI/CD.
+
+/Cargo.toml                         @zmad5306
+/Cargo.lock                         @zmad5306
+/crates/*/Cargo.toml                @zmad5306
+/deny.toml                          @zmad5306
+/.cargo/audit.toml                  @zmad5306
+/rust-toolchain.toml                @zmad5306
+/crates/veil-desktop/ui/package*.json @zmad5306
+/scripts/                           @zmad5306
+/.github/                           @zmad5306

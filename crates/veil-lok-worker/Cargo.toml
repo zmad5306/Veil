@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+publish.workspace = true
 description = "Sandboxed out-of-process LibreOfficeKit (LOK) worker, audited FFI bindings, and tile/UNO IPC protocol for Veil"
 
 [lib]

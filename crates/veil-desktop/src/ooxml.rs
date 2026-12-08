@@ -1182,7 +1182,7 @@ fn parse_opc_relationships(xml: &str) -> HashMap<String, String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e) | Event::Empty(e))
-                if local_xml_name(e.name().as_ref()) == b"Relationship" =>
+                if local_xml_name(e.name().as_ref().as_bytes()) == b"Relationship" =>
             {
                 let id = read_quick_xml_attr(&e, b"Id");
                 let target = read_quick_xml_attr(&e, b"Target");
@@ -1241,7 +1241,7 @@ fn resolve_xlsx_sheet_parts(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e) | Event::Empty(e))
-                if local_xml_name(e.name().as_ref()) == b"sheet" =>
+                if local_xml_name(e.name().as_ref().as_bytes()) == b"sheet" =>
             {
                 let name = read_quick_xml_attr(&e, b"name")
                     .unwrap_or_else(|| format!("Sheet{}", declared_sheets.len() + 1));
@@ -1666,7 +1666,7 @@ fn content_types_has_override(ct_xml: &str, part_name: &str) -> bool {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e) | Event::Empty(e))
-                if local_xml_name(e.name().as_ref()) == b"Override" =>
+                if local_xml_name(e.name().as_ref().as_bytes()) == b"Override" =>
             {
                 if let Some(existing) = read_quick_xml_attr(&e, b"PartName")
                     && existing.eq_ignore_ascii_case(part_name)
@@ -1940,7 +1940,7 @@ fn resolve_pptx_slide_parts(archive: &ParsedZipArchive) -> Vec<ResolvedPptxSlide
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e) | Event::Empty(e))
-                    if local_xml_name(e.name().as_ref()) == b"sldId" =>
+                    if local_xml_name(e.name().as_ref().as_bytes()) == b"sldId" =>
                 {
                     if let Some(r_id) = read_quick_xml_rel_id(&e, &rels)
                         && let Some(target) = rels.get(&r_id)
@@ -2732,22 +2732,18 @@ fn local_xml_name(full: &[u8]) -> &[u8] {
     full.rsplit(|&b| b == b':').next().unwrap_or(full)
 }
 
-fn decode_quick_xml_attr_value(
-    attr: &quick_xml::events::attributes::Attribute<'_>,
-) -> Option<String> {
-    if let Ok(decoded) = attr.unescape_value() {
-        return Some(decoded.into_owned());
+fn decode_quick_xml_attr_value(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    if let Ok(decoded) = attr.normalized_value(quick_xml::XmlVersion::Explicit1_0) {
+        return decoded.into_owned();
     }
-    std::str::from_utf8(&attr.value).ok().map(unescape_xml)
+    unescape_xml(&attr.value)
 }
 
 fn read_quick_xml_attr(event: &BytesStart<'_>, target: &[u8]) -> Option<String> {
     for attr in event.attributes().flatten() {
-        let key = attr.key.as_ref();
-        if (key == target || local_xml_name(key) == target)
-            && let Some(val) = decode_quick_xml_attr_value(&attr)
-        {
-            return Some(val);
+        let key = attr.key.as_ref().as_bytes();
+        if key == target || local_xml_name(key) == target {
+            return Some(decode_quick_xml_attr_value(&attr));
         }
     }
     None
@@ -2763,13 +2759,11 @@ fn read_quick_xml_rel_id(event: &BytesStart<'_>, rels: &HashMap<String, String>)
     let mut unprefixed: Option<String> = None;
 
     for attr in event.attributes().flatten() {
-        let key = attr.key.as_ref();
+        let key = attr.key.as_ref().as_bytes();
         if local_xml_name(key) != b"id" {
             continue;
         }
-        let Some(val) = decode_quick_xml_attr_value(&attr) else {
-            continue;
-        };
+        let val = decode_quick_xml_attr_value(&attr);
         if key == b"r:id" {
             if rels.contains_key(&val) {
                 return Some(val);
@@ -5772,11 +5766,11 @@ mod tests {
                         let attr = attr.unwrap_or_else(|err| {
                             panic!("{context}: malformed attribute ({err}) in `{xml}`")
                         });
-                        let (attr_ns, _) = reader.resolve_attribute(attr.key);
+                        let (attr_ns, _) = reader.resolver().resolve_attribute(attr.key);
                         assert!(
                             !matches!(attr_ns, ResolveResult::Unknown(_)),
                             "{context}: unbound attribute namespace prefix `{}` in `{xml}`",
-                            String::from_utf8_lossy(attr.key.as_ref())
+                            attr.key.as_ref()
                         );
                     }
                 }

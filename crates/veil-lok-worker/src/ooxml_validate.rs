@@ -731,13 +731,13 @@ fn validate_xml_well_formed(part_name: &str, raw_bytes: &[u8]) -> LokResult<()> 
                 }
             }
             Event::Text(t) => {
-                let raw_text = t.as_ref();
-                if depth == 0 && raw_text.iter().any(|b| !b.is_ascii_whitespace()) {
+                let raw_text: &str = t.as_ref();
+                if depth == 0 && raw_text.bytes().any(|b| !b.is_ascii_whitespace()) {
                     return Err(LokError::InvalidArgument(format!(
                         "required OOXML part `{part_name}` contains unexpected text outside root element"
                     )));
                 }
-                if raw_text.contains(&b'<') {
+                if raw_text.contains('<') {
                     return Err(LokError::InvalidArgument(format!(
                         "required OOXML part `{part_name}` contains unclosed or malformed XML tag"
                     )));
@@ -795,7 +795,7 @@ fn collect_xml_content_types(
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 let tag_name = e.name();
-                let local = xml_local_name(tag_name.as_ref());
+                let local = xml_local_name(tag_name.as_ref().as_bytes());
                 if local.eq_ignore_ascii_case(b"Override") {
                     let part_name = xml_attr_string(&e, b"PartName")?;
                     let content_type = xml_attr_string(&e, b"ContentType")?;
@@ -843,7 +843,7 @@ fn collect_rels_internal_targets(
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 let tag_name = e.name();
-                let local = xml_local_name(tag_name.as_ref());
+                let local = xml_local_name(tag_name.as_ref().as_bytes());
                 if local.eq_ignore_ascii_case(b"Relationship") {
                     let target_mode = xml_attr_string(&e, b"TargetMode")?;
                     if target_mode
@@ -883,10 +883,12 @@ fn xml_attr_string(elem: &BytesStart<'_>, attr_name: &[u8]) -> LokResult<Option<
         let attr = attr_res.map_err(|err| {
             LokError::InvalidArgument(format!("malformed XML attribute in OPC metadata: {err}"))
         })?;
-        if xml_local_name(attr.key.as_ref()).eq_ignore_ascii_case(attr_name) {
-            let val = attr.unescape_value().map_err(|err| {
-                LokError::InvalidArgument(format!("invalid XML attribute value: {err}"))
-            })?;
+        if xml_local_name(attr.key.as_ref().as_bytes()).eq_ignore_ascii_case(attr_name) {
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                .map_err(|err| {
+                    LokError::InvalidArgument(format!("invalid XML attribute value: {err}"))
+                })?;
             return Ok(Some(val.into_owned()));
         }
     }

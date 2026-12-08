@@ -18,6 +18,7 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zmad5306/Veil"
 authors = ["Veil Contributors"]
+publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
@@ -60,7 +61,7 @@ hex = "0.4"
 bytes = "1"
 crc32fast = "1.5"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
-quick-xml = "0.38"
+quick-xml = "0.42"
 
 # Async runtime, HTTP server/client & PostgreSQL persistence (Phase 1: #15-#22, #25-#26)
 tokio = { version = "1", features = ["full"] }

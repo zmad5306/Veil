@@ -55,7 +55,7 @@ echo "Cargo:     $(cargo --version)"
 echo ""
 
 echo "[Step 1/4] Building veil-crypto memory-scrubbing verification harness..."
-cargo build -p veil-crypto --example memory_scrub_harness
+cargo build --locked -p veil-crypto --example memory_scrub_harness
 
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 HARNESS_BIN="${TARGET_DIR}/debug/examples/memory_scrub_harness"
@@ -123,7 +123,7 @@ fi
 
 echo ""
 echo "[Bonus] Running veil-crypto memory-scrubbing integration tests..."
-cargo test -p veil-crypto --test memory_scrub_verification
+cargo test --locked -p veil-crypto --test memory_scrub_verification
 
 echo ""
 echo "========================================================================"

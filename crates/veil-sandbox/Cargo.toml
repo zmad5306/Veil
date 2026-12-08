@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+publish.workspace = true
 
 # Dependency boundary invariant (HLR §5; Phase 3 Story #50):
 # `veil-sandbox` depends ONLY on `veil-crypto` within the workspace — never on

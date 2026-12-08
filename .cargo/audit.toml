@@ -1,0 +1,30 @@
+# Veil cargo-audit policy (Issue #127)
+# cargo-audit scans all entries in Cargo.lock, including disabled optional sqlx
+# driver crates that are never compiled into Veil binaries.
+
+[advisories]
+ignore = [
+    # Disabled optional sqlx-mysql dependency in Cargo.lock; veil-server enables
+    # postgres-only features (`cargo tree --locked -i rsa` is empty).
+    # Review / expiry: 2027-06-30 (or upon sqlx 0.9 upgrade).
+    "RUSTSEC-2023-0071",
+
+    # Disabled optional sqlx-sqlite dependency in Cargo.lock; veil-server enables
+    # postgres-only features (`cargo tree --locked -i libsqlite3-sys` is empty).
+    # Review / expiry: 2027-06-30 (or upon sqlx 0.9 upgrade).
+    "RUSTSEC-2026-0459",
+
+    # Direct + sqlx 0.8 transitive dependency: chrono@0.4.45 is unmaintained.
+    # Tracked for future jiff migration across sqlx and workspace crates.
+    # Review / expiry: 2027-06-30.
+    "RUSTSEC-2026-0543",
+
+    # curve25519-dalek@4.1.3 via x25519-dalek@2.0.1: RustSec confirms stable Rust
+    # (pinned 1.100.1) and x25519-dalek x-only multiplication are unaffected.
+    # Review / expiry: 2027-06-30 (or upon x25519-dalek 3.x upgrade).
+    "RUSTSEC-2026-0620",
+]
+
+[yanked]
+enabled = true
+update_index = true
