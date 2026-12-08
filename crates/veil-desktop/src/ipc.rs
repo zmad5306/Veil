@@ -145,6 +145,9 @@ pub struct AppStatusDto {
     pub envelope_format_version: u16,
     /// Supported AEAD payload cipher suites.
     pub cipher_suites: Vec<String>,
+    /// Supported asymmetric key-wrapping algorithms (Post-Quantum Hybrid + legacy classical).
+    #[serde(default)]
+    pub key_wrap_algorithms: Vec<String>,
     /// Configured Orchestration Server base URL.
     pub server_url: String,
     /// Configured Nextcloud storage endpoint URL.
@@ -250,6 +253,13 @@ pub struct SessionStateDto {
     /// Active enrolled local device identifier, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_device_id: Option<String>,
+    /// Active device cryptographic posture (`"pq_hybrid_x25519_mlkem768"` or `"classical_x25519"`),
+    /// derived strictly from non-secret keystore metadata when `active_device_id` is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto_posture: Option<String>,
+    /// Active device asymmetric key algorithm (`"x25519-mlkem768"` or `"x25519"`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key_algorithm: Option<String>,
     /// Non-secret summaries of currently open Rust-side document sessions.
     pub open_document_sessions: Vec<OpenDocumentSessionDto>,
 }

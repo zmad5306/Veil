@@ -32,6 +32,7 @@ export interface AppStatusDto {
   core_version: string;
   envelope_format_version: number;
   cipher_suites: string[];
+  key_wrap_algorithms?: string[];
   server_url: string;
   nextcloud_url: string;
   storage_backend?: string;
@@ -123,6 +124,8 @@ export interface SessionStateDto {
   access_expires_at?: string;
   step_up_expires_at?: string;
   active_device_id?: string;
+  crypto_posture?: "pq_hybrid_x25519_mlkem768" | "classical_x25519" | string;
+  device_key_algorithm?: "x25519-mlkem768" | "x25519" | string;
   open_document_sessions: OpenDocumentSessionDto[];
 }
 

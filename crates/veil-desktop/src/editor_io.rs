@@ -47,17 +47,20 @@ use sha2::{Digest as _, Sha256};
 use tauri::State;
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
-    PreUnlockedWorkspaceKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
-    decode_x25519_public_key_b64, find_active_device_envelope, manifest_resource_attr_key,
+    PreUnlockedWorkspaceKey, RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT,
+    WORKSPACE_MANIFEST_RESOURCE_ID, find_active_device_envelope, manifest_resource_attr_key,
     parse_cipher_suite_str, unwrap_document_dek_dual_mode, unwrap_workspace_key_from_server,
-    wrap_algorithm_for_cipher, wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
+    wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
 };
-use veil_cli::{CapabilityAccessMode, LocalSession, SecretText, ephemeral_retrieve_verified};
+use veil_cli::{
+    CapabilityAccessMode, LocalSession, SecretText, UnlockedDeviceKeypair,
+    ephemeral_retrieve_verified,
+};
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::{
-    CipherSuite, ClientKeyPair, DEFAULT_CHUNK_SIZE, EncryptedWorkspaceManifest, MemoryLockPolicy,
-    OpaqueBlobName, PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle, WorkspaceManifest,
-    X25519PublicKey, ZeroizingPlaintext, generate_symmetric_key, seal_blob_stream,
+    CipherSuite, DEFAULT_CHUNK_SIZE, EncryptedWorkspaceManifest, MemoryLockPolicy, OpaqueBlobName,
+    PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle, WorkspaceManifest,
+    ZeroizingPlaintext, generate_symmetric_key, seal_blob_stream,
 };
 use veil_sandbox::{
     DEFAULT_IPC_MAX_FRAME_BYTES, DEFAULT_IPC_QUEUE_DEPTH, IPC_FLAG_CONTROL, IPC_FLAG_END_OF_STREAM,
@@ -1841,7 +1844,6 @@ impl EditorIoService {
                 )
             })?;
             let new_cipher = request.cipher_suite.unwrap_or(existing_cipher);
-            let wrap_alg = wrap_algorithm_for_cipher(new_cipher);
 
             // Pre-check optimistic concurrency on the existing blob before mutating storage or server.
             let blobs = backend.list_blobs(&storage_ws_id).await?;
@@ -2028,8 +2030,8 @@ impl EditorIoService {
                                 recipient_dev,
                                 new_cipher,
                                 new_key_version,
-                                wrap_alg,
                                 recipient_pk,
+                                false,
                             )
                         })?;
                         envelopes.push(wrapped);
@@ -2600,7 +2602,7 @@ async fn unlock_manifest_for_rotation(
     core_ws_id: &WorkspaceId,
     storage_ws_id: &veil_storage::WorkspaceId,
     device_id: &DeviceId,
-    keypair_handle: &SharedSecretHandle<ClientKeyPair>,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
 ) -> Result<Option<UnlockedManifestContext>, DesktopError> {
     unlock_manifest_with_mode(
         state,
@@ -2623,7 +2625,7 @@ pub(crate) async fn unlock_manifest_with_mode(
     core_ws_id: &WorkspaceId,
     storage_ws_id: &veil_storage::WorkspaceId,
     device_id: &DeviceId,
-    keypair_handle: &SharedSecretHandle<ClientKeyPair>,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     requested_mode: Option<CapabilityAccessMode>,
 ) -> Result<Option<UnlockedManifestContext>, DesktopError> {
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
@@ -2663,7 +2665,7 @@ pub(crate) async fn unlock_manifest_with_mode(
             let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
                 unwrap_workspace_key_from_server(
                     manifest_env,
-                    kp.secret_key(),
+                    kp,
                     core_ws_id.as_str(),
                     device_id.as_str(),
                     resp.current_key_version,
@@ -2810,7 +2812,13 @@ async fn collect_target_device_pubkeys(
     caller_device_id: &DeviceId,
     explicit_recipient_users: &[String],
     tracked_collaborators: &BTreeSet<String>,
-) -> Result<(Vec<(String, String, X25519PublicKey)>, BTreeSet<String>), DesktopError> {
+) -> Result<
+    (
+        Vec<(String, String, RecipientDevicePublicKey)>,
+        BTreeSet<String>,
+    ),
+    DesktopError,
+> {
     collect_target_device_pubkeys_with_guard(
         state,
         session_handle,
@@ -2834,7 +2842,13 @@ pub(crate) async fn collect_target_device_pubkeys_with_guard<F>(
     explicit_recipient_users: &[String],
     tracked_collaborators: &BTreeSet<String>,
     mut verify_continuity: F,
-) -> Result<(Vec<(String, String, X25519PublicKey)>, BTreeSet<String>), DesktopError>
+) -> Result<
+    (
+        Vec<(String, String, RecipientDevicePublicKey)>,
+        BTreeSet<String>,
+    ),
+    DesktopError,
+>
 where
     F: FnMut() -> Result<(), DesktopError>,
 {
@@ -2857,7 +2871,7 @@ where
     let mut own_added = 0usize;
     for dev in &own_devices.devices {
         if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
             recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
             own_added += 1;
         }
@@ -2896,14 +2910,14 @@ where
         let mut added = 0usize;
         for dev in &resp.devices {
             if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
                 recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
                 added += 1;
             }
         }
         if added == 0 {
             return Err(DesktopError::InvalidInput(format!(
-                "recipient user `{user_id}` has no active enrolled X25519 devices"
+                "recipient user `{user_id}` has no active enrolled devices"
             )));
         }
         surviving_collaborators.insert(user_id.as_str().to_owned());
@@ -2938,7 +2952,7 @@ where
                 let mut added = 0usize;
                 for dev in &resp.devices {
                     if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                        let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                        let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
                         recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
                         added += 1;
                     }

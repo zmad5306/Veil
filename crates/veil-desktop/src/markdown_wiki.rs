@@ -18,7 +18,7 @@ use tauri::State;
 use uuid::Uuid;
 use veil_cli::envelope_codec::{
     WORKSPACE_MANIFEST_AAD_CONTEXT, manifest_resource_attr_key, unwrap_document_dek_dual_mode,
-    wrap_algorithm_for_cipher, wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
+    wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
 };
 use veil_cli::{CapabilityAccessMode, SecretText, ephemeral_retrieve_verified};
 use veil_core::{ResourceId, WorkspaceId};
@@ -3660,7 +3660,6 @@ pub async fn wiki_create_page_inner(
 
     let (wrapped_envelopes, workspace_wrapped_dek, key_wrapping_mode, wrapped_wk_version) =
         if use_restricted {
-            let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
             let mut envelopes = Vec::with_capacity(recipients.len());
             for (uid, dev_id, pk) in &recipients {
                 let env = dek_buf_handle.with_lock(|dek| {
@@ -3672,8 +3671,8 @@ pub async fn wiki_create_page_inner(
                         dev_id,
                         cipher_suite,
                         1,
-                        wrap_alg,
                         pk,
+                        false,
                     )
                 })?;
                 envelopes.push(env);
@@ -4231,7 +4230,6 @@ pub async fn wiki_create_subpage_inner(
 
             let (wrapped_envelopes, workspace_wrapped_dek, key_wrapping_mode, wrapped_wk_version) =
                 if use_restricted {
-                    let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
                     let mut envelopes = Vec::with_capacity(recipients.len());
                     for (uid, dev_id, pk) in &recipients {
                         let env = dek_buf_handle.with_lock(|dek| {
@@ -4243,8 +4241,8 @@ pub async fn wiki_create_subpage_inner(
                                 dev_id,
                                 cipher_suite,
                                 1,
-                                wrap_alg,
                                 pk,
+                                false,
                             )
                         })?;
                         envelopes.push(env);
@@ -4667,7 +4665,6 @@ pub async fn wiki_create_subpage_inner(
                 subpage_wrapping_mode,
                 subpage_wk_version,
             ) = if subpage_restricted {
-                let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
                 let mut envelopes = Vec::with_capacity(subpage_recipients.len());
                 for (uid, dev_id, pk) in &subpage_recipients {
                     let env = sub_dek_buf_handle.with_lock(|dek| {
@@ -4679,8 +4676,8 @@ pub async fn wiki_create_subpage_inner(
                             dev_id,
                             cipher_suite,
                             1,
-                            wrap_alg,
                             pk,
+                            false,
                         )
                     })?;
                     envelopes.push(env);

@@ -39,13 +39,14 @@ use crate::commands::{
     resolve_device_id, sync_pending_workspace_manifest_envelope, unlock_device_keypair,
 };
 use crate::envelope_codec::{
-    PreUnlockedWorkspaceKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
-    decode_x25519_public_key_b64, find_active_device_envelope, manifest_resource_attr_key,
-    unwrap_document_dek_dual_mode, unwrap_file_dek_from_server, unwrap_workspace_key_from_server,
-    wrap_algorithm_for_cipher, wrap_dek_with_workspace_key_for_server, wrap_file_dek_for_server,
-    wrap_workspace_key_for_server,
+    PreUnlockedWorkspaceKey, RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT,
+    WORKSPACE_MANIFEST_RESOURCE_ID, envelope_is_pq_hybrid, find_active_device_envelope,
+    manifest_resource_attr_key, unwrap_document_dek_dual_mode, unwrap_file_dek_from_server,
+    unwrap_workspace_key_from_server, wrap_dek_with_workspace_key_for_server,
+    wrap_file_dek_for_server, wrap_workspace_key_for_server,
 };
 use crate::error::CliError;
+use crate::keystore::UnlockedDeviceKeypair;
 use crate::session::write_secure_file_atomic;
 use crate::{EncryptArgs, ListArgs, OpenArgs, ShareArgs, UpdateArgs};
 
@@ -298,7 +299,6 @@ pub async fn encrypt(
     let doc_meta_handle = ctx.registry.register_secret(doc_meta);
 
     let cipher_suite: CipherSuite = args.cipher.into();
-    let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
 
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let res = encrypt_inner(
@@ -309,7 +309,6 @@ pub async fn encrypt(
         &core_ws_id,
         &resource_id,
         cipher_suite,
-        wrap_alg,
         &doc_meta_handle,
     )
     .await;
@@ -327,7 +326,6 @@ async fn encrypt_inner(
     core_ws_id: &WorkspaceId,
     resource_id: &ResourceId,
     cipher_suite: CipherSuite,
-    wrap_alg: veil_crypto::KeyWrapAlgorithm,
     doc_meta_handle: &SharedSecretHandle<DocumentMetadata>,
 ) -> Result<EncryptOutput, CliError> {
     let device_id = resolve_device_id(session, args.device_id.as_deref())?;
@@ -343,6 +341,8 @@ async fn encrypt_inner(
 
     // Check editable manifest access BEFORE writing any blob to blind storage so ViewOnly
     // principals are rejected cleanly by veil-server without touching storage.
+    // For non-restricted uploads with `--require-pq`, also enforce that the workspace WKEK
+    // envelope itself is wrapped with Post-Quantum Hybrid `X25519 + ML-KEM-768`.
     let manifest_ctx = unlock_manifest_for_mutation(
         ctx,
         session,
@@ -351,6 +351,7 @@ async fn encrypt_inner(
         &device_id,
         &keypair_handle,
         true,
+        args.require_pq && !args.restricted,
     )
     .await?;
 
@@ -373,6 +374,7 @@ async fn encrypt_inner(
             &device_id,
             &args.recipient_user,
             &BTreeSet::new(),
+            args.require_pq,
         )
         .await?
     } else {
@@ -422,8 +424,8 @@ async fn encrypt_inner(
                         recipient_dev,
                         cipher_suite,
                         1,
-                        wrap_alg,
                         recipient_pk,
+                        args.require_pq,
                     )
                 })?;
                 envelopes.push(wrapped);
@@ -653,7 +655,7 @@ async fn list_inner(
     let (wkek_buf, _) = keypair_handle.with_lock(|kp| {
         unwrap_workspace_key_from_server(
             manifest_env,
-            kp.secret_key(),
+            kp,
             core_ws_id.as_str(),
             device_id.as_str(),
             retrieved.current_key_version,
@@ -1131,6 +1133,7 @@ async fn update_inner(
         &device_id,
         &keypair_handle,
         false,
+        args.require_pq && is_team_pool,
     )
     .await?;
 
@@ -1168,7 +1171,6 @@ async fn update_inner(
     let old_dek_handle = ctx.registry.register_secret(old_dek_key);
 
     let new_cipher: CipherSuite = args.cipher.map_or(existing_cipher, Into::into);
-    let wrap_alg = wrap_algorithm_for_cipher(new_cipher);
 
     // Fetch existing blob to capture its VersionToken and decrypt ONLY its DocumentMetadata header.
     let (previous_blob_bytes, previous_blob_meta) =
@@ -1220,6 +1222,7 @@ async fn update_inner(
             &device_id,
             &args.recipient_user,
             &tracked_collaborators,
+            args.require_pq,
         )
         .await?
     };
@@ -1295,8 +1298,8 @@ async fn update_inner(
                         recipient_dev,
                         new_cipher,
                         new_key_version,
-                        wrap_alg,
                         recipient_pk,
+                        args.require_pq,
                     )
                 })?;
                 envelopes.push(wrapped);
@@ -1513,17 +1516,18 @@ async fn share_inner(
         )
         .await?;
 
-    let mut recipient_devices: Vec<(String, veil_crypto::X25519PublicKey)> = Vec::new();
+    let mut recipient_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
     for dev in &recipient_keys_resp.devices {
         if dev.status == "active" {
-            let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+            let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
+            pk.ensure_pq_if_required(&dev.device_id, args.require_pq)?;
             recipient_devices.push((dev.device_id.clone(), pk));
         }
     }
     if recipient_devices.is_empty() {
         keypair_handle.purge_now();
         return Err(CliError::InvalidInput(format!(
-            "recipient user `{recipient_user_id}` has no active enrolled X25519 devices"
+            "recipient user `{recipient_user_id}` has no active enrolled devices"
         )));
     }
 
@@ -1550,7 +1554,7 @@ async fn share_inner(
         if is_manifest {
             unwrap_workspace_key_from_server(
                 caller_env,
-                kp.secret_key(),
+                kp,
                 core_ws_id.as_str(),
                 device_id.as_str(),
                 current_key_version,
@@ -1559,7 +1563,7 @@ async fn share_inner(
         } else {
             unwrap_file_dek_from_server(
                 caller_env,
-                kp.secret_key(),
+                kp,
                 core_ws_id.as_str(),
                 resource_id.as_str(),
                 device_id.as_str(),
@@ -1569,7 +1573,6 @@ async fn share_inner(
         }
     })?;
     let unwrapped_key_handle = ctx.registry.register_secret(unwrapped_key);
-    let wrap_alg = wrap_algorithm_for_cipher(payload_cipher);
 
     // Re-wrap key client-side for every active recipient device.
     let mut new_envelopes: Vec<WrappedEnvelopeInputDto> =
@@ -1584,8 +1587,8 @@ async fn share_inner(
                     rec_dev_id,
                     payload_cipher,
                     current_key_version,
-                    wrap_alg,
                     rec_pk,
+                    args.require_pq,
                 )
             } else {
                 wrap_file_dek_for_server(
@@ -1596,8 +1599,8 @@ async fn share_inner(
                     rec_dev_id,
                     payload_cipher,
                     current_key_version,
-                    wrap_alg,
                     rec_pk,
+                    args.require_pq,
                 )
             }
         })?;
@@ -1634,6 +1637,7 @@ async fn share_inner(
             recipient_user_id,
             &recipient_devices,
             &keypair_handle,
+            args.require_pq,
         )
         .await;
         match res {
@@ -1701,8 +1705,9 @@ async fn share_and_record_in_manifest_best_effort(
     resource_id: &ResourceId,
     caller_device_id: &DeviceId,
     recipient_user_id: &UserId,
-    recipient_devices: &[(String, veil_crypto::X25519PublicKey)],
-    keypair_handle: &SharedSecretHandle<veil_crypto::ClientKeyPair>,
+    recipient_devices: &[(String, RecipientDevicePublicKey)],
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
+    require_pq: bool,
 ) -> Result<bool, CliError> {
     let Ok(manifest_res_id) = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID) else {
         return Ok(false);
@@ -1731,7 +1736,7 @@ async fn share_and_record_in_manifest_best_effort(
     let Ok((wkek, cipher_suite)) = keypair_handle.with_lock(|kp| {
         unwrap_workspace_key_from_server(
             caller_env,
-            kp.secret_key(),
+            kp,
             core_ws_id.as_str(),
             caller_device_id.as_str(),
             retrieved.current_key_version,
@@ -1748,7 +1753,6 @@ async fn share_and_record_in_manifest_best_effort(
         .and_then(|buf| PayloadKey::from_secret_buffer(buf).ok())
         .map(|key| ctx.registry.register_secret(key));
     let wkek_handle = ctx.registry.register_secret(wkek);
-    let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
 
     let mut wrapped_batch = Vec::with_capacity(recipient_devices.len());
     for (rec_dev_id, rec_pk) in recipient_devices {
@@ -1760,8 +1764,8 @@ async fn share_and_record_in_manifest_best_effort(
                 rec_dev_id,
                 cipher_suite,
                 wk_version,
-                wrap_alg,
                 rec_pk,
+                require_pq,
             )
         }) else {
             wkek_handle.purge_now();
@@ -1933,14 +1937,16 @@ fn set_manifest_shares(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn unlock_manifest_for_mutation(
     ctx: &CommandContext<'_>,
     session: &crate::session::LocalSession,
     core_ws_id: &WorkspaceId,
     storage_ws_id: &veil_storage::WorkspaceId,
     device_id: &DeviceId,
-    keypair_handle: &SharedSecretHandle<veil_crypto::ClientKeyPair>,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     require_editable: bool,
+    require_pq_wkek: bool,
 ) -> Result<Option<UnlockedManifestContext>, CliError> {
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let requested_mode = if require_editable {
@@ -1972,10 +1978,16 @@ async fn unlock_manifest_for_mutation(
                 device_id.as_str(),
                 resp.current_key_version,
             )?;
+            if require_pq_wkek && !envelope_is_pq_hybrid(manifest_env)? {
+                return Err(CliError::CapabilityDenied(format!(
+                    "workspace `{core_ws_id}` active WKEK envelope uses classical `{}` which is rejected under `--require-pq`; run `veil workspace rotate-wkek --workspace-id {core_ws_id}` to upgrade WKEK to Post-Quantum Hybrid `x25519-mlkem768`",
+                    manifest_env.wrap_algorithm
+                )));
+            }
             let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
                 unwrap_workspace_key_from_server(
                     manifest_env,
-                    kp.secret_key(),
+                    kp,
                     core_ws_id.as_str(),
                     device_id.as_str(),
                     resp.current_key_version,
@@ -2088,12 +2100,15 @@ where
     ))
 }
 
-/// Collects active X25519 device public keys for:
+/// Collects active device public keys (hybrid PQ or classical) for:
 /// - All active devices of the authenticated caller (`GET /v1/devices`)
 /// - Every explicitly passed `--recipient-user` (fails closed if user is not authorized or has no active devices)
 /// - Every previously tracked collaborator from `WorkspaceManifest` (pruning revoked/inactive users cleanly)
 ///
+/// When `require_pq` is `true`, fails closed immediately if any collected active device is classical-only.
+///
 /// Returns `(recipient_device_entries, surviving_collaborator_user_ids)`.
+#[allow(clippy::too_many_arguments)]
 async fn collect_target_device_pubkeys(
     ctx: &CommandContext<'_>,
     session: &crate::session::LocalSession,
@@ -2102,9 +2117,10 @@ async fn collect_target_device_pubkeys(
     caller_device_id: &DeviceId,
     explicit_recipient_users: &[String],
     tracked_collaborators: &BTreeSet<String>,
+    require_pq: bool,
 ) -> Result<
     (
-        Vec<(String, String, veil_crypto::X25519PublicKey)>,
+        Vec<(String, String, RecipientDevicePublicKey)>,
         BTreeSet<String>,
     ),
     CliError,
@@ -2117,7 +2133,8 @@ async fn collect_target_device_pubkeys(
     let own_devices = ctx.api.list_devices(&session.access_token).await?;
     for dev in &own_devices.devices {
         if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
+            pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
             recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
         }
     }
@@ -2145,14 +2162,15 @@ async fn collect_target_device_pubkeys(
         let mut added = 0usize;
         for dev in &resp.devices {
             if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
+                pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
                 recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
                 added += 1;
             }
         }
         if added == 0 {
             return Err(CliError::InvalidInput(format!(
-                "recipient user `{user_id}` has no active enrolled X25519 devices"
+                "recipient user `{user_id}` has no active enrolled devices"
             )));
         }
         surviving_collaborators.insert(user_id.as_str().to_owned());
@@ -2183,7 +2201,8 @@ async fn collect_target_device_pubkeys(
                 let mut added = 0usize;
                 for dev in &resp.devices {
                     if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                        let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                        let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
+                        pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
                         recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
                         added += 1;
                     }
@@ -2314,6 +2333,7 @@ mod tests {
             wrap_algorithm: "x25519-hkdf-sha256-aes-256-gcm".to_owned(),
             payload_cipher_suite: "aes-256-gcm".to_owned(),
             ephemeral_public_key_b64: String::new(),
+            kem_ciphertext_b64: None,
             nonce_b64: String::new(),
             wrapped_key_ciphertext_b64: String::new(),
             integrity_tag_b64: String::new(),

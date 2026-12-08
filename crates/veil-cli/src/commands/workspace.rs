@@ -23,10 +23,10 @@ use crate::commands::{
     unlock_device_keypair,
 };
 use crate::envelope_codec::{
-    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, decode_x25519_public_key_b64,
+    RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
     find_active_device_envelope, manifest_resource_attr_key, unwrap_document_dek_dual_mode,
-    unwrap_workspace_key_from_server, wrap_algorithm_for_cipher,
-    wrap_dek_with_workspace_key_for_server, wrap_workspace_key_for_server,
+    unwrap_workspace_key_from_server, wrap_dek_with_workspace_key_for_server,
+    wrap_workspace_key_for_server,
 };
 use crate::error::CliError;
 use crate::workspace_state::{LocalWorkspaceState, WORKSPACE_STATE_VERSION, WorkspaceStateStore};
@@ -73,9 +73,10 @@ pub struct WorkspaceMountOutput {
 ///
 /// Generates (or validates) an opaque [`veil_crypto::WorkspaceId`], generates a fresh
 /// 256-bit WKEK inside swap-pinned [`veil_crypto::SecretBuffer`] memory, wraps WKEK for
-/// the user's active enrolled X25519 device key(s), initializes and seals the encrypted
-/// [`WorkspaceManifest`] into `NextcloudSyncBackend`, publishes the wrapped WKEK envelope
-/// to `veil-server` when authorized, and purges all plaintext/key buffers before exit.
+/// the user's active enrolled device key(s) (automatically using Hybrid `X25519 + ML-KEM-768`
+/// for PQ-hybrid devices), initializes and seals the encrypted [`WorkspaceManifest`] into
+/// `NextcloudSyncBackend`, publishes the wrapped WKEK envelope to `veil-server` when
+/// authorized, and purges all plaintext/key buffers before exit.
 pub async fn create(
     ctx: &mut CommandContext<'_>,
     args: &WorkspaceCreateArgs,
@@ -92,7 +93,6 @@ pub async fn create(
     };
     let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
     let cipher_suite: CipherSuite = args.cipher.into();
-    let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
 
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let res = create_inner(
@@ -102,7 +102,6 @@ pub async fn create(
         &crypto_ws_id,
         &core_ws_id,
         cipher_suite,
-        wrap_alg,
     )
     .await;
     session.purge();
@@ -118,21 +117,20 @@ async fn create_inner(
     crypto_ws_id: &veil_crypto::WorkspaceId,
     core_ws_id: &WorkspaceId,
     cipher_suite: CipherSuite,
-    wrap_alg: veil_crypto::KeyWrapAlgorithm,
 ) -> Result<WorkspaceCreateOutput, CliError> {
     let device_id = resolve_device_id(session, args.device_id.as_deref())?;
     let keystore = load_device_keystore(ctx, session, &device_id)?;
-    let local_pubkey = keystore.public_key()?;
+    let local_pubkey = RecipientDevicePublicKey::from_keystore(&keystore)?;
 
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
     // Collect all active enrolled devices for the authenticated user so every active device
-    // receives a wrapped WKEK envelope.
+    // receives a wrapped WKEK envelope (hybrid PQ devices always receive hybrid envelopes).
     let device_list = ctx.api.list_devices(&session.access_token).await?;
-    let mut target_devices: Vec<(String, veil_crypto::X25519PublicKey)> = Vec::new();
+    let mut target_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
     for dev in &device_list.devices {
         if dev.status == "active" {
-            let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
             target_devices.push((dev.device_id.clone(), pk));
         }
     }
@@ -149,7 +147,7 @@ async fn create_inner(
     let wkek_handle = ctx.registry.register_secret(wkek_buf);
     let manifest_key_handle = ctx.registry.register_secret(wkek_for_manifest);
 
-    // Wrap WKEK for each active device using WorkspaceKeyEnvelope::wrap.
+    // Wrap WKEK for each active device (auto-hybrid for PQ devices; fail-closed if --require-pq).
     let mut wrapped_envelopes = Vec::with_capacity(target_devices.len());
     for (target_dev_id, target_pk) in &target_devices {
         let wrapped = wkek_handle.with_lock(|wkek| {
@@ -160,8 +158,8 @@ async fn create_inner(
                 target_dev_id,
                 cipher_suite,
                 1,
-                wrap_alg,
                 target_pk,
+                args.require_pq,
             )
         })?;
         wrapped_envelopes.push(wrapped);
@@ -694,16 +692,16 @@ async fn add_member_inner(
             )
             .await?;
 
-        let mut target_devices: Vec<(String, veil_crypto::X25519PublicKey)> = Vec::new();
+        let mut target_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
         for dev in &recipient_keys_resp.devices {
             if dev.status == "active" {
-                let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
                 target_devices.push((dev.device_id.clone(), pk));
             }
         }
         if target_devices.is_empty() {
             return Err(CliError::InvalidInput(format!(
-                "target user `{target_user_id}` has no active enrolled X25519 devices"
+                "target user `{target_user_id}` has no active enrolled devices"
             )));
         }
 
@@ -723,7 +721,7 @@ async fn add_member_inner(
         let (wkek_buf, cipher_suite) = keypair_handle.with_lock(|kp| {
             unwrap_workspace_key_from_server(
                 caller_env,
-                kp.secret_key(),
+                kp,
                 core_ws_id.as_str(),
                 device_id.as_str(),
                 wk_version,
@@ -733,7 +731,6 @@ async fn add_member_inner(
         keypair_handle.purge_now();
 
         let wkek_handle = ctx.registry.register_secret(wkek_buf);
-        let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
 
         // O(1) wrapping: wrap WKEK ONCE per active device of the new member.
         let mut wrapped_envelopes: Vec<WrappedEnvelopeInputDto> =
@@ -747,8 +744,8 @@ async fn add_member_inner(
                     rec_dev_id,
                     cipher_suite,
                     wk_version,
-                    wrap_alg,
                     rec_pk,
+                    args.require_pq,
                 )
             });
             match wrapped {
@@ -967,12 +964,12 @@ async fn add_device_inner(
     };
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
 
-    let mut candidate_devices: Vec<(String, veil_crypto::X25519PublicKey)> = Vec::new();
+    let mut candidate_devices: Vec<(String, RecipientDevicePublicKey)> = Vec::new();
     if target_user_id.as_str() == session.user_id.as_str() {
         let own_devices = ctx.api.list_devices(&session.access_token).await?;
         for dev in &own_devices.devices {
             if dev.status == "active" {
-                let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
                 candidate_devices.push((dev.device_id.clone(), pk));
             }
         }
@@ -990,7 +987,7 @@ async fn add_device_inner(
             .await?;
         for dev in &user_devices.devices {
             if dev.status == "active" {
-                let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
                 candidate_devices.push((dev.device_id.clone(), pk));
             }
         }
@@ -1007,7 +1004,7 @@ async fn add_device_inner(
     } else if candidate_devices.is_empty() {
         keypair_handle.purge_now();
         return Err(CliError::InvalidInput(format!(
-            "user `{target_user_id}` has no active enrolled X25519 devices"
+            "user `{target_user_id}` has no active enrolled devices"
         )));
     }
 
@@ -1021,7 +1018,7 @@ async fn add_device_inner(
     let (wkek_buf, cipher_suite) = keypair_handle.with_lock(|kp| {
         unwrap_workspace_key_from_server(
             caller_env,
-            kp.secret_key(),
+            kp,
             core_ws_id.as_str(),
             device_id.as_str(),
             wk_version,
@@ -1031,7 +1028,6 @@ async fn add_device_inner(
     keypair_handle.purge_now();
 
     let wkek_handle = ctx.registry.register_secret(wkek_buf);
-    let wrap_alg = wrap_algorithm_for_cipher(cipher_suite);
 
     let mut prepared: Vec<(String, WrappedEnvelopeInputDto)> =
         Vec::with_capacity(candidate_devices.len());
@@ -1044,8 +1040,8 @@ async fn add_device_inner(
                 rec_dev_id,
                 cipher_suite,
                 wk_version,
-                wrap_alg,
                 rec_pk,
+                args.require_pq,
             )
         })?;
         prepared.push((rec_dev_id.clone(), wrapped));
@@ -1242,7 +1238,7 @@ async fn rotate_wkek_inner(
     let (old_wkek_buf, existing_manifest_cipher) = keypair_handle.with_lock(|kp| {
         unwrap_workspace_key_from_server(
             caller_env,
-            kp.secret_key(),
+            kp,
             core_ws_id.as_str(),
             device_id.as_str(),
             previous_wk_version,
@@ -1252,7 +1248,6 @@ async fn rotate_wkek_inner(
     keypair_handle.purge_now();
 
     let new_manifest_cipher: CipherSuite = args.cipher.map_or(existing_manifest_cipher, Into::into);
-    let wrap_alg = wrap_algorithm_for_cipher(new_manifest_cipher);
 
     let old_wkek_key = PayloadKey::from_secret_buffer(old_wkek_buf.try_clone()?)?;
     let old_wkek_buf_handle = ctx.registry.register_secret(old_wkek_buf);
@@ -1317,7 +1312,7 @@ async fn rotate_wkek_inner(
     manifest_handle.purge_now();
     new_wkek_key_handle.purge_now();
 
-    // Step 5: Collect remaining active workspace members' active X25519 devices (strictly excluding removed members).
+    // Step 5: Collect remaining active workspace members' active devices (strictly excluding removed members).
     let roles_resp = ctx
         .api
         .list_workspace_roles(
@@ -1340,13 +1335,13 @@ async fn rotate_wkek_inner(
     remaining_member_ids.insert(session.user_id.clone());
 
     let mut seen_devices = BTreeSet::new();
-    let mut target_devices: Vec<(String, String, veil_crypto::X25519PublicKey)> = Vec::new();
+    let mut target_devices: Vec<(String, String, RecipientDevicePublicKey)> = Vec::new();
 
     // Always include all active devices of the authenticated caller.
     let own_devices = ctx.api.list_devices(&session.access_token).await?;
     for dev in &own_devices.devices {
         if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
             target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
         }
     }
@@ -1373,7 +1368,7 @@ async fn rotate_wkek_inner(
             Ok(resp) => {
                 for dev in &resp.devices {
                     if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-                        let pk = decode_x25519_public_key_b64(&dev.public_key_b64)?;
+                        let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
                         target_devices.push((dev.user_id.clone(), dev.device_id.clone(), pk));
                     }
                 }
@@ -1405,11 +1400,17 @@ async fn rotate_wkek_inner(
                 rec_dev_id,
                 new_manifest_cipher,
                 new_wk_version,
-                wrap_alg,
                 rec_pk,
+                args.require_pq,
             )
-        })?;
-        new_envelopes.push(wrapped);
+        });
+        match wrapped {
+            Ok(env) => new_envelopes.push(env),
+            Err(err) => {
+                new_wkek_buf_handle.purge_now();
+                return Err(err);
+            }
+        }
     }
     new_wkek_buf_handle.purge_now();
 
@@ -1596,7 +1597,7 @@ async fn rotate_all_inner(
     let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
         unwrap_workspace_key_from_server(
             manifest_env,
-            kp.secret_key(),
+            kp,
             core_ws_id.as_str(),
             device_id.as_str(),
             current_wk_version,

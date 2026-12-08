@@ -1,35 +1,171 @@
 //! Bridge between `veil-crypto` versioned key envelopes ([`FileKeyEnvelope`],
 //! [`WorkspaceKeyEnvelope`]) and the `veil-server` HTTP JSON wrapped-envelope wire contract.
 //!
+//! Supports both Post-Quantum Hybrid `X25519 + ML-KEM-768` (NIST FIPS 203) and legacy
+//! classical `X25519` device wrapping while enforcing a strict **no-silent-downgrade**
+//! invariant: any recipient device advertising `x25519-mlkem768` is ALWAYS wrapped with
+//! Hybrid `X25519 + ML-KEM-768`.
+//!
 //! # Zero-Knowledge Invariant
-//! Only X25519-wrapped key ciphertexts, ephemeral public keys, nonces, AEAD tags,
-//! and opaque AAD contexts ever cross the wire; unwrapped DEKs and WKEKs remain
+//! Only wrapped key ciphertexts, ML-KEM-768 ciphertexts, ephemeral public keys, nonces,
+//! AEAD tags, and opaque AAD contexts ever cross the wire; unwrapped DEKs and WKEKs remain
 //! strictly inside swap-pinned [`SecretBuffer`] pages on the client.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 pub use veil_core::WORKSPACE_MANIFEST_RESOURCE_ID;
-use veil_core::{DeviceId, ResourceId, WorkspaceId};
+use veil_core::{DeviceId, DeviceKeyAlgorithm, ResourceId, WorkspaceId};
 use veil_crypto::{
-    CipherSuite, ClientKeyPair, EncryptedWorkspaceManifest, EnvelopeScope, FileKeyEnvelope,
-    KEY_ENVELOPE_VERSION, KEY_LEN, KeyWrapAlgorithm, MemoryLockPolicy, NONCE_LEN, PayloadKey,
-    PurgeRegistry, SecretBuffer, SharedSecretHandle, TAG_LEN, WorkspaceKeyEnvelope,
-    WorkspaceWrappedDek, WrappedKeyEnvelope, X25519_PUBLIC_KEY_LEN, X25519PublicKey,
-    X25519SecretKey, resolve_workspace_key_version,
+    CipherSuite, EncryptedWorkspaceManifest, EnvelopeScope, FileKeyEnvelope, HybridPublicKey,
+    KEY_ENVELOPE_VERSION, KEY_LEN, KeyWrapAlgorithm, ML_KEM_768_CIPHERTEXT_LEN, MemoryLockPolicy,
+    MlKem768PublicKey, NONCE_LEN, PayloadKey, PurgeRegistry, SecretBuffer, SharedSecretHandle,
+    TAG_LEN, WorkspaceKeyEnvelope, WorkspaceWrappedDek, WrappedKeyEnvelope, X25519_PUBLIC_KEY_LEN,
+    X25519PublicKey, resolve_workspace_key_version,
 };
 use veil_storage::{BlobAddress, BlobId, StorageBackend};
 
 use crate::capability::ephemeral_retrieve_verified;
 use crate::client::{
-    KeyEnvelopeAccessResponseDto, VeilApiClient, WorkspaceWrappedDekDto,
-    WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto, WrappedKeyEnvelopeDto,
+    DeviceKeyDto, KeyEnvelopeAccessResponseDto, UserDevicePublicKeyDto, VeilApiClient,
+    WorkspaceWrappedDekDto, WorkspaceWrappedDekInputDto, WrappedEnvelopeInputDto,
+    WrappedKeyEnvelopeDto,
 };
 use crate::error::CliError;
+use crate::keystore::{EncryptedDeviceKeystore, UnlockedDeviceKeypair};
 use crate::session::{LocalSession, SessionStore};
 
 /// Canonical context AAD bound into `EncryptedWorkspaceManifest` sealing/opening.
 pub const WORKSPACE_MANIFEST_AAD_CONTEXT: &[u8] = b"veil-cli-workspace-manifest-v1";
+
+/// Validated recipient device public key parsed from server directory DTOs or local keystores.
+///
+/// Structurally enforces the no-silent-downgrade invariant:
+/// - `algorithm == "x25519-mlkem768"` MUST carry a valid 1,184-byte FIPS 203 ML-KEM-768 public key
+///   and ALWAYS produces [`Self::Hybrid`].
+/// - `algorithm == "x25519"` MUST NOT carry an ML-KEM-768 public key and produces [`Self::Classical`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecipientDevicePublicKey {
+    /// Legacy classical X25519 recipient device (32-byte public key).
+    Classical(X25519PublicKey),
+    /// Post-Quantum Hybrid `X25519 + ML-KEM-768` recipient device (32B X25519 + 1,184B ML-KEM-768).
+    Hybrid(Box<HybridPublicKey>),
+}
+
+impl RecipientDevicePublicKey {
+    /// Parses and validates a recipient device public key from raw server/keystore metadata,
+    /// failing closed on unknown algorithms, missing ML-KEM-768 keys for hybrid devices,
+    /// unexpected ML-KEM-768 keys on classical devices, or invalid FIPS 203 §7.2 encodings.
+    pub fn parse(
+        device_id: &str,
+        algorithm: &str,
+        public_key_b64: &str,
+        public_key_mlkem768_b64: Option<&str>,
+    ) -> Result<Self, CliError> {
+        let parsed_alg = DeviceKeyAlgorithm::parse(algorithm).map_err(|_| {
+            CliError::Serialization(format!(
+                "device `{device_id}` advertises unsupported key algorithm `{algorithm}`"
+            ))
+        })?;
+        let x25519 = decode_x25519_public_key_b64(public_key_b64)?;
+
+        match parsed_alg {
+            DeviceKeyAlgorithm::X25519 => {
+                if public_key_mlkem768_b64.is_some() {
+                    return Err(CliError::Serialization(format!(
+                        "classical device `{device_id}` unexpectedly supplied public_key_mlkem768_b64"
+                    )));
+                }
+                Ok(Self::Classical(x25519))
+            }
+            DeviceKeyAlgorithm::X25519MlKem768 => {
+                let mlkem_b64 = public_key_mlkem768_b64.ok_or_else(|| {
+                    CliError::Serialization(format!(
+                        "hybrid device `{device_id}` (`x25519-mlkem768`) is missing public_key_mlkem768_b64"
+                    ))
+                })?;
+                let ml_kem_768 = decode_mlkem768_public_key_b64(mlkem_b64)?;
+                Ok(Self::Hybrid(Box::new(HybridPublicKey {
+                    x25519,
+                    ml_kem_768,
+                })))
+            }
+        }
+    }
+
+    /// Parses a recipient device public key from a [`DeviceKeyDto`].
+    pub fn from_device_key_dto(dto: &DeviceKeyDto) -> Result<Self, CliError> {
+        Self::parse(
+            &dto.device_id,
+            &dto.algorithm,
+            &dto.public_key_b64,
+            dto.public_key_mlkem768_b64.as_deref(),
+        )
+    }
+
+    /// Parses a recipient device public key from a [`UserDevicePublicKeyDto`].
+    pub fn from_user_device_dto(dto: &UserDevicePublicKeyDto) -> Result<Self, CliError> {
+        Self::parse(
+            &dto.device_id,
+            &dto.algorithm,
+            &dto.public_key_b64,
+            dto.public_key_mlkem768_b64.as_deref(),
+        )
+    }
+
+    /// Parses a recipient device public key from an [`EncryptedDeviceKeystore`].
+    pub fn from_keystore(keystore: &EncryptedDeviceKeystore) -> Result<Self, CliError> {
+        Self::parse(
+            &keystore.device_id,
+            &keystore.algorithm,
+            &keystore.public_key_b64,
+            keystore.public_key_mlkem768_b64.as_deref(),
+        )
+    }
+
+    /// Returns `true` if this recipient device supports Post-Quantum Hybrid `X25519 + ML-KEM-768`.
+    #[must_use]
+    pub const fn is_hybrid(&self) -> bool {
+        matches!(self, Self::Hybrid(_))
+    }
+
+    /// Returns the canonical [`DeviceKeyAlgorithm`] of this recipient device.
+    #[must_use]
+    pub const fn algorithm(&self) -> DeviceKeyAlgorithm {
+        match self {
+            Self::Classical(_) => DeviceKeyAlgorithm::X25519,
+            Self::Hybrid(_) => DeviceKeyAlgorithm::X25519MlKem768,
+        }
+    }
+
+    /// Returns the 32-byte X25519 public key component.
+    #[must_use]
+    pub fn x25519(&self) -> &X25519PublicKey {
+        match self {
+            Self::Classical(pk) => pk,
+            Self::Hybrid(pk) => &pk.x25519,
+        }
+    }
+
+    /// Returns the [`HybridPublicKey`] if this recipient device is PQ-hybrid capable.
+    #[must_use]
+    pub fn hybrid(&self) -> Option<&HybridPublicKey> {
+        match self {
+            Self::Classical(_) => None,
+            Self::Hybrid(pk) => Some(pk.as_ref()),
+        }
+    }
+
+    /// Fails closed when `require_pq` is `true` and this recipient device is classical-only.
+    pub fn ensure_pq_if_required(&self, device_id: &str, require_pq: bool) -> Result<(), CliError> {
+        if require_pq && !self.is_hybrid() {
+            return Err(CliError::CapabilityDenied(format!(
+                "recipient device `{device_id}` uses classical `x25519` which is rejected under `--require-pq`; enroll a Post-Quantum Hybrid `x25519-mlkem768` device"
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Parses a `veil-server` canonical `payload_cipher_suite` wire string.
 pub fn parse_cipher_suite_str(raw: &str) -> Result<CipherSuite, CliError> {
@@ -42,12 +178,18 @@ pub fn parse_cipher_suite_str(raw: &str) -> Result<CipherSuite, CliError> {
     }
 }
 
-/// Parses a `veil-server` canonical `wrap_algorithm` wire string.
+/// Parses a `veil-server` canonical `wrap_algorithm` wire string (classical or PQ hybrid).
 pub fn parse_wrap_algorithm_str(raw: &str) -> Result<KeyWrapAlgorithm, CliError> {
     match raw.trim() {
         "x25519-hkdf-sha256-aes-256-gcm" => Ok(KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm),
         "x25519-hkdf-sha256-chacha20-poly1305" => {
             Ok(KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305)
+        }
+        "x25519-mlkem768-hkdf-sha256-aes-256-gcm" => {
+            Ok(KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm)
+        }
+        "x25519-mlkem768-hkdf-sha256-chacha20-poly1305" => {
+            Ok(KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305)
         }
         other => Err(CliError::Serialization(format!(
             "unsupported wrap_algorithm `{other}`"
@@ -55,12 +197,30 @@ pub fn parse_wrap_algorithm_str(raw: &str) -> Result<KeyWrapAlgorithm, CliError>
     }
 }
 
-/// Maps a payload [`CipherSuite`] to the corresponding asymmetric [`KeyWrapAlgorithm`].
+/// Returns `true` if `dto.wrap_algorithm` is a Post-Quantum Hybrid `x25519-mlkem768-*` suite.
+pub fn envelope_is_pq_hybrid(dto: &WrappedKeyEnvelopeDto) -> Result<bool, CliError> {
+    Ok(parse_wrap_algorithm_str(&dto.wrap_algorithm)?.is_hybrid())
+}
+
+/// Maps a payload [`CipherSuite`] to the corresponding classical asymmetric [`KeyWrapAlgorithm`].
 #[must_use]
 pub const fn wrap_algorithm_for_cipher(cipher: CipherSuite) -> KeyWrapAlgorithm {
-    match cipher {
-        CipherSuite::Aes256Gcm => KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
-        CipherSuite::ChaCha20Poly1305 => KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305,
+    KeyWrapAlgorithm::classical_for_cipher_suite(cipher)
+}
+
+/// Maps a payload [`CipherSuite`] and [`RecipientDevicePublicKey`] to the mandatory
+/// [`KeyWrapAlgorithm`], enforcing the **no-silent-downgrade** invariant:
+/// hybrid recipients ALWAYS receive Hybrid `X25519 + ML-KEM-768` wrapping.
+#[must_use]
+pub const fn wrap_algorithm_for_recipient(
+    cipher: CipherSuite,
+    recipient: &RecipientDevicePublicKey,
+) -> KeyWrapAlgorithm {
+    match recipient {
+        RecipientDevicePublicKey::Hybrid(_) => KeyWrapAlgorithm::hybrid_for_cipher_suite(cipher),
+        RecipientDevicePublicKey::Classical(_) => {
+            KeyWrapAlgorithm::classical_for_cipher_suite(cipher)
+        }
     }
 }
 
@@ -72,8 +232,20 @@ pub fn decode_x25519_public_key_b64(encoded: &str) -> Result<X25519PublicKey, Cl
     Ok(X25519PublicKey::try_from_slice(&raw)?)
 }
 
-/// Wraps a per-file 256-bit DEK (`SecretBuffer`) using [`FileKeyEnvelope::wrap`] and encodes
-/// it into the `veil-server` [`WrappedEnvelopeInputDto`] wire format.
+/// Decodes and FIPS 203 §7.2 validates a Base64-encoded 1,184-byte ML-KEM-768 encapsulation key.
+pub fn decode_mlkem768_public_key_b64(encoded: &str) -> Result<MlKem768PublicKey, CliError> {
+    let raw = BASE64_STANDARD.decode(encoded.trim()).map_err(|_| {
+        CliError::Serialization("ML-KEM-768 public_key_mlkem768_b64 is invalid Base64".to_owned())
+    })?;
+    Ok(MlKem768PublicKey::try_from_slice(&raw)?)
+}
+
+/// Wraps a per-file 256-bit DEK (`SecretBuffer`) for `recipient_pubkey` and encodes it into
+/// the `veil-server` [`WrappedEnvelopeInputDto`] wire format.
+///
+/// # Security Invariants
+/// - Hybrid recipient devices ALWAYS use [`FileKeyEnvelope::wrap_hybrid`] (no silent downgrade).
+/// - Classical recipient devices fail closed if `require_pq` is `true`.
 #[allow(clippy::too_many_arguments)]
 pub fn wrap_file_dek_for_server(
     dek: &SecretBuffer,
@@ -83,19 +255,34 @@ pub fn wrap_file_dek_for_server(
     recipient_device_id: &str,
     payload_cipher_suite: CipherSuite,
     key_version: u32,
-    wrap_algorithm: KeyWrapAlgorithm,
-    recipient_pubkey: &X25519PublicKey,
+    recipient_pubkey: &RecipientDevicePublicKey,
+    require_pq: bool,
 ) -> Result<WrappedEnvelopeInputDto, CliError> {
-    let envelope = FileKeyEnvelope::wrap(
-        dek,
-        workspace_id,
-        resource_id,
-        recipient_device_id,
-        payload_cipher_suite,
-        key_version,
-        wrap_algorithm,
-        recipient_pubkey,
-    )?;
+    recipient_pubkey.ensure_pq_if_required(recipient_device_id, require_pq)?;
+    let wrap_algorithm = wrap_algorithm_for_recipient(payload_cipher_suite, recipient_pubkey);
+
+    let envelope = match recipient_pubkey {
+        RecipientDevicePublicKey::Hybrid(hybrid_pk) => FileKeyEnvelope::wrap_hybrid(
+            dek,
+            workspace_id,
+            resource_id,
+            recipient_device_id,
+            payload_cipher_suite,
+            key_version,
+            wrap_algorithm,
+            hybrid_pk,
+        )?,
+        RecipientDevicePublicKey::Classical(x25519_pk) => FileKeyEnvelope::wrap(
+            dek,
+            workspace_id,
+            resource_id,
+            recipient_device_id,
+            payload_cipher_suite,
+            key_version,
+            wrap_algorithm,
+            x25519_pk,
+        )?,
+    };
 
     let aad_context = format!(
         "veil-v1:file:{workspace_id}:{resource_id}:{recipient_device_id}:{key_version}:{}",
@@ -111,12 +298,15 @@ pub fn wrap_file_dek_for_server(
 }
 
 /// Reconstructs a [`FileKeyEnvelope`] from a server [`WrappedKeyEnvelopeDto`] and unwraps
-/// the 256-bit DEK directly into a swap-pinned [`SecretBuffer`], failing closed if
-/// `dto.key_version != expected_key_version`.
+/// the 256-bit DEK directly into a swap-pinned [`SecretBuffer`], dispatching seamlessly across
+/// hybrid (`X25519 + ML-KEM-768`) and classical (`X25519`) envelopes.
+///
+/// Fails closed if `dto.key_version != expected_key_version`, if a hybrid envelope is presented
+/// to a legacy classical v1 keystore, or if `kem_ciphertext_b64` is missing/tampered.
 #[allow(clippy::too_many_arguments)]
 pub fn unwrap_file_dek_from_server(
     dto: &WrappedKeyEnvelopeDto,
-    client_privkey: &X25519SecretKey,
+    client_keypair: &UnlockedDeviceKeypair,
     expected_workspace_id: &str,
     expected_resource_id: &str,
     expected_device_id: &str,
@@ -131,6 +321,7 @@ pub fn unwrap_file_dek_from_server(
     }
     let payload_cipher_suite = parse_cipher_suite_str(&dto.payload_cipher_suite)?;
     let wrapped_key = decode_wrapped_key_from_server(dto, EnvelopeScope::File)?;
+    let is_hybrid = wrapped_key.algorithm.is_hybrid();
 
     let envelope = FileKeyEnvelope {
         format_version: KEY_ENVELOPE_VERSION,
@@ -142,18 +333,38 @@ pub fn unwrap_file_dek_from_server(
         wrapped_key,
     };
 
-    let dek = envelope.unwrap(
-        client_privkey,
-        expected_workspace_id,
-        expected_resource_id,
-        expected_device_id,
-        policy,
-    )?;
+    let dek = if is_hybrid {
+        let hybrid_kp = client_keypair.hybrid_keypair().ok_or_else(|| {
+            CliError::CapabilityDenied(format!(
+                "device `{expected_device_id}` unlocked a legacy classical v1 keystore and cannot unwrap Post-Quantum Hybrid envelope `{}`",
+                dto.wrap_algorithm
+            ))
+        })?;
+        envelope.unwrap_hybrid(
+            hybrid_kp,
+            expected_workspace_id,
+            expected_resource_id,
+            expected_device_id,
+            policy,
+        )?
+    } else {
+        envelope.unwrap(
+            client_keypair.x25519_secret_key(),
+            expected_workspace_id,
+            expected_resource_id,
+            expected_device_id,
+            policy,
+        )?
+    };
     Ok((dek, payload_cipher_suite))
 }
 
-/// Wraps a 256-bit Workspace Key (WKEK) using [`WorkspaceKeyEnvelope::wrap`] and encodes
-/// it into the `veil-server` [`WrappedEnvelopeInputDto`] wire format.
+/// Wraps a 256-bit Workspace Key (WKEK) for `recipient_pubkey` and encodes it into the
+/// `veil-server` [`WrappedEnvelopeInputDto`] wire format.
+///
+/// # Security Invariants
+/// - Hybrid recipient devices ALWAYS use [`WorkspaceKeyEnvelope::wrap_hybrid`] (no silent downgrade).
+/// - Classical recipient devices fail closed if `require_pq` is `true`.
 #[allow(clippy::too_many_arguments)]
 pub fn wrap_workspace_key_for_server(
     workspace_key: &SecretBuffer,
@@ -162,17 +373,30 @@ pub fn wrap_workspace_key_for_server(
     recipient_device_id: &str,
     payload_cipher_suite: CipherSuite,
     workspace_key_version: u32,
-    wrap_algorithm: KeyWrapAlgorithm,
-    recipient_pubkey: &X25519PublicKey,
+    recipient_pubkey: &RecipientDevicePublicKey,
+    require_pq: bool,
 ) -> Result<WrappedEnvelopeInputDto, CliError> {
-    let envelope = WorkspaceKeyEnvelope::wrap(
-        workspace_key,
-        workspace_id,
-        recipient_device_id,
-        workspace_key_version,
-        wrap_algorithm,
-        recipient_pubkey,
-    )?;
+    recipient_pubkey.ensure_pq_if_required(recipient_device_id, require_pq)?;
+    let wrap_algorithm = wrap_algorithm_for_recipient(payload_cipher_suite, recipient_pubkey);
+
+    let envelope = match recipient_pubkey {
+        RecipientDevicePublicKey::Hybrid(hybrid_pk) => WorkspaceKeyEnvelope::wrap_hybrid(
+            workspace_key,
+            workspace_id,
+            recipient_device_id,
+            workspace_key_version,
+            wrap_algorithm,
+            hybrid_pk,
+        )?,
+        RecipientDevicePublicKey::Classical(x25519_pk) => WorkspaceKeyEnvelope::wrap(
+            workspace_key,
+            workspace_id,
+            recipient_device_id,
+            workspace_key_version,
+            wrap_algorithm,
+            x25519_pk,
+        )?,
+    };
 
     let aad_context =
         format!("veil-v1:workspace:{workspace_id}:{recipient_device_id}:{workspace_key_version}");
@@ -186,11 +410,14 @@ pub fn wrap_workspace_key_for_server(
 }
 
 /// Reconstructs a [`WorkspaceKeyEnvelope`] from a server [`WrappedKeyEnvelopeDto`] and unwraps
-/// the 256-bit WKEK directly into a swap-pinned [`SecretBuffer`], failing closed if
-/// `dto.key_version != expected_key_version`.
+/// the 256-bit WKEK directly into a swap-pinned [`SecretBuffer`], dispatching seamlessly across
+/// hybrid (`X25519 + ML-KEM-768`) and classical (`X25519`) envelopes.
+///
+/// Fails closed if `dto.key_version != expected_key_version`, if a hybrid envelope is presented
+/// to a legacy classical v1 keystore, or if `kem_ciphertext_b64` is missing/tampered.
 pub fn unwrap_workspace_key_from_server(
     dto: &WrappedKeyEnvelopeDto,
-    client_privkey: &X25519SecretKey,
+    client_keypair: &UnlockedDeviceKeypair,
     expected_workspace_id: &str,
     expected_device_id: &str,
     expected_key_version: u32,
@@ -204,6 +431,7 @@ pub fn unwrap_workspace_key_from_server(
     }
     let payload_cipher_suite = parse_cipher_suite_str(&dto.payload_cipher_suite)?;
     let wrapped_key = decode_wrapped_key_from_server(dto, EnvelopeScope::Workspace)?;
+    let is_hybrid = wrapped_key.algorithm.is_hybrid();
 
     let envelope = WorkspaceKeyEnvelope {
         format_version: KEY_ENVELOPE_VERSION,
@@ -213,12 +441,22 @@ pub fn unwrap_workspace_key_from_server(
         wrapped_key,
     };
 
-    let wkek = envelope.unwrap(
-        client_privkey,
-        expected_workspace_id,
-        expected_device_id,
-        policy,
-    )?;
+    let wkek = if is_hybrid {
+        let hybrid_kp = client_keypair.hybrid_keypair().ok_or_else(|| {
+            CliError::CapabilityDenied(format!(
+                "device `{expected_device_id}` unlocked a legacy classical v1 keystore and cannot unwrap Post-Quantum Hybrid envelope `{}`",
+                dto.wrap_algorithm
+            ))
+        })?;
+        envelope.unwrap_hybrid(hybrid_kp, expected_workspace_id, expected_device_id, policy)?
+    } else {
+        envelope.unwrap(
+            client_keypair.x25519_secret_key(),
+            expected_workspace_id,
+            expected_device_id,
+            policy,
+        )?
+    };
     Ok((wkek, payload_cipher_suite))
 }
 
@@ -363,7 +601,7 @@ pub enum DekWrappingMode {
         /// Workspace key (`WKEK`) version under which the active DEK is currently wrapped.
         wk_version: u32,
     },
-    /// Legacy or `--restricted` per-device X25519 [`FileKeyEnvelope`] wrapping.
+    /// Legacy or `--restricted` per-device asymmetric [`FileKeyEnvelope`] wrapping.
     PerDeviceEnvelope,
 }
 
@@ -442,7 +680,8 @@ impl core::fmt::Debug for PreUnlockedWorkspaceKey {
 /// - When `retrieved.workspace_wrapped_dek` is `Some(wwd)`:
 ///   1. Reuses `pre_unlocked_wkek` if supplied, otherwise retrieves `res_workspace_manifest`
 ///      via [`ephemeral_retrieve_verified`] and unwraps current `WKEK(current_wk_version)`
-///      into `op_registry`-tracked swap-pinned memory.
+///      into `op_registry`-tracked swap-pinned memory (supporting both hybrid PQ and legacy
+///      classical WKEK envelopes).
 ///   2. If `wwd.wk_version == current_wk_version`, unwraps DEK directly under current `WKEK`.
 ///   3. If `wwd.wk_version < current_wk_version`, fetches and decrypts `EncryptedWorkspaceManifest`
 ///      from `backend`, walks the authenticated historical WKEK chain via
@@ -450,8 +689,8 @@ impl core::fmt::Debug for PreUnlockedWorkspaceKey {
 ///      scrubs the decrypted manifest and intermediate keys via `op_registry`.
 ///   4. Fails closed if `wwd.wk_version > current_wk_version` or if any authentication fails.
 /// - When `retrieved.workspace_wrapped_dek` is `None`:
-///   - Unwraps via per-device X25519 [`FileKeyEnvelope`] (failing closed if the caller does not
-///     hold an active device envelope, preserving strict `--restricted` isolation).
+///   - Unwraps via per-device hybrid or classical [`FileKeyEnvelope`] (failing closed if the
+///     caller does not hold an active device envelope, preserving strict `--restricted` isolation).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn unwrap_document_dek_dual_mode(
     api: &VeilApiClient,
@@ -464,7 +703,7 @@ pub async fn unwrap_document_dek_dual_mode(
     resource_id: &ResourceId,
     device_id: &DeviceId,
     retrieved: &KeyEnvelopeAccessResponseDto,
-    keypair_handle: &SharedSecretHandle<ClientKeyPair>,
+    keypair_handle: &SharedSecretHandle<UnlockedDeviceKeypair>,
     pre_unlocked_wkek: Option<&PreUnlockedWorkspaceKey>,
     now: DateTime<Utc>,
     policy: MemoryLockPolicy,
@@ -513,7 +752,7 @@ pub async fn unwrap_document_dek_dual_mode(
                 let (wkek_buf, _) = keypair_handle.with_lock(|kp| {
                     unwrap_workspace_key_from_server(
                         manifest_env,
-                        kp.secret_key(),
+                        kp,
                         workspace_id.as_str(),
                         device_id.as_str(),
                         manifest_retrieved.current_key_version,
@@ -626,7 +865,7 @@ pub async fn unwrap_document_dek_dual_mode(
         let (dek, cipher_suite) = keypair_handle.with_lock(|kp| {
             unwrap_file_dek_from_server(
                 envelope_dto,
-                kp.secret_key(),
+                kp,
                 workspace_id.as_str(),
                 resource_id.as_str(),
                 device_id.as_str(),
@@ -657,6 +896,26 @@ fn encode_wrapped_key_for_server(
     }
     let (ct_body, tag) = wrapped.wrapped_key_ciphertext.split_at(KEY_LEN);
 
+    let kem_ciphertext_b64 = if wrapped.algorithm.is_hybrid() {
+        let kem_ct = wrapped.kem_ciphertext.as_deref().ok_or_else(|| {
+            CliError::Serialization("hybrid wrapped key envelope missing kem_ciphertext".to_owned())
+        })?;
+        if kem_ct.len() != ML_KEM_768_CIPHERTEXT_LEN {
+            return Err(CliError::Serialization(format!(
+                "hybrid wrapped key envelope kem_ciphertext length mismatch: expected {ML_KEM_768_CIPHERTEXT_LEN}, got {}",
+                kem_ct.len()
+            )));
+        }
+        Some(BASE64_STANDARD.encode(kem_ct))
+    } else {
+        if wrapped.kem_ciphertext.is_some() {
+            return Err(CliError::Serialization(
+                "classical wrapped key envelope must not contain kem_ciphertext".to_owned(),
+            ));
+        }
+        None
+    };
+
     Ok(WrappedEnvelopeInputDto {
         recipient_user_id: recipient_user_id.to_owned(),
         recipient_device_id: recipient_device_id.to_owned(),
@@ -664,6 +923,7 @@ fn encode_wrapped_key_for_server(
         wrap_algorithm: wrapped.algorithm.as_str().to_owned(),
         payload_cipher_suite: payload_cipher_suite.as_str().to_owned(),
         ephemeral_public_key_b64: BASE64_STANDARD.encode(&wrapped.ephemeral_public_key),
+        kem_ciphertext_b64,
         nonce_b64: BASE64_STANDARD.encode(&wrapped.nonce),
         wrapped_key_ciphertext_b64: BASE64_STANDARD.encode(ct_body),
         integrity_tag_b64: BASE64_STANDARD.encode(tag),
@@ -688,6 +948,32 @@ fn decode_wrapped_key_from_server(
             "envelope ephemeral_public_key length mismatch".to_owned(),
         ));
     }
+
+    let kem_ciphertext = if algorithm.is_hybrid() {
+        let encoded = dto.kem_ciphertext_b64.as_deref().ok_or_else(|| {
+            CliError::Serialization(format!(
+                "hybrid envelope `{}` is missing required kem_ciphertext_b64",
+                dto.wrap_algorithm
+            ))
+        })?;
+        let decoded = BASE64_STANDARD.decode(encoded.trim()).map_err(|_| {
+            CliError::Serialization("envelope kem_ciphertext_b64 is invalid Base64".to_owned())
+        })?;
+        if decoded.len() != ML_KEM_768_CIPHERTEXT_LEN {
+            return Err(CliError::Serialization(format!(
+                "envelope kem_ciphertext length mismatch: expected {ML_KEM_768_CIPHERTEXT_LEN}, got {}",
+                decoded.len()
+            )));
+        }
+        Some(decoded)
+    } else {
+        if dto.kem_ciphertext_b64.is_some() {
+            return Err(CliError::Serialization(
+                "classical envelope must not include kem_ciphertext_b64".to_owned(),
+            ));
+        }
+        None
+    };
 
     let nonce = BASE64_STANDARD
         .decode(dto.nonce_b64.trim())
@@ -726,7 +1012,7 @@ fn decode_wrapped_key_from_server(
         scope,
         key_version: dto.key_version,
         ephemeral_public_key,
-        kem_ciphertext: None,
+        kem_ciphertext,
         nonce,
         wrapped_key_ciphertext: combined_ct,
     })
@@ -764,7 +1050,7 @@ pub fn find_active_device_envelope<'a>(
 mod tests {
     use chrono::Utc;
     use uuid::Uuid;
-    use veil_crypto::{ClientKeyPair, CryptoError, generate_symmetric_key};
+    use veil_crypto::{ClientKeyPair, CryptoError, HybridClientKeyPair, generate_symmetric_key};
 
     use super::*;
 
@@ -783,6 +1069,7 @@ mod tests {
             wrap_algorithm: input.wrap_algorithm,
             payload_cipher_suite: input.payload_cipher_suite,
             ephemeral_public_key_b64: input.ephemeral_public_key_b64,
+            kem_ciphertext_b64: input.kem_ciphertext_b64,
             nonce_b64: input.nonce_b64,
             wrapped_key_ciphertext_b64: input.wrapped_key_ciphertext_b64,
             integrity_tag_b64: input.integrity_tag_b64,
@@ -794,8 +1081,11 @@ mod tests {
     }
 
     #[test]
-    fn file_and_workspace_envelopes_roundtrip_and_reject_cross_scope_or_aad_tampering() {
-        let kp = ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap();
+    fn classical_file_and_workspace_envelopes_roundtrip_and_reject_cross_scope() {
+        let kp = UnlockedDeviceKeypair::Classical(
+            ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        );
+        let recipient = RecipientDevicePublicKey::Classical(*kp.x25519_public_key());
         let dek = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
         let wkek = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
 
@@ -807,15 +1097,20 @@ mod tests {
             "dev_alice_01",
             CipherSuite::ChaCha20Poly1305,
             3,
-            KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305,
-            kp.public_key(),
+            &recipient,
+            false,
         )
         .unwrap();
+        assert_eq!(
+            file_input.wrap_algorithm,
+            "x25519-hkdf-sha256-chacha20-poly1305"
+        );
+        assert!(file_input.kem_ciphertext_b64.is_none());
         let file_dto = to_server_dto("ws_alpha", "res_doc_01", file_input);
 
         let (recovered_dek, suite) = unwrap_file_dek_from_server(
             &file_dto,
-            kp.secret_key(),
+            &kp,
             "ws_alpha",
             "res_doc_01",
             "dev_alice_01",
@@ -830,7 +1125,7 @@ mod tests {
         assert!(matches!(
             unwrap_file_dek_from_server(
                 &file_dto,
-                kp.secret_key(),
+                &kp,
                 "ws_alpha",
                 "res_doc_01",
                 "dev_alice_01",
@@ -844,7 +1139,7 @@ mod tests {
         assert!(matches!(
             unwrap_workspace_key_from_server(
                 &file_dto,
-                kp.secret_key(),
+                &kp,
                 "ws_alpha",
                 "dev_alice_01",
                 3,
@@ -861,15 +1156,17 @@ mod tests {
             "dev_alice_01",
             CipherSuite::Aes256Gcm,
             1,
-            KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
-            kp.public_key(),
+            &recipient,
+            false,
         )
         .unwrap();
+        assert_eq!(ws_input.wrap_algorithm, "x25519-hkdf-sha256-aes-256-gcm");
+        assert!(ws_input.kem_ciphertext_b64.is_none());
         let ws_dto = to_server_dto("ws_alpha", WORKSPACE_MANIFEST_RESOURCE_ID, ws_input);
 
         let (recovered_wkek, ws_suite) = unwrap_workspace_key_from_server(
             &ws_dto,
-            kp.secret_key(),
+            &kp,
             "ws_alpha",
             "dev_alice_01",
             1,
@@ -883,7 +1180,7 @@ mod tests {
         assert!(matches!(
             unwrap_workspace_key_from_server(
                 &ws_dto,
-                kp.secret_key(),
+                &kp,
                 "ws_alpha",
                 "dev_alice_01",
                 2,
@@ -891,6 +1188,216 @@ mod tests {
             ),
             Err(CliError::CapabilityDenied(_))
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hybrid_envelopes_roundtrip_reject_kem_tamper_classical_keystore_and_require_pq() {
+        let hybrid_kp = UnlockedDeviceKeypair::Hybrid(Box::new(
+            HybridClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        ));
+        let classical_kp = UnlockedDeviceKeypair::Classical(
+            ClientKeyPair::generate(MemoryLockPolicy::NoLock).unwrap(),
+        );
+        let hybrid_recipient = RecipientDevicePublicKey::Hybrid(Box::new(
+            hybrid_kp.hybrid_public_key().unwrap().clone(),
+        ));
+        let classical_recipient =
+            RecipientDevicePublicKey::Classical(*classical_kp.x25519_public_key());
+        let dek = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+        let wkek = generate_symmetric_key(MemoryLockPolicy::NoLock).unwrap();
+
+        // Hybrid recipient ALWAYS selects hybrid wrap algorithm and emits 1,088-byte kem_ciphertext.
+        let file_input = wrap_file_dek_for_server(
+            &dek,
+            "ws_pq",
+            "res_doc_pq",
+            "usr_alice",
+            "dev_pq_01",
+            CipherSuite::Aes256Gcm,
+            1,
+            &hybrid_recipient,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            file_input.wrap_algorithm,
+            "x25519-mlkem768-hkdf-sha256-aes-256-gcm"
+        );
+        let kem_b64 = file_input.kem_ciphertext_b64.clone().unwrap();
+        assert_eq!(
+            BASE64_STANDARD.decode(&kem_b64).unwrap().len(),
+            ML_KEM_768_CIPHERTEXT_LEN
+        );
+        // Debug formatting must strictly redact kem_ciphertext_b64.
+        let input_dbg = format!("{file_input:?}");
+        assert!(!input_dbg.contains(&kem_b64));
+        assert!(input_dbg.contains("[REDACTED]"));
+
+        let file_dto = to_server_dto("ws_pq", "res_doc_pq", file_input);
+        let dto_dbg = format!("{file_dto:?}");
+        assert!(!dto_dbg.contains(&kem_b64));
+
+        // Hybrid keypair unwraps cleanly.
+        let (recovered_dek, suite) = unwrap_file_dek_from_server(
+            &file_dto,
+            &hybrid_kp,
+            "ws_pq",
+            "res_doc_pq",
+            "dev_pq_01",
+            1,
+            MemoryLockPolicy::NoLock,
+        )
+        .unwrap();
+        assert_eq!(suite, CipherSuite::Aes256Gcm);
+        assert_eq!(recovered_dek.as_slice(), dek.as_slice());
+
+        // Legacy classical v1 keystore MUST fail closed on hybrid envelopes.
+        assert!(matches!(
+            unwrap_file_dek_from_server(
+                &file_dto,
+                &classical_kp,
+                "ws_pq",
+                "res_doc_pq",
+                "dev_pq_01",
+                1,
+                MemoryLockPolicy::NoLock,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        // Flipping 1 byte of kem_ciphertext_b64 MUST fail closed (ML-KEM implicit rejection -> AEAD failure).
+        let mut tampered_kem_dto = file_dto.clone();
+        let mut kem_bytes = BASE64_STANDARD
+            .decode(tampered_kem_dto.kem_ciphertext_b64.as_deref().unwrap())
+            .unwrap();
+        kem_bytes[42] ^= 0x01;
+        tampered_kem_dto.kem_ciphertext_b64 = Some(BASE64_STANDARD.encode(&kem_bytes));
+        assert!(matches!(
+            unwrap_file_dek_from_server(
+                &tampered_kem_dto,
+                &hybrid_kp,
+                "ws_pq",
+                "res_doc_pq",
+                "dev_pq_01",
+                1,
+                MemoryLockPolicy::NoLock,
+            ),
+            Err(CliError::Crypto(CryptoError::AuthenticationFailed))
+        ));
+
+        // Hybrid workspace key envelope roundtrip (ChaCha20-Poly1305) + hybrid keypair reading pre-migration classical WKEK.
+        let ws_input = wrap_workspace_key_for_server(
+            &wkek,
+            "ws_pq",
+            "usr_alice",
+            "dev_pq_01",
+            CipherSuite::ChaCha20Poly1305,
+            2,
+            &hybrid_recipient,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            ws_input.wrap_algorithm,
+            "x25519-mlkem768-hkdf-sha256-chacha20-poly1305"
+        );
+        let ws_dto = to_server_dto("ws_pq", WORKSPACE_MANIFEST_RESOURCE_ID, ws_input);
+        let (recovered_wkek, ws_suite) = unwrap_workspace_key_from_server(
+            &ws_dto,
+            &hybrid_kp,
+            "ws_pq",
+            "dev_pq_01",
+            2,
+            MemoryLockPolicy::NoLock,
+        )
+        .unwrap();
+        assert_eq!(ws_suite, CipherSuite::ChaCha20Poly1305);
+        assert_eq!(recovered_wkek.as_slice(), wkek.as_slice());
+
+        // Hybrid keypair can also unwrap pre-migration classical envelopes targeting its X25519 key.
+        let legacy_wrapped_for_hybrid_x25519 = wrap_workspace_key_for_server(
+            &wkek,
+            "ws_pq",
+            "usr_alice",
+            "dev_pq_01",
+            CipherSuite::Aes256Gcm,
+            1,
+            &RecipientDevicePublicKey::Classical(*hybrid_kp.x25519_public_key()),
+            false,
+        )
+        .unwrap();
+        let legacy_dto = to_server_dto(
+            "ws_pq",
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            legacy_wrapped_for_hybrid_x25519,
+        );
+        let (legacy_wkek, _) = unwrap_workspace_key_from_server(
+            &legacy_dto,
+            &hybrid_kp,
+            "ws_pq",
+            "dev_pq_01",
+            1,
+            MemoryLockPolicy::NoLock,
+        )
+        .unwrap();
+        assert_eq!(legacy_wkek.as_slice(), wkek.as_slice());
+
+        // require_pq == true MUST reject classical-only recipient devices fail-closed.
+        assert!(matches!(
+            wrap_file_dek_for_server(
+                &dek,
+                "ws_pq",
+                "res_doc_pq",
+                "usr_bob",
+                "dev_classic_01",
+                CipherSuite::Aes256Gcm,
+                1,
+                &classical_recipient,
+                true,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            wrap_workspace_key_for_server(
+                &wkek,
+                "ws_pq",
+                "usr_bob",
+                "dev_classic_01",
+                CipherSuite::Aes256Gcm,
+                1,
+                &classical_recipient,
+                true,
+            ),
+            Err(CliError::CapabilityDenied(_))
+        ));
+
+        // Strict RecipientDevicePublicKey parsing fails closed on mismatched algorithm/ML-KEM key.
+        let valid_x25519_b64 = BASE64_STANDARD.encode(classical_kp.x25519_public_key().as_bytes());
+        let valid_mlkem_b64 =
+            BASE64_STANDARD.encode(hybrid_kp.hybrid_public_key().unwrap().ml_kem_768.as_bytes());
+        assert!(
+            RecipientDevicePublicKey::parse("dev_1", "x25519-mlkem768", &valid_x25519_b64, None)
+                .is_err()
+        );
+        assert!(
+            RecipientDevicePublicKey::parse(
+                "dev_2",
+                "x25519",
+                &valid_x25519_b64,
+                Some(&valid_mlkem_b64)
+            )
+            .is_err()
+        );
+        assert!(
+            RecipientDevicePublicKey::parse(
+                "dev_3",
+                "x25519-mlkem768",
+                &valid_x25519_b64,
+                Some(&BASE64_STANDARD.encode([0xFFu8; 1184]))
+            )
+            .is_err()
+        );
     }
 
     #[test]

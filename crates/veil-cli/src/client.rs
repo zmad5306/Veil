@@ -197,8 +197,12 @@ pub struct DeviceKeyDto {
     pub user_id: String,
     /// Standard Base64-encoded 32-byte X25519 public key.
     pub public_key_b64: String,
-    /// Asymmetric key algorithm (`x25519`).
+    /// Asymmetric key algorithm (`x25519` or `x25519-mlkem768`).
     pub algorithm: String,
+    /// Standard Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key
+    /// (present iff `algorithm == "x25519-mlkem768"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_mlkem768_b64: Option<String>,
     /// Device trust posture (`untrusted`, `trusted`, `managed`).
     pub trust_posture: String,
     /// Server-controlled hardware isolation posture (`software_only` by default).
@@ -240,7 +244,7 @@ pub struct DeviceRevokeDto {
 
 /// Client-wrapped key envelope submitted to `veil-server` create/share/rotate endpoints.
 ///
-/// Redacts ciphertext, nonce, tag, ephemeral key, and AAD fields in `Debug`.
+/// Redacts ciphertext, KEM ciphertext, nonce, tag, ephemeral key, and AAD fields in `Debug`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WrappedEnvelopeInputDto {
     /// Target recipient user identifier.
@@ -255,6 +259,10 @@ pub struct WrappedEnvelopeInputDto {
     pub payload_cipher_suite: String,
     /// Standard Base64-encoded 32-byte ephemeral X25519 public key.
     pub ephemeral_public_key_b64: String,
+    /// Standard Base64-encoded 1,088-byte ML-KEM-768 ciphertext
+    /// (present iff `wrap_algorithm` is a hybrid `x25519-mlkem768-*` suite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_ciphertext_b64: Option<String>,
     /// Standard Base64-encoded 12-byte AEAD nonce.
     pub nonce_b64: String,
     /// Standard Base64-encoded wrapped symmetric key ciphertext body.
@@ -274,6 +282,10 @@ impl fmt::Debug for WrappedEnvelopeInputDto {
             .field("wrap_algorithm", &self.wrap_algorithm)
             .field("payload_cipher_suite", &self.payload_cipher_suite)
             .field("ephemeral_public_key_b64", &"[REDACTED]")
+            .field(
+                "kem_ciphertext_b64",
+                &self.kem_ciphertext_b64.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("nonce_b64", &"[REDACTED]")
             .field("wrapped_key_ciphertext_b64", &"[REDACTED]")
             .field("integrity_tag_b64", &"[REDACTED]")
@@ -305,6 +317,10 @@ pub struct WrappedKeyEnvelopeDto {
     pub payload_cipher_suite: String,
     /// Standard Base64-encoded 32-byte ephemeral X25519 public key.
     pub ephemeral_public_key_b64: String,
+    /// Standard Base64-encoded 1,088-byte ML-KEM-768 ciphertext
+    /// (present iff `wrap_algorithm` is a hybrid `x25519-mlkem768-*` suite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_ciphertext_b64: Option<String>,
     /// Standard Base64-encoded 12-byte AEAD nonce.
     pub nonce_b64: String,
     /// Standard Base64-encoded wrapped symmetric key ciphertext body.
@@ -334,6 +350,10 @@ impl fmt::Debug for WrappedKeyEnvelopeDto {
             .field("wrap_algorithm", &self.wrap_algorithm)
             .field("payload_cipher_suite", &self.payload_cipher_suite)
             .field("ephemeral_public_key_b64", &"[REDACTED]")
+            .field(
+                "kem_ciphertext_b64",
+                &self.kem_ciphertext_b64.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("nonce_b64", &"[REDACTED]")
             .field("wrapped_key_ciphertext_b64", &"[REDACTED]")
             .field("integrity_tag_b64", &"[REDACTED]")
@@ -636,7 +656,7 @@ pub struct ShareResourceEnvelopesResponseDto {
     pub envelope_ids: Vec<Uuid>,
 }
 
-/// Active device X25519 public key item returned by `GET /v1/users/{user_id}/devices/public-keys`.
+/// Active device public key item returned by `GET /v1/users/{user_id}/devices/public-keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDevicePublicKeyDto {
     /// Opaque device identifier.
@@ -645,8 +665,12 @@ pub struct UserDevicePublicKeyDto {
     pub user_id: String,
     /// Standard Base64-encoded 32-byte X25519 public key.
     pub public_key_b64: String,
-    /// Asymmetric algorithm (`x25519`).
+    /// Asymmetric algorithm (`x25519` or `x25519-mlkem768`).
     pub algorithm: String,
+    /// Standard Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key
+    /// (present iff `algorithm == "x25519-mlkem768"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_mlkem768_b64: Option<String>,
     /// Device trust posture.
     pub trust_posture: String,
     /// Server-controlled hardware isolation posture (`software_only` by default).
@@ -663,7 +687,7 @@ pub struct UserDevicePublicKeyDto {
 pub struct UserDevicePublicKeysResponseDto {
     /// Target user identifier.
     pub user_id: String,
-    /// Active registered X25519 device public keys for `user_id`.
+    /// Active registered device public keys for `user_id`.
     pub devices: Vec<UserDevicePublicKeyDto>,
 }
 
@@ -691,6 +715,10 @@ struct TotpCodePayload<'a> {
 struct DeviceEnrollPayload<'a> {
     device_id: &'a str,
     public_key_b64: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    algorithm: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key_mlkem768_b64: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<&'a str>,
 }
@@ -935,9 +963,11 @@ impl VeilApiClient {
         parse_json_response(resp).await
     }
 
-    /// Enrolls a client's 32-byte X25519 public key via `POST /v1/devices/enroll`.
+    /// Enrolls a client's 32-byte X25519 public key via `POST /v1/devices/enroll`
+    /// using the classical `"x25519"` algorithm.
     ///
-    /// Strictly transmits ONLY `device_id`, `public_key_b64`, and optional `label`.
+    /// For hybrid Post-Quantum enrollment (`"x25519-mlkem768"`), use
+    /// [`Self::enroll_device_with_algorithm`].
     pub async fn enroll_device(
         &self,
         access_token: &SecretText,
@@ -946,9 +976,39 @@ impl VeilApiClient {
         public_key_b64: &str,
         label: Option<&str>,
     ) -> Result<DeviceKeyDto, CliError> {
+        self.enroll_device_with_algorithm(
+            access_token,
+            step_up_token,
+            device_id,
+            public_key_b64,
+            None,
+            None,
+            label,
+        )
+        .await
+    }
+
+    /// Enrolls a client's device public key(s) via `POST /v1/devices/enroll`, supporting
+    /// both Post-Quantum Hybrid (`"x25519-mlkem768"` + 1,184B `public_key_mlkem768_b64`)
+    /// and legacy classical (`"x25519"`) devices.
+    ///
+    /// Strictly transmits ONLY public keys, `device_id`, `algorithm`, and optional `label`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enroll_device_with_algorithm(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        device_id: &DeviceId,
+        public_key_b64: &str,
+        algorithm: Option<&str>,
+        public_key_mlkem768_b64: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<DeviceKeyDto, CliError> {
         let payload = DeviceEnrollPayload {
             device_id: device_id.as_str(),
             public_key_b64,
+            algorithm,
+            public_key_mlkem768_b64,
             label,
         };
         let resp = self

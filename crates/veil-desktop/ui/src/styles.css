@@ -305,3 +305,42 @@ body {
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
+
+.crypto-posture-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.crypto-posture-badge {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.crypto-posture-pq-hybrid {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.crypto-posture-classical {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.crypto-posture-pending {
+  border-color: var(--accent-strong);
+  color: var(--accent);
+}
+
+.crypto-posture-detail {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+

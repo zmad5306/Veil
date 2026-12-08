@@ -3683,7 +3683,7 @@ async fn read_manifest_shares_for_resource(
     let keypair = keystore.unlock(&pass, &registry).unwrap();
     let (wkek_buf, _cipher) = veil_cli::envelope_codec::unwrap_workspace_key_from_server(
         env,
-        keypair.secret_key(),
+        &keypair,
         ws_id,
         device_id_str,
         retrieved.current_key_version,
