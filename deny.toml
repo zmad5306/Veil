@@ -1,0 +1,80 @@
+# Veil Rust supply-chain policy (`cargo-deny` v2 format; Issue #127)
+# Enforce RustSec advisories, verified OSS licenses, critical crypto crate
+# single-version invariants, wildcard bans, and crates.io-only sourcing.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = false
+
+[advisories]
+db-path = "$CARGO_HOME/advisory-dbs"
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+unused-ignored-advisory = "warn"
+ignore = [
+    # Direct + sqlx 0.8 transitive dependency; no drop-in semver replacement until
+    # sqlx + workspace migrate from chrono to jiff.
+    { id = "RUSTSEC-2026-0543", reason = "chrono@0.4.45 is unmaintained; required by sqlx 0.8 chrono feature and workspace crates — tracked for future jiff migration", expiry = "2027-06-30" },
+    # curve25519-dalek@4.1.3 via x25519-dalek@2.0.1: RustSec explicitly confirms
+    # stable Rust toolchains and x25519-dalek x-only Montgomery multiplication
+    # are unaffected (bug requires nightly + AVX-512 Edwards/Ristretto).
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek@4.1.3 AVX-512 advisory does not affect stable Rust (pinned 1.100.1) or x25519-dalek x-only multiplication; tracked for x25519-dalek 3.x upgrade", expiry = "2027-06-30" },
+]
+
+[licenses]
+confidence-threshold = 0.93
+# Minimal verified permissive OSS allow-list matching Cargo.lock.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+# Scope weak-copyleft MPL-2.0 strictly to existing transitive Tauri dependencies
+# so no new dependency can silently introduce MPL-2.0.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    { crate = "fips203", deny-multiple-versions = true, reason = "Enforce single audited ML-KEM-768 implementation" },
+    { crate = "aes-gcm", deny-multiple-versions = true, reason = "Enforce single audited AES-GCM implementation" },
+    { crate = "x25519-dalek", deny-multiple-versions = true, reason = "Enforce single audited X25519 implementation" },
+    { crate = "ed25519-dalek", deny-multiple-versions = true, reason = "Enforce single audited Ed25519 implementation" },
+    { crate = "argon2", deny-multiple-versions = true, reason = "Enforce single audited Argon2 KDF implementation" },
+    { crate = "zeroize", deny-multiple-versions = true, reason = "Enforce single audited memory-zeroization implementation" },
+    { crate = "rustls", deny-multiple-versions = true, reason = "Enforce single audited TLS stack version" },
+    { crate = "ring", deny-multiple-versions = true, reason = "Enforce single audited ring cryptography implementation" },
+]
+
+[bans.workspace-dependencies]
+duplicates = "warn"
+include-path-dependencies = false
+unused = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
