@@ -146,6 +146,10 @@ body {
   padding: 18px;
 }
 
+.card-full {
+  grid-column: 1 / -1;
+}
+
 .card-title {
   margin: 0 0 14px;
   font-size: 1rem;
@@ -197,6 +201,10 @@ body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.form-inline .field,
+.wb-switcher-bar .field {
   flex: 1 1 200px;
 }
 

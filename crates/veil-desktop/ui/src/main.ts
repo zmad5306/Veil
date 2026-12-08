@@ -1360,7 +1360,7 @@ async function openDocumentInEditor(doc: OpenDocumentSessionDto): Promise<void> 
 function renderActiveDocumentsCard(
   pendingMounts: PendingWatermarkMount[],
 ): HTMLElement {
-  const card = el("section", "card");
+  const card = el("section", "card card-full");
   card.id = "veil-active-documents-panel";
   card.appendChild(el("h2", "card-title", "Open Documents"));
 
