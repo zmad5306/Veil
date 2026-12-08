@@ -18,6 +18,7 @@ use sqlx::{PgPool, Row as _};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::RwLock;
 use uuid::Uuid;
+use veil_core::crypto::KeyWrapAlgorithm;
 use veil_core::storage::BlobId;
 use veil_core::{
     DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
@@ -36,7 +37,8 @@ use crate::keys::{
     UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
     WrappedKeyEnvelopeRecord, parse_cipher_suite, parse_symmetric_wrap_algorithm,
     parse_wrap_algorithm, validate_classification_tags, validate_device_record,
-    validate_workspace_wrapped_dek, validate_wrapped_envelope,
+    validate_envelope_device_algorithm_compatibility, validate_workspace_wrapped_dek,
+    validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
@@ -826,6 +828,7 @@ const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_device_hardwar
 const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_workspace_wrapped_file_keys.sql");
 const MIGRATION_0006_SQL: &str =
     include_str!("../migrations/0006_workspace_wrapped_deks_non_manifest_check.sql");
+const MIGRATION_0007_SQL: &str = include_str!("../migrations/0007_post_quantum_hybrid_kem.sql");
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
@@ -838,6 +841,7 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
         "0006_workspace_wrapped_deks_non_manifest_check",
         MIGRATION_0006_SQL,
     ),
+    (7, "0007_post_quantum_hybrid_kem", MIGRATION_0007_SQL),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -2467,6 +2471,7 @@ fn validate_envelope_for_state(
             message: "cannot store wrapped key envelope for a revoked device".to_owned(),
         });
     }
+    validate_envelope_device_algorithm_compatibility(device.algorithm, envelope.wrap_algorithm)?;
     if let Some(existing) = state.envelopes.values().find(|existing| {
         existing.workspace_id == envelope.workspace_id
             && existing.resource_id == envelope.resource_id
@@ -3626,6 +3631,9 @@ fn parse_device_key_row(row: &sqlx::postgres::PgRow) -> Result<DevicePublicKeyRe
     let pk_vec: Vec<u8> = row
         .try_get("public_key_x25519")
         .map_err(|e| map_sqlx_err("read device_public_keys.public_key_x25519", &e))?;
+    let public_key_mlkem768: Option<Vec<u8>> = row
+        .try_get("public_key_mlkem768")
+        .map_err(|e| map_sqlx_err("read device_public_keys.public_key_mlkem768", &e))?;
     let raw_algo: String = row
         .try_get("algorithm")
         .map_err(|e| map_sqlx_err("read device_public_keys.algorithm", &e))?;
@@ -3643,6 +3651,7 @@ fn parse_device_key_row(row: &sqlx::postgres::PgRow) -> Result<DevicePublicKeyRe
         device_id: DeviceId::new(raw_device)?,
         user_id: UserId::new(raw_user)?,
         public_key_x25519: bytes_to_array(&pk_vec, "public_key_x25519")?,
+        public_key_mlkem768,
         algorithm: DevicePublicKeyAlgorithm::from_db_str(&raw_algo)?,
         trust_posture: DeviceTrustPosture::from_db_str(&raw_posture)?,
         hardware_isolation_posture: HardwareIsolationPosture::from_db_str(&raw_hw_posture)?,
@@ -3732,6 +3741,9 @@ fn parse_wrapped_envelope_row(
     let eph_vec: Vec<u8> = row
         .try_get("ephemeral_public_key")
         .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.ephemeral_public_key", &e))?;
+    let kem_ciphertext: Option<Vec<u8>> = row
+        .try_get("kem_ciphertext")
+        .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.kem_ciphertext", &e))?;
     let nonce_vec: Vec<u8> = row
         .try_get("nonce")
         .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.nonce", &e))?;
@@ -3754,6 +3766,7 @@ fn parse_wrapped_envelope_row(
         wrap_algorithm: parse_wrap_algorithm(&raw_wrap)?,
         payload_cipher_suite: parse_cipher_suite(&raw_suite)?,
         ephemeral_public_key: bytes_to_array(&eph_vec, "ephemeral_public_key")?,
+        kem_ciphertext,
         nonce: bytes_to_array(&nonce_vec, "nonce")?,
         wrapped_key_ciphertext: row
             .try_get("wrapped_key_ciphertext")
@@ -4317,12 +4330,12 @@ async fn pg_insert_envelope_tx(
     let row = sqlx::query(
         "INSERT INTO wrapped_key_envelopes \
          (envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
-          key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, nonce, \
-          wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+          key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, kem_ciphertext, \
+          nonce, wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
          RETURNING envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
-                   key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, nonce, \
-                   wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at",
+                   key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, kem_ciphertext, \
+                   nonce, wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at",
     )
     .bind(envelope.envelope_id)
     .bind(envelope.workspace_id.as_str())
@@ -4333,6 +4346,7 @@ async fn pg_insert_envelope_tx(
     .bind(envelope.wrap_algorithm.as_str())
     .bind(envelope.payload_cipher_suite.as_str())
     .bind(envelope.ephemeral_public_key.as_slice())
+    .bind(envelope.kem_ciphertext.as_deref())
     .bind(envelope.nonce.as_slice())
     .bind(&envelope.wrapped_key_ciphertext)
     .bind(envelope.integrity_tag.as_slice())
@@ -4367,9 +4381,10 @@ async fn pg_verify_active_device_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     recipient_user_id: &UserId,
     recipient_device_id: &DeviceId,
+    wrap_algorithm: KeyWrapAlgorithm,
 ) -> Result<(), ServerError> {
     let row = sqlx::query(
-        "SELECT user_id, status FROM device_public_keys WHERE device_id = $1 FOR SHARE",
+        "SELECT user_id, status, algorithm FROM device_public_keys WHERE device_id = $1 FOR SHARE",
     )
     .bind(recipient_device_id.as_str())
     .fetch_optional(&mut **tx)
@@ -4383,6 +4398,9 @@ async fn pg_verify_active_device_tx(
     let status_str: String = row
         .try_get("status")
         .map_err(|e| map_sqlx_err("read device status", &e))?;
+    let algorithm_str: String = row
+        .try_get("algorithm")
+        .map_err(|e| map_sqlx_err("read device algorithm", &e))?;
     if owner != recipient_user_id.as_str() {
         return Err(ServerError::Conflict {
             code: "DEVICE_OWNERSHIP_MISMATCH",
@@ -4395,6 +4413,8 @@ async fn pg_verify_active_device_tx(
             message: "cannot store wrapped key envelope for a revoked device".to_owned(),
         });
     }
+    let device_algorithm = DevicePublicKeyAlgorithm::from_db_str(&algorithm_str)?;
+    validate_envelope_device_algorithm_compatibility(device_algorithm, wrap_algorithm)?;
     Ok(())
 }
 
@@ -4547,14 +4567,15 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         validate_device_record(&record)?;
         let inserted = sqlx::query(
             "INSERT INTO device_public_keys \
-             (device_id, user_id, public_key_x25519, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             (device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT (device_id) DO NOTHING \
-             RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
+             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(record.device_id.as_str())
         .bind(record.user_id.as_str())
         .bind(record.public_key_x25519.as_slice())
+        .bind(record.public_key_mlkem768.as_deref())
         .bind(record.algorithm.as_db_str())
         .bind(record.trust_posture.as_db_str())
         .bind(record.hardware_isolation_posture.as_db_str())
@@ -4603,8 +4624,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         device_id: &DeviceId,
     ) -> Result<Option<DevicePublicKeyRecord>, ServerError> {
         let row = sqlx::query(
-            "SELECT device_id, user_id, public_key_x25519, algorithm, trust_posture, \
-                    hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
+                    trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
              FROM device_public_keys WHERE device_id = $1",
         )
         .bind(device_id.as_str())
@@ -4620,8 +4641,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         user_id: &UserId,
     ) -> Result<Vec<DevicePublicKeyRecord>, ServerError> {
         let rows = sqlx::query(
-            "SELECT device_id, user_id, public_key_x25519, algorithm, trust_posture, \
-                    hardware_isolation_posture, label, status, enrolled_at, revoked_at \
+            "SELECT device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
+                    trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at \
              FROM device_public_keys WHERE user_id = $1 \
              ORDER BY enrolled_at ASC, device_id ASC",
         )
@@ -4665,8 +4686,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let row = sqlx::query(
             "UPDATE device_public_keys SET trust_posture = $2 \
              WHERE device_id = $1 \
-             RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, \
-                       hardware_isolation_posture, label, status, enrolled_at, revoked_at",
+             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
+                       trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(device_id.as_str())
         .bind(trust_posture.as_db_str())
@@ -4712,8 +4733,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let row = sqlx::query(
             "UPDATE device_public_keys SET hardware_isolation_posture = $2 \
              WHERE device_id = $1 \
-             RETURNING device_id, user_id, public_key_x25519, algorithm, trust_posture, \
-                       hardware_isolation_posture, label, status, enrolled_at, revoked_at",
+             RETURNING device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, \
+                       trust_posture, hardware_isolation_posture, label, status, enrolled_at, revoked_at",
         )
         .bind(device_id.as_str())
         .bind(hardware_isolation_posture.as_db_str())
@@ -4999,6 +5020,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             &mut tx,
             &envelope.recipient_user_id,
             &envelope.recipient_device_id,
+            envelope.wrap_algorithm,
         )
         .await?;
 
@@ -5126,8 +5148,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .rows_affected();
 
         for env in &new_envelopes {
-            pg_verify_active_device_tx(&mut tx, &env.recipient_user_id, &env.recipient_device_id)
-                .await?;
+            pg_verify_active_device_tx(
+                &mut tx,
+                &env.recipient_user_id,
+                &env.recipient_device_id,
+                env.wrap_algorithm,
+            )
+            .await?;
             let _ = pg_insert_envelope_tx(&mut tx, env).await?;
         }
 
@@ -5171,8 +5198,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
     ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
         let rows = sqlx::query(
             "SELECT envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
-                    key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, nonce, \
-                    wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at \
+                    key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, kem_ciphertext, \
+                    nonce, wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at \
              FROM wrapped_key_envelopes \
              WHERE workspace_id = $1 AND resource_id = $2 \
                AND ($3::text IS NULL OR recipient_user_id = $3) \
@@ -5279,8 +5306,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
         let mut persisted_envelopes = Vec::with_capacity(envelopes.len());
         for env in &envelopes {
-            pg_verify_active_device_tx(&mut tx, &env.recipient_user_id, &env.recipient_device_id)
-                .await?;
+            pg_verify_active_device_tx(
+                &mut tx,
+                &env.recipient_user_id,
+                &env.recipient_device_id,
+                env.wrap_algorithm,
+            )
+            .await?;
             persisted_envelopes.push(pg_insert_envelope_tx(&mut tx, env).await?);
         }
 
@@ -5365,8 +5397,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                     ),
                 });
             }
-            pg_verify_active_device_tx(&mut tx, &env.recipient_user_id, &env.recipient_device_id)
-                .await?;
+            pg_verify_active_device_tx(
+                &mut tx,
+                &env.recipient_user_id,
+                &env.recipient_device_id,
+                env.wrap_algorithm,
+            )
+            .await?;
             persisted.push(pg_insert_envelope_tx(&mut tx, env).await?);
         }
 
@@ -6203,7 +6240,7 @@ mod tests {
 
     #[test]
     fn migration_0004_adds_hardware_isolation_posture_with_zero_plaintext_columns() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 6);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 7);
         assert_eq!(EMBEDDED_MIGRATIONS[3].0, 4);
         assert_eq!(EMBEDDED_MIGRATIONS[3].1, "0004_device_hardware_isolation");
 
@@ -6334,5 +6371,57 @@ mod tests {
         assert!(sql_without_comments.contains(
             "check (resource_id not in ('res_workspace_manifest', '__workspace_manifest__'))"
         ));
+    }
+
+    #[test]
+    fn migration_0007_adds_post_quantum_hybrid_kem_columns_and_checks() {
+        assert_eq!(EMBEDDED_MIGRATIONS[6].0, 7);
+        assert_eq!(EMBEDDED_MIGRATIONS[6].1, "0007_post_quantum_hybrid_kem");
+
+        let statements = split_sql_statements(MIGRATION_0007_SQL);
+        assert_eq!(statements.len(), 16);
+        assert!(
+            statements
+                .iter()
+                .all(|stmt| stmt.starts_with("ALTER TABLE device_public_keys")
+                    || stmt.starts_with("ALTER TABLE wrapped_key_envelopes"))
+        );
+
+        let sql_without_comments: String = MIGRATION_0007_SQL
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+
+        assert!(!sql_without_comments.contains("do $$"));
+        assert!(
+            sql_without_comments.contains("add column if not exists public_key_mlkem768 bytea")
+        );
+        assert!(sql_without_comments.contains("octet_length(public_key_mlkem768) = 1184"));
+        assert!(sql_without_comments.contains("'x25519-mlkem768'"));
+        assert!(sql_without_comments.contains("add column if not exists kem_ciphertext bytea"));
+        assert!(sql_without_comments.contains("octet_length(kem_ciphertext) = 1088"));
+        assert!(sql_without_comments.contains("'x25519-mlkem768-hkdf-sha256-aes-256-gcm'"));
+        assert!(sql_without_comments.contains("'x25519-mlkem768-hkdf-sha256-chacha20-poly1305'"));
+        assert!(sql_without_comments.contains("device_public_keys_algorithm_check"));
+        assert!(sql_without_comments.contains("wrapped_key_envelopes_wrap_algorithm_check"));
+
+        for forbidden_col in [
+            "filename",
+            "file_name",
+            "document_content",
+            "plaintext",
+            "raw_key",
+            "unwrapped_key",
+            "symmetric_key",
+            "secret_seed",
+            "decaps_key",
+        ] {
+            assert!(
+                !sql_without_comments.contains(forbidden_col),
+                "migration 0007 must never contain column `{forbidden_col}`"
+            );
+        }
     }
 }

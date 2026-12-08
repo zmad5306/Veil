@@ -47,9 +47,10 @@ use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceTrustPosture,
     HardwareIsolationPosture, OpaqueResourceRecord, WRAP_NONCE_LEN, WRAP_TAG_LEN,
     WorkspaceWrappedDekRecord, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
-    decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_symmetric_wrap_algorithm_input,
-    parse_wrap_algorithm_input, validate_classification_tags, validate_device_label,
-    validate_workspace_wrapped_dek, validate_wrapped_envelope,
+    decode_and_validate_kem_ciphertext_b64, decode_and_validate_mlkem768_b64,
+    decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_device_algorithm_input,
+    parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input, validate_classification_tags,
+    validate_device_label, validate_workspace_wrapped_dek, validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
@@ -459,6 +460,10 @@ struct DeviceEnrollRequest {
     device_id: String,
     public_key_b64: String,
     #[serde(default)]
+    algorithm: Option<String>,
+    #[serde(default)]
+    public_key_mlkem768_b64: Option<String>,
+    #[serde(default)]
     label: Option<String>,
 }
 
@@ -479,6 +484,8 @@ struct DeviceKeyResponse {
     device_id: String,
     user_id: String,
     public_key_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key_mlkem768_b64: Option<String>,
     algorithm: DevicePublicKeyAlgorithm,
     trust_posture: DeviceTrustPosture,
     hardware_isolation_posture: HardwareIsolationPosture,
@@ -496,6 +503,7 @@ impl From<&DevicePublicKeyRecord> for DeviceKeyResponse {
             device_id: rec.device_id.as_str().to_owned(),
             user_id: rec.user_id.as_str().to_owned(),
             public_key_b64: rec.public_key_b64(),
+            public_key_mlkem768_b64: rec.public_key_mlkem768_b64(),
             algorithm: rec.algorithm,
             trust_posture: rec.trust_posture,
             hardware_isolation_posture: rec.hardware_isolation_posture,
@@ -531,6 +539,8 @@ struct WrappedEnvelopeInput {
     wrap_algorithm: String,
     payload_cipher_suite: String,
     ephemeral_public_key_b64: String,
+    #[serde(default)]
+    kem_ciphertext_b64: Option<String>,
     nonce_b64: String,
     wrapped_key_ciphertext_b64: String,
     integrity_tag_b64: String,
@@ -547,6 +557,10 @@ impl fmt::Debug for WrappedEnvelopeInput {
             .field("wrap_algorithm", &self.wrap_algorithm)
             .field("payload_cipher_suite", &self.payload_cipher_suite)
             .field("ephemeral_public_key_b64", &"[REDACTED]")
+            .field(
+                "kem_ciphertext_b64",
+                &self.kem_ciphertext_b64.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("nonce_b64", &"[REDACTED]")
             .field("wrapped_key_ciphertext_b64", &"[REDACTED]")
             .field("integrity_tag_b64", &"[REDACTED]")
@@ -566,6 +580,8 @@ struct WrappedKeyEnvelopeResponse {
     wrap_algorithm: String,
     payload_cipher_suite: String,
     ephemeral_public_key_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kem_ciphertext_b64: Option<String>,
     nonce_b64: String,
     wrapped_key_ciphertext_b64: String,
     integrity_tag_b64: String,
@@ -588,6 +604,10 @@ impl fmt::Debug for WrappedKeyEnvelopeResponse {
             .field("wrap_algorithm", &self.wrap_algorithm)
             .field("payload_cipher_suite", &self.payload_cipher_suite)
             .field("ephemeral_public_key_b64", &"[REDACTED]")
+            .field(
+                "kem_ciphertext_b64",
+                &self.kem_ciphertext_b64.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("nonce_b64", &"[REDACTED]")
             .field("wrapped_key_ciphertext_b64", &"[REDACTED]")
             .field("integrity_tag_b64", &"[REDACTED]")
@@ -611,6 +631,10 @@ impl From<&WrappedKeyEnvelopeRecord> for WrappedKeyEnvelopeResponse {
             wrap_algorithm: rec.wrap_algorithm.as_str().to_owned(),
             payload_cipher_suite: rec.payload_cipher_suite.as_str().to_owned(),
             ephemeral_public_key_b64: BASE64_STANDARD.encode(rec.ephemeral_public_key),
+            kem_ciphertext_b64: rec
+                .kem_ciphertext
+                .as_ref()
+                .map(|bytes| BASE64_STANDARD.encode(bytes)),
             nonce_b64: BASE64_STANDARD.encode(rec.nonce),
             wrapped_key_ciphertext_b64: BASE64_STANDARD.encode(&rec.wrapped_key_ciphertext),
             integrity_tag_b64: BASE64_STANDARD.encode(rec.integrity_tag),
@@ -900,6 +924,8 @@ struct UserDevicePublicKeyItem {
     device_id: String,
     user_id: String,
     public_key_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key_mlkem768_b64: Option<String>,
     algorithm: DevicePublicKeyAlgorithm,
     trust_posture: DeviceTrustPosture,
     hardware_isolation_posture: HardwareIsolationPosture,
@@ -913,6 +939,7 @@ impl From<&DevicePublicKeyRecord> for UserDevicePublicKeyItem {
             device_id: rec.device_id.as_str().to_owned(),
             user_id: rec.user_id.as_str().to_owned(),
             public_key_b64: rec.public_key_b64(),
+            public_key_mlkem768_b64: rec.public_key_mlkem768_b64(),
             algorithm: rec.algorithm,
             trust_posture: rec.trust_posture,
             hardware_isolation_posture: rec.hardware_isolation_posture,
@@ -1834,6 +1861,43 @@ async fn enroll_device_handler(
 ) -> Result<Json<DeviceKeyResponse>, ServerError> {
     let device_id = DeviceId::new(payload.device_id)?;
     let public_key_x25519 = decode_and_validate_x25519_b64(&payload.public_key_b64)?;
+    let algorithm = match payload.algorithm.as_deref() {
+        Some(raw) => parse_device_algorithm_input(raw)?,
+        None => DevicePublicKeyAlgorithm::X25519,
+    };
+
+    if state.config.require_pq_hybrid_kem && !algorithm.is_hybrid() {
+        return Err(ServerError::BadRequest {
+            code: "PQ_HYBRID_KEM_REQUIRED",
+            message:
+                "server policy requires post-quantum hybrid `x25519-mlkem768` device enrollment"
+                    .to_owned(),
+        });
+    }
+
+    let public_key_mlkem768 = match (algorithm, payload.public_key_mlkem768_b64.as_deref()) {
+        (DevicePublicKeyAlgorithm::X25519, None) => None,
+        (DevicePublicKeyAlgorithm::X25519, Some(_)) => {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_PUBLIC_KEY",
+                message:
+                    "classical `x25519` device enrollment must not supply public_key_mlkem768_b64"
+                        .to_owned(),
+            });
+        }
+        (DevicePublicKeyAlgorithm::X25519MlKem768, Some(mlkem_b64)) => {
+            Some(decode_and_validate_mlkem768_b64(mlkem_b64)?)
+        }
+        (DevicePublicKeyAlgorithm::X25519MlKem768, None) => {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_PUBLIC_KEY",
+                message:
+                    "hybrid `x25519-mlkem768` device enrollment requires public_key_mlkem768_b64"
+                        .to_owned(),
+            });
+        }
+    };
+
     let label = validate_device_label(payload.label)?;
     let now = state.clock.now();
 
@@ -1847,7 +1911,8 @@ async fn enroll_device_handler(
         device_id: device_id.clone(),
         user_id: claims.user_id.clone(),
         public_key_x25519,
-        algorithm: DevicePublicKeyAlgorithm::X25519,
+        public_key_mlkem768,
+        algorithm,
         trust_posture: DeviceTrustPosture::Trusted,
         hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
         label,
@@ -1857,6 +1922,22 @@ async fn enroll_device_handler(
     };
 
     let persisted = state.key_vault.register_device_key(record).await?;
+    let mut audit_meta = json!({
+        "algorithm": persisted.algorithm.as_db_str(),
+        "trust_posture": persisted.trust_posture.as_db_str(),
+        "hardware_isolation_posture": persisted.hardware_isolation_posture.as_db_str(),
+        "public_key_sha256": persisted.fingerprint_hex(),
+    });
+    if let (Some(mlkem_fp), Some(obj)) = (
+        persisted.public_key_mlkem768_fingerprint_hex(),
+        audit_meta.as_object_mut(),
+    ) {
+        obj.insert(
+            "public_key_mlkem768_sha256".to_owned(),
+            serde_json::Value::String(mlkem_fp),
+        );
+    }
+
     state
         .audit_store
         .append_audit_event(
@@ -1866,12 +1947,7 @@ async fn enroll_device_handler(
                 "device_enroll",
                 "allow",
                 "ENROLLED",
-                json!({
-                    "algorithm": persisted.algorithm.as_db_str(),
-                    "trust_posture": persisted.trust_posture.as_db_str(),
-                    "hardware_isolation_posture": persisted.hardware_isolation_posture.as_db_str(),
-                    "public_key_sha256": persisted.fingerprint_hex(),
-                }),
+                audit_meta,
             )
             .with_device(Some(device_id)),
         )
@@ -2654,6 +2730,11 @@ fn parse_wrapped_envelope_input(
     let wrap_algorithm = parse_wrap_algorithm_input(&input.wrap_algorithm)?;
     let payload_cipher_suite = parse_cipher_suite_input(&input.payload_cipher_suite)?;
     let ephemeral_public_key = decode_and_validate_x25519_b64(&input.ephemeral_public_key_b64)?;
+    let kem_ciphertext = input
+        .kem_ciphertext_b64
+        .as_deref()
+        .map(decode_and_validate_kem_ciphertext_b64)
+        .transpose()?;
     let nonce = decode_b64_fixed::<WRAP_NONCE_LEN>(&input.nonce_b64, "nonce_b64")?;
     let wrapped_key_ciphertext = decode_b64_vec(
         &input.wrapped_key_ciphertext_b64,
@@ -2673,6 +2754,7 @@ fn parse_wrapped_envelope_input(
         wrap_algorithm,
         payload_cipher_suite,
         ephemeral_public_key,
+        kem_ciphertext,
         nonce,
         wrapped_key_ciphertext,
         integrity_tag,
@@ -3560,6 +3642,15 @@ async fn parse_and_verify_envelope_batch(
         .into_iter()
         .map(|item| {
             let parsed = parse_wrapped_envelope_input(workspace_id, resource_id, item, now)?;
+            if state.config.require_pq_hybrid_kem && !parsed.wrap_algorithm.is_hybrid() {
+                return Err(ServerError::BadRequest {
+                    code: "PQ_HYBRID_KEM_REQUIRED",
+                    message: format!(
+                        "server policy requires post-quantum hybrid X25519 + ML-KEM-768 wrapping; rejected classical wrap_algorithm `{}`",
+                        parsed.wrap_algorithm.as_str()
+                    ),
+                });
+            }
             if let Some(expected) = expected_key_version {
                 if parsed.key_version != expected {
                     return Err(ServerError::Conflict {

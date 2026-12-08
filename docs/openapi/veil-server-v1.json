@@ -161,7 +161,9 @@
             "type": "string",
             "enum": [
               "x25519-hkdf-sha256-aes-256-gcm",
-              "x25519-hkdf-sha256-chacha20-poly1305"
+              "x25519-hkdf-sha256-chacha20-poly1305",
+              "x25519-mlkem768-hkdf-sha256-aes-256-gcm",
+              "x25519-mlkem768-hkdf-sha256-chacha20-poly1305"
             ]
           },
           "payload_cipher_suite": {
@@ -169,6 +171,11 @@
             "enum": ["aes-256-gcm", "chacha20-poly1305"]
           },
           "ephemeral_public_key_b64": { "type": "string", "format": "byte" },
+          "kem_ciphertext_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Base64-encoded 1,088-byte FIPS 203 ML-KEM-768 ciphertext (required iff wrap_algorithm is hybrid x25519-mlkem768-*)."
+          },
           "nonce_b64": { "type": "string", "format": "byte" },
           "wrapped_key_ciphertext_b64": { "type": "string", "format": "byte" },
           "integrity_tag_b64": { "type": "string", "format": "byte" },
@@ -205,7 +212,9 @@
             "type": "string",
             "enum": [
               "x25519-hkdf-sha256-aes-256-gcm",
-              "x25519-hkdf-sha256-chacha20-poly1305"
+              "x25519-hkdf-sha256-chacha20-poly1305",
+              "x25519-mlkem768-hkdf-sha256-aes-256-gcm",
+              "x25519-mlkem768-hkdf-sha256-chacha20-poly1305"
             ]
           },
           "payload_cipher_suite": {
@@ -213,6 +222,11 @@
             "enum": ["aes-256-gcm", "chacha20-poly1305"]
           },
           "ephemeral_public_key_b64": { "type": "string", "format": "byte" },
+          "kem_ciphertext_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Base64-encoded 1,088-byte FIPS 203 ML-KEM-768 ciphertext (present iff wrap_algorithm is hybrid x25519-mlkem768-*)."
+          },
           "nonce_b64": { "type": "string", "format": "byte" },
           "wrapped_key_ciphertext_b64": { "type": "string", "format": "byte" },
           "integrity_tag_b64": { "type": "string", "format": "byte" },
@@ -523,6 +537,70 @@
           "revoked_at": { "type": "string", "format": "date-time" }
         }
       },
+      "DeviceEnrollRequest": {
+        "type": "object",
+        "required": ["device_id", "public_key_b64"],
+        "properties": {
+          "device_id": { "type": "string" },
+          "public_key_b64": { "type": "string", "format": "byte" },
+          "algorithm": {
+            "type": "string",
+            "enum": ["x25519", "x25519-mlkem768"],
+            "default": "x25519"
+          },
+          "public_key_mlkem768_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (required iff algorithm is x25519-mlkem768)."
+          },
+          "label": { "type": "string" }
+        }
+      },
+      "DeviceKeyResponse": {
+        "type": "object",
+        "required": [
+          "device_id",
+          "user_id",
+          "public_key_b64",
+          "algorithm",
+          "trust_posture",
+          "hardware_isolation_posture",
+          "status",
+          "enrolled_at"
+        ],
+        "properties": {
+          "device_id": { "type": "string" },
+          "user_id": { "type": "string" },
+          "public_key_b64": { "type": "string", "format": "byte" },
+          "public_key_mlkem768_b64": {
+            "type": "string",
+            "format": "byte",
+            "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (present iff algorithm is x25519-mlkem768)."
+          },
+          "algorithm": { "type": "string", "enum": ["x25519", "x25519-mlkem768"] },
+          "trust_posture": {
+            "type": "string",
+            "enum": ["untrusted", "trusted", "managed"]
+          },
+          "hardware_isolation_posture": {
+            "$ref": "#/components/schemas/HardwareIsolationPosture"
+          },
+          "label": { "type": "string" },
+          "status": { "type": "string", "enum": ["active", "revoked"] },
+          "enrolled_at": { "type": "string", "format": "date-time" },
+          "revoked_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "DeviceListResponse": {
+        "type": "object",
+        "required": ["devices"],
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeviceKeyResponse" }
+          }
+        }
+      },
       "UserDevicePublicKeysResponse": {
         "type": "object",
         "required": ["user_id", "devices"],
@@ -546,7 +624,12 @@
                 "device_id": { "type": "string" },
                 "user_id": { "type": "string" },
                 "public_key_b64": { "type": "string", "format": "byte" },
-                "algorithm": { "type": "string", "enum": ["x25519"] },
+                "public_key_mlkem768_b64": {
+                  "type": "string",
+                  "format": "byte",
+                  "description": "Base64-encoded 1,184-byte FIPS 203 ML-KEM-768 encapsulation key (present iff algorithm is x25519-mlkem768)."
+                },
+                "algorithm": { "type": "string", "enum": ["x25519", "x25519-mlkem768"] },
                 "trust_posture": {
                   "type": "string",
                   "enum": ["untrusted", "trusted", "managed"]
@@ -726,21 +809,50 @@
     },
     "/v1/devices": {
       "get": {
-        "summary": "List registered X25519 device keys owned by the caller",
+        "summary": "List registered X25519 or Hybrid X25519+ML-KEM-768 device keys owned by the caller",
         "security": [{ "bearerAuth": [] }],
         "responses": {
-          "200": { "description": "Device key list" },
+          "200": {
+            "description": "Device key list",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeviceListResponse" }
+              }
+            }
+          },
           "401": { "description": "Unauthenticated" }
         }
       }
     },
     "/v1/devices/enroll": {
       "post": {
-        "summary": "Register a validated 32-byte X25519 client device public key",
+        "summary": "Register a validated X25519 or Hybrid X25519 + ML-KEM-768 (FIPS 203) client device public key",
         "security": [{ "bearerAuth": [], "totpStepUp": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/DeviceEnrollRequest" }
+            }
+          }
+        },
         "responses": {
-          "200": { "description": "Device enrolled" },
-          "400": { "description": "Invalid X25519 public key" },
+          "200": {
+            "description": "Device enrolled",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeviceKeyResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid X25519/ML-KEM-768 public key or PQ_HYBRID_KEM_REQUIRED policy rejection",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
           "403": { "description": "Missing or expired TOTP step-up" },
           "409": { "description": "Device ID conflict" }
         }

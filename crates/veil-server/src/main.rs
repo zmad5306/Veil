@@ -105,6 +105,9 @@ fn print_help() {
     println!(
         "    VEIL_EXCHANGE_SESSION_TTL_SECS   Ephemeral retrieval session TTL in seconds (default: 60)"
     );
+    println!(
+        "    VEIL_REQUIRE_PQ_HYBRID_KEM       Reject classical x25519 enrollments/envelopes when true (default: false)"
+    );
 }
 
 fn init_tracing() {

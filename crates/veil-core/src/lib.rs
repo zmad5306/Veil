@@ -12,7 +12,8 @@ pub mod error;
 
 pub use config::ClientEnvironmentConfig;
 pub use domain::{
-    DeviceId, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
+    DEVICE_KEY_ALGORITHM_X25519, DEVICE_KEY_ALGORITHM_X25519_MLKEM768, DeviceId,
+    DeviceKeyAlgorithm, LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID, ResourceId, UserId,
     WORKSPACE_MANIFEST_RESOURCE_ID, WorkspaceId, WorkspaceWrappedDekDescriptor,
     WrappedKeyEnvelopeDescriptor, is_workspace_manifest_resource_id,
 };

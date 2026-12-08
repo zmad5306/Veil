@@ -726,6 +726,7 @@ fn decode_wrapped_key_from_server(
         scope,
         key_version: dto.key_version,
         ephemeral_public_key,
+        kem_ciphertext: None,
         nonce,
         wrapped_key_ciphertext: combined_ct,
     })

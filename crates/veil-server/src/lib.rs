@@ -40,12 +40,15 @@ pub use health::HealthStatus;
 pub use http::{API_ROUTES, AppState, BOOTSTRAP_TOKEN_HEADER, STEP_UP_HEADER, build_router};
 pub use keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
-    DeviceTrustPosture, HardwareIsolationPosture, KeyRotationResult, OpaqueResourceRecord,
-    RegisteredDeviceKey, UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
-    WrappedKeyEnvelopeRecord, decode_and_validate_x25519_b64, parse_cipher_suite_input,
+    DeviceTrustPosture, HardwareIsolationPosture, KeyRotationResult, MLKEM768_CIPHERTEXT_LEN,
+    MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord, RegisteredDeviceKey, UserKeyRevocationResult,
+    WorkspaceWrappedDekRecord, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord,
+    decode_and_validate_kem_ciphertext_b64, decode_and_validate_mlkem768_b64,
+    decode_and_validate_x25519_b64, parse_cipher_suite_input, parse_device_algorithm_input,
     parse_symmetric_wrap_algorithm_input, parse_wrap_algorithm_input, public_key_fingerprint_hex,
-    validate_classification_tags, validate_device_record, validate_workspace_wrapped_dek,
-    validate_wrapped_envelope, validate_x25519_public_key,
+    validate_classification_tags, validate_device_record,
+    validate_envelope_device_algorithm_compatibility, validate_mlkem768_public_key,
+    validate_workspace_wrapped_dek, validate_wrapped_envelope, validate_x25519_public_key,
 };
 pub use policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,

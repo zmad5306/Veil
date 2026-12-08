@@ -173,6 +173,11 @@ pub struct ServerConfig {
     pub capability_claim_ttl_secs: i64,
     /// Short-lived TTL in seconds for ephemeral key-exchange retrieval sessions.
     pub exchange_session_ttl_secs: i64,
+    /// When `true` (`VEIL_REQUIRE_PQ_HYBRID_KEM`), rejects classical-only `x25519` device
+    /// enrollments and classical-only `x25519-*` envelope writes/rotations fail-closed with
+    /// HTTP `400 PQ_HYBRID_KEM_REQUIRED`. Defaults to `false` for backward-compatible rolling
+    /// migration.
+    pub require_pq_hybrid_kem: bool,
     /// Memory-hard Argon2id parameters for password hashing.
     pub argon2: Argon2Config,
 }
@@ -279,6 +284,10 @@ impl ServerConfig {
             lookup("VEIL_EXCHANGE_SESSION_TTL_SECS").as_deref(),
             DEFAULT_EXCHANGE_SESSION_TTL_SECS,
         )?;
+        let require_pq_hybrid_kem = parse_bool_flag(
+            "VEIL_REQUIRE_PQ_HYBRID_KEM",
+            lookup("VEIL_REQUIRE_PQ_HYBRID_KEM").as_deref(),
+        )?;
 
         Ok(Self {
             bind_addr,
@@ -298,6 +307,7 @@ impl ServerConfig {
             capability_signing_key,
             capability_claim_ttl_secs,
             exchange_session_ttl_secs,
+            require_pq_hybrid_kem,
             argon2: Argon2Config::default(),
         })
     }
@@ -463,6 +473,7 @@ impl fmt::Debug for ServerConfig {
             .field("capability_signing_key", &self.capability_signing_key)
             .field("capability_claim_ttl_secs", &self.capability_claim_ttl_secs)
             .field("exchange_session_ttl_secs", &self.exchange_session_ttl_secs)
+            .field("require_pq_hybrid_kem", &self.require_pq_hybrid_kem)
             .field("argon2", &self.argon2)
             .finish()
     }
@@ -471,6 +482,26 @@ impl fmt::Debug for ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_pq_hybrid_kem_defaults_false_and_parses_true() {
+        let default_cfg = ServerConfig::from_lookup(|_| None).unwrap();
+        assert!(!default_cfg.require_pq_hybrid_kem);
+
+        let pq_cfg = ServerConfig::from_lookup(|key| match key {
+            "VEIL_REQUIRE_PQ_HYBRID_KEM" => Some("true".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(pq_cfg.require_pq_hybrid_kem);
+        assert!(format!("{pq_cfg:?}").contains("require_pq_hybrid_kem: true"));
+
+        let bad_cfg = ServerConfig::from_lookup(|key| match key {
+            "VEIL_REQUIRE_PQ_HYBRID_KEM" => Some("maybe".to_owned()),
+            _ => None,
+        });
+        assert!(bad_cfg.is_err());
+    }
 
     #[test]
     fn server_config_redacts_database_url_in_debug() {

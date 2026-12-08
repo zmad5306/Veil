@@ -177,6 +177,72 @@ impl WorkspaceWrappedDekDescriptor {
     }
 }
 
+/// Canonical identifier for legacy classical X25519 device public keys.
+pub const DEVICE_KEY_ALGORITHM_X25519: &str = "x25519";
+
+/// Canonical identifier for Post-Quantum Hybrid `X25519 + ML-KEM-768` device public keys.
+pub const DEVICE_KEY_ALGORITHM_X25519_MLKEM768: &str = "x25519-mlkem768";
+
+/// Asymmetric key algorithm advertised by a registered Veil client device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DeviceKeyAlgorithm {
+    /// Legacy classical X25519 device keypair (32-byte public key).
+    #[default]
+    X25519,
+    /// Post-Quantum Hybrid `X25519 + ML-KEM-768` device keypair (32B X25519 + 1,184B ML-KEM-768).
+    X25519MlKem768,
+}
+
+impl DeviceKeyAlgorithm {
+    /// Returns the canonical wire/database identifier string for this device key algorithm.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X25519 => DEVICE_KEY_ALGORITHM_X25519,
+            Self::X25519MlKem768 => DEVICE_KEY_ALGORITHM_X25519_MLKEM768,
+        }
+    }
+
+    /// Parses a canonical device key algorithm identifier string (case-sensitive).
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim() {
+            DEVICE_KEY_ALGORITHM_X25519 => Ok(Self::X25519),
+            DEVICE_KEY_ALGORITHM_X25519_MLKEM768 => Ok(Self::X25519MlKem768),
+            other => Err(CoreError::InvalidIdentifier {
+                kind: "device_key_algorithm",
+                value: other.to_owned(),
+            }),
+        }
+    }
+
+    /// Returns `true` if this device key algorithm provides Post-Quantum Hybrid protection.
+    #[must_use]
+    pub const fn is_post_quantum_hybrid(self) -> bool {
+        matches!(self, Self::X25519MlKem768)
+    }
+
+    /// Returns `true` iff `wrap_algorithm` matches this device key algorithm without downgrade
+    /// or unsupported ML-KEM wrapping:
+    /// - Classical `X25519` devices ONLY support classical `x25519-*` wrap algorithms.
+    /// - Hybrid `X25519MlKem768` devices ONLY support hybrid `x25519-mlkem768-*` wrap algorithms.
+    #[must_use]
+    pub const fn supports_wrap_algorithm(
+        self,
+        wrap_algorithm: veil_crypto::KeyWrapAlgorithm,
+    ) -> bool {
+        match self {
+            Self::X25519 => !wrap_algorithm.is_hybrid(),
+            Self::X25519MlKem768 => wrap_algorithm.is_hybrid(),
+        }
+    }
+}
+
+impl fmt::Display for DeviceKeyAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -212,6 +278,66 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn device_key_algorithm_parse_and_wrap_compatibility() {
+        use veil_crypto::KeyWrapAlgorithm;
+
+        assert_eq!(DeviceKeyAlgorithm::default(), DeviceKeyAlgorithm::X25519);
+        assert_eq!(DeviceKeyAlgorithm::X25519.as_str(), "x25519");
+        assert_eq!(
+            DeviceKeyAlgorithm::X25519MlKem768.as_str(),
+            "x25519-mlkem768"
+        );
+        assert!(!DeviceKeyAlgorithm::X25519.is_post_quantum_hybrid());
+        assert!(DeviceKeyAlgorithm::X25519MlKem768.is_post_quantum_hybrid());
+
+        assert_eq!(
+            DeviceKeyAlgorithm::parse("x25519").unwrap(),
+            DeviceKeyAlgorithm::X25519
+        );
+        assert_eq!(
+            DeviceKeyAlgorithm::parse("x25519-mlkem768").unwrap(),
+            DeviceKeyAlgorithm::X25519MlKem768
+        );
+        assert!(DeviceKeyAlgorithm::parse("mlkem768").is_err());
+
+        assert!(
+            DeviceKeyAlgorithm::X25519
+                .supports_wrap_algorithm(KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm)
+        );
+        assert!(
+            DeviceKeyAlgorithm::X25519
+                .supports_wrap_algorithm(KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305)
+        );
+        assert!(
+            !DeviceKeyAlgorithm::X25519
+                .supports_wrap_algorithm(KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm)
+        );
+        assert!(
+            !DeviceKeyAlgorithm::X25519.supports_wrap_algorithm(
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305
+            )
+        );
+
+        assert!(
+            !DeviceKeyAlgorithm::X25519MlKem768
+                .supports_wrap_algorithm(KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm)
+        );
+        assert!(
+            !DeviceKeyAlgorithm::X25519MlKem768
+                .supports_wrap_algorithm(KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305)
+        );
+        assert!(
+            DeviceKeyAlgorithm::X25519MlKem768
+                .supports_wrap_algorithm(KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm)
+        );
+        assert!(
+            DeviceKeyAlgorithm::X25519MlKem768.supports_wrap_algorithm(
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305
+            )
+        );
     }
 
     #[test]

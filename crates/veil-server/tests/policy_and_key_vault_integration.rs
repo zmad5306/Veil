@@ -229,6 +229,7 @@ fn make_envelope(
         wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
         payload_cipher_suite: CipherSuite::Aes256Gcm,
         ephemeral_public_key: valid_x25519_key(eph_seed),
+        kem_ciphertext: None,
         nonce: [0xA5; 12],
         wrapped_key_ciphertext: vec![0x7E; 32],
         integrity_tag: [0x33; 16],
@@ -1639,6 +1640,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             device_id: device_id.clone(),
             user_id: user_id.clone(),
             public_key_x25519: pk,
+            public_key_mlkem768: None,
             algorithm: DevicePublicKeyAlgorithm::X25519,
             trust_posture: DeviceTrustPosture::Trusted,
             hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
@@ -1705,6 +1707,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
         payload_cipher_suite: CipherSuite::Aes256Gcm,
         ephemeral_public_key: pk,
+        kem_ciphertext: None,
         nonce: [0x44; 12],
         wrapped_key_ciphertext: vec![0x55; 32],
         integrity_tag: [0x66; 16],
@@ -1776,6 +1779,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
         payload_cipher_suite: CipherSuite::Aes256Gcm,
         ephemeral_public_key: pk,
+        kem_ciphertext: None,
         nonce: [0x77; 12],
         wrapped_key_ciphertext: vec![0x88; 32],
         integrity_tag: [0x99; 16],
@@ -1806,6 +1810,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
         payload_cipher_suite: CipherSuite::Aes256Gcm,
         ephemeral_public_key: pk,
+        kem_ciphertext: None,
         nonce: [0x45; 12],
         wrapped_key_ciphertext: vec![0x56; 32],
         integrity_tag: [0x67; 16],
@@ -1947,6 +1952,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
         payload_cipher_suite: CipherSuite::Aes256Gcm,
         ephemeral_public_key: pk,
+        kem_ciphertext: None,
         nonce: [0x78; 12],
         wrapped_key_ciphertext: vec![0x89; 32],
         integrity_tag: [0x9a; 16],
@@ -1999,6 +2005,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                     wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
                     payload_cipher_suite: CipherSuite::Aes256Gcm,
                     ephemeral_public_key: pk,
+                    kem_ciphertext: None,
                     nonce: [0x11; 12],
                     wrapped_key_ciphertext: vec![0x22; 32],
                     integrity_tag: [0x33; 16],
@@ -2108,6 +2115,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                     wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
                     payload_cipher_suite: CipherSuite::Aes256Gcm,
                     ephemeral_public_key: pk,
+                    kem_ciphertext: None,
                     nonce: [0x31; 12],
                     wrapped_key_ciphertext: vec![0x32; 32],
                     integrity_tag: [0x33; 16],
@@ -2229,6 +2237,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
                 payload_cipher_suite: CipherSuite::Aes256Gcm,
                 ephemeral_public_key: pk,
+                kem_ciphertext: None,
                 nonce: [0x51; 12],
                 wrapped_key_ciphertext: vec![0x52; 32],
                 integrity_tag: [0x53; 16],
@@ -2308,6 +2317,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             device_id: dev2_id.clone(),
             user_id: user_id.clone(),
             public_key_x25519: pk,
+            public_key_mlkem768: None,
             algorithm: DevicePublicKeyAlgorithm::X25519,
             trust_posture: DeviceTrustPosture::Trusted,
             hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
@@ -2329,6 +2339,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
         payload_cipher_suite: CipherSuite::Aes256Gcm,
         ephemeral_public_key: pk,
+        kem_ciphertext: None,
         nonce: [0x71; 12],
         wrapped_key_ciphertext: vec![0x72; 32],
         integrity_tag: [0x73; 16],
@@ -2502,6 +2513,280 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             .contains("chk_workspace_wrapped_deks_non_manifest_resource"),
         "expected migration 0006 CHECK violation, got: {manifest_check_err}"
     );
+
+    // [M6 / Issue #114] Live PostgreSQL 16 Migration 0007 + PostgresKeyVaultStore Hybrid PQ KEM parity!
+    {
+        use veil_core::crypto::{
+            EnvelopeScope, HybridClientKeyPair, KEY_ENVELOPE_VERSION, ML_KEM_768_CIPHERTEXT_LEN,
+            ML_KEM_768_PUBLIC_KEY_LEN, MemoryLockPolicy, WrapOptions, WrappedKeyEnvelope,
+            generate_symmetric_key, unwrap_key_hybrid, wrap_key_hybrid_with_options,
+        };
+
+        let pq_kp = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let pq_dev_id = DeviceId::new(format!("dev_pg_pq_{suffix}")).unwrap();
+        let persisted_pq_dev = vault
+            .register_device_key(DevicePublicKeyRecord {
+                device_id: pq_dev_id.clone(),
+                user_id: user_id.clone(),
+                public_key_x25519: *pq_kp.public_key().x25519.as_bytes(),
+                public_key_mlkem768: Some(pq_kp.public_key().ml_kem_768.as_bytes().to_vec()),
+                algorithm: DevicePublicKeyAlgorithm::X25519MlKem768,
+                trust_posture: DeviceTrustPosture::Trusted,
+                hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                label: Some("PG Hybrid PQ Device".to_owned()),
+                status: DeviceKeyStatus::Active,
+                enrolled_at: now,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted_pq_dev.algorithm,
+            DevicePublicKeyAlgorithm::X25519MlKem768
+        );
+        assert_eq!(
+            persisted_pq_dev.public_key_mlkem768.as_deref(),
+            Some(pq_kp.public_key().ml_kem_768.as_bytes().as_slice())
+        );
+
+        let fetched_pq_dev = vault
+            .find_device_key(&pq_dev_id)
+            .await
+            .unwrap()
+            .expect("hybrid device must be retrievable from Postgres");
+        assert_eq!(fetched_pq_dev, persisted_pq_dev);
+
+        let pq_res_id = ResourceId::new(format!("res_pg_pq_{suffix}")).unwrap();
+        let dek = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+        let aad = format!(
+            "{}:{}:{}:v1",
+            ws_id.as_str(),
+            pq_res_id.as_str(),
+            pq_dev_id.as_str()
+        );
+        let wrapped = wrap_key_hybrid_with_options(
+            &dek,
+            pq_kp.public_key(),
+            WrapOptions {
+                algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+                scope: EnvelopeScope::File,
+                key_version: 1,
+                aad: aad.as_bytes(),
+                lock_policy: Some(MemoryLockPolicy::BestEffort),
+            },
+        )
+        .unwrap();
+        let (ct_body, tag_slice) = wrapped.wrapped_key_ciphertext.split_at(32);
+
+        let pq_env = WrappedKeyEnvelopeRecord {
+            envelope_id: Uuid::new_v4(),
+            workspace_id: ws_id.clone(),
+            resource_id: pq_res_id.clone(),
+            recipient_user_id: user_id.clone(),
+            recipient_device_id: pq_dev_id.clone(),
+            key_version: 1,
+            wrap_algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            payload_cipher_suite: CipherSuite::Aes256Gcm,
+            ephemeral_public_key: wrapped.ephemeral_public_key.as_slice().try_into().unwrap(),
+            kem_ciphertext: wrapped.kem_ciphertext.clone(),
+            nonce: wrapped.nonce.as_slice().try_into().unwrap(),
+            wrapped_key_ciphertext: ct_body.to_vec(),
+            integrity_tag: tag_slice.try_into().unwrap(),
+            aad_context: aad.as_bytes().to_vec(),
+            status: WrappedEnvelopeStatus::Active,
+            created_at: now,
+            revoked_at: None,
+        };
+        let hybrid_resource_record = OpaqueResourceRecord {
+            workspace_id: ws_id.clone(),
+            resource_id: pq_res_id.clone(),
+            current_blob_id: BlobId::new("blob_pg_pq_v1").unwrap(),
+            current_key_version: 1,
+            classification_tags: vec!["tier:pq".to_owned()],
+            created_by: user_id.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        vault
+            .create_resource_with_envelopes(hybrid_resource_record, vec![pq_env])
+            .await
+            .unwrap();
+
+        let listed = vault
+            .list_wrapped_envelopes(&ws_id, &pq_res_id, Some(&user_id), true)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].kem_ciphertext.as_ref().map(Vec::len),
+            Some(ML_KEM_768_CIPHERTEXT_LEN)
+        );
+
+        let mut rebuilt_ct = listed[0].wrapped_key_ciphertext.clone();
+        rebuilt_ct.extend_from_slice(&listed[0].integrity_tag);
+        let rebuilt = WrappedKeyEnvelope {
+            envelope_version: KEY_ENVELOPE_VERSION,
+            algorithm: listed[0].wrap_algorithm,
+            scope: EnvelopeScope::File,
+            key_version: listed[0].key_version,
+            ephemeral_public_key: listed[0].ephemeral_public_key.to_vec(),
+            kem_ciphertext: listed[0].kem_ciphertext.clone(),
+            nonce: listed[0].nonce.to_vec(),
+            wrapped_key_ciphertext: rebuilt_ct,
+        };
+        let recovered = unwrap_key_hybrid(&rebuilt, &pq_kp, &listed[0].aad_context).unwrap();
+        assert_eq!(recovered, dek);
+
+        // Store-level anti-downgrade & device-mismatch parity on PostgresKeyVaultStore:
+        let mut hybrid_for_classical = listed[0].clone();
+        hybrid_for_classical.envelope_id = Uuid::new_v4();
+        hybrid_for_classical.recipient_device_id = device_id.clone();
+        assert!(matches!(
+            vault.store_wrapped_envelope(hybrid_for_classical).await,
+            Err(ServerError::BadRequest {
+                code: "WRAP_ALGORITHM_DEVICE_MISMATCH",
+                ..
+            })
+        ));
+
+        let classical_for_hybrid = WrappedKeyEnvelopeRecord {
+            envelope_id: Uuid::new_v4(),
+            workspace_id: ws_id.clone(),
+            resource_id: pq_res_id.clone(),
+            recipient_user_id: user_id.clone(),
+            recipient_device_id: pq_dev_id.clone(),
+            key_version: 2,
+            wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+            payload_cipher_suite: CipherSuite::Aes256Gcm,
+            ephemeral_public_key: pk,
+            kem_ciphertext: None,
+            nonce: [0x81; 12],
+            wrapped_key_ciphertext: vec![0x82; 32],
+            integrity_tag: [0x83; 16],
+            aad_context: b"pg-downgrade".to_vec(),
+            status: WrappedEnvelopeStatus::Active,
+            created_at: now,
+            revoked_at: None,
+        };
+        assert!(matches!(
+            vault
+                .rotate_resource_keys(
+                    &ws_id,
+                    &pq_res_id,
+                    BlobId::new("blob_pg_pq_v2_downgrade").unwrap(),
+                    2,
+                    Some(1),
+                    vec![classical_for_hybrid],
+                    now,
+                )
+                .await,
+            Err(ServerError::BadRequest {
+                code: "WRAP_ALGORITHM_DEVICE_MISMATCH",
+                ..
+            })
+        ));
+
+        // Migration 0007 PostgreSQL DB CHECK constraints verified directly at SQL layer:
+        let bad_mlkem_len_err = sqlx::query(
+            "INSERT INTO device_public_keys \
+             (device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, trust_posture, \
+              hardware_isolation_posture, label, status, enrolled_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, 'x25519-mlkem768', 'trusted', 'software_only', NULL, 'active', $5, NULL)",
+        )
+        .bind(format!("dev_pg_bad_len_{suffix}"))
+        .bind(user_id.as_str())
+        .bind(pk.as_slice())
+        .bind(vec![0xAAu8; ML_KEM_768_PUBLIC_KEY_LEN - 1])
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            bad_mlkem_len_err
+                .to_string()
+                .contains("chk_device_public_keys_mlkem768_len"),
+            "expected chk_device_public_keys_mlkem768_len violation, got: {bad_mlkem_len_err}"
+        );
+
+        let bad_alg_consistency_err = sqlx::query(
+            "INSERT INTO device_public_keys \
+             (device_id, user_id, public_key_x25519, public_key_mlkem768, algorithm, trust_posture, \
+              hardware_isolation_posture, label, status, enrolled_at, revoked_at) \
+             VALUES ($1, $2, $3, NULL, 'x25519-mlkem768', 'trusted', 'software_only', NULL, 'active', $4, NULL)",
+        )
+        .bind(format!("dev_pg_bad_cons_{suffix}"))
+        .bind(user_id.as_str())
+        .bind(pk.as_slice())
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            bad_alg_consistency_err
+                .to_string()
+                .contains("chk_device_public_keys_algorithm_mlkem768_consistency"),
+            "expected chk_device_public_keys_algorithm_mlkem768_consistency violation, got: {bad_alg_consistency_err}"
+        );
+
+        let bad_kem_ct_len_err = sqlx::query(
+            "INSERT INTO wrapped_key_envelopes \
+             (envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
+              key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, kem_ciphertext, \
+              nonce, wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, 99, 'x25519-mlkem768-hkdf-sha256-aes-256-gcm', 'aes-256-gcm', \
+                     $6, $7, $8, $9, $10, $11, 'active', $12, NULL)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(ws_id.as_str())
+        .bind(pq_res_id.as_str())
+        .bind(user_id.as_str())
+        .bind(pq_dev_id.as_str())
+        .bind(pk.as_slice())
+        .bind(vec![0xBBu8; ML_KEM_768_CIPHERTEXT_LEN - 1])
+        .bind([0x11u8; 12].as_slice())
+        .bind(vec![0x22u8; 32])
+        .bind([0x33u8; 16].as_slice())
+        .bind(b"pg-bad-ct-len".as_slice())
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            bad_kem_ct_len_err
+                .to_string()
+                .contains("chk_wrapped_key_envelopes_kem_ciphertext_len"),
+            "expected chk_wrapped_key_envelopes_kem_ciphertext_len violation, got: {bad_kem_ct_len_err}"
+        );
+
+        let bad_env_consistency_err = sqlx::query(
+            "INSERT INTO wrapped_key_envelopes \
+             (envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
+              key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, kem_ciphertext, \
+              nonce, wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, 98, 'x25519-mlkem768-hkdf-sha256-aes-256-gcm', 'aes-256-gcm', \
+                     $6, NULL, $7, $8, $9, $10, 'active', $11, NULL)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(ws_id.as_str())
+        .bind(pq_res_id.as_str())
+        .bind(user_id.as_str())
+        .bind(pq_dev_id.as_str())
+        .bind(pk.as_slice())
+        .bind([0x11u8; 12].as_slice())
+        .bind(vec![0x22u8; 32])
+        .bind([0x33u8; 16].as_slice())
+        .bind(b"pg-bad-env-cons".as_slice())
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            bad_env_consistency_err
+                .to_string()
+                .contains("chk_wrapped_key_envelopes_kem_ciphertext_consistency"),
+            "expected chk_wrapped_key_envelopes_kem_ciphertext_consistency violation, got: {bad_env_consistency_err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2520,6 +2805,7 @@ async fn in_memory_key_vault_envelope_id_uniqueness_revoked_slot_and_role_cascad
                 device_id: dev.clone(),
                 user_id: uid.clone(),
                 public_key_x25519: [0x21; 32],
+                public_key_mlkem768: None,
                 algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
                 trust_posture: DeviceTrustPosture::Trusted,
                 hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,

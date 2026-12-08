@@ -542,3 +542,72 @@ fn wkek_key_chain_and_workspace_wrapped_dek_scrub_cleanly_under_purge_registry()
     assert!(h_dek.is_purged());
     assert!(h_manifest.is_purged());
 }
+
+#[test]
+fn hybrid_pq_kem_scrubs_cleanly_under_purge_registry() {
+    use veil_crypto::{HybridClientKeyPair, MlKem768SecretSeed, X25519SecretKey};
+
+    let policy = MemoryLockPolicy::BestEffort;
+    let seed_buf = SecretBuffer::with_policy([0x42u8; 64], policy).unwrap();
+    let x25519_buf = SecretBuffer::with_policy([0x24u8; 32], policy).unwrap();
+    let kp = HybridClientKeyPair::from_secret_keys(
+        X25519SecretKey::from_secret_buffer(x25519_buf).unwrap(),
+        MlKem768SecretSeed::from_secret_buffer(seed_buf).unwrap(),
+    )
+    .unwrap();
+
+    let wkek = veil_crypto::generate_symmetric_key(policy).unwrap();
+    let dek = veil_crypto::generate_symmetric_key(policy).unwrap();
+
+    let ws_env = WorkspaceKeyEnvelope::wrap_hybrid(
+        &wkek,
+        "ws_s7_test",
+        "dev_s7_test",
+        1,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+        kp.public_key(),
+    )
+    .unwrap();
+    let file_env = FileKeyEnvelope::wrap_hybrid(
+        &dek,
+        "ws_s7_test",
+        "res_s7_doc",
+        "dev_s7_test",
+        CipherSuite::ChaCha20Poly1305,
+        1,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305,
+        kp.public_key(),
+    )
+    .unwrap();
+
+    let recovered_wkek = ws_env
+        .unwrap_hybrid(&kp, "ws_s7_test", "dev_s7_test", policy)
+        .unwrap();
+    let recovered_dek = file_env
+        .unwrap_hybrid(&kp, "ws_s7_test", "res_s7_doc", "dev_s7_test", policy)
+        .unwrap();
+    assert_eq!(recovered_wkek, wkek);
+    assert_eq!(recovered_dek, dek);
+
+    // 1-bit tamper on ML-KEM-768 ciphertext must fail closed and scrub intermediates.
+    let mut tampered = file_env.clone();
+    tampered.wrapped_key.kem_ciphertext.as_mut().unwrap()[42] ^= 0x01;
+    assert_eq!(
+        tampered.unwrap_hybrid(&kp, "ws_s7_test", "res_s7_doc", "dev_s7_test", policy),
+        Err(CryptoError::AuthenticationFailed)
+    );
+
+    let registry = PurgeRegistry::new();
+    let h_kp = registry.register_secret(kp);
+    let h_wk = registry.register_secret(recovered_wkek);
+    let h_dek = registry.register_secret(recovered_dek);
+    let report = registry.on_file_close();
+    assert_eq!(report.purged_targets, 3);
+    assert!(h_kp.is_purged());
+    assert!(h_wk.is_purged());
+    assert!(h_dek.is_purged());
+
+    // Fail-closed after purge.
+    let err = h_kp.with_lock(|k| ws_env.unwrap_hybrid(k, "ws_s7_test", "dev_s7_test", policy));
+    assert!(matches!(err, Err(CryptoError::SecretPurged)));
+}

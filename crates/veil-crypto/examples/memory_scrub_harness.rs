@@ -24,12 +24,13 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 use veil_crypto::{
     BlobNamingKey, ChunkDecryptor, ChunkEncryptor, CipherSuite, ClientKeyPair, CryptoError,
-    DocumentMetadata, EncryptedWorkspaceManifest, FileKeyEnvelope, HEADER_LEN, KEY_LEN, KdfParams,
-    KeyWrapAlgorithm, MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeReason, PurgeRegistry,
-    SealedBlob, SecretBuffer, SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceId,
-    WorkspaceKeyEnvelope, WorkspaceManifest, WorkspaceWrappedDek, WrappedWorkspaceKeyLink,
-    X25519SecretKey, ZeroizingPlaintext, decrypt_bytes, encrypt_bytes_chunked, encrypt_stream,
-    record_termination_signal, resolve_workspace_key_version, rotate_stream,
+    DocumentMetadata, EncryptedWorkspaceManifest, FileKeyEnvelope, HEADER_LEN, HybridClientKeyPair,
+    KEY_LEN, KdfParams, KeyWrapAlgorithm, MemoryLockPolicy, MlKem768SecretSeed, OpaqueBlobName,
+    PayloadKey, PurgeReason, PurgeRegistry, SealedBlob, SecretBuffer, SignalPurgeGuard,
+    WorkspaceFileKeyEnvelope, WorkspaceId, WorkspaceKeyEnvelope, WorkspaceManifest,
+    WorkspaceWrappedDek, WrappedWorkspaceKeyLink, X25519SecretKey, ZeroizingPlaintext,
+    decrypt_bytes, encrypt_bytes_chunked, encrypt_stream, record_termination_signal,
+    resolve_workspace_key_version, rotate_stream,
 };
 
 const EXIT_OK: u8 = 0;
@@ -63,6 +64,22 @@ impl MaskedSentinel {
     fn binary_32(label: &'static str, domain: &[u8], mask: u8) -> Self {
         let digest: [u8; 32] = Sha256::digest(domain).into();
         let masked = digest.iter().map(|&b| b ^ mask).collect();
+        Self {
+            label,
+            mask,
+            masked,
+        }
+    }
+
+    /// Derives a unique 64-byte binary sentinel (e.g. FIPS 203 ML-KEM-768 `(d || z)` seed)
+    /// from two domain-separated SHA-256 digests and stores it strictly XOR-masked with `mask`.
+    fn binary_64(label: &'static str, domain_d: &[u8], domain_z: &[u8], mask: u8) -> Self {
+        let d: [u8; 32] = Sha256::digest(domain_d).into();
+        let z: [u8; 32] = Sha256::digest(domain_z).into();
+        let mut masked = Vec::with_capacity(64);
+        for &b in d.iter().chain(z.iter()) {
+            masked.push(b ^ mask);
+        }
         Self {
             label,
             mask,
@@ -1335,6 +1352,190 @@ fn scenario_wkek_chain_and_wrapped_dek(
     Ok(())
 }
 
+/// Scenario 7: Post-Quantum Hybrid `X25519 + ML-KEM-768` (FIPS 203) wrap/unwrap,
+/// 1-bit `kem_ciphertext` tamper failure path, `mlock`/`MADV_DONTDUMP`, `PurgeRegistry`,
+/// and zero-residual `/proc/self/mem` + Valgrind verification.
+#[allow(clippy::too_many_lines)]
+fn scenario_hybrid_pq_kem_scrubbing(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!(
+        "[Scenario 7] Hybrid X25519 + ML-KEM-768 (FIPS 203) KEM wrap/unwrap, tamper & purge scrubbing"
+    );
+
+    let mlkem_seed_sentinel = MaskedSentinel::binary_64(
+        "hybrid_mlkem768_seed",
+        b"veil-m6-s7-mlkem768-seed-d",
+        b"veil-m6-s7-mlkem768-seed-z",
+        0x91,
+    );
+    let x25519_sk_sentinel =
+        MaskedSentinel::binary_32("hybrid_x25519_sk", b"veil-m6-s7-x25519-sk", 0xA2);
+    let wkek_sentinel = MaskedSentinel::binary_32("hybrid_wkek", b"veil-m6-s7-wkek", 0xB3);
+    let dek_sentinel = MaskedSentinel::binary_32("hybrid_dek", b"veil-m6-s7-dek", 0xC4);
+
+    let (ws_env, file_env) = {
+        let seed_buf = mlkem_seed_sentinel.materialize_secret(policy)?;
+        let x25519_buf = x25519_sk_sentinel.materialize_secret(policy)?;
+        if policy == MemoryLockPolicy::Required
+            && !(seed_buf.is_locked()
+                && seed_buf.is_core_dump_excluded()
+                && x25519_buf.is_locked()
+                && x25519_buf.is_core_dump_excluded())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "Scenario 7 hybrid seed/x25519 buffers were not locked and core-dump excluded"
+                    .to_owned(),
+            ));
+        }
+        let kp = HybridClientKeyPair::from_secret_keys(
+            X25519SecretKey::from_secret_buffer(x25519_buf)
+                .map_err(|e| format!("X25519SecretKey::from_secret_buffer failed: {e}"))?,
+            MlKem768SecretSeed::from_secret_buffer(seed_buf)
+                .map_err(|e| format!("MlKem768SecretSeed::from_secret_buffer failed: {e}"))?,
+        )
+        .map_err(|e| format!("HybridClientKeyPair::from_secret_keys failed: {e}"))?;
+
+        let wkek = wkek_sentinel.materialize_secret(policy)?;
+        let dek = dek_sentinel.materialize_secret(policy)?;
+
+        let ws_env = WorkspaceKeyEnvelope::wrap_hybrid(
+            &wkek,
+            "ws_s7_pq",
+            "dev_s7_pq",
+            1,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            kp.public_key(),
+        )
+        .map_err(|e| format!("WorkspaceKeyEnvelope::wrap_hybrid failed: {e}"))?;
+
+        let file_env = FileKeyEnvelope::wrap_hybrid(
+            &dek,
+            "ws_s7_pq",
+            "res_s7_pq_doc",
+            "dev_s7_pq",
+            CipherSuite::ChaCha20Poly1305,
+            1,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305,
+            kp.public_key(),
+        )
+        .map_err(|e| format!("FileKeyEnvelope::wrap_hybrid failed: {e}"))?;
+
+        (ws_env, file_env)
+    };
+
+    if scan_memory {
+        assert_zero_residual(
+            "scenario-7-post-wrap-ciphertexts-live",
+            &[
+                &mlkem_seed_sentinel,
+                &x25519_sk_sentinel,
+                &wkek_sentinel,
+                &dek_sentinel,
+            ],
+        )?;
+    }
+
+    let registry = PurgeRegistry::new();
+    {
+        let seed_buf = mlkem_seed_sentinel.materialize_secret(policy)?;
+        let x25519_buf = x25519_sk_sentinel.materialize_secret(policy)?;
+        let kp = HybridClientKeyPair::from_secret_keys(
+            X25519SecretKey::from_secret_buffer(x25519_buf)
+                .map_err(|e| format!("X25519SecretKey::from_secret_buffer failed: {e}"))?,
+            MlKem768SecretSeed::from_secret_buffer(seed_buf)
+                .map_err(|e| format!("MlKem768SecretSeed::from_secret_buffer failed: {e}"))?,
+        )
+        .map_err(|e| format!("HybridClientKeyPair::from_secret_keys failed: {e}"))?;
+
+        let unwrapped_wkek = ws_env
+            .unwrap_hybrid(&kp, "ws_s7_pq", "dev_s7_pq", policy)
+            .map_err(|e| format!("WorkspaceKeyEnvelope::unwrap_hybrid failed: {e}"))?;
+        let unwrapped_dek = file_env
+            .unwrap_hybrid(&kp, "ws_s7_pq", "res_s7_pq_doc", "dev_s7_pq", policy)
+            .map_err(|e| format!("FileKeyEnvelope::unwrap_hybrid failed: {e}"))?;
+
+        // Exercise 1-bit tamper on ML-KEM-768 ciphertext -> implicit rejection -> AEAD tag fail.
+        let mut tampered_env = file_env.clone();
+        if let Some(ct) = tampered_env.wrapped_key.kem_ciphertext.as_mut() {
+            ct[512] ^= 0x01;
+        }
+        let tamper_res =
+            tampered_env.unwrap_hybrid(&kp, "ws_s7_pq", "res_s7_pq_doc", "dev_s7_pq", policy);
+        if tamper_res != Err(CryptoError::AuthenticationFailed) {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected AuthenticationFailed on 1-bit kem_ciphertext tamper, got {tamper_res:?}"
+            )));
+        }
+
+        if policy == MemoryLockPolicy::Required
+            && !(kp.is_locked()
+                && unwrapped_wkek.is_locked()
+                && unwrapped_wkek.is_core_dump_excluded()
+                && unwrapped_dek.is_locked()
+                && unwrapped_dek.is_core_dump_excluded())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "Scenario 7 unwrapped hybrid keys were not locked and core-dump excluded"
+                    .to_owned(),
+            ));
+        }
+
+        if scan_memory {
+            assert_positive_control(
+                "scenario-7-live-hybrid-secrets",
+                &[
+                    &mlkem_seed_sentinel,
+                    &x25519_sk_sentinel,
+                    &wkek_sentinel,
+                    &dek_sentinel,
+                ],
+            )?;
+        }
+
+        let h_kp = registry.register_secret(kp);
+        let h_wkek = registry.register_secret(unwrapped_wkek);
+        let h_dek = registry.register_secret(unwrapped_dek);
+        let report = registry.on_file_close();
+        if report.purged_targets != 3 {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 3 purged targets in scenario 7, got {}",
+                report.purged_targets
+            )));
+        }
+        if !(h_kp.is_purged() && h_wkek.is_purged() && h_dek.is_purged()) {
+            return Err(VerificationFailure::HarnessError(
+                "expected all scenario 7 handles to report is_purged() == true".to_owned(),
+            ));
+        }
+
+        let post_purge =
+            h_kp.with_lock(|k| ws_env.unwrap_hybrid(k, "ws_s7_pq", "dev_s7_pq", policy));
+        if !matches!(post_purge, Err(CryptoError::SecretPurged)) {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected SecretPurged after purge in scenario 7, got {post_purge:?}"
+            )));
+        }
+    }
+
+    if scan_memory {
+        std::hint::black_box(&ws_env.wrapped_key.kem_ciphertext);
+        std::hint::black_box(&file_env.wrapped_key.kem_ciphertext);
+        assert_zero_residual(
+            "scenario-7-post-close",
+            &[
+                &mlkem_seed_sentinel,
+                &x25519_sk_sentinel,
+                &wkek_sentinel,
+                &dek_sentinel,
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
 fn parse_args() -> Result<RunMode, String> {
     let mut mode = RunMode::FullScan;
     for arg in std::env::args().skip(1) {
@@ -1364,7 +1565,8 @@ fn run(mode: RunMode) -> Result<(), VerificationFailure> {
             scenario_tamper_path_scrubbing(policy, true)?;
             scenario_signal_and_termination_guards(policy, true)?;
             scenario_wkek_chain_and_wrapped_dek(policy, true)?;
-            println!("=== ALL 6 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
+            scenario_hybrid_pq_kem_scrubbing(policy, true)?;
+            println!("=== ALL 7 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
             Ok(())
         }
         RunMode::Valgrind => {
@@ -1378,7 +1580,8 @@ fn run(mode: RunMode) -> Result<(), VerificationFailure> {
             scenario_tamper_path_scrubbing(policy, false)?;
             scenario_signal_and_termination_guards(policy, false)?;
             scenario_wkek_chain_and_wrapped_dek(policy, false)?;
-            println!("=== ALL 6 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
+            scenario_hybrid_pq_kem_scrubbing(policy, false)?;
+            println!("=== ALL 7 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
             Ok(())
         }
     }
