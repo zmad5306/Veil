@@ -154,8 +154,8 @@ const wikiController = new MarkdownWikiController({
   onDocumentSaved: (res) => {
     setBanner(
       res.rotated
-        ? `Saved & rotated wiki page key (key_v${res.previous_key_version} -> key_v${res.key_version}, rev #${res.document_version}, blob ${res.blob_version}).`
-        : `Saved wiki page atomically with fresh CSPRNG nonces (rev #${res.document_version}, blob ${res.blob_version}).`,
+        ? `Wiki page saved and encryption key rotated (version ${res.document_version}).`
+        : `Wiki page saved (version ${res.document_version}).`,
       null,
     );
     void refreshSnapshot();
@@ -181,11 +181,11 @@ const wikiController = new MarkdownWikiController({
   onPageCreated: async (resp, passphrase) => {
     const promoNote =
       resp.promoted_from && resp.promoted_to
-        ? ` (promoted "${resp.promoted_from}" -> "${resp.promoted_to}")`
+        ? ` (moved "${resp.promoted_from}" to "${resp.promoted_to}")`
         : "";
     await workspaceBrowser.reloadActiveWorkspaceTree(passphrase);
     setBanner(
-      `Created encrypted wiki page "${resp.virtual_path}"${promoNote} (manifest rev #${resp.manifest_revision}).`,
+      `Created page "${resp.virtual_path}"${promoNote}.`,
       null,
     );
     await handleOpenDocument(
@@ -224,8 +224,8 @@ const lokController = new LokEditorController({
   onDocumentSaved: (res) => {
     setBanner(
       res.rotated
-        ? `Saved & rotated Office document key (key_v${res.previous_key_version} -> key_v${res.key_version}, rev #${res.document_version}, blob ${res.blob_version}).`
-        : `Saved Office document atomically with fresh CSPRNG nonces (rev #${res.document_version}, blob ${res.blob_version}).`,
+        ? `Document saved and encryption key rotated (version ${res.document_version}).`
+        : `Document saved (version ${res.document_version}).`,
       null,
     );
     void refreshSnapshot();
@@ -235,7 +235,7 @@ const lokController = new LokEditorController({
       void openDocumentInEditor(doc);
     } else {
       setBanner(
-        "Re-open the document from the Workspace Browser to launch the pure-Rust OOXML fallback editor.",
+        "Reopen the document from your workspace to continue in the basic editor.",
         null,
       );
       render();
@@ -388,8 +388,8 @@ function isDisplayProtectionBlocked(): boolean {
 
 function getDisplayProtectionBlockedMessage(): string {
   return state.displayProtection?.denial_reason
-    ? `OS display-capture protection failed (${state.displayProtection.denial_reason}). Sensitive document access is blocked fail-closed.`
-    : "OS display-capture protection failed. Sensitive document access is blocked fail-closed.";
+    ? `Screen capture protection is unavailable (${state.displayProtection.denial_reason}). Access to protected documents has been blocked.`
+    : "Screen capture protection is unavailable. Access to protected documents has been blocked.";
 }
 
 const displayProtectionUiDeps: DisplayProtectionUiDeps = {
@@ -485,7 +485,7 @@ function mountViewerWatermarkForDocument(docId: string): void {
   if (!doc) {
     const controller = attachFailClosedGuard(
       hostEl,
-      "Document session is no longer active. View-only viewport blocked fail-closed.",
+      "This document is no longer open. Display has been blocked.",
     );
     viewerWatermark = {
       docId,
@@ -502,7 +502,7 @@ function mountViewerWatermarkForDocument(docId: string): void {
   if (isTamperLocked) {
     const reason =
       watermarkCoordinator.getTamperLockedReason(docId) ??
-      "Watermark integrity violation or claim expiration locked this viewport fail-closed. Close and reopen the document to re-verify access.";
+      "Document display was locked for security. Close and reopen the document to continue.";
     const controller = spec
       ? attachWatermarkOverlay(hostEl, spec, {
           initialFailClosedReason: reason,
@@ -528,7 +528,7 @@ function mountViewerWatermarkForDocument(docId: string): void {
     if (controller.isFailClosed()) {
       const reason =
         controller.getFailClosedReason() ??
-        "Unable to initialize view-only watermark overlay. Viewport purged fail-closed.";
+        "Unable to display the required security watermark. The document has been closed.";
       recordRuntimeFailClosed(docId, reason);
     }
     return;
@@ -536,11 +536,11 @@ function mountViewerWatermarkForDocument(docId: string): void {
 
   if (doc.watermark_required) {
     const title = wmError
-      ? "Document Viewport Blocked — Required Watermark Verification Failed"
-      : "Verifying Server Watermark Specification…";
+      ? "Document Blocked — Watermark Verification Failed"
+      : "Verifying Document Watermark…";
     const reason =
       wmError ??
-      "Policy mandates a server-verified watermark before this view-only document can be displayed.";
+      "This document requires a verified watermark before it can be displayed.";
     const controller = attachFailClosedGuard(hostEl, reason, title);
     viewerWatermark = {
       docId,
@@ -616,7 +616,7 @@ function mountWikiWatermarkForDocument(docId: string): void {
   if (!doc) {
     const controller = attachFailClosedGuard(
       hostEl,
-      "Document session is no longer active. Wiki viewport blocked fail-closed.",
+      "This page is no longer open. Display has been blocked.",
     );
     wikiWatermark = {
       docId,
@@ -633,7 +633,7 @@ function mountWikiWatermarkForDocument(docId: string): void {
   if (isTamperLocked) {
     const reason =
       watermarkCoordinator.getTamperLockedReason(docId) ??
-      "Watermark integrity violation or claim expiration locked this wiki viewport fail-closed. Close and reopen the page to re-verify access.";
+      "Page display was locked for security. Close and reopen the page to continue.";
     const controller = spec
       ? attachWatermarkOverlay(hostEl, spec, {
           initialFailClosedReason: reason,
@@ -660,7 +660,7 @@ function mountWikiWatermarkForDocument(docId: string): void {
     if (controller.isFailClosed()) {
       const reason =
         controller.getFailClosedReason() ??
-        "Unable to initialize wiki watermark overlay. Viewport purged fail-closed.";
+        "Unable to display the required security watermark. The page has been closed.";
       recordRuntimeFailClosed(docId, reason);
     }
     return;
@@ -668,11 +668,11 @@ function mountWikiWatermarkForDocument(docId: string): void {
 
   if (doc.watermark_required || wmError) {
     const title = wmError
-      ? "Wiki Viewport Blocked — Required Watermark Verification Failed"
-      : "Verifying Server Watermark Specification…";
+      ? "Page Blocked — Watermark Verification Failed"
+      : "Verifying Document Watermark…";
     const reason =
       wmError ??
-      "Policy mandates a server-verified watermark before this wiki page can be displayed.";
+      "This page requires a verified watermark before it can be displayed.";
     const controller = attachFailClosedGuard(hostEl, reason, title);
     wikiWatermark = {
       docId,
@@ -717,7 +717,7 @@ function mountLokWatermarkForDocument(docId: string): void {
   if (!doc) {
     const controller = attachFailClosedGuard(
       hostEl,
-      "Document session is no longer active. WYSIWYG Office viewport blocked fail-closed.",
+      "This document is no longer open. Display has been blocked.",
     );
     lokWatermark = {
       docId,
@@ -734,7 +734,7 @@ function mountLokWatermarkForDocument(docId: string): void {
   if (isTamperLocked) {
     const reason =
       watermarkCoordinator.getTamperLockedReason(docId) ??
-      "Watermark integrity violation or claim expiration locked this Office canvas fail-closed.";
+      "Document display was locked for security. Close and reopen the document to continue.";
     const controller = spec
       ? attachWatermarkOverlay(hostEl, spec, {
           initialFailClosedReason: reason,
@@ -760,7 +760,7 @@ function mountLokWatermarkForDocument(docId: string): void {
     if (controller.isFailClosed()) {
       const reason =
         controller.getFailClosedReason() ??
-        "Unable to initialize Office canvas watermark overlay. Viewport purged fail-closed.";
+        "Unable to display the required security watermark. The document has been closed.";
       recordRuntimeFailClosed(docId, reason);
       return;
     }
@@ -770,11 +770,11 @@ function mountLokWatermarkForDocument(docId: string): void {
 
   if (doc.watermark_required || wmError) {
     const title = wmError
-      ? "Office Viewport Blocked — Required Watermark Verification Failed"
-      : "Verifying Server Watermark Specification…";
+      ? "Document Blocked — Watermark Verification Failed"
+      : "Verifying Document Watermark…";
     const reason =
       wmError ??
-      "Policy mandates a server-verified watermark before this Office document can be rendered.";
+      "This document requires a verified watermark before it can be displayed.";
     const controller = attachFailClosedGuard(hostEl, reason, title);
     lokWatermark = {
       docId,
@@ -1022,6 +1022,21 @@ function createField(
   return { wrapper, input };
 }
 
+function formatSessionStatusLabel(status: string): string {
+  switch (status) {
+    case "authenticated":
+      return "Signed In";
+    case "pending_totp":
+      return "Verification Required";
+    case "locked":
+      return "Locked";
+    case "unauthenticated":
+      return "Signed Out";
+    default:
+      return "Connecting";
+  }
+}
+
 function renderTopBar(): HTMLElement {
   const header = el("header", "topbar");
 
@@ -1033,7 +1048,7 @@ function renderTopBar(): HTMLElement {
     el(
       "p",
       "brand-subtitle",
-      "Zero-Knowledge Desktop Client · Hardened Rust-to-WebView IPC",
+      "Zero-Knowledge Workspace",
     ),
   );
   brand.appendChild(titles);
@@ -1042,13 +1057,17 @@ function renderTopBar(): HTMLElement {
   const controls = el("div", "topbar-actions");
 
   const statusText = state.session ? state.session.status : "initializing";
-  const pill = el("span", `status-pill status-${statusText}`, statusText);
+  const pill = el(
+    "span",
+    `status-pill status-${statusText}`,
+    formatSessionStatusLabel(statusText),
+  );
   controls.appendChild(pill);
 
   const cspBadge = el(
     "span",
     "security-badge",
-    state.status?.csp_enforced ? "CSP Enforced · Rust Keys" : "Initializing",
+    state.status?.csp_enforced ? "End-to-End Encrypted" : "Connecting",
   );
   controls.appendChild(cspBadge);
 
@@ -1057,7 +1076,7 @@ function renderTopBar(): HTMLElement {
     (state.session.status === "authenticated" ||
       state.session.status === "pending_totp")
   ) {
-    const lockBtn = el("button", "btn btn-secondary", "Lock Session");
+    const lockBtn = el("button", "btn btn-secondary", "Lock");
     lockBtn.type = "button";
     lockBtn.disabled = state.busy;
     lockBtn.addEventListener("click", () => {
@@ -1065,7 +1084,7 @@ function renderTopBar(): HTMLElement {
     });
     controls.appendChild(lockBtn);
 
-    const logoutBtn = el("button", "btn btn-danger", "Logout & Purge");
+    const logoutBtn = el("button", "btn btn-danger", "Sign Out");
     logoutBtn.type = "button";
     logoutBtn.disabled = state.busy;
     logoutBtn.addEventListener("click", () => {
@@ -1080,51 +1099,48 @@ function renderTopBar(): HTMLElement {
 
 function renderStatusCard(): HTMLElement {
   const card = el("section", "card");
-  card.appendChild(el("h2", "card-title", "Runtime & Security Boundary"));
+  card.appendChild(el("h2", "card-title", "Security & Connection"));
 
   const grid = el("dl", "meta-grid");
   const rows: Array<[string, string]> = state.status
     ? [
-        [
-          "Desktop / Core",
-          `v${state.status.desktop_version} / v${state.status.core_version}`,
-        ],
+        ["Version", `v${state.status.desktop_version}`],
         ["Platform", state.status.platform],
-        ["Orchestration Server", state.status.server_url],
-        ["Cipher Suites", state.status.cipher_suites.join(", ")],
+        ["Server", state.status.server_url],
+        ["Encryption", state.status.cipher_suites.join(", ")],
         [
-          "Sync Root",
-          state.status.sync_root_configured ? "Configured" : "Not configured",
+          "Storage Sync",
+          state.status.sync_root_configured ? "Connected" : "Not configured",
         ],
         [
-          "Open Rust Doc Sessions",
+          "Open Documents",
           String(state.status.open_document_sessions),
         ],
         [
-          "Display Protection",
+          "Screen Protection",
           formatDisplayProtectionSummary(state.displayProtection),
         ],
         [
-          "OS Sandbox Posture",
+          "Process Isolation",
           formatSecurityPostureSummary(state.securityPosture),
         ],
         [
-          "Office WYSIWYG (LOK)",
+          "Office Editor",
           state.lokRuntime === null
-            ? "Probing runtime…"
+            ? "Checking availability…"
             : state.lokRuntime.available
-              ? `Ready (${state.lokRuntime.discovery_source}, ${state.lokRuntime.sandbox_tier})`
-              : `Fallback Only (${state.lokRuntime.discovery_source})`,
+              ? "Full Editor Ready"
+              : "Basic Editor Only",
         ],
       ]
     : [
-        ["Runtime", "Connecting to Tauri Rust core..."],
+        ["Status", "Connecting to Veil…"],
         [
-          "Display Protection",
+          "Screen Protection",
           formatDisplayProtectionSummary(state.displayProtection),
         ],
         [
-          "OS Sandbox Posture",
+          "Process Isolation",
           formatSecurityPostureSummary(state.securityPosture),
         ],
       ];
@@ -1151,8 +1167,8 @@ function renderAuthCard(): HTMLElement {
         "h2",
         "card-title",
         sess?.status === "locked"
-          ? "Session Locked (Memory Purged) — Sign In"
-          : "Authenticate to Orchestration Server",
+          ? "Session Locked — Sign In"
+          : "Sign In to Veil",
       ),
     );
 
@@ -1161,30 +1177,30 @@ function renderAuthCard(): HTMLElement {
         el(
           "div",
           "wb-locked-callout",
-          "All RAM session tokens, workspace metadata, live sync watchers, and decrypted document buffers were purged. Re-authenticate to unlock.",
+          "Your session is locked and all open documents have been cleared from memory. Sign in to continue.",
         ),
       );
     }
 
     const form = el("form", "form-stack");
     const emailField = createField(
-      "Account Email",
+      "Email",
       "email",
       "email",
-      "alice@example.com",
+      "name@company.com",
       sess?.username ?? "",
     );
     const passwordField = createField(
       "Password",
       "password",
       "password",
-      "Cleared immediately after IPC dispatch",
+      "Enter your password",
     );
     const totpField = createField(
-      "TOTP Code (optional if step-up prompted next)",
+      "Authenticator Code (optional)",
       "text",
       "totp_code",
-      "6-digit authenticator code",
+      "6-digit code",
     );
     totpField.input.inputMode = "numeric";
     totpField.input.maxLength = 8;
@@ -1223,8 +1239,8 @@ function renderAuthCard(): HTMLElement {
       "h2",
       "card-title",
       sess.status === "pending_totp"
-        ? "Mandatory TOTP MFA Challenge"
-        : "Authenticated Session (RAM-Only Tokens)",
+        ? "Two-Factor Verification"
+        : "Account & Session",
     ),
   );
 
@@ -1233,25 +1249,25 @@ function renderAuthCard(): HTMLElement {
       el(
         "div",
         "wb-mfa-callout",
-        "Password verified. Enter your current 6-digit RFC 6238 authenticator code to complete login and unlock workspace decryption.",
+        "Password verified. Enter the 6-digit code from your authenticator app to finish signing in.",
       ),
     );
   }
 
   const info = el("dl", "meta-grid");
   const details: Array<[string, string]> = [
-    ["User", `${sess.username ?? "-"} (${sess.user_id ?? "-"})`],
+    ["Account", sess.username ?? "-"],
     ["Role", sess.role ?? "-"],
     [
-      "TOTP MFA",
+      "Two-Factor Auth",
       sess.totp_enrolled
         ? sess.totp_verified
           ? "Verified"
-          : "Pending Challenge"
+          : "Pending"
         : "Not enrolled",
     ],
-    ["Step-Up Assertion", sess.step_up_valid ? "Valid" : "Refresh required"],
-    ["Active Device", sess.active_device_id ?? "<specify per request>"],
+    ["Verification", sess.step_up_valid ? "Active" : "Refresh required"],
+    ["Device", sess.active_device_id ?? "Default device"],
   ];
   for (const [k, v] of details) {
     const item = el("div", "meta-item");
@@ -1264,8 +1280,8 @@ function renderAuthCard(): HTMLElement {
   const totpForm = el("form", "form-inline");
   const codeField = createField(
     sess.status === "pending_totp"
-      ? "Enter 6-digit TOTP Code to Complete Login"
-      : "Refresh TOTP Step-Up Assertion",
+      ? "Enter 6-digit authenticator code"
+      : "Refresh two-factor verification",
     "text",
     "code",
     "123456",
@@ -1275,7 +1291,7 @@ function renderAuthCard(): HTMLElement {
   activeTotpInput = codeField.input;
 
   totpForm.appendChild(codeField.wrapper);
-  const verifyBtn = el("button", "btn btn-primary", "Verify TOTP");
+  const verifyBtn = el("button", "btn btn-primary", "Verify");
   verifyBtn.type = "submit";
   verifyBtn.disabled = state.busy;
   totpForm.appendChild(verifyBtn);
@@ -1330,13 +1346,7 @@ function renderActiveDocumentsCard(
 ): HTMLElement {
   const card = el("section", "card");
   card.id = "veil-active-documents-panel";
-  card.appendChild(
-    el(
-      "h2",
-      "card-title",
-      "Active Rust-Resident Document Sessions (Zeroized on Close)",
-    ),
-  );
+  card.appendChild(el("h2", "card-title", "Open Documents"));
 
   const docs = state.session?.open_document_sessions ?? [];
   if (docs.length === 0) {
@@ -1344,7 +1354,7 @@ function renderActiveDocumentsCard(
       el(
         "p",
         "empty-state",
-        "No decrypted documents resident in Rust memory. All SecretBuffer pages clean.",
+        "No documents are currently open.",
       ),
     );
     return card;
@@ -1367,13 +1377,15 @@ function renderActiveDocumentsCard(
 
     const titleGroup = el("div", "veil-doc-viewport-title-group");
     titleGroup.appendChild(el("strong", "mono", doc.virtual_path));
+    const accessLabel =
+      doc.access_mode === "editable" ? "Editable" : "View-Only";
     titleGroup.appendChild(
       el(
         "p",
         "doc-sub",
-        `${doc.mime_hint} · ${doc.plaintext_bytes} B · mode: ${doc.access_mode}` +
+        `${doc.mime_hint} · ${doc.plaintext_bytes} B · ${accessLabel}` +
           (doc.watermark_required
-            ? ` · watermark: ${doc.watermark_label ?? "REQUIRED"}`
+            ? ` · Watermarked`
             : ""),
       ),
     );
@@ -1385,7 +1397,7 @@ function renderActiveDocumentsCard(
         el(
           "span",
           "veil-doc-watermark-badge veil-doc-watermark-badge-error",
-          "Watermark Tamper Locked",
+          "Security Locked",
         ),
       );
     } else if (spec && spec.server_verified) {
@@ -1393,7 +1405,7 @@ function renderActiveDocumentsCard(
         el(
           "span",
           "veil-doc-watermark-badge veil-doc-watermark-badge-verified",
-          `Watermark Verified · ${spec.client_ip}`,
+          "Watermark Verified",
         ),
       );
     } else if (wmError) {
@@ -1401,7 +1413,7 @@ function renderActiveDocumentsCard(
         el(
           "span",
           "veil-doc-watermark-badge veil-doc-watermark-badge-error",
-          "Watermark Fail-Closed",
+          "Watermark Blocked",
         ),
       );
     } else if (doc.watermark_required) {
@@ -1413,7 +1425,7 @@ function renderActiveDocumentsCard(
         el(
           "span",
           "veil-doc-watermark-badge veil-doc-watermark-badge-optional",
-          "Watermark Optional",
+          "No Watermark Required",
         ),
       );
     }
@@ -1436,8 +1448,8 @@ function renderActiveDocumentsCard(
         "button",
         "btn btn-primary btn-sm",
         viewerController.getActiveDocumentSessionId() === docId
-          ? "Viewing (DLP Active)"
-          : "Open in Secure Viewer",
+          ? "Viewing"
+          : "Open Viewer",
       );
       viewBtn.type = "button";
       viewBtn.disabled =
@@ -1457,8 +1469,8 @@ function renderActiveDocumentsCard(
         "button",
         "btn btn-primary btn-sm",
         wikiController.getActiveDocumentSessionId() === docId
-          ? "Wiki Active"
-          : "Open in Markdown Wiki",
+          ? "Open in Wiki"
+          : "Open Wiki",
       );
       wikiBtn.type = "button";
       wikiBtn.disabled =
@@ -1480,8 +1492,8 @@ function renderActiveDocumentsCard(
           "button",
           "btn btn-primary btn-sm",
           lokController.getActiveDocumentSessionId() === docId
-            ? "Office Canvas Active"
-            : "Open in WYSIWYG Office",
+            ? "Editing in Office"
+            : "Open Office Editor",
         );
         lokBtn.type = "button";
         lokBtn.disabled =
@@ -1498,7 +1510,7 @@ function renderActiveDocumentsCard(
       const editBtn = el(
         "button",
         "btn btn-secondary btn-sm",
-        state.lokRuntime?.available ? "Fallback Editor" : "Open in Editor",
+        state.lokRuntime?.available ? "Basic Editor" : "Open Editor",
       );
       editBtn.type = "button";
       editBtn.disabled =
@@ -1515,7 +1527,7 @@ function renderActiveDocumentsCard(
       doc.access_mode === "editable" &&
       isEditableDocumentFilename(doc.original_filename)
     ) {
-      const editBtn = el("button", "btn btn-primary btn-sm", "Open in Editor");
+      const editBtn = el("button", "btn btn-primary btn-sm", "Open Editor");
       editBtn.type = "button";
       editBtn.disabled =
         state.busy ||
@@ -1529,11 +1541,7 @@ function renderActiveDocumentsCard(
       actions.appendChild(editBtn);
     }
 
-    const closeBtn = el(
-      "button",
-      "btn btn-danger btn-sm",
-      "Close & Purge Memory",
-    );
+    const closeBtn = el("button", "btn btn-danger btn-sm", "Close");
     closeBtn.type = "button";
     closeBtn.disabled = state.busy;
     closeBtn.addEventListener("click", () => {
@@ -1549,14 +1557,7 @@ function renderActiveDocumentsCard(
       el(
         "p",
         "veil-doc-viewport-meta mono",
-        `resource: ${doc.resource_id} · sha256: ${doc.plaintext_sha256.slice(0, 24)}…`,
-      ),
-    );
-    body.appendChild(
-      el(
-        "p",
-        "veil-doc-viewport-meta",
-        `key_v${doc.key_version} · ${doc.cipher_suite} · capability: ${doc.server_key_id}`,
+        `Encrypted · ${doc.cipher_suite} · Key v${doc.key_version}`,
       ),
     );
     viewport.appendChild(body);
@@ -1566,7 +1567,7 @@ function renderActiveDocumentsCard(
       // MutationObserver controller until document close or session lock/logout.
       const reason =
         watermarkCoordinator.getTamperLockedReason(docId) ??
-        "Watermark integrity violation or claim expiration locked this viewport fail-closed. Close and reopen the document to re-verify access.";
+        "Document display was locked for security. Close and reopen the document to continue.";
       if (spec) {
         pendingMounts.push({
           kind: "overlay",
@@ -1590,11 +1591,11 @@ function renderActiveDocumentsCard(
       // Fail-closed: actively guard document viewport content until Rust/server
       // watermark verification succeeds.
       const title = wmError
-        ? "Document Viewport Blocked — Watermark Verification Failed"
-        : "Verifying Server Watermark Specification…";
+        ? "Document Blocked — Watermark Verification Failed"
+        : "Verifying Document Watermark…";
       const reason =
         wmError ??
-        "Policy mandates a server-verified watermark before this document viewport can be displayed.";
+        "This document requires a verified watermark before it can be displayed.";
       pendingMounts.push({
         kind: "fail_closed_guard",
         docId,
@@ -1647,20 +1648,15 @@ function renderDocumentViewportHost(): HTMLElement {
         onDocumentSaved: (res) => {
           setBanner(
             res.rotated
-              ? `Saved & rotated key (key_v${res.previous_key_version} -> key_v${res.key_version}, rev #${res.document_version}, blob ${res.blob_version}).`
-              : `Saved document atomically with fresh CSPRNG nonces (rev #${res.document_version}, blob ${res.blob_version}).`,
+              ? `Document saved and encryption key rotated (version ${res.document_version}).`
+              : `Document saved (version ${res.document_version}).`,
             null,
           );
           void refreshSnapshot();
         },
-        onDocumentClosed: (docId, res) => {
+        onDocumentClosed: (docId) => {
           destroyWatermarkForDocument(docId);
-          setBanner(
-            res
-              ? `Closed editor & zeroized ${res.purged_targets} Rust buffer/pipe target(s).`
-              : "Closed editor viewport and wiped local buffers.",
-            null,
-          );
+          setBanner("Document closed and cleared from memory.", null);
           void refreshSnapshot();
         },
       }),
@@ -1731,7 +1727,7 @@ function render(): void {
         if (controller.isFailClosed()) {
           const reason =
             controller.getFailClosedReason() ??
-            "Watermark integrity violation locked this viewport fail-closed.";
+            "Document display was locked for security.";
           recordRuntimeFailClosed(mount.docId, reason);
         }
       } else {
@@ -1811,8 +1807,8 @@ async function handleLogin(
     }
     setBanner(
       sess.status === "pending_totp"
-        ? "Password accepted. Enter your 6-digit TOTP code to complete mandatory MFA."
-        : `Authenticated as ${sess.username ?? email}.`,
+        ? "Password verified. Enter your 6-digit authenticator code to continue."
+        : `Signed in as ${sess.username ?? email}.`,
       null,
     );
   });
@@ -1827,7 +1823,7 @@ async function handleVerifyTotp(code: string): Promise<void> {
       await workspaceBrowser.refreshDiscoveredWorkspaces();
     }
     setBanner(
-      "TOTP MFA verification succeeded. Workspace browser unlocked.",
+      "Two-factor verification complete. Your workspaces are ready.",
       null,
     );
   });
@@ -1844,10 +1840,10 @@ async function handleLock(): Promise<void> {
     const viewerPurgePromise = viewerController.purgeLocalOnly("lock_session");
     render();
     await viewerPurgePromise;
-    const res = await lockSession();
+    await lockSession();
     await refreshSnapshot();
     setBanner(
-      `Session locked. Purged ${res.purged_document_sessions} document session(s) and ${res.purged_secret_targets} secret target(s).`,
+      "Session locked. All open documents have been cleared from memory.",
       null,
     );
   });
@@ -1864,10 +1860,10 @@ async function handleLogout(): Promise<void> {
     const viewerPurgePromise = viewerController.purgeLocalOnly("logout");
     render();
     await viewerPurgePromise;
-    const res = await logout();
+    await logout();
     await refreshSnapshot();
     setBanner(
-      `Logged out (revoked=${String(res.session_revoked)}). Purged ${res.purged_document_sessions} document session(s).`,
+      "Signed out. All open documents have been cleared from memory.",
       null,
     );
   });
@@ -2008,10 +2004,7 @@ async function handleOpenDocument(
         workspaceBrowser.getActiveTree(),
         state.session?.session_id,
       );
-      setBanner(
-        `Opened "${doc.virtual_path}" in Collectives Markdown Wiki (${opened.transport_kind}, ${opened.bytes_streamed} B).`,
-        null,
-      );
+      setBanner(`Opened "${doc.virtual_path}" in the wiki.`, null);
       return;
     }
 
@@ -2088,14 +2081,11 @@ async function handleOpenDocument(
       }
       await refreshSnapshot(new Set([docId]));
       if (getActiveEditorDocumentId() === docId) {
-        setBanner(
-          `Opened "${doc.virtual_path}" via in-memory pipe (${opened.transport_kind}, ${opened.bytes_streamed} B; purged ${opened.purged_previous_sessions} prior session(s)).`,
-          null,
-        );
+        setBanner(`Opened "${doc.virtual_path}" in the document editor.`, null);
       } else if (getBlockedEditorDocumentId() === docId) {
         setBanner(
           null,
-          `Opened "${doc.virtual_path}" in Rust memory, but embedded editor is blocked fail-closed pending watermark verification.`,
+          `Opened "${doc.virtual_path}", but editing is blocked until watermark verification completes.`,
         );
       }
       return;
@@ -2153,10 +2143,7 @@ async function handleOpenDocument(
       if (doc.access_mode === "editable") {
         const openedEditable = await openExistingEditableMarkdownInWiki(doc);
         if (openedEditable) {
-          setBanner(
-            `Opened "${doc.virtual_path}" in editable Collectives Markdown Wiki (${doc.access_mode}).`,
-            null,
-          );
+          setBanner(`Opened "${doc.virtual_path}" in the wiki.`, null);
         }
       } else {
         const descriptor = await wikiController.openViewOnlyDocument(
@@ -2170,7 +2157,7 @@ async function handleOpenDocument(
         }
         if (descriptor) {
           setBanner(
-            `Opened "${doc.virtual_path}" in read-only Collectives Markdown Wiki (${doc.access_mode}).`,
+            `Opened "${doc.virtual_path}" in read-only wiki mode.`,
             null,
           );
         }
@@ -2184,14 +2171,11 @@ async function handleOpenDocument(
     ) {
       await openDocumentInEditor(doc);
       if (getActiveEditorDocumentId() === docId) {
-        setBanner(
-          `Opened "${doc.virtual_path}" in isolated Rust embedded editor (${doc.access_mode}).`,
-          null,
-        );
+        setBanner(`Opened "${doc.virtual_path}" in the document editor.`, null);
       } else if (getBlockedEditorDocumentId() === docId) {
         setBanner(
           null,
-          `Opened "${doc.virtual_path}" in Rust memory, but embedded editor is blocked fail-closed pending watermark verification.`,
+          `Opened "${doc.virtual_path}", but editing is blocked until watermark verification completes.`,
         );
       }
       return;
@@ -2209,17 +2193,14 @@ async function handleOpenDocument(
       );
       if (descriptor) {
         setBanner(
-          `Opened "${doc.virtual_path}" in view-only DLP canvas viewer (${doc.access_mode}).`,
+          `Opened "${doc.virtual_path}" in protected view-only mode.`,
           null,
         );
       }
       return;
     }
 
-    setBanner(
-      `Opened "${doc.virtual_path}" strictly in Rust memory (${doc.access_mode}).`,
-      null,
-    );
+    setBanner(`Opened "${doc.virtual_path}".`, null);
   });
 }
 
@@ -2293,7 +2274,7 @@ async function handleOpenInSecureViewer(
     if (!doc) {
       setBanner(
         null,
-        "Document session is no longer active. View-only viewer open aborted fail-closed.",
+        "This document is no longer open. Reopen it from your workspace to view it.",
       );
       return;
     }
@@ -2394,10 +2375,7 @@ async function openOfficeDocumentInLok(
     await closeOrphanedLokOnFailure(docId, true);
     throw err;
   }
-  setBanner(
-    `Opened "${doc.virtual_path}" in sandboxed LibreOfficeKit WYSIWYG canvas (${opened.format.toUpperCase()}, ${opened.sandbox_tier}).`,
-    null,
-  );
+  setBanner(`Opened "${doc.virtual_path}" in the Office editor.`, null);
 }
 
 async function handleOpenExistingInLok(
@@ -2435,10 +2413,7 @@ async function handleOpenExistingInLok(
       await closeOrphanedLokOnFailure(docId, false);
       throw err;
     }
-    setBanner(
-      `Opened "${doc.virtual_path}" in sandboxed LibreOfficeKit WYSIWYG canvas (${opened.format.toUpperCase()}, ${opened.sandbox_tier}).`,
-      null,
-    );
+    setBanner(`Opened "${doc.virtual_path}" in the Office editor.`, null);
   });
 }
 
@@ -2495,25 +2470,19 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
     }
     render();
     if (wasActiveInEditor) {
-      const res = await editorIoCloseDocument({
+      await editorIoCloseDocument({
         document_session_id: documentSessionId,
         close_document_session: true,
       });
       await refreshSnapshot();
-      setBanner(
-        `Closed editor & document session and scrubbed ${res.purged_targets} Rust buffer/pipe target(s).`,
-        null,
-      );
+      setBanner("Document closed and cleared from memory.", null);
       return;
     }
-    const res = await closeDocumentSession({
+    await closeDocumentSession({
       document_session_id: documentSessionId,
     });
     await refreshSnapshot();
-    setBanner(
-      `Closed document session and scrubbed ${res.purged_targets} Rust secret buffer(s).`,
-      null,
-    );
+    setBanner("Document closed and cleared from memory.", null);
   });
 }
 
@@ -2534,7 +2503,7 @@ async function bootstrap(): Promise<void> {
       lokController.purgeLocalOnly(`session_locked:${evt.reason}`);
       wipeEditorViewportForPurge(evt.reason);
       setBanner(
-        `Session locked (${evt.reason}): purged ${evt.purged_document_sessions} document session(s).`,
+        "Session locked. All open documents have been cleared from memory.",
         null,
       );
       render();

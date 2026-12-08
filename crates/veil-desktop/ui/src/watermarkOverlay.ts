@@ -35,7 +35,7 @@ const FALLBACK_IP_LABEL = "ip-unavailable";
 
 const FORBIDDEN_TAMPER_ATTRS = ["style", "hidden", "inert"] as const;
 const DEFAULT_FAIL_CLOSED_TITLE =
-  "Document Viewport Locked — Watermark Integrity Enforcement";
+  "Document Access Restricted — Watermark Required";
 
 export interface AttachWatermarkOptions {
   initialFailClosedReason?: string;
@@ -402,17 +402,17 @@ export function attachWatermarkOverlay(
 
   function getSpecViolation(spec: WatermarkSpecDto, nowUtcMs: number): string | null {
     if (spec.watermark_required && !spec.server_verified) {
-      return "Mandatory watermark specification was not server-verified. Document display blocked fail-closed.";
+      return "A verified watermark is required before this document can be viewed.";
     }
     if (spec.watermark_required && !Number.isFinite(spec.server_time_utc_ms)) {
-      return "Mandatory watermark specification has an invalid server UTC baseline. Document display blocked fail-closed.";
+      return "Unable to verify the server timestamp required for this document's watermark.";
     }
     const claimExpiresMs = Date.parse(spec.claim_expires_at);
     if (spec.watermark_required && !Number.isFinite(claimExpiresMs)) {
-      return "Mandatory watermark specification has a malformed capability claim expiration. Document display blocked fail-closed.";
+      return "Unable to verify the access expiration for this document.";
     }
     if (Number.isFinite(nowUtcMs) && Number.isFinite(claimExpiresMs) && nowUtcMs >= claimExpiresMs) {
-      return "Document capability claim has expired — reopen document to re-verify access.";
+      return "Your access to this document has expired. Reopen it to verify access again.";
     }
     return null;
   }
@@ -574,7 +574,7 @@ export function attachWatermarkOverlay(
         }
         failClosedBannerEl = createFailClosedBanner(
           failClosedReason ||
-            "Persistent watermark overlay tampering detected. Document rendering has been blocked fail-closed.",
+            "Watermark tampering was detected. Document access has been locked.",
           failClosedTitle,
         );
       }
@@ -773,7 +773,7 @@ export function attachWatermarkOverlay(
     if (!intactAfterRestore || tamperTimestamps.length >= MAX_TAMPER_EVENTS_IN_WINDOW) {
       if (!failClosed) {
         enterFailClosed(
-          `Watermark integrity violation (${reason}). Document display has been locked fail-closed.`,
+          `Watermark integrity check failed (${reason}). Document display has been locked.`,
         );
       }
     }
@@ -788,7 +788,7 @@ export function attachWatermarkOverlay(
     const mounted = restoreOverlay();
     if (!mounted && !failClosed) {
       enterFailClosed(
-        "Unable to initialize 2D watermark canvas context. Document display blocked fail-closed.",
+        "Unable to initialize the document watermark. Display has been blocked.",
       );
     }
   }
@@ -1036,7 +1036,7 @@ export function attachFailClosedGuard(
   return attachWatermarkOverlay(viewportEl, placeholderSpec, {
     initialFailClosedReason:
       reason.trim() ||
-      "Document display has been blocked fail-closed pending watermark integrity verification.",
+      "Document display is blocked until watermark verification completes.",
     initialFailClosedTitle: title,
   });
 }

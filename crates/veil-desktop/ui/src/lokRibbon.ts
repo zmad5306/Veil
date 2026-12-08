@@ -356,17 +356,17 @@ export class LokRibbonController {
 
     this.ribbonEl = el("div", "lok-ribbon");
     this.ribbonEl.setAttribute("role", "toolbar");
-    this.ribbonEl.setAttribute("aria-label", "Veil Office Formatting Ribbon");
+    this.ribbonEl.setAttribute("aria-label", "Formatting Toolbar");
 
     this.promptHostEl = el("div", "lok-inline-prompt-host lok-hidden");
 
     // --- Group 1: History & Zoom ---
     const historyGroup = el("div", "lok-ribbon-group");
-    this.undoBtn = this.makeBtn("Undo", "Undo (.uno:Undo)", () =>
+    this.undoBtn = this.makeBtn("Undo", "Undo", () =>
       this.dispatchUno(".uno:Undo"),
     );
     this.undoBtn.setAttribute("data-lok-cmd", ".uno:Undo");
-    this.redoBtn = this.makeBtn("Redo", "Redo (.uno:Redo)", () =>
+    this.redoBtn = this.makeBtn("Redo", "Redo", () =>
       this.dispatchUno(".uno:Redo"),
     );
     this.redoBtn.setAttribute("data-lok-cmd", ".uno:Redo");
@@ -433,21 +433,21 @@ export class LokRibbonController {
       }
     });
 
-    this.boldBtn = this.makeToggleBtn("B", "Bold (.uno:Bold)", ".uno:Bold");
-    this.italicBtn = this.makeToggleBtn("I", "Italic (.uno:Italic)", ".uno:Italic");
+    this.boldBtn = this.makeToggleBtn("B", "Bold", ".uno:Bold");
+    this.italicBtn = this.makeToggleBtn("I", "Italic", ".uno:Italic");
     this.underlineBtn = this.makeToggleBtn(
       "U",
-      "Underline (.uno:Underline)",
+      "Underline",
       ".uno:Underline",
     );
     this.strikeBtn = this.makeToggleBtn(
       "S",
-      "Strikethrough (.uno:Strikeout)",
+      "Strikethrough",
       ".uno:Strikeout",
     );
 
     const textColorWrap = el("label", "lok-color-wrap", "A");
-    textColorWrap.title = "Text Color (.uno:Color)";
+    textColorWrap.title = "Text Color";
     this.textColorInput = el("input", "lok-color-input");
     this.textColorInput.type = "color";
     this.textColorInput.value = "#111827";
@@ -462,7 +462,7 @@ export class LokRibbonController {
     textColorWrap.appendChild(this.textColorInput);
 
     const hlColorWrap = el("label", "lok-color-wrap", "HL");
-    hlColorWrap.title = "Highlight Color (.uno:CharBackColor / .uno:BackColor)";
+    hlColorWrap.title = "Highlight Color";
     this.highlightColorInput = el("input", "lok-color-input");
     this.highlightColorInput.type = "color";
     this.highlightColorInput.value = "#fef08a";
@@ -554,12 +554,12 @@ export class LokRibbonController {
     });
     this.bulletBtn = this.makeToggleBtn(
       "Bullets",
-      "Bulleted List (.uno:DefaultBullet)",
+      "Bulleted List",
       ".uno:DefaultBullet",
     );
     this.numberBtn = this.makeToggleBtn(
       "Numbered",
-      "Numbered List (.uno:DefaultNumbering)",
+      "Numbered List",
       ".uno:DefaultNumbering",
     );
     this.indentBtn = this.makeBtn("Indent", "Increase Indent", () =>
@@ -602,7 +602,7 @@ export class LokRibbonController {
     this.numPercentBtn.setAttribute("data-lok-cmd", ".uno:NumberFormatPercent");
     this.wrapTextBtn = this.makeToggleBtn(
       "Wrap Text",
-      "Wrap Text (.uno:WrapText)",
+      "Wrap Text",
       ".uno:WrapText",
     );
     this.calcGroupEl.appendChild(this.numDecimalBtn);
@@ -884,7 +884,7 @@ export class LokRibbonController {
     }
     if (isBlockedUnoCommandClient(command)) {
       this.callbacks.onPolicyNotice(
-        `Blocked disallowed UNO command "${command}" fail-closed.`,
+        "This action is disabled by your organization's security policy.",
       );
       return;
     }

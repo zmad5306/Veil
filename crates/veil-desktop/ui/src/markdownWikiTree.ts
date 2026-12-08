@@ -734,7 +734,7 @@ export function resolveWikiLink(
     return {
       resolved: false,
       rejected: true,
-      reason: "Path traversal or invalid characters rejected fail-closed",
+      reason: "Invalid link path or unsupported characters.",
       suggestedVirtualPath: "",
       displayName: rawTarget,
     };

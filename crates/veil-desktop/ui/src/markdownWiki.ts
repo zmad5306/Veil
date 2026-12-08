@@ -310,12 +310,12 @@ export class MarkdownWikiController {
     // 1. Outer header (strictly OUTSIDE `.wiki-surface-frame` so Close remains clickable if tamper-locked)
     const header = el("div", "wiki-card-header");
     const titleGroup = el("div", "wiki-header-title-group");
-    this.headerTitleEl = el("h2", "wiki-header-title", "Collectives Markdown Wiki");
+    this.headerTitleEl = el("h2", "wiki-header-title", "Wiki");
     this.modePillEl = el("span", "pill wiki-mode-pill", "Wiki");
     this.watermarkBadgeEl = el(
       "span",
       "pill wiki-watermark-pill",
-      "Watermark pending",
+      "Verifying watermark",
     );
     titleGroup.appendChild(this.headerTitleEl);
     titleGroup.appendChild(this.modePillEl);
@@ -331,7 +331,7 @@ export class MarkdownWikiController {
     });
     headerActions.appendChild(this.sidebarToggleBtn);
 
-    this.closeBtn = el("button", "btn btn-danger btn-sm", "Close & Wipe Buffer");
+    this.closeBtn = el("button", "btn btn-danger btn-sm", "Close");
     this.closeBtn.type = "button";
     this.closeBtn.addEventListener("click", () => {
       void this.closeActiveDocument({ notifyRust: true, reason: "user_close" });
@@ -491,7 +491,7 @@ export class MarkdownWikiController {
     }
     this.activeWatermarkSpec = spec;
     this.watermarkFailClosedReason = null;
-    this.watermarkBadgeEl.textContent = `Watermark verified (${spec.username})`;
+    this.watermarkBadgeEl.textContent = "Watermark verified";
     this.watermarkBadgeEl.className = "pill pill-ok wiki-watermark-pill";
   }
 
@@ -511,7 +511,7 @@ export class MarkdownWikiController {
       return;
     }
     this.watermarkFailClosedReason = reason;
-    this.watermarkBadgeEl.textContent = "Tamper-Locked (Fail-Closed)";
+    this.watermarkBadgeEl.textContent = "Security locked";
     this.watermarkBadgeEl.className = "pill pill-danger wiki-watermark-pill";
     this.purgeLocalOnly("watermark_fail_closed", false, true);
   }
@@ -567,11 +567,11 @@ export class MarkdownWikiController {
     this.rebuildWikiTreeIndex();
     this.expandAncestorsForPath(this.activeVirtualPath);
 
-    this.modePillEl.textContent = "Editable Wiki";
+    this.modePillEl.textContent = "Edit Mode";
     this.modePillEl.className = "pill pill-ok wiki-mode-pill";
-    this.closeBtn.textContent = "Close & Wipe Buffer";
+    this.closeBtn.textContent = "Close";
     if (this.activeWatermarkSpec) {
-      this.watermarkBadgeEl.textContent = `Watermark verified (${this.activeWatermarkSpec.username})`;
+      this.watermarkBadgeEl.textContent = "Watermark verified";
       this.watermarkBadgeEl.className = "pill pill-ok wiki-watermark-pill";
     }
 
@@ -645,9 +645,9 @@ export class MarkdownWikiController {
       this.rebuildWikiTreeIndex();
       this.expandAncestorsForPath(this.activeVirtualPath);
 
-      this.modePillEl.textContent = "View-Only Wiki · DLP Locked";
+      this.modePillEl.textContent = "View-Only · Protected";
       this.modePillEl.className = "pill pill-warn wiki-mode-pill";
-      this.closeBtn.textContent = "Close & Zeroize";
+      this.closeBtn.textContent = "Close";
       this.dlpAlertEl.classList.add("wiki-hidden");
       this.dlpAlertEl.textContent = "";
 
@@ -659,7 +659,7 @@ export class MarkdownWikiController {
           {
             devtoolsDisabled: descriptor.dlp_policy.devtools_disabled,
             onBlockedAction: (action) => {
-              this.dlpAlertEl.textContent = `DLP policy blocked action: ${action}`;
+              this.dlpAlertEl.textContent = `Action blocked: ${action.replace(/_/g, " ")}.`;
               this.dlpAlertEl.classList.remove("wiki-hidden");
             },
             onBeforePrint: () => {
@@ -669,7 +669,7 @@ export class MarkdownWikiController {
                 reason: "print_blocked",
               });
               this.callbacks.onError?.(
-                "Printing is disabled by Veil DLP policy. Wiki viewport was scrubbed fail-closed.",
+                "Printing is disabled for protected documents. The page was closed and cleared from memory.",
               );
             },
           },
@@ -821,7 +821,7 @@ export class MarkdownWikiController {
     }
 
     // Remove all rendered plaintext DOM nodes synchronously.
-    this.headerTitleEl.textContent = "Collectives Markdown Wiki";
+    this.headerTitleEl.textContent = "Wiki";
     this.saveControlsHostEl.replaceChildren();
     this.promptHostEl.replaceChildren();
     this.promptHostEl.classList.add("wiki-hidden");
@@ -891,7 +891,7 @@ export class MarkdownWikiController {
         reason: "print_blocked",
       });
       this.callbacks.onError?.(
-        "Printing is disabled by Veil DLP policy. Wiki viewport was scrubbed fail-closed.",
+        "Printing is disabled for protected documents. The page was closed and cleared from memory.",
       );
     };
     const onKeyDown = (evt: KeyboardEvent): void => {
@@ -909,7 +909,7 @@ export class MarkdownWikiController {
         evt.stopPropagation();
         void this.flushPendingEdit();
         this.callbacks.onStatusNotice?.(
-          "Browser Save-Page-As is blocked. Use Veil's encrypted Save controls above.",
+          "Use the Save button above to save your changes securely.",
         );
       }
     };
@@ -1002,7 +1002,7 @@ export class MarkdownWikiController {
 
   private renderAllPanes(): void {
     const pageTitle = this.resolveCurrentPageTitle();
-    this.headerTitleEl.textContent = `Collectives Markdown Wiki · ${pageTitle}`;
+    this.headerTitleEl.textContent = pageTitle;
     this.syncLayoutClasses();
     this.renderSaveControls();
     this.renderPromptBar();
@@ -1374,7 +1374,7 @@ export class MarkdownWikiController {
       card.appendChild(el("span", "wiki-subpage-card-title", label));
       const metaText =
         sub.children.length > 0
-          ? `${sub.children.length} subpage(s)`
+          ? `${sub.children.length} subpage${sub.children.length === 1 ? "" : "s"}`
           : (sub.virtualPath ?? `/${sub.folderPath}`);
       card.appendChild(el("span", "wiki-subpage-card-meta", metaText));
       if (sub.virtualPath && sub.resourceId) {
@@ -1419,7 +1419,7 @@ export class MarkdownWikiController {
       },
       {
         label: "Code Block",
-        title: "Fenced Code Block",
+        title: "Code Block",
         run: () => this.insertSnippet("\n```text\ncode\n```\n"),
       },
       {
@@ -1444,12 +1444,12 @@ export class MarkdownWikiController {
       },
       {
         label: "Callout",
-        title: "GFM Callout",
+        title: "Callout",
         run: () => this.insertSnippet("\n> [!NOTE]\n> Key note here.\n"),
       },
       {
         label: "Table",
-        title: "GFM Table",
+        title: "Table",
         run: () =>
           this.insertSnippet(
             "\n| Column A | Column B |\n| :--- | :--- |\n| Value 1 | Value 2 |\n",
@@ -1457,7 +1457,7 @@ export class MarkdownWikiController {
       },
       {
         label: "Link",
-        title: "Insert Internal Wiki Link",
+        title: "Insert Wiki Link",
         run: () => {
           this.linkPickerOpen = !this.linkPickerOpen;
           this.renderLinkPicker();
@@ -1665,7 +1665,7 @@ export class MarkdownWikiController {
 
     if (res.rejected) {
       this.callbacks.onError?.(
-        res.reason ?? "Internal link target rejected by zero-knowledge policy.",
+        res.reason ?? "This link target is not allowed.",
       );
       return;
     }
@@ -1792,14 +1792,14 @@ export class MarkdownWikiController {
         el(
           "p",
           "wiki-prompt-message",
-          `You have unsaved edits. Discard unsaved changes and navigate to "${prompt.targetLabel}"?`,
+          `You have unsaved changes. Discard them and navigate to "${prompt.targetLabel}"?`,
         ),
       );
       const actions = el("div", "wiki-prompt-actions");
       const discardBtn = el(
         "button",
         "btn btn-danger btn-sm",
-        "Discard & Navigate",
+        "Discard & Continue",
       );
       discardBtn.type = "button";
       discardBtn.addEventListener("click", () => {
@@ -1826,18 +1826,18 @@ export class MarkdownWikiController {
         el(
           "p",
           "wiki-prompt-message",
-          `Unlock device keystore in Rust to open "${prompt.displayTitle}" (${prompt.virtualPath}):`,
+          `Enter your encryption passphrase to open "${prompt.displayTitle}":`,
         ),
       );
       const passInput = el("input", "field-input wiki-prompt-input");
       passInput.type = "password";
       passInput.name = "wiki_nav_passphrase";
-      passInput.placeholder = "Device keystore passphrase (never cached)";
+      passInput.placeholder = "Encryption passphrase";
       passInput.autocomplete = "off";
       form.appendChild(passInput);
 
       const actions = el("div", "wiki-prompt-actions");
-      const openBtn = el("button", "btn btn-primary btn-sm", "Decrypt & Open");
+      const openBtn = el("button", "btn btn-primary btn-sm", "Open Page");
       openBtn.type = "submit";
       const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
       cancelBtn.type = "button";
@@ -1856,7 +1856,7 @@ export class MarkdownWikiController {
         // Clear passphrase synchronously BEFORE awaiting IPC!
         passInput.value = "";
         if (!passphrase) {
-          this.callbacks.onError?.("Enter your device keystore passphrase.");
+          this.callbacks.onError?.("Enter your encryption passphrase.");
           return;
         }
         this.pendingPrompt = null;
@@ -1881,8 +1881,8 @@ export class MarkdownWikiController {
     const form = el("form", "wiki-prompt-box");
     const headingText =
       prompt.mode === "subpage"
-        ? `Create encrypted subpage under ${prompt.parentVirtualPath}`
-        : `Create encrypted wiki page in ${prompt.folderPath ? `/${prompt.folderPath}` : "/"}`;
+        ? `New subpage under ${prompt.parentVirtualPath}`
+        : `New page in ${prompt.folderPath ? `/${prompt.folderPath}` : "/"}`;
     form.appendChild(el("p", "wiki-prompt-message", headingText));
 
     if (prompt.requiresPromotion && prompt.promoteFrom && prompt.promoteTo) {
@@ -1890,7 +1890,7 @@ export class MarkdownWikiController {
         el(
           "p",
           "wiki-prompt-note",
-          `Collectives promotion: "${prompt.promoteFrom}" will be atomically promoted to "${prompt.promoteTo}" while preserving all collaborator envelopes.`,
+          `"${prompt.promoteFrom}" will be moved to "${prompt.promoteTo}" so it can hold subpages while keeping existing sharing permissions.`,
         ),
       );
     }
@@ -1906,7 +1906,7 @@ export class MarkdownWikiController {
     const passInput = el("input", "field-input wiki-prompt-input");
     passInput.type = "password";
     passInput.name = "wiki_create_passphrase";
-    passInput.placeholder = "Device keystore passphrase (never cached)";
+    passInput.placeholder = "Encryption passphrase";
     passInput.autocomplete = "off";
     fields.appendChild(passInput);
     form.appendChild(fields);
@@ -1939,7 +1939,7 @@ export class MarkdownWikiController {
       titleInput.value = "";
       if (!rawTitle || !passphrase) {
         this.callbacks.onError?.(
-          "Enter both a page title and your device keystore passphrase.",
+          "Enter both a page title and your encryption passphrase.",
         );
         return;
       }

@@ -198,24 +198,24 @@ function validateWatermarkSpecForEditor(
 ): string | null {
   const watermarkRequired = requiredByDocument || spec.watermark_required;
   if (spec.document_session_id !== expectedDocumentSessionId) {
-    return "Watermark specification document_session_id mismatch. Editor viewport blocked fail-closed.";
+    return "Watermark verification did not match this document. Display has been blocked.";
   }
   if (watermarkRequired && !spec.server_verified) {
-    return "Mandatory watermark specification was not server-verified. Editor viewport blocked fail-closed.";
+    return "Required watermark could not be verified with the server. Display has been blocked.";
   }
   if (watermarkRequired && !Number.isFinite(spec.server_time_utc_ms)) {
-    return "Mandatory watermark specification has an invalid server UTC baseline. Editor viewport blocked fail-closed.";
+    return "Required watermark timestamp is invalid. Display has been blocked.";
   }
   const claimExpiresMs = Date.parse(spec.claim_expires_at);
   if (watermarkRequired && !Number.isFinite(claimExpiresMs)) {
-    return "Mandatory watermark specification has a malformed capability claim expiration. Editor viewport blocked fail-closed.";
+    return "Document access verification is invalid. Display has been blocked.";
   }
   if (
     Number.isFinite(spec.server_time_utc_ms) &&
     Number.isFinite(claimExpiresMs) &&
     spec.server_time_utc_ms >= claimExpiresMs
   ) {
-    return "Document capability claim has expired — close and reopen the document to re-verify access.";
+    return "Document access has expired. Close and reopen the document to continue.";
   }
   return null;
 }
@@ -309,7 +309,7 @@ function columnLetters(index: number): string {
 function formatHealthLabel(health: EditorHealthDto["health"]): string {
   switch (health) {
     case "healthy":
-      return "Healthy";
+      return "Ready";
     case "recovering":
       return "Recovering";
     case "degraded":
@@ -317,9 +317,9 @@ function formatHealthLabel(health: EditorHealthDto["health"]): string {
     case "starting":
       return "Starting";
     case "failed":
-      return "Failed";
+      return "Unavailable";
     case "stopped":
-      return "Stopped";
+      return "Idle";
   }
 }
 
@@ -342,9 +342,7 @@ export function wipeEditorViewportForPurge(reason?: string): void {
   editorState.activeSlideIndex = 0;
   editorState.busy = false;
   editorState.error = null;
-  editorState.notice = reason
-    ? `Embedded editor viewport wiped (${reason}).`
-    : null;
+  editorState.notice = reason ? "Document closed and cleared from memory." : null;
   if (editorState.health) {
     editorState.health = {
       ...editorState.health,
@@ -411,7 +409,7 @@ export function syncEditorWatermarkSpec(
   if (spec.document_session_id !== documentSessionId) {
     lockEditorViewportFailClosed(
       documentSessionId,
-      "Watermark specification document_session_id mismatch. Editor viewport blocked fail-closed.",
+      "Watermark verification did not match this document. Display has been blocked.",
     );
     return;
   }
@@ -511,7 +509,7 @@ export function mountEditorViewportWatermark(): WatermarkController | null {
   if (editorState.watermarkTamperLocked) {
     const reason =
       editorState.watermarkTamperReason ??
-      "Watermark integrity violation or claim expiration locked this editable viewport fail-closed. Close and reopen the document to re-verify access.";
+      "Document display was locked for security. Close and reopen the document to continue.";
     scrubEditorSurfacePreservingFailClosedBanner();
     activeWatermarkController = matchingSpec
       ? attachWatermarkOverlay(surface, matchingSpec, {
@@ -526,7 +524,7 @@ export function mountEditorViewportWatermark(): WatermarkController | null {
     activeWatermarkController = attachFailClosedGuard(
       surface,
       editorState.watermarkError,
-      "Editor Viewport Blocked — Required Watermark Verification Failed",
+      "Document Blocked — Watermark Verification Failed",
     );
     return activeWatermarkController;
   }
@@ -554,7 +552,7 @@ export function mountEditorViewportWatermark(): WatermarkController | null {
         : attachFailClosedGuard(
             surface,
             specViolation,
-            "Editor Viewport Blocked — Watermark Session Mismatch",
+            "Document Blocked — Watermark Mismatch",
           );
       return activeWatermarkController;
     }
@@ -567,7 +565,7 @@ export function mountEditorViewportWatermark(): WatermarkController | null {
     if (controller.isFailClosed()) {
       const reason =
         controller.getFailClosedReason() ??
-        "Unable to initialize editable viewport watermark overlay. Document editing blocked fail-closed.";
+        "Unable to initialize the security watermark. Editing has been blocked.";
       handleRuntimeEditorWatermarkFailClosed(docId, reason);
     }
     return controller;
@@ -577,8 +575,8 @@ export function mountEditorViewportWatermark(): WatermarkController | null {
     scrubEditorSurfacePreservingFailClosedBanner();
     activeWatermarkController = attachFailClosedGuard(
       surface,
-      "Policy mandates a server-verified watermark before this editable document can be displayed.",
-      "Verifying Server Watermark Specification…",
+      "This document requires a verified watermark before it can be displayed.",
+      "Verifying Document Watermark…",
     );
     return activeWatermarkController;
   }
@@ -649,7 +647,7 @@ export async function openInEmbeddedEditor(
   if (options?.isTamperLocked) {
     const reason =
       options.tamperReason ??
-      "Document is tamper-locked fail-closed. Close and reopen the document to re-verify access.";
+      "Document display was locked for security. Close and reopen the document to continue.";
     editorState.watermarkTamperLocked = true;
     editorState.watermarkTamperReason = reason;
     editorState.watermarkBlockedDocId = documentSessionId;
@@ -684,7 +682,7 @@ export async function openInEmbeddedEditor(
       editorState.watermarkSpec = null;
       editorState.watermarkError = message;
       editorState.watermarkBlockedDocId = documentSessionId;
-      editorState.error = `Watermark verification failed (fail-closed): ${message}`;
+      editorState.error = `Watermark verification failed: ${message}`;
       options?.onWatermarkError?.(documentSessionId, message);
       return;
     }
@@ -699,7 +697,7 @@ export async function openInEmbeddedEditor(
 
     if (spec.document_session_id !== documentSessionId) {
       const mismatchReason =
-        "Watermark specification document_session_id mismatch. Editor viewport blocked fail-closed.";
+        "Watermark verification did not match this document. Display has been blocked.";
       editorState.watermarkSpec = null;
       editorState.watermarkError = mismatchReason;
       editorState.watermarkBlockedDocId = documentSessionId;
@@ -739,7 +737,7 @@ export async function openInEmbeddedEditor(
     }
     if (buffer.document_session_id !== documentSessionId) {
       const mismatchReason =
-        "Editor session buffer document_session_id mismatch. Editor viewport blocked fail-closed.";
+        "Document session mismatch. Display has been blocked.";
       editorState.watermarkSpec = null;
       editorState.watermarkError = mismatchReason;
       editorState.watermarkBlockedDocId = documentSessionId;
@@ -759,7 +757,7 @@ export async function openInEmbeddedEditor(
     editorState.health = buffer.runtime;
     editorState.activeSheetIndex = 0;
     editorState.activeSlideIndex = 0;
-    editorState.notice = `Loaded "${buffer.original_filename}" (.${buffer.format.toUpperCase()}) in isolated Rust editor runtime.`;
+    editorState.notice = `Opened "${buffer.original_filename}" in the document editor.`;
     options?.onWatermarkSpecLoaded?.(spec);
   } catch (err) {
     if (
@@ -803,7 +801,7 @@ export async function openEditableDocumentViaMemoryPipe(
     request.passphrase.length === 0
   ) {
     editorState.error =
-      "Workspace ID, resource ID, and device keystore passphrase are required to open an editable document.";
+      "Workspace ID, document ID, and encryption passphrase are required to open a document.";
     onRender();
     return null;
   }
@@ -866,7 +864,7 @@ export async function openEditableDocumentViaMemoryPipe(
   try {
     if (opened.buffer.document_session_id !== docId) {
       const mismatchReason =
-        "Editor I/O buffer document_session_id mismatch. Editor viewport blocked fail-closed.";
+        "Document session mismatch. Display has been blocked.";
       editorState.watermarkSpec = null;
       editorState.watermarkError = mismatchReason;
       editorState.watermarkBlockedDocId = docId;
@@ -899,7 +897,7 @@ export async function openEditableDocumentViaMemoryPipe(
         editorState.watermarkSpec = null;
         editorState.watermarkError = message;
         editorState.watermarkBlockedDocId = docId;
-        editorState.error = `Watermark verification failed (fail-closed): ${message}`;
+        editorState.error = `Watermark verification failed: ${message}`;
         options?.onWatermarkError?.(docId, message);
         return opened;
       }
@@ -915,7 +913,7 @@ export async function openEditableDocumentViaMemoryPipe(
 
     if (spec.document_session_id !== docId) {
       const mismatchReason =
-        "Watermark specification document_session_id mismatch. Editor viewport blocked fail-closed.";
+        "Watermark verification did not match this document. Display has been blocked.";
       editorState.watermarkSpec = null;
       editorState.watermarkError = mismatchReason;
       editorState.watermarkBlockedDocId = docId;
@@ -953,7 +951,7 @@ export async function openEditableDocumentViaMemoryPipe(
     editorState.health = opened.buffer.runtime;
     editorState.activeSheetIndex = 0;
     editorState.activeSlideIndex = 0;
-    editorState.notice = `Loaded "${opened.buffer.original_filename}" (.${opened.buffer.format.toUpperCase()}) via in-memory pipe (${opened.transport_kind}, ${opened.bytes_streamed} B).`;
+    editorState.notice = `Opened "${opened.buffer.original_filename}" in the document editor.`;
     options?.onWatermarkSpecLoaded?.(spec);
     return opened;
   } finally {
@@ -1005,7 +1003,7 @@ async function dispatchEdit(
     }
     editorState.activeBuffer = updated;
     editorState.health = updated.runtime;
-    editorState.notice = `Applied in-memory edit (rev #${updated.revision}, ${updated.plaintext_bytes} B).`;
+    editorState.notice = `Changes applied (revision ${updated.revision}).`;
   } catch (err) {
     if (
       generation !== purgeGeneration ||
@@ -1046,7 +1044,7 @@ async function handleCloseEditorSession(
     if (activeGeneration !== purgeGeneration) {
       return;
     }
-    editorState.notice = `Closed editor session, I/O pipe, and document session; zeroized ${res.purged_targets} Rust buffer target(s).`;
+    editorState.notice = "Document closed and cleared from memory.";
     saveOptions?.onDocumentClosed?.(documentSessionId, res);
     try {
       const health = await ipc.editorHealth();
@@ -1087,7 +1085,7 @@ function renderTxtSurface(
   container.appendChild(textarea);
 
   const footer = createEl("div", "editor-surface-footer");
-  const applyBtn = createEl("button", "btn btn-primary btn-sm", "Apply Text Edit");
+  const applyBtn = createEl("button", "btn btn-primary btn-sm", "Apply Changes");
   applyBtn.type = "button";
   applyBtn.disabled = disabled;
   applyBtn.addEventListener("click", () => {
@@ -1113,7 +1111,7 @@ function renderDocxSurface(
   doc.paragraphs.forEach((paragraph, index) => {
     const row = createEl("div", "editor-docx-row");
     const head = createEl("div", "editor-docx-row-head");
-    head.appendChild(createEl("span", "mono", `Paragraph #${index + 1}`));
+    head.appendChild(createEl("span", "mono", `Paragraph ${index + 1}`));
 
     const actions = createEl("div", "editor-row-actions");
     const input = trackLiveControl(createEl("textarea", "editor-docx-input"));
@@ -1226,7 +1224,7 @@ function renderXlsxSurface(
 
   const activeSheet = wb.sheets[safeSheetIdx];
   if (!activeSheet) {
-    container.appendChild(createEl("p", "empty-state", "Workbook has no sheets."));
+    container.appendChild(createEl("p", "empty-state", "This workbook has no sheets."));
     return container;
   }
 
@@ -1336,7 +1334,7 @@ function renderPptxSurface(
   const stage = createEl("div", "editor-pptx-stage");
   const activeSlide = deck.slides[safeSlideIdx];
   if (!activeSlide) {
-    stage.appendChild(createEl("p", "empty-state", "Deck has no slides. Click + Add Slide."));
+    stage.appendChild(createEl("p", "empty-state", "This presentation has no slides. Click + Add Slide."));
   } else {
     const titleInput = trackLiveControl(createEl("input", "editor-pptx-input"));
     titleInput.type = "text";
@@ -1348,7 +1346,7 @@ function renderPptxSurface(
 
     const bodyInput = trackLiveControl(createEl("textarea", "editor-pptx-body"));
     bodyInput.value = activeSlide.body;
-    bodyInput.placeholder = "Slide body lines";
+    bodyInput.placeholder = "Slide content";
     bodyInput.disabled = disabled;
     bodyInput.setAttribute("aria-label", "Slide body");
     stage.appendChild(bodyInput);
@@ -1366,7 +1364,7 @@ function renderPptxSurface(
     });
     actions.appendChild(delBtn);
 
-    const applyBtn = createEl("button", "btn btn-primary btn-sm", "Apply Slide Edit");
+    const applyBtn = createEl("button", "btn btn-primary btn-sm", "Apply Slide Changes");
     applyBtn.type = "button";
     applyBtn.disabled = disabled;
     applyBtn.addEventListener("click", () => {
@@ -1408,9 +1406,7 @@ export function renderEditorViewportCard(
   const card = createEl("section", "card editor-card");
 
   const headerRow = createEl("div", "editor-header-row");
-  headerRow.appendChild(
-    createEl("h2", "card-title", "Embedded Document Editor Runtime (.docx, .xlsx, .pptx, .txt)"),
-  );
+  headerRow.appendChild(createEl("h2", "card-title", "Document Editor"));
   card.appendChild(headerRow);
 
   const health = editorState.activeBuffer?.runtime ?? editorState.health;
@@ -1421,26 +1417,13 @@ export function renderEditorViewportCard(
     createEl(
       "span",
       `editor-pill editor-health-${healthStatus}`,
-      `Runtime: ${formatHealthLabel(healthStatus)}`,
+      `Editor: ${formatHealthLabel(healthStatus)}`,
     ),
   );
 
-  const transportText = health?.bound_endpoint
-    ? `Loopback/IPC · Network Disabled (${health.bound_endpoint})`
-    : "Loopback/IPC · Network Disabled";
   statusBar.appendChild(
-    createEl("span", "editor-pill editor-transport-badge", transportText),
+    createEl("span", "editor-pill editor-transport-badge", "Offline · Sandboxed"),
   );
-
-  if (health) {
-    statusBar.appendChild(
-      createEl(
-        "span",
-        "editor-pill",
-        `Restarts: ${health.restart_count}/${health.max_restarts}`,
-      ),
-    );
-  }
 
   const buffer = editorState.activeBuffer;
   const activeOrBlockedDocId =
@@ -1460,8 +1443,8 @@ export function renderEditorViewportCard(
           ? "editor-pill editor-dirty-badge"
           : "editor-pill editor-clean-badge",
         buffer.dirty
-          ? `Rev #${buffer.revision} · Modified in RAM`
-          : `Rev #${buffer.revision} · Clean`,
+          ? `Rev ${buffer.revision} · Unsaved changes`
+          : `Rev ${buffer.revision} · Saved`,
       ),
     );
   }
@@ -1479,18 +1462,18 @@ export function renderEditorViewportCard(
 
   if (editorState.watermarkTamperLocked) {
     statusBar.appendChild(
-      createEl("span", "editor-pill editor-health-failed", "Watermark Tamper-Locked"),
+      createEl("span", "editor-pill editor-health-failed", "Security Locked"),
     );
   } else if (editorState.watermarkError !== null || specMismatch) {
     statusBar.appendChild(
-      createEl("span", "editor-pill editor-health-failed", "Watermark Fail-Closed"),
+      createEl("span", "editor-pill editor-health-failed", "Watermark Blocked"),
     );
   } else if (specForActiveDoc?.server_verified) {
     statusBar.appendChild(
       createEl(
         "span",
         "editor-pill editor-clean-badge",
-        `Watermark Verified · ${specForActiveDoc.client_ip}`,
+        "Watermark Verified",
       ),
     );
   } else if (specForActiveDoc) {
@@ -1500,7 +1483,7 @@ export function renderEditorViewportCard(
   }
 
   const toolbarActions = createEl("div", "editor-toolbar-actions");
-  const healthBtn = createEl("button", "btn btn-secondary btn-sm", "Check Health");
+  const healthBtn = createEl("button", "btn btn-secondary btn-sm", "Refresh Status");
   healthBtn.type = "button";
   healthBtn.disabled = disabled;
   healthBtn.addEventListener("click", () => {
@@ -1512,7 +1495,7 @@ export function renderEditorViewportCard(
     const closeBtn = createEl(
       "button",
       "btn btn-danger btn-sm",
-      "Close Editor & Wipe Buffer",
+      "Close Document",
     );
     closeBtn.type = "button";
     closeBtn.disabled = disabled;
@@ -1541,7 +1524,7 @@ export function renderEditorViewportCard(
       createEl(
         "p",
         "empty-state",
-        'Select an open Editable document (.txt, .md, .csv, .json, .docx, .xlsx, .pptx) and click "Open in Editor" to launch the isolated in-memory editor viewport. View-only documents are blocked fail-closed.',
+        "Open an editable document from your workspace to start editing. View-only files open in the protected viewer.",
       ),
     );
     return card;
@@ -1563,7 +1546,7 @@ export function renderEditorViewportCard(
       createEl(
         "p",
         "editor-meta-strip mono",
-        `${buffer.virtual_path} · ${buffer.plaintext_bytes} B · sha256: ${buffer.plaintext_sha256.slice(0, 24)}… · Disk Persistence: Disabled`,
+        `${buffer.virtual_path} · ${buffer.plaintext_bytes} B · Zero local disk writes`,
       ),
     );
     card.appendChild(

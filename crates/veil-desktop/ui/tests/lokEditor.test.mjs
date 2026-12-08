@@ -2538,7 +2538,7 @@ test("20. N2: Cross-document IME compositionend leaks 0 keys to Doc B, and stale
 
       // Switch to clean Doc B while Doc A's first key_input is still in flight.
       assert.equal(await ctrl.openOpenedDocument(docB, "sess-1"), true);
-      assert.equal(dirtyBadge.textContent, "Clean");
+      assert.equal(dirtyBadge.textContent, "Saved");
 
       // Resolve Doc A's in-flight key_input -> MUST break loop and leak 0 keys to Doc B!
       resolveFirstKey();
@@ -2557,7 +2557,7 @@ test("20. N2: Cross-document IME compositionend leaks 0 keys to Doc B, and stale
       );
       assert.equal(
         dirtyBadge.textContent,
-        "Clean",
+        "Saved",
         "Stale Doc A key_input resolution MUST NOT mark clean Doc B dirty",
       );
       assert.equal(errors.length, 0);
@@ -2641,7 +2641,7 @@ test("20. N2: Cross-document IME compositionend leaks 0 keys to Doc B, and stale
       const dirtyBadge = ctrl
         .getElement()
         .querySelectorAll((n) => n.classList.contains("lok-dirty-pill"))[0];
-      assert.equal(dirtyBadge.textContent, "Clean");
+      assert.equal(dirtyBadge.textContent, "Saved");
       const cachedTilesBefore = ctrl.getTileCache().size;
       assert.ok(cachedTilesBefore > 0, "Doc B should have cached tiles");
       const docBRendersBefore = docBTileRenders;
@@ -2660,7 +2660,7 @@ test("20. N2: Cross-document IME compositionend leaks 0 keys to Doc B, and stale
 
       assert.equal(
         dirtyBadge.textContent,
-        "Clean",
+        "Saved",
         "Stale Doc A UNO & formula resolutions MUST NOT mark clean Doc B dirty",
       );
       assert.equal(

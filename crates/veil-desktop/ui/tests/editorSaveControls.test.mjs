@@ -252,8 +252,8 @@ test("[#38] Save and Save & Rotate Key controls clear passphrase synchronously, 
     assert.equal(cleanPill.getAttribute("data-editor-dirty-state"), "clean");
     const statusStrip = findAll(bar2, (n) => n.getAttribute("data-editor-save-status") === "true")[0];
     assert.ok(statusStrip, "save status strip should render after save");
-    assert.ok(statusStrip.children.some((c) => c.textContent.includes("key_v1")));
-    assert.ok(statusStrip.children.some((c) => c.textContent.includes("Fresh CSPRNG Nonce")));
+    assert.ok(statusStrip.children.some((c) => c.textContent.includes("Key v1")));
+    assert.ok(statusStrip.children.some((c) => c.textContent.includes("Encrypted")));
 
     // Trigger Save & Rotate Key
     const passInput2 = findAll(bar2, (n) => n.tagName === "INPUT")[0];
@@ -277,7 +277,7 @@ test("[#38] Save and Save & Rotate Key controls clear passphrase synchronously, 
       bar3,
       (n) => n.getAttribute("data-editor-save-status") === "true",
     )[0];
-    assert.ok(rotatedStatus.children.some((c) => c.textContent.includes("Rotated v1→v2")));
+    assert.ok(rotatedStatus.children.some((c) => c.textContent.includes("Key Rotated (v1 → v2)")));
     assert.ok(renderCount > 0);
   });
 });
@@ -333,7 +333,7 @@ test("[#38] Storage conflict surfaces dedicated conflict banner and Close trigge
     )[0];
     assert.ok(conflictBanner, "conflict banner must render on storage_conflict");
     assert.ok(conflictBanner.textContent.includes("storage_conflict"));
-    assert.ok(conflictBanner.textContent.includes("writing plaintext to disk"));
+    assert.ok(conflictBanner.textContent.includes("local changes have been preserved"));
 
     const closeResp = await executeEditorIoClose("doc-session-38", callbacks);
     assert.equal(closeResp.purged_targets, 6);

@@ -419,7 +419,7 @@ export class WorkspaceBrowserController {
     // Header row with live sync status indicator
     const header = el("div", "wb-header");
     header.appendChild(
-      el("h2", "wb-header-title", "Authenticated Workspace Browser & Live Sync"),
+      el("h2", "wb-header-title", "Workspaces"),
     );
     const syncStrip = el("div", "wb-sync-strip");
     this.syncStripEl = syncStrip;
@@ -437,8 +437,8 @@ export class WorkspaceBrowserController {
       this.filterButtons.clear();
       const message =
         sess?.status === "pending_totp"
-          ? "Complete mandatory TOTP MFA verification to unlock workspace discovery, encrypted manifest decryption, and live sync status."
-          : "Sign in and complete TOTP verification to browse zero-knowledge workspaces.";
+          ? "Complete two-factor verification to view and open your workspaces."
+          : "Sign in and complete two-factor verification to browse your encrypted workspaces.";
       card.appendChild(el("div", "wb-locked-callout", message));
       return card;
     }
@@ -446,7 +446,7 @@ export class WorkspaceBrowserController {
     // Discovered workspaces quick-select strip
     if (this.discovered.length > 0) {
       const chips = el("div", "wb-discovered-chips");
-      chips.appendChild(el("span", "wb-discovered-label", "Discovered workspaces:"));
+      chips.appendChild(el("span", "wb-discovered-label", "Available workspaces:"));
       for (const ws of this.discovered) {
         const isCurrent = this.tree?.workspace_id === ws.workspace_id;
         const chip = el(
@@ -496,7 +496,7 @@ export class WorkspaceBrowserController {
         el(
           "p",
           "empty-state",
-          "Select a discovered workspace or enter an opaque Workspace ID and keystore passphrase to decrypt the manifest in Rust and start live sync monitoring.",
+          "Select a workspace or enter a Workspace ID and passphrase to view your files.",
         ),
       );
     }
@@ -518,9 +518,7 @@ export class WorkspaceBrowserController {
 
     if (this.syncSnapshot.watching && this.syncSnapshot.workspace_id) {
       const ts = formatTimestampUtc(this.syncSnapshot.last_event_timestamp_ms);
-      const metaText = ts
-        ? `Watching · seq #${this.syncSnapshot.last_sequence} · ${ts}`
-        : `Watching · seq #${this.syncSnapshot.last_sequence}`;
+      const metaText = ts ? `Live Sync · ${ts}` : "Live Sync Active";
       strip.appendChild(el("span", "wb-sync-meta mono", metaText));
     }
     if (this.syncSnapshot.error_message) {
@@ -576,11 +574,11 @@ export class WorkspaceBrowserController {
     const form = el("form", "wb-switcher-bar");
 
     const wsWrap = el("label", "field");
-    wsWrap.appendChild(el("span", "field-label", "Opaque Workspace ID"));
+    wsWrap.appendChild(el("span", "field-label", "Workspace ID"));
     const wsInput = el("input", "field-input mono");
     wsInput.type = "text";
     wsInput.name = "workspace_id";
-    wsInput.placeholder = "ws_<uuid>";
+    wsInput.placeholder = "ws_...";
     wsInput.autocomplete = "off";
     wsInput.value = this.workspaceIdInput;
     wsInput.addEventListener("input", () => {
@@ -594,7 +592,7 @@ export class WorkspaceBrowserController {
     const devInput = el("input", "field-input mono");
     devInput.type = "text";
     devInput.name = "device_id";
-    devInput.placeholder = sess.active_device_id ?? "dev_laptop_01";
+    devInput.placeholder = sess.active_device_id ?? "Select device";
     devInput.autocomplete = "off";
     devInput.value = this.deviceIdInput;
     devInput.addEventListener("input", () => {
@@ -604,29 +602,29 @@ export class WorkspaceBrowserController {
     form.appendChild(devWrap);
 
     const passWrap = el("label", "field");
-    passWrap.appendChild(el("span", "field-label", "Device Keystore Passphrase"));
+    passWrap.appendChild(el("span", "field-label", "Passphrase"));
     const passInput = el("input", "field-input");
     passInput.type = "password";
     passInput.name = "passphrase";
-    passInput.placeholder = "Used strictly in Rust; never cached";
+    passInput.placeholder = "Enter your passphrase";
     passInput.autocomplete = "off";
     this.activePassphraseInput = passInput;
     passWrap.appendChild(passInput);
     form.appendChild(passWrap);
 
-    const loadBtn = el("button", "btn btn-primary", "Open Workspace Tree");
+    const loadBtn = el("button", "btn btn-primary", "Open Workspace");
     loadBtn.type = "submit";
     loadBtn.disabled = this.host.isBusy();
     form.appendChild(loadBtn);
 
-    const refreshBtn = el("button", "btn btn-secondary", "Refresh Workspaces");
+    const refreshBtn = el("button", "btn btn-secondary", "Refresh");
     refreshBtn.type = "button";
     refreshBtn.disabled = this.host.isBusy();
     refreshBtn.addEventListener("click", () => {
       void this.host.runAction(async () => {
         await this.refreshDiscoveredWorkspaces();
         this.host.setBanner(
-          `Discovered ${this.discovered.length} local opaque workspace(s).`,
+          `Found ${this.discovered.length} available workspace${this.discovered.length === 1 ? "" : "s"}.`,
           null,
         );
       });
@@ -634,7 +632,7 @@ export class WorkspaceBrowserController {
     form.appendChild(refreshBtn);
 
     if (this.tree || this.syncSnapshot.watching) {
-      const switchBtn = el("button", "btn btn-danger", "Switch / Purge Workspace");
+      const switchBtn = el("button", "btn btn-danger", "Close Workspace");
       switchBtn.type = "button";
       switchBtn.disabled = this.host.isBusy();
       switchBtn.addEventListener("click", () => {
@@ -670,12 +668,12 @@ export class WorkspaceBrowserController {
       el(
         "p",
         "wb-conflict-title",
-        `Storage Conflict Detected (${conflicts.length} opaque blob${conflicts.length === 1 ? "" : "s"})`,
+        `Sync Conflict Detected (${conflicts.length} file${conflicts.length === 1 ? "" : "s"})`,
       ),
     );
     const list = el("ul", "wb-conflict-list");
     for (const [blobId, detail] of conflicts) {
-      const parts = [`blob: ${blobId}`];
+      const parts = [`ID: ${blobId}`];
       if (detail.local_version) {
         parts.push(`local: ${detail.local_version}`);
       }
@@ -683,7 +681,7 @@ export class WorkspaceBrowserController {
         parts.push(`remote: ${detail.remote_version}`);
       }
       if (detail.conflicting_blob_id) {
-        parts.push(`sibling: ${detail.conflicting_blob_id}`);
+        parts.push(`conflict: ${detail.conflicting_blob_id}`);
       }
       list.appendChild(el("li", "mono", parts.join(" · ")));
     }
@@ -701,16 +699,15 @@ export class WorkspaceBrowserController {
         tree.access_mode === "editable"
           ? "wb-perm-badge wb-perm-edit"
           : "wb-perm-badge wb-perm-view-only",
-        tree.access_mode === "editable"
-          ? "Workspace Capability: Editable"
-          : "Workspace Capability: View-Only",
+        tree.access_mode === "editable" ? "Editable" : "View-Only",
       ),
     );
     bar.appendChild(identity);
 
     const statsText =
-      `rev ${tree.manifest_revision} · ${tree.total_folders} folder(s) · ` +
-      `${tree.total_files} file(s) (${tree.editable_file_count} edit, ${tree.view_only_file_count} view-only)`;
+      `${tree.total_folders} folder${tree.total_folders === 1 ? "" : "s"} · ` +
+      `${tree.total_files} file${tree.total_files === 1 ? "" : "s"} ` +
+      `(${tree.editable_file_count} editable, ${tree.view_only_file_count} view-only)`;
     bar.appendChild(el("span", "wb-ws-stats", statsText));
     return bar;
   }
@@ -721,7 +718,7 @@ export class WorkspaceBrowserController {
     const search = el("input", "field-input wb-search-input");
     search.type = "search";
     search.name = "workspace_filter";
-    search.placeholder = "Filter folders, filenames, paths, or MIME types...";
+    search.placeholder = "Search files and folders…";
     search.autocomplete = "off";
     search.value = this.searchQuery;
     this.activeSearchInput = search;
@@ -802,8 +799,8 @@ export class WorkspaceBrowserController {
           "p",
           "empty-state",
           tree.total_files === 0
-            ? "No encrypted documents indexed in this workspace manifest."
-            : "No decrypted entries match the current search or permission filter.",
+            ? "This workspace doesn't have any documents yet."
+            : "No files match your search or filter.",
         ),
       );
       return;
@@ -994,27 +991,27 @@ export class WorkspaceBrowserController {
       ? openByResource.get(node.resource_id)
       : undefined;
     if (openDoc) {
-      titleRow.appendChild(el("span", "wb-mini-badge wb-mini-open", "Open in RAM"));
+      titleRow.appendChild(el("span", "wb-mini-badge wb-mini-open", "Open"));
     }
 
     main.appendChild(titleRow);
 
     const metaParts = [
       node.virtual_path,
-      node.mime_hint,
       formatBytes(node.size_bytes),
-      node.hydration,
     ];
     const conflictBlobs = node.conflict_blobs ?? [];
     if (conflictBlobs.length > 0) {
-      metaParts.push(`conflicts: ${conflictBlobs.join(", ")}`);
+      metaParts.push(
+        `${conflictBlobs.length} conflict${conflictBlobs.length === 1 ? "" : "s"}`,
+      );
     }
     main.appendChild(el("span", "wb-file-meta mono", metaParts.join(" · ")));
     row.appendChild(main);
 
     const actions = el("div", "wb-file-actions");
     if (openDoc) {
-      const closeBtn = el("button", "btn btn-danger btn-sm", "Close & Purge");
+      const closeBtn = el("button", "btn btn-danger btn-sm", "Close");
       closeBtn.type = "button";
       closeBtn.disabled = this.host.isBusy();
       closeBtn.addEventListener("click", () => {
@@ -1025,7 +1022,7 @@ export class WorkspaceBrowserController {
       const openBtn = el(
         "button",
         "btn btn-secondary btn-sm",
-        node.effective_permission === "edit" ? "Open (Edit)" : "Open (View-Only)",
+        node.effective_permission === "edit" ? "Open" : "View",
       );
       openBtn.type = "button";
       openBtn.disabled = this.host.isBusy();
@@ -1038,7 +1035,7 @@ export class WorkspaceBrowserController {
         if (!pass) {
           this.host.setBanner(
             null,
-            "Enter your device keystore passphrase in the workspace bar before opening a document session.",
+            "Enter your encryption passphrase in the workspace bar before opening a document.",
           );
           this.host.requestRender();
           return;
@@ -1085,9 +1082,12 @@ export class WorkspaceBrowserController {
       this.purgeUiState(false);
       this.workspaceIdInput = targetWorkspaceId ?? "";
       await this.host.refreshSnapshot();
+      const closedNote =
+        res.purged_document_sessions > 0
+          ? ` Closed ${res.purged_document_sessions} open document${res.purged_document_sessions === 1 ? "" : "s"}.`
+          : "";
       this.host.setBanner(
-        `Workspace context purged (watcher stopped=${String(res.watcher_stopped)}, ` +
-          `purged ${res.purged_document_sessions} document session(s)).`,
+        `Workspace closed and cleared from memory.${closedNote}`,
         null,
       );
     });
@@ -1183,12 +1183,12 @@ export class WorkspaceBrowserController {
         return;
       }
 
-      const purgeNote =
+      const closedNote =
         tree.purged_previous_document_sessions > 0
-          ? ` Purged ${tree.purged_previous_document_sessions} prior workspace document session(s).`
+          ? ` Closed ${tree.purged_previous_document_sessions} document${tree.purged_previous_document_sessions === 1 ? "" : "s"} from the previous workspace.`
           : "";
       this.host.setBanner(
-        `Decrypted "${tree.display_name}" (${tree.total_files} file(s), ${tree.total_folders} folder(s)) and subscribed to live sync.${purgeNote}`,
+        `Opened "${tree.display_name}" (${tree.total_files} file${tree.total_files === 1 ? "" : "s"}, ${tree.total_folders} folder${tree.total_folders === 1 ? "" : "s"}).${closedNote}`,
         null,
       );
     });

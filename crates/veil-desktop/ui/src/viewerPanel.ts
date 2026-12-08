@@ -301,23 +301,23 @@ function compileShader(
 function formatDlpActionLabel(action: BlockedDlpAction): string {
   switch (action) {
     case "save":
-      return "Save shortcut (Ctrl/Cmd+S)";
+      return "Saving";
     case "print":
-      return "Print action (Ctrl/Cmd+P / window.print)";
+      return "Printing";
     case "context_menu":
       return "Context menu";
     case "clipboard_copy":
-      return "Clipboard copy";
+      return "Copying";
     case "clipboard_cut":
-      return "Clipboard cut";
+      return "Cutting";
     case "selection":
       return "Text selection";
     case "drag_drop":
-      return "Drag-and-drop exfiltration";
+      return "Dragging content";
     case "devtools":
-      return "Developer Tools shortcut";
+      return "Developer tools";
     case "view_source":
-      return "View Source shortcut";
+      return "Viewing source";
   }
 }
 
@@ -402,7 +402,7 @@ export class SecureViewerController {
 
     const header = createEl("div", "viewer-header");
     const titleGroup = createEl("div", "viewer-title-group");
-    this.titleEl = createEl("h2", "card-title", "Secure View-Only Renderer");
+    this.titleEl = createEl("h2", "card-title", "Document Viewer");
     this.subtitleEl = createEl("p", "doc-sub mono", "");
     titleGroup.appendChild(this.titleEl);
     titleGroup.appendChild(this.subtitleEl);
@@ -469,7 +469,7 @@ export class SecureViewerController {
     toolbar.appendChild(this.pageControlsEl);
 
     const actionsGroup = createEl("div", "viewer-control-group");
-    const closeBtn = createEl("button", "btn btn-danger btn-sm", "Close & Zeroize");
+    const closeBtn = createEl("button", "btn btn-danger btn-sm", "Close");
     closeBtn.type = "button";
     closeBtn.addEventListener("click", () => {
       void this.closeActiveDocument({ notifyRust: true, reason: "user_close" });
@@ -492,7 +492,7 @@ export class SecureViewerController {
     this.loadingEl = createEl(
       "div",
       "viewer-loading viewer-loading-hidden",
-      "Decrypting and rendering strictly in RAM...",
+      "Loading document…",
     );
     this.pdfCanvasEl = createEl("canvas", "viewer-canvas viewer-canvas-hidden");
     this.imageCanvasEl = createEl(
@@ -605,7 +605,7 @@ export class SecureViewerController {
 
     this.loadingDocumentSessionId = documentSessionId;
     this.cardEl.classList.remove("viewer-card-hidden");
-    this.loadingEl.textContent = "Verifying format & loading raw binary buffer from Rust...";
+    this.loadingEl.textContent = "Loading document…";
     this.loadingEl.classList.remove("viewer-loading-hidden");
     this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
     this.imageCanvasEl.classList.add("viewer-canvas-hidden");
@@ -668,7 +668,7 @@ export class SecureViewerController {
 
       this.loadingEl.classList.add("viewer-loading-hidden");
       this.callbacks.onStatusNotice?.(
-        `Rendering "${descriptor.display_name}" (${descriptor.mime_type}) strictly in memory with view-only DLP active.`,
+        `Opened "${descriptor.display_name}" in protected view-only mode.`,
       );
       return descriptor;
     } catch (err) {
@@ -699,7 +699,7 @@ export class SecureViewerController {
     const notifyRust = options?.notifyRust ?? true;
     const reason = options?.reason ?? "close";
 
-    const report = await this.purgeLocalOnly(reason);
+    await this.purgeLocalOnly(reason);
 
     let rustResponse: CloseViewOnlyDocumentResponseDto | null = null;
     if (notifyRust && activeId) {
@@ -708,7 +708,7 @@ export class SecureViewerController {
           document_session_id: activeId,
         });
         this.callbacks.onStatusNotice?.(
-          `Closed view-only document: zeroed ${report.zeroizedBytes} WebView byte(s), cleared ${report.clearedCanvases} canvas(es), scrubbed ${rustResponse.purged_targets} Rust buffer(s) (0 disk/storage writes).`,
+          "Document closed and cleared from memory.",
         );
       } catch (err) {
         this.callbacks.onError?.(
@@ -829,7 +829,7 @@ export class SecureViewerController {
     this.dlpGuard = attachViewerDlpGuards(document, window, this.stageEl, {
       devtoolsDisabled,
       onBlockedAction: (action) => {
-        this.dlpAlertEl.textContent = `DLP policy blocked: ${formatDlpActionLabel(action)}.`;
+        this.dlpAlertEl.textContent = `Action blocked: ${formatDlpActionLabel(action)}.`;
         this.dlpAlertEl.classList.remove("viewer-dlp-alert-hidden");
       },
       onBeforePrint: () => {
@@ -864,29 +864,25 @@ export class SecureViewerController {
         this.cardEl.classList.add("viewer-card-hidden");
         this.callbacks.onViewportPurged?.();
         this.callbacks.onStatusNotice?.(
-          "Print blocked by view-only DLP: viewer memory and canvases were scrubbed.",
+          "Printing is disabled for protected documents. The document was closed and cleared from memory.",
         );
       },
     });
   }
 
   private updateHeaderAndBadges(descriptor: ViewOnlyDocumentDescriptorDto): void {
-    this.titleEl.textContent = `Secure View-Only Renderer · ${descriptor.display_name}`;
-    this.subtitleEl.textContent = `${descriptor.virtual_path} · ${descriptor.mime_type} · ${descriptor.byte_length} B · sha256: ${descriptor.plaintext_sha256.slice(0, 16)}…`;
+    this.titleEl.textContent = descriptor.display_name;
+    this.subtitleEl.textContent = `${descriptor.virtual_path} · ${descriptor.mime_type} · ${descriptor.byte_length} B`;
 
     this.badgesEl.replaceChildren();
     const pipelineLabel =
-      descriptor.format === "pdf"
-        ? "PDF.js Offline Canvas"
-        : "WebGL2 / Canvas Image Pipeline";
+      descriptor.format === "pdf" ? "PDF Document" : "Image";
     this.badgesEl.appendChild(createEl("span", "viewer-badge", pipelineLabel));
     this.badgesEl.appendChild(
       createEl(
         "span",
         "viewer-badge viewer-badge-dlp",
-        descriptor.dlp_policy.devtools_disabled
-          ? "DLP Locked · DevTools Off"
-          : "DLP Locked · View-Only",
+        "Protected · View-Only",
       ),
     );
     if (descriptor.watermark_required) {
@@ -894,7 +890,9 @@ export class SecureViewerController {
         createEl(
           "span",
           "viewer-badge viewer-badge-watermark",
-          `Watermark: ${descriptor.watermark_label ?? "REQUIRED"}`,
+          descriptor.watermark_label
+            ? `Watermarked · ${descriptor.watermark_label}`
+            : "Watermarked",
         ),
       );
     }
