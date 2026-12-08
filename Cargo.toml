@@ -45,7 +45,7 @@ x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 ring = "0.17"
-rand = "0.8"
+rand = "0.10"
 zeroize = { version = "1.8", features = ["derive"] }
 subtle = "2.6"
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
