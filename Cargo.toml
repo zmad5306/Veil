@@ -34,7 +34,7 @@ tauri = { version = "2", features = [] }
 tauri-build = { version = "2", features = [] }
 
 # Cryptography, KDF, MFA & memory hygiene (Phase 1: #4, #5, #7, #8, #15, #16)
-aes = { version = "0.8", features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
 ghash = { version = "0.5", features = ["zeroize"] }
