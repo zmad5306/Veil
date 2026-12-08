@@ -1465,3 +1465,865 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
         .json();
     assert_eq!(hybrid_enroll_json["algorithm"], "x25519-mlkem768");
 }
+
+#[tokio::test]
+async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, header};
+    use axum::middleware::{self, Next};
+    use axum::response::Response;
+    use veil_crypto::{ClientKeyPair, HybridClientKeyPair};
+
+    const ATTACK_NONE: u8 = 0;
+    const ATTACK_DOWNGRADE_LIST_DEVICES: u8 = 1;
+    const ATTACK_SUBSTITUTE_X25519_LIST_DEVICES: u8 = 2;
+    const ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES: u8 = 3;
+    const ATTACK_DOWNGRADE_ENROLL: u8 = 4;
+    const ATTACK_OMIT_CALLER_DEVICE: u8 = 5;
+    const ATTACK_REVOKE_CALLER_DEVICE: u8 = 6;
+
+    let attack_mode = Arc::new(AtomicU8::new(ATTACK_NONE));
+    let attacker_x25519_b64 = BASE64_STANDARD.encode(
+        ClientKeyPair::generate(MemoryLockPolicy::NoLock)
+            .unwrap()
+            .public_key()
+            .as_bytes(),
+    );
+    let attacker_mlkem_b64 = BASE64_STANDARD.encode(
+        HybridClientKeyPair::generate(MemoryLockPolicy::NoLock)
+            .unwrap()
+            .public_key()
+            .ml_kem_768
+            .as_bytes(),
+    );
+
+    let initial_time = Utc::now();
+    let clock = Arc::new(TestClock::new(initial_time));
+    let identity_store = Arc::new(InMemoryIdentityStore::new());
+    let policy_store = Arc::new(InMemoryPolicyStore::new());
+    let key_vault = Arc::new(InMemoryKeyVaultStore::new());
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+
+    let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+    config.argon2 = Argon2Config::fast_for_tests();
+    config.totp_encryption_key = SecretBytes32::new([0x6b; 32]);
+    config.using_dev_totp_key = false;
+    config.admin_bootstrap_token = Some(SecretString::new(BOOTSTRAP_SECRET.to_owned()));
+    config.access_token_ttl_secs = 3600;
+    config.refresh_token_ttl_secs = 7200;
+    config.step_up_ttl_secs = 300;
+    config.capability_claim_ttl_secs = 120;
+    config.totp_max_attempts = 10;
+    config.totp_rate_limit_window_secs = 180;
+
+    let state = AppState::with_stores(
+        Arc::new(config),
+        identity_store,
+        policy_store,
+        Arc::clone(&key_vault) as Arc<dyn veil_server::KeyVaultStore>,
+        audit_store,
+        Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+    )
+    .unwrap();
+
+    let mode_for_mw = Arc::clone(&attack_mode);
+    let x25519_for_mw = attacker_x25519_b64.clone();
+    let mlkem_for_mw = attacker_mlkem_b64.clone();
+    let router = build_router(state).layer(middleware::from_fn(
+        move |req: Request<Body>, next: Next| {
+            let mode = Arc::clone(&mode_for_mw);
+            let sub_x25519 = x25519_for_mw.clone();
+            let sub_mlkem = mlkem_for_mw.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_owned();
+                let resp = next.run(req).await;
+                let active_mode = mode.load(Ordering::SeqCst);
+                if active_mode == ATTACK_NONE || !resp.status().is_success() {
+                    return resp;
+                }
+                let should_intercept = (method == Method::GET
+                    && path == "/v1/devices"
+                    && matches!(
+                        active_mode,
+                        ATTACK_DOWNGRADE_LIST_DEVICES
+                            | ATTACK_SUBSTITUTE_X25519_LIST_DEVICES
+                            | ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES
+                            | ATTACK_OMIT_CALLER_DEVICE
+                            | ATTACK_REVOKE_CALLER_DEVICE
+                    ))
+                    || (method == Method::POST
+                        && path == "/v1/devices/enroll"
+                        && active_mode == ATTACK_DOWNGRADE_ENROLL);
+                if !should_intercept {
+                    return resp;
+                }
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+                if path == "/v1/devices" {
+                    if let Some(devices) = body["devices"].as_array_mut() {
+                        if active_mode == ATTACK_OMIT_CALLER_DEVICE {
+                            devices.retain(|dev| dev["device_id"] != "dev_alice_pin_v2");
+                        } else {
+                            for dev in devices {
+                                if dev["device_id"] == "dev_alice_pin_v2" {
+                                    match active_mode {
+                                        ATTACK_DOWNGRADE_LIST_DEVICES => {
+                                            dev["algorithm"] = json!("x25519");
+                                            dev["public_key_mlkem768_b64"] = Value::Null;
+                                        }
+                                        ATTACK_SUBSTITUTE_X25519_LIST_DEVICES => {
+                                            dev["public_key_b64"] = json!(sub_x25519);
+                                        }
+                                        ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES => {
+                                            dev["public_key_mlkem768_b64"] = json!(sub_mlkem);
+                                        }
+                                        ATTACK_REVOKE_CALLER_DEVICE => {
+                                            dev["status"] = json!("revoked");
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if path == "/v1/devices/enroll" {
+                    body["algorithm"] = json!("x25519");
+                    body["public_key_mlkem768_b64"] = Value::Null;
+                }
+                let encoded = serde_json::to_vec(&body).unwrap();
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(encoded))
+                    .unwrap()
+            }
+        },
+    ));
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let h = PqCliHarness {
+        server_url: format!("http://{addr}"),
+        clock,
+        key_vault,
+        http: Client::new(),
+        sync_root: tempfile::tempdir().unwrap(),
+        work_dir: tempfile::tempdir().unwrap(),
+        _server_handle: server_handle,
+    };
+
+    let mut admin = h.bootstrap_admin().await;
+    let alice = h
+        .enroll_user(
+            "alice_pin",
+            "alice_pin@veil.test",
+            "AlicePinPw!2026",
+            "dev_alice_pin_v2",
+            "AlicePinKs!2026",
+            false,
+        )
+        .await;
+
+    // Enroll a second active PQ device for Alice so omitting/revoking `dev_alice_pin_v2` in
+    // `GET /v1/devices` still leaves another active device returned by the malicious server.
+    h.advance_totp_window();
+    let mut second_dev_in = ScriptedSecretInput::from_stdin_lines([
+        "AlicePinSecondKs!2026".to_owned(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_alice_pin_v2_second",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut second_dev_in,
+        )
+        .await
+        .unwrap();
+
+    // Create a legitimate workspace using `dev_alice_pin_v2` while server is honest so
+    // add-device, rotate-wkek, and encrypt can be tested under malicious server responses.
+    h.advance_totp_window();
+    let mut ws_create_input =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+    let ws_id = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Pinned Vault",
+                "--device-id",
+                "dev_alice_pin_v2",
+                "--totp-stdin",
+            ],
+            &mut ws_create_input,
+        )
+        .await
+        .unwrap()
+        .json()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.assign_role(&mut admin, &ws_id, &alice.user_id, "owner")
+        .await;
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--device-id",
+                "dev_alice_pin_v2",
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await
+        .unwrap();
+
+    // --- Item #2 (PR #121): Down-level server response to `veil device enroll` fails closed & writes ZERO keystore file ---
+    attack_mode.store(ATTACK_DOWNGRADE_ENROLL, Ordering::SeqCst);
+    h.advance_totp_window();
+    let mut bad_enroll_in = ScriptedSecretInput::from_stdin_lines([
+        "DowngradedEnroll!2026".to_owned(),
+        h.generate_totp_code(&alice.totp_secret),
+    ]);
+    let enroll_err = h
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "device",
+                "enroll",
+                "--device-id",
+                "dev_downgraded_never_saved",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut bad_enroll_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(enroll_err, CliError::CapabilityDenied(_)),
+        "expected CapabilityDenied on downgraded enroll response, got {enroll_err:?}"
+    );
+    let alice_store = SessionStore::new(alice.config_dir.clone());
+    assert!(
+        !alice_store
+            .device_keystore_path(&DeviceId::new("dev_downgraded_never_saved").unwrap())
+            .exists(),
+        "mismatched/downgraded enroll MUST write zero local keystore file"
+    );
+
+    // --- Malicious server downgrading, substituting, omitting, or marking caller's v2 PQ device
+    //     non-active MUST fail closed across ALL CLI wrapping paths with ZERO committed envelopes ---
+    let staging = tempfile::tempdir().unwrap();
+    let secret_file = staging.path().join("restricted.txt");
+    fs::write(&secret_file, b"Top secret pinned doc").unwrap();
+    let core_ws_id = WorkspaceId::new(&ws_id).unwrap();
+
+    for mode in [
+        ATTACK_DOWNGRADE_LIST_DEVICES,
+        ATTACK_SUBSTITUTE_X25519_LIST_DEVICES,
+        ATTACK_SUBSTITUTE_MLKEM_LIST_DEVICES,
+        ATTACK_OMIT_CALLER_DEVICE,
+        ATTACK_REVOKE_CALLER_DEVICE,
+    ] {
+        attack_mode.store(mode, Ordering::SeqCst);
+
+        // 1a. `workspace create`
+        h.advance_totp_window();
+        let mut create_in =
+            ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&alice.totp_secret)]);
+        let create_err = h
+            .run_cli(
+                &alice.config_dir,
+                &[
+                    "workspace",
+                    "create",
+                    "--name",
+                    "Should Fail Closed",
+                    "--device-id",
+                    "dev_alice_pin_v2",
+                    "--totp-stdin",
+                ],
+                &mut create_in,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(create_err, CliError::CapabilityDenied(_)),
+            "mode {mode}: workspace create must fail closed, got {create_err:?}"
+        );
+
+        // 1b. `workspace add-device`
+        h.advance_totp_window();
+        let mut add_dev_in = ScriptedSecretInput::from_stdin_lines([
+            alice.passphrase.clone(),
+            h.generate_totp_code(&alice.totp_secret),
+        ]);
+        let add_dev_err = h
+            .run_cli(
+                &alice.config_dir,
+                &[
+                    "workspace",
+                    "add-device",
+                    "--workspace-id",
+                    &ws_id,
+                    "--device-id",
+                    "dev_alice_pin_v2",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut add_dev_in,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(add_dev_err, CliError::CapabilityDenied(_)),
+            "mode {mode}: workspace add-device must fail closed, got {add_dev_err:?}"
+        );
+
+        // 1c. `workspace rotate-wkek`
+        h.advance_totp_window();
+        let mut rot_in = ScriptedSecretInput::from_stdin_lines([
+            alice.passphrase.clone(),
+            h.generate_totp_code(&alice.totp_secret),
+        ]);
+        let rot_err = h
+            .run_cli(
+                &alice.config_dir,
+                &[
+                    "workspace",
+                    "rotate-wkek",
+                    "--workspace-id",
+                    &ws_id,
+                    "--device-id",
+                    "dev_alice_pin_v2",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut rot_in,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rot_err, CliError::CapabilityDenied(_)),
+            "mode {mode}: workspace rotate-wkek must fail closed, got {rot_err:?}"
+        );
+        // Manifest MUST remain at wk_version == 1 (zero committed rotation).
+        assert_eq!(
+            h.key_vault
+                .find_workspace_current_wk_version(&core_ws_id)
+                .await
+                .unwrap(),
+            Some(1),
+            "mode {mode}: failed rotate-wkek must not advance wk_version"
+        );
+
+        // 1d. `encrypt --restricted` (`collect_target_device_pubkeys`)
+        let blocked_res_id = format!("res_blocked_pin_mode_{mode}");
+        h.advance_totp_window();
+        let mut enc_in = ScriptedSecretInput::from_stdin_lines([
+            alice.passphrase.clone(),
+            h.generate_totp_code(&alice.totp_secret),
+        ]);
+        let enc_err = h
+            .run_cli(
+                &alice.config_dir,
+                &[
+                    "encrypt",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    &blocked_res_id,
+                    "--input",
+                    &secret_file.display().to_string(),
+                    "--virtual-path",
+                    &format!("/Restricted/Pinned_{mode}.txt"),
+                    "--restricted",
+                    "--device-id",
+                    "dev_alice_pin_v2",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut enc_in,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(enc_err, CliError::CapabilityDenied(_)),
+            "mode {mode}: encrypt --restricted must fail closed, got {enc_err:?}"
+        );
+        assert!(
+            h.key_vault
+                .list_wrapped_envelopes(
+                    &core_ws_id,
+                    &ResourceId::new(&blocked_res_id).unwrap(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "mode {mode}: failed encrypt --restricted must commit zero envelopes"
+        );
+
+        // 1e. Team-pool `encrypt --require-pq` (`ensure_workspace_members_pq_only`)
+        let blocked_team_res_id = format!("res_blocked_team_pin_mode_{mode}");
+        h.advance_totp_window();
+        let mut team_enc_in = ScriptedSecretInput::from_stdin_lines([
+            alice.passphrase.clone(),
+            h.generate_totp_code(&alice.totp_secret),
+        ]);
+        let team_enc_err = h
+            .run_cli(
+                &alice.config_dir,
+                &[
+                    "encrypt",
+                    "--workspace-id",
+                    &ws_id,
+                    "--resource-id",
+                    &blocked_team_res_id,
+                    "--input",
+                    &secret_file.display().to_string(),
+                    "--virtual-path",
+                    &format!("/Team/Pinned_{mode}.txt"),
+                    "--require-pq",
+                    "--device-id",
+                    "dev_alice_pin_v2",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut team_enc_in,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(team_enc_err, CliError::CapabilityDenied(_)),
+            "mode {mode}: team-pool encrypt --require-pq must fail closed, got {team_enc_err:?}"
+        );
+        assert!(
+            h.key_vault
+                .find_opaque_resource(&core_ws_id, &ResourceId::new(&blocked_team_res_id).unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "mode {mode}: failed team-pool encrypt --require-pq must commit zero resources"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cli_require_pq_preflights_rotate_wkek_and_enforces_team_pool_and_rotate_all() {
+    let h = PqCliHarness::spawn(false).await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let owner_pq = h
+        .enroll_user(
+            "owner_preflight",
+            "owner_preflight@veil.test",
+            "OwnerPreflight!2026",
+            "dev_owner_preflight_pq",
+            "OwnerPreflightKs!2026",
+            false,
+        )
+        .await;
+    let bob_pq = h
+        .enroll_user(
+            "bob_preflight",
+            "bob_preflight@veil.test",
+            "BobPreflight!2026",
+            "dev_bob_preflight_pq",
+            "BobPreflightKs!2026",
+            false,
+        )
+        .await;
+    let carol_classic = h
+        .enroll_user(
+            "carol_preflight",
+            "carol_preflight@veil.test",
+            "CarolPreflight!2026",
+            "dev_carol_preflight_v1",
+            "CarolPreflightKs!2026",
+            true,
+        )
+        .await;
+
+    // Owner creates PQ workspace and onboards both Bob (PQ Editor) and Carol (legacy classical Editor).
+    h.advance_totp_window();
+    let mut create_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner_pq.totp_secret)]);
+    let ws_id = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Mixed Fleet Preflight Vault",
+                "--totp-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap()
+        .json()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.assign_role(&mut admin, &ws_id, &owner_pq.user_id, "owner")
+        .await;
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner_pq.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await
+        .unwrap();
+
+    for member in [&bob_pq, &carol_classic] {
+        h.advance_totp_window();
+        let mut add_in = ScriptedSecretInput::from_stdin_lines([
+            owner_pq.passphrase.clone(),
+            h.generate_totp_code(&owner_pq.totp_secret),
+        ]);
+        let _ = h
+            .run_cli(
+                &owner_pq.config_dir,
+                &[
+                    "workspace",
+                    "add-member",
+                    "--workspace-id",
+                    &ws_id,
+                    "--user-id",
+                    &member.user_id,
+                    "--role",
+                    "editor",
+                    "--passphrase-stdin",
+                    "--totp-stdin",
+                ],
+                &mut add_in,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Upload an initial team-pool document (without --require-pq).
+    let staging = tempfile::tempdir().unwrap();
+    let doc1 = staging.path().join("doc1.txt");
+    fs::write(&doc1, b"Team doc v1").unwrap();
+    h.advance_totp_window();
+    let mut up1_in = ScriptedSecretInput::from_stdin_lines([
+        owner_pq.passphrase.clone(),
+        h.generate_totp_code(&owner_pq.totp_secret),
+    ]);
+    let doc1_res_id = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &doc1.display().to_string(),
+                "--virtual-path",
+                "/Team/Doc1.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut up1_in,
+        )
+        .await
+        .unwrap()
+        .json()["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Pre-flight check: `rotate-wkek --remove-member <bob_pq> --require-pq` MUST fail closed
+    //    because remaining member `carol_classic` holds a classical device, AND `bob_pq` MUST NOT
+    //    have been revoked (zero partial revocation)!
+    h.advance_totp_window();
+    let mut preflight_fail_in = ScriptedSecretInput::from_stdin_lines([
+        owner_pq.passphrase.clone(),
+        h.generate_totp_code(&owner_pq.totp_secret),
+    ]);
+    let preflight_err = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &ws_id,
+                "--remove-member",
+                &bob_pq.user_id,
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut preflight_fail_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(preflight_err, CliError::CapabilityDenied(_)),
+        "expected CapabilityDenied from rotate-wkek pre-flight, got {preflight_err:?}"
+    );
+
+    // Verify Bob STILL retains active workspace membership and can still open Doc1!
+    let out_dir = tempfile::tempdir().unwrap();
+    let bob_out = out_dir.path().join("bob_still_active.txt");
+    h.advance_totp_window();
+    let mut bob_open_in = ScriptedSecretInput::from_stdin_lines([
+        bob_pq.passphrase.clone(),
+        h.generate_totp_code(&bob_pq.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &bob_pq.config_dir,
+            &[
+                "open",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &doc1_res_id,
+                "--output",
+                &bob_out.display().to_string(),
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut bob_open_in,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&bob_out).unwrap(), b"Team doc v1");
+
+    // 2. Mixed-fleet team-pool `encrypt --require-pq` and `rotate-all --require-pq` MUST fail
+    //    closed for BOTH Owner AND non-owner Editor while Carol holds a legacy classical device/envelope!
+    let doc2 = staging.path().join("doc2.txt");
+    fs::write(&doc2, b"Team doc v2 require-pq").unwrap();
+
+    h.advance_totp_window();
+    let mut owner_enc_pq_in = ScriptedSecretInput::from_stdin_lines([
+        owner_pq.passphrase.clone(),
+        h.generate_totp_code(&owner_pq.totp_secret),
+    ]);
+    let owner_enc_err = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &doc2.display().to_string(),
+                "--virtual-path",
+                "/Team/Doc2.txt",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut owner_enc_pq_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(owner_enc_err, CliError::CapabilityDenied(_)),
+        "Owner team-pool encrypt --require-pq must fail on mixed fleet, got {owner_enc_err:?}"
+    );
+
+    h.advance_totp_window();
+    let mut bob_enc_pq_in = ScriptedSecretInput::from_stdin_lines([
+        bob_pq.passphrase.clone(),
+        h.generate_totp_code(&bob_pq.totp_secret),
+    ]);
+    let bob_enc_err = h
+        .run_cli(
+            &bob_pq.config_dir,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &doc2.display().to_string(),
+                "--virtual-path",
+                "/Team/Doc2Bob.txt",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut bob_enc_pq_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bob_enc_err, CliError::CapabilityDenied(_)),
+        "Editor team-pool encrypt --require-pq must fail on mixed fleet, got {bob_enc_err:?}"
+    );
+
+    h.advance_totp_window();
+    let mut rot_all_fail_in = ScriptedSecretInput::from_stdin_lines([
+        owner_pq.passphrase.clone(),
+        h.generate_totp_code(&owner_pq.totp_secret),
+    ]);
+    let rot_all_err = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "workspace",
+                "rotate-all",
+                "--workspace-id",
+                &ws_id,
+                "--force",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_all_fail_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rot_all_err, CliError::CapabilityDenied(_)),
+        "rotate-all --require-pq must fail on mixed fleet, got {rot_all_err:?}"
+    );
+
+    // 3. Remove `carol_classic` via `rotate-wkek --remove-member <carol> --require-pq` -> SUCCEEDS!
+    h.advance_totp_window();
+    let mut rot_ok_in = ScriptedSecretInput::from_stdin_lines([
+        owner_pq.passphrase.clone(),
+        h.generate_totp_code(&owner_pq.totp_secret),
+    ]);
+    let rot_ok = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "workspace",
+                "rotate-wkek",
+                "--workspace-id",
+                &ws_id,
+                "--remove-member",
+                &carol_classic.user_id,
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_ok_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_ok["new_wk_version"], 2);
+
+    // 4. Now Owner `encrypt --require-pq`, Editor `encrypt --require-pq`, and `rotate-all --require-pq` ALL succeed!
+    h.advance_totp_window();
+    let mut owner_enc_ok_in = ScriptedSecretInput::from_stdin_lines([
+        owner_pq.passphrase.clone(),
+        h.generate_totp_code(&owner_pq.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &doc2.display().to_string(),
+                "--virtual-path",
+                "/Team/Doc2.txt",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut owner_enc_ok_in,
+        )
+        .await
+        .unwrap();
+
+    h.advance_totp_window();
+    let mut bob_enc_ok_in = ScriptedSecretInput::from_stdin_lines([
+        bob_pq.passphrase.clone(),
+        h.generate_totp_code(&bob_pq.totp_secret),
+    ]);
+    let _ = h
+        .run_cli(
+            &bob_pq.config_dir,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &doc2.display().to_string(),
+                "--virtual-path",
+                "/Team/Doc2Bob.txt",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut bob_enc_ok_in,
+        )
+        .await
+        .unwrap();
+
+    h.advance_totp_window();
+    let mut rot_all_ok_in = ScriptedSecretInput::from_stdin_lines([
+        owner_pq.passphrase.clone(),
+        h.generate_totp_code(&owner_pq.totp_secret),
+    ]);
+    let rot_all_ok = h
+        .run_cli(
+            &owner_pq.config_dir,
+            &[
+                "workspace",
+                "rotate-all",
+                "--workspace-id",
+                &ws_id,
+                "--force",
+                "--require-pq",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut rot_all_ok_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(rot_all_ok["wk_version"], 2);
+    assert!(rot_all_ok["rotated_documents"].as_u64().unwrap() >= 3);
+}

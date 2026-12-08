@@ -28,7 +28,9 @@ use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use veil_core::ClientEnvironmentConfig;
-use veil_crypto::{CipherSuite, ENVELOPE_FORMAT_VERSION, KdfParams, PurgeRegistry};
+use veil_crypto::{
+    CipherSuite, ENVELOPE_FORMAT_VERSION, KdfParams, KeyWrapAlgorithm, PurgeRegistry,
+};
 use zeroize::Zeroize as _;
 
 pub use crate::capability::{
@@ -49,9 +51,10 @@ pub use crate::client::{
 pub use crate::commands::{CliClock, CommandContext};
 pub use crate::envelope_codec::{
     DekWrappingMode, PreUnlockedWorkspaceKey, RecipientDevicePublicKey, UnwrappedDocumentDek,
-    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID, envelope_is_pq_hybrid,
-    find_active_device_envelope, manifest_resource_attr_key,
-    unwrap_dek_with_workspace_key_from_server, unwrap_document_dek_dual_mode,
+    WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
+    collect_verified_caller_active_devices, envelope_is_pq_hybrid, find_active_device_envelope,
+    manifest_resource_attr_key, unwrap_dek_with_workspace_key_from_server,
+    unwrap_document_dek_dual_mode, verify_server_device_against_local_keystore,
     wrap_algorithm_for_recipient, wrap_dek_with_workspace_key_for_server,
 };
 pub use crate::error::CliError;
@@ -491,6 +494,7 @@ pub struct WorkspaceRotateWkekArgs {
 
 /// Arguments for `veil workspace rotate-all`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceRotateAllArgs {
     /// Opaque workspace identifier (`ws_<uuid-v4>` or `ws_<64-hex>`).
     #[arg(long)]
@@ -503,6 +507,11 @@ pub struct WorkspaceRotateAllArgs {
     /// Optional AEAD cipher suite override for rotated documents (defaults to each document's existing suite).
     #[arg(long, value_enum)]
     pub cipher: Option<CliCipherSuite>,
+
+    /// Fail closed unless the workspace's active WKEK and active member device fleet are
+    /// Post-Quantum Hybrid (`x25519-mlkem768`) with zero legacy classical devices/envelopes.
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
 
     /// Override the active local device identifier.
     #[arg(long)]
@@ -709,6 +718,7 @@ struct StatusJsonOutput {
     core_version: &'static str,
     envelope_format_version: u16,
     cipher_suites: [&'static str; 2],
+    key_wrap_algorithms: [&'static str; 4],
     server_url: String,
     nextcloud_url: String,
     nextcloud_sync_dir: Option<String>,
@@ -727,6 +737,7 @@ pub fn render_status(config: &ClientEnvironmentConfig) -> String {
          veil-core v{}\n\
          envelope format: v{}\n\
          cipher suites: {}, {}\n\
+         key wrap algorithms: {}, {}, {}, {}\n\
          orchestration server: {}\n\
          nextcloud endpoint: {}\n\
          nextcloud sync dir: {}",
@@ -735,6 +746,10 @@ pub fn render_status(config: &ClientEnvironmentConfig) -> String {
         ENVELOPE_FORMAT_VERSION,
         CipherSuite::Aes256Gcm,
         CipherSuite::ChaCha20Poly1305,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305,
+        KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
+        KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305,
         config.server_url,
         config.nextcloud_url,
         sync_dir,
@@ -786,6 +801,12 @@ fn render_status_output(
             cipher_suites: [
                 CipherSuite::Aes256Gcm.as_str(),
                 CipherSuite::ChaCha20Poly1305.as_str(),
+            ],
+            key_wrap_algorithms: [
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm.as_str(),
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305.as_str(),
+                KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm.as_str(),
+                KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305.as_str(),
             ],
             server_url: effective_cfg.server_url,
             nextcloud_url: effective_cfg.nextcloud_url,
@@ -1431,6 +1452,24 @@ mod tests {
                 ..
             })
         ));
+        let rotate_all = Cli::try_parse_from([
+            "veil",
+            "workspace",
+            "rotate-all",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--require-pq",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rotate_all.command,
+            Commands::Workspace(WorkspaceArgs {
+                command: WorkspaceCommand::RotateAll(WorkspaceRotateAllArgs {
+                    require_pq: true,
+                    ..
+                })
+            })
+        ));
     }
 
     #[test]
@@ -1439,6 +1478,10 @@ mod tests {
         let report = render_status(&cfg);
         assert!(report.contains("aes-256-gcm"));
         assert!(report.contains("chacha20-poly1305"));
+        assert!(report.contains("x25519-mlkem768-hkdf-sha256-aes-256-gcm"));
+        assert!(report.contains("x25519-mlkem768-hkdf-sha256-chacha20-poly1305"));
+        assert!(report.contains("x25519-hkdf-sha256-aes-256-gcm"));
+        assert!(report.contains("x25519-hkdf-sha256-chacha20-poly1305"));
         assert!(report.contains(&cfg.server_url));
         assert!(report.contains(&cfg.nextcloud_url));
     }

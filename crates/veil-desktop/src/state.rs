@@ -3787,7 +3787,32 @@ impl DesktopAppState {
         }
 
         let keypair = passphrase_handle.with_lock(|pw| keystore.unlock(pw, op_registry))?;
+        self.record_active_device_id_if_authenticated(&expected_user_id, device_id);
         Ok(op_registry.register_secret(keypair))
+    }
+
+    fn record_active_device_id_if_authenticated(
+        &self,
+        expected_user_id: &str,
+        device_id: &DeviceId,
+    ) {
+        let mut slot = lock_unpoisoned(&self.session);
+        if let SessionSlot::Authenticated {
+            handle,
+            user_id,
+            active_device_id,
+            ..
+        } = &mut *slot
+            && user_id == expected_user_id
+        {
+            let dev_str = device_id.as_str().to_owned();
+            if active_device_id.as_deref() != Some(dev_str.as_str()) {
+                *active_device_id = Some(dev_str.clone());
+                handle.with_lock(|s| {
+                    s.active_device_id = Some(dev_str);
+                });
+            }
+        }
     }
 
     fn get_or_init_configured_backend(&self) -> Result<ConfiguredStorageBackend, DesktopError> {

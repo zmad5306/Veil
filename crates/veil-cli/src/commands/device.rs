@@ -149,7 +149,16 @@ pub async fn enroll(
         }
     };
 
-    // Persist encrypted keystore atomically with 0o600 permissions only after server acceptance.
+    // Verify the Orchestration Server persisted the exact locally generated device keys
+    // (including ML-KEM-768 encapsulation key for v2 hybrid devices) before writing any
+    // local keystore file. Fail closed without saving a mismatched keystore on any downgrade
+    // or substitution.
+    if let Err(err) = verify_enrolled_device_matches_keystore(&enrolled, &keystore) {
+        session.purge();
+        return Err(err);
+    }
+
+    // Persist encrypted keystore atomically with 0o600 permissions only after server verification.
     if let Err(err) = keystore.save(&keystore_path) {
         session.purge();
         return Err(err);
@@ -182,6 +191,47 @@ pub async fn enroll(
 
     render_device_enroll_output(ctx, &output)?;
     Ok(output)
+}
+
+fn verify_enrolled_device_matches_keystore(
+    enrolled: &DeviceKeyDto,
+    keystore: &EncryptedDeviceKeystore,
+) -> Result<(), CliError> {
+    if enrolled.device_id != keystore.device_id || enrolled.user_id != keystore.user_id {
+        return Err(CliError::CapabilityDenied(format!(
+            "server enrollment response identity mismatch: expected user `{}` / device `{}`, got user `{}` / device `{}`",
+            keystore.user_id, keystore.device_id, enrolled.user_id, enrolled.device_id
+        )));
+    }
+    if enrolled.algorithm != keystore.algorithm {
+        return Err(CliError::CapabilityDenied(format!(
+            "server enrollment response algorithm mismatch for device `{}`: expected `{}`, got `{}` (refusing to persist mismatched local keystore)",
+            keystore.device_id, keystore.algorithm, enrolled.algorithm
+        )));
+    }
+    if enrolled.public_key_b64.trim() != keystore.public_key_b64.trim() {
+        return Err(CliError::CapabilityDenied(format!(
+            "server enrollment response X25519 public key mismatch for device `{}` (refusing to persist mismatched local keystore)",
+            keystore.device_id
+        )));
+    }
+    if enrolled.public_key_mlkem768_b64.as_deref().map(str::trim)
+        != keystore.public_key_mlkem768_b64.as_deref().map(str::trim)
+    {
+        return Err(CliError::CapabilityDenied(format!(
+            "server enrollment response ML-KEM-768 public key mismatch for device `{}` (refusing to persist mismatched local keystore)",
+            keystore.device_id
+        )));
+    }
+    let server_pk = crate::envelope_codec::RecipientDevicePublicKey::from_device_key_dto(enrolled)?;
+    let local_pk = crate::envelope_codec::RecipientDevicePublicKey::from_keystore(keystore)?;
+    if server_pk != local_pk {
+        return Err(CliError::CapabilityDenied(format!(
+            "server enrollment response decoded public key mismatch for device `{}`",
+            keystore.device_id
+        )));
+    }
+    Ok(())
 }
 
 fn needs_step_up_refresh(

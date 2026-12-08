@@ -32,8 +32,8 @@ use veil_crypto::{
     CipherSuite, ClientKeyPair, HybridClientKeyPair, HybridPublicKey, KdfParams,
     ML_KEM_768_SEED_LEN, MemoryLockPolicy, MlKem768PublicKey, MlKem768SecretSeed, PayloadKey,
     PurgeRegistry, Purgeable, SecretBuffer, X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN,
-    X25519PublicKey, X25519SecretKey, decrypt_bytes, derive_master_key, encrypt_bytes,
-    generate_symmetric_key,
+    X25519PublicKey, X25519SecretKey, decrypt_bytes_pinned, derive_master_key,
+    encrypt_bytes_pinned, generate_symmetric_key,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -365,7 +365,7 @@ impl EncryptedDeviceKeystore {
         let ciphertext_res = combined_handle.with_lock(|secret_material| {
             let secret_bytes = secret_material.try_as_slice()?;
             wrapping_key_handle.with_lock(|key| {
-                encrypt_bytes(CipherSuite::Aes256Gcm, key, aad.as_bytes(), secret_bytes)
+                encrypt_bytes_pinned(CipherSuite::Aes256Gcm, key, aad.as_bytes(), secret_bytes)
             })
         });
 
@@ -454,7 +454,7 @@ impl EncryptedDeviceKeystore {
         let ciphertext_res = scalar_handle.with_lock(|scalar| {
             let scalar_bytes = scalar.try_as_slice()?;
             wrapping_key_handle.with_lock(|key| {
-                encrypt_bytes(CipherSuite::Aes256Gcm, key, aad.as_bytes(), scalar_bytes)
+                encrypt_bytes_pinned(CipherSuite::Aes256Gcm, key, aad.as_bytes(), scalar_bytes)
             })
         });
 
@@ -503,9 +503,11 @@ impl EncryptedDeviceKeystore {
         Ok(keystore)
     }
 
-    /// Validates that `format_version`, `algorithm`, `public_key_b64`, and
-    /// `public_key_mlkem768_b64` are mutually consistent and parse cleanly.
+    /// Validates that `user_id`, `device_id`, `format_version`, `algorithm`,
+    /// `public_key_b64`, and `public_key_mlkem768_b64` are mutually consistent and parse cleanly.
     pub fn validate_metadata(&self) -> Result<DeviceKeyAlgorithm, CliError> {
+        let _ = UserId::new(&self.user_id)?;
+        let _ = DeviceId::new(&self.device_id)?;
         let _ = self.public_key()?;
         match self.format_version {
             KEYSTORE_FORMAT_VERSION_V1 => {
@@ -666,8 +668,8 @@ impl EncryptedDeviceKeystore {
             }
         };
 
-        let decrypted_res =
-            wrapping_key_handle.with_lock(|key| decrypt_bytes(key, aad.as_bytes(), &ciphertext));
+        let decrypted_res = wrapping_key_handle
+            .with_lock(|key| decrypt_bytes_pinned(key, aad.as_bytes(), &ciphertext));
         wrapping_key_handle.purge_now();
         let decrypted = decrypted_res?;
 
@@ -972,7 +974,7 @@ mod tests {
             &ks.public_key_b64,
             ks.public_key_mlkem768_b64.as_deref().unwrap(),
         );
-        let short_ct = encrypt_bytes(
+        let short_ct = encrypt_bytes_pinned(
             CipherSuite::Aes256Gcm,
             &wrapping_key,
             aad.as_bytes(),
@@ -983,5 +985,31 @@ mod tests {
 
         let err = ks.unlock(&passphrase, &registry).unwrap_err();
         assert!(matches!(err, CliError::Config(msg) if msg.contains("expected 96")));
+    }
+
+    #[test]
+    fn validate_metadata_rejects_invalid_user_and_device_ids() {
+        let registry = PurgeRegistry::new();
+        let user_id = UserId::new("usr_valid_meta").unwrap();
+        let device_id = DeviceId::new("dev_valid_meta").unwrap();
+        let passphrase = SecretText::new("ValidMetaPass!2026");
+        let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
+
+        let ks = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &device_id,
+            &passphrase,
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+
+        let mut bad_user = ks.clone();
+        bad_user.user_id = "../escape".to_owned();
+        assert!(bad_user.validate_metadata().is_err());
+
+        let mut bad_device = ks;
+        bad_device.device_id = "dev/bad".to_owned();
+        assert!(bad_device.validate_metadata().is_err());
     }
 }

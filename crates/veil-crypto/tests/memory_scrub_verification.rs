@@ -611,3 +611,314 @@ fn hybrid_pq_kem_scrubs_cleanly_under_purge_registry() {
     let err = h_kp.with_lock(|k| ws_env.unwrap_hybrid(k, "ws_s7_test", "dev_s7_test", policy));
     assert!(matches!(err, Err(CryptoError::SecretPurged)));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn linux_proc_mem_scan_proves_zero_residual_hybrid_pq_kem_sentinels_after_close_and_drop() {
+    use std::fs::{self, File};
+    use std::io::{Read, Seek, SeekFrom};
+
+    use fips203::ml_kem_768;
+    use fips203::traits::{KeyGen as _, SerDes as _};
+    use sha2::{Digest, Sha256};
+    use veil_crypto::{HybridClientKeyPair, MlKem768SecretSeed, X25519SecretKey};
+    use zeroize::{Zeroize as _, Zeroizing};
+
+    struct Masked32 {
+        mask: u8,
+        bytes: [u8; 32],
+    }
+
+    impl Masked32 {
+        fn from_domain(domain: &[u8], mask: u8) -> Self {
+            let mut digest: [u8; 32] = Sha256::digest(domain).into();
+            for b in &mut digest {
+                *b ^= mask;
+            }
+            Self {
+                mask,
+                bytes: digest,
+            }
+        }
+
+        fn from_raw(raw: &[u8], mask: u8) -> Self {
+            let mut bytes = [0u8; 32];
+            for (dst, &src) in bytes.iter_mut().zip(raw.iter()) {
+                *dst = src ^ mask;
+            }
+            Self { mask, bytes }
+        }
+
+        fn to_secret(&self, policy: MemoryLockPolicy) -> SecretBuffer {
+            let mut buf = SecretBuffer::zeroed(32, policy).unwrap();
+            for (dst, &m) in buf.as_mut_slice().iter_mut().zip(self.bytes.iter()) {
+                *dst = m ^ self.mask;
+            }
+            buf
+        }
+
+        fn to_pair_secret(first: &Self, second: &Self, policy: MemoryLockPolicy) -> SecretBuffer {
+            let mut buf = SecretBuffer::zeroed(64, policy).unwrap();
+            let slice = buf.as_mut_slice();
+            for (dst, &m) in slice[..32].iter_mut().zip(first.bytes.iter()) {
+                *dst = m ^ first.mask;
+            }
+            for (dst, &m) in slice[32..].iter_mut().zip(second.bytes.iter()) {
+                *dst = m ^ second.mask;
+            }
+            buf
+        }
+    }
+
+    #[inline(never)]
+    fn scrub_test_stack() {
+        let mut scratch = [0u8; 4096];
+        scratch.zeroize();
+        std::hint::black_box(&scratch);
+    }
+
+    #[inline(never)]
+    fn derive_dk_slice_sentinels(d_s: &Masked32, z_s: &Masked32) -> (Masked32, Masked32) {
+        let res = {
+            let mut d = Zeroizing::new([0u8; 32]);
+            let mut z = Zeroizing::new([0u8; 32]);
+            for (dst, &m) in d.iter_mut().zip(d_s.bytes.iter()) {
+                *dst = m ^ d_s.mask;
+            }
+            for (dst, &m) in z.iter_mut().zip(z_s.bytes.iter()) {
+                *dst = m ^ z_s.mask;
+            }
+            let (_ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
+            let dk_bytes = Zeroizing::new(dk.into_bytes());
+            (
+                Masked32::from_raw(&dk_bytes[..32], 0xD1),
+                Masked32::from_raw(&dk_bytes[512..544], 0xE2),
+            )
+        };
+        scrub_test_stack();
+        res
+    }
+
+    fn count_sentinel_in_process_memory(needle: &Masked32) -> usize {
+        let stack_anchor: u8 = 0;
+        let current_stack_addr = core::ptr::from_ref(&stack_anchor) as usize;
+        let mut read_buf = SecretBuffer::zeroed(64 * 1024 + 32, MemoryLockPolicy::NoLock).unwrap();
+        let self_start = read_buf.as_slice().as_ptr() as usize;
+        let self_end = self_start + read_buf.allocated_bytes();
+
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let mut mem = File::open("/proc/self/mem").unwrap();
+        let mut total_hits = 0usize;
+
+        let first = needle.bytes[0] ^ needle.mask;
+        let last = needle.bytes[31] ^ needle.mask;
+
+        let mut scan_range = |start: usize, end: usize| {
+            let mut pos = start;
+            let mut carry = 0usize;
+            while pos < end {
+                let cap = read_buf.len() - carry;
+                let to_read = (end - pos).min(cap);
+                if mem.seek(SeekFrom::Start(pos as u64)).is_err() {
+                    break;
+                }
+                let Ok(n) = mem.read(&mut read_buf.as_mut_slice()[carry..carry + to_read]) else {
+                    carry = 0;
+                    pos = pos.saturating_add(4096);
+                    continue;
+                };
+                if n == 0 {
+                    break;
+                }
+                let valid = carry + n;
+                {
+                    let slice = &read_buf.as_slice()[..valid];
+                    if valid >= 32 {
+                        let mut i = 0;
+                        while i <= valid - 32 {
+                            if slice[i] == first && slice[i + 31] == last {
+                                let matched = (1..31)
+                                    .all(|j| (slice[i + j] ^ needle.mask) == needle.bytes[j]);
+                                if matched {
+                                    total_hits += 1;
+                                    i += 32;
+                                    continue;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if valid > 31 {
+                    read_buf.as_mut_slice().copy_within(valid - 31..valid, 0);
+                    carry = 31;
+                } else {
+                    carry = valid;
+                }
+                pos = pos.saturating_add(n);
+            }
+            read_buf.as_mut_slice().fill(0);
+        };
+
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let _ = (parts.next(), parts.next(), parts.next());
+            let path = parts.next().unwrap_or("");
+            if !perms.starts_with("rw") || !perms.ends_with('p') {
+                continue;
+            }
+            if matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]") {
+                continue;
+            }
+            let Some((s, e)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+            else {
+                continue;
+            };
+            if end <= start || (start <= current_stack_addr && current_stack_addr < end) {
+                continue;
+            }
+            if end <= self_start || start >= self_end {
+                scan_range(start, end);
+            } else {
+                if start < self_start {
+                    scan_range(start, self_start);
+                }
+                if self_end < end {
+                    scan_range(self_end, end);
+                }
+            }
+        }
+
+        read_buf.purge();
+        total_hits
+    }
+
+    let policy = MemoryLockPolicy::BestEffort;
+    let d_sentinel = Masked32::from_domain(b"veil-integ-hybrid-mlkem-seed-d-v1", 0x39);
+    let z_sentinel = Masked32::from_domain(b"veil-integ-hybrid-mlkem-seed-z-v1", 0x5A);
+    let (dk_head_sentinel, dk_mid_sentinel) = derive_dk_slice_sentinels(&d_sentinel, &z_sentinel);
+    let x25519_sentinel = Masked32::from_domain(b"veil-integ-hybrid-x25519-sk-v1", 0x6B);
+    let wkek_sentinel = Masked32::from_domain(b"veil-integ-hybrid-wkek-v1", 0x7C);
+    let dek_sentinel = Masked32::from_domain(b"veil-integ-hybrid-dek-v1", 0x8D);
+
+    let (ws_env, file_env) = {
+        let seed_buf = Masked32::to_pair_secret(&d_sentinel, &z_sentinel, policy);
+        let x25519_buf = x25519_sentinel.to_secret(policy);
+        let kp = HybridClientKeyPair::from_secret_keys(
+            X25519SecretKey::from_secret_buffer(x25519_buf).unwrap(),
+            MlKem768SecretSeed::from_secret_buffer(seed_buf).unwrap(),
+        )
+        .unwrap();
+        let wkek = wkek_sentinel.to_secret(policy);
+        let dek = dek_sentinel.to_secret(policy);
+        let ws_env = WorkspaceKeyEnvelope::wrap_hybrid(
+            &wkek,
+            "ws_proc_hybrid",
+            "dev_proc_hybrid",
+            1,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            kp.public_key(),
+        )
+        .unwrap();
+        let file_env = FileKeyEnvelope::wrap_hybrid(
+            &dek,
+            "ws_proc_hybrid",
+            "res_proc_hybrid",
+            "dev_proc_hybrid",
+            CipherSuite::ChaCha20Poly1305,
+            1,
+            KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305,
+            kp.public_key(),
+        )
+        .unwrap();
+        (ws_env, file_env)
+    };
+
+    for s in [
+        &d_sentinel,
+        &z_sentinel,
+        &dk_head_sentinel,
+        &dk_mid_sentinel,
+        &x25519_sentinel,
+        &wkek_sentinel,
+        &dek_sentinel,
+    ] {
+        assert_eq!(count_sentinel_in_process_memory(s), 0);
+    }
+
+    let registry = PurgeRegistry::new();
+    {
+        let seed_buf = Masked32::to_pair_secret(&d_sentinel, &z_sentinel, policy);
+        let x25519_buf = x25519_sentinel.to_secret(policy);
+        let kp = HybridClientKeyPair::from_secret_keys(
+            X25519SecretKey::from_secret_buffer(x25519_buf).unwrap(),
+            MlKem768SecretSeed::from_secret_buffer(seed_buf).unwrap(),
+        )
+        .unwrap();
+        let unwrapped_wkek = ws_env
+            .unwrap_hybrid_expected(&kp, "ws_proc_hybrid", "dev_proc_hybrid", 1, policy)
+            .unwrap();
+        let unwrapped_dek = file_env
+            .unwrap_hybrid_expected(
+                &kp,
+                "ws_proc_hybrid",
+                "res_proc_hybrid",
+                "dev_proc_hybrid",
+                1,
+                policy,
+            )
+            .unwrap();
+
+        // 1-bit tamper on kem_ciphertext must fail closed and scrub transient intermediates.
+        let mut tampered = file_env.clone();
+        tampered.wrapped_key.kem_ciphertext.as_mut().unwrap()[128] ^= 0x01;
+        assert_eq!(
+            tampered.unwrap_hybrid_expected(
+                &kp,
+                "ws_proc_hybrid",
+                "res_proc_hybrid",
+                "dev_proc_hybrid",
+                1,
+                policy,
+            ),
+            Err(CryptoError::AuthenticationFailed)
+        );
+
+        let _h_kp = registry.register_secret(kp);
+        let _h_wk = registry.register_secret(unwrapped_wkek);
+        let _h_dek = registry.register_secret(unwrapped_dek);
+
+        // Positive control for live pinned secrets; expanded DecapsKey slices must not linger.
+        assert!(count_sentinel_in_process_memory(&d_sentinel) >= 1);
+        assert!(count_sentinel_in_process_memory(&z_sentinel) >= 1);
+        assert!(count_sentinel_in_process_memory(&x25519_sentinel) >= 1);
+        assert!(count_sentinel_in_process_memory(&wkek_sentinel) >= 1);
+        assert!(count_sentinel_in_process_memory(&dek_sentinel) >= 1);
+        assert_eq!(count_sentinel_in_process_memory(&dk_head_sentinel), 0);
+        assert_eq!(count_sentinel_in_process_memory(&dk_mid_sentinel), 0);
+
+        let report = registry.on_file_close();
+        assert_eq!(report.purged_targets, 3);
+    }
+
+    std::hint::black_box(&ws_env.wrapped_key.kem_ciphertext);
+    std::hint::black_box(&file_env.wrapped_key.kem_ciphertext);
+    for s in [
+        &d_sentinel,
+        &z_sentinel,
+        &dk_head_sentinel,
+        &dk_mid_sentinel,
+        &x25519_sentinel,
+        &wkek_sentinel,
+        &dek_sentinel,
+    ] {
+        assert_eq!(count_sentinel_in_process_memory(s), 0);
+    }
+}

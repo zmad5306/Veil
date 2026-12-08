@@ -4,7 +4,7 @@
     "title": "Veil Orchestration & Key Management Server API",
     "version": "0.1.0",
     "summary": "Zero-knowledge identity, TOTP MFA, deterministic RBAC/ABAC policy enforcement, signed capability claims, and wrapped-only key envelope distribution API.",
-    "description": "Zero-knowledge orchestration API for Veil. The server validates wrapped key envelope structure, monotonic key versions, active client X25519 device keys, and RBAC/ABAC authorization policies without ever decrypting wrapped document keys or handling plaintext filenames or content."
+    "description": "Zero-knowledge orchestration API for Veil. The server validates wrapped key envelope structure, monotonic key versions, active client X25519 and Hybrid X25519 + ML-KEM-768 (FIPS 203) device keys, and RBAC/ABAC authorization policies without ever decrypting wrapped document keys or handling plaintext filenames or content."
   },
   "servers": [
     {
@@ -434,6 +434,10 @@
           "active_recipient_user_ids": {
             "type": "array",
             "items": { "type": "string" }
+          },
+          "all_active_envelopes_pq_hybrid": {
+            "type": "boolean",
+            "description": "Emitted on workspace manifest retrievals (both editable and view_only): true iff at least one active Post-Quantum Hybrid x25519-mlkem768-* WKEK envelope exists and zero active or revoked classical envelopes exist at current_key_version."
           }
         }
       },
@@ -874,7 +878,7 @@
     },
     "/v1/users/{user_id}/devices/public-keys": {
       "get": {
-        "summary": "Fetch active registered X25519 device public keys for an authorized recipient in the same workspace during sharing",
+        "summary": "Fetch active registered X25519 or Hybrid X25519 + ML-KEM-768 device public keys for an authorized recipient in the same workspace during sharing",
         "security": [{ "bearerAuth": [], "totpStepUp": [] }],
         "parameters": [
           { "name": "user_id", "in": "path", "required": true, "schema": { "type": "string" } },
@@ -896,7 +900,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Active recipient X25519 public keys",
+            "description": "Active recipient X25519 and optional ML-KEM-768 public keys",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/UserDevicePublicKeysResponse" }

@@ -1937,6 +1937,107 @@ fn set_manifest_shares(
     }
 }
 
+/// Verifies that a workspace's active WKEK and active member device fleet contain zero
+/// legacy classical-only (`x25519`) envelopes or devices when `--require-pq` is set on
+/// team-pool document mutations (`veil encrypt --require-pq`, `veil update --require-pq`,
+/// `veil workspace rotate-all --require-pq`).
+pub(crate) async fn ensure_workspace_members_pq_only(
+    ctx: &CommandContext<'_>,
+    session: &crate::session::LocalSession,
+    core_ws_id: &WorkspaceId,
+    caller_device_id: &DeviceId,
+    active_recipient_user_ids: &[String],
+    all_active_envelopes_pq_hybrid: Option<bool>,
+) -> Result<(), CliError> {
+    if all_active_envelopes_pq_hybrid == Some(false) {
+        return Err(CliError::CapabilityDenied(format!(
+            "workspace `{core_ws_id}` has at least one active classical `x25519` WKEK envelope which is rejected under `--require-pq`; rotate the workspace key with `veil workspace rotate-wkek --workspace-id {core_ws_id} --require-pq` after upgrading legacy devices"
+        )));
+    }
+
+    // Verify every active device of the caller (pinned against local AEAD keystores, failing
+    // closed if `caller_device_id` is omitted or non-active in GET /v1/devices).
+    let own_devices = ctx.api.list_devices(&session.access_token).await?;
+    let _ = crate::envelope_codec::collect_verified_caller_active_devices(
+        &ctx.store,
+        &session.user_id,
+        caller_device_id,
+        &own_devices.devices,
+        true,
+    )?;
+
+    let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
+    let mut member_ids: BTreeSet<String> = active_recipient_user_ids.iter().cloned().collect();
+    let mut inspected_roles = false;
+    match ctx
+        .api
+        .list_workspace_roles(
+            &session.access_token,
+            session.step_up_token.as_ref(),
+            core_ws_id,
+            false,
+        )
+        .await
+    {
+        Ok(roles_resp) => {
+            inspected_roles = true;
+            for assignment in &roles_resp.roles {
+                if assignment.resource_id.is_none() && assignment.revoked_at.is_none() {
+                    member_ids.insert(assignment.user_id.clone());
+                }
+            }
+        }
+        Err(CliError::Server { status: 403, .. }) => {
+            // Non-admin/non-owner editors cannot list workspace roles; fail closed unless the
+            // server explicitly attested `all_active_envelopes_pq_hybrid == Some(true)`.
+            if all_active_envelopes_pq_hybrid != Some(true) {
+                return Err(CliError::CapabilityDenied(format!(
+                    "cannot verify whether other workspace `{core_ws_id}` members hold classical-only devices under `--require-pq` (server did not attest PQ-only WKEK status)"
+                )));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+
+    if inspected_roles || !member_ids.is_empty() {
+        for member_uid_str in &member_ids {
+            if member_uid_str == &session.user_id {
+                continue;
+            }
+            let Ok(member_uid) = UserId::new(member_uid_str) else {
+                continue;
+            };
+            match ctx
+                .api
+                .get_user_device_public_keys(
+                    &session.access_token,
+                    session.step_up_token.as_ref(),
+                    &member_uid,
+                    core_ws_id,
+                    Some(&manifest_res_id),
+                    caller_device_id,
+                )
+                .await
+            {
+                Ok(resp) => {
+                    for dev in &resp.devices {
+                        if dev.status == "active" {
+                            let pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
+                            pk.ensure_pq_if_required(&dev.device_id, true)?;
+                        }
+                    }
+                }
+                Err(CliError::Server { status: 404, .. }) => {}
+                Err(CliError::Server { status: 403, .. })
+                    if all_active_envelopes_pq_hybrid == Some(true) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn unlock_manifest_for_mutation(
     ctx: &CommandContext<'_>,
@@ -1978,11 +2079,22 @@ async fn unlock_manifest_for_mutation(
                 device_id.as_str(),
                 resp.current_key_version,
             )?;
-            if require_pq_wkek && !envelope_is_pq_hybrid(manifest_env)? {
-                return Err(CliError::CapabilityDenied(format!(
-                    "workspace `{core_ws_id}` active WKEK envelope uses classical `{}` which is rejected under `--require-pq`; run `veil workspace rotate-wkek --workspace-id {core_ws_id}` to upgrade WKEK to Post-Quantum Hybrid `x25519-mlkem768`",
-                    manifest_env.wrap_algorithm
-                )));
+            if require_pq_wkek {
+                if !envelope_is_pq_hybrid(manifest_env)? {
+                    return Err(CliError::CapabilityDenied(format!(
+                        "workspace `{core_ws_id}` active WKEK envelope uses classical `{}` which is rejected under `--require-pq`; run `veil workspace rotate-wkek --workspace-id {core_ws_id}` to upgrade WKEK to Post-Quantum Hybrid `x25519-mlkem768`",
+                        manifest_env.wrap_algorithm
+                    )));
+                }
+                ensure_workspace_members_pq_only(
+                    ctx,
+                    session,
+                    core_ws_id,
+                    device_id,
+                    &resp.active_recipient_user_ids,
+                    resp.all_active_envelopes_pq_hybrid,
+                )
+                .await?;
             }
             let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
                 unwrap_workspace_key_from_server(
@@ -2101,7 +2213,8 @@ where
 }
 
 /// Collects active device public keys (hybrid PQ or classical) for:
-/// - All active devices of the authenticated caller (`GET /v1/devices`)
+/// - All active devices of the authenticated caller (`GET /v1/devices`), pinned against local
+///   AEAD-authenticated keystores to stop server-driven downgrade or key substitution
 /// - Every explicitly passed `--recipient-user` (fails closed if user is not authorized or has no active devices)
 /// - Every previously tracked collaborator from `WorkspaceManifest` (pruning revoked/inactive users cleanly)
 ///
@@ -2129,14 +2242,18 @@ async fn collect_target_device_pubkeys(
     let mut recipients = Vec::new();
     let mut surviving_collaborators = BTreeSet::new();
 
-    // Always include all active devices of the authenticated caller.
+    // Always include all active devices of the authenticated caller, verifying any locally
+    // present device keystore fail-closed and asserting `caller_device_id` is active.
     let own_devices = ctx.api.list_devices(&session.access_token).await?;
-    for dev in &own_devices.devices {
-        if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
-            pk.ensure_pq_if_required(&dev.device_id, require_pq)?;
-            recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
-        }
+    for (uid, dev_id, pk) in crate::envelope_codec::collect_verified_caller_active_devices(
+        &ctx.store,
+        &session.user_id,
+        caller_device_id,
+        &own_devices.devices,
+        require_pq,
+    )? {
+        seen_devices.insert(dev_id.clone());
+        recipients.push((uid, dev_id, pk));
     }
 
     let explicit_set: BTreeSet<String> = explicit_recipient_users

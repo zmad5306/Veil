@@ -1,13 +1,15 @@
 //! Client public-key registry and wrapped-only key envelope vault models.
 //!
-//! # Zero-Knowledge Invariant (HLR §3; Issue #21)
+//! # Zero-Knowledge Invariant (HLR §3; Issues #21 & #114)
 //! The server stores strictly:
-//! - Validated 32-byte X25519 client device public keys (never private keys).
+//! - Validated 32-byte X25519 and optional 1,184-byte FIPS 203 ML-KEM-768 client
+//!   device public keys (never private scalars or seeds).
 //! - Opaque resource indexes (`workspace_id`, `resource_id`, `current_blob_id`,
 //!   `current_key_version`, opaque classification tags — zero filenames or content).
 //! - Per-recipient wrapped key envelopes with algorithm/version metadata,
-//!   ephemeral X25519 public key, nonce, wrapped DEK ciphertext, AEAD integrity
-//!   tag, and AAD context bytes (never raw symmetric document keys).
+//!   ephemeral X25519 public key, optional 1,088-byte ML-KEM-768 KEM ciphertext,
+//!   nonce, wrapped DEK/WKEK ciphertext, AEAD integrity tag, and AAD context bytes
+//!   (never raw symmetric document keys).
 
 use core::fmt;
 use core::str::FromStr;

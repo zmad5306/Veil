@@ -13,7 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_SRC_DIR = path.resolve(__dirname, "../src");
 const DESKTOP_ROOT = path.resolve(__dirname, "..", "..");
 
-test("describeCryptoPosture & formatCryptoPostureSummary surface PQ Hybrid (X25519 + ML-KEM-768)", () => {
+test("describeCryptoPosture & formatCryptoPostureSummary surface Post-Quantum Protected cleanly", () => {
   const display = describeCryptoPosture(
     {
       status: "authenticated",
@@ -32,9 +32,8 @@ test("describeCryptoPosture & formatCryptoPostureSummary surface PQ Hybrid (X255
   );
 
   assert.equal(display.tone, "pq-hybrid");
-  assert.equal(display.badgeLabel, "PQ Hybrid (X25519 + ML-KEM-768)");
-  assert.match(display.detail, /dev_pq_laptop/);
-  assert.match(display.detail, /FIPS 203/);
+  assert.equal(display.badgeLabel, "Post-Quantum Protected");
+  assert.equal(display.detail, "Hybrid quantum-resistant encryption active");
   assert.equal(
     formatCryptoPostureSummary(
       {
@@ -45,11 +44,15 @@ test("describeCryptoPosture & formatCryptoPostureSummary surface PQ Hybrid (X255
       },
       null,
     ),
-    "PQ Hybrid (X25519 + ML-KEM-768) · dev_pq_laptop",
+    "Post-Quantum Protected — Hybrid quantum-resistant encryption active",
   );
+  // Zero jargon or raw device_id leakage in user-facing copy.
+  for (const text of [display.badgeLabel, display.detail, display.summary]) {
+    assert.doesNotMatch(text, /dev_pq_laptop|FIPS 203|KEM|keystore|\bv1\b|\bv2\b/i);
+  }
 });
 
-test("describeCryptoPosture & formatCryptoPostureSummary surface legacy Classical (X25519) honestly", () => {
+test("describeCryptoPosture & formatCryptoPostureSummary surface legacy Standard Encryption cleanly", () => {
   const display = describeCryptoPosture(
     {
       status: "authenticated",
@@ -61,9 +64,11 @@ test("describeCryptoPosture & formatCryptoPostureSummary surface legacy Classica
   );
 
   assert.equal(display.tone, "classical");
-  assert.equal(display.badgeLabel, "Classical (X25519)");
-  assert.match(display.detail, /dev_legacy_v1/);
-  assert.match(display.summary, /^Classical \(X25519\)/);
+  assert.equal(display.badgeLabel, "Standard Encryption");
+  assert.equal(
+    display.detail,
+    "Legacy device key — re-enroll this device via CLI for post-quantum protection",
+  );
   assert.equal(
     formatCryptoPostureSummary(
       {
@@ -74,12 +79,15 @@ test("describeCryptoPosture & formatCryptoPostureSummary surface legacy Classica
       },
       null,
     ),
-    "Classical (X25519) · dev_legacy_v1 · legacy compatibility",
+    "Standard Encryption — Legacy device key — re-enroll this device via CLI for post-quantum protection",
   );
+  for (const text of [display.badgeLabel, display.detail, display.summary]) {
+    assert.doesNotMatch(text, /dev_legacy_v1|FIPS 203|KEM|keystore|\bv1\b|\bv2\b/i);
+  }
 });
 
-test("describeCryptoPosture handles unauthenticated and pending active device states honestly", () => {
-  const unauthPqReady = describeCryptoPosture(
+test("describeCryptoPosture handles unauthenticated and pending active device states cleanly", () => {
+  const unauthReady = describeCryptoPosture(
     {
       status: "unauthenticated",
     },
@@ -87,9 +95,10 @@ test("describeCryptoPosture handles unauthenticated and pending active device st
       key_wrap_algorithms: ["x25519-mlkem768-hkdf-sha256-aes-256-gcm"],
     },
   );
-  assert.equal(unauthPqReady.tone, "pending");
-  assert.equal(unauthPqReady.badgeLabel, "PQ Hybrid Ready");
-  assert.match(unauthPqReady.summary, /X25519 \+ ML-KEM-768/);
+  assert.equal(unauthReady.tone, "pending");
+  assert.equal(unauthReady.badgeLabel, "Ready");
+  assert.equal(unauthReady.detail, "Sign in to verify device protection");
+  assert.equal(unauthReady.summary, "Ready — Sign in to verify device protection");
 
   const authPendingDevice = describeCryptoPosture(
     {
@@ -100,17 +109,30 @@ test("describeCryptoPosture handles unauthenticated and pending active device st
     },
   );
   assert.equal(authPendingDevice.tone, "pending");
-  assert.match(authPendingDevice.detail, /Pending active device/);
+  assert.equal(authPendingDevice.badgeLabel, "Ready");
+  assert.equal(
+    authPendingDevice.detail,
+    "Open a workspace to verify active device protection",
+  );
+  assert.equal(
+    authPendingDevice.summary,
+    "Ready — Open a workspace to verify active device protection",
+  );
 
   const unknownFallback = describeCryptoPosture(null, null);
   assert.equal(unknownFallback.tone, "pending");
-  assert.equal(unknownFallback.summary, "Pending active device");
+  assert.equal(unknownFallback.badgeLabel, "Ready");
+  assert.equal(unknownFallback.detail, "Sign in to verify device protection");
+  assert.equal(
+    unknownFallback.summary,
+    "Ready — Sign in to verify device protection",
+  );
 });
 
-test("main.ts wires Cryptographic Posture status card strictly via el() with zero innerHTML or inline styles", () => {
+test("main.ts wires Quantum Protection status card strictly via el() with zero innerHTML or inline styles", () => {
   const mainSource = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
   assert.match(mainSource, /describeCryptoPosture\(/);
-  assert.match(mainSource, /Cryptographic Posture/);
+  assert.match(mainSource, /Quantum Protection/);
   assert.match(mainSource, /crypto-posture-badge/);
 
   const tsFiles = fs

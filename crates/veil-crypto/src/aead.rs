@@ -695,11 +695,21 @@ impl ChunkEncryptor {
         aad: &[u8],
         chunk_size: usize,
     ) -> Result<Self, CryptoError> {
+        Self::new_with_buffer_policy(cipher_suite, key, aad, chunk_size, BULK_PAYLOAD_LOCK_POLICY)
+    }
+
+    fn new_with_buffer_policy(
+        cipher_suite: CipherSuite,
+        key: &PayloadKey,
+        aad: &[u8],
+        chunk_size: usize,
+        buffer_policy: MemoryLockPolicy,
+    ) -> Result<Self, CryptoError> {
         let policy = key.policy();
         let header = StreamHeader::new(cipher_suite, chunk_size)?;
         let header_bytes = header.to_bytes();
         let engine = CipherEngine::new(cipher_suite, key, &header.base_nonce)?;
-        let external_aad = SecretBuffer::with_policy(aad, BULK_PAYLOAD_LOCK_POLICY)?;
+        let external_aad = SecretBuffer::with_policy(aad, buffer_policy)?;
         Ok(Self {
             header,
             header_bytes,
@@ -898,11 +908,20 @@ impl ChunkDecryptor {
         aad: &[u8],
         raw_header: &[u8],
     ) -> Result<Self, CryptoError> {
+        Self::from_header_bytes_with_buffer_policy(key, aad, raw_header, BULK_PAYLOAD_LOCK_POLICY)
+    }
+
+    fn from_header_bytes_with_buffer_policy(
+        key: &PayloadKey,
+        aad: &[u8],
+        raw_header: &[u8],
+        buffer_policy: MemoryLockPolicy,
+    ) -> Result<Self, CryptoError> {
         let policy = key.policy();
         let header = StreamHeader::from_bytes(raw_header)?;
         let header_bytes = header.to_bytes();
         let engine = CipherEngine::new(header.cipher_suite, key, &header.base_nonce)?;
-        let external_aad = SecretBuffer::with_policy(aad, BULK_PAYLOAD_LOCK_POLICY)?;
+        let external_aad = SecretBuffer::with_policy(aad, buffer_policy)?;
         Ok(Self {
             header,
             header_bytes,
@@ -1088,16 +1107,37 @@ pub fn encrypt_stream<R: Read, W: Write>(
     key: &PayloadKey,
     aad: &[u8],
     chunk_size: usize,
+    reader: R,
+    writer: W,
+) -> Result<StreamHeader, CryptoError> {
+    encrypt_stream_with_buffer_policy(
+        cipher_suite,
+        key,
+        aad,
+        chunk_size,
+        BULK_PAYLOAD_LOCK_POLICY,
+        reader,
+        writer,
+    )
+}
+
+fn encrypt_stream_with_buffer_policy<R: Read, W: Write>(
+    cipher_suite: CipherSuite,
+    key: &PayloadKey,
+    aad: &[u8],
+    chunk_size: usize,
+    buffer_policy: MemoryLockPolicy,
     mut reader: R,
     mut writer: W,
 ) -> Result<StreamHeader, CryptoError> {
-    let mut encryptor = ChunkEncryptor::new(cipher_suite, key, aad, chunk_size)?;
+    let mut encryptor =
+        ChunkEncryptor::new_with_buffer_policy(cipher_suite, key, aad, chunk_size, buffer_policy)?;
     writer.write_all(encryptor.header_bytes())?;
 
     // Allocate `chunk_size + 1` bytes inside a single page-isolated SecretBuffer:
     // `[..chunk_size]` holds the current plaintext chunk (encrypted in place) and
     // `[chunk_size]` holds the 1-byte lookahead probe identifying the final frame.
-    let mut scratch = SecretBuffer::zeroed(chunk_size + 1, BULK_PAYLOAD_LOCK_POLICY)?;
+    let mut scratch = SecretBuffer::zeroed(chunk_size + 1, buffer_policy)?;
     let mut has_lookahead = false;
 
     loop {
@@ -1251,6 +1291,15 @@ pub(crate) fn decrypt_slice_to_secret_buffer(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<ZeroizingPlaintext, CryptoError> {
+    decrypt_slice_to_secret_buffer_with_policy(key, aad, ciphertext, BULK_PAYLOAD_LOCK_POLICY)
+}
+
+fn decrypt_slice_to_secret_buffer_with_policy(
+    key: &PayloadKey,
+    aad: &[u8],
+    ciphertext: &[u8],
+    buffer_policy: MemoryLockPolicy,
+) -> Result<ZeroizingPlaintext, CryptoError> {
     if ciphertext.len() < 4 {
         return Err(CryptoError::TruncatedStream);
     }
@@ -1263,11 +1312,16 @@ pub(crate) fn decrypt_slice_to_secret_buffer(
         return Err(CryptoError::TruncatedStream);
     }
 
-    let mut decryptor = ChunkDecryptor::from_header_bytes(key, aad, &ciphertext[..HEADER_LEN])?;
+    let mut decryptor = ChunkDecryptor::from_header_bytes_with_buffer_policy(
+        key,
+        aad,
+        &ciphertext[..HEADER_LEN],
+        buffer_policy,
+    )?;
     let frames = &ciphertext[HEADER_LEN..];
     let exact_len = compute_exact_stream_plaintext_len(frames, decryptor.header().chunk_size)?;
 
-    let mut out = SecretBuffer::zeroed(exact_len, BULK_PAYLOAD_LOCK_POLICY)?;
+    let mut out = SecretBuffer::zeroed(exact_len, buffer_policy)?;
     let dst = out.as_mut_slice();
     let mut cursor = frames;
     let mut offset = 0usize;
@@ -1369,6 +1423,38 @@ pub fn encrypt_bytes(
     encrypt_bytes_chunked(cipher_suite, key, aad, DEFAULT_CHUNK_SIZE, plaintext)
 }
 
+/// Encrypts a small in-memory secret slice (such as a 32-byte or 96-byte device private key
+/// payload) keeping the temporary encryption scratch and AAD buffers swap-pinned via
+/// [`MemoryLockPolicy::BestEffort`].
+///
+/// Produces standard Veil AEAD wire framing interoperable with both [`decrypt_bytes`] and
+/// [`decrypt_bytes_pinned`], while sizing the chunk buffer tightly (`plaintext.len().clamp(16, 65536)`)
+/// so small secrets consume at most a single pinned OS page.
+pub fn encrypt_bytes_pinned(
+    cipher_suite: CipherSuite,
+    key: &PayloadKey,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let chunk_size = plaintext.len().clamp(MIN_CHUNK_SIZE, DEFAULT_CHUNK_SIZE);
+    let estimated_chunks = (plaintext.len() / chunk_size).saturating_add(1);
+    let framing_overhead = estimated_chunks.saturating_mul(CHUNK_PREFIX_LEN + TAG_LEN);
+    let capacity = HEADER_LEN
+        .saturating_add(plaintext.len())
+        .saturating_add(framing_overhead);
+    let mut out = Vec::with_capacity(capacity);
+    encrypt_stream_with_buffer_policy(
+        cipher_suite,
+        key,
+        aad,
+        chunk_size,
+        MemoryLockPolicy::BestEffort,
+        Cursor::new(plaintext),
+        &mut out,
+    )?;
+    Ok(out)
+}
+
 /// Encrypts an in-memory binary slice using an explicit `chunk_size` and fresh CSPRNG nonce.
 pub fn encrypt_bytes_chunked(
     cipher_suite: CipherSuite,
@@ -1404,6 +1490,19 @@ pub fn decrypt_bytes(
     ciphertext: &[u8],
 ) -> Result<ZeroizingPlaintext, CryptoError> {
     decrypt_slice_to_secret_buffer(key, aad, ciphertext)
+}
+
+/// Authenticates and decrypts a small in-memory secret payload directly into a swap-pinned
+/// [`ZeroizingPlaintext`] ([`SecretBuffer`]) using [`MemoryLockPolicy::BestEffort`].
+///
+/// Intended for compact cryptographic secrets (such as encrypted local device keystores) that
+/// should remain pinned against OS swap throughout decryption.
+pub fn decrypt_bytes_pinned(
+    key: &PayloadKey,
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<ZeroizingPlaintext, CryptoError> {
+    decrypt_slice_to_secret_buffer_with_policy(key, aad, ciphertext, MemoryLockPolicy::BestEffort)
 }
 
 /// Re-encrypts `ciphertext` under the same [`PayloadKey`] and [`CipherSuite`] with a freshly
@@ -1951,6 +2050,30 @@ mod tests {
             decryptor.decrypt_chunk(&ct[HEADER_LEN..]),
             Err(CryptoError::SecretPurged)
         );
+    }
+
+    #[test]
+    fn pinned_small_secret_aead_roundtrip_and_interop() {
+        let key = PayloadKey::generate_with_policy(MemoryLockPolicy::BestEffort).unwrap();
+        let aad = b"veil-keystore-v2-aad";
+        let secret_payload = [0x5Au8; 96];
+
+        let ct = encrypt_bytes_pinned(CipherSuite::Aes256Gcm, &key, aad, &secret_payload).unwrap();
+        let decrypted_pinned = decrypt_bytes_pinned(&key, aad, &ct).unwrap();
+        assert_eq!(decrypted_pinned.policy(), MemoryLockPolicy::BestEffort);
+        assert_eq!(decrypted_pinned.as_slice(), &secret_payload);
+
+        // Interoperable with standard decrypt_bytes and legacy encrypt_bytes ciphertexts.
+        let decrypted_std = decrypt_bytes(&key, aad, &ct).unwrap();
+        assert_eq!(decrypted_std.as_slice(), &secret_payload);
+
+        let legacy_ct = encrypt_bytes(CipherSuite::Aes256Gcm, &key, aad, &secret_payload).unwrap();
+        let decrypted_legacy_pinned = decrypt_bytes_pinned(&key, aad, &legacy_ct).unwrap();
+        assert_eq!(
+            decrypted_legacy_pinned.policy(),
+            MemoryLockPolicy::BestEffort
+        );
+        assert_eq!(decrypted_legacy_pinned.as_slice(), &secret_payload);
     }
 
     proptest! {

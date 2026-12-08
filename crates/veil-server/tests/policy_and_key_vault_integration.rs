@@ -1688,7 +1688,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
     };
     assert!(matches!(
         vault
-            .create_resource_with_workspace_wrapped_dek(doc_record.clone(), make_dek(1, 1))
+            .create_resource_with_workspace_wrapped_dek(doc_record.clone(), make_dek(1, 1), false)
             .await,
         Err(ServerError::Conflict {
             code: "WORKSPACE_KEY_NOT_INITIALIZED",
@@ -1756,9 +1756,20 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
         })
     ));
 
+    // When require_pq_hybrid_wkek=true, classical manifest v1 rejects team-pool writes fail-closed.
+    assert!(matches!(
+        vault
+            .create_resource_with_workspace_wrapped_dek(doc_record.clone(), make_dek(1, 1), true)
+            .await,
+        Err(ServerError::BadRequest {
+            code: "PQ_HYBRID_KEM_REQUIRED",
+            ..
+        })
+    ));
+
     // Create team-pool doc with wk_version=1, verify find/list and share conflict guard.
     let (_, persisted_dek) = vault
-        .create_resource_with_workspace_wrapped_dek(doc_record, make_dek(1, 1))
+        .create_resource_with_workspace_wrapped_dek(doc_record, make_dek(1, 1), false)
         .await
         .unwrap();
     assert_eq!(persisted_dek.wk_version, 1);
@@ -1852,12 +1863,34 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 2,
                 Some(1),
                 false,
+                false,
                 revoked_dek,
                 now,
             )
             .await,
         Err(ServerError::BadRequest {
             code: "INVALID_WORKSPACE_WRAPPED_DEK",
+            ..
+        })
+    ));
+
+    // Reject classical WKEK when require_pq_hybrid_wkek=true on rotation too.
+    assert!(matches!(
+        vault
+            .rotate_resource_workspace_wrapped_dek(
+                &ws_id,
+                &doc_res,
+                BlobId::new("blob_pg_doc_v2_pq_req").unwrap(),
+                2,
+                Some(1),
+                true,
+                true,
+                make_dek(2, 2),
+                now,
+            )
+            .await,
+        Err(ServerError::BadRequest {
+            code: "PQ_HYBRID_KEM_REQUIRED",
             ..
         })
     ));
@@ -1872,6 +1905,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 2,
                 Some(1),
                 true,
+                false,
                 make_dek(2, 1),
                 now,
             )
@@ -1894,6 +1928,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 2,
                 Some(1),
                 false,
+                false,
                 dup_pk_dek,
                 now,
             )
@@ -1912,6 +1947,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             2,
             Some(1),
             true,
+            false,
             make_dek(2, 2),
             now,
         )
@@ -2091,7 +2127,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             revoked_at: None,
         };
         vault
-            .create_resource_with_workspace_wrapped_dek(initial_doc, initial_wwd)
+            .create_resource_with_workspace_wrapped_dek(initial_doc, initial_wwd, false)
             .await
             .unwrap();
 
@@ -2168,6 +2204,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                     3,
                     Some(1),
                     true,
+                    false,
                     editor_wwd,
                     now,
                 )
@@ -2284,6 +2321,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                         5,
                         None,
                         true,
+                        false,
                         editor_no_cas,
                         now,
                     )

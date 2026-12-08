@@ -2868,13 +2868,17 @@ where
         drop(session_snapshot);
         res?
     };
-    let mut own_added = 0usize;
-    for dev in &own_devices.devices {
-        if dev.status == "active" && seen_devices.insert(dev.device_id.clone()) {
-            let pk = RecipientDevicePublicKey::from_device_key_dto(dev)?;
-            recipients.push((dev.user_id.clone(), dev.device_id.clone(), pk));
-            own_added += 1;
-        }
+    let verified_own = veil_cli::collect_verified_caller_active_devices(
+        state.session_store(),
+        &caller_user_id,
+        caller_device_id,
+        &own_devices.devices,
+        false,
+    )?;
+    let own_added = verified_own.len();
+    for (uid, dev_id, pk) in verified_own {
+        seen_devices.insert(dev_id.clone());
+        recipients.push((uid, dev_id, pk));
     }
     // Always preserve the caller in `shares:<resource_id>` so alternating rotations
     // by peers never drop the previous collaborator.
