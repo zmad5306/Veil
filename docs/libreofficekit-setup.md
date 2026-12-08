@@ -69,9 +69,9 @@ VEIL_LOK_PROGRAM_PATH=/usr/lib/libreoffice/program cargo run -p veil-desktop
    brew install --cask libreoffice
    ```
    Or download the signed `.dmg` from `https://www.libreoffice.org` and drag `LibreOffice.app` into `/Applications/`.
-2. Verify the frameworks directory:
+2. Verify the frameworks directory (official macOS LibreOffice ships `libmergedlo.dylib`; custom builds may ship `libsofficeapp.dylib`):
    ```bash
-   ls -lh /Applications/LibreOffice.app/Contents/Frameworks/libsofficeapp.dylib
+   ls -lh /Applications/LibreOffice.app/Contents/Frameworks/libmergedlo.dylib
    ```
 3. Build and run Veil Desktop:
    ```bash
