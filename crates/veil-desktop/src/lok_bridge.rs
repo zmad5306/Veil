@@ -1316,6 +1316,21 @@ fn allocate_host_ephemeral_scratch_dir() -> Result<PathBuf, DesktopError> {
                             .to_owned(),
                     ));
                 }
+                #[cfg(windows)]
+                let candidate = match fs::canonicalize(&candidate) {
+                    Ok(canon) => {
+                        let canon_str = canon.to_string_lossy();
+                        if canon_str.starts_with(r"\\?\UNC\") {
+                            let _ = wipe_and_remove_ephemeral_dir(&candidate);
+                            return Err(DesktopError::SecurityPolicyViolation(
+                                "allocated host ephemeral LOK scratch path resolved to UNC path"
+                                    .to_owned(),
+                            ));
+                        }
+                        PathBuf::from(canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str))
+                    }
+                    Err(_) => candidate,
+                };
                 return Ok(candidate);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1368,6 +1383,26 @@ fn build_linux_lok_policy(
         }
     }
     policy.readonly_mounts = mounts.into_iter().collect();
+    policy
+}
+
+/// Builds the Windows `AppContainer` sandbox policy for `veil-lok-worker`.
+///
+/// For real `LibreOfficeKit` (`!is_mock`), disables Arbitrary Code Guard
+/// (`disable_dynamic_code = false`) because `LibreOffice`'s Windows x64 C++ UNO
+/// bridge (`mscx_uno.dll`, `cpp2uno.cxx`) dynamically generates executable x64
+/// vtable trampolines and aborts (`0xC0000409`) under `PROHIBIT_DYNAMIC_CODE`.
+/// Zero `AppContainer` capabilities, isolated hidden desktop, per-session SID
+/// scratch ACL, Job Object memory/active-process/CPU/UI/clipboard limits, and
+/// all other process mitigations (`HEAP_TERMINATE`, `ASLR`, `STRICT_HANDLE_CHECKS`,
+/// `EXTENSION_POINT_DISABLE`, `IMAGE_LOAD_NO_REMOTE`, `CHILD_PROCESS_RESTRICTED`)
+/// remain strictly enforced.
+#[cfg(target_os = "windows")]
+fn build_windows_lok_policy(base: &SandboxPolicy, is_mock: bool) -> SandboxPolicy {
+    let mut policy = base.clone();
+    if !is_mock {
+        policy.mitigations.disable_dynamic_code = false;
+    }
     policy
 }
 
@@ -1460,13 +1495,8 @@ fn spawn_lok_transport_on_supervisor_thread(
                                   tier: SandboxConfinementTier,
                                   policy: &SandboxPolicy,
                                   scratch_dir_override: Option<&str>,
-                                  needs_host_scratch: bool|
+                                  host_scratch_dir: Option<PathBuf>|
      -> Result<SpawnedLokTransport, DesktopError> {
-        let host_scratch_dir = if !is_mock && needs_host_scratch {
-            Some(allocate_host_ephemeral_scratch_dir()?)
-        } else {
-            None
-        };
         let effective_scratch = match (&host_scratch_dir, scratch_dir_override) {
             (Some(dir), _) => Some(dir.to_str().ok_or_else(|| {
                 let _ = wipe_and_remove_ephemeral_dir(dir);
@@ -1541,7 +1571,7 @@ fn spawn_lok_transport_on_supervisor_thread(
                 SandboxConfinementTier::LinuxNamespaces,
                 &ns_policy,
                 scratch,
-                false,
+                None,
             ) {
                 Ok(result) => return Ok(result),
                 Err(primary_err) if adaptive_fallback_allowed => {
@@ -1565,14 +1595,28 @@ fn spawn_lok_transport_on_supervisor_thread(
         if posture.os_sandbox_available
             && posture.active_tier == SandboxConfinementTier::WindowsAppContainer
         {
-            let app_exec = AppContainerSandboxExecutor::new().with_io_timeout(plan.io_timeout);
-            match attempt_spawn_and_open(
-                &app_exec,
-                SandboxConfinementTier::WindowsAppContainer,
-                &base_policy,
-                None,
-                true,
-            ) {
+            let win_policy = build_windows_lok_policy(&base_policy, is_mock);
+            let win_attempt = || -> Result<SpawnedLokTransport, DesktopError> {
+                let host_scratch_dir = if is_mock {
+                    None
+                } else {
+                    Some(allocate_host_ephemeral_scratch_dir()?)
+                };
+                let mut app_exec = AppContainerSandboxExecutor::new()
+                    .with_io_timeout(plan.io_timeout)
+                    .with_isolated_desktop(!is_mock);
+                if let Some(ref dir) = host_scratch_dir {
+                    app_exec = app_exec.with_writable_scratch_dir(dir);
+                }
+                attempt_spawn_and_open(
+                    &app_exec,
+                    SandboxConfinementTier::WindowsAppContainer,
+                    &win_policy,
+                    None,
+                    host_scratch_dir,
+                )
+            };
+            match win_attempt() {
                 Ok(result) => return Ok(result),
                 Err(primary_err) if adaptive_fallback_allowed => {
                     tracing::warn!(
@@ -1594,13 +1638,21 @@ fn spawn_lok_transport_on_supervisor_thread(
         let posture = plan.sandbox_posture.posture();
         if posture.os_sandbox_available && posture.active_tier.is_os_sandboxed() {
             let primary_exec = plan.sandbox_posture.executor()?;
-            match attempt_spawn_and_open(
-                primary_exec.as_ref(),
-                posture.active_tier,
-                &base_policy,
-                None,
-                true,
-            ) {
+            let native_attempt = || -> Result<SpawnedLokTransport, DesktopError> {
+                let host_scratch_dir = if is_mock {
+                    None
+                } else {
+                    Some(allocate_host_ephemeral_scratch_dir()?)
+                };
+                attempt_spawn_and_open(
+                    primary_exec.as_ref(),
+                    posture.active_tier,
+                    &base_policy,
+                    None,
+                    host_scratch_dir,
+                )
+            };
+            match native_attempt() {
                 Ok(result) => return Ok(result),
                 Err(primary_err) if adaptive_fallback_allowed => {
                     tracing::warn!(
@@ -1626,12 +1678,17 @@ fn spawn_lok_transport_on_supervisor_thread(
     }
 
     let pipe_exec = OsPipeSandboxExecutor::new().with_io_timeout(plan.io_timeout);
+    let fallback_scratch_dir = if is_mock {
+        None
+    } else {
+        Some(allocate_host_ephemeral_scratch_dir()?)
+    };
     attempt_spawn_and_open(
         &pipe_exec,
         SandboxConfinementTier::OsPipeOnly,
         &base_policy,
         None,
-        true,
+        fallback_scratch_dir,
     )
 }
 
@@ -3789,5 +3846,27 @@ mod tests {
             !host_scratch_dir.exists(),
             "SpawnedSupervisor::drop MUST deterministically wipe and remove host_scratch_dir"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_lok_policy_only_relaxes_dynamic_code_for_real_lok() {
+        let base = lok_default_sandbox_policy();
+        assert!(base.mitigations.disable_dynamic_code);
+
+        let mock_pol = build_windows_lok_policy(&base, true);
+        assert!(mock_pol.mitigations.disable_dynamic_code);
+        assert!(mock_pol.mitigations.disallow_child_process_creation);
+        assert!(mock_pol.mitigations.enforce_strict_handle_checks);
+        assert!(!mock_pol.allow_network);
+        assert!(!mock_pol.allow_clipboard);
+
+        let real_pol = build_windows_lok_policy(&base, false);
+        assert!(!real_pol.mitigations.disable_dynamic_code);
+        assert!(real_pol.mitigations.disallow_child_process_creation);
+        assert!(real_pol.mitigations.enforce_strict_handle_checks);
+        assert!(!real_pol.allow_network);
+        assert!(!real_pol.allow_clipboard);
+        assert!(real_pol.validate_hardened().is_ok());
     }
 }
