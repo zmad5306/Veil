@@ -12,6 +12,7 @@ pub mod error;
 pub mod gdrive;
 pub mod mock;
 pub mod nextcloud;
+pub mod nextcloud_webdav;
 pub mod onedrive;
 pub mod s3;
 pub mod stream;
@@ -37,7 +38,15 @@ pub use mock::{
 pub use nextcloud::{
     DEFAULT_READ_CHUNK_SIZE, DEFAULT_WATCH_INTERVAL, NEXTCLOUD_CONFLICT_MARKER,
     NEXTCLOUD_VEIL_ROOT_DIR, NEXTCLOUD_VFS_SUFFIX, NextcloudSyncBackend, NextcloudSyncConfig,
-    NextcloudWebDavConfig, NextcloudWebDavHook, parse_nextcloud_conflict_filename,
+    NextcloudWebDavHook, NextcloudWebDavHookConfig, parse_nextcloud_conflict_filename,
+};
+pub use nextcloud_webdav::{
+    DEFAULT_NEXTCLOUD_CHUNK_SIZE, DEFAULT_NEXTCLOUD_CHUNK_THRESHOLD,
+    DEFAULT_NEXTCLOUD_CONNECT_TIMEOUT, DEFAULT_NEXTCLOUD_INITIAL_BACKOFF,
+    DEFAULT_NEXTCLOUD_MAX_BACKOFF, DEFAULT_NEXTCLOUD_MAX_PROPFIND_BYTES,
+    DEFAULT_NEXTCLOUD_MAX_RETRIES, DEFAULT_NEXTCLOUD_REQUEST_TIMEOUT,
+    DEFAULT_NEXTCLOUD_WATCH_INTERVAL, MAX_NEXTCLOUD_UPLOAD_CHUNKS, MAX_NEXTCLOUD_WATCH_BACKOFF,
+    NextcloudWebDavAuth, NextcloudWebDavBackend, NextcloudWebDavConfig,
 };
 pub use onedrive::{
     BearerToken, BearerTokenProvider, DEFAULT_ONEDRIVE_DELTA_INTERVAL,

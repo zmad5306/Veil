@@ -29,7 +29,7 @@ use tokio::time::timeout;
 use veil_storage::{
     AsyncByteStream, BLOB_CONTENT_TYPE, BlobAddress, BlobHydrationState, BlobId, BlobMetadata,
     BlobObject, BlobStream, BoxFuture, NEXTCLOUD_VEIL_ROOT_DIR, NEXTCLOUD_VFS_SUFFIX,
-    NextcloudSyncBackend, NextcloudSyncConfig, NextcloudWebDavConfig, NextcloudWebDavHook,
+    NextcloudSyncBackend, NextcloudSyncConfig, NextcloudWebDavHook, NextcloudWebDavHookConfig,
     StorageBackend, StorageError, SyncEvent, SyncEventStream, VersionToken, WorkspaceId,
     WriteCondition,
 };
@@ -136,7 +136,7 @@ async fn nextcloud_maps_workspaces_and_enforces_strict_mount_isolation() {
     let tmp = tempdir().unwrap();
     let config = NextcloudSyncConfig::from_nextcloud_root(tmp.path())
         .with_read_chunk_size(13)
-        .with_webdav_config(NextcloudWebDavConfig::new(
+        .with_webdav_config(NextcloudWebDavHookConfig::new(
             "http://127.0.0.1:8088/remote.php/dav/files/veil_dev",
         ));
     let driver = NextcloudSyncBackend::new(config).unwrap();
