@@ -117,7 +117,7 @@ npm --prefix crates/veil-desktop/ui run build
 cargo run -p veil-desktop
 ```
 
-See the [macOS Feature Showcase](docs/macos-showcase.md) and [Windows Feature Showcase](docs/windows-showcase.md) for visual walkthroughs of Veil running locally on macOS and Windows (authentication, mandatory TOTP MFA, encrypted workspace browser, in-memory OOXML/text editor with DEK rotation, view-only DLP canvas rendering, dynamic watermarks, memory purge, and native OS display-capture protection).
+See the [Linux Feature Showcase](docs/linux-showcase.md), [macOS Feature Showcase](docs/macos-showcase.md), and [Windows Feature Showcase](docs/windows-showcase.md) for visual walkthroughs of Veil running locally on Linux, macOS, and Windows (authentication, mandatory TOTP MFA, Post-Quantum Hybrid KEM, encrypted workspace browser, sandboxed LibreOfficeKit / in-memory editing with DEK rotation, Collectives Markdown Wiki, view-only DLP canvas rendering, dynamic watermarks, memory purge, and native OS isolation).
 
 ## Safety & Lint Policy
 
