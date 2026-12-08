@@ -2318,9 +2318,7 @@ fn patch_pptx_package(
     }
 
     // Update existing slides in place.
-    let shared_len = orig_slides.len().min(deck.slides.len());
-    for idx in 0..shared_len {
-        let orig_part = &orig_slides[idx];
+    for (orig_part, slide) in orig_slides.iter().zip(deck.slides.iter()) {
         let orig_slide_xml = Zeroizing::new(
             archive
                 .get(&orig_part.part_path)
@@ -2333,7 +2331,7 @@ fn patch_pptx_package(
                     ))
                 })?,
         );
-        let patched = patch_pptx_slide_xml(&orig_slide_xml, &deck.slides[idx]);
+        let patched = patch_pptx_slide_xml(&orig_slide_xml, slide);
         if patched.as_str() != orig_slide_xml.as_str() {
             archive.set_or_insert(
                 orig_part.part_path.clone(),

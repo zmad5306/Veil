@@ -154,20 +154,81 @@ fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
 }
 
 /// Pins `[ptr, ptr + len)` into the process working set (`VirtualLock`).
+///
+/// Windows processes start with a tight default minimum working set (~30 lockable
+/// pages / ~120 KiB). When multiple concurrent keys or WKEK chains exceed that
+/// default, `VirtualLock` fails with `ERROR_WORKING_SET_QUOTA` (1453). On that
+/// specific error, this helper attempts a single bounded minimum working-set
+/// increase via `SetProcessWorkingSetSize` (capped at 8 MiB) and retries
+/// `VirtualLock`, failing closed if the OS denies the quota increase or retry.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
-    use windows_sys::Win32::System::Memory::VirtualLock;
+    use std::sync::Mutex;
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx, VirtualLock,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const ERROR_WORKING_SET_QUOTA: i32 = 1453;
+    const WORKING_SET_GROWTH_STEP: usize = 256 * 1024;
+    const MAX_AUTO_WORKING_SET_MIN: usize = 8 * 1024 * 1024;
+    const WORKING_SET_MAX_HEADROOM: usize = 2 * 1024 * 1024;
+    static WS_RESIZE_LOCK: Mutex<()> = Mutex::new(());
 
     let addr = ptr.as_ptr().cast::<core::ffi::c_void>();
     // SAFETY: `addr` points to an exclusively owned, page-aligned allocation of `len` bytes.
     let ok = unsafe { VirtualLock(addr, len) };
     if ok != 0 {
-        Ok(())
-    } else {
-        let err = std::io::Error::last_os_error();
-        Err(format!("VirtualLock({len} bytes) failed: {err}"))
+        return Ok(());
     }
+
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(ERROR_WORKING_SET_QUOTA) {
+        return Err(format!("VirtualLock({len} bytes) failed: {err}"));
+    }
+
+    let _guard = WS_RESIZE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Retry once under the lock in case a concurrent thread already raised the quota.
+    // SAFETY: `addr` points to an exclusively owned, page-aligned allocation of `len` bytes.
+    if unsafe { VirtualLock(addr, len) } != 0 {
+        return Ok(());
+    }
+
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle and requires no cleanup.
+    let proc_handle = unsafe { GetCurrentProcess() };
+    let mut min_ws: usize = 0;
+    let mut max_ws: usize = 0;
+    let mut flags: u32 = 0;
+    // SAFETY: `min_ws`, `max_ws`, and `flags` are valid writable out-parameters for `proc_handle`.
+    let got_ws = unsafe {
+        GetProcessWorkingSetSizeEx(
+            proc_handle,
+            &raw mut min_ws,
+            &raw mut max_ws,
+            &raw mut flags,
+        )
+    };
+    if got_ws != 0 && min_ws < MAX_AUTO_WORKING_SET_MIN {
+        let growth = len.max(WORKING_SET_GROWTH_STEP);
+        let target_min = min_ws.saturating_add(growth).min(MAX_AUTO_WORKING_SET_MIN);
+        let target_max = max_ws.max(target_min.saturating_add(WORKING_SET_MAX_HEADROOM));
+        // SAFETY: `proc_handle` is the current process pseudo-handle and `target_max >= target_min`.
+        let resized =
+            unsafe { SetProcessWorkingSetSizeEx(proc_handle, target_min, target_max, flags) };
+        if resized != 0 {
+            // SAFETY: `addr` points to an exclusively owned, page-aligned allocation of `len` bytes.
+            if unsafe { VirtualLock(addr, len) } != 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    let retry_err = std::io::Error::last_os_error();
+    Err(format!("VirtualLock({len} bytes) failed: {retry_err}"))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1699,5 +1760,26 @@ mod tests {
         buf.purge();
         assert!(buf.is_purged());
         assert_eq!(buf.try_as_slice(), Err(CryptoError::SecretPurged));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_virtual_lock_expands_default_working_set_quota_for_many_concurrent_keys() {
+        // Default Windows processes allow ~30 locked pages (~120 KiB) before `VirtualLock`
+        // returns `ERROR_WORKING_SET_QUOTA` (1453). Pinning 64 distinct page-aligned key
+        // buffers concurrently proves bounded working-set expansion succeeds cleanly.
+        let mut buffers = Vec::with_capacity(64);
+        for idx in 0..64u8 {
+            let mut buf = LockedBuffer::new_zeroed(32, MemoryLockPolicy::Required).unwrap();
+            assert!(buf.is_locked());
+            buf.as_mut_slice().fill(idx.wrapping_add(1));
+            buffers.push(buf);
+        }
+        for (idx, buf) in buffers.iter_mut().enumerate() {
+            let expected = u8::try_from(idx).unwrap().wrapping_add(1);
+            assert!(buf.as_slice().iter().all(|&b| b == expected));
+            buf.purge();
+            assert!(buf.is_purged());
+        }
     }
 }
