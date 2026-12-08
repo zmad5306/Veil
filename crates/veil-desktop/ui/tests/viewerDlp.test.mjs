@@ -2393,8 +2393,8 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
       },
     });
 
-    const applyBtnA1 = findButtonByText(root, "Apply Text Edit");
-    assert.ok(applyBtnA1, "Apply Text Edit button must be mounted for Doc A");
+    const applyBtnA1 = findButtonByText(root, "Apply Changes");
+    assert.ok(applyBtnA1, "Apply Changes button must be mounted for Doc A");
     applyBtnA1.dispatch("click", makeEvent(), false);
     assert.equal(typeof resolveEditA1, "function", "dispatchEdit(doc-race-a) must be in flight");
 
@@ -2481,7 +2481,7 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
           }),
       },
     });
-    findButtonByText(root, "Apply Text Edit").dispatch("click", makeEvent(), false);
+    findButtonByText(root, "Apply Changes").dispatch("click", makeEvent(), false);
     assert.equal(typeof resolveEditA2, "function");
 
     await openInEmbeddedEditor("doc-race-b", "sess-race-1", renderAll, {
@@ -2538,7 +2538,7 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
           }),
       },
     });
-    findButtonByText(root, "Apply Text Edit").dispatch("click", makeEvent(), false);
+    findButtonByText(root, "Apply Changes").dispatch("click", makeEvent(), false);
     assert.equal(typeof resolveEditAfterError, "function");
 
     syncEditorWatermarkError("doc-err-race", "server forced watermark refresh failed");
@@ -2585,7 +2585,7 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
           }),
       },
     });
-    const closeBtnA = findButtonByText(root, "Close Editor & Wipe Buffer");
+    const closeBtnA = findButtonByText(root, "Close Document");
     assert.ok(closeBtnA);
     closeBtnA.dispatch("click", makeEvent(), false);
     assert.equal(typeof rejectCloseA, "function", "handleCloseEditorSession(doc-close-a) must be in flight");
@@ -2638,7 +2638,7 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
           }),
       },
     });
-    findButtonByText(root, "Close Editor & Wipe Buffer").dispatch("click", makeEvent(), false);
+    findButtonByText(root, "Close Document").dispatch("click", makeEvent(), false);
     assert.equal(typeof resolveCloseB, "function");
 
     let resolveSpecC;
@@ -2657,7 +2657,7 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
       },
     });
     assert.equal(getPendingEditorDocumentId(), "doc-close-c");
-    assert.equal(findButtonByText(root, "Check Health").disabled, true, "Doc C open must keep viewport busy");
+    assert.equal(findButtonByText(root, "Refresh Status").disabled, true, "Doc C open must keep viewport busy");
 
     resolveCloseB({
       document_session_id: "doc-close-b2",
@@ -2670,7 +2670,7 @@ test("[#44 + #36] Stale dispatchEdit and handleCloseEditorSession racing openInE
     await new Promise((r) => setTimeout(r, 0));
 
     assert.equal(
-      findButtonByText(root, "Check Health").disabled,
+      findButtonByText(root, "Refresh Status").disabled,
       true,
       "stale handleCloseEditorSession finally must not clear busy of newer openInEmbeddedEditor",
     );

@@ -262,19 +262,19 @@ export class LokEditorController {
     // --- Card Header (OUTSIDE watermark host) ---
     const header = el("div", "lok-card-header");
     const headerLeft = el("div", "lok-card-header-left");
-    this.titleEl = el("h2", "lok-card-title", "Veil WYSIWYG Office Editor");
+    this.titleEl = el("h2", "lok-card-title", "Office Editor");
     this.formatBadgeEl = el("span", "pill lok-format-pill", "OFFICE");
     this.sandboxBadgeEl = el(
       "span",
       "pill lok-sandbox-pill",
-      "Sandboxed LOK Worker",
+      "Sandboxed",
     );
     this.watermarkBadgeEl = el(
       "span",
       "pill lok-watermark-pill",
-      "Watermark Pending",
+      "Verifying Watermark",
     );
-    this.dirtyBadgeEl = el("span", "pill lok-dirty-pill", "Clean");
+    this.dirtyBadgeEl = el("span", "pill lok-dirty-pill", "Saved");
     headerLeft.appendChild(this.titleEl);
     headerLeft.appendChild(this.formatBadgeEl);
     headerLeft.appendChild(this.sandboxBadgeEl);
@@ -284,7 +284,7 @@ export class LokEditorController {
     this.closeBtn = el(
       "button",
       "btn btn-danger btn-sm",
-      "Close & Wipe Buffer",
+      "Close",
     );
     this.closeBtn.type = "button";
     this.closeBtn.setAttribute("data-lok-close-btn", "true");
@@ -305,10 +305,10 @@ export class LokEditorController {
     this.passphraseInput = el("input", "lok-passphrase-input");
     this.passphraseInput.type = "password";
     this.passphraseInput.autocomplete = "off";
-    this.passphraseInput.placeholder = "Device keystore passphrase to save…";
+    this.passphraseInput.placeholder = "Encryption passphrase to save…";
     this.passphraseInput.setAttribute(
       "aria-label",
-      "Device Keystore Passphrase for Office Save",
+      "Encryption Passphrase to Save Document",
     );
 
     this.saveBtn = el("button", "btn btn-primary btn-sm", "Save");
@@ -350,7 +350,7 @@ export class LokEditorController {
     this.fallbackActionBtn = el(
       "button",
       "btn btn-secondary btn-sm",
-      "Open in Pure-Rust Fallback Editor",
+      "Open in Basic Editor",
     );
     this.fallbackActionBtn.type = "button";
     this.fallbackActionBtn.addEventListener("click", () => {
@@ -395,7 +395,7 @@ export class LokEditorController {
     this.canvasViewportEl.setAttribute("role", "application");
     this.canvasViewportEl.setAttribute(
       "aria-label",
-      "Veil WYSIWYG Office Document Canvas",
+      "Office Document Canvas",
     );
 
     this.tileCanvasEl = el("canvas", "lok-tile-canvas");
@@ -542,14 +542,14 @@ export class LokEditorController {
     };
     this.cardEl.classList.remove("lok-card-hidden");
     this.titleEl.textContent = context?.filename
-      ? `LibreOfficeKit Unavailable — ${context.filename}`
-      : "LibreOfficeKit Runtime Not Installed";
-    this.formatBadgeEl.textContent = "FALLBACK";
-    this.sandboxBadgeEl.textContent = `Sandbox: ${status.sandbox_tier}`;
-    this.watermarkBadgeEl.textContent = "Fallback Notice";
+      ? `Office Editor Unavailable — ${context.filename}`
+      : "Office Editor Unavailable";
+    this.formatBadgeEl.textContent = "BASIC EDITOR";
+    this.sandboxBadgeEl.textContent = "Sandboxed";
+    this.watermarkBadgeEl.textContent = "Notice";
     this.fallbackTextEl.textContent =
       status.detail ||
-      "LibreOffice is not installed on this machine. Install LibreOffice (libreoffice-core-nogui on Linux, LibreOffice.app on macOS, or LibreOffice for Windows) or set VEIL_LOK_PROGRAM_PATH — see docs/libreofficekit-setup.md. You can continue editing via Veil's pure-Rust OOXML fallback editor.";
+      "LibreOffice is not installed on this device. Install LibreOffice to enable full rich-layout Office editing, or continue editing now in Veil's built-in basic editor.";
     setHidden(this.fallbackBannerEl, false);
     setHidden(this.saveControlsEl, true);
     setHidden(this.ribbon.ribbonEl, true);
@@ -570,7 +570,7 @@ export class LokEditorController {
     this.activeWatermarkSpec = spec;
     this.watermarkError = null;
     this.watermarkBadgeEl.textContent = spec.server_verified
-      ? "Watermark Verified (#44)"
+      ? "Watermark Verified"
       : "Watermark Active";
     if (!wasPassing && this.isWatermarkGatePassing()) {
       void this.renderVisibleTiles();
@@ -614,12 +614,12 @@ export class LokEditorController {
     }
     this.watermarkTamperLocked = true;
     this.watermarkError = reason || "Watermark integrity violation.";
-    this.watermarkBadgeEl.textContent = "TAMPER LOCKED";
+    this.watermarkBadgeEl.textContent = "Security Locked";
     this.ribbon.scrubAllInputs();
     this.passphraseInput.value = "";
     this.setSaveControlsDisabled(true);
     this.showDlpAlert(
-      `Fail-closed security lock triggered (${this.watermarkError}). All tile buffers zeroed and worker terminated.`,
+      `Document locked for security (${this.watermarkError}). All unsaved content has been cleared from memory.`,
     );
     return this.scrubVisualBuffersAndStopTimers("watermark_tamper_locked");
   }
@@ -761,10 +761,10 @@ export class LokEditorController {
 
     this.titleEl.textContent = doc.original_filename || doc.virtual_path;
     this.formatBadgeEl.textContent = opened.format.toUpperCase();
-    this.sandboxBadgeEl.textContent = `Sandbox: ${opened.sandbox_tier}`;
+    this.sandboxBadgeEl.textContent = "Sandboxed";
     this.watermarkBadgeEl.textContent = opened.watermark_spec.server_verified
-      ? "Watermark Verified (#44)"
-      : "Watermark Pending";
+      ? "Watermark Verified"
+      : "Verifying Watermark";
     this.updateDirtyBadge();
     this.saveStatusEl.textContent = "";
     this.passphraseInput.value = "";
@@ -892,10 +892,10 @@ export class LokEditorController {
     const telemetry = this.scrubVisualBuffersAndStopTimers(reason);
     this.ribbon.scrubAllInputs();
 
-    this.titleEl.textContent = "Veil WYSIWYG Office Editor";
+    this.titleEl.textContent = "Office Editor";
     this.formatBadgeEl.textContent = "OFFICE";
-    this.watermarkBadgeEl.textContent = "Watermark Pending";
-    this.dirtyBadgeEl.textContent = "Clean";
+    this.watermarkBadgeEl.textContent = "Verifying Watermark";
+    this.dirtyBadgeEl.textContent = "Saved";
     this.dirtyBadgeEl.classList.remove("lok-dirty-pill-unsaved");
     this.passphraseInput.value = "";
     this.saveStatusEl.textContent = "";
@@ -1074,7 +1074,7 @@ export class LokEditorController {
   ): Promise<void> {
     if (isBlockedUnoCommandClient(command)) {
       this.showDlpAlert(
-        `Blocked disallowed UNO command "${command}" fail-closed.`,
+        "This action is disabled by your organization's security policy.",
       );
       return;
     }
@@ -1447,7 +1447,7 @@ export class LokEditorController {
     this.passphraseInput.value = "";
     if (!passphrase) {
       this.saveStatusEl.textContent =
-        "Enter your device keystore passphrase to encrypt and save.";
+        "Enter your encryption passphrase to save.";
       return;
     }
 
@@ -1457,8 +1457,8 @@ export class LokEditorController {
     this.setSaveControlsDisabled(true);
     setHidden(this.conflictBannerEl, true);
     this.saveStatusEl.textContent = rotateKey
-      ? "Rotating DEK & committing encrypted blob…"
-      : "Encrypting & committing atomically…";
+      ? "Rotating key and saving…"
+      : "Encrypting and saving…";
 
     try {
       const resp = await this.ipc.lokSaveDocument({
@@ -1478,8 +1478,8 @@ export class LokEditorController {
       this.isDirty = false;
       this.updateDirtyBadge();
       this.saveStatusEl.textContent = resp.rotated
-        ? `Saved & rotated key (key_v${resp.key_version}, rev #${resp.document_version})`
-        : `Saved atomically (rev #${resp.document_version})`;
+        ? `Saved & key rotated (v${resp.document_version})`
+        : `Saved (v${resp.document_version})`;
       this.opts.onDocumentSaved?.(resp);
     } catch (err) {
       if (
@@ -1491,7 +1491,7 @@ export class LokEditorController {
       const msg = formatIpcError(err);
       this.saveStatusEl.textContent = "Save failed";
       if (msg.toLowerCase().includes("conflict")) {
-        this.conflictBannerEl.textContent = `Optimistic concurrency conflict: ${msg}`;
+        this.conflictBannerEl.textContent = `Sync conflict: ${msg}`;
         setHidden(this.conflictBannerEl, false);
       } else {
         this.opts.onError?.(msg);
@@ -1599,7 +1599,7 @@ export class LokEditorController {
         evt.preventDefault();
         evt.stopImmediatePropagation?.();
         this.handledDlpKeyEvents.add(evt);
-        this.showDlpAlert(`Blocked DLP shortcut (${blocked}).`);
+        this.showDlpAlert("This shortcut is disabled for protected documents.");
         return;
       }
 
@@ -1673,13 +1673,15 @@ export class LokEditorController {
             : kind === "cut"
               ? ".uno:Cut"
               : ".uno:Paste";
+        const actionLabel =
+          kind === "copy" ? "Copy" : kind === "cut" ? "Cut" : "Paste";
         this.showDlpAlert(
-          `${kind.toUpperCase()} scoped inside sandboxed Office session (host OS clipboard blocked).`,
+          `${actionLabel} is limited to this document; system clipboard access is disabled.`,
         );
         void this.dispatchUnoCommand(uno);
       } else {
         this.showDlpAlert(
-          `Host OS clipboard ${kind.toUpperCase()} is blocked by Veil DLP policy.`,
+          "System clipboard access is disabled for protected documents.",
         );
       }
     };
@@ -2243,7 +2245,7 @@ export class LokEditorController {
 
     if (blocked === "print") {
       blockAndMark();
-      this.showDlpAlert("Printing is blocked by Veil DLP policy.");
+      this.showDlpAlert("Printing is disabled for protected documents.");
       void this.closeActiveDocument({
         notifyRust: true,
         reason: "print_blocked",
@@ -2254,7 +2256,7 @@ export class LokEditorController {
     if (blocked === "save") {
       blockAndMark();
       this.showDlpAlert(
-        "Use Veil's encrypted Save / Save & Rotate Key controls above to commit changes.",
+        "Use the Save or Save & Rotate Key buttons above to save your changes.",
       );
       return true;
     }
@@ -2265,7 +2267,7 @@ export class LokEditorController {
       blocked === "context_menu"
     ) {
       blockAndMark();
-      this.showDlpAlert(`Blocked DLP shortcut (${blocked}).`);
+      this.showDlpAlert("This shortcut is disabled for protected documents.");
       return true;
     }
 
@@ -2282,12 +2284,12 @@ export class LokEditorController {
       blockAndMark();
       if (insideStageFrame) {
         this.showDlpAlert(
-          "Copy scoped strictly inside sandboxed Office session (host OS clipboard blocked).",
+          "Copy is limited to this document; system clipboard access is disabled.",
         );
         void this.dispatchUnoCommand(".uno:Copy");
       } else {
         this.showDlpAlert(
-          "Host OS clipboard copy is blocked by Veil DLP policy.",
+          "System clipboard access is disabled for protected documents.",
         );
       }
       return true;
@@ -2306,12 +2308,12 @@ export class LokEditorController {
       blockAndMark();
       if (insideStageFrame) {
         this.showDlpAlert(
-          "Cut scoped strictly inside sandboxed Office session (host OS clipboard blocked).",
+          "Cut is limited to this document; system clipboard access is disabled.",
         );
         void this.dispatchUnoCommand(".uno:Cut");
       } else {
         this.showDlpAlert(
-          "Host OS clipboard cut is blocked by Veil DLP policy.",
+          "System clipboard access is disabled for protected documents.",
         );
       }
       return true;
@@ -2330,12 +2332,12 @@ export class LokEditorController {
       blockAndMark();
       if (insideStageFrame) {
         this.showDlpAlert(
-          "Paste scoped strictly inside sandboxed Office session (host OS clipboard blocked).",
+          "Paste is limited to this document; system clipboard access is disabled.",
         );
         void this.dispatchUnoCommand(".uno:Paste");
       } else {
         this.showDlpAlert(
-          "Host OS clipboard paste is blocked by Veil DLP policy.",
+          "System clipboard access is disabled for protected documents.",
         );
       }
       return true;
@@ -2351,7 +2353,7 @@ export class LokEditorController {
     }
 
     const triggerPrintBlocked = (): void => {
-      this.showDlpAlert("Printing is blocked by Veil DLP policy.");
+      this.showDlpAlert("Printing is disabled for protected documents.");
       void this.closeActiveDocument({
         notifyRust: true,
         reason: "print_blocked",
@@ -2582,7 +2584,7 @@ export class LokEditorController {
   }
 
   private updateDirtyBadge(): void {
-    this.dirtyBadgeEl.textContent = this.isDirty ? "Unsaved Changes" : "Clean";
+    this.dirtyBadgeEl.textContent = this.isDirty ? "Unsaved Changes" : "Saved";
     if (this.isDirty) {
       this.dirtyBadgeEl.classList.add("lok-dirty-pill-unsaved");
     } else {

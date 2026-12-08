@@ -1866,8 +1866,8 @@ function renderInlineNodes(
           badge.className = "wiki-blocked-badge";
           badge.textContent =
             node.kind === "blocked_dangerous"
-              ? "Unsafe URL blocked"
-              : "External link blocked";
+              ? "Unsafe link blocked"
+              : "External link disabled";
           wrap.appendChild(badge);
           parent.appendChild(wrap);
         }
@@ -1898,7 +1898,7 @@ function renderInlineNodes(
         badge.className = "wiki-media-blocked";
         badge.setAttribute("data-wiki-media-blocked", "true");
         const altLabel = node.alt ? `: ${node.alt}` : "";
-        badge.textContent = `[External media blocked by zero-knowledge policy${altLabel}]`;
+        badge.textContent = `[External image blocked by security policy${altLabel}]`;
         parent.appendChild(badge);
         break;
       }

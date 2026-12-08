@@ -269,8 +269,7 @@ export async function executeEditorSave(
   syncSaveControlsDocument(documentSessionId);
   const trimmedPassphrase = passphrase;
   if (!trimmedPassphrase) {
-    saveState.error =
-      "Enter your local device keystore passphrase to authorize re-encryption and save.";
+    saveState.error = "Enter your passphrase to encrypt and save changes.";
     saveState.conflict = null;
     saveState.notice = null;
     callbacks.onRender();
@@ -286,8 +285,8 @@ export async function executeEditorSave(
   saveState.error = null;
   saveState.conflict = null;
   saveState.notice = rotateKey
-    ? "Re-encrypting in RAM with rotated DEK & fresh CSPRNG nonces…"
-    : "Re-encrypting in RAM with fresh CSPRNG nonces & atomic commit…";
+    ? "Encrypting and rotating document key…"
+    : "Encrypting and saving…";
   callbacks.onRender();
 
   try {
@@ -308,8 +307,8 @@ export async function executeEditorSave(
     saveState.error = null;
     saveState.conflict = null;
     saveState.notice = response.rotated
-      ? `Saved & rotated key (key_v${response.previous_key_version} -> key_v${response.key_version}, rev #${response.document_version}, blob ${response.blob_version}).`
-      : `Saved atomically with fresh CSPRNG nonces (rev #${response.document_version}, key_v${response.key_version}, blob ${response.blob_version}).`;
+      ? `Saved and rotated encryption key (v${response.document_version}).`
+      : `Saved (v${response.document_version}).`;
     callbacks.onSaved?.(response);
     return response;
   } catch (err) {
@@ -321,8 +320,7 @@ export async function executeEditorSave(
     }
     saveState.notice = null;
     if (isStorageConflictError(err)) {
-      saveState.conflict =
-        `Conflict detected: remote encrypted blob changed out-of-band (${formatIpcError(err)}). Your local RAM buffer was preserved without corrupting remote ciphertext or writing plaintext to disk.`;
+      saveState.conflict = `Sync conflict: this document was updated elsewhere (${formatIpcError(err)}). Your local changes have been preserved.`;
       saveState.error = null;
     } else {
       saveState.conflict = null;
@@ -371,7 +369,7 @@ export async function executeEditorIoClose(
       return null;
     }
     saveState.closingDocumentId = null;
-    saveState.notice = `Closed and zeroized ${response.purged_targets} Rust buffer/pipe target(s).`;
+    saveState.notice = "Document closed and cleared from memory.";
     callbacks.onClosed?.(documentSessionId, response);
     return response;
   } catch (err) {
@@ -414,22 +412,22 @@ export function renderEditorSaveControlsBar(
     buffer.dirty
       ? "editor-save-pill editor-save-pill-dirty"
       : "editor-save-pill editor-save-pill-clean",
-    buffer.dirty ? "Dirty · Unsaved RAM Edits" : "Clean · Synced to Blind Storage",
+    buffer.dirty ? "Unsaved changes" : "Saved",
   );
   dirtyPill.setAttribute("data-editor-dirty-state", buffer.dirty ? "dirty" : "clean");
   row.appendChild(dirtyPill);
 
   const passGroup = createEl("label", "editor-save-passphrase-group");
   passGroup.appendChild(
-    createEl("span", "editor-save-passphrase-label", "Keystore Passphrase"),
+    createEl("span", "editor-save-passphrase-label", "Passphrase"),
   );
   const passInput = createEl("input", "editor-save-passphrase-input");
   passInput.type = "password";
   passInput.name = "editor_save_passphrase";
   passInput.autocomplete = "off";
-  passInput.placeholder = "Required to save/rotate (cleared immediately)";
+  passInput.placeholder = "Enter passphrase to save";
   passInput.disabled = disabled;
-  passInput.setAttribute("aria-label", "Device keystore passphrase for save");
+  passInput.setAttribute("aria-label", "Passphrase to save document");
   activePassphraseInput = passInput;
   passGroup.appendChild(passInput);
   row.appendChild(passGroup);
@@ -485,7 +483,7 @@ export function renderEditorSaveControlsBar(
       createEl(
         "span",
         undefined,
-        `rev #${ls.document_version} · key_v${ls.key_version} · version: ${ls.blob_version} · blob: ${ls.opaque_blob_id.slice(0, 18)}… · ${ls.ciphertext_bytes} B`,
+        `Version ${ls.document_version} · Key v${ls.key_version} · ${ls.ciphertext_bytes} B encrypted`,
       ),
     );
     if (ls.rotated) {
@@ -493,7 +491,7 @@ export function renderEditorSaveControlsBar(
         createEl(
           "span",
           "editor-save-pill editor-save-pill-rotated",
-          `Rotated v${ls.previous_key_version}→v${ls.key_version} (${ls.stored_new_envelopes} env)`,
+          `Key Rotated (v${ls.previous_key_version} → v${ls.key_version})`,
         ),
       );
     }
@@ -502,7 +500,7 @@ export function renderEditorSaveControlsBar(
         createEl(
           "span",
           "editor-save-pill editor-save-pill-clean",
-          "Fresh CSPRNG Nonce",
+          "Encrypted",
         ),
       );
     }

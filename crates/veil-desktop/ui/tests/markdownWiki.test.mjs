@@ -873,7 +873,7 @@ test("MarkdownWikiController enforces Read/Split/Edit, ViewOnly zeroization, uns
     assert.ok(
       controller
         .getElement()
-        .textContent.includes("Discard unsaved changes"),
+        .textContent.includes("You have unsaved changes."),
     );
 
     // Triggering beforeprint scrubs textarea + DOM synchronously AND notifies Rust to close & zeroize!
@@ -1531,7 +1531,7 @@ test("MarkdownWikiController handles mid-flight ViewOnly close, pageMetadataCach
     assert.ok(newSubBtn);
     newSubBtn.click();
     assert.ok(
-      controller.getElement().textContent.includes("Discard unsaved changes"),
+      controller.getElement().textContent.includes("You have unsaved changes."),
       "dirty leaf promotion must warn via unsaved_confirm before discarding edits",
     );
 
@@ -1544,12 +1544,12 @@ test("MarkdownWikiController handles mid-flight ViewOnly close, pageMetadataCach
     assert.ok(newPageBtn);
     newPageBtn.click();
     assert.ok(
-      controller.getElement().textContent.includes("Discard unsaved changes"),
+      controller.getElement().textContent.includes("You have unsaved changes."),
       "dirty + New Page must warn via unsaved_confirm before opening create form",
     );
     const discardBtn = findAll(
       controller.getElement(),
-      (n) => n.tagName === "BUTTON" && n.textContent === "Discard & Navigate",
+      (n) => n.tagName === "BUTTON" && n.textContent === "Discard & Continue",
     )[0];
     assert.ok(discardBtn, "Discard & Navigate button must appear in unsaved_confirm");
     discardBtn.click();
@@ -1899,7 +1899,7 @@ test("[PR2 Item 6] Unsaved wiki edits trigger unsaved_confirm before + New Page,
     const assertUnsavedConfirmGuard = (triggerFn, label) => {
       triggerFn();
       assert.ok(
-        controller.getElement().textContent.includes("Discard unsaved changes"),
+        controller.getElement().textContent.includes("You have unsaved changes."),
         `${label} MUST show unsaved_confirm prompt before discarding edits`,
       );
       assert.equal(
@@ -1919,7 +1919,7 @@ test("[PR2 Item 6] Unsaved wiki edits trigger unsaved_confirm before + New Page,
       assert.ok(cancelBtn, `${label} must provide Cancel button`);
       cancelBtn.click();
       assert.equal(
-        controller.getElement().textContent.includes("Discard unsaved changes"),
+        controller.getElement().textContent.includes("You have unsaved changes."),
         false,
       );
       assert.ok(
@@ -1931,7 +1931,7 @@ test("[PR2 Item 6] Unsaved wiki edits trigger unsaved_confirm before + New Page,
       triggerFn();
       const discardBtn = findAll(
         controller.getElement(),
-        (n) => n.tagName === "BUTTON" && n.textContent === "Discard & Navigate",
+        (n) => n.tagName === "BUTTON" && n.textContent === "Discard & Continue",
       )[0];
       assert.ok(discardBtn, `${label} must provide Discard & Navigate button`);
       discardBtn.click();

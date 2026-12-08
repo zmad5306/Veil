@@ -43,7 +43,7 @@ export function validateWatermarkSpecForOpen(
     return {
       ok: false,
       reason:
-        "Watermark specification document_session_id mismatch. Document access blocked fail-closed.",
+        "Watermark verification did not match the current document. Please close and reopen the document.",
       tamperLock: false,
     };
   }
@@ -51,7 +51,7 @@ export function validateWatermarkSpecForOpen(
     return {
       ok: false,
       reason:
-        "Mandatory watermark specification was not server-verified. Document access blocked fail-closed.",
+        "A verified watermark is required before this document can be opened.",
       tamperLock: false,
     };
   }
@@ -59,7 +59,7 @@ export function validateWatermarkSpecForOpen(
     return {
       ok: false,
       reason:
-        "Mandatory watermark specification has an invalid server UTC baseline. Document access blocked fail-closed.",
+        "Unable to verify the server timestamp required for this document's watermark.",
       tamperLock: false,
     };
   }
@@ -68,7 +68,7 @@ export function validateWatermarkSpecForOpen(
     return {
       ok: false,
       reason:
-        "Mandatory watermark specification has a malformed capability claim expiration. Document access blocked fail-closed.",
+        "Unable to verify the access expiration for this document.",
       tamperLock: false,
     };
   }
@@ -80,7 +80,7 @@ export function validateWatermarkSpecForOpen(
     return {
       ok: false,
       reason:
-        "Document capability claim has expired — close and reopen the document to re-verify access.",
+        "Your access to this document has expired. Close and reopen it to verify access again.",
       tamperLock: true,
     };
   }
@@ -337,7 +337,7 @@ export class DesktopWatermarkCoordinator {
         ok: false,
         reason:
           this.tamperLockedReasons.get(docId) ??
-          "Document is tamper-locked fail-closed. Close and reopen the document to re-verify access.",
+          "Document access was locked for security. Close and reopen the document to continue.",
       };
     }
 
@@ -349,8 +349,7 @@ export class DesktopWatermarkCoordinator {
     if (!activeSessionId || !this.deps.isDocumentActive(docId, activeSessionId)) {
       return {
         ok: false,
-        reason:
-          "Document session is no longer active. Access aborted fail-closed.",
+        reason: "This document session is no longer active.",
       };
     }
 
@@ -359,7 +358,7 @@ export class DesktopWatermarkCoordinator {
         ok: false,
         reason:
           this.tamperLockedReasons.get(docId) ??
-          "Document is tamper-locked fail-closed. Close and reopen the document to re-verify access.",
+          "Document access was locked for security. Close and reopen the document to continue.",
       };
     }
 
@@ -373,7 +372,7 @@ export class DesktopWatermarkCoordinator {
         return {
           ok: false,
           reason:
-            "Mandatory server-verified watermark specification is unavailable. Document access blocked fail-closed.",
+            "A verified watermark is unavailable. Access to this document is temporarily blocked.",
         };
       }
       const validation = validateWatermarkSpecForOpen(doc, spec);
@@ -456,8 +455,8 @@ export function applyDisplayProtectionPolicySnapshot(
     void deps.purgeLokLocalOnly?.("display_protection_failed");
     deps.clearOpenDocumentSessions();
     const detail = snapshot.denial_reason
-      ? `OS display-capture protection failed (${snapshot.denial_reason}). Decrypted workspace trees and documents have been purged fail-closed.`
-      : "OS display-capture protection failed. Decrypted workspace trees and documents have been purged fail-closed.";
+      ? `Screen capture protection was interrupted (${snapshot.denial_reason}). Open workspaces and documents have been cleared from memory.`
+      : "Screen capture protection was interrupted. Open workspaces and documents have been cleared from memory.";
     deps.setErrorBanner(detail);
     deps.render();
     if (fromEvent) {
@@ -483,7 +482,7 @@ export function handleSessionPurgedPolicyEvent(
     void deps.purgeLokLocalOnly?.("display_protection_failed");
     deps.clearOpenDocumentSessions();
     deps.setErrorBanner(
-      `OS display-capture protection failed: purged ${evt.purged_document_sessions} document session(s) and cleared decrypted UI state fail-closed.`,
+      "Screen capture protection was interrupted. Open documents have been closed and cleared from memory.",
     );
     deps.render();
     void deps.refreshSnapshot();
@@ -499,7 +498,7 @@ export function handleSessionPurgedPolicyEvent(
   void deps.purgeLokLocalOnly?.(`session_purged:${evt.reason}`);
   deps.wipeEditorViewport(evt.reason);
   deps.setNoticeBanner(
-    `Memory purge complete (${evt.reason}): scrubbed ${evt.purged_secret_targets} target(s).`,
+    "Session ended. All open documents and keys have been cleared from memory.",
   );
   deps.render();
   void deps.refreshSnapshot();
@@ -509,29 +508,29 @@ export function formatDisplayProtectionSummary(
   snapshot: DisplayProtectionSnapshotDto | null,
 ): string {
   if (!snapshot) {
-    return "Checking OS protection…";
+    return "Checking…";
   }
   if (!snapshot.sensitive_documents_allowed) {
     return snapshot.denial_reason
-      ? `BLOCKED (Fail-Closed) · ${snapshot.denial_reason}`
-      : "BLOCKED (Fail-Closed)";
+      ? `Blocked — ${snapshot.denial_reason}`
+      : "Blocked";
   }
   const verifiedCount = snapshot.windows.filter((w) => w.compliant).length;
-  return `Active (${snapshot.configured_mode}, ${snapshot.enforcement}, ${verifiedCount}/${snapshot.windows.length} window(s))`;
+  return `Active (${verifiedCount}/${snapshot.windows.length} window${snapshot.windows.length === 1 ? "" : "s"} protected)`;
 }
 
 export function formatSecurityPostureSummary(
   posture: DesktopSecurityPostureDto | null,
 ): string {
   if (!posture) {
-    return "Probing OS sandbox…";
+    return "Checking…";
   }
   if (!posture.sandbox_compliant) {
     return posture.sandbox_denial_reason
-      ? `BLOCKED (Fail-Closed) · ${posture.active_confinement_tier} · ${posture.sandbox_denial_reason}`
-      : `BLOCKED (Fail-Closed) · ${posture.active_confinement_tier}`;
+      ? `Blocked (${posture.active_confinement_tier}) — ${posture.sandbox_denial_reason}`
+      : `Blocked (${posture.active_confinement_tier})`;
   }
-  return `${posture.active_confinement_tier} (${posture.enforcement_mode}, ${posture.active_executor_name})`;
+  return `Active (${posture.active_confinement_tier})`;
 }
 
 export type CryptoPostureTone = "pq-hybrid" | "classical" | "pending";

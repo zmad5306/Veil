@@ -394,7 +394,7 @@ test("[High #1] DesktopWatermarkCoordinator awaits in-flight watermark sync and 
   await bgSync;
   const unverifiedGate = await gatePromise;
   assert.equal(unverifiedGate.ok, false, "unverified mandatory watermark MUST block viewer open");
-  assert.match(unverifiedGate.reason, /server-verified/i);
+  assert.match(unverifiedGate.reason, /verified watermark/i);
   assert.deepEqual(viewerPurges, ["watermark_verification_failed"]);
 
   // Now test valid server_verified: true spec -> MUST succeed.
@@ -548,7 +548,7 @@ test("[Medium #4] Display-capture protection loss scrubs workspace tree, waterma
   assert.ok(calls.includes("purgeViewerLocalOnly:display_protection_failed"));
   assert.ok(calls.includes("clearOpenDocumentSessions"));
   assert.match(lastError ?? "", /ERROR_ACCESS_DENIED/);
-  assert.match(formatDisplayProtectionSummary(blockedSnapshot), /BLOCKED \(Fail-Closed\)/);
+  assert.match(formatDisplayProtectionSummary(blockedSnapshot), /Blocked — /);
 
   // Live veil://session-purged with reason "display_protection_failed" at 0 open docs
   calls.length = 0;
@@ -703,12 +703,12 @@ test("[Medium #5 & Low #11a] Editor consumes Rust watermark_spec directly, route
     assert.equal(getActiveEditorDocumentId(), "doc-ed-a", "rejected new open must preserve prior Doc A");
     assert.equal(findAll(latestCard, (n) => n.tagName === "TEXTAREA")[0].value, "DOC_A_UNSAVED_WORK");
 
-    // 4. Medium #5: Toolbar "Close Editor & Wipe Buffer" MUST route through editorIoCloseDocument (NOT editorCloseSession)
+    // 4. Medium #5: Toolbar "Close Document" MUST route through editorIoCloseDocument (NOT editorCloseSession)
     const closeBtn = findAll(
       latestCard,
-      (n) => n.tagName === "BUTTON" && n.textContent === "Close Editor & Wipe Buffer",
+      (n) => n.tagName === "BUTTON" && n.textContent === "Close Document",
     )[0];
-    assert.ok(closeBtn, "Close Editor & Wipe Buffer button must exist");
+    assert.ok(closeBtn, "Close Document button must exist");
     closeBtn.dispatch("click", { preventDefault() {} }, false);
     await new Promise((r) => setTimeout(r, 0));
 
@@ -748,7 +748,7 @@ test("[Medium #5 & Low #11a] Editor consumes Rust watermark_spec directly, route
 
     const blockedCloseBtn = findAll(
       latestCard,
-      (n) => n.tagName === "BUTTON" && n.textContent === "Close Editor & Wipe Buffer",
+      (n) => n.tagName === "BUTTON" && n.textContent === "Close Document",
     )[0];
     assert.ok(blockedCloseBtn);
     blockedCloseBtn.dispatch("click", { preventDefault() {} }, false);
@@ -1204,7 +1204,7 @@ test("[Medium #5 / Challenger 2 #3] Superseded fallback getDocumentWatermarkSpec
     render();
     const healthBtn = findAll(
       latestCard,
-      (n) => n.tagName === "BUTTON" && n.textContent === "Check Health",
+      (n) => n.tagName === "BUTTON" && n.textContent === "Refresh Status",
     )[0];
     assert.ok(healthBtn);
     assert.equal(
@@ -1286,7 +1286,7 @@ test("[High #1 / Reviewer 4 BLOCKING-1] DesktopWatermarkCoordinator fails closed
   mode = "spec_requires_unverified";
   const gate1 = await coord.ensureMandatoryWatermarkReady(optionalDoc);
   assert.equal(gate1.ok, false, "policy upgrade unverified spec must fail closed");
-  assert.match(gate1.reason, /not server-verified/i);
+  assert.match(gate1.reason, /verified watermark/i);
   assert.deepEqual(purgedReasons, ["watermark_verification_failed"]);
 
   // Case 2: doc.watermark_required === false, Rust IPC rejects (e.g. fail-closed latch / 401 / 403)
@@ -1303,7 +1303,7 @@ test("[High #1 / Reviewer 4 BLOCKING-1] DesktopWatermarkCoordinator fails closed
   mode = "session_id_mismatch";
   const gate3 = await coord.ensureMandatoryWatermarkReady(optionalDoc);
   assert.equal(gate3.ok, false, "document_session_id mismatch must fail closed");
-  assert.match(gate3.reason, /mismatch/i);
+  assert.match(gate3.reason, /did not match/i);
   assert.deepEqual(purgedReasons, [
     "watermark_verification_failed",
     "watermark_verification_failed",
@@ -1381,7 +1381,7 @@ test("[PR2 Item 4] Missing (undefined) mandatory watermark spec or recorded erro
 });
 
 test("[PR2 Item 8b] formatSecurityPostureSummary and main.ts surface OS sandbox posture in renderStatusCard", () => {
-  assert.equal(formatSecurityPostureSummary(null), "Probing OS sandbox…");
+  assert.equal(formatSecurityPostureSummary(null), "Checking…");
   assert.equal(
     formatSecurityPostureSummary({
       platform: "linux",
@@ -1410,7 +1410,7 @@ test("[PR2 Item 8b] formatSecurityPostureSummary and main.ts surface OS sandbox 
       csp_enforced: true,
       details: "ok",
     }),
-    "linux_namespaces (strict_fail_closed, linux-namespaces)",
+    "Active (linux_namespaces)",
   );
   assert.match(
     formatSecurityPostureSummary({
@@ -1441,7 +1441,7 @@ test("[PR2 Item 8b] formatSecurityPostureSummary and main.ts surface OS sandbox 
       csp_enforced: true,
       details: "denied",
     }),
-    /BLOCKED \(Fail-Closed\) · os_pipe_only · user namespaces disabled/,
+    /Blocked \(os_pipe_only\) — user namespaces disabled/,
   );
 
   const mainSrc = fs.readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8");
