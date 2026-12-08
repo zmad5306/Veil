@@ -362,24 +362,30 @@ impl KeyDistTestServer {
         Self::spawn_with_exchange_capacity(behind_tls_proxy, None).await
     }
 
+    async fn spawn_with_pq_policy(behind_tls_proxy: bool, require_pq_hybrid_kem: bool) -> Self {
+        Self::spawn_with_full_options(behind_tls_proxy, None, None, require_pq_hybrid_kem).await
+    }
+
     async fn spawn_with_exchange_capacity(
         behind_tls_proxy: bool,
         max_exchange_sessions: Option<usize>,
     ) -> Self {
-        Self::spawn_with_options(behind_tls_proxy, max_exchange_sessions, None).await
+        Self::spawn_with_full_options(behind_tls_proxy, max_exchange_sessions, None, false).await
     }
 
     async fn spawn_with_trusted_proxies(
         behind_tls_proxy: bool,
         trusted_proxy_cidrs: Vec<IpCidr>,
     ) -> Self {
-        Self::spawn_with_options(behind_tls_proxy, None, Some(trusted_proxy_cidrs)).await
+        Self::spawn_with_full_options(behind_tls_proxy, None, Some(trusted_proxy_cidrs), false)
+            .await
     }
 
-    async fn spawn_with_options(
+    async fn spawn_with_full_options(
         behind_tls_proxy: bool,
         max_exchange_sessions: Option<usize>,
         trusted_proxy_cidrs: Option<Vec<IpCidr>>,
+        require_pq_hybrid_kem: bool,
     ) -> Self {
         // 2026-06-03 14:00:00 UTC is a Wednesday during business hours.
         let initial_time = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).single().unwrap();
@@ -406,6 +412,7 @@ impl KeyDistTestServer {
         config.step_up_ttl_secs = 300;
         config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
         config.behind_tls_proxy = behind_tls_proxy;
+        config.require_pq_hybrid_kem = require_pq_hybrid_kem;
         if let Some(cidrs) = trusted_proxy_cidrs {
             config.trusted_proxy_cidrs = cidrs;
         }
@@ -657,6 +664,7 @@ fn unwrap_response_envelope(env_json: &Value, recipient_kp: &ClientKeyPair) -> (
         scope: EnvelopeScope::File,
         key_version,
         ephemeral_public_key: eph,
+        kem_ciphertext: None,
         nonce,
         wrapped_key_ciphertext: combined_ct,
     };
@@ -4869,4 +4877,617 @@ async fn m5_followup_manifest_lockdown_workspace_membership_and_cascade_revocati
         1,
         "workspace_only rollback must preserve pre-existing restricted-document envelopes"
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn post_quantum_hybrid_kem_enrollment_wrap_exchange_share_rotate_and_audit_zero_leak() {
+    use veil_core::crypto::{
+        HybridClientKeyPair, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN,
+        unwrap_key_hybrid, wrap_key_hybrid_with_options,
+    };
+
+    let srv = KeyDistTestServer::spawn(false).await;
+    let admin = srv
+        .provision_actor("admin_pq@veil.test", "AdminPqPass!2026", true)
+        .await;
+    let alice = srv
+        .provision_actor("alice_pq@veil.test", "AlicePqPass!2026", false)
+        .await;
+    let bob = srv
+        .provision_actor("bob_pq@veil.test", "BobPqPass!2026", false)
+        .await;
+
+    let alice_pq_kp = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let bob_pq_kp = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let alice_classical_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+
+    let alice_x25519_b64 = BASE64_STANDARD.encode(alice_pq_kp.public_key().x25519.as_bytes());
+    let alice_mlkem_b64 = BASE64_STANDARD.encode(alice_pq_kp.public_key().ml_kem_768.as_bytes());
+    let bob_x25519_b64 = BASE64_STANDARD.encode(bob_pq_kp.public_key().x25519.as_bytes());
+    let bob_mlkem_b64 = BASE64_STANDARD.encode(bob_pq_kp.public_key().ml_kem_768.as_bytes());
+
+    // 1. Reject invalid ML-KEM-768 public keys on enrollment (wrong length AND out-of-range mod-q=3329).
+    let bad_len_enroll = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "device_id": "dev_pq_bad_len",
+            "algorithm": "x25519-mlkem768",
+            "public_key_b64": alice_x25519_b64,
+            "public_key_mlkem768_b64": BASE64_STANDARD.encode([0x11u8; ML_KEM_768_PUBLIC_KEY_LEN - 1]),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_len_enroll.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_len_enroll.json::<Value>().await.unwrap()["error"]["code"],
+        "INVALID_PUBLIC_KEY"
+    );
+
+    let bad_modq_enroll = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "device_id": "dev_pq_bad_modq",
+            "algorithm": "x25519-mlkem768",
+            "public_key_b64": alice_x25519_b64,
+            "public_key_mlkem768_b64": BASE64_STANDARD.encode([0xFFu8; ML_KEM_768_PUBLIC_KEY_LEN]),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_modq_enroll.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_modq_enroll.json::<Value>().await.unwrap()["error"]["code"],
+        "INVALID_PUBLIC_KEY"
+    );
+
+    // 2. Enroll hybrid PQ devices for Alice & Bob plus a classical device for Alice.
+    let enroll_alice_pq = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "device_id": "dev_alice_pq",
+            "algorithm": "x25519-mlkem768",
+            "public_key_b64": alice_x25519_b64,
+            "public_key_mlkem768_b64": alice_mlkem_b64,
+            "label": "Alice PQ Laptop",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enroll_alice_pq.status(), StatusCode::OK);
+    let enroll_alice_body: Value = enroll_alice_pq.json().await.unwrap();
+    assert_eq!(enroll_alice_body["algorithm"], "x25519-mlkem768");
+    assert_eq!(
+        enroll_alice_body["public_key_mlkem768_b64"],
+        alice_mlkem_b64
+    );
+
+    let enroll_bob_pq = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&bob.access_token)
+        .header(STEP_UP_HEADER, &bob.step_up_token)
+        .json(&json!({
+            "device_id": "dev_bob_pq",
+            "algorithm": "x25519-mlkem768",
+            "public_key_b64": bob_x25519_b64,
+            "public_key_mlkem768_b64": bob_mlkem_b64,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enroll_bob_pq.status(), StatusCode::OK);
+
+    srv.enroll_device(&alice, "dev_alice_classic", &alice_classical_kp)
+        .await;
+
+    // 3. Verify GET /v1/devices and GET /v1/users/{id}/devices/public-keys return algorithm & ML-KEM key.
+    let alice_devices: Value = srv
+        .client
+        .get(srv.url("/v1/devices"))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pq_dev_entry = alice_devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == "dev_alice_pq")
+        .unwrap();
+    assert_eq!(pq_dev_entry["algorithm"], "x25519-mlkem768");
+    assert_eq!(pq_dev_entry["public_key_mlkem768_b64"], alice_mlkem_b64);
+    let classic_dev_entry = alice_devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == "dev_alice_classic")
+        .unwrap();
+    assert_eq!(classic_dev_entry["algorithm"], "x25519");
+    assert!(classic_dev_entry.get("public_key_mlkem768_b64").is_none());
+
+    let ws_id = "ws_pq_hybrid_e2e";
+    let res_id = "res_pq_doc_01";
+    srv.assign_role(&admin, ws_id, &alice.user_id, "owner")
+        .await;
+    srv.assign_role(&admin, ws_id, &bob.user_id, "editor").await;
+
+    let bob_pubkeys: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{}/devices/public-keys?workspace_id={ws_id}&device_id=dev_alice_pq",
+            bob.user_id
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_pubkeys["devices"][0]["algorithm"], "x25519-mlkem768");
+    assert_eq!(
+        bob_pubkeys["devices"][0]["public_key_mlkem768_b64"],
+        bob_mlkem_b64
+    );
+
+    // Helper to build a hybrid wrapped envelope JSON payload.
+    let make_hybrid_input = |dek: &SecretBuffer,
+                             recipient_user: &str,
+                             recipient_device: &str,
+                             kp: &HybridClientKeyPair,
+                             alg: KeyWrapAlgorithm,
+                             key_ver: u32|
+     -> (Value, String) {
+        let aad = format!("{ws_id}:{res_id}:{recipient_device}:v{key_ver}");
+        let wrapped = wrap_key_hybrid_with_options(
+            dek,
+            kp.public_key(),
+            WrapOptions {
+                algorithm: alg,
+                scope: EnvelopeScope::File,
+                key_version: key_ver,
+                aad: aad.as_bytes(),
+                lock_policy: Some(MemoryLockPolicy::BestEffort),
+            },
+        )
+        .unwrap();
+        let (ct_body, tag) = wrapped.wrapped_key_ciphertext.split_at(32);
+        let kem_ct_b64 = BASE64_STANDARD.encode(wrapped.kem_ciphertext.as_ref().unwrap());
+        let val = json!({
+            "recipient_user_id": recipient_user,
+            "recipient_device_id": recipient_device,
+            "key_version": key_ver,
+            "wrap_algorithm": alg.as_str(),
+            "payload_cipher_suite": "aes-256-gcm",
+            "ephemeral_public_key_b64": BASE64_STANDARD.encode(&wrapped.ephemeral_public_key),
+            "kem_ciphertext_b64": kem_ct_b64,
+            "nonce_b64": BASE64_STANDARD.encode(&wrapped.nonce),
+            "wrapped_key_ciphertext_b64": BASE64_STANDARD.encode(ct_body),
+            "integrity_tag_b64": BASE64_STANDARD.encode(tag),
+            "aad_context_b64": BASE64_STANDARD.encode(aad.as_bytes()),
+        });
+        (val, kem_ct_b64)
+    };
+
+    // 4. Reject BOTH directions of device-vs-envelope algorithm mismatch (400 WRAP_ALGORITHM_DEVICE_MISMATCH).
+    let dek_v1 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+    let (hybrid_for_classical_payload, _) = make_hybrid_input(
+        &dek_v1,
+        &alice.user_id,
+        "dev_alice_classic",
+        &alice_pq_kp,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+        1,
+    );
+    let reject_hybrid_on_classic = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{res_id}/envelopes"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_pq_reject_1",
+            "key_version": 1,
+            "classification_tags": [],
+            "device_id": "dev_alice_pq",
+            "envelopes": [hybrid_for_classical_payload],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_hybrid_on_classic.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reject_hybrid_on_classic.json::<Value>().await.unwrap()["error"]["code"],
+        "WRAP_ALGORITHM_DEVICE_MISMATCH"
+    );
+
+    // Classical wrap targeting hybrid device -> rejected fail-closed (no silent downgrade!).
+    let (classical_downgrade, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_alice_pq",
+        &alice_pq_kp.public_key().x25519,
+        &dek_v1,
+        1,
+        format!("{ws_id}:{res_id}:dev_alice_pq:v1").as_bytes(),
+    );
+    let reject_classic_on_hybrid = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{res_id}/envelopes"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_pq_reject_2",
+            "key_version": 1,
+            "classification_tags": [],
+            "device_id": "dev_alice_pq",
+            "envelopes": [classical_downgrade],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_classic_on_hybrid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reject_classic_on_hybrid.json::<Value>().await.unwrap()["error"]["code"],
+        "WRAP_ALGORITHM_DEVICE_MISMATCH"
+    );
+
+    // 5. Create resource with hybrid AES-256-GCM envelope, retrieve via ephemeral exchange, unwrap!
+    let (alice_env_v1, alice_kem_ct_b64) = make_hybrid_input(
+        &dek_v1,
+        &alice.user_id,
+        "dev_alice_pq",
+        &alice_pq_kp,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+        1,
+    );
+    let create_resp = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/{res_id}/envelopes"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_pq_v1",
+            "key_version": 1,
+            "classification_tags": ["tier:pq"],
+            "device_id": "dev_alice_pq",
+            "envelopes": [alice_env_v1],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+    let exchange_resp = srv
+        .client
+        .post(srv.url("/v1/keys/exchange/session"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": res_id,
+            "device_id": "dev_alice_pq",
+            "access_mode": "editable",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchange_resp.status(), StatusCode::CREATED);
+    let exchange_body: Value = exchange_resp.json().await.unwrap();
+    let retrieved_resp = srv
+        .client
+        .post(srv.url("/v1/keys/envelopes/retrieve"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": res_id,
+            "device_id": "dev_alice_pq",
+            "exchange_session_id": exchange_body["exchange_session_id"],
+            "retrieval_nonce": exchange_body["retrieval_nonce"],
+            "access_mode": "editable",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retrieved_resp.status(), StatusCode::OK);
+    let retrieved: Value = retrieved_resp.json().await.unwrap();
+    let env_out = &retrieved["envelopes"][0];
+    assert_eq!(
+        env_out["wrap_algorithm"],
+        "x25519-mlkem768-hkdf-sha256-aes-256-gcm"
+    );
+    let kem_ct_decoded = BASE64_STANDARD
+        .decode(env_out["kem_ciphertext_b64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(kem_ct_decoded.len(), ML_KEM_768_CIPHERTEXT_LEN);
+    let mut combined_ct = BASE64_STANDARD
+        .decode(env_out["wrapped_key_ciphertext_b64"].as_str().unwrap())
+        .unwrap();
+    combined_ct.extend_from_slice(
+        &BASE64_STANDARD
+            .decode(env_out["integrity_tag_b64"].as_str().unwrap())
+            .unwrap(),
+    );
+    let aad_out = BASE64_STANDARD
+        .decode(env_out["aad_context_b64"].as_str().unwrap())
+        .unwrap();
+    let rebuilt = WrappedKeyEnvelope {
+        envelope_version: KEY_ENVELOPE_VERSION,
+        algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+        scope: EnvelopeScope::File,
+        key_version: 1,
+        ephemeral_public_key: BASE64_STANDARD
+            .decode(env_out["ephemeral_public_key_b64"].as_str().unwrap())
+            .unwrap(),
+        kem_ciphertext: Some(kem_ct_decoded),
+        nonce: BASE64_STANDARD
+            .decode(env_out["nonce_b64"].as_str().unwrap())
+            .unwrap(),
+        wrapped_key_ciphertext: combined_ct,
+    };
+    let unwrapped_alice = unwrap_key_hybrid(&rebuilt, &alice_pq_kp, &aad_out).unwrap();
+    assert_eq!(unwrapped_alice, dek_v1);
+
+    // 6. Share with Bob using hybrid ChaCha20-Poly1305 and rotate v1 -> v2 with hybrid envelopes.
+    let (bob_env_v1, _) = make_hybrid_input(
+        &dek_v1,
+        &bob.user_id,
+        "dev_bob_pq",
+        &bob_pq_kp,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305,
+        1,
+    );
+    let share_resp = srv
+        .client
+        .post(srv.url(&format!("/v1/workspaces/{ws_id}/resources/{res_id}/share")))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "device_id": "dev_alice_pq",
+            "envelopes": [bob_env_v1],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_resp.status(), StatusCode::CREATED);
+
+    let dek_v2 = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+    let (alice_env_v2, _) = make_hybrid_input(
+        &dek_v2,
+        &alice.user_id,
+        "dev_alice_pq",
+        &alice_pq_kp,
+        KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+        2,
+    );
+    let rotate_resp = srv
+        .client
+        .post(srv.url("/v1/keys/rotate"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "resource_id": res_id,
+            "new_blob_id": "blob_pq_v2",
+            "new_key_version": 2,
+            "device_id": "dev_alice_pq",
+            "envelopes": [alice_env_v2],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
+    let rotate_body: Value = rotate_resp.json().await.unwrap();
+    assert_eq!(rotate_body["revoked_previous_envelopes"], 2);
+    assert_eq!(rotate_body["stored_new_envelopes"], 1);
+
+    // 7. Audit zero-leak check: audit records include public_key_mlkem768_sha256, NEVER raw key/ct.
+    let audit_entries = srv.audit_store.list_audit_entries(None).await.unwrap();
+    let audit_dump = serde_json::to_string(&audit_entries).unwrap();
+    assert!(audit_dump.contains("public_key_mlkem768_sha256"));
+    assert!(!audit_dump.contains(&alice_mlkem_b64));
+    assert!(!audit_dump.contains(&alice_kem_ct_b64));
+}
+
+#[tokio::test]
+async fn require_pq_hybrid_kem_policy_enforces_fail_closed_for_devices_and_envelopes() {
+    use veil_core::crypto::{HybridClientKeyPair, wrap_key_hybrid_with_options};
+
+    let srv = KeyDistTestServer::spawn_with_pq_policy(false, true).await;
+    let admin = srv
+        .provision_actor("admin_pq_only@veil.test", "AdminPqOnly!2026", true)
+        .await;
+    let alice = srv
+        .provision_actor("alice_pq_only@veil.test", "AlicePqOnly!2026", false)
+        .await;
+
+    let classical_kp = ClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+    let hybrid_kp = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+
+    // Classical enrollment (omitted algorithm OR explicit "x25519") fails closed with 400 PQ_HYBRID_KEM_REQUIRED.
+    let omitted_alg_enroll = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "device_id": "dev_classic_denied_1",
+            "public_key_b64": BASE64_STANDARD.encode(classical_kp.public_key().as_bytes()),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(omitted_alg_enroll.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        omitted_alg_enroll.json::<Value>().await.unwrap()["error"]["code"],
+        "PQ_HYBRID_KEM_REQUIRED"
+    );
+
+    let explicit_classic_enroll = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "device_id": "dev_classic_denied_2",
+            "algorithm": "x25519",
+            "public_key_b64": BASE64_STANDARD.encode(classical_kp.public_key().as_bytes()),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(explicit_classic_enroll.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        explicit_classic_enroll.json::<Value>().await.unwrap()["error"]["code"],
+        "PQ_HYBRID_KEM_REQUIRED"
+    );
+
+    // Hybrid enrollment succeeds.
+    let hybrid_enroll = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "device_id": "dev_alice_pq_strict",
+            "algorithm": "x25519-mlkem768",
+            "public_key_b64": BASE64_STANDARD.encode(hybrid_kp.public_key().x25519.as_bytes()),
+            "public_key_mlkem768_b64": BASE64_STANDARD.encode(hybrid_kp.public_key().ml_kem_768.as_bytes()),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hybrid_enroll.status(), StatusCode::OK);
+
+    let ws_id = "ws_pq_strict_policy";
+    srv.assign_role(&admin, ws_id, &alice.user_id, "owner")
+        .await;
+
+    // Classical envelope write fails closed with 400 PQ_HYBRID_KEM_REQUIRED.
+    let dek = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+    let (classical_env, _) = build_real_wrapped_envelope_json(
+        &alice.user_id,
+        "dev_alice_pq_strict",
+        classical_kp.public_key(),
+        &dek,
+        1,
+        format!("{ws_id}:res_workspace_manifest:dev_alice_pq_strict:v1").as_bytes(),
+    );
+    let reject_classic_env = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/res_workspace_manifest/envelopes"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_ws_manifest_v1",
+            "key_version": 1,
+            "classification_tags": [],
+            "device_id": "dev_alice_pq_strict",
+            "envelopes": [classical_env],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_classic_env.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reject_classic_env.json::<Value>().await.unwrap()["error"]["code"],
+        "PQ_HYBRID_KEM_REQUIRED"
+    );
+
+    // Hybrid WKEK manifest + symmetric WKEK->DEK team-pool document BOTH succeed under strict PQ policy!
+    let aad = format!("{ws_id}:res_workspace_manifest:dev_alice_pq_strict:v1");
+    let wrapped_wkek = wrap_key_hybrid_with_options(
+        &dek,
+        hybrid_kp.public_key(),
+        WrapOptions {
+            algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+            scope: EnvelopeScope::Workspace,
+            key_version: 1,
+            aad: aad.as_bytes(),
+            lock_policy: Some(MemoryLockPolicy::BestEffort),
+        },
+    )
+    .unwrap();
+    let (ct_body, tag) = wrapped_wkek.wrapped_key_ciphertext.split_at(32);
+    let create_manifest = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/res_workspace_manifest/envelopes"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_ws_manifest_pq_v1",
+            "key_version": 1,
+            "classification_tags": [],
+            "device_id": "dev_alice_pq_strict",
+            "envelopes": [{
+                "recipient_user_id": alice.user_id,
+                "recipient_device_id": "dev_alice_pq_strict",
+                "key_version": 1,
+                "wrap_algorithm": "x25519-mlkem768-hkdf-sha256-aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "ephemeral_public_key_b64": BASE64_STANDARD.encode(&wrapped_wkek.ephemeral_public_key),
+                "kem_ciphertext_b64": BASE64_STANDARD.encode(wrapped_wkek.kem_ciphertext.as_ref().unwrap()),
+                "nonce_b64": BASE64_STANDARD.encode(&wrapped_wkek.nonce),
+                "wrapped_key_ciphertext_b64": BASE64_STANDARD.encode(ct_body),
+                "integrity_tag_b64": BASE64_STANDARD.encode(tag),
+                "aad_context_b64": BASE64_STANDARD.encode(aad.as_bytes()),
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_manifest.status(), StatusCode::CREATED);
+
+    // Symmetric workspace_wrapped_dek (AES-256-GCM, already quantum-safe) succeeds under strict PQ policy!
+    let create_team_doc = srv
+        .client
+        .post(srv.url(&format!(
+            "/v1/workspaces/{ws_id}/resources/res_pq_team_doc/envelopes"
+        )))
+        .bearer_auth(&alice.access_token)
+        .header(STEP_UP_HEADER, &alice.step_up_token)
+        .json(&json!({
+            "current_blob_id": "blob_pq_team_doc_v1",
+            "key_version": 1,
+            "classification_tags": [],
+            "device_id": "dev_alice_pq_strict",
+            "workspace_wrapped_dek": {
+                "key_version": 1,
+                "wk_version": 1,
+                "wrap_algorithm": "aes-256-gcm",
+                "payload_cipher_suite": "aes-256-gcm",
+                "nonce_b64": BASE64_STANDARD.encode([0x11u8; 12]),
+                "wrapped_dek_ciphertext_b64": BASE64_STANDARD.encode([0x22u8; 32]),
+                "integrity_tag_b64": BASE64_STANDARD.encode([0x33u8; 16]),
+                "aad_context_b64": BASE64_STANDARD.encode(b"pq-team-doc-aad"),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_team_doc.status(), StatusCode::CREATED);
 }

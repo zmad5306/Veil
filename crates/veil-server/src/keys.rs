@@ -18,7 +18,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
-use veil_core::crypto::{CipherSuite, KeyWrapAlgorithm};
+use veil_core::crypto::{
+    CipherSuite, KeyWrapAlgorithm, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN,
+    MlKem768PublicKey,
+};
 use veil_core::storage::BlobId;
 use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
 use x25519_dalek::{PublicKey as DalekPublicKey, StaticSecret};
@@ -27,6 +30,12 @@ use crate::error::ServerError;
 
 /// Required byte length for an X25519 public key.
 pub const X25519_PUBLIC_KEY_LEN: usize = 32;
+
+/// Required byte length for an ML-KEM-768 public encapsulation key (NIST FIPS 203).
+pub const MLKEM768_PUBLIC_KEY_LEN: usize = ML_KEM_768_PUBLIC_KEY_LEN;
+
+/// Required byte length for an ML-KEM-768 ciphertext (NIST FIPS 203).
+pub const MLKEM768_CIPHERTEXT_LEN: usize = ML_KEM_768_CIPHERTEXT_LEN;
 
 /// Required byte length for a 96-bit AEAD key-wrap nonce.
 pub const WRAP_NONCE_LEN: usize = 12;
@@ -233,11 +242,14 @@ impl FromStr for HardwareIsolationPosture {
 
 /// Asymmetric public-key algorithm supported for device key registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum DevicePublicKeyAlgorithm {
     /// Curve25519 / X25519 Diffie-Hellman key agreement public key.
     #[default]
+    #[serde(rename = "x25519")]
     X25519,
+    /// Post-Quantum Hybrid X25519 + ML-KEM-768 (NIST FIPS 203) device keypair.
+    #[serde(rename = "x25519-mlkem768")]
+    X25519MlKem768,
 }
 
 impl DevicePublicKeyAlgorithm {
@@ -246,6 +258,7 @@ impl DevicePublicKeyAlgorithm {
     pub const fn as_db_str(self) -> &'static str {
         match self {
             Self::X25519 => "x25519",
+            Self::X25519MlKem768 => "x25519-mlkem768",
         }
     }
 
@@ -253,10 +266,31 @@ impl DevicePublicKeyAlgorithm {
     pub fn from_db_str(raw: &str) -> Result<Self, ServerError> {
         match raw {
             "x25519" => Ok(Self::X25519),
+            "x25519-mlkem768" => Ok(Self::X25519MlKem768),
             other => Err(ServerError::Internal(format!(
                 "unknown device key algorithm in database: `{other}`"
             ))),
         }
+    }
+
+    /// Returns `true` if this device key algorithm provides Post-Quantum Hybrid protection.
+    #[must_use]
+    pub const fn is_hybrid(self) -> bool {
+        matches!(self, Self::X25519MlKem768)
+    }
+}
+
+/// Parses a client-supplied device public-key algorithm identifier string.
+pub fn parse_device_algorithm_input(raw: &str) -> Result<DevicePublicKeyAlgorithm, ServerError> {
+    match raw.trim() {
+        "x25519" => Ok(DevicePublicKeyAlgorithm::X25519),
+        "x25519-mlkem768" => Ok(DevicePublicKeyAlgorithm::X25519MlKem768),
+        other => Err(ServerError::BadRequest {
+            code: "INVALID_DEVICE_ALGORITHM",
+            message: format!(
+                "unsupported device key algorithm `{other}`; expected `x25519` or `x25519-mlkem768`"
+            ),
+        }),
     }
 }
 
@@ -301,7 +335,7 @@ pub struct RegisteredDeviceKey {
     pub status: DeviceKeyStatus,
 }
 
-/// Full persisted record for a registered client X25519 device public key.
+/// Full persisted record for a registered client device public key (`x25519` or `x25519-mlkem768`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevicePublicKeyRecord {
     /// Opaque device identifier (primary key).
@@ -310,7 +344,10 @@ pub struct DevicePublicKeyRecord {
     pub user_id: UserId,
     /// Validated 32-byte X25519 public key.
     pub public_key_x25519: [u8; X25519_PUBLIC_KEY_LEN],
-    /// Asymmetric key algorithm (`x25519`).
+    /// Optional validated 1,184-byte ML-KEM-768 encapsulation key (present iff `x25519-mlkem768`).
+    /// Heap-allocated (`Vec<u8>`) to keep async store futures compact.
+    pub public_key_mlkem768: Option<Vec<u8>>,
+    /// Asymmetric key algorithm (`x25519` or `x25519-mlkem768`).
     pub algorithm: DevicePublicKeyAlgorithm,
     /// Device trust posture used by ABAC policies.
     pub trust_posture: DeviceTrustPosture,
@@ -333,10 +370,26 @@ impl DevicePublicKeyRecord {
         BASE64_STANDARD.encode(self.public_key_x25519)
     }
 
+    /// Encodes the optional 1,184-byte ML-KEM-768 public key as standard Base64.
+    #[must_use]
+    pub fn public_key_mlkem768_b64(&self) -> Option<String> {
+        self.public_key_mlkem768
+            .as_ref()
+            .map(|bytes| BASE64_STANDARD.encode(bytes))
+    }
+
     /// Returns the SHA-256 hex fingerprint of the X25519 public key for audit logging.
     #[must_use]
     pub fn fingerprint_hex(&self) -> String {
         public_key_fingerprint_hex(&self.public_key_x25519)
+    }
+
+    /// Returns the SHA-256 hex fingerprint of the optional ML-KEM-768 public key for audit logging.
+    #[must_use]
+    pub fn public_key_mlkem768_fingerprint_hex(&self) -> Option<String> {
+        self.public_key_mlkem768
+            .as_ref()
+            .map(|bytes| hex::encode(Sha256::digest(bytes)))
     }
 
     /// Converts this full record into a compact [`RegisteredDeviceKey`] summary.
@@ -387,7 +440,7 @@ pub struct WrappedKeyEnvelopeRecord {
     pub resource_id: ResourceId,
     /// Target recipient user identifier.
     pub recipient_user_id: UserId,
-    /// Target recipient device identifier whose X25519 key wraps the DEK.
+    /// Target recipient device identifier whose key wraps the DEK/WKEK.
     pub recipient_device_id: DeviceId,
     /// Monotonic key version (`>= 1`) bound into AAD and unique per `(workspace, resource, device)`.
     pub key_version: u32,
@@ -397,6 +450,9 @@ pub struct WrappedKeyEnvelopeRecord {
     pub payload_cipher_suite: CipherSuite,
     /// 32-byte ephemeral X25519 public key generated by the wrapping client.
     pub ephemeral_public_key: [u8; X25519_PUBLIC_KEY_LEN],
+    /// Optional 1,088-byte FIPS 203 ML-KEM-768 ciphertext (present iff `wrap_algorithm.is_hybrid()`).
+    /// Heap-allocated (`Vec<u8>`) to keep async store futures compact.
+    pub kem_ciphertext: Option<Vec<u8>>,
     /// 96-bit AEAD nonce used when wrapping the document key.
     pub nonce: [u8; WRAP_NONCE_LEN],
     /// Ciphertext bytes of the wrapped symmetric document key (minimum 32 bytes).
@@ -630,10 +686,114 @@ pub fn validate_classification_tags(tags: &[String]) -> Result<(), ServerError> 
     Ok(())
 }
 
+/// Validates an ML-KEM-768 encapsulation (public) key per NIST FIPS 203 §7.2
+/// (exact 1,184 bytes and every 12-bit polynomial coefficient `< q = 3329`).
+pub fn validate_mlkem768_public_key(raw: &[u8]) -> Result<Vec<u8>, ServerError> {
+    let validated =
+        MlKem768PublicKey::try_from_slice(raw).map_err(|err| ServerError::BadRequest {
+            code: "INVALID_PUBLIC_KEY",
+            message: format!("invalid ML-KEM-768 public key: {err}"),
+        })?;
+    Ok(validated.as_bytes().to_vec())
+}
+
+/// Decodes a Base64-encoded ML-KEM-768 public key and validates it per FIPS 203 §7.2.
+pub fn decode_and_validate_mlkem768_b64(encoded: &str) -> Result<Vec<u8>, ServerError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_PUBLIC_KEY",
+            message: "public_key_mlkem768_b64 must not be empty".to_owned(),
+        });
+    }
+    let bytes = BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|_| ServerError::BadRequest {
+            code: "INVALID_PUBLIC_KEY",
+            message: "public_key_mlkem768_b64 is not valid standard Base64".to_owned(),
+        })?;
+    validate_mlkem768_public_key(&bytes)
+}
+
+/// Decodes a Base64-encoded ML-KEM-768 KEM ciphertext and validates its exact 1,088-byte length.
+pub fn decode_and_validate_kem_ciphertext_b64(encoded: &str) -> Result<Vec<u8>, ServerError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: "kem_ciphertext_b64 must not be empty".to_owned(),
+        });
+    }
+    let bytes = BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|_| ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: "kem_ciphertext_b64 is not valid standard Base64".to_owned(),
+        })?;
+    if bytes.len() != MLKEM768_CIPHERTEXT_LEN {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_WRAPPED_ENVELOPE",
+            message: format!(
+                "kem_ciphertext must be exactly {MLKEM768_CIPHERTEXT_LEN} bytes, got {}",
+                bytes.len()
+            ),
+        });
+    }
+    Ok(bytes)
+}
+
+/// Enforces unconditional device-vs-envelope algorithm consistency (no silent downgrade and
+/// no unsupported hybrid wrap targeting a classical-only device):
+/// - Classical `x25519` devices ONLY accept classical `x25519-*` wrap algorithms.
+/// - Hybrid `x25519-mlkem768` devices ONLY accept hybrid `x25519-mlkem768-*` wrap algorithms.
+pub fn validate_envelope_device_algorithm_compatibility(
+    device_algorithm: DevicePublicKeyAlgorithm,
+    wrap_algorithm: KeyWrapAlgorithm,
+) -> Result<(), ServerError> {
+    match (device_algorithm, wrap_algorithm.is_hybrid()) {
+        (DevicePublicKeyAlgorithm::X25519, false)
+        | (DevicePublicKeyAlgorithm::X25519MlKem768, true) => Ok(()),
+        (DevicePublicKeyAlgorithm::X25519, true) => Err(ServerError::BadRequest {
+            code: "WRAP_ALGORITHM_DEVICE_MISMATCH",
+            message: format!(
+                "hybrid wrap_algorithm `{}` cannot target a classical `x25519` device lacking an ML-KEM-768 public key",
+                wrap_algorithm.as_str()
+            ),
+        }),
+        (DevicePublicKeyAlgorithm::X25519MlKem768, false) => Err(ServerError::BadRequest {
+            code: "WRAP_ALGORITHM_DEVICE_MISMATCH",
+            message: format!(
+                "classical wrap_algorithm `{}` cannot downgrade a hybrid `x25519-mlkem768` device",
+                wrap_algorithm.as_str()
+            ),
+        }),
+    }
+}
+
 /// Validates structural and lifecycle invariants of a [`DevicePublicKeyRecord`]
 /// before persistence (matching the PostgreSQL `CHECK` constraints).
 pub fn validate_device_record(record: &DevicePublicKeyRecord) -> Result<(), ServerError> {
     validate_x25519_public_key(&record.public_key_x25519)?;
+    match (record.algorithm, record.public_key_mlkem768.as_deref()) {
+        (DevicePublicKeyAlgorithm::X25519, None) => {}
+        (DevicePublicKeyAlgorithm::X25519, Some(_)) => {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_DEVICE_RECORD",
+                message: "classical `x25519` device record must not include public_key_mlkem768"
+                    .to_owned(),
+            });
+        }
+        (DevicePublicKeyAlgorithm::X25519MlKem768, Some(mlkem_bytes)) => {
+            let _ = validate_mlkem768_public_key(mlkem_bytes)?;
+        }
+        (DevicePublicKeyAlgorithm::X25519MlKem768, None) => {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_DEVICE_RECORD",
+                message: "hybrid `x25519-mlkem768` device record requires a 1184-byte public_key_mlkem768"
+                    .to_owned(),
+            });
+        }
+    }
     match (record.status, record.revoked_at) {
         (DeviceKeyStatus::Active, None) | (DeviceKeyStatus::Revoked, Some(_)) => Ok(()),
         (DeviceKeyStatus::Active, Some(_)) => Err(ServerError::BadRequest {
@@ -658,6 +818,41 @@ pub fn validate_wrapped_envelope(envelope: &WrappedKeyEnvelopeRecord) -> Result<
         });
     }
     validate_x25519_public_key(&envelope.ephemeral_public_key)?;
+    match (
+        envelope.wrap_algorithm.is_hybrid(),
+        envelope.kem_ciphertext.as_deref(),
+    ) {
+        (false, None) => {}
+        (false, Some(_)) => {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WRAPPED_ENVELOPE",
+                message: format!(
+                    "classical wrap_algorithm `{}` must not include kem_ciphertext",
+                    envelope.wrap_algorithm.as_str()
+                ),
+            });
+        }
+        (true, Some(ct)) => {
+            if ct.len() != MLKEM768_CIPHERTEXT_LEN {
+                return Err(ServerError::BadRequest {
+                    code: "INVALID_WRAPPED_ENVELOPE",
+                    message: format!(
+                        "hybrid kem_ciphertext must be exactly {MLKEM768_CIPHERTEXT_LEN} bytes, got {}",
+                        ct.len()
+                    ),
+                });
+            }
+        }
+        (true, None) => {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_WRAPPED_ENVELOPE",
+                message: format!(
+                    "hybrid wrap_algorithm `{}` requires a {MLKEM768_CIPHERTEXT_LEN}-byte kem_ciphertext",
+                    envelope.wrap_algorithm.as_str()
+                ),
+            });
+        }
+    }
     if envelope.wrapped_key_ciphertext.len() < MIN_WRAPPED_KEY_CIPHERTEXT_LEN {
         return Err(ServerError::BadRequest {
             code: "INVALID_WRAPPED_ENVELOPE",
@@ -692,6 +887,12 @@ pub fn parse_wrap_algorithm(raw: &str) -> Result<KeyWrapAlgorithm, ServerError> 
         "x25519-hkdf-sha256-chacha20-poly1305" => {
             Ok(KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305)
         }
+        "x25519-mlkem768-hkdf-sha256-aes-256-gcm" => {
+            Ok(KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm)
+        }
+        "x25519-mlkem768-hkdf-sha256-chacha20-poly1305" => {
+            Ok(KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305)
+        }
         other => Err(ServerError::Internal(format!(
             "unknown wrap_algorithm in database: `{other}`"
         ))),
@@ -705,10 +906,16 @@ pub fn parse_wrap_algorithm_input(raw: &str) -> Result<KeyWrapAlgorithm, ServerE
         "x25519-hkdf-sha256-chacha20-poly1305" => {
             Ok(KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305)
         }
+        "x25519-mlkem768-hkdf-sha256-aes-256-gcm" => {
+            Ok(KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm)
+        }
+        "x25519-mlkem768-hkdf-sha256-chacha20-poly1305" => {
+            Ok(KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305)
+        }
         other => Err(ServerError::BadRequest {
             code: "INVALID_WRAP_ALGORITHM",
             message: format!(
-                "unsupported wrap_algorithm `{other}`; expected `x25519-hkdf-sha256-aes-256-gcm` or `x25519-hkdf-sha256-chacha20-poly1305`"
+                "unsupported wrap_algorithm `{other}`; expected `x25519-hkdf-sha256-aes-256-gcm`, `x25519-hkdf-sha256-chacha20-poly1305`, `x25519-mlkem768-hkdf-sha256-aes-256-gcm`, or `x25519-mlkem768-hkdf-sha256-chacha20-poly1305`"
             ),
         }),
     }
@@ -946,5 +1153,88 @@ mod tests {
             CipherSuite::ChaCha20Poly1305
         );
         assert!(parse_symmetric_wrap_algorithm_input("x25519-hkdf-sha256-aes-256-gcm").is_err());
+    }
+
+    #[test]
+    fn hybrid_mlkem768_serde_validation_and_device_compatibility() {
+        use veil_core::crypto::{HybridClientKeyPair, MemoryLockPolicy};
+
+        // Explicit serde renames preserve exact hyphenated wire names.
+        assert_eq!(
+            serde_json::to_string(&DevicePublicKeyAlgorithm::X25519).unwrap(),
+            "\"x25519\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DevicePublicKeyAlgorithm::X25519MlKem768).unwrap(),
+            "\"x25519-mlkem768\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DevicePublicKeyAlgorithm>("\"x25519-mlkem768\"").unwrap(),
+            DevicePublicKeyAlgorithm::X25519MlKem768
+        );
+
+        let kp = HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let mlkem_pk_bytes = kp.public_key().ml_kem_768.as_bytes();
+        assert_eq!(
+            validate_mlkem768_public_key(mlkem_pk_bytes).unwrap(),
+            mlkem_pk_bytes
+        );
+
+        let mlkem_b64 = BASE64_STANDARD.encode(mlkem_pk_bytes);
+        assert_eq!(
+            decode_and_validate_mlkem768_b64(&mlkem_b64).unwrap(),
+            mlkem_pk_bytes
+        );
+
+        // Wrong length and out-of-range mod-q=3329 coefficients fail closed.
+        assert!(validate_mlkem768_public_key(&mlkem_pk_bytes[..1183]).is_err());
+        assert!(validate_mlkem768_public_key(&[0xFFu8; MLKEM768_PUBLIC_KEY_LEN]).is_err());
+
+        // Exact 1,088-byte kem_ciphertext check.
+        let valid_ct_b64 = BASE64_STANDARD.encode([0x5Au8; MLKEM768_CIPHERTEXT_LEN]);
+        assert_eq!(
+            decode_and_validate_kem_ciphertext_b64(&valid_ct_b64)
+                .unwrap()
+                .len(),
+            MLKEM768_CIPHERTEXT_LEN
+        );
+        let short_ct_b64 = BASE64_STANDARD.encode([0x5Au8; MLKEM768_CIPHERTEXT_LEN - 1]);
+        assert!(decode_and_validate_kem_ciphertext_b64(&short_ct_b64).is_err());
+
+        // Device vs wrap algorithm compatibility enforces no silent downgrade in both directions.
+        assert!(
+            validate_envelope_device_algorithm_compatibility(
+                DevicePublicKeyAlgorithm::X25519,
+                KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_envelope_device_algorithm_compatibility(
+                DevicePublicKeyAlgorithm::X25519MlKem768,
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_envelope_device_algorithm_compatibility(
+                DevicePublicKeyAlgorithm::X25519,
+                KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm
+            ),
+            Err(ServerError::BadRequest {
+                code: "WRAP_ALGORITHM_DEVICE_MISMATCH",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_envelope_device_algorithm_compatibility(
+                DevicePublicKeyAlgorithm::X25519MlKem768,
+                KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm
+            ),
+            Err(ServerError::BadRequest {
+                code: "WRAP_ALGORITHM_DEVICE_MISMATCH",
+                ..
+            })
+        ));
     }
 }

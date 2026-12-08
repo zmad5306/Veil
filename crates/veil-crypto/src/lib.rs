@@ -21,12 +21,16 @@ pub use aead::{
     rotate_stream,
 };
 pub use envelope::{
-    ClientKeyPair, EnvelopeScope, FileKeyEnvelope, KEY_ENVELOPE_VERSION, KdfParams,
-    KeyWrapAlgorithm, MAX_HKDF_OUTPUT_LEN, MAX_WORKSPACE_KEY_CHAIN_LINKS, MIN_KDF_SALT_LEN,
-    WorkspaceFileKeyEnvelope, WorkspaceKeyEnvelope, WorkspaceWrappedDek, WrapOptions,
-    WrappedKeyEnvelope, WrappedWorkspaceKeyLink, X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN,
-    X25519PublicKey, X25519SecretKey, derive_master_key, derive_subkey, generate_symmetric_key,
-    resolve_workspace_key_version, unwrap_key, unwrap_key_with_policy, wrap_key,
+    ClientKeyPair, EnvelopeScope, FileKeyEnvelope, HybridClientKeyPair, HybridPublicKey,
+    KEY_ENVELOPE_VERSION, KdfParams, KeyWrapAlgorithm, MAX_HKDF_OUTPUT_LEN,
+    MAX_WORKSPACE_KEY_CHAIN_LINKS, MIN_KDF_SALT_LEN, ML_KEM_768_CIPHERTEXT_LEN,
+    ML_KEM_768_PUBLIC_KEY_LEN, ML_KEM_768_SEED_LEN, ML_KEM_768_SHARED_SECRET_LEN,
+    MlKem768Ciphertext, MlKem768PublicKey, MlKem768SecretSeed, WorkspaceFileKeyEnvelope,
+    WorkspaceKeyEnvelope, WorkspaceWrappedDek, WrapOptions, WrappedKeyEnvelope,
+    WrappedWorkspaceKeyLink, X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN, X25519PublicKey,
+    X25519SecretKey, derive_master_key, derive_subkey, generate_symmetric_key,
+    resolve_workspace_key_version, unwrap_key, unwrap_key_hybrid, unwrap_key_hybrid_with_policy,
+    unwrap_key_with_policy, wrap_key, wrap_key_hybrid, wrap_key_hybrid_with_options,
     wrap_key_with_options,
 };
 pub use error::CryptoError;
