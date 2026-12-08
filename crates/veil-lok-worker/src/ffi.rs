@@ -80,7 +80,7 @@ pub(crate) const LOK_CALLBACK_CELL_ADDRESS: c_int = 34;
 ///
 /// Intentionally NOT in `uno_guard::ALLOWED_UNO_COMMANDS`, so client commands
 /// can never emit a competing `.uno:ModifiedStatus` completion callback.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 const VCL_QUEUE_BARRIER_UNO_COMMAND: &str = ".uno:ModifiedStatus";
 
 /// Maximum buffered LOK callbacks retained before dropping oldest entries.
@@ -118,18 +118,21 @@ type LokHook2Fn = unsafe extern "C" fn(
     user_profile_url: *const c_char,
 ) -> *mut LibreOfficeKit;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 type LokPreinit2Fn = unsafe extern "C" fn(
     install_path: *const c_char,
     user_profile_url: *const c_char,
     kit: *mut *mut LibreOfficeKit,
 ) -> c_int;
 
-#[cfg(target_os = "macos")]
-type MacOsProcessEventsToIdleFn = unsafe extern "C" fn();
+#[cfg(any(target_os = "macos", windows))]
+type ProcessEventsToIdleFn = unsafe extern "C" fn();
 
 #[cfg(target_os = "macos")]
-type MacOsRescheduleFn = unsafe extern "C" fn(bool);
+type RescheduleFn = unsafe extern "C" fn(bool);
+
+#[cfg(windows)]
+type RescheduleFn = unsafe extern "C" fn(bool) -> bool;
 
 #[repr(C)]
 struct LibreOfficeKit {
@@ -841,12 +844,12 @@ fn parse_proc_status_threads(status: &str) -> Option<u32> {
 struct LoadedLokLibrary {
     program_dir: PathBuf,
     hook_2: LokHook2Fn,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     preinit_2: Option<LokPreinit2Fn>,
-    #[cfg(target_os = "macos")]
-    process_events_to_idle: Option<MacOsProcessEventsToIdleFn>,
-    #[cfg(target_os = "macos")]
-    reschedule: Option<MacOsRescheduleFn>,
+    #[cfg(any(target_os = "macos", windows))]
+    process_events_to_idle: Option<ProcessEventsToIdleFn>,
+    #[cfg(any(target_os = "macos", windows))]
+    reschedule: Option<RescheduleFn>,
     /// Process-lifetime OS dynamic library handle (`dlopen` / `LoadLibraryExW`).
     /// Intentionally never unloaded (`LibreOfficeKitInit.h` requirement).
     _handle: usize,
@@ -962,7 +965,7 @@ fn lookup_macos_preinit2(handle: *mut c_void) -> Option<LokPreinit2Fn> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn lookup_macos_process_events_to_idle(handle: *mut c_void) -> Option<MacOsProcessEventsToIdleFn> {
+fn lookup_macos_process_events_to_idle(handle: *mut c_void) -> Option<ProcessEventsToIdleFn> {
     let sym_name = c"_ZN9Scheduler19ProcessEventsToIdleEv";
     // SAFETY: `handle` is a live `dlopen` handle and `sym_name` is a valid
     // static NUL-terminated symbol name for `Scheduler::ProcessEventsToIdle()`.
@@ -971,15 +974,15 @@ fn lookup_macos_process_events_to_idle(handle: *mut c_void) -> Option<MacOsProce
         return None;
     }
     // SAFETY: `Scheduler::ProcessEventsToIdle()` is a static `void()` function
-    // with zero parameters and no return value, matching `MacOsProcessEventsToIdleFn`.
-    let func: MacOsProcessEventsToIdleFn =
-        unsafe { core::mem::transmute::<*mut c_void, MacOsProcessEventsToIdleFn>(sym) };
+    // with zero parameters and no return value, matching `ProcessEventsToIdleFn`.
+    let func: ProcessEventsToIdleFn =
+        unsafe { core::mem::transmute::<*mut c_void, ProcessEventsToIdleFn>(sym) };
     Some(func)
 }
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn lookup_macos_reschedule(handle: *mut c_void) -> Option<MacOsRescheduleFn> {
+fn lookup_macos_reschedule(handle: *mut c_void) -> Option<RescheduleFn> {
     let sym_name = c"_ZN11Application10RescheduleEb";
     // SAFETY: `handle` is a live `dlopen` handle and `sym_name` is a valid
     // static NUL-terminated symbol name for `Application::Reschedule(bool)`.
@@ -988,9 +991,8 @@ fn lookup_macos_reschedule(handle: *mut c_void) -> Option<MacOsRescheduleFn> {
         return None;
     }
     // SAFETY: `Application::Reschedule(bool)` is a static `void(bool)` function
-    // matching `MacOsRescheduleFn`.
-    let func: MacOsRescheduleFn =
-        unsafe { core::mem::transmute::<*mut c_void, MacOsRescheduleFn>(sym) };
+    // matching `RescheduleFn`.
+    let func: RescheduleFn = unsafe { core::mem::transmute::<*mut c_void, RescheduleFn>(sym) };
     Some(func)
 }
 
@@ -1101,12 +1103,91 @@ fn load_lok_library_once(program_dir: &Path) -> LokResult<LoadedLokLibrary> {
             lib_path.display()
         )));
     };
+    let preinit_2 = lookup_windows_preinit2(module);
+    let process_events_to_idle = lookup_windows_process_events_to_idle(module);
+    let reschedule = lookup_windows_reschedule(module);
 
     Ok(LoadedLokLibrary {
         program_dir: program_dir.to_path_buf(),
         hook_2,
+        preinit_2,
+        process_events_to_idle,
+        reschedule,
         _handle: module as usize,
     })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn lookup_windows_preinit2(module: *mut c_void) -> Option<LokPreinit2Fn> {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    let sym_name = b"lok_preinit_2\0";
+    // SAFETY: `module` is a live `HMODULE` from `LoadLibraryExW` and `sym_name`
+    // is a NUL-terminated ASCII export name.
+    let proc = unsafe { GetProcAddress(module, sym_name.as_ptr()) }?;
+    // SAFETY: `GetProcAddress` returned the `lok_preinit_2` entry point whose C
+    // ABI signature matches `LokPreinit2Fn`.
+    let func: LokPreinit2Fn = unsafe {
+        core::mem::transmute::<unsafe extern "system" fn() -> isize, LokPreinit2Fn>(proc)
+    };
+    Some(func)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn lookup_windows_process_events_to_idle(module: *mut c_void) -> Option<ProcessEventsToIdleFn> {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    let sym_name = b"?ProcessEventsToIdle@Scheduler@@SAXXZ\0";
+    // SAFETY: `module` is a live `HMODULE` from `LoadLibraryExW` and `sym_name`
+    // is the MSVC export name for `Scheduler::ProcessEventsToIdle()`.
+    let proc = unsafe { GetProcAddress(module, sym_name.as_ptr()) }?;
+    // SAFETY: `Scheduler::ProcessEventsToIdle()` is a static `void()` function
+    // matching `ProcessEventsToIdleFn`.
+    let func: ProcessEventsToIdleFn = unsafe {
+        core::mem::transmute::<unsafe extern "system" fn() -> isize, ProcessEventsToIdleFn>(proc)
+    };
+    Some(func)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn lookup_windows_reschedule(module: *mut c_void) -> Option<RescheduleFn> {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    let sym_name = b"?Reschedule@Application@@SA_N_N@Z\0";
+    // SAFETY: `module` is a live `HMODULE` from `LoadLibraryExW` and `sym_name`
+    // is the MSVC export name for `Application::Reschedule(bool)`.
+    let proc = unsafe { GetProcAddress(module, sym_name.as_ptr()) }?;
+    // SAFETY: `Application::Reschedule(bool)` is a static `bool(bool)` function
+    // matching `RescheduleFn`.
+    let func: RescheduleFn =
+        unsafe { core::mem::transmute::<unsafe extern "system" fn() -> isize, RescheduleFn>(proc) };
+    Some(func)
+}
+
+/// Synchronously pumps `LibreOffice`'s VCL `Scheduler` / `PostUserEvent` queue
+/// and Win32 window messages on the Windows main thread when `lok_preinit_2`
+/// initialized VCL inline.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn pump_windows_vcl_events() {
+    let Some(lib) = LOADED_LOK_LIBRARY.get() else {
+        return;
+    };
+    if let Some(reschedule) = lib.reschedule {
+        // SAFETY: `reschedule` is `Application::Reschedule(bool)` loaded from
+        // the active process-lifetime `mergedlo.dll`, invoked on the main
+        // thread after `lok_preinit_2` initialized VCL.
+        let _ = unsafe { reschedule(true) };
+    }
+    if let Some(process_idle) = lib.process_events_to_idle {
+        // SAFETY: `process_idle` is `Scheduler::ProcessEventsToIdle()` loaded
+        // from the active process-lifetime `mergedlo.dll`, invoked on the main
+        // thread after `lok_preinit_2` initialized VCL.
+        unsafe { process_idle() };
+    }
 }
 
 #[cfg(windows)]
@@ -1315,7 +1396,7 @@ impl CallbackQueue {
         self.uno_result_cv.notify_all();
     }
 
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
     fn barrier_ack_seq(&self) -> u64 {
         match self.state.lock() {
             Ok(guard) => guard.barrier_ack_seq,
@@ -1330,7 +1411,7 @@ impl CallbackQueue {
         }
     }
 
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
     fn is_barrier_unsupported(&self) -> bool {
         match self.state.lock() {
             Ok(guard) => guard.barrier_unsupported,
@@ -1338,7 +1419,7 @@ impl CallbackQueue {
         }
     }
 
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
     fn mark_barrier_unsupported(&self) {
         match self.state.lock() {
             Ok(mut guard) => guard.barrier_unsupported = true,
@@ -1346,7 +1427,7 @@ impl CallbackQueue {
         }
     }
 
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
     fn wait_for_barrier_ack(&self, prev_seq: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut guard = match self.state.lock() {
@@ -1379,7 +1460,7 @@ impl CallbackQueue {
     /// Waits briefly for asynchronous `LibreOffice` VCL callbacks to arrive and
     /// settle when the active `LibreOffice` build does not emit
     /// `LOK_CALLBACK_UNO_COMMAND_RESULT` for `.uno:ModifiedStatus`.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
     fn wait_for_events_to_settle(
         &self,
         since_event_seq: u64,
@@ -1511,7 +1592,7 @@ fn init_lok_handle(
     c_prog: &CString,
     c_profile: &CString,
 ) -> LokResult<*mut LibreOfficeKit> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if let Some(preinit2) = lib.preinit_2 {
         let mut raw: *mut LibreOfficeKit = ptr::null_mut();
         // SAFETY: `c_prog` and `c_profile` are valid NUL-terminated C strings,
@@ -1520,7 +1601,7 @@ fn init_lok_handle(
         let rc = unsafe { preinit2(c_prog.as_ptr(), c_profile.as_ptr(), &raw mut raw) };
         if rc != 0 || raw.is_null() {
             return Err(LokError::InitializationFailed(format!(
-                "lok_preinit_2 failed on macOS (rc={rc}, kit_null={})",
+                "lok_preinit_2 failed (rc={rc}, kit_null={})",
                 raw.is_null()
             )));
         }
@@ -1666,6 +1747,8 @@ impl LokInstance {
         doc.register_callback_queue(queue)?;
         #[cfg(target_os = "macos")]
         pump_macos_vcl_events();
+        #[cfg(windows)]
+        pump_windows_vcl_events();
         Ok(doc)
     }
 }
@@ -2033,7 +2116,7 @@ impl LokDocument {
     }
 
     #[cfg_attr(
-        target_os = "macos",
+        any(target_os = "macos", windows),
         allow(clippy::unused_self, clippy::unnecessary_wraps)
     )]
     pub(crate) fn flush_pending_input_events(
@@ -2048,7 +2131,14 @@ impl LokDocument {
             Ok(true)
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let _ = (since_event_seq, timeout);
+            pump_windows_vcl_events();
+            Ok(true)
+        }
+
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             if self.callback_queue.is_barrier_unsupported() {
                 self.callback_queue.wait_for_events_to_settle(
@@ -2745,6 +2835,440 @@ pub(crate) mod macos_pdf_render {
             unsafe { CGContextStrokeRect(ctx, cg_rect) };
             // SAFETY: `ctx` is a live `CGContextRef`.
             unsafe { CGContextRestoreGState(ctx) };
+        }
+    }
+}
+
+/// In-memory `pdfiumlo.dll` PDF tile rasterizer for Windows `LibreOffice` 25.8+
+/// builds affected by upstream `LibreOffice` Bug 174143 (`ScModelObj::paintTile`
+/// returns an opaque black tile because `WinSalVirtualDevice::SetSizeUsingBuffer`
+/// no longer falls back to `SetSize`).
+///
+/// Security invariants:
+/// - Dynamically loads `pdfiumlo.dll` strictly from the already-validated
+///   `LibreOffice` `program` directory using `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+///   LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
+/// - Consumes PDF bytes strictly from an in-memory `Pin<Box<Zeroizing<Vec<u8>>>>`
+///   buffer (ephemeral PDF is zero-overwritten and unlinked BEFORE parsing).
+/// - Strict drop ordering closes `FPDF_DOCUMENT` before `Zeroizing<Vec<u8>>`
+///   zeroizes and frees the underlying PDF bytes.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) mod windows_pdf_render {
+    use core::ffi::{c_char, c_int, c_void};
+    use core::pin::Pin;
+    use core::ptr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        LoadLibraryExW,
+    };
+    use zeroize::Zeroizing;
+
+    use crate::discovery::validate_safe_absolute_dir_path;
+    use crate::error::{LokError, LokResult};
+
+    const TWIPS_PER_POINT: f64 = 20.0;
+    const FPDF_BITMAP_BGRA: c_int = 4;
+    const FPDF_ANNOT: c_int = 0x01;
+    const FPDF_REVERSE_BYTE_ORDER: c_int = 0x10;
+
+    type FpdfInitLibraryFn = unsafe extern "C" fn();
+    type FpdfLoadMemDocumentFn = unsafe extern "C" fn(
+        data_buf: *const c_void,
+        size: c_int,
+        password: *const c_char,
+    ) -> *mut c_void;
+    type FpdfCloseDocumentFn = unsafe extern "C" fn(document: *mut c_void);
+    type FpdfGetPageCountFn = unsafe extern "C" fn(document: *mut c_void) -> c_int;
+    type FpdfLoadPageFn =
+        unsafe extern "C" fn(document: *mut c_void, page_index: c_int) -> *mut c_void;
+    type FpdfClosePageFn = unsafe extern "C" fn(page: *mut c_void);
+    type FpdfGetPageWidthFn = unsafe extern "C" fn(page: *mut c_void) -> f64;
+    type FpdfGetPageHeightFn = unsafe extern "C" fn(page: *mut c_void) -> f64;
+    type FpdfBitmapCreateExFn = unsafe extern "C" fn(
+        width: c_int,
+        height: c_int,
+        format: c_int,
+        first_scan: *mut c_void,
+        stride: c_int,
+    ) -> *mut c_void;
+    type FpdfBitmapDestroyFn = unsafe extern "C" fn(bitmap: *mut c_void);
+    type FpdfRenderPageBitmapFn = unsafe extern "C" fn(
+        bitmap: *mut c_void,
+        page: *mut c_void,
+        start_x: c_int,
+        start_y: c_int,
+        size_x: c_int,
+        size_y: c_int,
+        rotate: c_int,
+        flags: c_int,
+    );
+
+    struct LoadedPdfium {
+        load_mem_document: FpdfLoadMemDocumentFn,
+        close_document: FpdfCloseDocumentFn,
+        get_page_count: FpdfGetPageCountFn,
+        load_page: FpdfLoadPageFn,
+        close_page: FpdfClosePageFn,
+        get_page_width: FpdfGetPageWidthFn,
+        get_page_height: FpdfGetPageHeightFn,
+        bitmap_create_ex: FpdfBitmapCreateExFn,
+        bitmap_destroy: FpdfBitmapDestroyFn,
+        render_page_bitmap: FpdfRenderPageBitmapFn,
+        _handle: usize,
+    }
+
+    static LOADED_PDFIUM: OnceLock<LoadedPdfium> = OnceLock::new();
+
+    fn lookup_pdfium_proc(
+        module: *mut c_void,
+        sym: &'static [u8],
+    ) -> LokResult<unsafe extern "system" fn() -> isize> {
+        // SAFETY: `module` is a live `HMODULE` from `LoadLibraryExW` and `sym`
+        // is a NUL-terminated ASCII export name.
+        unsafe { GetProcAddress(module, sym.as_ptr()) }.ok_or_else(|| {
+            LokError::LibraryLoad(format!(
+                "pdfiumlo.dll missing required symbol {}",
+                core::str::from_utf8(&sym[..sym.len().saturating_sub(1)]).unwrap_or("unknown")
+            ))
+        })
+    }
+
+    fn load_pdfium(program_dir: &Path) -> LokResult<&'static LoadedPdfium> {
+        if let Some(lib) = LOADED_PDFIUM.get() {
+            return Ok(lib);
+        }
+        let dll_path = program_dir.join("pdfiumlo.dll");
+        validate_safe_absolute_dir_path(&dll_path)?;
+        let mut wide: Vec<u16> = dll_path.as_os_str().encode_wide().collect();
+        wide.push(0);
+
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 absolute local DLL path.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), flags) };
+        if module.is_null() {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+            let code = unsafe { GetLastError() };
+            return Err(LokError::LibraryLoad(format!(
+                "LoadLibraryExW({}) failed with Win32 error {code}",
+                dll_path.display()
+            )));
+        }
+
+        let init_proc = lookup_pdfium_proc(module, b"FPDF_InitLibrary\0")?;
+        // SAFETY: `FPDF_InitLibrary` matches `FpdfInitLibraryFn`.
+        let init_library: FpdfInitLibraryFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfInitLibraryFn>(
+                init_proc,
+            )
+        };
+
+        let load_mem_proc = lookup_pdfium_proc(module, b"FPDF_LoadMemDocument\0")?;
+        // SAFETY: `FPDF_LoadMemDocument` matches `FpdfLoadMemDocumentFn`.
+        let load_mem_document: FpdfLoadMemDocumentFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfLoadMemDocumentFn>(
+                load_mem_proc,
+            )
+        };
+
+        let close_doc_proc = lookup_pdfium_proc(module, b"FPDF_CloseDocument\0")?;
+        // SAFETY: `FPDF_CloseDocument` matches `FpdfCloseDocumentFn`.
+        let close_document: FpdfCloseDocumentFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfCloseDocumentFn>(
+                close_doc_proc,
+            )
+        };
+
+        let page_count_proc = lookup_pdfium_proc(module, b"FPDF_GetPageCount\0")?;
+        // SAFETY: `FPDF_GetPageCount` matches `FpdfGetPageCountFn`.
+        let get_page_count: FpdfGetPageCountFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfGetPageCountFn>(
+                page_count_proc,
+            )
+        };
+
+        let load_page_proc = lookup_pdfium_proc(module, b"FPDF_LoadPage\0")?;
+        // SAFETY: `FPDF_LoadPage` matches `FpdfLoadPageFn`.
+        let load_page: FpdfLoadPageFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfLoadPageFn>(
+                load_page_proc,
+            )
+        };
+
+        let close_page_proc = lookup_pdfium_proc(module, b"FPDF_ClosePage\0")?;
+        // SAFETY: `FPDF_ClosePage` matches `FpdfClosePageFn`.
+        let close_page: FpdfClosePageFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfClosePageFn>(
+                close_page_proc,
+            )
+        };
+
+        let page_width_proc = lookup_pdfium_proc(module, b"FPDF_GetPageWidth\0")?;
+        // SAFETY: `FPDF_GetPageWidth` matches `FpdfGetPageWidthFn`.
+        let get_page_width: FpdfGetPageWidthFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfGetPageWidthFn>(
+                page_width_proc,
+            )
+        };
+
+        let page_height_proc = lookup_pdfium_proc(module, b"FPDF_GetPageHeight\0")?;
+        // SAFETY: `FPDF_GetPageHeight` matches `FpdfGetPageHeightFn`.
+        let get_page_height: FpdfGetPageHeightFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfGetPageHeightFn>(
+                page_height_proc,
+            )
+        };
+
+        let bmp_create_proc = lookup_pdfium_proc(module, b"FPDFBitmap_CreateEx\0")?;
+        // SAFETY: `FPDFBitmap_CreateEx` matches `FpdfBitmapCreateExFn`.
+        let bitmap_create_ex: FpdfBitmapCreateExFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfBitmapCreateExFn>(
+                bmp_create_proc,
+            )
+        };
+
+        let bmp_destroy_proc = lookup_pdfium_proc(module, b"FPDFBitmap_Destroy\0")?;
+        // SAFETY: `FPDFBitmap_Destroy` matches `FpdfBitmapDestroyFn`.
+        let bitmap_destroy: FpdfBitmapDestroyFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfBitmapDestroyFn>(
+                bmp_destroy_proc,
+            )
+        };
+
+        let render_proc = lookup_pdfium_proc(module, b"FPDF_RenderPageBitmap\0")?;
+        // SAFETY: `FPDF_RenderPageBitmap` matches `FpdfRenderPageBitmapFn`.
+        let render_page_bitmap: FpdfRenderPageBitmapFn = unsafe {
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, FpdfRenderPageBitmapFn>(
+                render_proc,
+            )
+        };
+
+        // SAFETY: `FPDF_InitLibrary` initializes process-global PDFium state once.
+        unsafe { init_library() };
+
+        let _ = LOADED_PDFIUM.set(LoadedPdfium {
+            load_mem_document,
+            close_document,
+            get_page_count,
+            load_page,
+            close_page,
+            get_page_width,
+            get_page_height,
+            bitmap_create_ex,
+            bitmap_destroy,
+            render_page_bitmap,
+            _handle: module as usize,
+        });
+        LOADED_PDFIUM.get().ok_or_else(|| {
+            LokError::LibraryLoad("failed to cache loaded pdfiumlo.dll handle".to_owned())
+        })
+    }
+
+    struct PageGuard {
+        lib: &'static LoadedPdfium,
+        page: *mut c_void,
+    }
+
+    impl Drop for PageGuard {
+        fn drop(&mut self) {
+            if !self.page.is_null() {
+                // SAFETY: `self.page` is a live `FPDF_PAGE` owned by this guard.
+                unsafe { (self.lib.close_page)(self.page) };
+                self.page = ptr::null_mut();
+            }
+        }
+    }
+
+    struct BitmapGuard {
+        lib: &'static LoadedPdfium,
+        bitmap: *mut c_void,
+    }
+
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.bitmap.is_null() {
+                // SAFETY: `self.bitmap` is a live `FPDF_BITMAP` owned by this guard.
+                unsafe { (self.lib.bitmap_destroy)(self.bitmap) };
+                self.bitmap = ptr::null_mut();
+            }
+        }
+    }
+
+    /// Cached in-memory `PDFium` document backed by a pinned `Zeroizing<Vec<u8>>`.
+    ///
+    /// Declaration order guarantees `document` is closed in `Drop` strictly
+    /// BEFORE `_pdf_bytes` is zeroized and freed.
+    pub(crate) struct WindowsPdfSurface {
+        lib: &'static LoadedPdfium,
+        document: *mut c_void,
+        page_count: usize,
+        _pdf_bytes: Pin<Box<Zeroizing<Vec<u8>>>>,
+    }
+
+    // SAFETY: `WindowsPdfSurface` is owned exclusively inside `RealLokEngine`'s
+    // single `Mutex<OrderedRealLokState>` and never accessed concurrently.
+    unsafe impl Send for WindowsPdfSurface {}
+
+    impl Drop for WindowsPdfSurface {
+        fn drop(&mut self) {
+            if !self.document.is_null() {
+                // SAFETY: `self.document` is a live `FPDF_DOCUMENT` whose backing
+                // `_pdf_bytes` buffer stays pinned and alive until after this call.
+                unsafe { (self.lib.close_document)(self.document) };
+                self.document = ptr::null_mut();
+            }
+        }
+    }
+
+    impl WindowsPdfSurface {
+        pub(crate) fn from_pdf_bytes(
+            program_dir: &Path,
+            pdf_bytes: Zeroizing<Vec<u8>>,
+        ) -> LokResult<Self> {
+            let lib = load_pdfium(program_dir)?;
+            let len_i32 = c_int::try_from(pdf_bytes.len()).map_err(|_| {
+                LokError::EngineFailure("exported PDF exceeds PDFium c_int buffer limit".to_owned())
+            })?;
+            let pinned = Box::pin(pdf_bytes);
+            let data_ptr = pinned.as_slice().as_ptr().cast::<c_void>();
+
+            // SAFETY: `data_ptr` remains pinned at a stable address for the entire
+            // lifetime of `document`, and `Drop` closes `document` before `_pdf_bytes`.
+            let document = unsafe { (lib.load_mem_document)(data_ptr, len_i32, ptr::null()) };
+            if document.is_null() {
+                return Err(LokError::EngineFailure(
+                    "FPDF_LoadMemDocument returned NULL for exported Calc PDF".to_owned(),
+                ));
+            }
+            // SAFETY: `document` is a verified non-null `FPDF_DOCUMENT`.
+            let raw_count = unsafe { (lib.get_page_count)(document) };
+            let page_count = usize::try_from(raw_count.max(0)).unwrap_or(0);
+
+            Ok(Self {
+                lib,
+                document,
+                page_count,
+                _pdf_bytes: pinned,
+            })
+        }
+
+        pub(crate) const fn page_count(&self) -> usize {
+            self.page_count
+        }
+
+        #[allow(
+            clippy::too_many_arguments,
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            clippy::similar_names
+        )]
+        pub(crate) fn render_page_tile_rgba(
+            &self,
+            buffer: &mut [u8],
+            page_index: usize,
+            canvas_width: u32,
+            canvas_height: u32,
+            origin_x_twips: f64,
+            origin_y_twips: f64,
+            span_width_twips: f64,
+            span_height_twips: f64,
+        ) -> LokResult<()> {
+            if span_width_twips <= 0.0 || span_height_twips <= 0.0 {
+                return Err(LokError::InvalidArgument(
+                    "tile twip span must be positive".to_owned(),
+                ));
+            }
+            let width_i32 = c_int::try_from(canvas_width).map_err(|_| {
+                LokError::InvalidArgument("canvas_width overflows c_int".to_owned())
+            })?;
+            let height_i32 = c_int::try_from(canvas_height).map_err(|_| {
+                LokError::InvalidArgument("canvas_height overflows c_int".to_owned())
+            })?;
+            super::verify_paint_buffer_len(buffer.len(), width_i32, height_i32)?;
+            let stride = width_i32.checked_mul(4).ok_or_else(|| {
+                LokError::InvalidArgument("tile stride overflows c_int".to_owned())
+            })?;
+
+            // Fill opaque white spreadsheet background first (RGBA = [255, 255, 255, 255]).
+            buffer.fill(255);
+
+            if page_index >= self.page_count {
+                return Ok(());
+            }
+            let page_i32 = c_int::try_from(page_index)
+                .map_err(|_| LokError::InvalidArgument("page_index overflows c_int".to_owned()))?;
+            // SAFETY: `self.document` is live and `page_i32 < self.page_count`.
+            let raw_page = unsafe { (self.lib.load_page)(self.document, page_i32) };
+            if raw_page.is_null() {
+                return Ok(());
+            }
+            let page_guard = PageGuard {
+                lib: self.lib,
+                page: raw_page,
+            };
+
+            // SAFETY: `page_guard.page` is a live `FPDF_PAGE`.
+            let page_w_pt = unsafe { (self.lib.get_page_width)(page_guard.page) };
+            // SAFETY: `page_guard.page` is a live `FPDF_PAGE`.
+            let page_h_pt = unsafe { (self.lib.get_page_height)(page_guard.page) };
+            if page_w_pt <= 0.0 || page_h_pt <= 0.0 {
+                return Ok(());
+            }
+
+            let page_w_twips = page_w_pt * TWIPS_PER_POINT;
+            let page_h_twips = page_h_pt * TWIPS_PER_POINT;
+            let scale_x = f64::from(canvas_width) / span_width_twips;
+            let scale_y = f64::from(canvas_height) / span_height_twips;
+
+            let start_x = (-origin_x_twips * scale_x).round() as c_int;
+            let start_y = (-origin_y_twips * scale_y).round() as c_int;
+            let size_x = (page_w_twips * scale_x).round().max(1.0) as c_int;
+            let size_y = (page_h_twips * scale_y).round().max(1.0) as c_int;
+
+            // SAFETY: `buffer` is verified to hold `height_i32 * stride` writable bytes
+            // and outlives `bitmap_guard`.
+            let raw_bitmap = unsafe {
+                (self.lib.bitmap_create_ex)(
+                    width_i32,
+                    height_i32,
+                    FPDF_BITMAP_BGRA,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    stride,
+                )
+            };
+            if raw_bitmap.is_null() {
+                return Err(LokError::EngineFailure(
+                    "FPDFBitmap_CreateEx returned NULL".to_owned(),
+                ));
+            }
+            let bitmap_guard = BitmapGuard {
+                lib: self.lib,
+                bitmap: raw_bitmap,
+            };
+
+            // SAFETY: `bitmap_guard.bitmap` and `page_guard.page` are live PDFium
+            // handles; `FPDF_REVERSE_BYTE_ORDER` emits `[R, G, B, A]` directly.
+            unsafe {
+                (self.lib.render_page_bitmap)(
+                    bitmap_guard.bitmap,
+                    page_guard.page,
+                    start_x,
+                    start_y,
+                    size_x,
+                    size_y,
+                    0,
+                    FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER,
+                );
+            }
+
+            drop(bitmap_guard);
+            drop(page_guard);
+            Ok(())
         }
     }
 }

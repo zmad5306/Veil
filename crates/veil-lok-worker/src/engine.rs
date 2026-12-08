@@ -19,6 +19,8 @@ use crate::discovery::{
 use crate::error::{LokError, LokResult};
 #[cfg(target_os = "macos")]
 use crate::ffi::macos_pdf_render::{MacOsPdfSurface, PdfPagePlacement, PdfTileViewport};
+#[cfg(windows)]
+use crate::ffi::windows_pdf_render::WindowsPdfSurface;
 use crate::ffi::{
     LOK_CALLBACK_CELL_ADDRESS, LOK_CALLBACK_CELL_FORMULA, LOK_CALLBACK_DOCUMENT_SIZE_CHANGED,
     LOK_CALLBACK_HYPERLINK_CLICKED, LOK_CALLBACK_INVALIDATE_TILES,
@@ -185,6 +187,12 @@ struct ActiveRealDocument {
     macos_pdf_dirty: bool,
     #[cfg(target_os = "macos")]
     macos_synth_invalidate_pending: bool,
+    #[cfg(windows)]
+    windows_calc_pdf_surface: Option<WindowsPdfSurface>,
+    #[cfg(windows)]
+    windows_calc_pdf_dirty: bool,
+    #[cfg(windows)]
+    windows_calc_pdf_fallback: Option<bool>,
 }
 
 // Rust drops struct fields strictly in declaration order, guaranteeing:
@@ -356,6 +364,12 @@ impl LokEngine for RealLokEngine {
             macos_pdf_dirty: true,
             #[cfg(target_os = "macos")]
             macos_synth_invalidate_pending: false,
+            #[cfg(windows)]
+            windows_calc_pdf_surface: None,
+            #[cfg(windows)]
+            windows_calc_pdf_dirty: true,
+            #[cfg(windows)]
+            windows_calc_pdf_fallback: None,
         });
 
         Ok(metadata)
@@ -407,6 +421,8 @@ impl LokEngine for RealLokEngine {
         let painted_via_pdf = paint_with_macos_pdf_fallback(
             active,
             workspace,
+            #[cfg(windows)]
+            &self.discovery.program_dir,
             #[cfg(target_os = "macos")]
             native_paint_tile_supported,
             buffer.as_mut_slice(),
@@ -491,6 +507,8 @@ impl LokEngine for RealLokEngine {
         let paint_res = paint_with_macos_pdf_fallback(
             active,
             workspace,
+            #[cfg(windows)]
+            &self.discovery.program_dir,
             #[cfg(target_os = "macos")]
             native_paint_tile_supported,
             buffer.as_mut_slice(),
@@ -566,6 +584,12 @@ impl LokEngine for RealLokEngine {
             active.macos_pdf_dirty = true;
             active.macos_synth_invalidate_pending = true;
         }
+        #[cfg(windows)]
+        if event_type == LokKeyEventType::KeyInput
+            && active.doc_type == LokDocumentType::Spreadsheet
+        {
+            active.windows_calc_pdf_dirty = true;
+        }
         Ok(())
     }
 
@@ -610,6 +634,10 @@ impl LokEngine for RealLokEngine {
         {
             active.macos_pdf_dirty = true;
             active.macos_synth_invalidate_pending = true;
+        }
+        #[cfg(windows)]
+        if active.doc_type == LokDocumentType::Spreadsheet {
+            active.windows_calc_pdf_dirty = true;
         }
         Ok(())
     }
@@ -831,10 +859,11 @@ impl LokEngine for RealLokEngine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn paint_with_macos_pdf_fallback<F>(
     active: &mut ActiveRealDocument,
     workspace: &mut EphemeralLokWorkspace,
+    #[cfg(windows)] program_dir: &Path,
     #[cfg(target_os = "macos")] native_paint_tile_supported: &mut Option<bool>,
     buffer: &mut [u8],
     part: i32,
@@ -880,7 +909,64 @@ where
         Ok(false)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        if active.doc_type == LokDocumentType::Spreadsheet {
+            if active.windows_calc_pdf_fallback == Some(true) {
+                render_windows_calc_pdf_tile(
+                    active,
+                    workspace,
+                    program_dir,
+                    buffer,
+                    part,
+                    canvas_width_px,
+                    canvas_height_px,
+                    left_twips,
+                    top_twips,
+                    span_width_twips,
+                    span_height_twips,
+                )?;
+                return Ok(true);
+            }
+            paint_native(active, buffer)?;
+            if active.windows_calc_pdf_fallback.is_none() {
+                let degenerate = is_windows_calc_degenerate_black_tile(buffer);
+                active.windows_calc_pdf_fallback = Some(degenerate);
+                if degenerate {
+                    render_windows_calc_pdf_tile(
+                        active,
+                        workspace,
+                        program_dir,
+                        buffer,
+                        part,
+                        canvas_width_px,
+                        canvas_height_px,
+                        left_twips,
+                        top_twips,
+                        span_width_twips,
+                        span_height_twips,
+                    )?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let _ = (
+            workspace,
+            program_dir,
+            part,
+            canvas_width_px,
+            canvas_height_px,
+            left_twips,
+            top_twips,
+            span_width_twips,
+            span_height_twips,
+        );
+        paint_native(active, buffer)?;
+        Ok(false)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (
             workspace,
@@ -895,6 +981,72 @@ where
         paint_native(active, buffer)?;
         Ok(false)
     }
+}
+
+#[cfg(windows)]
+fn is_windows_calc_degenerate_black_tile(buffer: &[u8]) -> bool {
+    let mut non_black = 0usize;
+    for px in buffer.chunks_exact(4) {
+        if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+            non_black += 1;
+            if non_black > 4 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn render_windows_calc_pdf_tile(
+    active: &mut ActiveRealDocument,
+    workspace: &mut EphemeralLokWorkspace,
+    program_dir: &Path,
+    buffer: &mut [u8],
+    part: i32,
+    canvas_width_px: u32,
+    canvas_height_px: u32,
+    left_twips: i32,
+    top_twips: i32,
+    span_width_twips: i32,
+    span_height_twips: i32,
+) -> LokResult<()> {
+    if active.windows_calc_pdf_dirty || active.windows_calc_pdf_surface.is_none() {
+        let (pdf_path, pdf_uri) = workspace.allocate_work_target("render", "pdf")?;
+        let calc_opts = Some(r#"{"SinglePageSheets":{"type":"boolean","value":true}}"#);
+        let save_res = active
+            .doc
+            .save_as_with_options(&pdf_uri, "pdf", calc_opts)
+            .or_else(|_| active.doc.save_as(&pdf_uri, "pdf"));
+        let bytes_res = save_res.and_then(|()| read_bounded_file_zeroizing(&pdf_path));
+        // Security invariant: unconditionally zero-overwrite and unlink the
+        // ephemeral PDF file BEFORE parsing into memory or returning any error.
+        let _ = workspace.scrub_and_remove_file(&pdf_path);
+        let pdf_bytes = bytes_res?;
+        let surface = WindowsPdfSurface::from_pdf_bytes(program_dir, pdf_bytes)?;
+        active.windows_calc_pdf_surface = Some(surface);
+        active.windows_calc_pdf_dirty = false;
+    }
+
+    let surface = active.windows_calc_pdf_surface.as_ref().ok_or_else(|| {
+        LokError::EngineFailure("Windows Calc PDF tile surface cache unexpectedly empty".to_owned())
+    })?;
+    let page_idx = usize::try_from(part.max(0)).unwrap_or(0);
+    if page_idx >= surface.page_count() {
+        buffer.fill(255);
+        return Ok(());
+    }
+    surface.render_page_tile_rgba(
+        buffer,
+        page_idx,
+        canvas_width_px,
+        canvas_height_px,
+        f64::from(left_twips),
+        f64::from(top_twips),
+        f64::from(span_width_twips),
+        f64::from(span_height_twips),
+    )
 }
 
 fn paint_tile_native_into_buffer(
