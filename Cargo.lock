@@ -5195,7 +5195,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "uuid",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
  "x25519-dalek",
  "zeroize",
 ]
@@ -5251,7 +5251,7 @@ dependencies = [
  "uuid",
  "veil-crypto",
  "veil-sandbox",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
@@ -5271,7 +5271,7 @@ dependencies = [
  "thiserror 2.0.21",
  "veil-crypto",
  "windows 0.61.3",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
