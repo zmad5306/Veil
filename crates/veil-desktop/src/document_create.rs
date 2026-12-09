@@ -92,6 +92,8 @@ const MAX_INITIAL_READ_PREALLOC_BYTES: usize = 1024 * 1024;
 #[cfg(windows)]
 const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
+const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
 const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 fn default_root_folder() -> String {
@@ -1321,7 +1323,10 @@ fn read_regular_file_bounded_nofollow(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+        // `FILE_FLAG_BACKUP_SEMANTICS` allows opening directory and directory-reparse-point
+        // handles on Windows so `file.metadata()` classifies them as `unsupported_file_type`
+        // instead of failing `CreateFileW` with a spurious `ERROR_ACCESS_DENIED`.
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_BACKUP_SEMANTICS);
     }
 
     let file = opts.open(host_path).map_err(|err| {

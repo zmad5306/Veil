@@ -937,19 +937,21 @@ async fn upload_rejects_symlinks_directories_oversized_and_duplicates_without_le
     let nested_dir = secret_dir.join("NestedFolder");
     fs::create_dir_all(&nested_dir).unwrap();
 
-    let mut batch = vec![
-        valid_file.clone(),
-        exact_limit_file,
-        oversized_file,
-        nested_dir,
-    ];
-
     #[cfg(unix)]
-    {
+    let batch = {
         let symlink_file = secret_dir.join("SneakyLink.txt");
         std::os::unix::fs::symlink(&valid_file, &symlink_file).unwrap();
-        batch.push(symlink_file);
-    }
+        vec![
+            valid_file,
+            exact_limit_file,
+            oversized_file,
+            nested_dir,
+            symlink_file,
+        ]
+    };
+
+    #[cfg(not(unix))]
+    let batch = vec![valid_file, exact_limit_file, oversized_file, nested_dir];
 
     spy.reset_counts();
     let res = upload_workspace_files_from_paths_with_limit_inner(
