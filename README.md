@@ -131,7 +131,7 @@ Veil stores **only** opaque workspace directories (`ws_<uuid>`) and AEAD-encrypt
 - **Local Nextcloud Sync Folder (opt-in — `VEIL_STORAGE_BACKEND=nextcloud-local`):**
   - Set `VEIL_STORAGE_BACKEND=nextcloud-local` and `VEIL_SYNC_ROOT=/path/to/nextcloud-sync` (or `VEIL_NEXTCLOUD_SYNC_DIR`, or `--sync-root` in `veil-cli`) to read/write encrypted blobs via a locally synced Nextcloud desktop folder.
 
-See the [Linux Feature Showcase](docs/linux-showcase.md), [macOS Feature Showcase](docs/macos-showcase.md), and [Windows Feature Showcase](docs/windows-showcase.md) for visual walkthroughs of Veil running locally on Linux, macOS, and Windows (authentication, mandatory TOTP MFA, Post-Quantum Hybrid KEM, encrypted workspace browser, sandboxed LibreOfficeKit / in-memory editing with DEK rotation, Collectives Markdown Wiki, view-only DLP canvas rendering, dynamic watermarks, memory purge, and native OS isolation).
+See the [Linux Feature Showcase](docs/linux-showcase.md), [macOS Feature Showcase](docs/macos-showcase.md), and [Windows Feature Showcase](docs/windows-showcase.md) for visual walkthroughs of Veil running locally on Linux, macOS, and Windows (step-by-step Sign-In Wizard, mandatory & Just-in-Time TOTP MFA, Post-Quantum Hybrid KEM, redesigned Workspace Hub with ambient Security & Settings, single-window tabbed multi-document workspace & Split View, sandboxed LibreOfficeKit editing with DEK rotation, Collectives Markdown Wiki, view-only DLP canvas rendering, dynamic watermarks, calm Lock Screen memory purge, and native OS isolation).
 
 ## Safety & Lint Policy
 
