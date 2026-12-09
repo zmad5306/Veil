@@ -31,6 +31,8 @@ import {
   ViewerMemoryScrubber,
   zeroizeBuffer,
   type BlockedDlpAction,
+  type DlpLeaseHandle,
+  type PrintAndDlpCoordinator,
   type ViewerDlpGuardHandle,
   type ViewerPurgeReport,
 } from "./viewerDlp.ts";
@@ -102,6 +104,56 @@ interface FakeWorkerPortLike {
 
 type PdfWorkerBufferObserver = (buffer: ArrayBuffer) => void;
 const pdfWorkerBufferObservers = new Set<PdfWorkerBufferObserver>();
+const pdfWorkerPortObservers = new WeakMap<
+  FakeWorkerPortLike,
+  Set<PdfWorkerBufferObserver>
+>();
+
+function registerPdfWorkerPortBufferObserver(
+  port: FakeWorkerPortLike,
+  observer: PdfWorkerBufferObserver,
+): () => void {
+  let observers = pdfWorkerPortObservers.get(port);
+  if (!observers) {
+    observers = new Set<PdfWorkerBufferObserver>();
+    pdfWorkerPortObservers.set(port, observers);
+  }
+  observers.add(observer);
+  return () => {
+    const current = pdfWorkerPortObservers.get(port);
+    if (current) {
+      current.delete(observer);
+      if (current.size === 0) {
+        pdfWorkerPortObservers.delete(port);
+      }
+    }
+  };
+}
+
+/**
+ * Reference-counted tracker for transferred PDF.js fake-worker `ArrayBuffer`s.
+ * Ensures closing PDF Tab A does NOT zeroize a shared/concurrently-observed
+ * worker buffer still owned by open PDF Tab B, while guaranteeing deterministic
+ * `zeroizeBuffer()` the instant the last owning viewer purges.
+ */
+const sharedPdfWorkerBufferRefCounts = new Map<ArrayBuffer, number>();
+
+function acquireSharedPdfWorkerBuffer(buf: ArrayBuffer): void {
+  sharedPdfWorkerBufferRefCounts.set(
+    buf,
+    (sharedPdfWorkerBufferRefCounts.get(buf) ?? 0) + 1,
+  );
+}
+
+function releaseSharedPdfWorkerBuffer(buf: ArrayBuffer): number {
+  const prev = sharedPdfWorkerBufferRefCounts.get(buf) ?? 0;
+  if (prev <= 1) {
+    sharedPdfWorkerBufferRefCounts.delete(buf);
+    return zeroizeBuffer(buf);
+  }
+  sharedPdfWorkerBufferRefCounts.set(buf, prev - 1);
+  return 0;
+}
 
 function collectBinaryBuffers(
   value: unknown,
@@ -173,6 +225,12 @@ const WRAPPED_PDFJS_WORKER = {
         port.addEventListener("message", (event) => {
           const visited = new WeakSet<object>();
           collectBinaryBuffers(event?.data, seenBuffers, visited, (buf) => {
+            const portObservers = pdfWorkerPortObservers.get(port);
+            if (portObservers) {
+              for (const observer of portObservers) {
+                observer(buf);
+              }
+            }
             for (const observer of pdfWorkerBufferObservers) {
               observer(buf);
             }
@@ -273,6 +331,9 @@ export interface SecureViewerCallbacks {
   onDocumentClosed?: (result: CloseViewOnlyDocumentResponseDto | null) => void;
   onViewportOpen?: (documentSessionId: string) => void;
   onViewportPurged?: () => void;
+  onViewStateChanged?: () => void;
+  printDlpCoordinator?: PrintAndDlpCoordinator | null;
+  isActivePane?: () => boolean;
 }
 
 function clampZoom(value: number): number {
@@ -366,11 +427,16 @@ export class SecureViewerController {
   private activeDescriptor: ViewOnlyDocumentDescriptorDto | null = null;
   private loadingDocumentSessionId: string | null = null;
   private dlpGuard: ViewerDlpGuardHandle | null = null;
+  private dlpLease: DlpLeaseHandle | null = null;
   private pdfDoc: PDFDocumentProxy | null = null;
   private activeLoadingTask: PDFDocumentLoadingTask | null = null;
+  private activePdfWorker: InstanceType<typeof pdfjsLib.PDFWorker> | null =
+    null;
   private activeRenderTask: RenderTask | null = null;
   private imagePipeline: ActiveImagePipeline | null = null;
   private unregisterPdfWorkerObserver: (() => void) | null = null;
+  private ownedWorkerBuffers = new Set<ArrayBuffer>();
+  private disposed = false;
 
   private currentPage = 1;
   private totalPages = 1;
@@ -523,14 +589,57 @@ export class SecureViewerController {
       for (const pending of this.pendingPurgeScrubbers) {
         pending.purgeSync();
       }
+      this.releaseAllOwnedWorkerBuffers();
       this.unregisterPdfWorkerObserver?.();
       this.unregisterPdfWorkerObserver = null;
-      this.dlpGuard?.detach();
-      this.dlpGuard = null;
+      this.destroyActivePdfWorker();
+      this.detachDlp();
       this.callbacks.onViewportPurged?.();
     };
-    window.addEventListener("beforeunload", this.onUnloadBound);
     window.addEventListener("pagehide", this.onUnloadBound);
+    window.addEventListener("unload", this.onUnloadBound);
+  }
+
+  /**
+   * Releases global window listeners (`pagehide`/`unload`) and scrubs local
+   * buffers when permanently tearing down a closed tab's `SecureViewerController`.
+   */
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    window.removeEventListener("pagehide", this.onUnloadBound);
+    window.removeEventListener("unload", this.onUnloadBound);
+    void this.purgeLocalOnly("dispose");
+  }
+
+  private detachDlp(): void {
+    this.dlpGuard?.detach();
+    this.dlpGuard = null;
+    this.dlpLease?.release();
+    this.dlpLease = null;
+  }
+
+  private destroyActivePdfWorker(): void {
+    const worker = this.activePdfWorker;
+    this.activePdfWorker = null;
+    if (worker) {
+      try {
+        worker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+    }
+  }
+
+  private releaseAllOwnedWorkerBuffers(): number {
+    let zeroizedBytes = 0;
+    for (const buf of this.ownedWorkerBuffers) {
+      zeroizedBytes += releaseSharedPdfWorkerBuffer(buf);
+    }
+    this.ownedWorkerBuffers.clear();
+    return zeroizedBytes;
   }
 
   /** Returns the persistent viewer card DOM node for mounting in `main.ts`. */
@@ -558,6 +667,35 @@ export class SecureViewerController {
 
   getActiveDocumentSessionId(): string | null {
     return this.activeDescriptor?.document_session_id ?? null;
+  }
+
+  getZoom(): number {
+    return this.zoom;
+  }
+
+  setZoom(nextZoom: number): void {
+    const next = clampZoom(nextZoom);
+    if (next === this.zoom) {
+      return;
+    }
+    this.zoom = next;
+    this.updateToolbarReadouts();
+    if (this.pdfDoc) {
+      void this.renderCurrentPdfPage();
+    } else if (this.imagePipeline) {
+      this.drawActiveImageFrame();
+    }
+  }
+
+  getStatusSummary(): string {
+    const pct = `${Math.round(this.zoom * 100)}%`;
+    if (this.activeDescriptor?.format === "pdf") {
+      return `Page ${this.currentPage} of ${this.totalPages} · View only · ${pct}`;
+    }
+    if (this.imagePipeline) {
+      return `${this.imagePipeline.imageWidth}×${this.imagePipeline.imageHeight} · View only · ${pct}`;
+    }
+    return `View only · ${pct}`;
   }
 
   /**
@@ -589,9 +727,12 @@ export class SecureViewerController {
       this.activeDescriptor !== null ||
       this.pdfDoc !== null ||
       this.activeLoadingTask !== null ||
+      this.activePdfWorker !== null ||
       this.imagePipeline !== null ||
       this.dlpGuard !== null ||
+      this.dlpLease !== null ||
       this.unregisterPdfWorkerObserver !== null ||
+      this.ownedWorkerBuffers.size > 0 ||
       this.scrubber.hasTrackedResources()
     ) {
       await this.purgeLocalResources("switch_document", false);
@@ -749,14 +890,16 @@ export class SecureViewerController {
     this.loadingDocumentSessionId = null;
     this.pdfDoc = null;
     this.activeLoadingTask = null;
+    const workerToDestroy = this.activePdfWorker;
+    this.activePdfWorker = null;
     this.activeRenderTask = null;
     this.imagePipeline = null;
 
     this.unregisterPdfWorkerObserver?.();
     this.unregisterPdfWorkerObserver = null;
+    const releasedWorkerBytes = this.releaseAllOwnedWorkerBuffers();
 
-    this.dlpGuard?.detach();
-    this.dlpGuard = null;
+    this.detachDlp();
 
     const previousScrubber = this.scrubber;
     this.scrubber = new ViewerMemoryScrubber();
@@ -782,13 +925,27 @@ export class SecureViewerController {
 
     try {
       const report = await purgePromise;
+      const mergedReport: ViewerPurgeReport =
+        releasedWorkerBytes > 0
+          ? {
+              ...report,
+              zeroizedBytes: report.zeroizedBytes + releasedWorkerBytes,
+            }
+          : report;
       // All DOM/handle resets already occurred synchronously before `await`; never
       // touch controller or DOM state if a newer load/purge superseded `expectedSeq`.
       if (expectedSeq !== this.loadSequence) {
-        return report;
+        return mergedReport;
       }
-      return report;
+      return mergedReport;
     } finally {
+      if (workerToDestroy) {
+        try {
+          workerToDestroy.destroy();
+        } catch {
+          // Ignore already-destroyed PDFWorker.
+        }
+      }
       this.pendingPurgeScrubbers.delete(previousScrubber);
     }
   }
@@ -820,53 +977,68 @@ export class SecureViewerController {
   }
 
   private attachDlpForDescriptor(descriptor: ViewOnlyDocumentDescriptorDto): void {
-    this.dlpGuard?.detach();
+    this.detachDlp();
     const isDevMode = Boolean(
       (import.meta as { env?: { DEV?: boolean } }).env?.DEV,
     );
     const devtoolsDisabled =
       descriptor.dlp_policy.devtools_disabled || !isDevMode;
+    const onBlockedAction = (action: BlockedDlpAction): void => {
+      this.dlpAlertEl.textContent = `Action blocked: ${formatDlpActionLabel(action)}.`;
+      this.dlpAlertEl.classList.remove("viewer-dlp-alert-hidden");
+    };
+    const onBeforePrint = (): void => {
+      // Defense-in-depth: invalidate in-flight loads, scrub buffers & canvases,
+      // reset all controller handles, and replace the lost WebGL2 `<canvas>`.
+      this.loadSequence += 1;
+      this.pdfRenderSequence += 1;
+      this.activeDescriptor = null;
+      this.loadingDocumentSessionId = null;
+      this.pdfDoc = null;
+      this.activeLoadingTask = null;
+      this.activeRenderTask = null;
+      this.imagePipeline = null;
+      const previousScrubber = this.scrubber;
+      this.scrubber = new ViewerMemoryScrubber();
+      previousScrubber.purgeSync();
+      for (const pending of this.pendingPurgeScrubbers) {
+        pending.purgeSync();
+      }
+      this.releaseAllOwnedWorkerBuffers();
+      this.unregisterPdfWorkerObserver?.();
+      this.unregisterPdfWorkerObserver = null;
+      this.destroyActivePdfWorker();
+      this.detachDlp();
+      this.replaceImageCanvasElement();
+      this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
+      this.imageCanvasEl.classList.add("viewer-canvas-hidden");
+      this.loadingEl.classList.add("viewer-loading-hidden");
+      this.stageEl.classList.remove(
+        "viewer-stage-image",
+        "viewer-stage-panning",
+      );
+      this.cardEl.classList.add("viewer-card-hidden");
+      this.callbacks.onViewportPurged?.();
+      this.callbacks.onStatusNotice?.(
+        "Printing is disabled for protected documents. The document was closed and cleared from memory.",
+      );
+    };
+
+    if (this.callbacks.printDlpCoordinator) {
+      this.dlpLease = this.callbacks.printDlpCoordinator.acquireViewOnlyDlpGuard({
+        viewerRoot: this.stageEl,
+        devtoolsDisabled,
+        isActivePane: this.callbacks.isActivePane,
+        onBlockedAction,
+        onBeforePrint,
+      });
+      return;
+    }
+
     this.dlpGuard = attachViewerDlpGuards(document, window, this.stageEl, {
       devtoolsDisabled,
-      onBlockedAction: (action) => {
-        this.dlpAlertEl.textContent = `Action blocked: ${formatDlpActionLabel(action)}.`;
-        this.dlpAlertEl.classList.remove("viewer-dlp-alert-hidden");
-      },
-      onBeforePrint: () => {
-        // Defense-in-depth: invalidate in-flight loads, scrub buffers & canvases,
-        // reset all controller handles, and replace the lost WebGL2 `<canvas>`.
-        this.loadSequence += 1;
-        this.pdfRenderSequence += 1;
-        this.activeDescriptor = null;
-        this.loadingDocumentSessionId = null;
-        this.pdfDoc = null;
-        this.activeLoadingTask = null;
-        this.activeRenderTask = null;
-        this.imagePipeline = null;
-        const previousScrubber = this.scrubber;
-        this.scrubber = new ViewerMemoryScrubber();
-        previousScrubber.purgeSync();
-        for (const pending of this.pendingPurgeScrubbers) {
-          pending.purgeSync();
-        }
-        this.unregisterPdfWorkerObserver?.();
-        this.unregisterPdfWorkerObserver = null;
-        this.dlpGuard?.detach();
-        this.dlpGuard = null;
-        this.replaceImageCanvasElement();
-        this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
-        this.imageCanvasEl.classList.add("viewer-canvas-hidden");
-        this.loadingEl.classList.add("viewer-loading-hidden");
-        this.stageEl.classList.remove(
-          "viewer-stage-image",
-          "viewer-stage-panning",
-        );
-        this.cardEl.classList.add("viewer-card-hidden");
-        this.callbacks.onViewportPurged?.();
-        this.callbacks.onStatusNotice?.(
-          "Printing is disabled for protected documents. The document was closed and cleared from memory.",
-        );
-      },
+      onBlockedAction,
+      onBeforePrint,
     });
   }
 
@@ -909,6 +1081,7 @@ export class SecureViewerController {
     this.pageTotalEl.textContent = `/ ${this.totalPages}`;
     this.prevPageBtn.disabled = this.currentPage <= 1;
     this.nextPageBtn.disabled = this.currentPage >= this.totalPages;
+    this.callbacks.onViewStateChanged?.();
   }
 
   private async renderPdfDocument(
@@ -924,26 +1097,79 @@ export class SecureViewerController {
     ensureOfflinePdfWorkerConfigured();
 
     // Hand PDF.js a dedicated copy so the IPC buffer is zeroized immediately
-    // and track every transferred worker-side ArrayBuffer for deterministic zeroization on close.
+    // and track transferred worker-side ArrayBuffers via ref-counting so closing
+    // one PDF tab never zeroes a live sibling PDF tab's buffers.
     const workerCopy = new Uint8Array(rawBytes.byteLength);
     workerCopy.set(rawBytes);
     sessionScrubber.trackBuffer(workerCopy);
     sessionScrubber.zeroizeAndUntrackBuffer(rawBytes);
 
+    // Allocate a dedicated PDFWorker per viewer load so each open PDF tab owns
+    // its own LoopbackPort and worker-side ArrayBuffers strictly in isolation:
+    // closing Tab B immediately zeroes 100% of Tab B's buffers while Tab A stays intact.
+    const pdfWorker = new pdfjsLib.PDFWorker();
+    this.destroyActivePdfWorker();
+    this.activePdfWorker = pdfWorker;
+    try {
+      await pdfWorker.promise;
+    } catch (err) {
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+      sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
+      if (seq !== this.loadSequence) {
+        return;
+      }
+      throw err;
+    }
+
+    if (seq !== this.loadSequence) {
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+      sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
+      return;
+    }
+
+    const workerPort = (pdfWorker.port ?? null) as FakeWorkerPortLike | null;
     const loadWorkerBuffers = new Set<ArrayBuffer>();
-    const unregisterObserver = registerPdfWorkerBufferObserver((buf) => {
+    const onWorkerBuffer: PdfWorkerBufferObserver = (buf) => {
+      if (loadWorkerBuffers.has(buf)) {
+        return;
+      }
       loadWorkerBuffers.add(buf);
       if (seq === this.loadSequence) {
-        sessionScrubber.trackBuffer(buf);
-      } else {
+        if (!this.ownedWorkerBuffers.has(buf)) {
+          this.ownedWorkerBuffers.add(buf);
+          acquireSharedPdfWorkerBuffer(buf);
+        }
+      } else if (
+        !this.ownedWorkerBuffers.has(buf) &&
+        !sharedPdfWorkerBufferRefCounts.has(buf)
+      ) {
+        // Stale observer: never decrement or zeroize a live sibling tab's buffer.
         zeroizeBuffer(buf);
       }
-    });
+    };
+    const unregisterObserver = workerPort
+      ? registerPdfWorkerPortBufferObserver(workerPort, onWorkerBuffer)
+      : registerPdfWorkerBufferObserver(onWorkerBuffer);
     this.unregisterPdfWorkerObserver?.();
     this.unregisterPdfWorkerObserver = unregisterObserver;
 
     const loadingTask = pdfjsLib.getDocument({
       data: workerCopy,
+      worker: pdfWorker,
       isEvalSupported: false,
       useSystemFonts: false,
       disableFontFace: true,
@@ -959,11 +1185,24 @@ export class SecureViewerController {
       doc = await loadingTask.promise;
     } catch (err) {
       sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
-      if (seq !== this.loadSequence) {
-        unregisterObserver();
-        for (const buf of loadWorkerBuffers) {
-          sessionScrubber.zeroizeAndUntrackBuffer(buf);
+      unregisterObserver();
+      if (this.unregisterPdfWorkerObserver === unregisterObserver) {
+        this.unregisterPdfWorkerObserver = null;
+      }
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+      for (const buf of loadWorkerBuffers) {
+        if (this.ownedWorkerBuffers.delete(buf)) {
+          releaseSharedPdfWorkerBuffer(buf);
         }
+      }
+      if (seq !== this.loadSequence) {
         return;
       }
       throw err;
@@ -972,18 +1211,40 @@ export class SecureViewerController {
       if (this.activeLoadingTask === loadingTask) {
         this.activeLoadingTask = null;
       }
+      if (!workerPort) {
+        // Fallback path without a dedicated port: never leave a global observer
+        // registered after loadingTask settles so idle PDF tabs never claim a
+        // sibling PDF tab's buffers.
+        unregisterObserver();
+        if (this.unregisterPdfWorkerObserver === unregisterObserver) {
+          this.unregisterPdfWorkerObserver = null;
+        }
+      }
     }
 
     if (seq !== this.loadSequence) {
       unregisterObserver();
+      if (this.unregisterPdfWorkerObserver === unregisterObserver) {
+        this.unregisterPdfWorkerObserver = null;
+      }
       try {
         await doc.destroy();
       } catch {
         // Ignore already-destroyed PDFDocumentProxy.
       }
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
       sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
       for (const buf of loadWorkerBuffers) {
-        sessionScrubber.zeroizeAndUntrackBuffer(buf);
+        if (this.ownedWorkerBuffers.delete(buf)) {
+          releaseSharedPdfWorkerBuffer(buf);
+        }
       }
       return;
     }

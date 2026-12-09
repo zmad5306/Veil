@@ -3003,5 +3003,332 @@ test("normalizeViewOnlyPayloadBytes handles ArrayBuffer, Uint8Array, and macOS p
   assert.throws(() => normalizeViewOnlyPayloadBytes([-1]), /malformed byte element/);
 });
 
+test("[Wave 3 HIGH-2] watermark refresh() handles repeated Split View / Focus Mode layout growth without false tamper lockout while still catching real DOM tamper", () => {
+  const env = installMockDomEnvironment();
+  try {
+    const viewport = document.createElement("div");
+    let currentWidth = 400;
+    let currentHeight = 300;
+    Object.defineProperty(viewport, "clientWidth", {
+      get: () => currentWidth,
+      configurable: true,
+    });
+    Object.defineProperty(viewport, "clientHeight", {
+      get: () => currentHeight,
+      configurable: true,
+    });
+    Object.defineProperty(viewport, "clientLeft", { value: 0, configurable: true });
+    Object.defineProperty(viewport, "clientTop", { value: 0, configurable: true });
+    viewport.getBoundingClientRect = () => ({
+      width: currentWidth,
+      height: currentHeight,
+      top: 0,
+      left: 0,
+      right: currentWidth,
+      bottom: currentHeight,
+    });
+
+    const spec = makeEditableWatermarkSpec({ document_session_id: "doc-split-resize" });
+    const failClosedReasons = [];
+    const wm = attachWatermarkOverlay(viewport, spec, {
+      onFailClosed(reason) {
+        failClosedReasons.push(reason);
+      },
+    });
+
+    const layer = viewport.lastElementChild;
+    const canvas = layer.firstElementChild;
+    const syncOverlayRect = () => ({
+      width: currentWidth,
+      height: currentHeight,
+      top: 0,
+      left: 0,
+      right: currentWidth,
+      bottom: currentHeight,
+    });
+    layer.getBoundingClientRect = syncOverlayRect;
+    canvas.getBoundingClientRect = syncOverlayRect;
+
+    // Simulate 5 rapid Split View divider drag / Focus Mode growth steps within < 5s
+    // (each > 15% larger than the previous canvas backing store before ResizeObserver fires).
+    for (const nextWidth of [500, 620, 760, 920, 1100]) {
+      currentWidth = nextWidth;
+      currentHeight = Math.round(nextWidth * 0.6);
+      wm.refresh();
+      assert.equal(
+        wm.isFailClosed(),
+        false,
+        `benign layout growth to ${nextWidth}px must NOT trigger tamper lockout`,
+      );
+      assert.ok(
+        canvas.width >= currentWidth,
+        `canvas backing store must resize to >= ${currentWidth}px (got ${canvas.width})`,
+      );
+    }
+    assert.equal(failClosedReasons.length, 0);
+
+    // Real DOM tampering (e.g., setting forbidden `hidden` attribute on watermark layer)
+    // MUST still trigger fail-closed lockout across repeated tamper strikes.
+    for (let i = 0; i < 4 && !wm.isFailClosed(); i += 1) {
+      layer.setAttribute("hidden", "");
+      wm.refresh();
+    }
+    assert.equal(
+      wm.isFailClosed(),
+      true,
+      "real DOM tamper must still fail-closed lock the watermark overlay",
+    );
+    assert.ok(failClosedReasons.length > 0);
+    wm.destroy();
+  } finally {
+    env.restore();
+  }
+});
+
+test("[Wave 3 HIGH-3] concurrent multi-tab PDF viewers isolate fake-worker ArrayBuffers so closing Tab B zeroes Tab B immediately while Tab A stays intact, and stale observers never zeroize siblings", async () => {
+  const env = installMockDomEnvironment();
+  ensureOfflinePdfWorkerConfigured();
+
+  const MARKER_A = "VEIL_TAB_A_PDF_SECRET_1111111111";
+  const MARKER_B = "VEIL_TAB_B_PDF_SECRET_2222222222";
+  const MARKER_C = "VEIL_TAB_C_PDF_SECRET_3333333333";
+
+  const tabABuffers = [];
+  const tabBBuffers = [];
+  const tabCBuffers = [];
+
+  let activeCaptureTarget = null;
+  const unregisterCapture = registerPdfWorkerBufferObserver((buf) => {
+    if (activeCaptureTarget) {
+      activeCaptureTarget.push(buf);
+    }
+  });
+
+  const makePdfViewer = (markerByDocId) =>
+    new SecureViewerController(
+      {},
+      {
+        openViewOnlyDescriptor: async (req) =>
+          makeDescriptor({
+            document_session_id: req.document_session_id,
+            display_name: `${req.document_session_id}.pdf`,
+          }),
+        fetchViewOnlyPayload: async (req) =>
+          buildHelveticaTwoPagePdf(
+            `CONTENT_${req.document_session_id}`,
+            "PAGE 2",
+            markerByDocId[req.document_session_id],
+          ),
+      },
+    );
+
+  const viewerA = makePdfViewer({ "pdf-tab-a": MARKER_A });
+  const viewerB = makePdfViewer({ "pdf-tab-b": MARKER_B });
+  const viewerC = makePdfViewer({ "pdf-tab-c": MARKER_C });
+
+  try {
+    // 1. Open PDF Tab A
+    activeCaptureTarget = tabABuffers;
+    const descA = await viewerA.openDocument("pdf-tab-a", "sess-multi-pdf");
+    assert.equal(descA?.document_session_id, "pdf-tab-a");
+    assert.equal(
+      tabABuffers.some((b) => bufferContainsAscii(b, MARKER_A)),
+      true,
+      "Tab A must have plaintext PDF buffer in its fake worker",
+    );
+
+    // 2. While Tab A remains open, open PDF Tab B
+    activeCaptureTarget = tabBBuffers;
+    const descB = await viewerB.openDocument("pdf-tab-b", "sess-multi-pdf");
+    assert.equal(descB?.document_session_id, "pdf-tab-b");
+    assert.equal(
+      tabBBuffers.some((b) => bufferContainsAscii(b, MARKER_B)),
+      true,
+      "Tab B must have plaintext PDF buffer in its fake worker",
+    );
+
+    // 3. Close ONLY Tab B while Tab A stays open -> Tab B's buffers MUST be 100% zeroized immediately!
+    const purgeB = await viewerB.purgeLocalOnly("close_tab_b");
+    assert.ok(
+      purgeB.zeroizedBytes > 0,
+      "closing Tab B must zeroize Tab B's worker buffers immediately (not leaked into Tab A)",
+    );
+    for (const buf of tabBBuffers) {
+      assert.equal(
+        new Uint8Array(buf).every((byte) => byte === 0),
+        true,
+        "every Tab B worker ArrayBuffer must be 100% zeroized while Tab A remains open",
+      );
+      assert.equal(bufferContainsAscii(buf, MARKER_B), false);
+    }
+
+    // 4. Tab A MUST still be intact and NOT zeroized!
+    assert.equal(viewerA.getActiveDocumentSessionId(), "pdf-tab-a");
+    assert.equal(
+      tabABuffers.some((b) => bufferContainsAscii(b, MARKER_A)),
+      true,
+      "closing Tab B must leave Tab A's live worker buffer intact",
+    );
+
+    // 5. Simulate a cancelled/stale load on viewerB alongside a live Tab C open:
+    //    viewerB's stale state must NEVER zeroize live Tab C's buffer!
+    activeCaptureTarget = tabCBuffers;
+    const descC = await viewerC.openDocument("pdf-tab-c", "sess-multi-pdf");
+    assert.equal(descC?.document_session_id, "pdf-tab-c");
+    assert.equal(
+      tabCBuffers.some((b) => bufferContainsAscii(b, MARKER_C)),
+      true,
+      "Tab C live buffer must remain intact and never be zeroized by stale/closed Tab B",
+    );
+
+    await viewerA.purgeLocalOnly("cleanup_a");
+    await viewerC.purgeLocalOnly("cleanup_c");
+    for (const buf of [...tabABuffers, ...tabCBuffers]) {
+      assert.equal(
+        new Uint8Array(buf).every((byte) => byte === 0),
+        true,
+        "all remaining PDF worker buffers must be zeroized on cleanup",
+      );
+    }
+  } finally {
+    viewerA.dispose();
+    viewerB.dispose();
+    viewerC.dispose();
+    unregisterCapture();
+    env.restore();
+  }
+});
+
+test("[#150 M4] watermark setInterval heartbeat redraws widened Split View pane before coverage check without false tamper lockout", () => {
+  const env = installMockDomEnvironment();
+  const capturedIntervals = [];
+  const origSetInterval = window.setInterval;
+  window.setInterval = (fn, ms) => {
+    capturedIntervals.push(fn);
+    return origSetInterval(fn, ms);
+  };
+  try {
+    const viewport = document.createElement("div");
+    let currentWidth = 360;
+    let currentHeight = 280;
+    Object.defineProperty(viewport, "clientWidth", {
+      get: () => currentWidth,
+      configurable: true,
+    });
+    Object.defineProperty(viewport, "clientHeight", {
+      get: () => currentHeight,
+      configurable: true,
+    });
+    Object.defineProperty(viewport, "clientLeft", { value: 0, configurable: true });
+    Object.defineProperty(viewport, "clientTop", { value: 0, configurable: true });
+    viewport.getBoundingClientRect = () => ({
+      width: currentWidth,
+      height: currentHeight,
+      top: 0,
+      left: 0,
+      right: currentWidth,
+      bottom: currentHeight,
+    });
+
+    const spec = makeEditableWatermarkSpec({ document_session_id: "doc-interval-resize" });
+    const reasons = [];
+    const wm = attachWatermarkOverlay(viewport, spec, {
+      onFailClosed: (reason) => reasons.push(reason),
+    });
+    assert.equal(capturedIntervals.length, 1);
+
+    const layer = viewport.lastElementChild;
+    const canvas = layer.firstElementChild;
+    const syncRect = () => ({
+      width: currentWidth,
+      height: currentHeight,
+      top: 0,
+      left: 0,
+      right: currentWidth,
+      bottom: currentHeight,
+    });
+    layer.getBoundingClientRect = syncRect;
+    canvas.getBoundingClientRect = syncRect;
+
+    // Widen pane >2x without calling refresh() and fire the 1s interval heartbeat 5 times.
+    for (const nextWidth of [640, 960, 1280, 1440, 1600]) {
+      currentWidth = nextWidth;
+      currentHeight = Math.round(nextWidth * 0.6);
+      capturedIntervals[0]();
+      assert.equal(
+        wm.isFailClosed(),
+        false,
+        `setInterval heartbeat during Split View widen to ${nextWidth}px must NOT false-positive fail-close`,
+      );
+      assert.ok(canvas.width >= currentWidth);
+    }
+    assert.equal(reasons.length, 0);
+
+    // Real DOM tamper MUST still trigger fail-closed via the 1s heartbeat.
+    for (let i = 0; i < 4 && !wm.isFailClosed(); i += 1) {
+      layer.setAttribute("hidden", "");
+      capturedIntervals[0]();
+    }
+    assert.equal(wm.isFailClosed(), true);
+    assert.ok(reasons.length > 0);
+    wm.destroy();
+  } finally {
+    window.setInterval = origSetInterval;
+    env.restore();
+  }
+});
+
+test("[#150 L3] live dual-watermark Split View runtime isolates tamper on Pane A while Pane B remains intact", () => {
+  const env = installMockDomEnvironment();
+  try {
+    const createPane = (docId) => {
+      const viewport = document.createElement("div");
+      Object.defineProperty(viewport, "clientWidth", { value: 500, configurable: true });
+      Object.defineProperty(viewport, "clientHeight", { value: 400, configurable: true });
+      Object.defineProperty(viewport, "clientLeft", { value: 0, configurable: true });
+      Object.defineProperty(viewport, "clientTop", { value: 0, configurable: true });
+      const rect = () => ({ width: 500, height: 400, top: 0, left: 0, right: 500, bottom: 400 });
+      viewport.getBoundingClientRect = rect;
+      const spec = makeEditableWatermarkSpec({ document_session_id: docId });
+      const failReasons = [];
+      const wm = attachWatermarkOverlay(viewport, spec, {
+        onFailClosed: (reason) => failReasons.push(reason),
+      });
+      const layer = viewport.lastElementChild;
+      const canvas = layer.firstElementChild;
+      layer.getBoundingClientRect = rect;
+      canvas.getBoundingClientRect = rect;
+      return { viewport, layer, canvas, wm, failReasons };
+    };
+
+    const paneA = createPane("split-doc-a");
+    const paneB = createPane("split-doc-b");
+    assert.equal(paneA.wm.isFailClosed(), false);
+    assert.equal(paneB.wm.isFailClosed(), false);
+
+    // Tamper ONLY with Pane A's watermark layer until Pane A fail-closes.
+    for (let i = 0; i < 4 && !paneA.wm.isFailClosed(); i += 1) {
+      paneA.layer.setAttribute("hidden", "");
+      paneA.wm.refresh();
+    }
+
+    assert.equal(paneA.wm.isFailClosed(), true, "tampered Pane A must fail-close");
+    assert.ok(paneA.failReasons.length > 0);
+    assert.equal(
+      paneB.wm.isFailClosed(),
+      false,
+      "untouched sibling Split View Pane B must remain open and intact",
+    );
+    assert.equal(paneB.failReasons.length, 0);
+    assert.equal(paneB.wm.verifyIntegrity(), true);
+
+    paneA.wm.destroy();
+    paneB.wm.destroy();
+  } finally {
+    env.restore();
+  }
+});
+
+
 
 

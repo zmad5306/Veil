@@ -28,10 +28,7 @@ import {
   editorIoCloseDocument,
   editorIoOpenDocument,
   editorIoSaveDocument,
-  executeEditorSave,
-  isEditorSaveBusy,
-  renderEditorSaveControlsBar,
-  wipeEditorSaveControlsState,
+  EditorSaveControlsController,
   type EditorIoCloseRequest,
   type EditorIoCloseResponseDto,
   type EditorIoOpenRequest,
@@ -61,6 +58,8 @@ import {
 import {
   attachViewerDlpGuards,
   zeroizeBuffer,
+  type DlpLeaseHandle,
+  type PrintAndDlpCoordinator,
   type ViewerDlpGuardHandle,
 } from "./viewerDlp.ts";
 import {
@@ -196,6 +195,11 @@ export interface MarkdownWikiCallbacks {
     actionFn: () => Promise<T>,
   ) => Promise<T>;
   getDeviceId?: () => string | undefined;
+  printDlpCoordinator?: PrintAndDlpCoordinator | null;
+  isActivePane?: () => boolean;
+  onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
+  onViewStateChanged?: () => void;
+  onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   ipc?: Partial<MarkdownWikiIpcDeps>;
 }
 
@@ -297,7 +301,9 @@ export class MarkdownWikiController {
   private editSequence = 0;
   private pendingPrompt: InlinePromptState | null = null;
 
+  private readonly saveControls = new EditorSaveControlsController();
   private dlpGuard: ViewerDlpGuardHandle | null = null;
+  private dlpLease: DlpLeaseHandle | null = null;
   private editablePrintDetach: (() => void) | null = null;
 
   constructor(callbacks: MarkdownWikiCallbacks = {}) {
@@ -334,6 +340,14 @@ export class MarkdownWikiController {
     this.closeBtn = el("button", "btn btn-danger btn-sm", "Close");
     this.closeBtn.type = "button";
     this.closeBtn.addEventListener("click", () => {
+      const activeDocId =
+        this.activeBuffer?.document_session_id ??
+        this.activeViewOnlyDescriptor?.document_session_id ??
+        null;
+      if (this.callbacks.onRequestCloseTab && activeDocId) {
+        void this.callbacks.onRequestCloseTab(activeDocId);
+        return;
+      }
       void this.closeActiveDocument({ notifyRust: true, reason: "user_close" });
     });
     headerActions.appendChild(this.closeBtn);
@@ -651,7 +665,26 @@ export class MarkdownWikiController {
       this.dlpAlertEl.classList.add("wiki-hidden");
       this.dlpAlertEl.textContent = "";
 
-      if (typeof document !== "undefined" && typeof window !== "undefined") {
+      if (this.callbacks.printDlpCoordinator) {
+        this.dlpLease = this.callbacks.printDlpCoordinator.acquireViewOnlyDlpGuard({
+          viewerRoot: this.surfaceContentEl,
+          devtoolsDisabled: descriptor.dlp_policy.devtools_disabled,
+          isActivePane: this.callbacks.isActivePane,
+          onBlockedAction: (action) => {
+            this.dlpAlertEl.textContent = `Action blocked: ${action.replace(/_/g, " ")}.`;
+            this.dlpAlertEl.classList.remove("wiki-hidden");
+          },
+          onBeforePrint: () => {
+            void this.closeActiveDocument({
+              notifyRust: true,
+              reason: "print_blocked",
+            });
+            this.callbacks.onError?.(
+              "Printing is disabled for protected documents. The page was closed and cleared from memory.",
+            );
+          },
+        });
+      } else if (typeof document !== "undefined" && typeof window !== "undefined") {
         this.dlpGuard = attachViewerDlpGuards(
           document,
           window,
@@ -811,7 +844,7 @@ export class MarkdownWikiController {
 
     // Always scrub decrypted frontmatter titles/tags/headings from JS RAM on every purge!
     this.pageMetadataCache.clear();
-    wipeEditorSaveControlsState();
+    this.saveControls.wipe();
 
     if (clearWorkspaceTree) {
       this.rawWorkspaceTree = null;
@@ -874,6 +907,10 @@ export class MarkdownWikiController {
       this.dlpGuard.detach();
       this.dlpGuard = null;
     }
+    if (this.dlpLease) {
+      this.dlpLease.release();
+      this.dlpLease = null;
+    }
     if (this.editablePrintDetach) {
       this.editablePrintDetach();
       this.editablePrintDetach = null;
@@ -905,6 +942,14 @@ export class MarkdownWikiController {
         evt.stopPropagation();
         onBeforePrint();
       } else if (key === "s") {
+        const isActive = this.callbacks.isActivePane
+          ? this.callbacks.isActivePane()
+          : true;
+        const insideCard =
+          evt.target instanceof Node && this.cardEl.contains(evt.target);
+        if (!isActive && !insideCard) {
+          return;
+        }
         evt.preventDefault();
         evt.stopPropagation();
         void this.flushPendingEdit();
@@ -913,6 +958,18 @@ export class MarkdownWikiController {
         );
       }
     };
+
+    if (this.callbacks.printDlpCoordinator) {
+      const lease = this.callbacks.printDlpCoordinator.acquirePrintGuard({
+        onBeforePrint,
+      });
+      window.addEventListener("keydown", onKeyDown, true);
+      this.editablePrintDetach = () => {
+        window.removeEventListener("keydown", onKeyDown, true);
+        lease.release();
+      };
+      return;
+    }
 
     const originalPrint = window.print;
     try {
@@ -1035,18 +1092,62 @@ export class MarkdownWikiController {
     );
   }
 
-  public triggerSave(rotateKey = false): boolean {
+  public getStatusSummary(): string {
+    const trimmed = this.draftText.trim();
+    const words = trimmed ? trimmed.split(/\s+/).length : 0;
+    const modeLabel =
+      this.mode === "view_only"
+        ? "View only"
+        : this.viewMode === "read"
+          ? "Preview"
+          : this.viewMode === "edit"
+            ? "Markdown"
+            : "Split";
+    return `${words} words · ${modeLabel}`;
+  }
+
+  public findInDocument(query: string, focusMatch = false): number {
+    const q = query.trim().toLowerCase();
+    if (!q) {
+      return 0;
+    }
+    const text = this.draftText.toLowerCase();
+    let count = 0;
+    let pos = 0;
+    while (true) {
+      const idx = text.indexOf(q, pos);
+      if (idx === -1) {
+        break;
+      }
+      count += 1;
+      pos = idx + q.length;
+    }
+    if (focusMatch && count > 0 && this.mode === "editable") {
+      const firstIdx = text.indexOf(q);
+      if (
+        typeof this.editorTextareaEl.focus === "function" &&
+        typeof this.editorTextareaEl.setSelectionRange === "function"
+      ) {
+        this.editorTextareaEl.focus();
+        this.editorTextareaEl.setSelectionRange(firstIdx, firstIdx + q.length);
+      }
+    }
+    return count;
+  }
+
+  public async saveDocumentAsync(rotateKey = false): Promise<boolean> {
     if (
       this.mode !== "editable" ||
       !this.activeBuffer ||
       this.watermarkFailClosedReason !== null ||
       !this.activeWatermarkSpec ||
-      isEditorSaveBusy()
+      this.saveControls.isBusy()
     ) {
       return false;
     }
-    void executeEditorSave(
-      this.activeBuffer.document_session_id,
+    const docId = this.activeBuffer.document_session_id;
+    const response = await this.saveControls.executeSave(
+      docId,
       undefined,
       rotateKey,
       {
@@ -1068,14 +1169,15 @@ export class MarkdownWikiController {
               modified_at: res.modified_at,
             };
           }
+          this.callbacks.onDirtyChanged?.(res.document_session_id, false);
           this.callbacks.onDocumentSaved?.(res);
           this.renderSaveControls();
         },
         onBeforeClose: () => {
           this.purgeLocalOnly("editor_save_bar_close", false);
         },
-        onClosed: (docId) => {
-          this.callbacks.onDocumentClosed?.(docId);
+        onClosed: (closedDocId) => {
+          this.callbacks.onDocumentClosed?.(closedDocId);
         },
         ipc: {
           editorIoSaveDocument: async (req) => {
@@ -1086,6 +1188,20 @@ export class MarkdownWikiController {
         },
       },
     );
+    return response !== null;
+  }
+
+  public triggerSave(rotateKey = false): boolean {
+    if (
+      this.mode !== "editable" ||
+      !this.activeBuffer ||
+      this.watermarkFailClosedReason !== null ||
+      !this.activeWatermarkSpec ||
+      this.saveControls.isBusy()
+    ) {
+      return false;
+    }
+    void this.saveDocumentAsync(rotateKey);
     return true;
   }
 
@@ -1098,7 +1214,7 @@ export class MarkdownWikiController {
       ...this.activeBuffer,
       dirty: this.isDirty,
     };
-    const bar = renderEditorSaveControlsBar(bufferSnapshot, false, {
+    const bar = this.saveControls.renderBar(bufferSnapshot, false, {
       expectedSessionId: this.expectedSessionId,
       documentLabel: this.resolveCurrentPageTitle(),
       onRender: () => {
@@ -1117,6 +1233,7 @@ export class MarkdownWikiController {
             modified_at: res.modified_at,
           };
         }
+        this.callbacks.onDirtyChanged?.(res.document_session_id, false);
         this.callbacks.onDocumentSaved?.(res);
         this.renderSaveControls();
       },
@@ -1126,6 +1243,7 @@ export class MarkdownWikiController {
       onClosed: (docId) => {
         this.callbacks.onDocumentClosed?.(docId);
       },
+      onRequestCloseTab: this.callbacks.onRequestCloseTab,
       ipc: {
         editorIoSaveDocument: async (req) => {
           await this.flushPendingEdit();
@@ -1603,8 +1721,13 @@ export class MarkdownWikiController {
       return;
     }
     this.draftText = nextText;
+    const wasDirty = this.isDirty;
     this.isDirty = true;
     this.pendingEditFlush = true;
+    if (!wasDirty) {
+      this.callbacks.onDirtyChanged?.(this.activeDocSessionId, true);
+    }
+    this.callbacks.onViewStateChanged?.();
 
     // Synchronous live preview & TOC update (0ms latency, zero watermark flicker)
     this.parseAndCacheCurrentPage();
@@ -1630,8 +1753,13 @@ export class MarkdownWikiController {
     }
     this.draftText = updated;
     this.editorTextareaEl.value = updated;
+    const wasDirty = this.isDirty;
     this.isDirty = true;
     this.pendingEditFlush = true;
+    if (!wasDirty) {
+      this.callbacks.onDirtyChanged?.(this.activeDocSessionId, true);
+    }
+    this.callbacks.onViewStateChanged?.();
     this.parseAndCacheCurrentPage();
     this.renderPreviewAndToc();
     this.renderSaveControls();
@@ -1665,13 +1793,32 @@ export class MarkdownWikiController {
     this.handleEditorInput(next);
   }
 
+  private findDescendantById(
+    root: HTMLElement,
+    targetId: string,
+  ): HTMLElement | null {
+    const queue: HTMLElement[] = [root];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.id === targetId) {
+        return current;
+      }
+      const children = current.children;
+      if (children) {
+        for (let i = 0; i < children.length; i += 1) {
+          const child = children[i] as HTMLElement | undefined;
+          if (child) {
+            queue.push(child);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   private scrollToHeading(headingId: string): void {
     const targetId = `wiki-heading-${headingId}`;
-    const target =
-      typeof document !== "undefined" &&
-      typeof document.getElementById === "function"
-        ? document.getElementById(targetId)
-        : null;
+    const target = this.findDescendantById(this.previewArticleEl, targetId);
     if (target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
     }

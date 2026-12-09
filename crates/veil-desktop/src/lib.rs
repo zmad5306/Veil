@@ -68,10 +68,11 @@ pub use crate::editor_runtime::{
 pub use crate::error::{DesktopError, IpcErrorDto};
 pub use crate::ipc::{
     AppStatusDto, CloseDocumentSessionRequest, CloseDocumentSessionResponseDto,
-    EVENT_SESSION_LOCKED, EVENT_SESSION_PURGED, ListWorkspaceEntriesRequest,
-    LockSessionResponseDto, LoginRequest, LogoutResponseDto, OpenDocumentSessionDto,
-    OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, UnlockVaultRequest,
-    VerifyTotpRequest, WorkspaceEntriesDto, WorkspaceEntryDto,
+    EVENT_SESSION_LOCKED, EVENT_SESSION_PURGED, EVENT_WINDOW_CLOSE_REQUESTED,
+    ListWorkspaceEntriesRequest, LockSessionResponseDto, LoginRequest, LogoutResponseDto,
+    OpenDocumentSessionDto, OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto,
+    SetWindowFullscreenRequest, UnlockVaultRequest, VerifyTotpRequest, WorkspaceEntriesDto,
+    WorkspaceEntryDto,
 };
 pub use crate::lok_bridge::{
     ChannelLokEventSink, DEFAULT_LOK_IPC_TIMEOUT, EVENT_LOK_CELL_ADDRESS, EVENT_LOK_CELL_FORMULA,
@@ -82,9 +83,9 @@ pub use crate::lok_bridge::{
     LokOpenDocumentResponseDto, LokPostKeyRequest, LokPostMouseRequest, LokPostUnoCommandRequest,
     LokRenderPartPreviewRequest, LokRenderTileRequest, LokRuntimeStatusDto, LokSelectTextRequest,
     LokSetCellFormulaRequest, LokSetClientZoomRequest, LokSetPartRequest, LokWorkerLaunchMode,
-    NoopLokEventSink, TauriLokEventSink, VEIL_LOK_WORKER_BIN_ENV, discover_worker_binary,
-    discover_worker_binary_with_inputs, encode_tile_binary_payload, validate_worker_binary_path,
-    worker_binary_filename,
+    MAX_CONCURRENT_LOK_SESSIONS, NoopLokEventSink, TauriLokEventSink, VEIL_LOK_WORKER_BIN_ENV,
+    discover_worker_binary, discover_worker_binary_with_inputs, encode_tile_binary_payload,
+    validate_worker_binary_path, worker_binary_filename,
 };
 pub use crate::markdown_wiki::{
     BlockedUrlReason, CalloutKind, CreateWikiPageRequest, CreateWikiPageResponseDto,
@@ -221,6 +222,7 @@ pub fn build_app_with_display_protection(
                     .ensure_sensitive_document_access_allowed()
                     .is_err()
                 {
+                    ipc::exit_main_window_fullscreen_best_effort(window.app_handle());
                     let _summary = display_protection::handle_display_protection_loss(
                         &setup_state,
                         &setup_display_protection,
@@ -248,6 +250,8 @@ pub fn build_app_with_display_protection(
             ipc::list_workspace_entries,
             ipc::open_document_session,
             ipc::close_document_session,
+            ipc::set_window_fullscreen,
+            ipc::approve_window_close,
             // Workspace browser (#34)
             workspace_browser::discover_workspaces,
             workspace_browser::browse_workspace_tree,
@@ -337,6 +341,7 @@ pub fn build_app_with_display_protection(
                         error = %err,
                         "OS display-capture re-verification failed; purging active document sessions"
                     );
+                    ipc::exit_main_window_fullscreen_best_effort(window.app_handle());
                     let _summary = display_protection::handle_display_protection_loss(
                         &window_state,
                         &event_display_protection,
@@ -349,11 +354,28 @@ pub fn build_app_with_display_protection(
                     );
                 }
             }
-            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
-                let summary = window_state.purge_all_for_window_close();
-                if matches!(event, WindowEvent::Destroyed) {
-                    event_display_protection.unregister_window(window.label());
+            WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "main"
+                    && !window_state.is_window_close_approved()
+                    && window_state.open_document_session_count() > 0
+                    && window.emit(EVENT_WINDOW_CLOSE_REQUESTED, ()).is_ok()
+                {
+                    api.prevent_close();
+                    return;
                 }
+                let summary = window_state.purge_all_for_window_close();
+                let _ = window.emit(
+                    EVENT_SESSION_PURGED,
+                    SessionPurgeEventDto {
+                        reason: "window_close".to_owned(),
+                        purged_document_sessions: summary.purged_document_sessions,
+                        purged_secret_targets: summary.purged_secret_targets,
+                    },
+                );
+            }
+            WindowEvent::Destroyed => {
+                let summary = window_state.purge_all_for_window_close();
+                event_display_protection.unregister_window(window.label());
                 let _ = window.emit(
                     EVENT_SESSION_PURGED,
                     SessionPurgeEventDto {

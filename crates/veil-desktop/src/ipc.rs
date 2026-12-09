@@ -16,10 +16,14 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter as _, State};
+use tauri::{AppHandle, Emitter as _, Manager as _, State};
 use uuid::Uuid;
 use veil_cli::{CapabilityAccessMode, SecretText};
 
+use crate::display_protection::{
+    self, DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT, DisplayProtectionManager,
+    EVENT_DISPLAY_PROTECTION_STATUS,
+};
 use crate::error::DesktopError;
 use crate::state::{DesktopAppState, SessionLifecycleStatus};
 
@@ -30,6 +34,11 @@ pub const EVENT_SESSION_LOCKED: &str = "veil://session-locked";
 /// Non-secret Tauri event emitted when all Rust-side secrets are purged on
 /// logout, window close, or application exit.
 pub const EVENT_SESSION_PURGED: &str = "veil://session-purged";
+
+/// Non-secret Tauri event emitted when the user clicks the native close button
+/// while open document tabs exist, allowing the frontend to present the
+/// Save All / Discard & Close / Cancel confirmation dialog.
+pub const EVENT_WINDOW_CLOSE_REQUESTED: &str = "veil://window-close-requested";
 
 // ---------------------------------------------------------------------------
 // IPC Request Payloads (Deserialize ONLY — NEVER Serialize)
@@ -155,6 +164,13 @@ impl fmt::Debug for OpenDocumentSessionRequest {
 pub struct CloseDocumentSessionRequest {
     /// Unique Rust-side document session identifier returned by `open_document_session`.
     pub document_session_id: Uuid,
+}
+
+/// Parameters for toggling native OS fullscreen mode on the single protected `"main"` window.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetWindowFullscreenRequest {
+    /// `true` to enter native OS fullscreen; `false` to exit.
+    pub fullscreen: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +466,7 @@ pub async fn logout(
     app: AppHandle,
     state: State<'_, Arc<DesktopAppState>>,
 ) -> Result<LogoutResponseDto, DesktopError> {
+    exit_main_window_fullscreen_best_effort(&app);
     let resp = state.logout().await?;
     let _ = app.emit(
         EVENT_SESSION_PURGED,
@@ -469,6 +486,7 @@ pub fn lock_session(
     app: AppHandle,
     state: State<'_, Arc<DesktopAppState>>,
 ) -> Result<LockSessionResponseDto, DesktopError> {
+    exit_main_window_fullscreen_best_effort(&app);
     let resp = state.lock_session();
     let _ = app.emit(
         EVENT_SESSION_LOCKED,
@@ -511,6 +529,181 @@ pub fn close_document_session(
     request: CloseDocumentSessionRequest,
 ) -> Result<CloseDocumentSessionResponseDto, DesktopError> {
     state.close_document_session(request.document_session_id)
+}
+
+/// Pure single-window label guard ensuring fullscreen toggling is strictly scoped to `"main"`.
+pub(crate) fn validate_fullscreen_window_label(label: &str) -> Result<(), DesktopError> {
+    if label == "main" {
+        Ok(())
+    } else {
+        Err(DesktopError::SecurityPolicyViolation(
+            "fullscreen toggle is only permitted on the `main` window".to_owned(),
+        ))
+    }
+}
+
+/// Best-effort main-thread exit of native OS fullscreen on the `"main"` window during
+/// security teardown (lock, logout, display-capture protection loss).
+pub(crate) fn exit_main_window_fullscreen_best_effort(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let win_for_main = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if win_for_main.is_fullscreen().unwrap_or(false) {
+                let _ = win_for_main.set_fullscreen(false);
+            }
+        });
+    }
+}
+
+pub(crate) fn validate_fullscreen_transition(
+    window_label: &str,
+    fullscreen: bool,
+    state: &DesktopAppState,
+) -> Result<(), DesktopError> {
+    validate_fullscreen_window_label(window_label)?;
+    if fullscreen {
+        let _ = state.active_authenticated_session_id()?;
+    }
+    Ok(())
+}
+
+/// Toggles native OS fullscreen mode on the single protected `"main"` desktop window
+/// without granting `core:window:*` `WebView` capabilities.
+///
+/// Enforces single-window `"main"` scoping, requires an active authenticated session when
+/// entering fullscreen (`fullscreen == true`) both before dispatch and on the OS UI main thread,
+/// dispatches `WebviewWindow::set_fullscreen` strictly on the OS UI main thread (satisfying macOS
+/// `AppKit` `MainThreadMarker`), and re-verifies OS display-capture protection when entering
+/// fullscreen so window transitions never weaken capture protection. Exiting fullscreen
+/// (`fullscreen == false`) is always allowed.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn set_window_fullscreen(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopAppState>>,
+    display_protection: State<'_, Arc<DisplayProtectionManager>>,
+    request: SetWindowFullscreenRequest,
+) -> Result<(), DesktopError> {
+    let fullscreen = request.fullscreen;
+    validate_fullscreen_transition(window.label(), fullscreen, &state)?;
+
+    let window_for_main = window.clone();
+    let state_for_main = Arc::clone(&state);
+    let dp_for_main = Arc::clone(&display_protection);
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), DesktopError>>();
+
+    let dispatch_result = window.run_on_main_thread(move || {
+        if window_for_main
+            .app_handle()
+            .get_webview_window("main")
+            .is_none()
+        {
+            let _ = tx.send(Err(DesktopError::Runtime(
+                "main window is no longer available for fullscreen transition".to_owned(),
+            )));
+            return;
+        }
+        if fullscreen && state_for_main.active_authenticated_session_id().is_err() {
+            let _ = tx.send(Err(DesktopError::SessionLocked(
+                "desktop session locked or unauthenticated before entering fullscreen".to_owned(),
+            )));
+            return;
+        }
+        if let Err(err) = window_for_main.set_fullscreen(fullscreen) {
+            let _ = tx.send(Err(DesktopError::Runtime(format!(
+                "failed to set native fullscreen state: {err}"
+            ))));
+            return;
+        }
+        if fullscreen && state_for_main.active_authenticated_session_id().is_err() {
+            let _ = window_for_main.set_fullscreen(false);
+            let _ = tx.send(Err(DesktopError::SessionLocked(
+                "desktop session locked while entering fullscreen".to_owned(),
+            )));
+            return;
+        }
+        if fullscreen
+            && let Err(err) =
+                dp_for_main.protect_webview_window(&window_for_main, "fullscreen_enter")
+            && dp_for_main
+                .ensure_sensitive_document_access_allowed()
+                .is_err()
+        {
+            let _ = window_for_main.set_fullscreen(false);
+            let _ = tx.send(Err(err));
+            return;
+        }
+        let _ = tx.send(Ok(()));
+    });
+
+    let outcome = match dispatch_result {
+        Err(err) => Err(DesktopError::Runtime(format!(
+            "failed to dispatch fullscreen toggle onto UI main thread: {err}"
+        ))),
+        Ok(()) => match tokio::time::timeout(DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_closed)) => Err(DesktopError::Runtime(
+                "main-thread fullscreen transition channel closed before completion".to_owned(),
+            )),
+            Err(_elapsed) => Err(DesktopError::Runtime(format!(
+                "native fullscreen transition timed out after {} ms",
+                DISPLAY_PROTECTION_MAIN_THREAD_TIMEOUT.as_millis()
+            ))),
+        },
+    };
+
+    if fullscreen
+        && outcome.is_err()
+        && display_protection
+            .ensure_sensitive_document_access_allowed()
+            .is_err()
+    {
+        let app = window.app_handle().clone();
+        let _summary = display_protection::handle_display_protection_loss(
+            &state,
+            &display_protection,
+            |snapshot, purge_evt| {
+                let _ = app.emit(EVENT_DISPLAY_PROTECTION_STATUS, snapshot);
+                let _ = app.emit(EVENT_SESSION_PURGED, purge_evt);
+            },
+        );
+    }
+
+    outcome
+}
+
+/// Approves closing the `"main"` desktop window after user dirty-tab confirmation,
+/// immediately exiting fullscreen, purging all in-memory sessions & keys, and
+/// closing the native window on the OS UI main thread.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn approve_window_close(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopAppState>>,
+) -> Result<(), DesktopError> {
+    validate_fullscreen_window_label(window.label())?;
+    exit_main_window_fullscreen_best_effort(window.app_handle());
+    state.approve_window_close();
+    let summary = state.purge_all_for_window_close();
+    let _ = window.emit(
+        EVENT_SESSION_PURGED,
+        SessionPurgeEventDto {
+            reason: "window_close".to_owned(),
+            purged_document_sessions: summary.purged_document_sessions,
+            purged_secret_targets: summary.purged_secret_targets,
+        },
+    );
+    let window_for_main = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let _ = window_for_main.close();
+        })
+        .map_err(|err| {
+            DesktopError::Runtime(format!(
+                "failed to dispatch main-window close onto UI main thread: {err}"
+            ))
+        })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -594,5 +787,55 @@ mod tests {
         assert_eq!(dto.code, "vault_locked");
         assert!(dto.message.contains("unlock Veil to continue"));
         assert!(dto.status.is_none());
+    }
+
+    #[test]
+    fn set_window_fullscreen_label_guard_allows_only_main_window() {
+        assert!(validate_fullscreen_window_label("main").is_ok());
+        for forbidden in ["popup", "secondary", "", "MAIN", "main "] {
+            let err = validate_fullscreen_window_label(forbidden).unwrap_err();
+            assert!(
+                matches!(err, DesktopError::SecurityPolicyViolation(_)),
+                "expected SecurityPolicyViolation for window label `{forbidden}`, got {err:?}"
+            );
+        }
+
+        let req_enter: SetWindowFullscreenRequest =
+            serde_json::from_str(r#"{"fullscreen":true}"#).expect("fullscreen=true");
+        assert!(req_enter.fullscreen);
+        let req_exit: SetWindowFullscreenRequest =
+            serde_json::from_str(r#"{"fullscreen":false}"#).expect("fullscreen=false");
+        assert!(!req_exit.fullscreen);
+    }
+
+    #[test]
+    fn validate_fullscreen_transition_requires_authenticated_session_to_enter_but_always_allows_exit()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = crate::state::DesktopRuntimeConfig {
+            server_url: "http://127.0.0.1:18080".to_owned(),
+            nextcloud_url: "http://127.0.0.1:18081".to_owned(),
+            config_dir: tmp.path().join("cfg"),
+            sync_root: Some(tmp.path().join("sync")),
+            storage_backend: crate::state::StorageBackendConfig::NextcloudLocal { sync_root: None },
+            sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+            pinned_capability_key_fingerprint: None,
+            kdf_params: veil_crypto::KdfParams::new(1024, 1, 1).expect("kdf"),
+        };
+        let state = DesktopAppState::new(cfg).expect("state");
+
+        // Unauthenticated: entering fullscreen fails closed, exiting is always allowed.
+        let enter_err = validate_fullscreen_transition("main", true, &state).unwrap_err();
+        assert!(matches!(enter_err, DesktopError::NotAuthenticated(_)));
+        assert!(validate_fullscreen_transition("main", false, &state).is_ok());
+
+        // Locked: entering fullscreen fails closed, exiting is always allowed.
+        let _ = state.lock_session();
+        let locked_err = validate_fullscreen_transition("main", true, &state).unwrap_err();
+        assert!(matches!(
+            locked_err,
+            DesktopError::SessionLocked(_) | DesktopError::NotAuthenticated(_)
+        ));
+        assert!(validate_fullscreen_transition("main", false, &state).is_ok());
     }
 }

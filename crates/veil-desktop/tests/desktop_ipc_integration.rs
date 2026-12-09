@@ -41,10 +41,14 @@ use veil_cli::{
 };
 use veil_crypto::KdfParams;
 use veil_desktop::{
-    CreateWikiPageRequest, DesktopAppState, DesktopError, DesktopRuntimeConfig,
-    ListWorkspaceEntriesRequest, LoginRequest, OpenDocumentSessionRequest, SessionLifecycleStatus,
-    UnlockVaultRequest, VerifyTotpRequest, validate_embedded_security_configs,
-    wiki_create_page_inner,
+    CreateWikiPageRequest, DesktopAppState, DesktopError, DesktopRuntimeConfig, DocxDocument,
+    EditableDocumentContent, EditorApplyEditRequest, EditorEditOperation, EditorIoCloseRequest,
+    EditorIoOpenRequest, EditorIoService, EditorRuntimeManager, ListWorkspaceEntriesRequest,
+    LoginRequest, OpenDocumentSessionRequest, ParseActiveWikiDocumentRequest,
+    SessionLifecycleStatus, UnlockVaultRequest, VerifyTotpRequest, ViewOnlyDocumentRequest,
+    ViewerState, attach_viewer_purge_hook, fetch_view_only_payload_inner,
+    open_view_only_descriptor_inner, serialize_document_content,
+    validate_embedded_security_configs, wiki_create_page_inner, wiki_parse_active_document_inner,
 };
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
@@ -1444,4 +1448,356 @@ async fn wave2_unlock_vault_once_preserves_across_step_up_and_purges_on_teardown
     );
     let _ = desktop.purge_all_for_app_exit();
     assert!(!desktop.session_state().vault_unlocked);
+}
+
+#[tokio::test]
+async fn wave3_multi_tab_concurrent_mixed_documents_single_close_and_global_purge() {
+    let h = DesktopTestHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let cli_cfg = h.work_dir.path().join("cli_w3_alice");
+    let desktop_cfg = h.work_dir.path().join("desktop_w3_alice");
+    fs::create_dir_all(desktop_cfg.join("devices")).unwrap();
+
+    let (user_id, totp_secret) = h
+        .provision_user(
+            &cli_cfg,
+            "w3_alice@veil.test",
+            "Wave3AlicePass!2026",
+            "dev_w3_alice",
+            "Wave3VaultPass!2026",
+        )
+        .await;
+    fs::copy(
+        cli_cfg.join("devices/dev_w3_alice.keystore.json"),
+        desktop_cfg.join("devices/dev_w3_alice.keystore.json"),
+    )
+    .unwrap();
+
+    h.advance_totp_window();
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&totp_secret)]);
+    let ws_out = h
+        .run_cli(
+            &cli_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Wave3 Multi-Tab Room",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &workspace_id, &user_id, "owner")
+        .await;
+
+    // Upload 3 heterogeneous documents: editable .docx, editable .md, and view-only .pdf.
+    let docx_bytes = serialize_document_content(&EditableDocumentContent::Docx(DocxDocument {
+        paragraphs: vec!["Initial Q4 Draft".to_owned()],
+    }))
+    .unwrap();
+    let docx_path = h.work_dir.path().join("q4_draft.docx");
+    fs::write(&docx_path, &docx_bytes).unwrap();
+    h.advance_totp_window();
+    let mut enc1 = ScriptedSecretInput::from_stdin_lines([
+        "Wave3VaultPass!2026".to_owned(),
+        h.generate_totp_code(&totp_secret),
+    ]);
+    let docx_res = h
+        .run_cli(
+            &cli_cfg,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &workspace_id,
+                "--input",
+                &docx_path.display().to_string(),
+                "--virtual-path",
+                "/Docs/Q4Draft.docx",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc1,
+        )
+        .await["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let md_path = h.work_dir.path().join("handbook.md");
+    fs::write(&md_path, b"# Team Handbook\n\nInitial wiki body.").unwrap();
+    h.advance_totp_window();
+    let mut enc2 = ScriptedSecretInput::from_stdin_lines([
+        "Wave3VaultPass!2026".to_owned(),
+        h.generate_totp_code(&totp_secret),
+    ]);
+    let md_res = h
+        .run_cli(
+            &cli_cfg,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &workspace_id,
+                "--input",
+                &md_path.display().to_string(),
+                "--virtual-path",
+                "/Wiki/Handbook.md",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc2,
+        )
+        .await["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pdf_path = h.work_dir.path().join("board.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n1 0 obj <<>> endobj\n%%EOF\n").unwrap();
+    h.advance_totp_window();
+    let mut enc3 = ScriptedSecretInput::from_stdin_lines([
+        "Wave3VaultPass!2026".to_owned(),
+        h.generate_totp_code(&totp_secret),
+    ]);
+    let pdf_res = h
+        .run_cli(
+            &cli_cfg,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &workspace_id,
+                "--input",
+                &pdf_path.display().to_string(),
+                "--virtual-path",
+                "/Board/Packet.pdf",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc3,
+        )
+        .await["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let desktop = h.desktop_state(&desktop_cfg, None, None);
+    let editor = Arc::new(
+        EditorRuntimeManager::new_with_sandbox_posture(desktop.sandbox_posture_manager()).unwrap(),
+    );
+    let _editor_hook = editor.attach_to_desktop_state(&desktop);
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&desktop);
+    let viewer = Arc::new(ViewerState::new());
+    let _viewer_hook = attach_viewer_purge_hook(&desktop, &viewer);
+
+    // Login + unlock vault once.
+    h.advance_totp_window();
+    let authed = desktop
+        .login(LoginRequest {
+            email: "w3_alice@veil.test".to_owned(),
+            password: SecretText::new("Wave3AlicePass!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&totp_secret))),
+        })
+        .await
+        .unwrap();
+    let session_id = authed.session_id.unwrap();
+    let unlocked = desktop
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new("Wave3VaultPass!2026"),
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(unlocked.vault_unlocked);
+
+    // Open all 3 heterogeneous tabs concurrently (close_previous_editor_sessions: false).
+    let open_docx = editor_io
+        .open_editable_document(
+            &desktop,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: workspace_id.clone(),
+                resource_id: docx_res,
+                device_id: None,
+                passphrase: None,
+                expected_session_id: Some(session_id),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let docx_id = open_docx.document.document_session_id;
+
+    let open_md = editor_io
+        .open_editable_document(
+            &desktop,
+            &editor,
+            EditorIoOpenRequest {
+                workspace_id: workspace_id.clone(),
+                resource_id: md_res,
+                device_id: None,
+                passphrase: None,
+                expected_session_id: Some(session_id),
+                close_previous_editor_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let md_id = open_md.document.document_session_id;
+
+    let open_pdf_sess = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: pdf_res,
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    let pdf_id = open_pdf_sess.document_session_id;
+    let pdf_wm = desktop
+        .watermark_state()
+        .build_document_watermark_spec(
+            &desktop,
+            veil_desktop::GetDocumentWatermarkSpecRequest {
+                document_session_id: pdf_id,
+                force_refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdf_wm.document_session_id, pdf_id);
+    let pdf_desc = open_view_only_descriptor_inner(
+        &desktop,
+        &viewer,
+        &ViewOnlyDocumentRequest {
+            document_session_id: pdf_id,
+            expected_session_id: Some(session_id),
+        },
+    )
+    .unwrap();
+    assert_eq!(pdf_desc.document_session_id, pdf_id);
+
+    assert_eq!(desktop.open_document_session_count(), 3);
+    assert_eq!(editor_io.active_channel_count(), 2);
+    assert_eq!(editor.active_session_count(), 2);
+    assert_eq!(viewer.active_session_count(), 1);
+
+    // Apply unsaved edits to BOTH .docx and .md tabs in RAM.
+    let docx_edited = editor
+        .apply_edit(
+            &desktop,
+            EditorApplyEditRequest {
+                document_session_id: docx_id,
+                operation: EditorEditOperation::AppendDocxParagraph {
+                    text: "Unsaved Tab 1 paragraph".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    assert!(docx_edited.dirty);
+
+    let md_edited = editor
+        .apply_edit(
+            &desktop,
+            EditorApplyEditRequest {
+                document_session_id: md_id,
+                operation: EditorEditOperation::ReplaceText {
+                    text: "# Team Handbook\n\nUnsaved Tab 2 markdown edit.".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    assert!(md_edited.dirty);
+
+    // Switching/reading across all 3 tabs preserves unsaved edits & PDF payload.
+    let parsed_md = wiki_parse_active_document_inner(
+        &desktop,
+        &editor,
+        &ParseActiveWikiDocumentRequest {
+            document_session_id: md_id,
+            expected_session_id: Some(session_id),
+        },
+    )
+    .unwrap();
+    assert_eq!(parsed_md.display_title, "Team Handbook");
+    let pdf_payload = fetch_view_only_payload_inner(
+        &desktop,
+        &viewer,
+        &ViewOnlyDocumentRequest {
+            document_session_id: pdf_id,
+            expected_session_id: Some(session_id),
+        },
+    )
+    .unwrap();
+    let pdf_body = tauri::ipc::IpcResponse::body(pdf_payload).unwrap();
+    match pdf_body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => assert!(bytes.starts_with(b"%PDF-1.7")),
+        tauri::ipc::InvokeResponseBody::Json(other) => {
+            panic!("expected raw PDF payload, got JSON: {other}")
+        }
+    }
+
+    // Close ONLY the .md tab: .md is purged, while .docx unsaved edits & .pdf viewer stay intact!
+    let close_md = editor_io
+        .close_document(
+            &desktop,
+            &editor,
+            EditorIoCloseRequest {
+                document_session_id: md_id,
+                close_document_session: true,
+            },
+        )
+        .unwrap();
+    assert!(close_md.editor_session_closed);
+    assert!(close_md.document_session_closed);
+    assert_eq!(desktop.open_document_session_count(), 2);
+    assert_eq!(editor_io.active_channel_count(), 1);
+    assert_eq!(editor.active_session_count(), 1);
+    assert_eq!(viewer.active_session_count(), 1);
+
+    // Verify .docx unsaved edits are still intact in RAM!
+    let docx_buf = editor
+        .get_buffer_for_session(&desktop, docx_id, Some(session_id))
+        .unwrap();
+    assert!(docx_buf.dirty);
+    match &docx_buf.content {
+        EditableDocumentContent::Docx(doc) => {
+            assert!(
+                doc.paragraphs
+                    .iter()
+                    .any(|p| p == "Unsaved Tab 1 paragraph"),
+                "closing sibling .md tab MUST preserve .docx unsaved edits"
+            );
+        }
+        other => panic!("expected Docx content, got {other:?}"),
+    }
+    // Verify .pdf viewer is still readable!
+    assert!(viewer.contains(pdf_id));
+    assert!(
+        fetch_view_only_payload_inner(
+            &desktop,
+            &viewer,
+            &ViewOnlyDocumentRequest {
+                document_session_id: pdf_id,
+                expected_session_id: Some(session_id),
+            },
+        )
+        .is_ok()
+    );
+
+    // Global purge_all_sessions() deterministically scrubs ALL remaining tabs + unlocked vault!
+    let purge = desktop.purge_all_sessions();
+    assert_eq!(purge.purged_document_sessions, 2);
+    assert_eq!(desktop.open_document_session_count(), 0);
+    assert_eq!(editor_io.active_channel_count(), 0);
+    assert_eq!(editor.active_session_count(), 0);
+    assert_eq!(viewer.active_session_count(), 0);
+    assert!(!desktop.session_state().vault_unlocked);
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Locked
+    );
 }

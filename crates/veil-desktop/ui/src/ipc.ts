@@ -203,6 +203,10 @@ export interface CloseDocumentSessionResponseDto {
   remaining_open_sessions: number;
 }
 
+export interface SetWindowFullscreenRequest {
+  fullscreen: boolean;
+}
+
 export interface SessionPurgeEventDto {
   reason: string;
   purged_document_sessions: number;
@@ -249,6 +253,7 @@ export interface DisplayProtectionSnapshotDto {
 
 export const EVENT_SESSION_LOCKED = "veil://session-locked";
 export const EVENT_SESSION_PURGED = "veil://session-purged";
+export const EVENT_WINDOW_CLOSE_REQUESTED = "veil://window-close-requested";
 export const EVENT_DISPLAY_PROTECTION_STATUS =
   "veil://display-protection-status";
 
@@ -300,6 +305,16 @@ export function closeDocumentSession(
   });
 }
 
+export function setWindowFullscreen(
+  request: SetWindowFullscreenRequest,
+): Promise<void> {
+  return invoke<void>("set_window_fullscreen", { request });
+}
+
+export function approveWindowClose(): Promise<void> {
+  return invoke<void>("approve_window_close");
+}
+
 export function onSessionLocked(
   handler: (payload: SessionPurgeEventDto) => void,
 ): Promise<UnlistenFn> {
@@ -313,6 +328,14 @@ export function onSessionPurged(
 ): Promise<UnlistenFn> {
   return listen<SessionPurgeEventDto>(EVENT_SESSION_PURGED, (event) => {
     handler(event.payload);
+  });
+}
+
+export function onWindowCloseRequested(
+  handler: () => void,
+): Promise<UnlistenFn> {
+  return listen(EVENT_WINDOW_CLOSE_REQUESTED, () => {
+    handler();
   });
 }
 

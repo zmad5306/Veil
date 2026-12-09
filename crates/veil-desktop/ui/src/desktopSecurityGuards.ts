@@ -101,13 +101,25 @@ export interface DesktopWatermarkCoordinatorDeps {
   lockEditorViewportFailClosed: (docId: string, reason: string) => void;
   getDisplayedViewerDocId: () => string | null;
   purgeViewerLocalOnly: (reason: string) => Promise<unknown> | unknown;
+  purgeViewerDocumentLocalOnly?: (
+    docId: string,
+    reason: string,
+  ) => Promise<unknown> | unknown;
   getDisplayedWikiDocId?: () => string | null;
   purgeWikiLocalOnly?: (reason: string) => Promise<unknown> | unknown;
+  purgeWikiDocumentLocalOnly?: (
+    docId: string,
+    reason: string,
+  ) => Promise<unknown> | unknown;
   syncWikiWatermarkSpec?: (docId: string, spec: WatermarkSpecDto) => void;
   syncWikiWatermarkError?: (docId: string, errorMessage: string) => void;
   lockWikiViewportFailClosed?: (docId: string, reason: string) => void;
   getDisplayedLokDocId?: () => string | null;
   purgeLokLocalOnly?: (reason: string) => Promise<unknown> | unknown;
+  purgeLokDocumentLocalOnly?: (
+    docId: string,
+    reason: string,
+  ) => Promise<unknown> | unknown;
   syncLokWatermarkSpec?: (docId: string, spec: WatermarkSpecDto) => void;
   syncLokWatermarkError?: (docId: string, errorMessage: string) => void;
   lockLokViewportFailClosed?: (docId: string, reason: string) => void;
@@ -269,15 +281,7 @@ export class DesktopWatermarkCoordinator {
             this.deps.syncEditorWatermarkError(docId, validation.reason);
             this.deps.syncWikiWatermarkError?.(docId, validation.reason);
             this.deps.syncLokWatermarkError?.(docId, validation.reason);
-            if (this.deps.getDisplayedViewerDocId() === docId) {
-              void this.deps.purgeViewerLocalOnly("watermark_verification_failed");
-            }
-            if (this.deps.getDisplayedWikiDocId?.() === docId) {
-              void this.deps.purgeWikiLocalOnly?.("watermark_verification_failed");
-            }
-            if (this.deps.getDisplayedLokDocId?.() === docId) {
-              void this.deps.purgeLokLocalOnly?.("watermark_verification_failed");
-            }
+            this.purgeAffectedDocumentSubsystems(docId, "watermark_verification_failed");
           }
           return null;
         }
@@ -303,15 +307,7 @@ export class DesktopWatermarkCoordinator {
         this.deps.syncEditorWatermarkError(docId, formattedErr);
         this.deps.syncWikiWatermarkError?.(docId, formattedErr);
         this.deps.syncLokWatermarkError?.(docId, formattedErr);
-        if (this.deps.getDisplayedViewerDocId() === docId) {
-          void this.deps.purgeViewerLocalOnly("watermark_verification_failed");
-        }
-        if (this.deps.getDisplayedWikiDocId?.() === docId) {
-          void this.deps.purgeWikiLocalOnly?.("watermark_verification_failed");
-        }
-        if (this.deps.getDisplayedLokDocId?.() === docId) {
-          void this.deps.purgeLokLocalOnly?.("watermark_verification_failed");
-        }
+        this.purgeAffectedDocumentSubsystems(docId, "watermark_verification_failed");
         return null;
       } finally {
         if (
@@ -398,15 +394,7 @@ export class DesktopWatermarkCoordinator {
     this.deps.lockEditorViewportFailClosed(docId, reason);
     this.deps.lockWikiViewportFailClosed?.(docId, reason);
     this.deps.lockLokViewportFailClosed?.(docId, reason);
-    if (this.deps.getDisplayedViewerDocId() === docId) {
-      void this.deps.purgeViewerLocalOnly("watermark_fail_closed");
-    }
-    if (this.deps.getDisplayedWikiDocId?.() === docId) {
-      void this.deps.purgeWikiLocalOnly?.("watermark_fail_closed");
-    }
-    if (this.deps.getDisplayedLokDocId?.() === docId) {
-      void this.deps.purgeLokLocalOnly?.("watermark_fail_closed");
-    }
+    this.purgeAffectedDocumentSubsystems(docId, "watermark_fail_closed");
     if (this.deps.reportWatermarkFailClosed) {
       void this.deps
         .reportWatermarkFailClosed({
@@ -416,6 +404,26 @@ export class DesktopWatermarkCoordinator {
         .catch(() => undefined);
     }
     this.deps.onRuntimeFailClosed?.(docId, wasAlreadyLocked);
+  }
+
+  private purgeAffectedDocumentSubsystems(docId: string, reason: string): void {
+    if (this.deps.purgeViewerDocumentLocalOnly) {
+      void this.deps.purgeViewerDocumentLocalOnly(docId, reason);
+    } else if (this.deps.getDisplayedViewerDocId() === docId) {
+      void this.deps.purgeViewerLocalOnly(reason);
+    }
+
+    if (this.deps.purgeWikiDocumentLocalOnly) {
+      void this.deps.purgeWikiDocumentLocalOnly(docId, reason);
+    } else if (this.deps.getDisplayedWikiDocId?.() === docId) {
+      void this.deps.purgeWikiLocalOnly?.(reason);
+    }
+
+    if (this.deps.purgeLokDocumentLocalOnly) {
+      void this.deps.purgeLokDocumentLocalOnly(docId, reason);
+    } else if (this.deps.getDisplayedLokDocId?.() === docId) {
+      void this.deps.purgeLokLocalOnly?.(reason);
+    }
   }
 }
 

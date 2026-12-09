@@ -1390,7 +1390,10 @@ test("[#149] M3 & L1: isPromptBusy tracks in-flight JIT submission and main.ts/m
     const triggerSaveHead = wikiSrc.slice(triggerSaveStart, triggerSaveStart + 300);
     assert.ok(triggerSaveHead.includes("this.watermarkFailClosedReason !== null"));
     assert.ok(triggerSaveHead.includes("!this.activeWatermarkSpec"));
-    assert.ok(triggerSaveHead.includes("isEditorSaveBusy()"));
+    assert.ok(
+      triggerSaveHead.includes("this.saveControls.isBusy()") ||
+        triggerSaveHead.includes("isEditorSaveBusy()"),
+    );
   } finally {
     restore();
   }

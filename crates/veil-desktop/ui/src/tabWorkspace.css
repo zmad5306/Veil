@@ -1,0 +1,680 @@
+/* Veil Single-Window Tabbed Multi-Document Workspace Styles (Story #150)
+ * Strict CSP & Design System Contract:
+ * - ZERO bare hex, rgb(), or rgba() color literals (exclusively semantic var(--...) tokens from styles.css).
+ * - Split View ratios are controlled strictly via static classes .split-ratio-30 .. .split-ratio-70 (ZERO .style.*).
+ * - Full-Screen Focus Mode hides outer Veil chrome via .veil-focus-mode while preserving document header, ribbon, watermark, and status bar.
+ */
+
+.hub-shell.tabbed-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 100vh;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+/* Top Tab Bar */
+.veil-tab-bar-host {
+  flex: 0 0 auto;
+  width: 100%;
+}
+
+.veil-tab-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  height: var(--tab-bar-height);
+  min-height: var(--tab-bar-height);
+  padding: 0 8px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border);
+  position: relative;
+  z-index: 30;
+  user-select: none;
+}
+
+.tab-bar-scroll {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.veil-tab-item {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  max-width: 220px;
+  min-width: 110px;
+}
+
+.veil-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 28px 0 10px;
+  border: none;
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+  min-width: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.veil-tab:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.veil-tab.is-active {
+  background: var(--surface);
+  color: var(--text);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.veil-tab-item.is-split-secondary .veil-tab {
+  background: var(--surface-alt);
+  border-bottom-color: var(--accent-border);
+}
+
+.veil-tab-pinned {
+  flex: 0 0 auto;
+  padding: 0 14px 0 10px;
+  border-right: 1px solid var(--border);
+}
+
+.veil-logo-xs {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.veil-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.tab-dirty-dot {
+  color: var(--warn-dot);
+  font-size: 16px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.tab-close-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.7;
+}
+
+.veil-tab-item:hover .tab-close-btn,
+.veil-tab-item.is-active .tab-close-btn,
+.tab-close-btn:focus-visible {
+  opacity: 1;
+}
+
+.tab-close-btn:hover {
+  background: var(--surface-hover);
+  color: var(--danger);
+}
+
+.tab-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.tab-overflow-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.tab-overflow-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.tab-context-menu,
+.tab-overflow-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
+  min-width: 200px;
+  max-width: 280px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tab-context-menu {
+  left: 0;
+  right: auto;
+}
+
+.tab-overflow-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.tab-overflow-row .tab-menu-item {
+  flex: 1 1 auto;
+  padding-right: 28px;
+}
+
+.tab-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tab-menu-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.tab-menu-item.is-active {
+  background: var(--surface-active);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.tab-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tab-menu-item-danger {
+  color: var(--danger);
+}
+
+.tab-overflow-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+
+/* Main Stage Switching */
+.veil-workspace-stage {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.veil-files-hub-pane {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+}
+
+.veil-doc-workspace-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  background: var(--doc-stage-bg);
+}
+
+.tab-view-hidden,
+.doc-tab-pane-hidden {
+  display: none;
+}
+
+/* Split View Container & CSP-Safe Discrete Static Ratio Classes (ZERO .style.*) */
+.doc-split-container {
+  display: grid;
+  grid-template-columns: 1fr;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.doc-split-container.doc-split-active.split-ratio-30 {
+  grid-template-columns: 30fr 6px 70fr;
+}
+
+.doc-split-container.doc-split-active.split-ratio-35 {
+  grid-template-columns: 35fr 6px 65fr;
+}
+
+.doc-split-container.doc-split-active.split-ratio-40 {
+  grid-template-columns: 40fr 6px 60fr;
+}
+
+.doc-split-container.doc-split-active.split-ratio-45 {
+  grid-template-columns: 45fr 6px 55fr;
+}
+
+.doc-split-container.doc-split-active.split-ratio-50 {
+  grid-template-columns: 50fr 6px 50fr;
+}
+
+.doc-split-container.doc-split-active.split-ratio-55 {
+  grid-template-columns: 55fr 6px 45fr;
+}
+
+.doc-split-container.doc-split-active.split-ratio-60 {
+  grid-template-columns: 60fr 6px 40fr;
+}
+
+.doc-split-container.doc-split-active.split-ratio-65 {
+  grid-template-columns: 65fr 6px 35fr;
+}
+
+.doc-split-container.doc-split-active.split-ratio-70 {
+  grid-template-columns: 70fr 6px 30fr;
+}
+
+.doc-split-primary,
+.doc-split-secondary {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.doc-split-divider {
+  width: 6px;
+  background: var(--border);
+  cursor: col-resize;
+  position: relative;
+  transition: background-color 120ms ease;
+}
+
+.doc-split-divider:hover,
+.doc-split-divider:focus-visible,
+.doc-split-divider.is-dragging {
+  background: var(--accent);
+  outline: none;
+}
+
+/* Individual Persistent Document Tab Pane */
+.doc-tab-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  background: var(--doc-stage-bg);
+}
+
+.doc-tab-pane.doc-tab-pane-focused {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+/* Compact Office-Style Document Header */
+.doc-tab-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: var(--doc-header-height);
+  min-height: var(--doc-header-height);
+  padding: 0 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.doc-tab-header-left,
+.doc-tab-header-center,
+.doc-tab-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.doc-tab-header-left {
+  flex: 1 1 0;
+}
+
+.doc-tab-header-center {
+  flex: 0 1 240px;
+}
+
+.doc-tab-header-right {
+  flex: 0 0 auto;
+}
+
+.doc-tab-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.doc-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.doc-badge-clean {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  border: 1px solid var(--ok-border);
+}
+
+.doc-badge-dirty {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border: 1px solid var(--warn-border);
+}
+
+.doc-badge-view-only {
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+.doc-tab-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0 8px;
+  height: 30px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.doc-tab-search-wrap:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.doc-tab-search-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.doc-tab-search-input {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.doc-tab-icon-btn,
+.doc-tab-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.doc-tab-icon-btn:hover,
+.doc-tab-action-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.doc-tab-icon-btn.is-active,
+.doc-tab-action-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.doc-tab-shield-btn {
+  gap: 4px;
+}
+
+.doc-tab-shield-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--ok-dot);
+}
+
+.doc-tab-shield-btn.is-degraded .doc-tab-shield-dot {
+  background: var(--danger);
+}
+
+.doc-tab-share-btn {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.doc-tab-share-btn:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--text-on-accent);
+}
+
+.doc-tab-zoom-select {
+  height: 30px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+
+/* Elevated Document Body Host */
+.doc-tab-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  padding: 12px 16px;
+  background: var(--doc-stage-bg);
+}
+
+.doc-tab-body > .card {
+  flex: 1 1 auto;
+  min-height: 0;
+  box-shadow: var(--shadow-page);
+  background: var(--surface);
+  margin: 0;
+}
+
+/* Compact inner card headers when hosted inside a Wave 3 document tab */
+.doc-tab-pane .lok-card-header,
+.doc-tab-pane .viewer-header,
+.doc-tab-pane .wiki-card-header {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+/* Minimal Bottom Status Bar */
+.doc-tab-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: var(--doc-status-height);
+  min-height: var(--doc-status-height);
+  padding: 0 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.doc-tab-status-left,
+.doc-tab-status-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.doc-tab-status-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-tab-status-encrypted {
+  color: var(--ok-text);
+  font-weight: 500;
+}
+
+.doc-tab-zoom-range {
+  width: 84px;
+  accent-color: var(--accent);
+}
+
+.doc-tab-zoom-readout {
+  min-width: 36px;
+  text-align: right;
+  color: var(--text-secondary);
+}
+
+/* Full-Screen Focus Mode (.veil-focus-mode) */
+.tabbed-shell.veil-focus-mode .veil-tab-bar-host,
+.tabbed-shell.veil-focus-mode .veil-tab-bar,
+.tabbed-shell.veil-focus-mode .veil-files-hub-pane {
+  display: none;
+}
+
+.tabbed-shell.veil-focus-mode .veil-workspace-stage,
+.tabbed-shell.veil-focus-mode .veil-doc-workspace-pane {
+  height: 100vh;
+}
+
+/* Dirty-Tab & Dirty-Window Close Confirmation Modal */
+.dirty-close-modal {
+  max-width: 440px;
+}
+
+.dirty-close-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dirty-close-lead {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.dirty-close-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.dirty-close-file-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.dirty-close-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* Print Suppression (Defense-in-Depth) */
+@media print {
+  .veil-tab-bar,
+  .doc-tab-pane,
+  .doc-split-container,
+  .doc-tab-header,
+  .doc-tab-body,
+  .doc-tab-status-bar {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

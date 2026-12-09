@@ -24,6 +24,7 @@ import { validateWatermarkSpecForOpen } from "./desktopSecurityGuards.ts";
 import {
   clearCanvas2d,
   classifyBlockedShortcut,
+  type PrintAndDlpCoordinator,
 } from "./viewerDlp.ts";
 import type {
   EditorIoCloseResponseDto,
@@ -46,6 +47,7 @@ import {
   type EffectiveCanvasMetrics,
   type TileDescriptor,
 } from "./lokCoords.ts";
+import { isReservedTabWorkspaceShortcutKey } from "./tabWorkspace.ts";
 import {
   defaultLokIpcDeps,
   EVENT_LOK_CELL_ADDRESS,
@@ -105,6 +107,11 @@ export interface LokEditorControllerOptions {
     actionFn: () => Promise<T>,
   ) => Promise<T>;
   getDeviceId?: () => string | undefined;
+  printDlpCoordinator?: PrintAndDlpCoordinator | null;
+  isActivePane?: () => boolean;
+  onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
+  onViewStateChanged?: () => void;
+  onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   tileCacheMaxEntries?: number;
   tileCacheMaxBytes?: number;
   previewCacheMaxEntries?: number;
@@ -294,6 +301,13 @@ export class LokEditorController {
     this.closeBtn.type = "button";
     this.closeBtn.setAttribute("data-lok-close-btn", "true");
     this.closeBtn.addEventListener("click", () => {
+      const activeDocId =
+        this.activeDocument?.document_session_id ??
+        this.loadingDocumentSessionId;
+      if (this.opts.onRequestCloseTab && activeDocId) {
+        void this.opts.onRequestCloseTab(activeDocId);
+        return;
+      }
       void this.closeActiveDocument({
         notifyRust: true,
         reason: "user_close_button",
@@ -496,6 +510,37 @@ export class LokEditorController {
       typeof document !== "undefined" &&
       document.activeElement === this.canvasViewportEl
     );
+  }
+
+  isDocumentDirty(): boolean {
+    return this.isDirty;
+  }
+
+  getZoom(): number {
+    return this.zoom;
+  }
+
+  getStatusSummary(): string {
+    if (!this.activeMetadata) {
+      return "Ready";
+    }
+    const pct = `${Math.round(this.zoom * 100)}%`;
+    if (this.activeMetadata.doc_type === "text") {
+      const { currentPage, totalPages } = computeWriterPageIndicator(
+        this.scrollYCss,
+        this.activeMetadata.height_twips,
+        this.zoom,
+      );
+      return `Page ${currentPage} of ${totalPages} · ${pct}`;
+    }
+    if (this.activeMetadata.doc_type === "spreadsheet") {
+      const activePart = this.activeMetadata.parts[this.activeMetadata.active_part];
+      const sheetName =
+        activePart?.name || `Sheet ${this.activeMetadata.active_part + 1}`;
+      return `${sheetName} · ${this.activeMetadata.parts.length} sheet${this.activeMetadata.parts.length === 1 ? "" : "s"} · ${pct}`;
+    }
+    const totalSlides = Math.max(this.activeMetadata.parts.length, 1);
+    return `Slide ${this.activeMetadata.active_part + 1} of ${totalSlides} · ${pct}`;
   }
 
   focusCanvas(): void {
@@ -964,6 +1009,7 @@ export class LokEditorController {
     const gen = this.renderGeneration;
     this.zoom = clamped;
     this.ribbon.setZoom(clamped);
+    this.opts.onViewStateChanged?.();
     this.tileCache.purgeAll();
     this.updateScrollRanges();
     this.updateWriterPageReadout();
@@ -1439,9 +1485,16 @@ export class LokEditorController {
     return true;
   }
 
-  private async handleSave(rotateKey: boolean): Promise<void> {
+  public async saveDocumentAsync(rotateKey = false): Promise<boolean> {
     if (this.saveBusy || !this.activeDocument || !this.isWatermarkGatePassing()) {
-      return;
+      return false;
+    }
+    return this.handleSave(rotateKey);
+  }
+
+  private async handleSave(rotateKey: boolean): Promise<boolean> {
+    if (this.saveBusy || !this.activeDocument || !this.isWatermarkGatePassing()) {
+      return false;
     }
 
     const seq = this.loadSequence;
@@ -1481,24 +1534,26 @@ export class LokEditorController {
         seq !== this.loadSequence ||
         this.activeDocument?.document_session_id !== docId
       ) {
-        return;
+        return false;
       }
       this.isDirty = false;
       this.updateDirtyBadge();
+      this.opts.onDirtyChanged?.(docId, false);
       this.saveStatusEl.textContent = resp.rotated
         ? `Saved & key rotated (v${resp.document_version})`
         : `Saved (v${resp.document_version})`;
       this.opts.onDocumentSaved?.(resp);
+      return true;
     } catch (err) {
       if (
         seq !== this.loadSequence ||
         this.activeDocument?.document_session_id !== docId
       ) {
-        return;
+        return false;
       }
       if (isJitAuthCancelledError(err)) {
         this.saveStatusEl.textContent = "";
-        return;
+        return false;
       }
       const msg = formatIpcError(err);
       this.saveStatusEl.textContent = "Save failed";
@@ -1508,6 +1563,7 @@ export class LokEditorController {
       } else {
         this.opts.onError?.(msg);
       }
+      return false;
     } finally {
       if (
         seq === this.loadSequence &&
@@ -1615,6 +1671,11 @@ export class LokEditorController {
         return;
       }
 
+      if (isReservedTabWorkspaceShortcutKey(evt)) {
+        evt.preventDefault?.();
+        return;
+      }
+
       if (this.isComposing || evt.isComposing) {
         return;
       }
@@ -1631,9 +1692,12 @@ export class LokEditorController {
       if (this.isComposing || evt.isComposing || !this.isWatermarkGatePassing()) {
         return;
       }
-      // Never forward key_up for blocked DLP shortcuts (F12, Ctrl+S, Ctrl+P, Ctrl+C/X, etc.)
-      // or paste shortcuts intercepted on keydown.
-      if (classifyBlockedShortcut(evt, this.cardEl, true) !== null) {
+      // Never forward key_up for blocked DLP shortcuts (F12, Ctrl+S, Ctrl+P, Ctrl+C/X, etc.),
+      // reserved workspace tab/focus shortcuts, or paste shortcuts intercepted on keydown.
+      if (
+        classifyBlockedShortcut(evt, this.cardEl, true) !== null ||
+        isReservedTabWorkspaceShortcutKey(evt)
+      ) {
         evt.preventDefault?.();
         return;
       }
@@ -2368,14 +2432,38 @@ export class LokEditorController {
       });
     };
 
-    const onBeforePrint = (evt: Event): void => {
-      evt.preventDefault?.();
-      evt.stopImmediatePropagation?.();
-      triggerPrintBlocked();
+    const isExternalEditableInput = (target: EventTarget | null): boolean => {
+      if (
+        !target ||
+        typeof target !== "object" ||
+        this.isNodeInsideCard(target)
+      ) {
+        return false;
+      }
+      const node = target as { tagName?: unknown; isContentEditable?: unknown };
+      const tag =
+        typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        node.isContentEditable === true
+      );
     };
 
     const onWindowKeyDown = (evt: KeyboardEvent): void => {
       if (!this.activeDocument && !this.loadingDocumentSessionId) {
+        return;
+      }
+      const key = (evt.key ?? "").toLowerCase();
+      const isPrintShortcut =
+        Boolean(evt.ctrlKey || evt.metaKey) &&
+        !evt.altKey &&
+        (key === "p" || evt.code === "KeyP");
+      if (!isPrintShortcut && isExternalEditableInput(evt.target)) {
+        return;
+      }
+      const isActive = this.opts.isActivePane ? this.opts.isActivePane() : true;
+      if (!this.isNodeInsideCard(evt.target) && !isActive) {
         return;
       }
       this.handleDlpOrClipboardShortcut(evt);
@@ -2383,6 +2471,34 @@ export class LokEditorController {
 
     const onUnload = (): void => {
       this.purgeLocalOnly("window_unload");
+    };
+
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    window.addEventListener("pagehide", onUnload);
+    window.addEventListener("unload", onUnload);
+
+    this.windowDlpKeyCleanup = () => {
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+    this.unloadCleanup = () => {
+      window.removeEventListener("pagehide", onUnload);
+      window.removeEventListener("unload", onUnload);
+    };
+
+    if (this.opts.printDlpCoordinator) {
+      const lease = this.opts.printDlpCoordinator.acquirePrintGuard({
+        onBeforePrint: triggerPrintBlocked,
+      });
+      this.printCleanup = () => {
+        lease.release();
+      };
+      return;
+    }
+
+    const onBeforePrint = (evt: Event): void => {
+      evt.preventDefault?.();
+      evt.stopImmediatePropagation?.();
+      triggerPrintBlocked();
     };
 
     // Override `window.print` while a LOK document is open (restored on detach)
@@ -2420,13 +2536,7 @@ export class LokEditorController {
     }
 
     window.addEventListener("beforeprint", onBeforePrint, true);
-    window.addEventListener("keydown", onWindowKeyDown, true);
-    window.addEventListener("beforeunload", onUnload);
-    window.addEventListener("pagehide", onUnload);
 
-    this.windowDlpKeyCleanup = () => {
-      window.removeEventListener("keydown", onWindowKeyDown, true);
-    };
     this.printCleanup = () => {
       window.removeEventListener("beforeprint", onBeforePrint, true);
       try {
@@ -2446,10 +2556,6 @@ export class LokEditorController {
       } catch {
         // Ignore non-configurable restore failures.
       }
-    };
-    this.unloadCleanup = () => {
-      window.removeEventListener("beforeunload", onUnload);
-      window.removeEventListener("pagehide", onUnload);
     };
   }
 
@@ -2588,6 +2694,9 @@ export class LokEditorController {
     if (!this.isDirty) {
       this.isDirty = true;
       this.updateDirtyBadge();
+      if (this.activeDocument) {
+        this.opts.onDirtyChanged?.(this.activeDocument.document_session_id, true);
+      }
     }
   }
 

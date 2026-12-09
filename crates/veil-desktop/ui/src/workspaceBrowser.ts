@@ -235,6 +235,17 @@ export interface WorkspaceBrowserHostCallbacks {
       filename: string;
     },
   ) => Promise<boolean | void>;
+  onFocusOpenDocument?: (documentSessionId: string) => void;
+  onOpenDocumentToSide?: (
+    workspaceId: string,
+    resourceId: string,
+    deviceId: string | undefined,
+    hint?: {
+      effectivePermission: EffectivePermission;
+      filename: string;
+      openDocumentSessionId?: string;
+    },
+  ) => Promise<boolean | void> | void;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
   onRenameItem?: (item: HubListItem, newName: string) => Promise<void>;
   onDeleteItem?: (item: HubListItem) => Promise<void>;
@@ -1499,10 +1510,19 @@ export class WorkspaceBrowserController {
       const actionsTd = el("td", "hub-cell-actions");
       const actionsWrap = el("div", "hub-row-actions");
 
+      const focusOnReopen = Boolean(this.host.onFocusOpenDocument);
       const primaryBtn = el(
         "button",
-        item.isOpen ? "btn btn-danger btn-sm" : "btn btn-secondary btn-sm",
-        item.kind === "folder" ? "Open" : item.isOpen ? "Close" : "Open",
+        item.isOpen && !focusOnReopen
+          ? "btn btn-danger btn-sm"
+          : "btn btn-secondary btn-sm",
+        item.kind === "folder"
+          ? "Open"
+          : item.isOpen
+            ? focusOnReopen
+              ? "Switch to Tab"
+              : "Close"
+            : "Open",
       );
       primaryBtn.type = "button";
       primaryBtn.disabled = this.host.isBusy();
@@ -1678,15 +1698,52 @@ export class WorkspaceBrowserController {
       menu.appendChild(btn);
     };
 
+    const focusOnReopen = Boolean(this.host.onFocusOpenDocument);
     const primaryLabel =
       item.kind === "folder"
         ? "Open folder"
         : item.isOpen
-          ? "Close"
+          ? focusOnReopen
+            ? "Switch to Tab"
+            : "Close"
           : "Open";
     addItem("open", primaryLabel, () => {
       this.triggerPrimaryItemAction(item, tree);
     });
+
+    if (item.kind === "file" && this.host.onOpenDocumentToSide && item.resourceId) {
+      const resourceId = item.resourceId;
+      addItem("open-to-side", "Open to the side", () => {
+        if (this.host.isDisplayProtectionBlocked?.()) {
+          this.purgeUiState(false);
+          this.host.requestRender();
+          return;
+        }
+        void this.host.onOpenDocumentToSide?.(
+          tree.workspace_id,
+          resourceId,
+          this.deviceIdInput.trim() || undefined,
+          {
+            effectivePermission: item.effectivePermission,
+            filename: item.name,
+            openDocumentSessionId: item.openDoc?.document_session_id,
+          },
+        );
+      });
+    }
+
+    if (item.kind === "file" && item.isOpen && item.openDoc && focusOnReopen) {
+      const openDocId = item.openDoc.document_session_id;
+      addItem(
+        "close-tab",
+        "Close Tab",
+        () => {
+          void this.host.onCloseDocument(openDocId);
+        },
+        false,
+        true,
+      );
+    }
 
     addItem("details", "Details", () => {
       this.selectedItemKey = item.key;
@@ -1778,7 +1835,11 @@ export class WorkspaceBrowserController {
       return;
     }
     if (item.isOpen && item.openDoc) {
-      void this.host.onCloseDocument(item.openDoc.document_session_id);
+      if (this.host.onFocusOpenDocument) {
+        this.host.onFocusOpenDocument(item.openDoc.document_session_id);
+      } else {
+        void this.host.onCloseDocument(item.openDoc.document_session_id);
+      }
       return;
     }
     if (!item.resourceId) {
