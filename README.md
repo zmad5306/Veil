@@ -1,4 +1,11 @@
-# Veil
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/brand/veil-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/brand/veil-logo-light.svg" />
+    <img src="docs/images/brand/veil-logo-light.svg" alt="Veil" width="36" height="36" align="absmiddle" />
+  </picture>
+  &nbsp;Veil
+</h1>
 
 Zero-knowledge, cross-platform document management and editing system built in Rust.
 
