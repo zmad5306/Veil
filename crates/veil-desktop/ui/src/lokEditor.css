@@ -79,17 +79,6 @@
   gap: 0.5rem;
 }
 
-.lok-passphrase-input {
-  flex: 1 1 220px;
-  min-width: 180px;
-  padding: 0.4rem 0.6rem;
-  border-radius: 0.4rem;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-size: 0.85rem;
-}
-
 .lok-save-status {
   font-size: 0.82rem;
   color: var(--muted);

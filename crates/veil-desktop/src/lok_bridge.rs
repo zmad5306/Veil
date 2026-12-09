@@ -2531,17 +2531,11 @@ impl LokBridgeManager {
                     "resource_id is required when opening a LibreOfficeKit document".to_owned(),
                 )
             })?;
-            let passphrase = request.passphrase.ok_or_else(|| {
-                DesktopError::InvalidInput(
-                    "keystore passphrase is required when opening a LibreOfficeKit document"
-                        .to_owned(),
-                )
-            })?;
             let open_req = OpenDocumentSessionRequest {
                 workspace_id,
                 resource_id,
                 device_id: request.device_id,
-                passphrase,
+                passphrase: request.passphrase,
             };
             let summary = state
                 .open_document_session_with_mode(open_req, Some(CapabilityAccessMode::Editable))

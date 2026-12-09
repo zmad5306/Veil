@@ -86,6 +86,8 @@ import {
   type TileCachePurgeSummary,
 } from "./lokTileCache.ts";
 
+import { isJitAuthCancelledError, type JitAuthActionOptions } from "./jitAuth.ts";
+
 export interface LokEditorControllerOptions {
   ipc?: Partial<LokIpcDeps>;
   onStatusNotice?: (message: string) => void;
@@ -98,6 +100,10 @@ export interface LokEditorControllerOptions {
     doc: OpenDocumentSessionDto | null,
     context?: { workspaceId: string; resourceId: string; filename: string },
   ) => void;
+  runWithJitAuth?: <T>(
+    options: JitAuthActionOptions,
+    actionFn: () => Promise<T>,
+  ) => Promise<T>;
   getDeviceId?: () => string | undefined;
   tileCacheMaxEntries?: number;
   tileCacheMaxBytes?: number;
@@ -152,7 +158,6 @@ export class LokEditorController {
 
   // Save controls bar (OUTSIDE watermark host so close/save stay accessible)
   private readonly saveControlsEl: HTMLElement;
-  private readonly passphraseInput: HTMLInputElement;
   private readonly saveBtn: HTMLButtonElement;
   private readonly saveRotateBtn: HTMLButtonElement;
   private readonly saveStatusEl: HTMLElement;
@@ -302,14 +307,6 @@ export class LokEditorController {
     // --- Save & Key Rotation Controls (OUTSIDE watermark host) ---
     this.saveControlsEl = el("div", "lok-save-controls-host");
     const saveRow = el("div", "lok-save-row");
-    this.passphraseInput = el("input", "lok-passphrase-input");
-    this.passphraseInput.type = "password";
-    this.passphraseInput.autocomplete = "off";
-    this.passphraseInput.placeholder = "Encryption passphrase to save…";
-    this.passphraseInput.setAttribute(
-      "aria-label",
-      "Encryption Passphrase to Save Document",
-    );
 
     this.saveBtn = el("button", "btn btn-primary btn-sm", "Save");
     this.saveBtn.type = "button";
@@ -330,7 +327,6 @@ export class LokEditorController {
     });
 
     this.saveStatusEl = el("span", "lok-save-status", "");
-    saveRow.appendChild(this.passphraseInput);
     saveRow.appendChild(this.saveBtn);
     saveRow.appendChild(this.saveRotateBtn);
     saveRow.appendChild(this.saveStatusEl);
@@ -616,7 +612,6 @@ export class LokEditorController {
     this.watermarkError = reason || "Watermark integrity violation.";
     this.watermarkBadgeEl.textContent = "Security Locked";
     this.ribbon.scrubAllInputs();
-    this.passphraseInput.value = "";
     this.setSaveControlsDisabled(true);
     this.showDlpAlert(
       `Document locked for security (${this.watermarkError}). All unsaved content has been cleared from memory.`,
@@ -767,7 +762,6 @@ export class LokEditorController {
       : "Verifying Watermark";
     this.updateDirtyBadge();
     this.saveStatusEl.textContent = "";
-    this.passphraseInput.value = "";
     this.setSaveControlsDisabled(false);
 
     this.ribbon.configureDocument(
@@ -897,7 +891,6 @@ export class LokEditorController {
     this.watermarkBadgeEl.textContent = "Verifying Watermark";
     this.dirtyBadgeEl.textContent = "Saved";
     this.dirtyBadgeEl.classList.remove("lok-dirty-pill-unsaved");
-    this.passphraseInput.value = "";
     this.saveStatusEl.textContent = "";
     this.conflictBannerEl.textContent = "";
     setHidden(this.conflictBannerEl, true);
@@ -1438,21 +1431,22 @@ export class LokEditorController {
     }
   }
 
+  public triggerSave(rotateKey = false): boolean {
+    if (this.saveBusy || !this.activeDocument || !this.isWatermarkGatePassing()) {
+      return false;
+    }
+    void this.handleSave(rotateKey);
+    return true;
+  }
+
   private async handleSave(rotateKey: boolean): Promise<void> {
     if (this.saveBusy || !this.activeDocument || !this.isWatermarkGatePassing()) {
-      return;
-    }
-    const passphrase = this.passphraseInput.value;
-    // Clear passphrase input synchronously BEFORE any await!
-    this.passphraseInput.value = "";
-    if (!passphrase) {
-      this.saveStatusEl.textContent =
-        "Enter your encryption passphrase to save.";
       return;
     }
 
     const seq = this.loadSequence;
     const docId = this.activeDocument.document_session_id;
+    const filename = this.activeDocument.original_filename;
     this.saveBusy = true;
     this.setSaveControlsDisabled(true);
     setHidden(this.conflictBannerEl, true);
@@ -1460,15 +1454,29 @@ export class LokEditorController {
       ? "Rotating key and saving…"
       : "Encrypting and saving…";
 
+    const actionContext = rotateKey
+      ? `save and rotate the encryption key for ‘${filename}’`
+      : `save ‘${filename}’`;
+
     try {
-      const resp = await this.ipc.lokSaveDocument({
-        document_session_id: docId,
-        device_id: this.opts.getDeviceId?.(),
-        passphrase,
-        expected_session_id: this.activeSessionId,
-        rotate_key: rotateKey,
-        close_after_save: false,
-      });
+      const dispatchSave = () =>
+        this.ipc.lokSaveDocument({
+          document_session_id: docId,
+          device_id: this.opts.getDeviceId?.(),
+          expected_session_id: this.activeSessionId,
+          rotate_key: rotateKey,
+          close_after_save: false,
+        });
+      const resp = this.opts.runWithJitAuth
+        ? await this.opts.runWithJitAuth(
+            {
+              actionContext,
+              requiresVault: true,
+              requiresStepUp: rotateKey,
+            },
+            dispatchSave,
+          )
+        : await dispatchSave();
       if (
         seq !== this.loadSequence ||
         this.activeDocument?.document_session_id !== docId
@@ -1486,6 +1494,10 @@ export class LokEditorController {
         seq !== this.loadSequence ||
         this.activeDocument?.document_session_id !== docId
       ) {
+        return;
+      }
+      if (isJitAuthCancelledError(err)) {
+        this.saveStatusEl.textContent = "";
         return;
       }
       const msg = formatIpcError(err);
@@ -1648,14 +1660,11 @@ export class LokEditorController {
 
     // Host OS clipboard exfiltration, selection, drag & contextmenu blocking across the
     // entire `.lok-card` (titleEl, ribbon, fontSizeSelect, sheet rename <input>, formulaInput,
-    // sheet tabs, slide rail, and canvas). Only `passphraseInput` is exempted for paste/selectstart.
+    // sheet tabs, slide rail, and canvas).
     const blockClipboardEvent = (
       kind: "copy" | "cut" | "paste",
       evt: Event,
     ): void => {
-      if (kind === "paste" && evt.target === this.passphraseInput) {
-        return;
-      }
       const clipEvt = evt as ClipboardEvent;
       try {
         clipEvt.clipboardData?.clearData?.();
@@ -1714,9 +1723,6 @@ export class LokEditorController {
     this.cardEl.addEventListener(
       "selectstart",
       (evt) => {
-        if (evt.target === this.passphraseInput) {
-          return;
-        }
         evt.preventDefault();
         evt.stopImmediatePropagation();
       },
@@ -2237,7 +2243,6 @@ export class LokEditorController {
       this.handledDlpKeyEvents.add(evt);
     };
 
-    const isPassphraseTarget = evt.target === this.passphraseInput;
     const insideStageFrame =
       assumeInsideStageFrame || this.isNodeInsideStageFrame(evt.target);
     const insideCard = insideStageFrame || this.isNodeInsideCard(evt.target);
@@ -2255,9 +2260,13 @@ export class LokEditorController {
 
     if (blocked === "save") {
       blockAndMark();
-      this.showDlpAlert(
-        "Use the Save or Save & Rotate Key buttons above to save your changes.",
-      );
+      if (this.activeDocument && this.isWatermarkGatePassing()) {
+        void this.handleSave(false);
+      } else {
+        this.showDlpAlert(
+          "Use the Save or Save & Rotate Key buttons above to save your changes.",
+        );
+      }
       return true;
     }
 
@@ -2321,7 +2330,6 @@ export class LokEditorController {
 
     const isPasteShortcut =
       insideCard &&
-      !isPassphraseTarget &&
       ((primaryMod && !evt.altKey && matchesKey("v", "KeyV")) ||
         (evt.shiftKey &&
           !evt.ctrlKey &&
@@ -2593,7 +2601,6 @@ export class LokEditorController {
   }
 
   private setSaveControlsDisabled(disabled: boolean): void {
-    this.passphraseInput.disabled = disabled;
     this.saveBtn.disabled = disabled;
     this.saveRotateBtn.disabled = disabled;
   }

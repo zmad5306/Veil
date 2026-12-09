@@ -15,6 +15,7 @@ import {
   createNavIcon,
   createVeilLogoMark,
 } from "../src/icons.ts";
+import { ContextualModalController } from "../src/jitAuth.ts";
 import {
   buildWikiPageVirtualPath,
   WorkspaceBrowserController,
@@ -26,7 +27,6 @@ import {
   evaluateProtectionHealth,
   filterWorkspaceHubItems,
   formatAccessLabel,
-  formatFriendlyStorageBackend,
   formatFriendlySyncStatus,
   getFolderChildrenAtPath,
   shouldTriggerHubSearchShortcut,
@@ -758,7 +758,6 @@ test("evaluateProtectionHealth produces calm healthy state with zero alerts and 
   assert.equal(formatAccessLabel("edit"), "Editable");
   assert.equal(formatAccessLabel("view_only"), "View only");
   assert.equal(formatFriendlySyncStatus("missing_on_storage"), "Unavailable");
-  assert.equal(formatFriendlyStorageBackend("s3"), "Amazon S3");
 });
 
 test("WorkspaceBrowserController supports List/Grid toggle, breadcrumbs, search, + New 5 items, CSP-safe context menu, Details drawer, and purge scrubbing", async () => {
@@ -818,21 +817,28 @@ test("WorkspaceBrowserController supports List/Grid toggle, breadcrumbs, search,
     });
     await controller.attachSyncEventListener();
 
-    // Unlock workspace via the Wave 1 Unlock Workspace form
+    // Open workspace without any persistent passphrase box (Wave 2)
     let root = controller.renderHubWorkspace();
-    const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
-    assert.ok(unlockForm, "expected unlock workspace form when tree is null");
-    const wsInput = findAll(unlockForm, (n) => n.name === "workspace_id")[0];
-    const passInput = findAll(unlockForm, (n) => n.name === "passphrase")[0];
+    const openForm = findAll(root, (n) => n.tagName === "FORM")[0];
+    assert.ok(openForm, "expected open workspace form when tree is null");
+    assert.equal(
+      findAll(openForm, (n) => n.tagName === "INPUT" && n.type === "password").length,
+      0,
+      "Wave 2 open workspace card must contain ZERO password inputs",
+    );
+    const wsInput = findAll(openForm, (n) => n.name === "workspace_id")[0];
     wsInput.value = tree.workspace_id;
-    passInput.value = "test-passphrase";
-    unlockForm.dispatch("submit");
+    openForm.dispatch("submit");
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(passInput.value, "", "passphrase input must be cleared immediately");
     assert.equal(controller.getActiveWorkspaceId(), tree.workspace_id);
 
-    // Re-render unlocked Workspace Hub
+    // Re-render open Workspace Hub and verify ZERO persistent password/passphrase inputs
     root = controller.renderHubWorkspace();
+    assert.equal(
+      findAll(root, (n) => n.tagName === "INPUT" && n.type === "password").length,
+      0,
+      "Wave 2 unlocked Workspace Hub must contain ZERO persistent password/passphrase inputs",
+    );
 
     // Details drawer is collapsed by default
     assert.equal(controller.isDetailsOpen(), false);
@@ -1081,6 +1087,9 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
   };
 
   try {
+    const modalCtrl = new ContextualModalController(() => {
+      renderCount += 1;
+    });
     const controller = new WorkspaceBrowserController({
       getSession: () => session,
       isBusy: () => busyDepth > 0,
@@ -1101,6 +1110,9 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
       setBanner: (notice, error) => {
         banners.push({ notice, error });
       },
+      openContextualModal: (cfg) => {
+        modalCtrl.open(cfg);
+      },
       refreshSnapshot: async () => {},
       onOpenDocument: async (wsId, resId, _dev, _pass, opts) => {
         openedDocs.push({ wsId, resId, opts });
@@ -1117,20 +1129,19 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
       },
     });
 
-    // Before unlock, search input is disabled and focusSearchInput() returns false
+    // Before opening workspace, search input is disabled and focusSearchInput() returns false
     let root = controller.renderHubWorkspace();
     assert.equal(controller.focusSearchInput(), false);
 
-    // Unlock workspace
+    // Open workspace (zero passphrase box)
     const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
     findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
       tree.workspace_id;
-    findAll(unlockForm, (n) => n.name === "passphrase")[0].value = "secret-pass";
     unlockForm.dispatch("submit");
     await new Promise((r) => setTimeout(r, 10));
     root = controller.renderHubWorkspace();
 
-    // 1. + New -> Wiki Page (.md) stops propagation, opens composer, survives outside-click closeTransientMenus(), closes on includeComposer: true
+    // 1. + New -> Wiki Page (.md) stops propagation, opens contextual modal with ZERO password inputs
     const newBtn = findAll(root, (n) => n.classList.contains("hub-new-btn"))[0];
     newBtn.dispatch("click");
     const wikiNewBtn = findAll(
@@ -1144,70 +1155,38 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
       true,
       "+ New menu item click must stopPropagation",
     );
-
-    root = controller.renderHubWorkspace();
-    let composer = findAll(
-      root,
-      (n) => n.classList.contains("hub-inline-composer"),
-    )[0];
-    assert.ok(composer, "expected inline Wiki composer to open");
-    const wikiPassInput = findAll(
-      composer,
-      (n) => n.name === "wiki_page_passphrase",
-    )[0];
-    wikiPassInput.value = "ephemeral-secret";
-
-    // Outside click calls closeTransientMenus() -> MUST NOT close composer or wipe active form
-    assert.equal(controller.closeTransientMenus(), false);
-    root = controller.renderHubWorkspace();
+    assert.equal(modalCtrl.getActiveKind(), "new_wiki_page");
+    let modal = modalCtrl.renderModal();
+    assert.ok(modal, "expected contextual New Wiki Page modal to open");
     assert.equal(
-      findAll(root, (n) => n.classList.contains("hub-inline-composer")).length,
-      1,
-      "outside-click closeTransientMenus() must leave inline composer open",
-    );
-
-    // Escape calls closeTransientMenus({ includeComposer: true }) -> closes composer and scrubs passphrase
-    const composerPassBeforeEsc = findAll(
-      root,
-      (n) => n.name === "wiki_page_passphrase",
-    )[0];
-    composerPassBeforeEsc.value = "esc-secret";
-    assert.equal(controller.closeTransientMenus({ includeComposer: true }), true);
-    assert.equal(
-      composerPassBeforeEsc.value,
-      "",
-      "Escape dismissal must scrub composer passphrase input",
-    );
-    root = controller.renderHubWorkspace();
-    assert.equal(
-      findAll(root, (n) => n.classList.contains("hub-inline-composer")).length,
+      findAll(modal, (n) => n.tagName === "INPUT" && n.type === "password").length,
       0,
+      "contextual New Wiki Page modal must contain ZERO password inputs",
     );
 
-    // Re-open composer and submit -> sequential runAction (no nesting) and downstream open error is NOT masked
+    // Outside click calls closeTransientMenus() -> MUST NOT close contextual modal
+    assert.equal(controller.closeTransientMenus(), false);
+    assert.equal(modalCtrl.isOpen(), true);
+
+    // Escape closes contextual modal cleanly
+    assert.equal(modalCtrl.close(), true);
+    assert.equal(modalCtrl.isOpen(), false);
+
+    // Re-open contextual modal and submit -> sequential runAction (no nesting) and downstream open error is NOT masked
     findAll(root, (n) => n.classList.contains("hub-new-btn"))[0].dispatch("click");
     findAll(
       root,
       (n) => n.getAttribute("data-new-item") === "wiki",
     )[0].dispatch("click");
-    root = controller.renderHubWorkspace();
-    composer = findAll(
-      root,
-      (n) => n.classList.contains("hub-inline-composer"),
-    )[0];
-    findAll(composer, (n) => n.name === "wiki_page_title")[0].value =
+    modal = modalCtrl.renderModal();
+    findAll(modal, (n) => n.name === "wiki_page_title")[0].value =
       "Q4 Security Runbook";
-    const submitPass = findAll(
-      composer,
-      (n) => n.name === "wiki_page_passphrase",
-    )[0];
-    submitPass.value = "secret-pass";
+    const modalForm = findAll(modal, (n) => n.tagName === "FORM")[0];
     maxConcurrentRunAction = 0;
     failNextOpenDocument = true;
     banners.length = 0;
-    composer.dispatch("submit");
+    modalForm.dispatch("submit");
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(submitPass.value, "", "passphrase input scrubbed on submit");
     assert.equal(
       maxConcurrentRunAction,
       1,
@@ -1220,14 +1199,9 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
       "downstream onOpenDocument error must NOT be masked by a trailing success banner",
     );
     failNextOpenDocument = false;
-    root = controller.renderHubWorkspace();
-    assert.equal(
-      findAll(root, (n) => n.classList.contains("hub-inline-composer")).length,
-      0,
-      "inline composer closes after successful wiki creation",
-    );
+    assert.equal(modalCtrl.isOpen(), false);
 
-    // 2. Empty-state "New Wiki Page" button stops propagation and opens composer
+    // 2. Empty-state "New Wiki Page" button stops propagation and opens contextual modal
     const noWikiTree = {
       ...createSampleTree(),
       nodes: createSampleTree().nodes.filter((n) => n.name !== "Handbook.md"),
@@ -1236,7 +1210,7 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
     const prevInvoke = mockTauriInternals.invoke;
     mockTauriInternals.invoke = async (cmd) =>
       cmd === "browse_workspace_tree" ? noWikiTree : prevInvoke(cmd);
-    await controller.reloadActiveWorkspaceTree("secret-pass");
+    await controller.reloadActiveWorkspaceTree();
     mockTauriInternals.invoke = prevInvoke;
     controller.setNavSection("wiki");
     root = controller.renderHubWorkspace();
@@ -1251,12 +1225,8 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
       true,
       "empty-state New Wiki Page click must stopPropagation",
     );
-    root = controller.renderHubWorkspace();
-    assert.equal(
-      findAll(root, (n) => n.classList.contains("hub-inline-composer")).length,
-      1,
-    );
-    controller.closeTransientMenus({ includeComposer: true });
+    assert.equal(modalCtrl.getActiveKind(), "new_wiki_page");
+    modalCtrl.close();
 
     // 3. setConflictsOnly(true) from "wiki" transitions navSection to "my_files" & invokes requestRender()
     controller.setNavSection("wiki");
@@ -1270,7 +1240,7 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
     controller.setConflictsOnly(false);
 
     // Reload full tree for List/Grid dblclick, search breadcrumb reset, disabled menu, and purge checks
-    await controller.reloadActiveWorkspaceTree("secret-pass");
+    await controller.reloadActiveWorkspaceTree();
     root = controller.renderHubWorkspace();
 
     // 4. Single-clicking a List row & file name button updates .is-selected IN PLACE (no DOM replacement) so dblclick works
@@ -1318,17 +1288,14 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
     assert.equal(pdfRowAfter.classList.contains("is-selected"), true);
     assert.equal(rowAfter.classList.contains("is-selected"), false);
 
-    // dblclick on the same row triggers open (using Wave 1 passphrase strip) and clears passphrase
-    const stripPassInput = findAll(
-      root,
-      (n) => n.name === "passphrase" && n.type === "password",
-    )[0];
-    assert.ok(stripPassInput, "expected Wave 1 passphrase strip input");
-    stripPassInput.value = "secret-pass";
+    // dblclick on the same row triggers open directly without any passphrase box (Wave 2)
+    assert.equal(
+      findAll(root, (n) => n.tagName === "INPUT" && n.type === "password").length,
+      0,
+    );
     const openedBeforeDbl = openedDocs.length;
     pdfRowAfter.dispatch("dblclick");
     assert.equal(openedDocs.length, openedBeforeDbl + 1);
-    assert.equal(stripPassInput.value, "");
 
     // 5. Disabled View-only context menu buttons ignore synthetic click dispatch
     pdfRowAfter.dispatch("contextmenu");
@@ -1506,6 +1473,7 @@ test("Iteration 3 regressions: handleCreateWikiPage aborts onOpenDocument on rel
   };
 
   try {
+    const modalCtrl = new ContextualModalController(() => {});
     const controller = new WorkspaceBrowserController({
       getSession: () => session,
       isBusy: () => false,
@@ -1523,6 +1491,9 @@ test("Iteration 3 regressions: handleCreateWikiPage aborts onOpenDocument on rel
       setBanner: (notice, error) => {
         banners.push({ notice, error });
       },
+      openContextualModal: (cfg) => {
+        modalCtrl.open(cfg);
+      },
       refreshSnapshot: async () => {},
       onOpenDocument: async (wsId, resId, _dev, _pass, opts) => {
         openedDocs.push({ wsId, resId, opts });
@@ -1535,7 +1506,7 @@ test("Iteration 3 regressions: handleCreateWikiPage aborts onOpenDocument on rel
       requestRender: () => {},
     });
 
-    // Helper to unlock workspace cleanly
+    // Helper to open workspace cleanly
     const unlockWorkspace = async () => {
       displayProtectionBlocked = false;
       browseBehavior = "ok";
@@ -1544,8 +1515,6 @@ test("Iteration 3 regressions: handleCreateWikiPage aborts onOpenDocument on rel
       const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
       findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
         conflictTree.workspace_id;
-      findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
-        "secret-pass";
       unlockForm.dispatch("submit");
       await new Promise((r) => setTimeout(r, 15));
       return controller.renderHubWorkspace();
@@ -1560,15 +1529,9 @@ test("Iteration 3 regressions: handleCreateWikiPage aborts onOpenDocument on rel
         root,
         (n) => n.getAttribute("data-new-item") === "wiki",
       )[0].dispatch("click");
-      root = controller.renderHubWorkspace();
-      const composer = findAll(
-        root,
-        (n) => n.classList.contains("hub-inline-composer"),
-      )[0];
-      findAll(composer, (n) => n.name === "wiki_page_title")[0].value = title;
-      findAll(composer, (n) => n.name === "wiki_page_passphrase")[0].value =
-        "secret-pass";
-      composer.dispatch("submit");
+      const modal = modalCtrl.renderModal();
+      findAll(modal, (n) => n.name === "wiki_page_title")[0].value = title;
+      findAll(modal, (n) => n.tagName === "FORM")[0].dispatch("submit");
       await new Promise((r) => setTimeout(r, 20));
     };
 
@@ -1741,8 +1704,6 @@ test("PR #155 review Fix 2: global Cmd/Ctrl+K search shortcut does not hijack LO
     const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
     findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
       tree.workspace_id;
-    findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
-      "secret-pass";
     unlockForm.dispatch("submit");
     await new Promise((r) => setTimeout(r, 15));
     root = controller.renderHubWorkspace();
@@ -1828,10 +1789,18 @@ test("PR #155 review Fix 2: global Cmd/Ctrl+K search shortcut does not hijack LO
     );
 
     // 3. Verify main.ts wires lokController.hasCanvasFocus() guard before focusSearchInput()
-    const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+    const mainSrc = fs
+      .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
     const listenerStart = mainSrc.indexOf("function attachGlobalHubListeners(");
     assert.notEqual(listenerStart, -1);
-    const listenerBody = mainSrc.slice(listenerStart, listenerStart + 1600);
+    const nextTopLevelFnMatch = /\n(?:async\s+)?function\s+/.exec(
+      mainSrc.slice(listenerStart + 1),
+    );
+    const listenerEnd = nextTopLevelFnMatch
+      ? listenerStart + 1 + nextTopLevelFnMatch.index
+      : mainSrc.length;
+    const listenerBody = mainSrc.slice(listenerStart, listenerEnd);
     const lokGuardIdx = listenerBody.indexOf("lokController.hasCanvasFocus()");
     const focusSearchIdx = listenerBody.indexOf(
       "workspaceBrowser.focusSearchInput()",
@@ -1840,6 +1809,11 @@ test("PR #155 review Fix 2: global Cmd/Ctrl+K search shortcut does not hijack LO
       lokGuardIdx,
       -1,
       "attachGlobalHubListeners must guard Cmd/Ctrl+K with lokController.hasCanvasFocus()",
+    );
+    assert.notEqual(
+      focusSearchIdx,
+      -1,
+      "attachGlobalHubListeners must invoke workspaceBrowser.focusSearchInput()",
     );
     assert.ok(
       lokGuardIdx < focusSearchIdx,
@@ -1891,6 +1865,7 @@ test("PR #155 review Fix 3: handleCreateWikiPage blocks wiki_create_page IPC whe
   globalThis.window = { __TAURI_INTERNALS__: mockTauriInternals };
 
   try {
+    const modalCtrl = new ContextualModalController(() => {});
     const controller = new WorkspaceBrowserController({
       getSession: () => session,
       isBusy: () => false,
@@ -1899,6 +1874,9 @@ test("PR #155 review Fix 3: handleCreateWikiPage blocks wiki_create_page IPC whe
         await fn();
       },
       setBanner: () => {},
+      openContextualModal: (cfg) => {
+        modalCtrl.open(cfg);
+      },
       refreshSnapshot: async () => {},
       onOpenDocument: async () => {
         openDocCalls += 1;
@@ -1908,17 +1886,15 @@ test("PR #155 review Fix 3: handleCreateWikiPage blocks wiki_create_page IPC whe
       requestRender: () => {},
     });
 
-    // Unlock workspace while display protection is healthy
+    // Open workspace while display protection is healthy
     let root = controller.renderHubWorkspace();
     const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
     findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
       tree.workspace_id;
-    findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
-      "secret-pass";
     unlockForm.dispatch("submit");
     await new Promise((r) => setTimeout(r, 15));
 
-    // Open Wiki composer, fill title & passphrase, then degrade display protection BEFORE submit
+    // Open contextual New Wiki Page modal, fill title, then degrade display protection BEFORE submit
     root = controller.renderHubWorkspace();
     findAll(root, (n) => n.classList.contains("hub-new-btn"))[0].dispatch(
       "click",
@@ -1927,20 +1903,12 @@ test("PR #155 review Fix 3: handleCreateWikiPage blocks wiki_create_page IPC whe
       root,
       (n) => n.getAttribute("data-new-item") === "wiki",
     )[0].dispatch("click");
-    root = controller.renderHubWorkspace();
-    const composer = findAll(root, (n) =>
-      n.classList.contains("hub-inline-composer"),
-    )[0];
-    const titleInput = findAll(composer, (n) => n.name === "wiki_page_title")[0];
-    const passInput = findAll(
-      composer,
-      (n) => n.name === "wiki_page_passphrase",
-    )[0];
+    const modal = modalCtrl.renderModal();
+    const titleInput = findAll(modal, (n) => n.name === "wiki_page_title")[0];
     titleInput.value = "Sensitive Page";
-    passInput.value = "super-secret-passphrase";
 
     displayProtectionBlocked = true;
-    composer.dispatch("submit");
+    findAll(modal, (n) => n.tagName === "FORM")[0].dispatch("submit");
     await new Promise((r) => setTimeout(r, 20));
 
     assert.equal(
@@ -1952,11 +1920,6 @@ test("PR #155 review Fix 3: handleCreateWikiPage blocks wiki_create_page IPC whe
       openDocCalls,
       0,
       "onOpenDocument must NOT be invoked when display protection is blocked",
-    );
-    assert.equal(
-      passInput.value,
-      "",
-      "wiki passphrase input must be scrubbed immediately on submit",
     );
     assert.equal(
       controller.getActiveTree(),
@@ -2028,22 +1991,17 @@ test("PR #155 review Fix 4: recordRecentOpen populates Recent only after onOpenD
       requestRender: () => {},
     });
 
-    // Unlock workspace
+    // Open workspace
     let root = controller.renderHubWorkspace();
     const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
     findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
       tree.workspace_id;
-    findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
-      "secret-pass";
     unlockForm.dispatch("submit");
     await new Promise((r) => setTimeout(r, 15));
 
     const clickOpenOnFile = async (filename) => {
       controller.setNavSection("my_files");
       root = controller.renderHubWorkspace();
-      const passInput = findAll(root, (n) => n.name === "passphrase")[0];
-      assert.ok(passInput, "expected open passphrase input");
-      passInput.value = "secret-pass";
       const rows = findAll(root, (n) => n.tagName === "TR" && n.getAttribute("data-item-key"));
       const targetRow = rows.find((r) =>
         findAll(r, (n) => n.classList.contains("hub-item-name-btn")).some(
@@ -2189,10 +2147,19 @@ test("PR #155 review Fix 5: switching Settings modal tabs clears auth secret inp
   ]);
 
   // Verify main.ts wires clearAuthSecretInputs into Settings modal tab click handler
-  const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+  const mainSrc = fs
+    .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
   const tabAttrIdx = mainSrc.indexOf('setAttribute("data-settings-tab"');
   assert.notEqual(tabAttrIdx, -1);
-  const tabHandlerSlice = mainSrc.slice(tabAttrIdx, tabAttrIdx + 420);
+  const tabBarEndIdx = mainSrc.indexOf(
+    "dialog.appendChild(tabBar)",
+    tabAttrIdx,
+  );
+  const tabHandlerSlice = mainSrc.slice(
+    tabAttrIdx,
+    tabBarEndIdx !== -1 ? tabBarEndIdx : tabAttrIdx + 600,
+  );
   assert.ok(
     tabHandlerSlice.includes("switchSettingsModalTab(") &&
       tabHandlerSlice.includes("clearAuthSecretInputs"),
@@ -2277,6 +2244,7 @@ test("PR #155 review Fix 6: buildWikiPageVirtualPath strips '..' before collapsi
   globalThis.window = { __TAURI_INTERNALS__: mockTauriInternals };
 
   try {
+    const modalCtrl = new ContextualModalController(() => {});
     const controller = new WorkspaceBrowserController({
       getSession: () => session,
       isBusy: () => false,
@@ -2284,6 +2252,9 @@ test("PR #155 review Fix 6: buildWikiPageVirtualPath strips '..' before collapsi
         await fn();
       },
       setBanner: () => {},
+      openContextualModal: (cfg) => {
+        modalCtrl.open(cfg);
+      },
       refreshSnapshot: async () => {},
       onOpenDocument: async () => true,
       onCloseDocument: async () => {},
@@ -2294,8 +2265,6 @@ test("PR #155 review Fix 6: buildWikiPageVirtualPath strips '..' before collapsi
     const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
     findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
       tree.workspace_id;
-    findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
-      "secret-pass";
     unlockForm.dispatch("submit");
     await new Promise((r) => setTimeout(r, 15));
 
@@ -2307,15 +2276,10 @@ test("PR #155 review Fix 6: buildWikiPageVirtualPath strips '..' before collapsi
       root,
       (n) => n.getAttribute("data-new-item") === "wiki",
     )[0].dispatch("click");
-    root = controller.renderHubWorkspace();
-    const composer = findAll(root, (n) =>
-      n.classList.contains("hub-inline-composer"),
-    )[0];
-    findAll(composer, (n) => n.name === "wiki_page_title")[0].value =
+    const modal = modalCtrl.renderModal();
+    findAll(modal, (n) => n.name === "wiki_page_title")[0].value =
       "foo/../bar";
-    findAll(composer, (n) => n.name === "wiki_page_passphrase")[0].value =
-      "secret-pass";
-    composer.dispatch("submit");
+    findAll(modal, (n) => n.tagName === "FORM")[0].dispatch("submit");
     await new Promise((r) => setTimeout(r, 20));
 
     assert.deepEqual(createdPaths, ["/foo/bar.md"]);
@@ -2333,4 +2297,137 @@ test("PR #155 review Fix 6: buildWikiPageVirtualPath strips '..' before collapsi
     }
   }
 });
+
+test("[#149] createFolderInCurrentFolder preserves currentFolderPath for nested folders and buildWikiPageVirtualPath normalizes backslashes and '.' segments", async () => {
+  // Pure normalization cases (backslash, single-dot, and existing PR #155 invariants)
+  assert.equal(buildWikiPageVirtualPath("/", "a\\b"), "/a/b.md");
+  assert.equal(buildWikiPageVirtualPath("/", "foo/./bar"), "/foo/bar.md");
+  assert.equal(buildWikiPageVirtualPath("/Docs", "a\\./b\\..\\c"), "/a/b/c.md");
+  assert.equal(buildWikiPageVirtualPath("/", "foo/../bar"), "/foo/bar.md");
+  assert.equal(buildWikiPageVirtualPath("/", "../escape"), "/escape.md");
+  assert.equal(buildWikiPageVirtualPath("/", "/a//b"), "/a/b.md");
+  assert.equal(buildWikiPageVirtualPath("/", ".hidden"), "/.hidden.md");
+  assert.equal(buildWikiPageVirtualPath("/Projects", "."), "/Projects/Untitled Page.md");
+
+  // End-to-end nested folder creation via WorkspaceBrowserController
+  const restoreDoc = installMockDocument();
+  const prevWindow = globalThis.window;
+  const prevTauri = globalThis.__TAURI_INTERNALS__;
+  const tree = createSampleTree();
+  tree.nodes.unshift({
+    kind: "folder",
+    name: "Projects",
+    path: "/Projects",
+    file_count: 0,
+    conflict_count: 0,
+    children: [],
+  });
+  const session = createSampleSession();
+  const createdPaths = [];
+  const mockTauriInternals = {
+    invoke: async (cmd, payload) => {
+      if (cmd === "browse_workspace_tree") return tree;
+      if (cmd === "get_workspace_sync_state") return tree.sync_snapshot;
+      if (cmd === "wiki_create_page") {
+        createdPaths.push(payload?.request?.virtual_path);
+        return {
+          resource_id: `res_folder_${createdPaths.length}`,
+          virtual_path: payload?.request?.virtual_path,
+        };
+      }
+      if (cmd === "plugin:event|listen") return 1;
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    },
+    transformCallback: () => 1,
+    unregisterCallback: () => {},
+  };
+  globalThis.__TAURI_INTERNALS__ = mockTauriInternals;
+  globalThis.window = { __TAURI_INTERNALS__: mockTauriInternals };
+
+  try {
+    const modalCtrl = new ContextualModalController(() => {});
+    const controller = new WorkspaceBrowserController({
+      getSession: () => session,
+      isBusy: () => false,
+      runAction: async (fn) => {
+        await fn();
+      },
+      setBanner: () => {},
+      openContextualModal: (cfg) => {
+        modalCtrl.open(cfg);
+      },
+      refreshSnapshot: async () => {},
+      onOpenDocument: async () => true,
+      onCloseDocument: async () => {},
+      requestRender: () => {},
+    });
+
+    // Open workspace
+    let root = controller.renderHubWorkspace();
+    const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
+    findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
+      tree.workspace_id;
+    unlockForm.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Navigate into "/Projects" folder
+    root = controller.renderHubWorkspace();
+    const projectsBtn = findAll(
+      root,
+      (n) =>
+        n.classList.contains("hub-item-name-btn") &&
+        n.textContent === "Projects",
+    )[0];
+    assert.ok(projectsBtn, "expected Projects folder row");
+    projectsBtn.dispatch("click");
+
+    // Create folder "Board Materials" via contextual New Folder modal while inside "/Projects"
+    root = controller.renderHubWorkspace();
+    const rootCrumb = findAll(root, (n) =>
+      n.classList.contains("hub-breadcrumb-link"),
+    )[0];
+    assert.ok(rootCrumb, "expected root breadcrumb link while inside /Projects");
+    findAll(root, (n) => n.classList.contains("hub-new-btn"))[0].dispatch(
+      "click",
+    );
+    findAll(
+      root,
+      (n) => n.getAttribute("data-new-item") === "folder",
+    )[0].dispatch("click");
+    const modal = modalCtrl.renderModal();
+    assert.ok(
+      collectText(modal).includes("/Projects"),
+      "New Folder modal should display current folder /Projects",
+    );
+    findAll(modal, (n) => n.name === "folder_name")[0].value = "Board Materials";
+    findAll(modal, (n) => n.tagName === "FORM")[0].dispatch("submit");
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(
+      createdPaths,
+      ["/Projects/Board Materials/Readme.md"],
+      "creating a folder inside /Projects must produce /Projects/Board Materials/Readme.md",
+    );
+
+    // At root folder "/", creating folder "Archive" produces "/Archive/Readme.md"
+    await controller.createFolderInCurrentFolder("Archive");
+    assert.deepEqual(createdPaths, [
+      "/Projects/Board Materials/Readme.md",
+      "/Archive/Readme.md",
+    ]);
+  } finally {
+    restoreDoc();
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    if (prevTauri === undefined) {
+      delete globalThis.__TAURI_INTERNALS__;
+    } else {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
 

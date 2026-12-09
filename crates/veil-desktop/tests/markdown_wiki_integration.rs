@@ -722,7 +722,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some("dev_owner_wiki".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -747,7 +747,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
                 workspace_id: ws_id.clone(),
                 resource_id: runbook_res.clone(),
                 device_id: Some("dev_owner_wiki".to_owned()),
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -798,7 +798,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: opened.document.document_session_id,
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 device_id: Some("dev_owner_wiki".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -820,7 +820,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             workspace_id: ws_id.clone(),
             virtual_path: "/Guides/Guide.md".to_owned(),
             initial_content: SecretText::new(format!("# Main Guide\n\n{sentinel_guide}\n")),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_owner_wiki".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -838,7 +838,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             workspace_id: ws_id.clone(),
             virtual_path: "/Guides/guide.md".to_owned(),
             initial_content: SecretText::new("# Dup\n".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_owner_wiki".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -858,7 +858,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
                 workspace_id: ws_id.clone(),
                 resource_id: created_guide.resource_id.clone(),
                 device_id: Some("dev_owner_wiki".to_owned()),
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -875,7 +875,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             parent_virtual_path: "/Guides/Guide.md".to_owned(),
             subpage_title: "Quickstart".to_owned(),
             initial_content: SecretText::new(format!("# Quickstart\n\n{sentinel_subpage}\n")),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_owner_wiki".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -910,7 +910,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
                 workspace_id: ws_id.clone(),
                 resource_id: created_guide.resource_id.clone(),
                 device_id: Some("dev_owner_wiki".to_owned()),
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -944,7 +944,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: reopened_promoted.document.document_session_id,
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 device_id: Some("dev_owner_wiki".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -965,7 +965,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
             parent_virtual_path: "/Guides/Guide/Readme.md".to_owned(),
             subpage_title: "Troubleshooting".to_owned(),
             initial_content: SecretText::new("# Troubleshooting\n".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_owner_wiki".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -983,7 +983,7 @@ async fn editable_markdown_dot_markdown_create_promote_and_key_rotating_save_end
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some("dev_owner_wiki".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1079,7 +1079,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
                 workspace_id: ws_id.clone(),
                 resource_id: doc_res.clone(),
                 device_id: Some("dev_viewer_vo".to_owned()),
-                passphrase: SecretText::new(viewer_pass.to_owned()),
+                passphrase: Some(SecretText::new(viewer_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: false,
             },
@@ -1096,7 +1096,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
             workspace_id: ws_id.clone(),
             virtual_path: "/Unauthorized.md".to_owned(),
             initial_content: SecretText::new("# Nope\n".to_owned()),
-            passphrase: SecretText::new(viewer_pass.to_owned()),
+            passphrase: Some(SecretText::new(viewer_pass.to_owned())),
             device_id: Some("dev_viewer_vo".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1117,7 +1117,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
             parent_virtual_path: "/Policy.md".to_owned(),
             subpage_title: "Nope".to_owned(),
             initial_content: SecretText::new("# Nope\n".to_owned()),
-            passphrase: SecretText::new(viewer_pass.to_owned()),
+            passphrase: Some(SecretText::new(viewer_pass.to_owned())),
             device_id: Some("dev_viewer_vo".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1136,7 +1136,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
             workspace_id: ws_id.clone(),
             resource_id: doc_res.clone(),
             device_id: Some("dev_viewer_vo".to_owned()),
-            passphrase: SecretText::new(viewer_pass.to_owned()),
+            passphrase: Some(SecretText::new(viewer_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1240,7 +1240,7 @@ async fn view_only_markdown_and_security_gates_fail_closed_with_zero_writes() {
                 workspace_id: ws_id.clone(),
                 virtual_path: "/Blocked.md".to_owned(),
                 initial_content: SecretText::new("# Blocked\n".to_owned()),
-                passphrase: SecretText::new(viewer_pass.to_owned()),
+                passphrase: Some(SecretText::new(viewer_pass.to_owned())),
                 device_id: Some("dev_viewer_vo".to_owned()),
                 expected_session_id: Some(session_id),
                 cipher_suite: None,
@@ -1343,7 +1343,7 @@ async fn wiki_works_agnostically_on_in_memory_storage_backend_and_enforces_expir
             workspace_id: ws_id.clone(),
             virtual_path: "/Design.md".to_owned(),
             initial_content: SecretText::new("# Design\n".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_mem_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1361,7 +1361,7 @@ async fn wiki_works_agnostically_on_in_memory_storage_backend_and_enforces_expir
             parent_virtual_path: "/Design.md".to_owned(),
             subpage_title: "RFC-01".to_owned(),
             initial_content: SecretText::new("# RFC-01\n".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_mem_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1383,7 +1383,7 @@ async fn wiki_works_agnostically_on_in_memory_storage_backend_and_enforces_expir
                 workspace_id: ws_id.clone(),
                 resource_id: page.resource_id.clone(),
                 device_id: Some("dev_mem_owner".to_owned()),
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1411,7 +1411,7 @@ async fn wiki_works_agnostically_on_in_memory_storage_backend_and_enforces_expir
             workspace_id: ws_id.clone(),
             virtual_path: "/AfterExpiry.md".to_owned(),
             initial_content: SecretText::new("# Expired\n".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_mem_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1514,7 +1514,7 @@ async fn wiki_ipc_rejects_double_slash_parent_and_spoofed_view_only_mime_or_magi
                 parent_virtual_path: bad_parent.to_owned(),
                 subpage_title: "Sub".to_owned(),
                 initial_content: SecretText::new("# Sub\n".to_owned()),
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 device_id: Some("dev_hardening_owner".to_owned()),
                 expected_session_id: Some(session_id),
                 cipher_suite: None,
@@ -1537,7 +1537,7 @@ async fn wiki_ipc_rejects_double_slash_parent_and_spoofed_view_only_mime_or_magi
                 workspace_id: ws_id.clone(),
                 resource_id: res_id,
                 device_id: Some("dev_hardening_owner".to_owned()),
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
             })
             .await
             .unwrap();
@@ -1576,7 +1576,7 @@ async fn wiki_ipc_rejects_double_slash_parent_and_spoofed_view_only_mime_or_magi
                 workspace_id: ws_id.clone(),
                 resource_id: spoof_pdf_res,
                 device_id: Some("dev_hardening_owner".to_owned()),
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1596,7 +1596,7 @@ async fn wiki_ipc_rejects_double_slash_parent_and_spoofed_view_only_mime_or_magi
                 workspace_id: ws_id.clone(),
                 resource_id: valid_res,
                 device_id: Some("dev_hardening_owner".to_owned()),
-                passphrase: SecretText::new(owner_pass.to_owned()),
+                passphrase: Some(SecretText::new(owner_pass.to_owned())),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1721,7 +1721,7 @@ async fn wiki_subpage_and_breadcrumbs_promote_demoted_index_alongside_readme() {
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some("dev_prec_owner".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1787,7 +1787,7 @@ async fn wiki_subpage_and_breadcrumbs_promote_demoted_index_alongside_readme() {
             parent_virtual_path: "/Precedence/index.md".to_owned(),
             subpage_title: "Child Note".to_owned(),
             initial_content: SecretText::new("# Child Note\n".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_prec_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1822,7 +1822,7 @@ async fn wiki_subpage_and_breadcrumbs_promote_demoted_index_alongside_readme() {
             parent_virtual_path: "/Precedence/Readme.md".to_owned(),
             subpage_title: "Direct Sibling".to_owned(),
             initial_content: SecretText::new("# Direct Sibling\n".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_prec_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1844,7 +1844,7 @@ async fn wiki_subpage_and_breadcrumbs_promote_demoted_index_alongside_readme() {
             parent_virtual_path: "/index.md".to_owned(),
             subpage_title: "Root Child".to_owned(),
             initial_content: SecretText::new("# Root Child\n".to_owned()),
-            passphrase: SecretText::new(owner_pass.to_owned()),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
             device_id: Some("dev_prec_owner".to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -2049,7 +2049,7 @@ async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
             initial_content: SecretText::new(
                 "# Secret Subpage\nRestricted to active recipients.\n".to_owned(),
             ),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
             device_id: Some("dev_promo_alice".to_owned()),
             expected_session_id: Some(alice_session_id),
             cipher_suite: None,
@@ -2071,7 +2071,7 @@ async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: ws_id.clone(),
             resource_id: promoted.resource_id.clone(),
-            passphrase: SecretText::new(bob_pass.to_owned()),
+            passphrase: Some(SecretText::new(bob_pass.to_owned())),
             device_id: Some("dev_promo_bob".to_owned()),
         })
         .await
@@ -2083,7 +2083,7 @@ async fn wiki_leaf_promotion_does_not_resurrect_revoked_parent_collaborator() {
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: ws_id.clone(),
             resource_id: promoted.resource_id.clone(),
-            passphrase: SecretText::new(charlie_pass.to_owned()),
+            passphrase: Some(SecretText::new(charlie_pass.to_owned())),
             device_id: Some("dev_promo_charlie".to_owned()),
         })
         .await
@@ -2210,7 +2210,7 @@ async fn wiki_leaf_promotion_succeeds_for_non_admin_editor_on_shared_page() {
             parent_virtual_path: "/Playbook.md".to_owned(),
             subpage_title: "Checklist".to_owned(),
             initial_content: SecretText::new("# Checklist\n- Step 1\n".to_owned()),
-            passphrase: SecretText::new(bob_pass.to_owned()),
+            passphrase: Some(SecretText::new(bob_pass.to_owned())),
             device_id: Some("dev_edpromo_bob".to_owned()),
             expected_session_id: Some(bob_session_id),
             cipher_suite: None,
@@ -2234,7 +2234,7 @@ async fn wiki_leaf_promotion_succeeds_for_non_admin_editor_on_shared_page() {
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: ws_id.clone(),
             resource_id: parent_res_id.clone(),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
             device_id: Some("dev_edpromo_alice".to_owned()),
         })
         .await
@@ -2246,7 +2246,7 @@ async fn wiki_leaf_promotion_succeeds_for_non_admin_editor_on_shared_page() {
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: ws_id.clone(),
             resource_id: promoted.resource_id.clone(),
-            passphrase: SecretText::new(bob_pass.to_owned()),
+            passphrase: Some(SecretText::new(bob_pass.to_owned())),
             device_id: Some("dev_edpromo_bob".to_owned()),
         })
         .await

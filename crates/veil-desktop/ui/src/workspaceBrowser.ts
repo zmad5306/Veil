@@ -19,6 +19,12 @@ import type {
   CapabilityAccessMode,
   SessionStateDto,
 } from "./ipc.ts";
+import {
+  isJitAuthCancelledError,
+  type ContextualModalConfig,
+  type JitAuthActionOptions,
+  type ToastTone,
+} from "./jitAuth.ts";
 import { wikiCreatePage } from "./markdownWiki.ts";
 import {
   buildDetailsInspectorModel,
@@ -145,7 +151,7 @@ export interface WorkspaceTreeDto {
 export interface BrowseWorkspaceRequest {
   workspace_id: string;
   device_id?: string;
-  passphrase: string;
+  passphrase?: string;
 }
 
 export interface SwitchWorkspaceRequest {
@@ -208,6 +214,12 @@ export interface WorkspaceBrowserHostCallbacks {
   isBusy: () => boolean;
   runAction: (fn: () => Promise<void>) => Promise<void>;
   setBanner: (notice: string | null, error: string | null) => void;
+  showToast?: (message: string, tone?: ToastTone) => void;
+  openContextualModal?: (config: ContextualModalConfig) => void;
+  runWithJitAuth?: <T>(
+    options: JitAuthActionOptions,
+    actionFn: () => Promise<T>,
+  ) => Promise<T>;
   refreshSnapshot: () => Promise<void>;
   onWorkspacePurge?: (
     reason: string,
@@ -217,13 +229,15 @@ export interface WorkspaceBrowserHostCallbacks {
     workspaceId: string,
     resourceId: string,
     deviceId: string | undefined,
-    passphrase: string,
+    passphrase?: string,
     hint?: {
       effectivePermission: EffectivePermission;
       filename: string;
     },
   ) => Promise<boolean | void>;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
+  onRenameItem?: (item: HubListItem, newName: string) => Promise<void>;
+  onDeleteItem?: (item: HubListItem) => Promise<void>;
   onTreeUpdated?: (tree: WorkspaceTreeDto | null) => void;
   onSyncSnapshotChanged?: (snapshot: WorkspaceSyncSnapshotDto) => void;
   isDisplayProtectionBlocked?: () => boolean;
@@ -257,9 +271,12 @@ export function buildWikiPageVirtualPath(
 ): string {
   const cleaned = rawTitle
     .trim()
+    .replace(/\\/g, "/")
     .replace(/\.\.+/g, "")
-    .replace(/\/+/g, "/")
-    .replace(/^\/+|\/+$/g, "");
+    .split("/")
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0 && seg !== ".")
+    .join("/");
   const baseName = cleaned.length > 0 ? cleaned : "Untitled Page";
   const withExt = /\.(md|markdown)$/i.test(baseName)
     ? baseName
@@ -308,10 +325,7 @@ export class WorkspaceBrowserController {
   private selectedItemKey: string | null = null;
   private newMenuOpen = false;
   private openContextMenuKey: string | null = null;
-  private wikiCreateFormOpen = false;
   private recentEntries: HubRecentEntry[] = [];
-  private activePassphraseInput: HTMLInputElement | null = null;
-  private activeWikiPassphraseInput: HTMLInputElement | null = null;
   private activeSearchInput: HTMLInputElement | null = null;
   private breadcrumbsHostEl: HTMLElement | null = null;
   private conflictHostEl: HTMLElement | null = null;
@@ -442,8 +456,7 @@ export class WorkspaceBrowserController {
     this.setDetailsOpen(!this.detailsOpen);
   }
 
-  public closeTransientMenus(options?: { includeComposer?: boolean }): boolean {
-    const includeComposer = options?.includeComposer ?? false;
+  public closeTransientMenus(): boolean {
     let closed = false;
     if (this.newMenuOpen) {
       this.newMenuOpen = false;
@@ -455,16 +468,15 @@ export class WorkspaceBrowserController {
       this.updateFilesPaneDom();
       closed = true;
     }
-    if (includeComposer && this.wikiCreateFormOpen) {
-      this.wikiCreateFormOpen = false;
-      if (this.activeWikiPassphraseInput) {
-        this.activeWikiPassphraseInput.value = "";
-        this.activeWikiPassphraseInput = null;
-      }
-      this.host.requestRender();
-      closed = true;
-    }
     return closed;
+  }
+
+  private notifyToast(message: string, tone: ToastTone = "info"): void {
+    if (this.host.showToast) {
+      this.host.showToast(message, tone);
+    } else {
+      this.host.setBanner(message, null);
+    }
   }
 
   public focusSearchInput(): boolean {
@@ -501,17 +513,32 @@ export class WorkspaceBrowserController {
     }
     if (this.tree && this.tree.workspace_id !== workspaceId) {
       await this.handleSwitchAndPurge(workspaceId);
-      return;
     }
     this.workspaceIdInput = workspaceId;
+    const sess = this.host.getSession();
+    if (sess?.status === "authenticated" && sess.vault_unlocked) {
+      await this.handleBrowseWorkspace(workspaceId, this.getActiveDeviceId());
+      return;
+    }
     this.host.requestRender();
+  }
+
+  public async openWorkspaceById(
+    workspaceId: string,
+    deviceId?: string,
+  ): Promise<boolean> {
+    this.workspaceIdInput = workspaceId;
+    return this.handleBrowseWorkspace(
+      workspaceId,
+      deviceId ?? this.getActiveDeviceId(),
+    );
   }
 
   public async closeActiveWorkspace(): Promise<void> {
     await this.handleSwitchAndPurge(undefined);
   }
 
-  public async reloadActiveWorkspaceTree(passphrase: string): Promise<void> {
+  public async reloadActiveWorkspaceTree(passphrase?: string): Promise<void> {
     const wsId = this.getActiveWorkspaceId();
     if (!wsId) {
       return;
@@ -532,7 +559,6 @@ export class WorkspaceBrowserController {
     this.selectedItemKey = null;
     this.newMenuOpen = false;
     this.openContextMenuKey = null;
-    this.wikiCreateFormOpen = false;
     this.recentEntries = [];
     this.syncSnapshot = {
       watching: false,
@@ -541,14 +567,6 @@ export class WorkspaceBrowserController {
       blob_states: {},
       active_conflicts: {},
     };
-    if (this.activePassphraseInput) {
-      this.activePassphraseInput.value = "";
-      this.activePassphraseInput = null;
-    }
-    if (this.activeWikiPassphraseInput) {
-      this.activeWikiPassphraseInput.value = "";
-      this.activeWikiPassphraseInput = null;
-    }
     if (this.activeSearchInput) {
       this.activeSearchInput.value = "";
       this.activeSearchInput = null;
@@ -610,8 +628,6 @@ export class WorkspaceBrowserController {
     container.id = "veil-workspace-browser";
 
     if (!isAuthenticated) {
-      this.activePassphraseInput = null;
-      this.activeWikiPassphraseInput = null;
       this.activeSearchInput = null;
       this.breadcrumbsHostEl = null;
       this.conflictHostEl = null;
@@ -632,13 +648,6 @@ export class WorkspaceBrowserController {
     // Top Command Bar (Breadcrumbs | Search | + New, Upload, List/Grid, Info)
     container.appendChild(this.renderCommandBar());
 
-    // Inline "+ New Wiki Page (.md)" composer when opened
-    if (this.wikiCreateFormOpen && this.tree) {
-      container.appendChild(this.renderWikiCreateForm(this.tree));
-    } else {
-      this.activeWikiPassphraseInput = null;
-    }
-
     // Conflict details strip (surgically updated on live sync events when conflicts exist)
     const conflictHost = el("div", "wb-conflict-host");
     this.conflictHostEl = conflictHost;
@@ -648,12 +657,9 @@ export class WorkspaceBrowserController {
     if (!this.tree) {
       this.filesPaneEl = null;
       this.detailsDrawerHostEl = null;
-      container.appendChild(this.renderUnlockWorkspaceCard(sess));
+      container.appendChild(this.renderOpenWorkspaceCard(sess));
       return container;
     }
-
-    // Slim Wave 1 transitional passphrase strip for opening/creating files
-    container.appendChild(this.renderPassphraseStrip(this.tree));
 
     // Main split body: File Table / Grid + Collapsible Right-Hand Details Inspector Drawer
     const split = el("div", "hub-content-split");
@@ -718,13 +724,37 @@ export class WorkspaceBrowserController {
     uploadBtn.addEventListener("click", () => {
       this.newMenuOpen = false;
       this.updateNewMenuDom();
-      this.host.setBanner(
-        "Direct file upload from the desktop app is coming soon. Add files to your connected Veil sync folder to encrypt and sync them automatically.",
-        null,
+      this.notifyToast(
+        "Add files to your connected sync folder to encrypt and sync them automatically.",
+        "info",
       );
-      this.host.requestRender();
     });
     actions.appendChild(uploadBtn);
+
+    if (this.tree) {
+      const activeWsId = this.tree.workspace_id;
+      const reloadBtn = el("button", "btn btn-ghost btn-sm", "Reload");
+      reloadBtn.type = "button";
+      reloadBtn.disabled = this.host.isBusy();
+      reloadBtn.setAttribute("data-hub-reload", "true");
+      reloadBtn.addEventListener("click", () => {
+        void this.handleBrowseWorkspace(activeWsId, this.getActiveDeviceId());
+      });
+      actions.appendChild(reloadBtn);
+
+      const closeWsBtn = el(
+        "button",
+        "btn btn-ghost btn-sm",
+        "Close Workspace",
+      );
+      closeWsBtn.type = "button";
+      closeWsBtn.disabled = this.host.isBusy();
+      closeWsBtn.setAttribute("data-hub-close-workspace", "true");
+      closeWsBtn.addEventListener("click", () => {
+        void this.handleSwitchAndPurge(undefined);
+      });
+      actions.appendChild(closeWsBtn);
+    }
 
     const viewToggle = el("div", "hub-view-toggle");
     viewToggle.setAttribute("role", "group");
@@ -898,32 +928,39 @@ export class WorkspaceBrowserController {
   ): void {
     if (choice === "wiki") {
       if (!this.tree) {
-        this.host.setBanner(
-          null,
+        this.notifyToast(
           "Open a workspace first to create a new Wiki page.",
+          "warning",
         );
-        this.host.requestRender();
         return;
       }
       if (this.tree.access_mode !== "editable") {
-        this.host.setBanner(
-          null,
+        this.notifyToast(
           "This workspace is view only. New Wiki pages require edit access.",
+          "warning",
         );
-        this.host.requestRender();
         return;
       }
-      this.wikiCreateFormOpen = true;
-      this.host.requestRender();
+      this.openNewWikiPageModal(this.tree);
       return;
     }
 
     if (choice === "folder") {
-      this.host.setBanner(
-        "Folders are created automatically when you add a Wiki page or file inside a path (for example, Q4/Notes.md). Standalone empty folders are not yet supported.",
-        null,
-      );
-      this.host.requestRender();
+      if (!this.tree) {
+        this.notifyToast(
+          "Open a workspace first to create a new folder.",
+          "warning",
+        );
+        return;
+      }
+      if (this.tree.access_mode !== "editable") {
+        this.notifyToast(
+          "This workspace is view only. New folders require edit access.",
+          "warning",
+        );
+        return;
+      }
+      this.openNewFolderModal(this.tree);
       return;
     }
 
@@ -933,114 +970,105 @@ export class WorkspaceBrowserController {
         : choice === "xlsx"
           ? "Spreadsheet (.xlsx)"
           : "Presentation (.pptx)";
-    this.host.setBanner(
-      `Creating blank ${kindLabel} files directly in Veil is coming soon. Sync an existing file into your workspace to edit it here.`,
-      null,
+    this.notifyToast(
+      `Creating blank ${kindLabel} files directly in Veil is coming soon.`,
+      "info",
     );
-    this.host.requestRender();
   }
 
-  private renderWikiCreateForm(tree: WorkspaceTreeDto): HTMLElement {
-    const form = el("form", "hub-inline-composer");
-    form.setAttribute("aria-label", "Create Wiki Page");
+  private openNewWikiPageModal(tree: WorkspaceTreeDto): void {
+    const folderLabel =
+      this.currentFolderPath === "/" ? tree.display_name : this.currentFolderPath;
+    if (this.host.openContextualModal) {
+      this.host.openContextualModal({
+        kind: "new_wiki_page",
+        folderLabel,
+        onConfirm: async (rawTitle) => {
+          await this.createWikiPageInCurrentFolder(rawTitle);
+        },
+      });
+      return;
+    }
+    this.notifyToast("Open a workspace to create a new Wiki page.", "info");
+  }
 
-    const header = el("div", "hub-inline-composer-head");
-    const titleWrap = el("div", "hub-inline-composer-title");
-    titleWrap.appendChild(createFileTypeIcon("md", "veil-file-icon-sm"));
-    titleWrap.appendChild(
-      el(
-        "strong",
-        undefined,
-        `New Wiki Page in ${this.currentFolderPath === "/" ? tree.display_name : this.currentFolderPath}`,
-      ),
+  private openNewFolderModal(tree: WorkspaceTreeDto): void {
+    const folderLabel =
+      this.currentFolderPath === "/" ? tree.display_name : this.currentFolderPath;
+    if (this.host.openContextualModal) {
+      this.host.openContextualModal({
+        kind: "new_folder",
+        folderLabel,
+        onConfirm: async (folderName) => {
+          await this.createFolderInCurrentFolder(folderName);
+        },
+      });
+      return;
+    }
+    this.notifyToast("Open a workspace to create a new folder.", "info");
+  }
+
+  public async createWikiPageInCurrentFolder(rawTitle: string): Promise<void> {
+    if (!this.tree) {
+      return;
+    }
+    const trimmed = rawTitle.trim();
+    if (!trimmed) {
+      this.notifyToast("Enter a title for the new Wiki page.", "warning");
+      return;
+    }
+    const virtualPath = buildWikiPageVirtualPath(
+      this.currentFolderPath,
+      trimmed,
     );
-    header.appendChild(titleWrap);
-    form.appendChild(header);
+    const heading = trimmed.replace(/\.(md|markdown)$/i, "");
+    const initialContent = `# ${heading}\n\n`;
+    await this.handleCreateWikiPage(
+      this.tree.workspace_id,
+      virtualPath,
+      initialContent,
+      "Wiki page created",
+      true,
+    );
+  }
 
-    const row = el("div", "form-inline");
-
-    const titleField = el("label", "field");
-    titleField.appendChild(el("span", "field-label", "Page title"));
-    const titleInput = el("input", "field-input");
-    titleInput.type = "text";
-    titleInput.name = "wiki_page_title";
-    titleInput.placeholder = "e.g. Q4 Board Notes";
-    titleInput.autocomplete = "off";
-    titleField.appendChild(titleInput);
-    row.appendChild(titleField);
-
-    const passField = el("label", "field");
-    passField.appendChild(el("span", "field-label", "Passphrase"));
-    const passInput = el("input", "field-input");
-    passInput.type = "password";
-    passInput.name = "wiki_page_passphrase";
-    passInput.placeholder = "Enter encryption passphrase";
-    passInput.autocomplete = "off";
-    this.activeWikiPassphraseInput = passInput;
-    passField.appendChild(passInput);
-    row.appendChild(passField);
-
-    const createBtn = el("button", "btn btn-primary", "Create Page");
-    createBtn.type = "submit";
-    createBtn.disabled = this.host.isBusy();
-    row.appendChild(createBtn);
-
-    const cancelBtn = el("button", "btn btn-secondary", "Cancel");
-    cancelBtn.type = "button";
-    cancelBtn.addEventListener("click", () => {
-      passInput.value = "";
-      this.activeWikiPassphraseInput = null;
-      this.wikiCreateFormOpen = false;
-      this.host.requestRender();
-    });
-    row.appendChild(cancelBtn);
-
-    form.appendChild(row);
-
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const rawTitle = titleInput.value.trim();
-      const passphrase =
-        passInput.value || this.activePassphraseInput?.value || "";
-      passInput.value = "";
-      if (this.activePassphraseInput) {
-        this.activePassphraseInput.value = "";
-      }
-      if (!rawTitle) {
-        this.host.setBanner(null, "Enter a title for the new Wiki page.");
-        this.host.requestRender();
-        return;
-      }
-      if (!passphrase) {
-        this.host.setBanner(
-          null,
-          "Enter your encryption passphrase to create the Wiki page.",
-        );
-        this.host.requestRender();
-        return;
-      }
-      const virtualPath = buildWikiPageVirtualPath(
-        this.currentFolderPath,
-        rawTitle,
-      );
-      const heading = rawTitle.replace(/\.(md|markdown)$/i, "");
-      const initialContent = `# ${heading}\n\n`;
-      void this.handleCreateWikiPage(
-        tree.workspace_id,
-        virtualPath,
-        initialContent,
-        passphrase,
-      );
-    });
-
-    return form;
+  public async createFolderInCurrentFolder(folderName: string): Promise<void> {
+    if (!this.tree) {
+      return;
+    }
+    const sanitized = folderName
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\.\.+/g, "")
+      .split("/")
+      .map((seg) => seg.trim())
+      .filter((seg) => seg.length > 0 && seg !== ".")
+      .join("/");
+    if (!sanitized) {
+      this.notifyToast("Enter a folder name.", "warning");
+      return;
+    }
+    const baseFolder = normalizeFolderPath(this.currentFolderPath);
+    const virtualPath =
+      baseFolder === "/"
+        ? `/${sanitized}/Readme.md`
+        : `${baseFolder}/${sanitized}/Readme.md`;
+    const initialContent = `# ${sanitized}\n\n`;
+    await this.handleCreateWikiPage(
+      this.tree.workspace_id,
+      virtualPath,
+      initialContent,
+      "Folder created",
+      false,
+    );
   }
 
   private async handleCreateWikiPage(
     workspaceId: string,
     virtualPath: string,
     initialContent: string,
-    passphrase: string,
+    successToast = "Wiki page created",
+    openAfterCreate = true,
   ): Promise<void> {
     if (this.host.isDisplayProtectionBlocked?.()) {
       this.purgeUiState(false);
@@ -1058,40 +1086,50 @@ export class WorkspaceBrowserController {
         this.purgeUiState(true);
         return;
       }
-      created = await wikiCreatePage({
-        workspace_id: workspaceId,
-        virtual_path: virtualPath,
-        initial_content: initialContent,
-        passphrase,
-        device_id: this.getActiveDeviceId(),
-        expected_session_id: sess.session_id,
-      });
+      const dispatchCreate = () =>
+        wikiCreatePage({
+          workspace_id: workspaceId,
+          virtual_path: virtualPath,
+          initial_content: initialContent,
+          device_id: this.getActiveDeviceId(),
+          expected_session_id: sess.session_id,
+        });
+      try {
+        created = this.host.runWithJitAuth
+          ? await this.host.runWithJitAuth(
+              {
+                actionContext: `create ‘${virtualPath.split("/").filter(Boolean).pop() ?? virtualPath}’`,
+                requiresVault: true,
+              },
+              dispatchCreate,
+            )
+          : await dispatchCreate();
+      } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
+        throw err;
+      }
     });
     if (!created) {
       return;
     }
     const createdPage = created as Awaited<ReturnType<typeof wikiCreatePage>>;
-    this.wikiCreateFormOpen = false;
-    if (this.activeWikiPassphraseInput) {
-      this.activeWikiPassphraseInput.value = "";
-      this.activeWikiPassphraseInput = null;
-    }
     const filename =
       createdPage.virtual_path.split("/").filter(Boolean).pop() ?? "Page.md";
-    this.host.setBanner(`Created Wiki page "${filename}".`, null);
+    this.notifyToast(successToast, "success");
     const reloaded = await this.handleBrowseWorkspace(
       workspaceId,
       this.getActiveDeviceId(),
-      passphrase,
     );
-    if (!reloaded) {
+    if (!reloaded || !openAfterCreate) {
       return;
     }
     await this.host.onOpenDocument(
       workspaceId,
       createdPage.resource_id,
       this.getActiveDeviceId(),
-      passphrase,
+      undefined,
       {
         effectivePermission: "edit",
         filename,
@@ -1099,15 +1137,15 @@ export class WorkspaceBrowserController {
     );
   }
 
-  private renderUnlockWorkspaceCard(sess: SessionStateDto): HTMLElement {
+  private renderOpenWorkspaceCard(sess: SessionStateDto): HTMLElement {
     const card = el("div", "hub-unlock-card");
-    card.appendChild(createNavIcon("lock", "hub-unlock-icon"));
-    card.appendChild(el("h2", "hub-unlock-title", "Open an encrypted workspace"));
+    card.appendChild(createNavIcon("my_files", "hub-unlock-icon"));
+    card.appendChild(el("h2", "hub-unlock-title", "Open a workspace"));
     card.appendChild(
       el(
         "p",
         "hub-unlock-subtitle",
-        "Select a workspace and enter your encryption passphrase to view your files.",
+        "Choose a workspace to browse and edit your encrypted files.",
       ),
     );
 
@@ -1158,17 +1196,6 @@ export class WorkspaceBrowserController {
     wsWrap.appendChild(wsInput);
     form.appendChild(wsWrap);
 
-    const passWrap = el("label", "field");
-    passWrap.appendChild(el("span", "field-label", "Encryption passphrase"));
-    const passInput = el("input", "field-input");
-    passInput.type = "password";
-    passInput.name = "passphrase";
-    passInput.placeholder = "Enter your passphrase";
-    passInput.autocomplete = "off";
-    this.activePassphraseInput = passInput;
-    passWrap.appendChild(passInput);
-    form.appendChild(passWrap);
-
     // Optional device override kept tucked away so raw device IDs never clutter main workspace
     const advanced = el("details", "hub-advanced-disclosure");
     advanced.appendChild(el("summary", undefined, "Advanced options"));
@@ -1201,9 +1228,9 @@ export class WorkspaceBrowserController {
     refreshBtn.addEventListener("click", () => {
       void this.host.runAction(async () => {
         await this.refreshDiscoveredWorkspaces();
-        this.host.setBanner(
+        this.notifyToast(
           `Found ${this.discovered.length} available workspace${this.discovered.length === 1 ? "" : "s"}.`,
-          null,
+          "info",
         );
       });
     });
@@ -1214,69 +1241,13 @@ export class WorkspaceBrowserController {
       event.preventDefault();
       const workspaceId = wsInput.value.trim();
       const deviceId = devInput.value.trim();
-      const passphrase = passInput.value;
-      passInput.value = "";
       this.workspaceIdInput = workspaceId;
       this.deviceIdInput = deviceId;
-      void this.handleBrowseWorkspace(
-        workspaceId,
-        deviceId || undefined,
-        passphrase,
-      );
+      void this.handleBrowseWorkspace(workspaceId, deviceId || undefined);
     });
 
     card.appendChild(form);
     return card;
-  }
-
-  private renderPassphraseStrip(tree: WorkspaceTreeDto): HTMLElement {
-    const strip = el("form", "hub-passphrase-strip");
-
-    const label = el("label", "hub-passphrase-label");
-    label.appendChild(createNavIcon("lock", "hub-strip-icon"));
-    const passInput = el("input", "field-input hub-passphrase-input");
-    passInput.type = "password";
-    passInput.name = "passphrase";
-    passInput.placeholder = "Passphrase to open files or reload workspace";
-    passInput.setAttribute("aria-label", "Encryption passphrase");
-    passInput.autocomplete = "off";
-    this.activePassphraseInput = passInput;
-    label.appendChild(passInput);
-    strip.appendChild(label);
-
-    const reloadBtn = el("button", "btn btn-secondary btn-sm", "Reload");
-    reloadBtn.type = "submit";
-    reloadBtn.disabled = this.host.isBusy();
-    strip.appendChild(reloadBtn);
-
-    const closeWsBtn = el("button", "btn btn-ghost btn-sm", "Close Workspace");
-    closeWsBtn.type = "button";
-    closeWsBtn.disabled = this.host.isBusy();
-    closeWsBtn.addEventListener("click", () => {
-      void this.handleSwitchAndPurge(undefined);
-    });
-    strip.appendChild(closeWsBtn);
-
-    strip.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const passphrase = passInput.value;
-      passInput.value = "";
-      if (!passphrase) {
-        this.host.setBanner(
-          null,
-          "Enter your encryption passphrase to reload the workspace.",
-        );
-        this.host.requestRender();
-        return;
-      }
-      void this.handleBrowseWorkspace(
-        tree.workspace_id,
-        this.getActiveDeviceId(),
-        passphrase,
-      );
-    });
-
-    return strip;
   }
 
   private populateConflictHost(host: HTMLElement): void {
@@ -1395,8 +1366,7 @@ export class WorkspaceBrowserController {
       btn.type = "button";
       btn.addEventListener("click", (event) => {
         event.stopPropagation();
-        this.wikiCreateFormOpen = true;
-        this.host.requestRender();
+        this.openNewWikiPageModal(tree);
       });
       empty.appendChild(btn);
     }
@@ -1728,11 +1698,27 @@ export class WorkspaceBrowserController {
       "rename",
       "Rename",
       () => {
-        this.host.setBanner(
-          `Renaming "${item.name}" directly in the desktop app is coming soon.`,
-          null,
-        );
-        this.host.requestRender();
+        if (this.host.openContextualModal) {
+          this.host.openContextualModal({
+            kind: "rename",
+            itemName: item.name,
+            onConfirm: async (newName) => {
+              if (this.host.onRenameItem) {
+                await this.host.onRenameItem(item, newName);
+              } else {
+                this.notifyToast(
+                  `Renaming ‘${item.name}’ is not yet enabled on this server.`,
+                  "info",
+                );
+              }
+            },
+          });
+        } else {
+          this.notifyToast(
+            `Renaming ‘${item.name}’ is not yet enabled on this server.`,
+            "info",
+          );
+        }
       },
       isReadOnly,
     );
@@ -1741,11 +1727,10 @@ export class WorkspaceBrowserController {
       "move",
       "Move",
       () => {
-        this.host.setBanner(
-          `Moving "${item.name}" directly in the desktop app is coming soon.`,
-          null,
+        this.notifyToast(
+          `Moving ‘${item.name}’ directly in Veil is coming soon.`,
+          "info",
         );
-        this.host.requestRender();
       },
       isReadOnly,
     );
@@ -1754,11 +1739,28 @@ export class WorkspaceBrowserController {
       "delete",
       "Delete",
       () => {
-        this.host.setBanner(
-          `Deleting "${item.name}" directly in the desktop app is coming soon.`,
-          null,
-        );
-        this.host.requestRender();
+        if (this.host.openContextualModal) {
+          this.host.openContextualModal({
+            kind: "delete_confirm",
+            itemName: item.name,
+            itemKind: item.kind === "folder" ? "folder" : "file",
+            onConfirm: async () => {
+              if (this.host.onDeleteItem) {
+                await this.host.onDeleteItem(item);
+              } else {
+                this.notifyToast(
+                  `Deleting ‘${item.name}’ is not yet enabled on this server.`,
+                  "info",
+                );
+              }
+            },
+          });
+        } else {
+          this.notifyToast(
+            `Deleting ‘${item.name}’ is not yet enabled on this server.`,
+            "info",
+          );
+        }
       },
       isReadOnly,
       true,
@@ -1780,33 +1782,20 @@ export class WorkspaceBrowserController {
       return;
     }
     if (!item.resourceId) {
-      this.host.setBanner(
-        null,
-        `Cannot open "${item.name}" because it has no indexed document identifier.`,
+      this.notifyToast(
+        `Cannot open ‘${item.name}’ because it has no indexed document identifier.`,
+        "warning",
       );
-      this.host.requestRender();
       return;
-    }
-    const pass = this.activePassphraseInput?.value ?? "";
-    if (this.activePassphraseInput) {
-      this.activePassphraseInput.value = "";
     }
     if (this.host.isDisplayProtectionBlocked?.()) {
       this.purgeUiState(false);
       this.host.requestRender();
       return;
     }
-    if (!pass) {
-      this.host.setBanner(
-        null,
-        "Enter your encryption passphrase above before opening a file.",
-      );
-      this.host.requestRender();
-      return;
-    }
     const resourceId = item.resourceId;
     const deviceId = this.deviceIdInput.trim();
-    void this.openItemAndRecordRecent(item, tree, resourceId, deviceId, pass);
+    void this.openItemAndRecordRecent(item, tree, resourceId, deviceId);
   }
 
   private async openItemAndRecordRecent(
@@ -1814,7 +1803,7 @@ export class WorkspaceBrowserController {
     tree: WorkspaceTreeDto,
     resourceId: string,
     deviceId: string,
-    passphrase: string,
+    passphrase?: string,
   ): Promise<void> {
     try {
       const opened = await this.host.onOpenDocument(
@@ -2077,28 +2066,21 @@ export class WorkspaceBrowserController {
         res.purged_document_sessions > 0
           ? ` Closed ${res.purged_document_sessions} open document${res.purged_document_sessions === 1 ? "" : "s"}.`
           : "";
-      this.host.setBanner(
-        `Workspace closed and cleared from memory.${closedNote}`,
-        null,
-      );
+      this.notifyToast(`Workspace closed.${closedNote}`, "info");
     });
   }
 
   private async handleBrowseWorkspace(
     workspaceId: string,
     deviceId: string | undefined,
-    passphrase: string,
+    passphrase?: string,
   ): Promise<boolean> {
     const preSession = this.host.getSession();
     if (!preSession || preSession.status !== "authenticated") {
       return false;
     }
-    if (!workspaceId.trim() || !passphrase) {
-      this.host.setBanner(
-        null,
-        "Workspace and encryption passphrase are required.",
-      );
-      this.host.requestRender();
+    if (!workspaceId.trim()) {
+      this.notifyToast("Select or enter a workspace to open.", "warning");
       return false;
     }
     if (this.host.isDisplayProtectionBlocked?.()) {
@@ -2136,12 +2118,26 @@ export class WorkspaceBrowserController {
 
       let tree: WorkspaceTreeDto;
       try {
-        tree = await browseWorkspaceTree({
-          workspace_id: workspaceId,
-          device_id: deviceId,
-          passphrase,
-        });
+        const dispatchBrowse = () =>
+          browseWorkspaceTree({
+            workspace_id: workspaceId,
+            device_id: deviceId,
+            ...(passphrase !== undefined ? { passphrase } : {}),
+          });
+        tree = this.host.runWithJitAuth
+          ? await this.host.runWithJitAuth(
+              {
+                actionContext: "open this workspace",
+                requiresVault: passphrase === undefined,
+                deviceId,
+              },
+              dispatchBrowse,
+            )
+          : await dispatchBrowse();
       } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
         if (switchingWorkspace) {
           await this.host.refreshSnapshot().catch(() => undefined);
         }
@@ -2202,10 +2198,7 @@ export class WorkspaceBrowserController {
         tree.purged_previous_document_sessions > 0
           ? ` Closed ${tree.purged_previous_document_sessions} document${tree.purged_previous_document_sessions === 1 ? "" : "s"} from the previous workspace.`
           : "";
-      this.host.setBanner(
-        `Opened "${tree.display_name}".${closedNote}`,
-        null,
-      );
+      this.notifyToast(`Opened ‘${tree.display_name}’.${closedNote}`, "info");
       loaded = true;
     });
     return loaded;

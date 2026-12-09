@@ -673,7 +673,7 @@ async fn workspace_browser_mfa_tree_permissions_and_live_sync_lifecycle() {
                 BrowseWorkspaceRequest {
                     workspace_id: ws_edit.clone(),
                     device_id: None,
-                    passphrase: SecretText::new(alice_passphrase),
+                    passphrase: Some(SecretText::new(alice_passphrase)),
                 },
                 Arc::clone(&sink_dyn),
             )
@@ -730,7 +730,7 @@ async fn workspace_browser_mfa_tree_permissions_and_live_sync_lifecycle() {
             BrowseWorkspaceRequest {
                 workspace_id: ws_edit.clone(),
                 device_id: None,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -896,7 +896,7 @@ async fn workspace_browser_mfa_tree_permissions_and_live_sync_lifecycle() {
             BrowseWorkspaceRequest {
                 workspace_id: ws_edit.clone(),
                 device_id: None,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -1024,7 +1024,7 @@ async fn workspace_switch_lock_logout_window_close_and_exit_purge_watchers_and_d
             BrowseWorkspaceRequest {
                 workspace_id: ws_a.clone(),
                 device_id: None,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -1040,7 +1040,7 @@ async fn workspace_switch_lock_logout_window_close_and_exit_purge_watchers_and_d
             workspace_id: ws_a.clone(),
             resource_id: res_a.clone(),
             device_id: None,
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap();
@@ -1054,7 +1054,7 @@ async fn workspace_switch_lock_logout_window_close_and_exit_purge_watchers_and_d
             BrowseWorkspaceRequest {
                 workspace_id: ws_b.clone(),
                 device_id: None,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -1081,7 +1081,7 @@ async fn workspace_switch_lock_logout_window_close_and_exit_purge_watchers_and_d
             workspace_id: ws_a.clone(),
             resource_id: res_a.clone(),
             device_id: None,
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap();
@@ -1231,7 +1231,7 @@ async fn concurrent_lock_during_browse_workspace_tree_leaves_zero_orphan_watcher
                     BrowseWorkspaceRequest {
                         workspace_id: ws_id,
                         device_id: None,
-                        passphrase: SecretText::new(passphrase),
+                        passphrase: Some(SecretText::new(passphrase)),
                     },
                     sink_for_task,
                 )
@@ -1345,7 +1345,7 @@ async fn nextcloud_backend_conflict_copies_surface_in_workspace_tree() {
             BrowseWorkspaceRequest {
                 workspace_id: ws_id.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             sink,
         )
@@ -1613,7 +1613,7 @@ async fn direct_login_account_switch_purges_prior_watcher_and_binds_sync_snapsho
             BrowseWorkspaceRequest {
                 workspace_id: ws_a.clone(),
                 device_id: Some(alice_device.to_owned()),
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -1792,7 +1792,7 @@ async fn open_document_session_completing_during_browse_workspace_switch_is_purg
                     workspace_id: ws_a,
                     resource_id: res_a,
                     device_id: None,
-                    passphrase: SecretText::new(passphrase),
+                    passphrase: Some(SecretText::new(passphrase)),
                 })
                 .await
         })
@@ -1812,7 +1812,7 @@ async fn open_document_session_completing_during_browse_workspace_switch_is_purg
                     BrowseWorkspaceRequest {
                         workspace_id: ws_b,
                         device_id: None,
-                        passphrase: SecretText::new(passphrase),
+                        passphrase: Some(SecretText::new(passphrase)),
                     },
                     sink,
                 )
@@ -1840,7 +1840,7 @@ async fn open_document_session_completing_during_browse_workspace_switch_is_purg
             workspace_id: ws_a.clone(),
             resource_id: res_a.clone(),
             device_id: None,
-            passphrase: SecretText::new(passphrase),
+            passphrase: Some(SecretText::new(passphrase)),
         })
         .await
         .unwrap();
@@ -1938,7 +1938,7 @@ async fn browse_workspace_tree_interrupted_by_switch_workspace_fails_closed() {
                     BrowseWorkspaceRequest {
                         workspace_id: ws_a,
                         device_id: None,
-                        passphrase: SecretText::new(passphrase),
+                        passphrase: Some(SecretText::new(passphrase)),
                     },
                     sink_for_task,
                 )
@@ -2081,7 +2081,7 @@ async fn superseded_concurrent_browse_workspace_tree_preserves_newer_watcher() {
                     BrowseWorkspaceRequest {
                         workspace_id: ws_1,
                         device_id: None,
-                        passphrase: SecretText::new(passphrase),
+                        passphrase: Some(SecretText::new(passphrase)),
                     },
                     sink_1,
                 )
@@ -2098,7 +2098,7 @@ async fn superseded_concurrent_browse_workspace_tree_preserves_newer_watcher() {
             BrowseWorkspaceRequest {
                 workspace_id: ws_2.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -2215,7 +2215,7 @@ async fn terminal_sync_stream_error_clears_watching_and_degraded_offline_persist
             BrowseWorkspaceRequest {
                 workspace_id: ws_id.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -2259,7 +2259,7 @@ async fn terminal_sync_stream_error_clears_watching_and_degraded_offline_persist
             BrowseWorkspaceRequest {
                 workspace_id: ws_id.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -2285,7 +2285,7 @@ async fn terminal_sync_stream_error_clears_watching_and_degraded_offline_persist
             BrowseWorkspaceRequest {
                 workspace_id: ws_id.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -2387,7 +2387,7 @@ async fn logout_purges_sync_watcher_before_remote_http_completes() {
             BrowseWorkspaceRequest {
                 workspace_id: ws_id.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             sink_dyn,
         )
@@ -2398,7 +2398,7 @@ async fn logout_purges_sync_watcher_before_remote_http_completes() {
             workspace_id: ws_id.clone(),
             resource_id: res_id,
             device_id: None,
-            passphrase: SecretText::new(passphrase),
+            passphrase: Some(SecretText::new(passphrase)),
         })
         .await
         .unwrap();
@@ -2504,7 +2504,7 @@ async fn open_document_session_completing_after_switch_workspace_none_is_rejecte
             BrowseWorkspaceRequest {
                 workspace_id: ws_a.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -2527,7 +2527,7 @@ async fn open_document_session_completing_after_switch_workspace_none_is_rejecte
                     workspace_id: ws_a,
                     resource_id: res_a,
                     device_id: None,
-                    passphrase: SecretText::new(passphrase),
+                    passphrase: Some(SecretText::new(passphrase)),
                 })
                 .await
         })
@@ -2654,7 +2654,7 @@ async fn open_document_session_completing_after_browse_workspace_b_is_rejected_a
             BrowseWorkspaceRequest {
                 workspace_id: ws_a.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             Arc::clone(&sink_dyn),
         )
@@ -2677,7 +2677,7 @@ async fn open_document_session_completing_after_browse_workspace_b_is_rejected_a
                     workspace_id: ws_a,
                     resource_id: res_a,
                     device_id: None,
-                    passphrase: SecretText::new(passphrase),
+                    passphrase: Some(SecretText::new(passphrase)),
                 })
                 .await
         })
@@ -2691,7 +2691,7 @@ async fn open_document_session_completing_after_browse_workspace_b_is_rejected_a
             BrowseWorkspaceRequest {
                 workspace_id: ws_b.clone(),
                 device_id: None,
-                passphrase: SecretText::new(passphrase),
+                passphrase: Some(SecretText::new(passphrase)),
             },
             Arc::clone(&sink_dyn),
         )

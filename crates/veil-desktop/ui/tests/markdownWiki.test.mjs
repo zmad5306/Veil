@@ -1557,18 +1557,21 @@ test("MarkdownWikiController handles mid-flight ViewOnly close, pageMetadataCach
       controller.getElement(),
       (n) => n.tagName === "INPUT" && n.name === "wiki_new_page_title",
     )[0];
-    const passInput = findAll(
+    const passInputs = findAll(
       controller.getElement(),
-      (n) => n.tagName === "INPUT" && n.name === "wiki_create_passphrase",
-    )[0];
+      (n) => n.tagName === "INPUT" && n.type === "password",
+    );
+    assert.equal(
+      passInputs.length,
+      0,
+      "Wave 2 wiki create form must contain ZERO passphrase inputs",
+    );
     const form = findAll(
       controller.getElement(),
       (n) => n.tagName === "FORM",
     )[0];
     titleInput.value = "Post Lock Page";
-    passInput.value = "ephemeral-pass";
     form.dispatchEvent({ type: "submit", preventDefault: () => {} });
-    assert.equal(passInput.value, "", "passphrase cleared synchronously");
     controller.purgeLocalOnly("session_locked", true);
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(createdPageReqs.length, 1);
@@ -1582,7 +1585,9 @@ test("MarkdownWikiController handles mid-flight ViewOnly close, pageMetadataCach
 });
 
 test("main.ts wires ViewOnly->ViewOnly session close, watermark ordering, and Editable mode preservation", () => {
-  const mainRaw = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+  const mainRaw = fs
+    .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
   assert.ok(
     mainRaw.includes("closePreviousWikiSessionIfDifferent"),
     "main.ts must close previous ViewOnly/Editable wiki sessions on navigation",
@@ -1620,7 +1625,12 @@ test("main.ts wires ViewOnly->ViewOnly session close, watermark ordering, and Ed
   const mountFnStart = mainRaw.indexOf(
     "function mountWikiWatermarkForDocument(",
   );
-  const mountFnHead = mainRaw.slice(mountFnStart, mountFnStart + 450);
+  assert.notEqual(
+    mountFnStart,
+    -1,
+    "main.ts must define mountWikiWatermarkForDocument",
+  );
+  const mountFnHead = mainRaw.slice(mountFnStart, mountFnStart + 650);
   assert.ok(
     mountFnHead.includes("isDisplayProtectionBlocked()") &&
       mountFnHead.includes('wikiController.purgeLocalOnly("session_inactive", true)'),

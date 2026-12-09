@@ -1788,9 +1788,15 @@ test("15. Card-wide DLP blocks clipboard/contextmenu/drag/selectstart on renameS
     const titleEl = card.querySelectorAll((n) =>
       n.classList.contains("lok-card-title"),
     )[0];
-    const passphraseInput = card.querySelectorAll((n) =>
-      n.classList.contains("lok-passphrase-input"),
-    )[0];
+    const passphraseInputs = card.querySelectorAll((n) =>
+      n.classList.contains("lok-passphrase-input") ||
+      (n.tagName === "INPUT" && n.type === "password"),
+    );
+    assert.equal(
+      passphraseInputs.length,
+      0,
+      "Wave 2 LOK editor card must render ZERO persistent passphrase inputs",
+    );
     const fontSizeSelect = ribbon.ribbonEl.querySelectorAll(
       (n) => n.tagName === "SELECT",
     )[1] ?? ribbon.ribbonEl.querySelectorAll((n) => n.tagName === "SELECT")[0];
@@ -1811,7 +1817,7 @@ test("15. Card-wide DLP blocks clipboard/contextmenu/drag/selectstart on renameS
     const renameSheetInput = ribbon.promptHostEl.querySelectorAll(
       (n) => n.tagName === "INPUT",
     )[0];
-    assert.ok(viewport && titleEl && passphraseInput && fontSizeSelect && formulaInput && cellAddressInput && sheetTab && renameSheetInput);
+    assert.ok(viewport && titleEl && fontSizeSelect && formulaInput && cellAddressInput && sheetTab && renameSheetInput);
 
     const makeEvt = (type, props = {}) => ({
       type,
@@ -1936,22 +1942,7 @@ test("15. Card-wide DLP blocks clipboard/contextmenu/drag/selectstart on renameS
       }
     }
 
-    // 3. passphraseInput exempts paste & selectstart, but still blocks copy/cut/contextmenu/drag
-    const ppPaste = makeEvt("paste");
-    passphraseInput.dispatchEvent(ppPaste);
-    assert.equal(Boolean(ppPaste._prevented), false, "passphraseInput allows paste");
-    const ppSelect = makeEvt("selectstart");
-    passphraseInput.dispatchEvent(ppSelect);
-    assert.equal(Boolean(ppSelect._prevented), false, "passphraseInput allows selectstart");
-    for (const blockedOnPassphrase of ["copy", "cut", "contextmenu", "dragstart"]) {
-      const e = makeEvt(blockedOnPassphrase);
-      passphraseInput.dispatchEvent(e);
-      assert.equal(
-        e._prevented,
-        true,
-        `passphraseInput MUST still block ${blockedOnPassphrase}`,
-      );
-    }
+    // 3. No passphrase input exemption exists anymore; card-wide DLP applies uniformly.
 
     // 4. keyup on canvasViewportEl MUST NOT forward blocked DLP shortcuts to lokPostKey
     const postKeyBefore = bus.calls.postKey.length;
@@ -2335,9 +2326,6 @@ test("18. Async races: out-of-order selectPart, partsChanged mid-flight preview,
       await ctrl.openOpenedDocument(docA, "sess-1");
 
       const card = ctrl.getElement();
-      const passphraseInput = card.querySelectorAll((n) =>
-        n.classList.contains("lok-passphrase-input"),
-      )[0];
       const saveBtn = card.querySelectorAll(
         (n) => n.getAttribute("data-lok-save-btn") === "true",
       )[0];
@@ -2348,7 +2336,6 @@ test("18. Async races: out-of-order selectPart, partsChanged mid-flight preview,
         n.classList.contains("lok-save-status"),
       )[0];
 
-      passphraseInput.value = "secret-passphrase";
       saveBtn.dispatchEvent({ type: "click" });
       await new Promise((r) => setTimeout(r, 5));
       assert.ok(resolveSaveDocA, "Doc A save should be in-flight");

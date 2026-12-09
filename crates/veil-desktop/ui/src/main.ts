@@ -1,6 +1,7 @@
 import {
   appStatus,
   closeDocumentSession,
+  formatFriendlyAuthError,
   formatIpcError,
   getDisplayProtectionStatus,
   getSecurityPosture,
@@ -12,6 +13,7 @@ import {
   onSessionPurged,
   openDocumentSession,
   sessionState,
+  unlockVault,
   verifyDisplayProtection,
   verifyTotp,
   type AppStatusDto,
@@ -43,6 +45,19 @@ import {
   editorIoOpenDocument,
 } from "./editorSaveControls";
 import { createNavIcon, createVeilLogoMark } from "./icons";
+import {
+  ContextualModalController,
+  isJitAuthCancelledError,
+  JitAuthCoordinator,
+  renderAuthWizardCard,
+  resolveAuthWizardView,
+  resolvePostClearAuthStatus,
+  shouldRenderWorkspaceShell,
+  ToastManager,
+  type AuthWizardRefs,
+  type JitAuthActionOptions,
+  type ToastTone,
+} from "./jitAuth";
 import { LokEditorController } from "./lokCanvas";
 import {
   isOfficeLokFilename,
@@ -68,6 +83,7 @@ import {
   renderEditorViewportCard,
   syncEditorWatermarkError,
   syncEditorWatermarkSpec,
+  triggerActiveEditorSave,
   wipeEditorViewportForPurge,
 } from "./editorViewport";
 import {
@@ -108,6 +124,8 @@ interface UiState {
   displayProtection: DisplayProtectionSnapshotDto | null;
   securityPosture: DesktopSecurityPostureDto | null;
   lokRuntime: LokRuntimeStatusDto | null;
+  lastEmail: string;
+  authInlineError: string | null;
   notice: string | null;
   error: string | null;
   busy: boolean;
@@ -122,6 +140,8 @@ const state: UiState = {
   displayProtection: null,
   securityPosture: null,
   lokRuntime: null,
+  lastEmail: "",
+  authInlineError: null,
   notice: null,
   error: null,
   busy: false,
@@ -130,16 +150,51 @@ const state: UiState = {
   activeSettingsTab: "security",
 };
 
-let activePasswordInput: HTMLInputElement | null = null;
-let activeTotpInput: HTMLInputElement | null = null;
+let activeAuthWizardRefs: AuthWizardRefs | null = null;
 let activeAlertHostEl: HTMLElement | null = null;
 let activeProtectedPillEl: HTMLButtonElement | null = null;
 let globalHubListenersAttached = false;
 
+const toastManager = new ToastManager(3500);
+
+function showToast(message: string, tone: ToastTone = "info"): void {
+  toastManager.show(message, tone);
+}
+
+const jitAuth = new JitAuthCoordinator({
+  getSession: () => state.session,
+  setSession: (next) => {
+    state.session = next;
+    if (next.username) {
+      state.lastEmail = next.username;
+    }
+  },
+  verifyTotp: (req) => verifyTotp(req),
+  unlockVault: (req) => unlockVault(req),
+  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  onStateChanged: () => {
+    render();
+  },
+  onSessionInvalidated: () => {
+    void refreshSnapshot();
+  },
+  onToast: showToast,
+});
+
+const contextualModal = new ContextualModalController(() => {
+  render();
+});
+
+function runWithJitAuth<T>(
+  options: JitAuthActionOptions,
+  actionFn: () => Promise<T>,
+): Promise<T> {
+  return jitAuth.runWithJitAuth(options, actionFn);
+}
+
 const viewerController = new SecureViewerController({
   onStatusNotice: (message) => {
-    setBanner(message, null);
-    render();
+    showToast(message, "info");
   },
   onError: (message) => {
     setBanner(null, message);
@@ -159,8 +214,7 @@ const viewerController = new SecureViewerController({
 
 const wikiController = new MarkdownWikiController({
   onStatusNotice: (message) => {
-    setBanner(message, null);
-    render();
+    showToast(message, "info");
   },
   onError: (message) => {
     setBanner(null, message);
@@ -177,12 +231,7 @@ const wikiController = new MarkdownWikiController({
     destroyWikiWatermark(false);
   },
   onDocumentSaved: (res) => {
-    setBanner(
-      res.rotated
-        ? `Wiki page saved and encryption key rotated (version ${res.document_version}).`
-        : `Wiki page saved (version ${res.document_version}).`,
-      null,
-    );
+    showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
     void refreshSnapshot();
   },
   onNavigateToPage: async (workspaceId, resourceId, virtualPath, passphrase) => {
@@ -204,15 +253,8 @@ const wikiController = new MarkdownWikiController({
     );
   },
   onPageCreated: async (resp, passphrase) => {
-    const promoNote =
-      resp.promoted_from && resp.promoted_to
-        ? ` (moved "${resp.promoted_from}" to "${resp.promoted_to}")`
-        : "";
     await workspaceBrowser.reloadActiveWorkspaceTree(passphrase);
-    setBanner(
-      `Created page "${resp.virtual_path}"${promoNote}.`,
-      null,
-    );
+    showToast("Wiki page created", "success");
     await handleOpenDocument(
       resp.workspace_id,
       resp.resource_id,
@@ -224,13 +266,13 @@ const wikiController = new MarkdownWikiController({
       },
     );
   },
+  runWithJitAuth,
   getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
 });
 
 const lokController = new LokEditorController({
   onStatusNotice: (message) => {
-    setBanner(message, null);
-    render();
+    showToast(message, "info");
   },
   onError: (message) => {
     setBanner(null, message);
@@ -247,25 +289,20 @@ const lokController = new LokEditorController({
     destroyLokWatermark(false);
   },
   onDocumentSaved: (res) => {
-    setBanner(
-      res.rotated
-        ? `Document saved and encryption key rotated (version ${res.document_version}).`
-        : `Document saved (version ${res.document_version}).`,
-      null,
-    );
+    showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
     void refreshSnapshot();
   },
   onRequestFallbackEditor: (doc) => {
     if (doc) {
       void openDocumentInEditor(doc);
     } else {
-      setBanner(
+      showToast(
         "Reopen the document from your workspace to continue in the basic editor.",
-        null,
+        "info",
       );
-      render();
     }
   },
+  runWithJitAuth,
   getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
 });
 
@@ -274,6 +311,11 @@ const workspaceBrowser = new WorkspaceBrowserController({
   isBusy: () => state.busy,
   runAction,
   setBanner,
+  showToast,
+  openContextualModal: (cfg) => {
+    contextualModal.open(cfg);
+  },
+  runWithJitAuth,
   refreshSnapshot,
   onWorkspacePurge: handleWorkspacePurge,
   onOpenDocument: handleOpenDocument,
@@ -304,12 +346,8 @@ function el<K extends keyof HTMLElementTagNameMap>(
 }
 
 function clearAuthSecretInputs(): void {
-  if (activePasswordInput) {
-    activePasswordInput.value = "";
-  }
-  if (activeTotpInput) {
-    activeTotpInput.value = "";
-  }
+  activeAuthWizardRefs?.clearSecretInputs();
+  jitAuth.scrubActiveInputs();
 }
 
 function setBanner(notice: string | null, error: string | null): void {
@@ -426,6 +464,11 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
     lokController.setDisplayProtectionBlocked(
       !snapshot.sensitive_documents_allowed,
     );
+    if (!snapshot.sensitive_documents_allowed) {
+      jitAuth.cancelActivePrompt("display_protection_blocked");
+      contextualModal.close();
+      clearAuthSecretInputs();
+    }
   },
   purgeWorkspaceBrowser: (clearDiscovered) => {
     workspaceBrowser.purgeUiState(clearDiscovered);
@@ -440,10 +483,14 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
   purgeWikiLocalOnly: (reason) => wikiController.purgeLocalOnly(reason, true),
   purgeLokLocalOnly: (reason) => lokController.purgeLocalOnly(reason),
   clearOpenDocumentSessions: () => {
+    jitAuth.cancelActivePrompt("display_protection_failed");
     if (state.session) {
       state.session = {
         ...state.session,
         open_document_sessions: [],
+        ...(state.session.status === "authenticated"
+          ? { vault_unlocked: false }
+          : {}),
       };
     }
   },
@@ -869,6 +916,11 @@ function clearLocalActiveSessionState(
     state.session = {
       ...state.session,
       status: nextStatus,
+      totp_verified: false,
+      step_up_valid: false,
+      vault_unlocked: false,
+      access_expires_at: undefined,
+      step_up_expires_at: undefined,
       open_document_sessions: [],
     };
   }
@@ -1031,25 +1083,6 @@ async function refreshSnapshot(
   render();
 }
 
-function createField(
-  labelText: string,
-  inputType: string,
-  name: string,
-  placeholder: string,
-  initialValue = "",
-): { wrapper: HTMLLabelElement; input: HTMLInputElement } {
-  const wrapper = el("label", "field");
-  wrapper.appendChild(el("span", "field-label", labelText));
-  const input = el("input", "field-input");
-  input.type = inputType;
-  input.name = name;
-  input.placeholder = placeholder;
-  input.autocomplete = "off";
-  input.value = initialValue;
-  wrapper.appendChild(input);
-  return { wrapper, input };
-}
-
 function applyThemeToDocument(theme: HubThemeMode): void {
   if (typeof document === "undefined" || !document.documentElement) {
     return;
@@ -1098,7 +1131,7 @@ async function handleVerifyDisplayProtection(): Promise<void> {
     const snapshot = await verifyDisplayProtection();
     applyDisplayProtectionSnapshot(snapshot, true);
     if (snapshot.sensitive_documents_allowed) {
-      setBanner("Screen capture protection verified.", null);
+      showToast("Screen protection verified", "success");
     }
   });
 }
@@ -1482,38 +1515,36 @@ function renderSettingsModal(): HTMLElement {
 
     if (state.session?.status === "authenticated") {
       const mfaSection = el("div", "hub-modal-section");
-      mfaSection.appendChild(el("h3", "hub-modal-subtitle", "Two-Factor Verification"));
+      mfaSection.appendChild(
+        el("h3", "hub-modal-subtitle", "Two-Factor Verification"),
+      );
+      const stepUpActive = jitAuth.isStepUpValid();
       const mfaStatus = state.session.totp_enrolled
-        ? state.session.step_up_valid
-          ? "Active — elevated verification window is valid."
-          : "Enrolled — enter a 6-digit code to refresh elevated verification."
+        ? stepUpActive
+          ? "Active — elevated verification window is valid for 5 minutes."
+          : "Enrolled — Veil will ask for a 6-digit code only when an elevated action requires it."
         : "Not enrolled on this account.";
       mfaSection.appendChild(el("p", "section-meta", mfaStatus));
 
-      const totpForm = el("form", "form-inline");
-      const codeField = createField(
-        "Authenticator code",
-        "text",
-        "code",
-        "123456",
-      );
-      codeField.input.inputMode = "numeric";
-      codeField.input.maxLength = 8;
-      activeTotpInput = codeField.input;
-      totpForm.appendChild(codeField.wrapper);
-
-      const verifyBtn = el("button", "btn btn-primary", "Verify");
-      verifyBtn.type = "submit";
-      verifyBtn.disabled = state.busy;
-      totpForm.appendChild(verifyBtn);
-
-      totpForm.addEventListener("submit", (event) => {
-        event.preventDefault();
-        const code = codeField.input.value.trim();
-        codeField.input.value = "";
-        void handleVerifyTotp(code);
-      });
-      mfaSection.appendChild(totpForm);
+      if (state.session.totp_enrolled) {
+        const mfaActions = el("div", "hub-modal-actions-row");
+        const verifyNowBtn = el(
+          "button",
+          "btn btn-secondary btn-sm",
+          stepUpActive ? "Refresh Verification" : "Verify Now",
+        );
+        verifyNowBtn.type = "button";
+        verifyNowBtn.disabled = state.busy;
+        verifyNowBtn.setAttribute("data-settings-verify-totp", "true");
+        verifyNowBtn.addEventListener("click", () => {
+          state.settingsModalOpen = false;
+          void jitAuth
+            .requestTotpStepUp("refresh your elevated security window", true)
+            .catch(() => undefined);
+        });
+        mfaActions.appendChild(verifyNowBtn);
+        mfaSection.appendChild(mfaActions);
+      }
       body.appendChild(mfaSection);
     }
   } else if (state.activeSettingsTab === "devices") {
@@ -1681,140 +1712,25 @@ function renderAuthShell(health: ProtectionHealthSummary): HTMLElement {
   populateAlertHost(alertHost, health);
   shell.appendChild(alertHost);
 
-  const card = el("section", "card hub-auth-card");
-  card.id = "veil-auth-panel";
-  const sess = state.session;
-
-  const brand = el("div", "hub-auth-brand");
-  brand.appendChild(createVeilLogoMark("veil-logo-lg"));
-  brand.appendChild(el("h1", "hub-auth-wordmark", "Veil"));
-  card.appendChild(brand);
-
-  if (!sess || sess.status === "unauthenticated" || sess.status === "locked") {
-    card.appendChild(
-      el(
-        "h2",
-        "hub-auth-heading",
-        sess?.status === "locked" ? "Welcome back" : "Sign in to Veil",
-      ),
-    );
-
-    if (sess?.status === "locked") {
-      card.appendChild(
-        el(
-          "div",
-          "wb-locked-callout",
-          "Your session is locked and all open documents have been cleared from memory. Sign in to continue.",
-        ),
-      );
-    }
-
-    const form = el("form", "form-stack");
-    const emailField = createField(
-      "Email",
-      "email",
-      "email",
-      "name@company.com",
-      sess?.username ?? "",
-    );
-    const passwordField = createField(
-      "Password",
-      "password",
-      "password",
-      "Enter your password",
-    );
-    const totpField = createField(
-      "Authenticator code (optional)",
-      "text",
-      "totp_code",
-      "6-digit code",
-    );
-    totpField.input.inputMode = "numeric";
-    totpField.input.maxLength = 8;
-
-    activePasswordInput = passwordField.input;
-    activeTotpInput = totpField.input;
-
-    form.appendChild(emailField.wrapper);
-    form.appendChild(passwordField.wrapper);
-    form.appendChild(totpField.wrapper);
-
-    const submit = el("button", "btn btn-primary hub-auth-submit", "Sign In");
-    submit.type = "submit";
-    submit.disabled = state.busy;
-    form.appendChild(submit);
-
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const email = emailField.input.value.trim();
-      const password = passwordField.input.value;
-      const totp = totpField.input.value.trim();
-      passwordField.input.value = "";
-      totpField.input.value = "";
-      void handleLogin(email, password, totp.length > 0 ? totp : undefined);
-    });
-
-    card.appendChild(form);
-  } else {
-    activePasswordInput = null;
-    card.appendChild(el("h2", "hub-auth-heading", "Two-factor verification"));
-    card.appendChild(
-      el(
-        "div",
-        "wb-mfa-callout",
-        "Enter the 6-digit code from your authenticator app to finish signing in.",
-      ),
-    );
-
-    const totpForm = el("form", "form-stack");
-    const codeField = createField(
-      "6-digit authenticator code",
-      "text",
-      "code",
-      "123456",
-    );
-    codeField.input.inputMode = "numeric";
-    codeField.input.maxLength = 8;
-    activeTotpInput = codeField.input;
-    totpForm.appendChild(codeField.wrapper);
-
-    const btnRow = el("div", "hub-unlock-actions");
-    const verifyBtn = el("button", "btn btn-primary", "Verify");
-    verifyBtn.type = "submit";
-    verifyBtn.disabled = state.busy;
-    btnRow.appendChild(verifyBtn);
-
-    const signOutBtn = el("button", "btn btn-secondary", "Sign Out");
-    signOutBtn.type = "button";
-    signOutBtn.disabled = state.busy;
-    signOutBtn.addEventListener("click", () => {
-      void handleLogout();
-    });
-    btnRow.appendChild(signOutBtn);
-    totpForm.appendChild(btnRow);
-
-    totpForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const code = codeField.input.value.trim();
-      codeField.input.value = "";
-      void handleVerifyTotp(code);
-    });
-
-    card.appendChild(totpForm);
-  }
-
-  const cardFooter = el("div", "hub-auth-footer");
-  const protectedBtn = el("button", "hub-protected-pill");
-  protectedBtn.type = "button";
-  protectedBtn.id = "veil-protected-pill";
-  populateProtectedPillButton(protectedBtn, health);
-  protectedBtn.addEventListener("click", () => {
-    openSettingsModal("security");
+  const { card, refs } = renderAuthWizardCard({
+    session: state.session,
+    status: state.status,
+    lastEmail: state.lastEmail,
+    busy: state.busy,
+    inlineError: state.authInlineError,
+    onLogin: (email, password) => handleLogin(email, password),
+    onVerifyTotp: (code) => handleVerifyTotp(code),
+    onUnlockVault: (passphrase, deviceId) =>
+      handleUnlockVault(passphrase, deviceId),
+    onSwitchAccount: () => handleSwitchAccount(),
+    onSignOut: () => handleLogout(),
+    onOpenSecuritySettings: () => openSettingsModal("security"),
+    populateProtectedPill: (btn) => populateProtectedPillButton(btn, health),
+    onRegisterProtectedPill: (btn) => {
+      activeProtectedPillEl = btn;
+    },
   });
-  activeProtectedPillEl = protectedBtn;
-  cardFooter.appendChild(protectedBtn);
-  card.appendChild(cardFooter);
-
+  activeAuthWizardRefs = refs;
   shell.appendChild(card);
   return shell;
 }
@@ -2142,18 +2058,14 @@ function renderDocumentViewportHost(): HTMLElement {
     editorSlot.appendChild(
       renderEditorViewportCard(state.busy, render, {
         expectedSessionId: state.session.session_id,
+        runWithJitAuth,
         onDocumentSaved: (res) => {
-          setBanner(
-            res.rotated
-              ? `Document saved and encryption key rotated (version ${res.document_version}).`
-              : `Document saved (version ${res.document_version}).`,
-            null,
-          );
+          showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
           void refreshSnapshot();
         },
         onDocumentClosed: (docId) => {
           destroyWatermarkForDocument(docId);
-          setBanner("Document closed and cleared from memory.", null);
+          showToast("Document closed", "info");
           void refreshSnapshot();
         },
       }),
@@ -2162,6 +2074,10 @@ function renderDocumentViewportHost(): HTMLElement {
   host.appendChild(editorSlot);
 
   return host;
+}
+
+function isWorkspaceUnlocked(): boolean {
+  return resolveAuthWizardView(state.session) === null;
 }
 
 function render(): void {
@@ -2176,16 +2092,19 @@ function render(): void {
     applyThemeToDocument(state.theme);
     destroyAllWatermarks(false);
     root.replaceChildren();
-    activePasswordInput = null;
-    activeTotpInput = null;
+    activeAuthWizardRefs = null;
     activeAlertHostEl = null;
     activeProtectedPillEl = null;
 
     const health = computeProtectionHealth();
     const pendingMounts: PendingWatermarkMount[] = [];
-    const isAuthenticated = state.session?.status === "authenticated";
+    const workspaceUnlocked = isWorkspaceUnlocked();
+    const showWorkspaceShell = shouldRenderWorkspaceShell(
+      state.session,
+      jitAuth.getActivePromptKind(),
+    );
 
-    if (!isAuthenticated) {
+    if (!showWorkspaceShell) {
       root.appendChild(renderAuthShell(health));
     } else {
       const shell = el("div", "hub-shell");
@@ -2214,14 +2133,23 @@ function render(): void {
 
     const modalHost = el("div", "hub-modal-host");
     modalHost.id = "veil-modal-host";
-    if (state.settingsModalOpen) {
-      modalHost.appendChild(renderSettingsModal());
+    const jitModal = showWorkspaceShell ? jitAuth.renderActiveModal() : null;
+    if (jitModal) {
+      modalHost.appendChild(jitModal);
+    } else {
+      const crudModal = workspaceUnlocked ? contextualModal.renderModal() : null;
+      if (crudModal) {
+        modalHost.appendChild(crudModal);
+      } else if (state.settingsModalOpen) {
+        modalHost.appendChild(renderSettingsModal());
+      }
     }
     root.appendChild(modalHost);
 
     const toastHost = el("div", "hub-toast-host");
     toastHost.id = "veil-toast-host";
     root.appendChild(toastHost);
+    toastManager.attachHost(toastHost);
 
     // Mount overlays AFTER appending shell so initial canvas draw executes synchronously
     // with real attached bounding-rect dimensions, and fail-closed guards remain actively
@@ -2279,7 +2207,7 @@ function render(): void {
       }
     }
 
-    if (state.session?.status === "authenticated") {
+    if (workspaceUnlocked) {
       mountEditorViewportWatermark();
     }
   } finally {
@@ -2293,22 +2221,32 @@ async function runAction(fn: () => Promise<void>): Promise<void> {
   try {
     await fn();
   } catch (err) {
-    setBanner(null, formatIpcError(err));
+    if (!isJitAuthCancelledError(err)) {
+      setBanner(null, formatIpcError(err));
+    }
   } finally {
     state.busy = false;
     render();
   }
 }
 
-async function handleLogin(
-  email: string,
-  password: string,
-  totpCode?: string,
-): Promise<void> {
-  await runAction(async () => {
+async function handleLogin(email: string, password: string): Promise<void> {
+  if (state.busy) {
+    return;
+  }
+  const priorStatus = resolvePostClearAuthStatus(state.session?.status);
+  if (email) {
+    state.lastEmail = email;
+  }
+  state.authInlineError = null;
+  state.busy = true;
+  render();
+  try {
     clearAuthSecretInputs();
+    jitAuth.cancelActivePrompt("login");
+    contextualModal.close();
     workspaceBrowser.purgeUiState(true);
-    clearLocalActiveSessionState("unauthenticated");
+    clearLocalActiveSessionState(priorStatus);
     wipeEditorViewportForPurge("login");
     wikiController.purgeLocalOnly("login", true);
     lokController.purgeLocalOnly("login");
@@ -2317,40 +2255,107 @@ async function handleLogin(
     await viewerPurgePromise;
     await stopWorkspaceSyncWatch().catch(() => false);
 
-    const sess = await login({ email, password, totp_code: totpCode });
+    const sess = await login({ email, password });
     state.session = sess;
-    state.status = await appStatus();
-    if (sess.status === "authenticated") {
-      await workspaceBrowser.refreshDiscoveredWorkspaces();
+    if (sess.username) {
+      state.lastEmail = sess.username;
     }
-    setBanner(
-      sess.status === "pending_totp"
-        ? "Password verified. Enter your 6-digit authenticator code to continue."
-        : `Signed in as ${sess.username ?? email}.`,
-      null,
-    );
-  });
+    state.status = await appStatus();
+    state.authInlineError = null;
+    if (sess.status === "authenticated" && sess.vault_unlocked) {
+      await workspaceBrowser.refreshDiscoveredWorkspaces();
+      showToast("Signed in", "success");
+    }
+  } catch (err) {
+    state.authInlineError = formatFriendlyAuthError(err, "login");
+  } finally {
+    clearAuthSecretInputs();
+    state.busy = false;
+    render();
+  }
 }
 
 async function handleVerifyTotp(code: string): Promise<void> {
-  await runAction(async () => {
+  if (state.busy) {
+    return;
+  }
+  state.authInlineError = null;
+  state.busy = true;
+  render();
+  try {
     clearAuthSecretInputs();
     const sess = await verifyTotp({ code });
     state.session = sess;
-    if (sess.status === "authenticated") {
+    state.authInlineError = null;
+    if (sess.status === "authenticated" && sess.vault_unlocked) {
       await workspaceBrowser.refreshDiscoveredWorkspaces();
+      showToast("Verification complete", "success");
     }
-    setBanner(
-      "Two-factor verification complete. Your workspaces are ready.",
-      null,
-    );
-  });
+  } catch (err) {
+    state.authInlineError = formatFriendlyAuthError(err, "totp");
+  } finally {
+    clearAuthSecretInputs();
+    state.busy = false;
+    render();
+  }
+}
+
+async function handleUnlockVault(
+  passphrase: string,
+  deviceId?: string,
+): Promise<void> {
+  if (state.busy) {
+    return;
+  }
+  state.authInlineError = null;
+  state.busy = true;
+  render();
+  try {
+    clearAuthSecretInputs();
+    const sess = await unlockVault({ passphrase, device_id: deviceId });
+    state.session = sess;
+    state.authInlineError = null;
+    if (sess.status === "authenticated" && sess.vault_unlocked) {
+      if (jitAuth.getActivePromptKind() === "vault") {
+        jitAuth.cancelActivePrompt("vault_unlocked_directly");
+      }
+      await workspaceBrowser.refreshDiscoveredWorkspaces();
+      showToast("Vault unlocked", "success");
+      const discovered = workspaceBrowser.getDiscoveredWorkspaces();
+      const firstWs = discovered[0];
+      if (discovered.length === 1 && firstWs && !isDisplayProtectionBlocked()) {
+        state.busy = false;
+        render();
+        await workspaceBrowser.openWorkspaceById(
+          firstWs.workspace_id,
+          deviceId,
+        );
+        return;
+      }
+    }
+  } catch (err) {
+    state.authInlineError = formatFriendlyAuthError(err, "vault");
+  } finally {
+    clearAuthSecretInputs();
+    state.busy = false;
+    render();
+  }
+}
+
+async function handleSwitchAccount(): Promise<void> {
+  state.lastEmail = "";
+  state.authInlineError = null;
+  await handleLogout();
 }
 
 async function handleLock(): Promise<void> {
   await runAction(async () => {
     state.settingsModalOpen = false;
+    state.authInlineError = null;
     clearAuthSecretInputs();
+    jitAuth.cancelActivePrompt("lock_session");
+    contextualModal.close();
+    toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("locked");
     wipeEditorViewportForPurge("lock_session");
@@ -2361,17 +2366,18 @@ async function handleLock(): Promise<void> {
     await viewerPurgePromise;
     await lockSession();
     await refreshSnapshot();
-    setBanner(
-      "Session locked. All open documents have been cleared from memory.",
-      null,
-    );
+    showToast("Veil locked", "info");
   });
 }
 
 async function handleLogout(): Promise<void> {
   await runAction(async () => {
     state.settingsModalOpen = false;
+    state.authInlineError = null;
     clearAuthSecretInputs();
+    jitAuth.cancelActivePrompt("logout");
+    contextualModal.close();
+    toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
     wipeEditorViewportForPurge("logout");
@@ -2382,10 +2388,7 @@ async function handleLogout(): Promise<void> {
     await viewerPurgePromise;
     await logout();
     await refreshSnapshot();
-    setBanner(
-      "Signed out. All open documents have been cleared from memory.",
-      null,
-    );
+    showToast("Signed out", "info");
   });
 }
 
@@ -2449,10 +2452,13 @@ async function handleOpenDocument(
   workspaceId: string,
   resourceId: string,
   deviceId: string | undefined,
-  passphrase: string,
+  passphrase?: string,
   hint?: { effectivePermission: EffectivePermission; filename: string },
 ): Promise<boolean> {
   let openedSuccessfully = false;
+  const openContext = hint?.filename
+    ? `open ‘${hint.filename}’`
+    : "open this document";
   await runAction(async () => {
     if (isDisplayProtectionBlocked()) {
       setBanner(null, getDisplayProtectionBlockedMessage());
@@ -2467,14 +2473,22 @@ async function handleOpenDocument(
     ) {
       const prevWikiDocId = wikiController.getDisplayedDocumentSessionId();
       const prevWikiMode = wikiController.getMode();
-      const opened = await editorIoOpenDocument({
-        workspace_id: workspaceId,
-        resource_id: resourceId,
-        device_id: deviceId,
-        passphrase,
-        expected_session_id: state.session?.session_id,
-        close_previous_editor_sessions: true,
-      });
+      const opened = await runWithJitAuth(
+        {
+          actionContext: openContext,
+          requiresVault: passphrase === undefined,
+          deviceId,
+        },
+        () =>
+          editorIoOpenDocument({
+            workspace_id: workspaceId,
+            resource_id: resourceId,
+            device_id: deviceId,
+            ...(passphrase !== undefined ? { passphrase } : {}),
+            expected_session_id: state.session?.session_id,
+            close_previous_editor_sessions: true,
+          }),
+      );
       const doc = opened.document;
       const docId = doc.document_session_id;
       if (opened.watermark_spec) {
@@ -2525,7 +2539,6 @@ async function handleOpenDocument(
         workspaceBrowser.getActiveTree(),
         state.session?.session_id,
       );
-      setBanner(`Opened "${doc.virtual_path}" in the wiki.`, null);
       openedSuccessfully = true;
       return;
     }
@@ -2544,6 +2557,7 @@ async function handleOpenDocument(
           resourceId,
           deviceId,
           passphrase,
+          openContext,
         );
         return;
       }
@@ -2567,31 +2581,39 @@ async function handleOpenDocument(
         getActiveEditorDocumentId() ??
         getBlockedEditorDocumentId() ??
         getPendingEditorDocumentId();
-      const opened = await openEditableDocumentViaMemoryPipe(
+      const opened = await runWithJitAuth(
         {
-          workspace_id: workspaceId,
-          resource_id: resourceId,
-          device_id: deviceId,
-          passphrase,
-          expected_session_id: state.session?.session_id,
-          close_previous_editor_sessions: true,
+          actionContext: openContext,
+          requiresVault: passphrase === undefined,
+          deviceId,
         },
-        render,
-        {
-          watermarkRequired: true,
-          onWatermarkSpecLoaded: (loadedSpec) => {
-            watermarkCoordinator.setVerifiedSpec(
-              loadedSpec.document_session_id,
-              loadedSpec,
-            );
-          },
-          onWatermarkError: (failedDocId, errorMessage) => {
-            watermarkCoordinator.setError(failedDocId, errorMessage);
-          },
-          onWatermarkFailClosed: (lockedDocId, reason) => {
-            recordRuntimeFailClosed(lockedDocId, reason);
-          },
-        },
+        () =>
+          openEditableDocumentViaMemoryPipe(
+            {
+              workspace_id: workspaceId,
+              resource_id: resourceId,
+              device_id: deviceId,
+              ...(passphrase !== undefined ? { passphrase } : {}),
+              expected_session_id: state.session?.session_id,
+              close_previous_editor_sessions: true,
+            },
+            render,
+            {
+              watermarkRequired: true,
+              onWatermarkSpecLoaded: (loadedSpec) => {
+                watermarkCoordinator.setVerifiedSpec(
+                  loadedSpec.document_session_id,
+                  loadedSpec,
+                );
+              },
+              onWatermarkError: (failedDocId, errorMessage) => {
+                watermarkCoordinator.setError(failedDocId, errorMessage);
+              },
+              onWatermarkFailClosed: (lockedDocId, reason) => {
+                recordRuntimeFailClosed(lockedDocId, reason);
+              },
+            },
+          ),
       );
       if (!opened) {
         return;
@@ -2603,7 +2625,6 @@ async function handleOpenDocument(
       }
       await refreshSnapshot(new Set([docId]));
       if (getActiveEditorDocumentId() === docId) {
-        setBanner(`Opened "${doc.virtual_path}" in the document editor.`, null);
         openedSuccessfully = true;
       } else if (getBlockedEditorDocumentId() === docId) {
         setBanner(
@@ -2616,12 +2637,20 @@ async function handleOpenDocument(
 
     const prevWikiDocId = wikiController.getDisplayedDocumentSessionId();
     const prevWikiMode = wikiController.getMode();
-    const doc = await openDocumentSession({
-      workspace_id: workspaceId,
-      resource_id: resourceId,
-      device_id: deviceId,
-      passphrase,
-    });
+    const doc = await runWithJitAuth(
+      {
+        actionContext: openContext,
+        requiresVault: passphrase === undefined,
+        deviceId,
+      },
+      async () =>
+        await openDocumentSession({
+          workspace_id: workspaceId,
+          resource_id: resourceId,
+          device_id: deviceId,
+          ...(passphrase !== undefined ? { passphrase } : {}),
+        }),
+    );
     await refreshSnapshot(new Set([doc.document_session_id]));
     await syncWatermarkForDocument(doc);
 
@@ -2666,7 +2695,6 @@ async function handleOpenDocument(
       if (doc.access_mode === "editable") {
         const openedEditable = await openExistingEditableMarkdownInWiki(doc);
         if (openedEditable) {
-          setBanner(`Opened "${doc.virtual_path}" in the wiki.`, null);
           openedSuccessfully = true;
         }
       } else {
@@ -2680,10 +2708,6 @@ async function handleOpenDocument(
           return;
         }
         if (descriptor) {
-          setBanner(
-            `Opened "${doc.virtual_path}" in read-only wiki mode.`,
-            null,
-          );
           openedSuccessfully = true;
         }
       }
@@ -2696,7 +2720,6 @@ async function handleOpenDocument(
     ) {
       await openDocumentInEditor(doc);
       if (getActiveEditorDocumentId() === docId) {
-        setBanner(`Opened "${doc.virtual_path}" in the document editor.`, null);
         openedSuccessfully = true;
       } else if (getBlockedEditorDocumentId() === docId) {
         setBanner(
@@ -2718,16 +2741,11 @@ async function handleOpenDocument(
         state.session?.session_id,
       );
       if (descriptor) {
-        setBanner(
-          `Opened "${doc.virtual_path}" in protected view-only mode.`,
-          null,
-        );
         openedSuccessfully = true;
       }
       return;
     }
 
-    setBanner(`Opened "${doc.virtual_path}".`, null);
     openedSuccessfully = true;
   });
   return openedSuccessfully;
@@ -2865,17 +2883,26 @@ async function openOfficeDocumentInLok(
   workspaceId: string,
   resourceId: string,
   deviceId: string | undefined,
-  passphrase: string,
+  passphrase?: string,
+  actionContext = "open this document",
 ): Promise<boolean> {
   const prevLokDocId = lokController.getDisplayedDocumentSessionId();
-  const opened = await lokOpenDocument({
-    workspace_id: workspaceId,
-    resource_id: resourceId,
-    device_id: deviceId,
-    passphrase,
-    expected_session_id: state.session?.session_id,
-    close_previous_sessions: true,
-  });
+  const opened = await runWithJitAuth(
+    {
+      actionContext,
+      requiresVault: passphrase === undefined,
+      deviceId,
+    },
+    () =>
+      lokOpenDocument({
+        workspace_id: workspaceId,
+        resource_id: resourceId,
+        device_id: deviceId,
+        ...(passphrase !== undefined ? { passphrase } : {}),
+        expected_session_id: state.session?.session_id,
+        close_previous_sessions: true,
+      }),
+  );
   const doc = opened.document;
   const docId = doc.document_session_id;
   try {
@@ -2904,7 +2931,6 @@ async function openOfficeDocumentInLok(
     await closeOrphanedLokOnFailure(docId, true);
     throw err;
   }
-  setBanner(`Opened "${doc.virtual_path}" in the Office editor.`, null);
   return true;
 }
 
@@ -2943,7 +2969,6 @@ async function handleOpenExistingInLok(
       await closeOrphanedLokOnFailure(docId, false);
       throw err;
     }
-    setBanner(`Opened "${doc.virtual_path}" in the Office editor.`, null);
   });
 }
 
@@ -3005,15 +3030,33 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
         close_document_session: true,
       });
       await refreshSnapshot();
-      setBanner("Document closed and cleared from memory.", null);
+      showToast("Document closed", "info");
       return;
     }
     await closeDocumentSession({
       document_session_id: documentSessionId,
     });
     await refreshSnapshot();
-    setBanner("Document closed and cleared from memory.", null);
+    showToast("Document closed", "info");
   });
+}
+
+function handleGlobalEscapeKey(): boolean {
+  if (jitAuth.isPromptOpen()) {
+    if (!jitAuth.isPromptBusy()) {
+      jitAuth.cancelActivePrompt("escape");
+    }
+    return true;
+  }
+  if (contextualModal.isOpen()) {
+    contextualModal.close();
+    return true;
+  }
+  if (state.settingsModalOpen) {
+    closeSettingsModal();
+    return true;
+  }
+  return workspaceBrowser.closeTransientMenus();
 }
 
 function attachGlobalHubListeners(): void {
@@ -3024,19 +3067,22 @@ function attachGlobalHubListeners(): void {
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
-      if (state.settingsModalOpen) {
-        event.preventDefault();
-        closeSettingsModal();
-        return;
-      }
-      if (workspaceBrowser.closeTransientMenus({ includeComposer: true })) {
+      if (handleGlobalEscapeKey()) {
         event.preventDefault();
       }
       return;
     }
 
+    if (!isWorkspaceUnlocked()) {
+      return;
+    }
+
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-      if (state.settingsModalOpen) {
+      if (
+        state.settingsModalOpen ||
+        jitAuth.isPromptOpen() ||
+        contextualModal.isOpen()
+      ) {
         return;
       }
       if (lokController.hasCanvasFocus()) {
@@ -3048,7 +3094,11 @@ function attachGlobalHubListeners(): void {
           key: event.key,
           metaKey: event.metaKey,
           ctrlKey: event.ctrlKey,
+          altKey: event.altKey,
+          shiftKey: event.shiftKey,
           settingsModalOpen: state.settingsModalOpen,
+          jitOrContextualModalOpen:
+            jitAuth.isPromptOpen() || contextualModal.isOpen(),
           lokCanvasHasFocus: lokController.hasCanvasFocus(),
           targetTagName: target?.tagName,
           targetIsContentEditable: Boolean(
@@ -3064,6 +3114,52 @@ function attachGlobalHubListeners(): void {
       }
       if (workspaceBrowser.focusSearchInput()) {
         event.preventDefault();
+      }
+      return;
+    }
+
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "s"
+    ) {
+      if (
+        jitAuth.isPromptOpen() ||
+        contextualModal.isOpen() ||
+        state.settingsModalOpen ||
+        isDisplayProtectionBlocked()
+      ) {
+        return;
+      }
+      if (lokController.getDisplayedDocumentSessionId()) {
+        event.preventDefault();
+        lokController.triggerSave(false);
+        return;
+      }
+      if (
+        wikiController.getDisplayedDocumentSessionId() &&
+        wikiController.getMode() === "editable"
+      ) {
+        event.preventDefault();
+        wikiController.triggerSave(false);
+        return;
+      }
+      if (getActiveEditorDocumentId()) {
+        event.preventDefault();
+        triggerActiveEditorSave(render, {
+          expectedSessionId: state.session?.session_id,
+          runWithJitAuth,
+          onDocumentSaved: (res) => {
+            showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
+            void refreshSnapshot();
+          },
+          onDocumentClosed: (docId) => {
+            destroyWatermarkForDocument(docId);
+            showToast("Document closed", "info");
+            void refreshSnapshot();
+          },
+        });
       }
     }
   });
@@ -3094,21 +3190,25 @@ async function bootstrap(): Promise<void> {
     });
     await onSessionLocked((evt) => {
       clearAuthSecretInputs();
+      jitAuth.cancelActivePrompt(`session_locked:${evt.reason}`);
+      contextualModal.close();
+      toastManager.clearAll();
       state.settingsModalOpen = false;
+      state.authInlineError = null;
       workspaceBrowser.purgeUiState(true);
       clearLocalActiveSessionState("locked");
       void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
       wikiController.purgeLocalOnly(`session_locked:${evt.reason}`, true);
       lokController.purgeLocalOnly(`session_locked:${evt.reason}`);
       wipeEditorViewportForPurge(evt.reason);
-      setBanner(
-        "Session locked. All open documents have been cleared from memory.",
-        null,
-      );
       render();
       void refreshSnapshot();
     });
     await onSessionPurged((evt) => {
+      clearAuthSecretInputs();
+      jitAuth.cancelActivePrompt(`session_purged:${evt.reason}`);
+      contextualModal.close();
+      toastManager.clearAll();
       state.settingsModalOpen = false;
       handleSessionPurgedPolicyEvent(evt, displayProtectionUiDeps);
     });
@@ -3124,6 +3224,7 @@ async function bootstrap(): Promise<void> {
     await refreshSnapshot();
     if (
       state.session?.status === "authenticated" &&
+      state.session.vault_unlocked &&
       !isDisplayProtectionBlocked()
     ) {
       await workspaceBrowser.refreshDiscoveredWorkspaces();

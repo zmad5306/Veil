@@ -49,36 +49,6 @@
   background: var(--purple-soft);
 }
 
-.editor-save-passphrase-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 220px;
-  min-width: 190px;
-}
-
-.editor-save-passphrase-label {
-  font-size: 0.76rem;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.editor-save-passphrase-input {
-  flex: 1 1 auto;
-  min-width: 140px;
-  background: var(--surface);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 0.8rem;
-}
-
-.editor-save-passphrase-input:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .editor-save-actions {
   display: flex;
   flex-wrap: wrap;

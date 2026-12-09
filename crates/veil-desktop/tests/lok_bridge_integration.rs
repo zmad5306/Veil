@@ -1882,7 +1882,7 @@ async fn lok_save_document_fresh_nonces_key_rotation_and_http_404_vs_403_handlin
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
                 device_id: None,
-                passphrase: SecretText::new("alice-save-ks-99"),
+                passphrase: Some(SecretText::new("alice-save-ks-99")),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
                 cipher_suite: None,
@@ -1921,7 +1921,7 @@ async fn lok_save_document_fresh_nonces_key_rotation_and_http_404_vs_403_handlin
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
                 device_id: None,
-                passphrase: SecretText::new("alice-save-ks-99"),
+                passphrase: Some(SecretText::new("alice-save-ks-99")),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
                 cipher_suite: None,
@@ -1947,7 +1947,7 @@ async fn lok_save_document_fresh_nonces_key_rotation_and_http_404_vs_403_handlin
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
                 device_id: None,
-                passphrase: SecretText::new("alice-save-ks-99"),
+                passphrase: Some(SecretText::new("alice-save-ks-99")),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
                 cipher_suite: None,
@@ -2309,7 +2309,7 @@ async fn lok_real_libreofficekit_docx_xlsx_pptx_end_to_end_render_edit_save_tear
             EditorSaveDocumentRequest {
                 document_session_id: docx_doc_id,
                 device_id: None,
-                passphrase: SecretText::new("reallok-ks-99"),
+                passphrase: Some(SecretText::new("reallok-ks-99")),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
                 cipher_suite: None,
@@ -2396,7 +2396,7 @@ async fn lok_real_libreofficekit_docx_xlsx_pptx_end_to_end_render_edit_save_tear
             EditorSaveDocumentRequest {
                 document_session_id: xlsx_doc_id,
                 device_id: None,
-                passphrase: SecretText::new("reallok-ks-99"),
+                passphrase: Some(SecretText::new("reallok-ks-99")),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
                 cipher_suite: None,

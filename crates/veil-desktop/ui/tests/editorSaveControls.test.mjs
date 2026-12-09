@@ -218,29 +218,31 @@ test("[#38] Save and Save & Rotate Key controls clear passphrase synchronously, 
       ipc: mockIpc,
     };
 
-    // Initial render shows Dirty badge and empty password input
+    // Initial render shows Dirty badge and ZERO persistent passphrase inputs (Wave 2)
     const bar1 = renderEditorSaveControlsBar(sampleBuffer(true), false, callbacks);
     const dirtyPill = findAll(bar1, (n) => n.getAttribute("data-editor-dirty-state") !== null)[0];
     assert.equal(dirtyPill.getAttribute("data-editor-dirty-state"), "dirty");
 
-    const passInput = findAll(bar1, (n) => n.tagName === "INPUT")[0];
-    assert.equal(passInput.type, "password");
-    assert.equal(passInput.autocomplete, "off");
+    const passInputs = findAll(bar1, (n) => n.tagName === "INPUT" && n.type === "password");
+    assert.equal(
+      passInputs.length,
+      0,
+      "Wave 2 save controls bar must render ZERO persistent passphrase inputs",
+    );
 
-    // Clicking Save with empty passphrase fails fast without calling IPC
-    const saveBtn = findAll(bar1, (n) => n.getAttribute("data-editor-action") === "save")[0];
-    saveBtn.click();
-    await new Promise((r) => setImmediate(r));
+    // Explicit empty passphrase passed directly to executeEditorSave still fails fast without IPC
+    const emptyRes = await executeEditorSave("doc-session-38", "", false, callbacks);
+    assert.equal(emptyRes, null);
     assert.equal(dispatched.length, 0);
 
-    // Supply passphrase and trigger Save -> passphrase cleared synchronously before IPC awaits
-    passInput.value = "EphemeralKeystorePass!42";
+    // Trigger Save via button -> uses unlocked session vault (passphrase omitted)
+    const saveBtn = findAll(bar1, (n) => n.getAttribute("data-editor-action") === "save")[0];
     saveBtn.click();
-    assert.equal(passInput.value, "", "passphrase input MUST be cleared synchronously on click");
     await new Promise((r) => setImmediate(r));
 
     assert.equal(dispatched.length, 1);
     assert.equal(dispatched[0].rotate_key, false);
+    assert.equal(dispatched[0].passphrase, undefined);
     assert.equal(dispatched[0].expected_session_id, "sess-123");
     assert.equal(savedCallbacks.length, 1);
     assert.equal(getLastEditorSaveResponse().blob_version, "v2");
@@ -256,18 +258,16 @@ test("[#38] Save and Save & Rotate Key controls clear passphrase synchronously, 
     assert.ok(statusStrip.children.some((c) => c.textContent.includes("Encrypted")));
 
     // Trigger Save & Rotate Key
-    const passInput2 = findAll(bar2, (n) => n.tagName === "INPUT")[0];
     const rotateBtn = findAll(
       bar2,
       (n) => n.getAttribute("data-editor-action") === "save-rotate",
     )[0];
-    passInput2.value = "EphemeralKeystorePass!42";
     rotateBtn.click();
-    assert.equal(passInput2.value, "");
     await new Promise((r) => setImmediate(r));
 
     assert.equal(dispatched.length, 2);
     assert.equal(dispatched[1].rotate_key, true);
+    assert.equal(dispatched[1].passphrase, undefined);
     assert.equal(getLastEditorSaveResponse().rotated, true);
     assert.equal(getLastEditorSaveResponse().key_version, 2);
     assert.equal(getLastEditorSaveResponse().opaque_blob_id, "blob_rotated_002");

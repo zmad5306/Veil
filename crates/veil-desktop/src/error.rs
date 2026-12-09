@@ -37,6 +37,10 @@ pub enum DesktopError {
     #[error("TOTP verification required: {0}")]
     TotpRequired(String),
 
+    /// Local device keystore has not been unlocked in the current desktop session.
+    #[error("vault is locked: {0}")]
+    VaultLocked(String),
+
     /// Pinned Ed25519 capability verification or policy enforcement denied access.
     #[error("capability denied: {0}")]
     CapabilityDenied(String),
@@ -194,6 +198,7 @@ impl DesktopError {
             Self::NotAuthenticated(_) => "not_authenticated",
             Self::SessionLocked(_) => "session_locked",
             Self::TotpRequired(_) => "totp_required",
+            Self::VaultLocked(_) => "vault_locked",
             Self::CapabilityDenied(_) => "capability_denied",
             Self::DocumentSessionNotFound(_) => "document_session_not_found",
             Self::SecurityPolicyViolation(_) => "security_policy_violation",

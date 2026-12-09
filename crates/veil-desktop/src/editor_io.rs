@@ -690,8 +690,11 @@ pub struct EditorIoOpenRequest {
     /// Optional explicit enrolled device identifier override.
     #[serde(default)]
     pub device_id: Option<String>,
-    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
-    pub passphrase: SecretText,
+    /// Optional local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    /// When omitted, uses the active session's RAM-only unlocked vault or fails closed with
+    /// [`DesktopError::VaultLocked`].
+    #[serde(default)]
+    pub passphrase: Option<SecretText>,
     /// Optional explicit session continuity guard (must match active authenticated `session_id`).
     #[serde(default)]
     pub expected_session_id: Option<Uuid>,
@@ -707,7 +710,10 @@ impl fmt::Debug for EditorIoOpenRequest {
             .field("workspace_id", &self.workspace_id)
             .field("resource_id", &self.resource_id)
             .field("device_id", &self.device_id)
-            .field("passphrase", &"[REDACTED]")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("expected_session_id", &self.expected_session_id)
             .field(
                 "close_previous_editor_sessions",
@@ -744,8 +750,11 @@ pub struct EditorIoOpenResponseDto {
 pub struct EditorSaveDocumentRequest {
     /// Active Rust-side document / editor session identifier.
     pub document_session_id: Uuid,
-    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
-    pub passphrase: SecretText,
+    /// Optional local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    /// When omitted, uses the active session's RAM-only unlocked vault or fails closed with
+    /// [`DesktopError::VaultLocked`].
+    #[serde(default)]
+    pub passphrase: Option<SecretText>,
     /// Optional explicit enrolled device identifier override.
     #[serde(default)]
     pub device_id: Option<String>,
@@ -773,7 +782,10 @@ impl fmt::Debug for EditorSaveDocumentRequest {
         f.debug_struct("EditorSaveDocumentRequest")
             .field("document_session_id", &self.document_session_id)
             .field("device_id", &self.device_id)
-            .field("passphrase", &"[REDACTED]")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("expected_session_id", &self.expected_session_id)
             .field("rotate_key", &self.rotate_key)
             .field("cipher_suite", &self.cipher_suite)
@@ -1546,7 +1558,7 @@ impl EditorIoService {
     ) -> Result<EditorSaveDocumentResponseDto, DesktopError> {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedPurgeGuard::new(op_registry.clone());
-        let passphrase_handle = op_registry.register_secret(request.passphrase);
+        let passphrase_handle = request.passphrase.map(|pw| op_registry.register_secret(pw));
 
         state.ensure_sandbox_allowed()?;
 
@@ -1680,14 +1692,17 @@ impl EditorIoService {
         // Re-verify session continuity after async memory-pipe transfer.
         state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
 
-        // Step 2: Unlock local encrypted device X25519 keypair and immediately scrub passphrase.
-        let (device_id, keypair_handle) = state.resolve_and_unlock_device_keypair(
+        // Step 2: Acquire unlocked local encrypted device keypair and immediately scrub passphrase.
+        let (device_id, resolved_keypair) = state.resolve_and_unlock_device_keypair(
             &save_ctx.session_handle,
+            expected_session_id,
             request.device_id.as_deref(),
-            &passphrase_handle,
+            passphrase_handle.as_ref(),
             &op_registry,
         )?;
-        passphrase_handle.purge_now();
+        if let Some(pw_handle) = passphrase_handle {
+            pw_handle.purge_now();
+        }
 
         // Step 3: Live Editable capability verification against veil-server (offline-verifying
         // the pinned Ed25519 signature) so revoked or downgraded ViewOnly principals fail closed.
@@ -1712,7 +1727,7 @@ impl EditorIoService {
         state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
 
         if retrieved.capability_claim.claims.access_mode != CapabilityAccessMode::Editable {
-            keypair_handle.purge_now();
+            resolved_keypair.release_if_ephemeral();
             return Err(DesktopError::CapabilityDenied(
                 "verified server capability claim is view_only; saving is forbidden".to_owned(),
             ));
@@ -1722,7 +1737,7 @@ impl EditorIoService {
         if retrieved.current_blob_id != save_ctx.summary.opaque_blob_id
             || retrieved.current_key_version != save_ctx.summary.key_version
         {
-            keypair_handle.purge_now();
+            resolved_keypair.release_if_ephemeral();
             return Err(DesktopError::Conflict(format!(
                 "remote document state changed out-of-band (expected blob `{}` key_v{}, remote has `{}` key_v{})",
                 save_ctx.summary.opaque_blob_id,
@@ -1735,6 +1750,11 @@ impl EditorIoService {
         let current_key_version = retrieved.current_key_version;
         let backend = state.resolve_mounted_storage_backend(&core_ws_id).await?;
         state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
+        if resolved_keypair.handle().is_purged() {
+            return Err(DesktopError::SessionLocked(
+                "desktop session locked while saving document".to_owned(),
+            ));
+        }
 
         // Dual-mode DEK unwrap (supporting both team-pool `workspace_wrapped_dek` with current
         // or historical WKEK chain resolution AND restricted per-device X25519 `FileKeyEnvelope`).
@@ -1751,14 +1771,22 @@ impl EditorIoService {
                 &resource_id,
                 &device_id,
                 &retrieved,
-                &keypair_handle,
+                resolved_keypair.handle(),
                 None,
                 state.now(),
                 MemoryLockPolicy::BestEffort,
             )
             .await;
             drop(session_snapshot);
-            res?
+            match res {
+                Ok(unwrapped) => unwrapped,
+                Err(_err) if resolved_keypair.handle().is_purged() => {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked while saving document".to_owned(),
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
         };
         state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
 
@@ -1776,7 +1804,7 @@ impl EditorIoService {
                 && doc_wk_version.is_some()
                 && save_ctx.wrapped_wk_version != doc_wk_version)
         {
-            keypair_handle.purge_now();
+            resolved_keypair.release_if_ephemeral();
             return Err(DesktopError::Conflict(
                 "document key-wrapping mode or wk_version changed out-of-band; close and re-open the document"
                     .to_owned(),
@@ -1830,7 +1858,7 @@ impl EditorIoService {
             // Branch A: Crash-Safe Key Rotation Save + POST /v1/keys/rotate + Rollback
             // -------------------------------------------------------------------
             if is_workspace_wrapped && !request.additional_recipient_users.is_empty() {
-                keypair_handle.purge_now();
+                resolved_keypair.release_if_ephemeral();
                 current_dek_handle.purge_now();
                 return Err(DesktopError::InvalidInput(
                     "additional_recipient_users is only valid for restricted per-device documents; team-pool documents inherit workspace membership via WKEK"
@@ -1858,7 +1886,7 @@ impl EditorIoService {
                 .find(|m| m.id.as_str() == old_blob_name.as_str())
                 .map(|m| m.version.clone());
             if current_remote_version.as_ref() != Some(&save_ctx.expected_blob_version) {
-                keypair_handle.purge_now();
+                resolved_keypair.release_if_ephemeral();
                 current_dek_handle.purge_now();
                 return Err(DesktopError::Storage(StorageError::Conflict {
                     workspace_id: storage_ws_id.as_str().to_owned(),
@@ -1868,6 +1896,12 @@ impl EditorIoService {
                 }));
             }
 
+            if resolved_keypair.handle().is_purged() {
+                current_dek_handle.purge_now();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while rotating document key".to_owned(),
+                ));
+            }
             // Unlock workspace manifest (required for team-pool WKEK->DEK rotation; optional for legacy).
             let manifest_ctx = unlock_manifest_for_rotation(
                 state,
@@ -1876,10 +1910,10 @@ impl EditorIoService {
                 &core_ws_id,
                 &storage_ws_id,
                 &device_id,
-                &keypair_handle,
+                resolved_keypair.handle(),
             )
             .await?;
-            keypair_handle.purge_now();
+            resolved_keypair.release_if_ephemeral();
             current_dek_handle.purge_now();
 
             state.verify_save_session_continuity(
@@ -2305,7 +2339,7 @@ impl EditorIoService {
             // -------------------------------------------------------------------
             // Branch B: Standard Atomic Save with Fresh CSPRNG Nonces + IfMatch
             // -------------------------------------------------------------------
-            keypair_handle.purge_now();
+            resolved_keypair.release_if_ephemeral();
             let target_cipher = existing_cipher;
             let mut sealed_ciphertext = Vec::new();
             save_ctx.metadata_handle.with_lock(|meta| {
@@ -2663,6 +2697,11 @@ pub(crate) async fn unlock_manifest_with_mode(
                 resp.current_key_version,
             )?;
             let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
+                if kp.is_purged() {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked while unlocking workspace manifest".to_owned(),
+                    ));
+                }
                 unwrap_workspace_key_from_server(
                     manifest_env,
                     kp,
@@ -2671,6 +2710,7 @@ pub(crate) async fn unlock_manifest_with_mode(
                     resp.current_key_version,
                     MemoryLockPolicy::BestEffort,
                 )
+                .map_err(DesktopError::from)
             })?;
             let wkek_key = PayloadKey::from_secret_buffer(wkek_buf.try_clone()?)?;
             let wkek_handle = op_registry.register_secret(wkek_key);
@@ -3126,7 +3166,7 @@ mod tests {
             workspace_id: "ws_test".to_owned(),
             resource_id: "res_test".to_owned(),
             device_id: None,
-            passphrase: SecretText::new("SuperSecretOpenPassphrase!1"),
+            passphrase: Some(SecretText::new("SuperSecretOpenPassphrase!1")),
             expected_session_id: None,
             close_previous_editor_sessions: true,
         };
@@ -3136,7 +3176,7 @@ mod tests {
 
         let save_req = EditorSaveDocumentRequest {
             document_session_id: Uuid::new_v4(),
-            passphrase: SecretText::new("SuperSecretSavePassphrase!2"),
+            passphrase: Some(SecretText::new("SuperSecretSavePassphrase!2")),
             device_id: None,
             expected_session_id: None,
             rotate_key: true,
@@ -3195,6 +3235,11 @@ mod tests {
         let omitted = format!(r#"{{"document_session_id":"{doc_id}","passphrase":"secret"}}"#);
         let req_omitted: EditorSaveDocumentRequest = serde_json::from_str(&omitted).unwrap();
         assert_eq!(req_omitted.cipher_suite, None);
+        assert!(req_omitted.passphrase.is_some());
+
+        let omitted_pw = format!(r#"{{"document_session_id":"{doc_id}"}}"#);
+        let req_omitted_pw: EditorSaveDocumentRequest = serde_json::from_str(&omitted_pw).unwrap();
+        assert!(req_omitted_pw.passphrase.is_none());
 
         let invalid = format!(
             r#"{{"document_session_id":"{doc_id}","passphrase":"secret","cipher_suite":"rc4-invalid"}}"#
