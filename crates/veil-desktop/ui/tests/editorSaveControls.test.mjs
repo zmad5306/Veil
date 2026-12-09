@@ -791,3 +791,47 @@ test("[MEDIUM-1] main.ts handleOpenDocument does not blindly destroy watermarks 
   );
 });
 
+test("[CLEANUP 3] Standalone EditorSaveControls.renderBar renders Close by default and omits it when showCloseButton is false", async () => {
+  await withMockDocument(async () => {
+    const buf = sampleBuffer(true);
+
+    // Default (`showCloseButton` omitted): Save, Save & Rotate Key, and Close all render.
+    const defaultBar = renderEditorSaveControlsBar(buf, false, {
+      onRender: () => {},
+    });
+    assert.equal(
+      findAll(defaultBar, (n) => n.getAttribute("data-editor-action") === "save").length,
+      1,
+    );
+    assert.equal(
+      findAll(defaultBar, (n) => n.getAttribute("data-editor-action") === "save-rotate").length,
+      1,
+    );
+    assert.equal(
+      findAll(defaultBar, (n) => n.getAttribute("data-editor-action") === "close").length,
+      1,
+      "standalone renderBar must render Close button by default when showCloseButton is omitted",
+    );
+
+    // Opt-out (`showCloseButton: false`): Close button is omitted while Save & Save & Rotate Key remain.
+    const hostCardBar = renderEditorSaveControlsBar(buf, false, {
+      showCloseButton: false,
+      onRender: () => {},
+    });
+    assert.equal(
+      findAll(hostCardBar, (n) => n.getAttribute("data-editor-action") === "save").length,
+      1,
+    );
+    assert.equal(
+      findAll(hostCardBar, (n) => n.getAttribute("data-editor-action") === "save-rotate").length,
+      1,
+    );
+    assert.equal(
+      findAll(hostCardBar, (n) => n.getAttribute("data-editor-action") === "close").length,
+      0,
+      "renderBar with showCloseButton: false must omit Close button so host cards do not stack duplicate red Close buttons",
+    );
+  });
+});
+
+
