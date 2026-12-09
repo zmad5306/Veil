@@ -1277,6 +1277,12 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
         n.classList.contains("hub-file-row") &&
         collectText(n).includes("Audit_Report.pdf"),
     )[0];
+    // Single-clicking the document name link selects AND opens the document immediately
+    assert.equal(
+      findAll(root, (n) => n.tagName === "INPUT" && n.type === "password").length,
+      0,
+    );
+    const openedBeforeNameClick = openedDocs.length;
     pdfNameBtn.dispatch("click");
     const pdfRowAfter = findAll(
       root,
@@ -1287,12 +1293,13 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
     assert.strictEqual(pdfRowBefore, pdfRowAfter);
     assert.equal(pdfRowAfter.classList.contains("is-selected"), true);
     assert.equal(rowAfter.classList.contains("is-selected"), false);
-
-    // dblclick on the same row triggers open directly without any passphrase box (Wave 2)
     assert.equal(
-      findAll(root, (n) => n.tagName === "INPUT" && n.type === "password").length,
-      0,
+      openedDocs.length,
+      openedBeforeNameClick + 1,
+      "single-clicking a document name link must open it immediately",
     );
+
+    // dblclick on the surrounding row still triggers open directly as well
     const openedBeforeDbl = openedDocs.length;
     pdfRowAfter.dispatch("dblclick");
     assert.equal(openedDocs.length, openedBeforeDbl + 1);
@@ -1338,6 +1345,19 @@ test("Iteration 2 regressions: Wiki composer survival/Escape/error preservation,
     assert.equal(cardAfter.classList.contains("is-selected"), true);
     cardAfter.dispatch("dblclick");
     assert.equal(controller.getCurrentFolderPath(), "/Q4 Board Packet");
+
+    const gridDocNameBtn = findAll(
+      root,
+      (n) => n.classList.contains("hub-grid-card-name") && n.tagName === "BUTTON",
+    )[0];
+    assert.ok(gridDocNameBtn, "Grid card name must render as a clickable button");
+    const openedBeforeGridNameClick = openedDocs.length;
+    gridDocNameBtn.dispatch("click");
+    assert.equal(
+      openedDocs.length,
+      openedBeforeGridNameClick + 1,
+      "single-clicking a Grid card document name must open it immediately",
+    );
 
     // 7. navigateToFolder clears active searchQuery & activeSearchInput.value
     const searchInput = findAll(
