@@ -60,12 +60,25 @@ highlight = "all"
 deny = [
     { crate = "fips203", deny-multiple-versions = true, reason = "Enforce single audited ML-KEM-768 implementation" },
     { crate = "aes-gcm", deny-multiple-versions = true, reason = "Enforce single audited AES-GCM implementation" },
+    { crate = "chacha20poly1305", deny-multiple-versions = true, reason = "Enforce single audited ChaCha20-Poly1305 implementation" },
     { crate = "x25519-dalek", deny-multiple-versions = true, reason = "Enforce single audited X25519 implementation" },
     { crate = "ed25519-dalek", deny-multiple-versions = true, reason = "Enforce single audited Ed25519 implementation" },
     { crate = "argon2", deny-multiple-versions = true, reason = "Enforce single audited Argon2 KDF implementation" },
+    { crate = "hkdf", deny-multiple-versions = true, reason = "Enforce single audited HKDF implementation" },
+    { crate = "sha2", deny-multiple-versions = true, reason = "Enforce single audited SHA-2 implementation" },
+    { crate = "sha2@0.11.0", wrappers = ["tauri-codegen"], reason = "Restrict sha2@0.11.0 strictly to compile-time proc-macro tauri-codegen; runtime crates must stay on a single sha2 version" },
+    { crate = "aes", deny-multiple-versions = true, reason = "Enforce single audited AES block cipher implementation" },
+    { crate = "ghash", deny-multiple-versions = true, reason = "Enforce single audited GHASH implementation" },
     { crate = "zeroize", deny-multiple-versions = true, reason = "Enforce single audited memory-zeroization implementation" },
     { crate = "rustls", deny-multiple-versions = true, reason = "Enforce single audited TLS stack version" },
     { crate = "ring", deny-multiple-versions = true, reason = "Enforce single audited ring cryptography implementation" },
+]
+# Scoped duplicate-version exceptions (never blanket-ignore runtime crypto duplicates).
+skip-tree = [
+    # Compile-time proc-macro only: tauri-codegen@2.8.0 -> tauri-macros@2.8.0 pulls
+    # sha2@0.11.0, whereas all runtime crates (veil-crypto, sqlx, totp-rs) use sha2@0.10.9.
+    # Paired with `wrappers = ["tauri-codegen"]` above so no runtime crate can pull sha2@0.11.0.
+    { crate = "tauri-codegen@2.8.0", depth = 2, reason = "Compile-time-only proc-macro dependency of tauri-codegen@2.8.0 pulls sha2@0.11.0; all runtime crates use sha2@0.10.9" },
 ]
 
 [bans.workspace-dependencies]

@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: "dry-run"
+      attest_dry_run:
+        description: "Mint GitHub SLSA Build Provenance attestations during workflow_dispatch dry-run (default false to avoid polluting public repository attestations)"
+        required: false
+        type: boolean
+        default: false
 
 # Deny-by-default: each job grants only the minimal permissions it requires.
 permissions: {}
@@ -72,9 +77,12 @@ jobs:
           echo "version_label=$LABEL" >> "$GITHUB_OUTPUT"
           echo "Resolved release version label: $LABEL (event=$EVENT_NAME, dry_run=${DRY_RUN:-false})"
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.1"
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version --verbose
 
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
@@ -175,9 +183,12 @@ jobs:
             exit 1
           fi
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.1"
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version --verbose
 
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
@@ -240,8 +251,24 @@ jobs:
             cp "$lic" "$STAGE_DIR/"
           done
 
-      - name: Package Unix release archive (.tar.gz)
-        if: runner.os != 'Windows'
+      - name: Package Linux release archive (deterministic .tar.gz)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ needs.security-gates.outputs.version_label }}
+          TARGET_NAME: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="veil-${VERSION_LABEL}-${TARGET_NAME}"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -cf - -C release-stage "$BUNDLE_NAME" \
+            | gzip -n > "release-out/${BUNDLE_NAME}.tar.gz"
+          ls -lh "release-out/${BUNDLE_NAME}.tar.gz"
+
+      - name: Package macOS release archive (.tar.gz)
+        if: runner.os == 'macOS'
         shell: bash
         env:
           VERSION_LABEL: ${{ needs.security-gates.outputs.version_label }}
@@ -285,9 +312,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.1"
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version --verbose
 
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
@@ -308,6 +338,9 @@ jobs:
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
           cargo cyclonedx --format json --spec-version 1.5 --target all
+          # cargo-cyclonedx@0.5.10 does not expose a --locked flag; fail closed if
+          # metadata resolution ever mutates Cargo.lock.
+          git diff --exit-code -- Cargo.lock
 
           mapfile -t CRATE_SBOMS < <(LC_ALL=C find crates -maxdepth 2 -name '*.cdx.json' | LC_ALL=C sort)
           if [ "${#CRATE_SBOMS[@]}" -eq 0 ]; then
@@ -443,9 +476,16 @@ jobs:
           cat SHA256SUMS
 
       - name: Mint GitHub SLSA Build Provenance attestations
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.attest_dry_run == true
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release-dist/*
+
+      - name: Note skipped public attestations on default dry-run
+        if: github.event_name == 'workflow_dispatch' && inputs.attest_dry_run != true
+        shell: bash
+        run: |
+          echo "Skipping public GitHub SLSA Build Provenance attestation minting on routine dry-run (pass -f attest_dry_run=true to explicitly test attestation minting)."
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
