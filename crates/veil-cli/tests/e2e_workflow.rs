@@ -1874,3 +1874,242 @@ async fn multi_device_deferred_workspace_create_syncs_all_active_devices() {
         assert_eq!(list_json["display_name"], "MultiDevice_WS");
     }
 }
+
+#[tokio::test]
+async fn abac_edit_denied_editor_falls_back_to_view_only_and_blocks_export() {
+    let harness = E2eHarness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+    let alice = harness
+        .provision_cli_user(
+            "alice_abac_edit",
+            "alice_abac_edit@veil.test",
+            "AliceAbacEdit!2026",
+            "dev_alice_abac_edit",
+            "AlicePass!2026",
+        )
+        .await;
+    let editor = harness
+        .provision_cli_user(
+            "editor_abac_edit",
+            "editor_abac_edit@veil.test",
+            "EditorAbacEdit!2026",
+            "dev_editor_abac_edit",
+            "EditorPass!2026",
+        )
+        .await;
+
+    // Alice creates workspace, gets Owner role, mounts, encrypts a document, and shares with Editor.
+    harness.advance_totp_window();
+    let ws_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut create_in = ScriptedSecretInput::from_stdin_lines([ws_code]);
+    let ws_json = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "create",
+                "--name",
+                "AbacEditDeniedWS",
+                "--totp-stdin",
+            ],
+            &mut create_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let ws_id = ws_json["workspace_id"].as_str().unwrap().to_owned();
+
+    harness
+        .admin_assign_role(&mut admin, &ws_id, &alice.user_id, "owner")
+        .await;
+    harness
+        .admin_assign_role(&mut admin, &ws_id, &editor.user_id, "editor")
+        .await;
+
+    harness.advance_totp_window();
+    let m_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut m_in = ScriptedSecretInput::from_stdin_lines([m_code]);
+    harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut m_in,
+        )
+        .await
+        .unwrap();
+
+    // Add editor as workspace member so they hold a WKEK envelope for manifest listing too.
+    harness.advance_totp_window();
+    let add_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut add_in = ScriptedSecretInput::from_stdin_lines([&alice.passphrase, &add_code]);
+    harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "add-member",
+                "--workspace-id",
+                &ws_id,
+                "--user-id",
+                &editor.user_id,
+                "--role",
+                "editor",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut add_in,
+        )
+        .await
+        .unwrap();
+
+    let src_path = harness.work_dir.path().join("restricted_edit.txt");
+    fs::write(&src_path, b"CONFIDENTIAL EDITOR VIEW ONLY PAYLOAD").unwrap();
+    harness.advance_totp_window();
+    let enc_code = harness.generate_totp_code(&alice.totp_secret);
+    let mut enc_in = ScriptedSecretInput::from_stdin_lines([&alice.passphrase, &enc_code]);
+    let enc_json = harness
+        .run_cli(
+            &alice.config_dir,
+            &[
+                "--json",
+                "encrypt",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                src_path.to_str().unwrap(),
+                "--virtual-path",
+                "/restricted_edit.txt",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    let res_id = enc_json["resource_id"].as_str().unwrap().to_owned();
+
+    // Editor mounts the workspace.
+    harness.advance_totp_window();
+    let em_code = harness.generate_totp_code(&editor.totp_secret);
+    let mut em_in = ScriptedSecretInput::from_stdin_lines([em_code]);
+    harness
+        .run_cli(
+            &editor.config_dir,
+            &[
+                "--json",
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut em_in,
+        )
+        .await
+        .unwrap();
+
+    // Admin installs ABAC Deny(ActionIn([KeyUnwrapEdit])) on the workspace.
+    harness.refresh_admin_step_up(&mut admin).await;
+    let deny_resp = harness
+        .http
+        .post(harness.url(&format!("/v1/policies/{ws_id}/rules")))
+        .bearer_auth(&admin.access_token)
+        .header(STEP_UP_HEADER, &admin.step_up_token)
+        .json(&json!({
+            "effect": "deny",
+            "priority": 100,
+            "condition": { "type": "action_in", "actions": ["key_unwrap_edit"] },
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny_resp.status(), StatusCode::CREATED);
+
+    // 1. `veil list` falls back cleanly to view_only for the ABAC edit-denied Editor!
+    harness.advance_totp_window();
+    let list_code = harness.generate_totp_code(&editor.totp_secret);
+    let mut list_in = ScriptedSecretInput::from_stdin_lines([&editor.passphrase, &list_code]);
+    let list_json = harness
+        .run_cli(
+            &editor.config_dir,
+            &[
+                "--json",
+                "list",
+                "--workspace-id",
+                &ws_id,
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut list_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(list_json["access_mode"], "view_only");
+
+    // 2. `veil open --inspect-only` falls back cleanly to view_only!
+    harness.advance_totp_window();
+    let open_code = harness.generate_totp_code(&editor.totp_secret);
+    let mut open_in = ScriptedSecretInput::from_stdin_lines([&editor.passphrase, &open_code]);
+    let open_json = harness
+        .run_cli(
+            &editor.config_dir,
+            &[
+                "--json",
+                "open",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &res_id,
+                "--inspect-only",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut open_in,
+        )
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(open_json["access_mode"], "view_only");
+
+    // 3. `veil open --output <path>` MUST fail closed with CliError::CapabilityDenied and
+    //    NEVER write the export file!
+    let export_path = harness.work_dir.path().join("editor_denied_export.txt");
+    harness.advance_totp_window();
+    let exp_code = harness.generate_totp_code(&editor.totp_secret);
+    let mut exp_in = ScriptedSecretInput::from_stdin_lines([&editor.passphrase, &exp_code]);
+    let export_err = harness
+        .run_cli(
+            &editor.config_dir,
+            &[
+                "open",
+                "--workspace-id",
+                &ws_id,
+                "--resource-id",
+                &res_id,
+                "--output",
+                export_path.to_str().unwrap(),
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut exp_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(export_err, CliError::CapabilityDenied(_)),
+        "expected CliError::CapabilityDenied, got {export_err:?}"
+    );
+    assert!(!export_path.exists());
+}

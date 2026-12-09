@@ -41,7 +41,8 @@ pub use crate::capability::{
     CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_PINS_FILENAME, CAPABILITY_PINS_SCHEMA_VERSION,
     CAPABILITY_SIGNATURE_ALGORITHM, CapabilityAccessMode, CapabilityClaimsDto, CapabilityKeyPin,
     CapabilityPinStore, CapabilityPublicKeyDto, ExpectedCapabilityContext,
-    SignedCapabilityClaimDto, ephemeral_retrieve_verified,
+    SignedCapabilityClaimDto, ephemeral_retrieve_best_available, ephemeral_retrieve_verified,
+    is_editable_probe_fallback_code,
 };
 pub use crate::client::{
     AccountSummaryDto, CreateExchangeSessionResponseDto, CreateResourceEnvelopesResponseDto,

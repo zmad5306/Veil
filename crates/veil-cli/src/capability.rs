@@ -591,6 +591,69 @@ pub async fn ephemeral_retrieve_verified(
     Ok(response)
 }
 
+/// Returns `true` when an HTTP `403` policy denial on an `Editable` capability probe
+/// indicates the caller lacks edit permission but may still hold read (`ViewOnly`) access.
+#[must_use]
+pub fn is_editable_probe_fallback_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ROLE_INSUFFICIENT"
+            | "VIEW_ONLY_CONSTRAINT"
+            | "EXPLICIT_ABAC_DENY"
+            | "ABAC_POLICY_NOT_SATISFIED"
+    )
+}
+
+/// Executes [`ephemeral_retrieve_verified`] probing `Editable` first and falling back
+/// to a fresh `ViewOnly` retrieval only when the server denies edit authorization due
+/// to insufficient role or ABAC edit constraints (Story #160.1 Option A).
+#[allow(clippy::too_many_arguments)]
+pub async fn ephemeral_retrieve_best_available(
+    api: &VeilApiClient,
+    store: &SessionStore,
+    session: &LocalSession,
+    pinned_capability_key_fingerprint: Option<&str>,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    device_id: &DeviceId,
+    now: DateTime<Utc>,
+) -> Result<KeyEnvelopeAccessResponseDto, CliError> {
+    match ephemeral_retrieve_verified(
+        api,
+        store,
+        session,
+        pinned_capability_key_fingerprint,
+        workspace_id,
+        resource_id,
+        device_id,
+        Some(CapabilityAccessMode::Editable),
+        now,
+    )
+    .await
+    {
+        Ok(resp) => Ok(resp),
+        Err(CliError::Server {
+            status: 403,
+            ref code,
+            ..
+        }) if is_editable_probe_fallback_code(code) => {
+            ephemeral_retrieve_verified(
+                api,
+                store,
+                session,
+                pinned_capability_key_fingerprint,
+                workspace_id,
+                resource_id,
+                device_id,
+                Some(CapabilityAccessMode::ViewOnly),
+                now,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
