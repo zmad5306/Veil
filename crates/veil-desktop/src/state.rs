@@ -5190,6 +5190,62 @@ impl DesktopAppState {
         }
     }
 
+    /// Verifies locally that the active authenticated session (`expected_session_id`)
+    /// holds a non-expired TOTP step-up token (`step_up_expires_at > now`).
+    ///
+    /// Used as a fail-closed pre-flight guard before opening OS file pickers, reading
+    /// host files, or staging encrypted blobs so missing/expired step-up triggers
+    /// `DesktopError::TotpRequired` immediately without unnecessary side effects.
+    pub(crate) fn ensure_fresh_step_up(
+        &self,
+        expected_session_id: Uuid,
+    ) -> Result<(), DesktopError> {
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
+                "no active desktop session; log in first".to_owned(),
+            )),
+            SessionSlot::PendingTotp { .. } => Err(DesktopError::TotpRequired(
+                "complete TOTP verification before mutating workspace documents".to_owned(),
+            )),
+            SessionSlot::Locked { .. } => Err(DesktopError::SessionLocked(
+                "desktop session is locked; re-authenticate to continue".to_owned(),
+            )),
+            SessionSlot::Authenticated {
+                handle,
+                session_id,
+                access_expires_at,
+                step_up_expires_at,
+                ..
+            } => {
+                if *session_id != expected_session_id {
+                    return Err(DesktopError::SessionLocked(
+                        "active desktop session changed; workspace mutation denied".to_owned(),
+                    ));
+                }
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session access token expired; re-authenticate to continue"
+                            .to_owned(),
+                    ));
+                }
+                let has_fresh_step_up = step_up_expires_at.is_some_and(|exp| exp > now)
+                    && handle.with_lock(|sess| sess.step_up_token.is_some());
+                if !has_fresh_step_up {
+                    return Err(DesktopError::TotpRequired(
+                        "fresh TOTP step-up verification is required for workspace mutations"
+                            .to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Re-verifies workspace mutation continuity across `.await` boundaries in canonical
     /// lock order (`session` -> `active_documents`), checking display-capture protection,
     /// `failure_epoch`, `display_protection_purge_epoch`, `workspace_switch_epoch`,

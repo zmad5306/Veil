@@ -32,6 +32,7 @@ veil-lok-worker = { path = "crates/veil-lok-worker" }
 # Desktop shell runtime (Phase 2: #33)
 tauri = { version = "2", features = [] }
 tauri-build = { version = "2", features = [] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "common-controls-v6"] }
 
 # Cryptography, KDF, MFA & memory hygiene (Phase 1: #4, #5, #7, #8, #15, #16)
 aes = { version = "0.8", features = ["zeroize"] }

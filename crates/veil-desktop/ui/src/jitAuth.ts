@@ -21,6 +21,7 @@ import {
   isTotpStepUpError,
   isVaultLockedError,
   type AppStatusDto,
+  type OfficeDocumentFormat,
   type SessionStateDto,
   type UnlockVaultRequest,
   type VerifyTotpRequest,
@@ -918,6 +919,13 @@ export type ContextualModalConfig =
       onConfirm: (title: string) => void | Promise<void>;
     }
   | {
+      kind: "new_office_document";
+      format: OfficeDocumentFormat;
+      folderLabel: string;
+      initialTitle?: string;
+      onConfirm: (title: string) => void | Promise<void>;
+    }
+  | {
       kind: "new_folder";
       folderLabel: string;
       onConfirm: (folderName: string) => void | Promise<void>;
@@ -938,6 +946,48 @@ export type ContextualModalConfig =
       filenames: string[];
       onConfirm: () => void | Promise<void>;
     };
+
+function officeDocumentModalCopy(
+  format: OfficeDocumentFormat,
+  folderLabel: string,
+): {
+  title: string;
+  subtitle: string;
+  fieldLabel: string;
+  placeholder: string;
+  confirmLabel: string;
+  emptyError: string;
+} {
+  switch (format) {
+    case "docx":
+      return {
+        title: "New Document",
+        subtitle: `Create a new encrypted Word document in ${folderLabel}.`,
+        fieldLabel: "Document name",
+        placeholder: "e.g. Q4 Executive Summary",
+        confirmLabel: "Create Document",
+        emptyError: "Enter a name for the new document.",
+      };
+    case "xlsx":
+      return {
+        title: "New Spreadsheet",
+        subtitle: `Create a new encrypted Spreadsheet in ${folderLabel}.`,
+        fieldLabel: "Spreadsheet name",
+        placeholder: "e.g. Q4 Budget Model",
+        confirmLabel: "Create Spreadsheet",
+        emptyError: "Enter a name for the new spreadsheet.",
+      };
+    case "pptx":
+      return {
+        title: "New Presentation",
+        subtitle: `Create a new encrypted Presentation in ${folderLabel}.`,
+        fieldLabel: "Presentation name",
+        placeholder: "e.g. Board Review Deck",
+        confirmLabel: "Create Presentation",
+        emptyError: "Enter a name for the new presentation.",
+      };
+  }
+}
 
 export class ContextualModalController {
   private active: ContextualModalConfig | null = null;
@@ -992,17 +1042,22 @@ export class ContextualModalController {
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("data-contextual-modal", cfg.kind);
+    if (cfg.kind === "new_office_document") {
+      dialog.setAttribute("data-office-format", cfg.format);
+    }
 
     const titleText =
       cfg.kind === "new_wiki_page"
         ? "New Wiki Page"
-        : cfg.kind === "new_folder"
-          ? "New Folder"
-          : cfg.kind === "rename"
-            ? "Rename"
-            : cfg.kind === "reauthenticate_confirm"
-              ? "Unsaved changes"
-              : `Delete ${cfg.itemKind === "folder" ? "Folder" : "File"}`;
+        : cfg.kind === "new_office_document"
+          ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).title
+          : cfg.kind === "new_folder"
+            ? "New Folder"
+            : cfg.kind === "rename"
+              ? "Rename"
+              : cfg.kind === "reauthenticate_confirm"
+                ? "Unsaved changes"
+                : `Delete ${cfg.itemKind === "folder" ? "Folder" : "File"}`;
 
     const header = el("div", "hub-modal-header");
     const titleEl = el("h2", "hub-modal-title", titleText);
@@ -1052,18 +1107,22 @@ export class ContextualModalController {
       const subtitle =
         cfg.kind === "new_wiki_page"
           ? `Create a new encrypted Wiki page in ${cfg.folderLabel}.`
-          : cfg.kind === "new_folder"
-            ? `Create a new folder in ${cfg.folderLabel}.`
-            : `Enter a new name for ‘${cfg.itemName}’.`;
+          : cfg.kind === "new_office_document"
+            ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).subtitle
+            : cfg.kind === "new_folder"
+              ? `Create a new folder in ${cfg.folderLabel}.`
+              : `Enter a new name for ‘${cfg.itemName}’.`;
       body.appendChild(el("p", "jit-modal-subtitle", subtitle));
 
       const field = el("label", "field");
       const fieldLabel =
         cfg.kind === "new_wiki_page"
           ? "Page title"
-          : cfg.kind === "new_folder"
-            ? "Folder name"
-            : "New name";
+          : cfg.kind === "new_office_document"
+            ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).fieldLabel
+            : cfg.kind === "new_folder"
+              ? "Folder name"
+              : "New name";
       field.appendChild(el("span", "field-label", fieldLabel));
 
       const input = el("input", "field-input");
@@ -1071,21 +1130,25 @@ export class ContextualModalController {
       input.name =
         cfg.kind === "new_wiki_page"
           ? "wiki_page_title"
-          : cfg.kind === "new_folder"
-            ? "folder_name"
-            : "rename_value";
+          : cfg.kind === "new_office_document"
+            ? "office_document_title"
+            : cfg.kind === "new_folder"
+              ? "folder_name"
+              : "rename_value";
       input.placeholder =
         cfg.kind === "new_wiki_page"
           ? "e.g. Q4 Board Notes"
-          : cfg.kind === "new_folder"
-            ? "e.g. Board Materials"
-            : cfg.itemName;
+          : cfg.kind === "new_office_document"
+            ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).placeholder
+            : cfg.kind === "new_folder"
+              ? "e.g. Board Materials"
+              : cfg.itemName;
       input.autocomplete = "off";
       input.disabled = this.busy;
       input.value =
         cfg.kind === "rename"
           ? cfg.itemName
-          : cfg.kind === "new_wiki_page"
+          : cfg.kind === "new_wiki_page" || cfg.kind === "new_office_document"
             ? (cfg.initialTitle ?? "")
             : "";
       textInput = input;
@@ -1111,13 +1174,15 @@ export class ContextualModalController {
     const confirmLabel =
       cfg.kind === "new_wiki_page"
         ? "Create Page"
-        : cfg.kind === "new_folder"
-          ? "Create Folder"
-          : cfg.kind === "rename"
-            ? "Rename"
-            : cfg.kind === "reauthenticate_confirm"
-              ? "Discard & Sign In Again"
-              : "Delete";
+        : cfg.kind === "new_office_document"
+          ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).confirmLabel
+          : cfg.kind === "new_folder"
+            ? "Create Folder"
+            : cfg.kind === "rename"
+              ? "Rename"
+              : cfg.kind === "reauthenticate_confirm"
+                ? "Discard & Sign In Again"
+                : "Delete";
     const isDestructive =
       cfg.kind === "delete_confirm" || cfg.kind === "reauthenticate_confirm";
     const confirmBtn = el(
@@ -1149,9 +1214,11 @@ export class ContextualModalController {
         this.error =
           cfg.kind === "new_wiki_page"
             ? "Enter a title for the new Wiki page."
-            : cfg.kind === "new_folder"
-              ? "Enter a folder name."
-              : "Enter a new name.";
+            : cfg.kind === "new_office_document"
+              ? officeDocumentModalCopy(cfg.format, cfg.folderLabel).emptyError
+              : cfg.kind === "new_folder"
+                ? "Enter a folder name."
+                : "Enter a new name.";
         this.onStateChanged();
         return;
       }
