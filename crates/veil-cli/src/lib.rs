@@ -197,8 +197,8 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub nextcloud_allow_insecure_http: bool,
 
-    /// Optional path to a PEM-encoded custom CA certificate bundle for enterprise self-signed Nextcloud TLS.
-    #[arg(long, env = "VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH", global = true)]
+    /// Optional path to a PEM-encoded custom CA certificate bundle for enterprise self-signed Nextcloud TLS (also read from `VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH`).
+    #[arg(long, global = true)]
     pub nextcloud_custom_ca_pem_path: Option<PathBuf>,
 
     /// Read the Nextcloud app password from stdin instead of a hidden interactive prompt.
@@ -1342,6 +1342,24 @@ where
     }
 }
 
+fn validate_webdav_preflight(
+    url: &str,
+    user: &str,
+    effective_root: &str,
+    allow_insecure_http: bool,
+    custom_ca_pem: Option<&[u8]>,
+) -> Result<(), CliError> {
+    let mut preflight_cfg =
+        NextcloudWebDavConfig::with_app_password(url, user, "validation-placeholder")
+            .with_root_path(effective_root)
+            .with_allow_insecure_http(allow_insecure_http);
+    if let Some(pem) = custom_ca_pem {
+        preflight_cfg = preflight_cfg.with_custom_ca_pem(pem.to_vec());
+    }
+    preflight_cfg.validate()?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resolve_direct_webdav_plan<'p, 's, 'w>(
     cli: &Cli,
@@ -1371,6 +1389,16 @@ fn resolve_direct_webdav_plan<'p, 's, 'w>(
                 (None, Some(tok)) => Some(NextcloudWebDavAuth::bearer_token(tok)),
                 (None, None) if cli.nextcloud_password_stdin => {
                     if let Some((input, stderr)) = prompt_secret {
+                        // Validate URL transport policy (HTTPS-only / loopback-only HTTP),
+                        // username, root path, and custom CA PEM BEFORE reading stdin so
+                        // insecure endpoints fail closed without consuming credentials.
+                        validate_webdav_preflight(
+                            &url,
+                            &user,
+                            &effective_root,
+                            allow_insecure_http,
+                            custom_ca_pem.as_deref(),
+                        )?;
                         let mut secret =
                             input.read_secret("Nextcloud app password: ", true, stderr)?;
                         let raw = secret.expose_secret();
@@ -1435,14 +1463,13 @@ fn resolve_direct_webdav_plan<'p, 's, 'w>(
     // Validate URL transport policy (HTTPS-only / loopback-only HTTP), username, root path,
     // and custom CA PEM BEFORE prompting for credentials so invalid configs fail closed
     // without reading stdin.
-    let mut preflight_cfg =
-        NextcloudWebDavConfig::with_app_password(&url, &user, "validation-placeholder")
-            .with_root_path(&effective_root)
-            .with_allow_insecure_http(allow_insecure_http);
-    if let Some(ref pem) = custom_ca_pem {
-        preflight_cfg = preflight_cfg.with_custom_ca_pem(pem.clone());
-    }
-    preflight_cfg.validate()?;
+    validate_webdav_preflight(
+        &url,
+        &user,
+        &effective_root,
+        allow_insecure_http,
+        custom_ca_pem.as_deref(),
+    )?;
 
     let auth = match (app_password, bearer_token) {
         (Some(pw), None) => NextcloudWebDavAuth::app_password(pw),
@@ -2921,6 +2948,119 @@ mod tests {
                     .then(|| good_pem_conflict.clone()),
                 None
             ),
+            Err(CliError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn share_stdin_preflight_validates_transport_before_reading_secret_and_empty_ca_env_is_unset() {
+        // 1. `veil share --nextcloud-password-stdin` with plaintext non-loopback `http://` MUST
+        //    fail closed during preflight validation WITHOUT reading/consuming stdin.
+        let insecure_share_cli = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "http://cloud.example.com",
+            "--nextcloud-user",
+            "alice",
+            "--nextcloud-password-stdin",
+            "share",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--resource-id",
+            "res_00000000-0000-4000-8000-000000000002",
+            "--recipient-user",
+            "bob",
+        ])
+        .unwrap();
+        let mut input = ScriptedSecretInput::from_stdin_lines(["should-never-be-consumed"]);
+        let mut stderr = Vec::new();
+        let err = CliStorageConfig::from_cli_and_env_os_lookup(
+            &insecure_share_cli,
+            |_| None,
+            Some((&mut input, &mut stderr)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CliError::Storage(_)),
+            "expected HTTPS transport preflight error, got: {err:?}"
+        );
+        // Verify the scripted stdin secret was NOT consumed by the failed preflight check.
+        let remaining = input
+            .read_secret("verify-unread: ", true, &mut stderr)
+            .expect("stdin secret line must remain unconsumed after preflight rejection");
+        assert_eq!(remaining.expose_secret(), "should-never-be-consumed");
+
+        // 2. Valid HTTPS `veil share --nextcloud-password-stdin` still reads stdin and resolves
+        //    direct WebDAV storage.
+        let https_share_cli = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "https://cloud.example.com",
+            "--nextcloud-user",
+            "alice",
+            "--nextcloud-password-stdin",
+            "share",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+            "--resource-id",
+            "res_00000000-0000-4000-8000-000000000002",
+            "--recipient-user",
+            "bob",
+        ])
+        .unwrap();
+        let mut ok_input = ScriptedSecretInput::from_stdin_lines(["valid-share-pw"]);
+        let mut ok_stderr = Vec::new();
+        let resolved = CliStorageConfig::from_cli_and_env_os_lookup(
+            &https_share_cli,
+            |_| None,
+            Some((&mut ok_input, &mut ok_stderr)),
+        )
+        .unwrap();
+        assert_eq!(resolved.kind(), "nextcloud");
+
+        // 3. Empty or whitespace-only `VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH` in env is treated as
+        //    unset (matching `veil-desktop` and `optional_path_env`) and does NOT activate WebDAV
+        //    or conflict with `--storage-backend nextcloud-local`.
+        let status_cli = Cli::try_parse_from(["veil", "status"]).unwrap();
+        let local_cli = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud-local",
+            "--sync-root",
+            "/tmp/sync",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        for placeholder in ["", "   "] {
+            let env_fn = move |k: &str| {
+                (k == "VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH").then(|| OsString::from(placeholder))
+            };
+            assert_eq!(
+                CliStorageConfig::from_cli_and_env_os_lookup(&status_cli, env_fn, None)
+                    .unwrap()
+                    .kind(),
+                "unconfigured"
+            );
+            assert_eq!(
+                CliStorageConfig::from_cli_and_env_os_lookup(&local_cli, env_fn, None)
+                    .unwrap()
+                    .kind(),
+                "nextcloud-local"
+            );
+        }
+
+        // Explicit CLI `--nextcloud-custom-ca-pem-path ""` is rejected by clap, and whitespace-only
+        // `"   "` fails closed during config validation.
+        assert!(
+            Cli::try_parse_from(["veil", "--nextcloud-custom-ca-pem-path", "", "status"]).is_err()
+        );
+        let ws_cli_flag =
+            Cli::try_parse_from(["veil", "--nextcloud-custom-ca-pem-path", "   ", "status"])
+                .unwrap();
+        assert!(matches!(
+            CliStorageConfig::from_cli_and_env_os_lookup(&ws_cli_flag, |_| None, None),
             Err(CliError::Config(_))
         ));
     }

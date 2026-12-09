@@ -25,7 +25,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,7 +41,7 @@ use reqwest::header::{
 };
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use tokio::sync::{Notify, RwLock as AsyncRwLock, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -678,6 +678,8 @@ struct NextcloudWebDavInner {
     watcher_started: AtomicBool,
     shutdown_rx: watch::Receiver<bool>,
     nudge_notify: Arc<Notify>,
+    #[cfg(test)]
+    watch_loop_iterations: AtomicU64,
 }
 
 impl Drop for NextcloudWebDavInner {
@@ -768,6 +770,8 @@ impl NextcloudWebDavBackend {
             watcher_started: AtomicBool::new(false),
             shutdown_rx,
             nudge_notify: Arc::clone(&nudge_notify),
+            #[cfg(test)]
+            watch_loop_iterations: AtomicU64::new(0),
         });
 
         let watcher_guard = Arc::new(WatcherDropGuard {
@@ -2106,6 +2110,20 @@ fn compute_watch_backoff(base_interval: Duration, consecutive_errors: u32) -> Du
     base_interval.saturating_mul(factor).min(cap)
 }
 
+fn compute_earliest_due(
+    next_poll_at: &BTreeMap<u64, Instant>,
+    in_flight: &BTreeSet<u64>,
+) -> Option<Instant> {
+    if in_flight.len() >= MAX_CONCURRENT_WATCH_POLLS {
+        return None;
+    }
+    next_poll_at
+        .iter()
+        .filter(|(mount_id, _)| !in_flight.contains(mount_id))
+        .map(|(_, due)| *due)
+        .min()
+}
+
 fn record_poll_completion(
     next_poll_at: &mut BTreeMap<u64, Instant>,
     in_flight: &mut BTreeSet<u64>,
@@ -2133,6 +2151,48 @@ fn record_poll_completion(
     }
 }
 
+fn handle_poll_join_result(
+    join_res: Result<(tokio::task::Id, (u64, ReconcileStatus, Instant)), JoinError>,
+    next_poll_at: &mut BTreeMap<u64, Instant>,
+    in_flight: &mut BTreeSet<u64>,
+    task_mounts: &mut HashMap<tokio::task::Id, u64>,
+    join_set_is_empty: bool,
+    interval: Duration,
+) {
+    match join_res {
+        Ok((task_id, (mount_id, status, finished))) => {
+            task_mounts.remove(&task_id);
+            record_poll_completion(
+                next_poll_at,
+                in_flight,
+                mount_id,
+                status,
+                finished,
+                interval,
+            );
+        }
+        Err(join_err) => {
+            let task_id = join_err.id();
+            if let Some(mount_id) = task_mounts.remove(&task_id) {
+                in_flight.remove(&mount_id);
+                if next_poll_at.contains_key(&mount_id) {
+                    next_poll_at.insert(mount_id, Instant::now() + interval);
+                }
+            }
+            tracing::warn!(
+                cancelled = join_err.is_cancelled(),
+                panicked = join_err.is_panic(),
+                "Nextcloud WebDAV workspace watch poll task terminated abnormally; releasing slot"
+            );
+        }
+    }
+    if join_set_is_empty {
+        in_flight.clear();
+        task_mounts.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_due_workspace_polls(
     inner: &Arc<NextcloudWebDavInner>,
     subscribed_workspaces: &[Arc<MountedWorkspace>],
@@ -2140,6 +2200,7 @@ fn spawn_due_workspace_polls(
     shutdown_rx: &watch::Receiver<bool>,
     next_poll_at: &mut BTreeMap<u64, Instant>,
     in_flight: &mut BTreeSet<u64>,
+    task_mounts: &mut HashMap<tokio::task::Id, u64>,
     join_set: &mut JoinSet<(u64, ReconcileStatus, Instant)>,
 ) {
     let now = Instant::now();
@@ -2156,7 +2217,7 @@ fn spawn_due_workspace_polls(
             let task_inner = Arc::clone(inner);
             let task_mounted = Arc::clone(mounted);
             let mut task_shutdown = shutdown_rx.clone();
-            join_set.spawn(async move {
+            let abort_handle = join_set.spawn(async move {
                 let mut unmount_rx = task_mounted.subscribe_unmount();
                 let status = tokio::select! {
                     biased;
@@ -2166,6 +2227,7 @@ fn spawn_due_workspace_polls(
                 };
                 (mount_id, status, Instant::now())
             });
+            task_mounts.insert(abort_handle.id(), mount_id);
         }
     }
 }
@@ -2178,6 +2240,7 @@ async fn run_watch_loop(
 ) {
     let mut next_poll_at: BTreeMap<u64, Instant> = BTreeMap::new();
     let mut in_flight: BTreeSet<u64> = BTreeSet::new();
+    let mut task_mounts: HashMap<tokio::task::Id, u64> = HashMap::new();
     let mut join_set: JoinSet<(u64, ReconcileStatus, Instant)> = JoinSet::new();
 
     loop {
@@ -2189,6 +2252,9 @@ async fn run_watch_loop(
             join_set.abort_all();
             return;
         };
+
+        #[cfg(test)]
+        inner.watch_loop_iterations.fetch_add(1, Ordering::Relaxed);
 
         let subscribed_workspaces: Vec<Arc<MountedWorkspace>> = inner
             .workspaces
@@ -2212,6 +2278,7 @@ async fn run_watch_loop(
             &shutdown_rx,
             &mut next_poll_at,
             &mut in_flight,
+            &mut task_mounts,
             &mut join_set,
         );
         drop(inner);
@@ -2221,12 +2288,7 @@ async fn run_watch_loop(
             return;
         }
 
-        let earliest_due = next_poll_at
-            .iter()
-            .filter(|(mount_id, _)| !in_flight.contains(mount_id))
-            .map(|(_, due)| *due)
-            .min();
-
+        let earliest_due = compute_earliest_due(&next_poll_at, &in_flight);
         let has_in_flight = !join_set.is_empty();
         if let Some(deadline) = earliest_due {
             tokio::select! {
@@ -2237,17 +2299,15 @@ async fn run_watch_loop(
                         return;
                     }
                 }
-                Some(join_res) = join_set.join_next(), if has_in_flight => {
-                    if let Ok((mount_id, status, finished)) = join_res {
-                        record_poll_completion(
-                            &mut next_poll_at,
-                            &mut in_flight,
-                            mount_id,
-                            status,
-                            finished,
-                            interval,
-                        );
-                    }
+                Some(join_res) = join_set.join_next_with_id(), if has_in_flight => {
+                    handle_poll_join_result(
+                        join_res,
+                        &mut next_poll_at,
+                        &mut in_flight,
+                        &mut task_mounts,
+                        join_set.is_empty(),
+                        interval,
+                    );
                 }
                 () = nudge_notify.notified() => {}
                 () = tokio::time::sleep_until(deadline) => {}
@@ -2261,17 +2321,15 @@ async fn run_watch_loop(
                         return;
                     }
                 }
-                Some(join_res) = join_set.join_next(), if has_in_flight => {
-                    if let Ok((mount_id, status, finished)) = join_res {
-                        record_poll_completion(
-                            &mut next_poll_at,
-                            &mut in_flight,
-                            mount_id,
-                            status,
-                            finished,
-                            interval,
-                        );
-                    }
+                Some(join_res) = join_set.join_next_with_id(), if has_in_flight => {
+                    handle_poll_join_result(
+                        join_res,
+                        &mut next_poll_at,
+                        &mut in_flight,
+                        &mut task_mounts,
+                        join_set.is_empty(),
+                        interval,
+                    );
                 }
                 () = nudge_notify.notified() => {}
             }
@@ -4885,5 +4943,168 @@ mod tests {
             backend.workspace_collection_url(&ws),
             "https://cloud.example.com/nextcloud/remote.php/dav/files/alice%40example.com/Team%20Veil/Sub%20Dir/ws_01"
         );
+    }
+
+    #[test]
+    fn compute_earliest_due_returns_none_when_concurrency_slots_are_saturated() {
+        let now = Instant::now();
+        let past = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        let mut next_poll_at = BTreeMap::new();
+        let mut in_flight = BTreeSet::new();
+        for id in 1..=10_u64 {
+            next_poll_at.insert(id, past);
+        }
+        for id in 1..=(MAX_CONCURRENT_WATCH_POLLS as u64) {
+            in_flight.insert(id);
+        }
+        // Workspaces 9 and 10 are overdue, but all 8 slots are saturated -> MUST return None
+        // so run_watch_loop parks on join_set instead of busy-spinning on sleep_until(past).
+        assert_eq!(compute_earliest_due(&next_poll_at, &in_flight), None);
+
+        // Releasing a single slot immediately surfaces the waiting overdue deadline.
+        in_flight.remove(&1);
+        assert_eq!(compute_earliest_due(&next_poll_at, &in_flight), Some(past));
+    }
+
+    #[tokio::test]
+    async fn handle_poll_join_result_releases_slot_on_cancelled_and_panicked_tasks() {
+        let interval = Duration::from_secs(1);
+        let mut next_poll_at = BTreeMap::new();
+        let mut in_flight = BTreeSet::new();
+        let mut task_mounts = HashMap::new();
+        let mut join_set: JoinSet<(u64, ReconcileStatus, Instant)> = JoinSet::new();
+
+        // 1. Aborted (cancelled) task releases its concurrency slot via JoinError::id().
+        next_poll_at.insert(101, Instant::now());
+        in_flight.insert(101);
+        let abort_h = join_set.spawn(async {
+            futures_util::future::pending::<(u64, ReconcileStatus, Instant)>().await
+        });
+        task_mounts.insert(abort_h.id(), 101);
+        abort_h.abort();
+        let join_res = join_set.join_next_with_id().await.unwrap();
+        assert!(join_res.is_err());
+        handle_poll_join_result(
+            join_res,
+            &mut next_poll_at,
+            &mut in_flight,
+            &mut task_mounts,
+            join_set.is_empty(),
+            interval,
+        );
+        assert!(in_flight.is_empty());
+        assert!(task_mounts.is_empty());
+
+        // 2. Panicked task releases its concurrency slot via JoinError::id().
+        next_poll_at.insert(202, Instant::now());
+        in_flight.insert(202);
+        let panic_h = join_set.spawn(async {
+            panic!("simulated watch poll panic");
+        });
+        task_mounts.insert(panic_h.id(), 202);
+        let join_res = join_set.join_next_with_id().await.unwrap();
+        assert!(join_res.is_err());
+        handle_poll_join_result(
+            join_res,
+            &mut next_poll_at,
+            &mut in_flight,
+            &mut task_mounts,
+            join_set.is_empty(),
+            interval,
+        );
+        assert!(in_flight.is_empty());
+        assert!(task_mounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn watch_loop_does_not_busy_spin_when_more_than_max_concurrent_workspaces_are_saturated()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        // Minimal hanging TCP listener that accepts connections and never replies,
+        // keeping all MAX_CONCURRENT_WATCH_POLLS (8) poll tasks parked in-flight.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let saturated_notify = Arc::new(Notify::new());
+        let accepted_bg = Arc::clone(&accepted);
+        let saturated_bg = Arc::clone(&saturated_notify);
+        let server_task = tokio::spawn(async move {
+            let mut held_sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held_sockets.push(socket);
+                let count = accepted_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                if count >= MAX_CONCURRENT_WATCH_POLLS {
+                    saturated_bg.notify_waiters();
+                }
+            }
+        });
+
+        let cfg = NextcloudWebDavConfig::with_app_password(
+            format!("http://{addr}"),
+            "alice",
+            "pw-saturation",
+        )
+        .with_allow_insecure_http(true)
+        .with_watch_interval(Duration::from_millis(15))
+        .with_request_timeout(Duration::from_secs(30))
+        .with_max_retries(0);
+        let backend = NextcloudWebDavBackend::new(cfg).unwrap();
+
+        // Insert 10 (> MAX_CONCURRENT_WATCH_POLLS = 8) mounted workspaces directly and subscribe
+        // to all 10 so all 10 become due simultaneously.
+        let mut streams = Vec::with_capacity(10);
+        for idx in 0..10_u64 {
+            let ws_id = WorkspaceId::new(format!("ws_sat_{idx:02}")).unwrap();
+            let (unmount_tx, unmount_rx) = watch::channel(false);
+            let mounted = Arc::new(MountedWorkspace {
+                mount_id: backend.inner.next_mount_id.fetch_add(1, Ordering::Relaxed),
+                workspace_id: ws_id.clone(),
+                snapshot: Mutex::new(WorkspaceSnapshot::from_scan(ScannedRemoteWorkspace {
+                    blobs: BTreeMap::new(),
+                    non_opaque_conflicts: BTreeMap::new(),
+                })),
+                broker: WorkspaceEventBroker::new(ws_id.clone(), DEFAULT_EVENT_CAPACITY),
+                unmount_tx,
+                unmount_rx,
+            });
+            backend
+                .inner
+                .workspaces
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(ws_id.clone(), mounted);
+            streams.push(backend.watch_sync_state(&ws_id).await.unwrap());
+        }
+
+        // Wait until all 8 concurrency slots are occupied in-flight (with workspaces 9 & 10 overdue).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while accepted.load(Ordering::SeqCst) < MAX_CONCURRENT_WATCH_POLLS {
+                saturated_notify.notified().await;
+            }
+        })
+        .await
+        .expect("all 8 concurrent watch poll slots should saturate promptly");
+
+        // Give one brief tick for the loop to park, then verify it stays completely idle
+        // across multiple watch intervals (zero busy-spinning!).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let iters_before = backend.inner.watch_loop_iterations.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let iters_after = backend.inner.watch_loop_iterations.load(Ordering::Relaxed);
+        let delta = iters_after.saturating_sub(iters_before);
+        assert!(
+            delta <= 2,
+            "watch loop busy-spun while saturated with 10 workspaces (iterations delta = {delta})"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            MAX_CONCURRENT_WATCH_POLLS,
+            "must never exceed MAX_CONCURRENT_WATCH_POLLS concurrent polls"
+        );
+
+        drop(streams);
+        drop(backend);
+        server_task.abort();
     }
 }
