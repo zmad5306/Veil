@@ -1199,6 +1199,8 @@ const MIGRATION_0006_SQL: &str =
 const MIGRATION_0007_SQL: &str = include_str!("../migrations/0007_post_quantum_hybrid_kem.sql");
 const MIGRATION_0008_SQL: &str =
     include_str!("../migrations/0008_totp_enrollment_generation_and_bounds.sql");
+const MIGRATION_0009_SQL: &str =
+    include_str!("../migrations/0009_wrapped_envelopes_epoch_posture_index.sql");
 
 const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_identity_and_totp", MIGRATION_0001_SQL),
@@ -1217,6 +1219,11 @@ const EMBEDDED_MIGRATIONS: &[(i64, &str, &str)] = &[
         "0008_totp_enrollment_generation_and_bounds",
         MIGRATION_0008_SQL,
     ),
+    (
+        9,
+        "0009_wrapped_envelopes_epoch_posture_index",
+        MIGRATION_0009_SQL,
+    ),
 ];
 
 /// Fixed PostgreSQL advisory transaction lock key serializing startup migrations
@@ -1233,16 +1240,17 @@ const AUDIT_LOG_ADVISORY_LOCK_KEY: i64 = 7_423_891_003;
 /// ephemeral key-exchange session admission across concurrent replicas.
 const EXCHANGE_SESSION_ADVISORY_LOCK_KEY: i64 = 7_423_891_004;
 
-/// PostgreSQL 2-argument advisory transaction lock namespace (`objsubid = 2`,
-/// disjoint from 1-argument `bigint` advisory locks) serializing workspace role
-/// mutations per `workspace_id`.
-const WORKSPACE_ROLE_ADVISORY_LOCK_NAMESPACE: i32 = 0x5645_4952; // "VEIR"
-
-/// Deterministically maps a `workspace_id` to an `i32` lock key using SHA-256
-/// (stable across Rust versions, processes, and replicas; never `DefaultHasher`).
-fn workspace_role_lock_id(workspace_id: &WorkspaceId) -> i32 {
-    let digest = Sha256::digest(workspace_id.as_str().as_bytes());
-    i32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+/// Deterministically maps a `workspace_id` to a 64-bit PostgreSQL advisory transaction
+/// lock key (`pg_advisory_xact_lock(bigint)`) using domain-separated SHA-256
+/// (`SHA-256("veil:workspace_role_lock:v1\0" || workspace_id)`).
+fn workspace_role_lock_key(workspace_id: &WorkspaceId) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"veil:workspace_role_lock:v1\0");
+    hasher.update(workspace_id.as_str().as_bytes());
+    let digest = hasher.finalize();
+    i64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 /// Validates under a held store/row lock that `new_key_version` is strictly the
@@ -2804,6 +2812,14 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         key_version: u32,
     ) -> Result<Vec<UserId>, ServerError>;
 
+    /// Lists distinct `ResourceId`s within `workspace_id` where `recipient_user_id`
+    /// currently holds at least one active wrapped key envelope.
+    async fn list_active_envelope_resources_for_user(
+        &self,
+        workspace_id: &WorkspaceId,
+        recipient_user_id: &UserId,
+    ) -> Result<Vec<ResourceId>, ServerError>;
+
     /// Atomically creates a new opaque resource and persists its initial batch
     /// of client-wrapped key envelopes for active recipient devices.
     async fn create_resource_with_envelopes(
@@ -3753,18 +3769,8 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
     ) -> Result<DevicePublicKeyRecord, ServerError> {
         validate_device_record(&record)?;
         let mut guard = self.state.write().await;
-        if let Some(existing) = guard.devices.get(record.device_id.as_str()) {
-            if existing.user_id != record.user_id {
-                return Err(ServerError::Conflict {
-                    code: "DEVICE_ID_CONFLICT",
-                    message: "device_id is already registered to another user".to_owned(),
-                });
-            }
-            return Err(ServerError::Conflict {
-                code: "DEVICE_ALREADY_REGISTERED",
-                message: "device_id is already registered".to_owned(),
-            });
-        }
+        // Enforce per-user device quota BEFORE checking duplicate device_id so callers
+        // at quota cannot probe whether an arbitrary foreign device_id exists.
         let user_device_count = guard
             .devices
             .values()
@@ -3777,6 +3783,14 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                     "account has reached the maximum of {} registered devices",
                     self.max_devices_per_user
                 ),
+            });
+        }
+        // Normalize own-duplicate and foreign-duplicate conflicts identically so callers
+        // cannot distinguish foreign device ownership from duplicate registration.
+        if guard.devices.contains_key(record.device_id.as_str()) {
+            return Err(ServerError::Conflict {
+                code: "DEVICE_ID_CONFLICT",
+                message: "device_id is already registered".to_owned(),
             });
         }
         guard
@@ -4275,6 +4289,29 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         recipients
             .into_iter()
             .map(|uid| UserId::new(uid).map_err(ServerError::from))
+            .collect()
+    }
+
+    async fn list_active_envelope_resources_for_user(
+        &self,
+        workspace_id: &WorkspaceId,
+        recipient_user_id: &UserId,
+    ) -> Result<Vec<ResourceId>, ServerError> {
+        let guard = self.state.read().await;
+        let resources: BTreeSet<String> = guard
+            .envelopes
+            .values()
+            .filter(|e| {
+                e.workspace_id == *workspace_id
+                    && e.recipient_user_id == *recipient_user_id
+                    && e.status == WrappedEnvelopeStatus::Active
+                    && e.revoked_at.is_none()
+            })
+            .map(|e| e.resource_id.as_str().to_owned())
+            .collect();
+        resources
+            .into_iter()
+            .map(|rid| ResourceId::new(rid).map_err(ServerError::from))
             .collect()
     }
 
@@ -5408,9 +5445,8 @@ impl PolicyStore for PostgresPolicyStore {
             .await
             .map_err(|e| map_sqlx_err("begin assign_role_assignment_atomic tx", &e))?;
 
-        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
-            .bind(WORKSPACE_ROLE_ADVISORY_LOCK_NAMESPACE)
-            .bind(workspace_role_lock_id(&req.assignment.workspace_id))
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(workspace_role_lock_key(&req.assignment.workspace_id))
             .execute(&mut *tx)
             .await
             .map_err(|e| map_sqlx_err("acquire workspace role advisory lock", &e))?;
@@ -5668,9 +5704,8 @@ impl PolicyStore for PostgresPolicyStore {
             .await
             .map_err(|e| map_sqlx_err("begin revoke_role_assignment_atomic tx", &e))?;
 
-        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
-            .bind(WORKSPACE_ROLE_ADVISORY_LOCK_NAMESPACE)
-            .bind(workspace_role_lock_id(&req.workspace_id))
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(workspace_role_lock_key(&req.workspace_id))
             .execute(&mut *tx)
             .await
             .map_err(|e| map_sqlx_err("acquire workspace role advisory lock", &e))?;
@@ -6424,30 +6459,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .await
             .map_err(|e| map_sqlx_err("lock account for register_device_key", &e))?;
 
-        // Check duplicate device_id first so duplicate registrations return deterministic 409
-        // even when the user is already at their device quota.
-        if let Some(existing_row) =
-            sqlx::query("SELECT user_id FROM device_public_keys WHERE device_id = $1 FOR SHARE")
-                .bind(record.device_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_sqlx_err("lookup existing device_id", &e))?
-        {
-            let owner: String = existing_row
-                .try_get("user_id")
-                .map_err(|e| map_sqlx_err("read conflicting device owner", &e))?;
-            if owner != record.user_id.as_str() {
-                return Err(ServerError::Conflict {
-                    code: "DEVICE_ID_CONFLICT",
-                    message: "device_id is already registered to another user".to_owned(),
-                });
-            }
-            return Err(ServerError::Conflict {
-                code: "DEVICE_ALREADY_REGISTERED",
-                message: "device_id is already registered".to_owned(),
-            });
-        }
-
+        // Enforce per-user device quota BEFORE checking duplicate device_id so callers
+        // at quota cannot probe whether an arbitrary foreign device_id exists.
         let count_row = sqlx::query(
             "SELECT COUNT(*)::BIGINT AS cnt FROM device_public_keys WHERE user_id = $1",
         )
@@ -6499,30 +6512,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             return Ok(parsed);
         }
 
-        // Conflict detected atomically via ON CONFLICT DO NOTHING; inspect existing owner
-        // to return deterministic 409 Conflict instead of racing with unique_violation.
-        let existing_owner: Option<String> =
-            sqlx::query("SELECT user_id FROM device_public_keys WHERE device_id = $1")
-                .bind(record.device_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_sqlx_err("lookup conflicting device owner", &e))?
-                .map(|row| {
-                    row.try_get("user_id")
-                        .map_err(|e| map_sqlx_err("read conflicting device owner", &e))
-                })
-                .transpose()?;
-
-        if let Some(owner) = existing_owner
-            && owner != record.user_id.as_str()
-        {
-            return Err(ServerError::Conflict {
-                code: "DEVICE_ID_CONFLICT",
-                message: "device_id is already registered to another user".to_owned(),
-            });
-        }
+        // Normalize own-duplicate and foreign-duplicate conflicts identically so callers
+        // cannot distinguish foreign device ownership from duplicate registration.
         Err(ServerError::Conflict {
-            code: "DEVICE_ALREADY_REGISTERED",
+            code: "DEVICE_ID_CONFLICT",
             message: "device_id is already registered".to_owned(),
         })
     }
@@ -7262,6 +7255,36 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                     map_sqlx_err("read wrapped_key_envelopes.recipient_user_id", &e)
                 })?;
                 UserId::new(raw_uid).map_err(ServerError::from)
+            })
+            .collect()
+    }
+
+    async fn list_active_envelope_resources_for_user(
+        &self,
+        workspace_id: &WorkspaceId,
+        recipient_user_id: &UserId,
+    ) -> Result<Vec<ResourceId>, ServerError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT resource_id \
+             FROM wrapped_key_envelopes \
+             WHERE workspace_id = $1 \
+               AND recipient_user_id = $2 \
+               AND status = 'active' \
+               AND revoked_at IS NULL \
+             ORDER BY resource_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(recipient_user_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_active_envelope_resources_for_user", &e))?;
+
+        rows.iter()
+            .map(|row| {
+                let raw_rid: String = row
+                    .try_get("resource_id")
+                    .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.resource_id", &e))?;
+                ResourceId::new(raw_rid).map_err(ServerError::from)
             })
             .collect()
     }
@@ -8490,7 +8513,7 @@ mod tests {
 
     #[test]
     fn migration_0004_adds_hardware_isolation_posture_with_zero_plaintext_columns() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 8);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 9);
         assert_eq!(EMBEDDED_MIGRATIONS[3].0, 4);
         assert_eq!(EMBEDDED_MIGRATIONS[3].1, "0004_device_hardware_isolation");
 
@@ -8677,7 +8700,7 @@ mod tests {
 
     #[test]
     fn migration_0008_adds_totp_enrollment_generation_and_bounds() {
-        assert_eq!(EMBEDDED_MIGRATIONS.len(), 8);
+        assert_eq!(EMBEDDED_MIGRATIONS.len(), 9);
         assert_eq!(EMBEDDED_MIGRATIONS[7].0, 8);
         assert_eq!(
             EMBEDDED_MIGRATIONS[7].1,
@@ -9425,8 +9448,9 @@ mod tests {
                 .unwrap();
         }
 
-        // Duplicate device_id still returns DEVICE_ALREADY_REGISTERED even at quota.
-        let dup = store
+        // At quota, even a duplicate or foreign device_id hits DEVICE_QUOTA_EXCEEDED first
+        // so callers at quota cannot probe foreign device_id existence.
+        let dup_at_quota = store
             .register_device_key(DevicePublicKeyRecord {
                 device_id: DeviceId::new("dev_quota_00").unwrap(),
                 user_id: user_id.clone(),
@@ -9442,9 +9466,9 @@ mod tests {
             })
             .await;
         assert!(matches!(
-            dup,
+            dup_at_quota,
             Err(ServerError::Conflict {
-                code: "DEVICE_ALREADY_REGISTERED",
+                code: "DEVICE_QUOTA_EXCEEDED",
                 ..
             })
         ));
@@ -9471,6 +9495,32 @@ mod tests {
                 code: "DEVICE_QUOTA_EXCEEDED",
                 ..
             })
+        ));
+
+        // Below quota, a second user attempting to register user_id's device_id gets the
+        // exact same uniform DEVICE_ID_CONFLICT error as a same-user duplicate.
+        let other_user = UserId::new("usr_dev_quota_other").unwrap();
+        let foreign_dup = store
+            .register_device_key(DevicePublicKeyRecord {
+                device_id: DeviceId::new("dev_quota_00").unwrap(),
+                user_id: other_user,
+                public_key_x25519: [88u8; 32],
+                public_key_mlkem768: None,
+                algorithm: DevicePublicKeyAlgorithm::X25519,
+                trust_posture: DeviceTrustPosture::Trusted,
+                hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                label: None,
+                status: DeviceKeyStatus::Active,
+                enrolled_at: t0 + TimeDelta::seconds(10),
+                revoked_at: None,
+            })
+            .await;
+        assert!(matches!(
+            foreign_dup,
+            Err(ServerError::Conflict {
+                code: "DEVICE_ID_CONFLICT",
+                ref message,
+            }) if message == "device_id is already registered"
         ));
 
         // Revoke device 01 and verify active_only pagination skips it cleanly.
@@ -9605,5 +9655,30 @@ mod tests {
             assert_eq!(current[0].rule_id, valid_rule.rule_id);
             assert_eq!(current[0].resource_id, None);
         }
+    }
+
+    #[test]
+    fn migration_0009_defines_epoch_posture_covering_index_and_lock_key_is_64bit_domain_separated()
+    {
+        let statements = split_sql_statements(MIGRATION_0009_SQL);
+        assert_eq!(statements.len(), 1);
+        let sql_lower = MIGRATION_0009_SQL.to_ascii_lowercase();
+        assert!(sql_lower.contains("idx_wrapped_envelopes_epoch_posture"));
+        assert!(
+            sql_lower.contains("on wrapped_key_envelopes (workspace_id, resource_id, key_version)")
+        );
+        assert!(sql_lower.contains("include (status, wrap_algorithm)"));
+        assert!(!sql_lower.contains(" where "));
+
+        let ws_a = WorkspaceId::new("ws_lock_a").unwrap();
+        let ws_b = WorkspaceId::new("ws_lock_b").unwrap();
+        let k_a = workspace_role_lock_key(&ws_a);
+        let k_b = workspace_role_lock_key(&ws_b);
+        assert_eq!(k_a, workspace_role_lock_key(&ws_a));
+        assert_ne!(k_a, k_b);
+        assert_ne!(k_a, MIGRATION_ADVISORY_LOCK_KEY);
+        assert_ne!(k_a, ADMIN_BOOTSTRAP_ADVISORY_LOCK_KEY);
+        assert_ne!(k_a, AUDIT_LOG_ADVISORY_LOCK_KEY);
+        assert_ne!(k_a, EXCHANGE_SESSION_ADVISORY_LOCK_KEY);
     }
 }
