@@ -76,17 +76,17 @@ pub const DEFAULT_READ_CHUNK_SIZE: usize = 64 * 1024;
 /// Default metadata-only continuous filesystem observation interval (100 ms).
 pub const DEFAULT_WATCH_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Configuration for optional direct Nextcloud `WebDAV` remote fetch integration.
+/// Configuration for optional direct Nextcloud `WebDAV` remote fetch integration hooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NextcloudWebDavConfig {
+pub struct NextcloudWebDavHookConfig {
     /// Base `WebDAV` URL (for example, `http://127.0.0.1:8088/remote.php/dav/files/veil_dev`).
     pub base_url: String,
     /// Remote root directory housing Veil workspace partitions (default: `"/Veil"`).
     pub remote_root_path: String,
 }
 
-impl NextcloudWebDavConfig {
-    /// Creates a new [`NextcloudWebDavConfig`] rooted at `"/Veil"`.
+impl NextcloudWebDavHookConfig {
+    /// Creates a new [`NextcloudWebDavHookConfig`] rooted at `"/Veil"`.
     #[must_use]
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
@@ -150,7 +150,7 @@ pub struct NextcloudSyncConfig {
     /// Continuous metadata-only filesystem observation interval.
     pub watch_interval: Duration,
     /// Optional Nextcloud `WebDAV` endpoint configuration for remote fetch hooks.
-    pub webdav: Option<NextcloudWebDavConfig>,
+    pub webdav: Option<NextcloudWebDavHookConfig>,
 }
 
 impl NextcloudSyncConfig {
@@ -217,7 +217,7 @@ impl NextcloudSyncConfig {
 
     /// Attaches optional Nextcloud `WebDAV` endpoint configuration.
     #[must_use]
-    pub fn with_webdav_config(mut self, config: NextcloudWebDavConfig) -> Self {
+    pub fn with_webdav_config(mut self, config: NextcloudWebDavHookConfig) -> Self {
         self.webdav = Some(config);
         self
     }
@@ -471,9 +471,9 @@ impl NextcloudSyncBackend {
             .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
-    /// Returns the configured [`NextcloudWebDavConfig`], if any.
+    /// Returns the configured [`NextcloudWebDavHookConfig`], if any.
     #[must_use]
-    pub fn webdav_config(&self) -> Option<&NextcloudWebDavConfig> {
+    pub fn webdav_config(&self) -> Option<&NextcloudWebDavHookConfig> {
         self.inner.config.webdav.as_ref()
     }
 
@@ -2201,7 +2201,7 @@ mod tests {
     #[test]
     fn webdav_config_maps_blob_address_to_expected_remote_url() {
         let cfg =
-            NextcloudWebDavConfig::new("http://127.0.0.1:8088/remote.php/dav/files/veil_dev/");
+            NextcloudWebDavHookConfig::new("http://127.0.0.1:8088/remote.php/dav/files/veil_dev/");
         let ws = WorkspaceId::new("ws_0194f1e0").unwrap();
         let blob = BlobId::new("blob_abcdef01").unwrap();
         let addr = BlobAddress::new(ws, blob);
