@@ -12,6 +12,7 @@ import {
   onSessionPurged,
   openDocumentSession,
   sessionState,
+  verifyDisplayProtection,
   verifyTotp,
   type AppStatusDto,
   type DesktopSecurityPostureDto,
@@ -25,6 +26,7 @@ import "./lokEditor.css";
 import "./markdownWiki.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
+import "./workspaceBrowser.css";
 import {
   applyDisplayProtectionPolicySnapshot,
   describeCryptoPosture,
@@ -40,6 +42,7 @@ import {
   editorIoCloseDocument,
   editorIoOpenDocument,
 } from "./editorSaveControls";
+import { createNavIcon, createVeilLogoMark } from "./icons";
 import { LokEditorController } from "./lokCanvas";
 import {
   isOfficeLokFilename,
@@ -87,6 +90,17 @@ import {
   WorkspaceBrowserController,
   type EffectivePermission,
 } from "./workspaceBrowser";
+import {
+  evaluateProtectionHealth,
+  formatFriendlySyncStatus,
+  formatWorkspaceShortLabel,
+  shouldTriggerHubSearchShortcut,
+  switchSettingsModalTab,
+  type HubNavSection,
+  type HubThemeMode,
+  type ProtectionHealthSummary,
+  type SettingsTabId,
+} from "./workspaceHubModel";
 
 interface UiState {
   status: AppStatusDto | null;
@@ -97,6 +111,9 @@ interface UiState {
   notice: string | null;
   error: string | null;
   busy: boolean;
+  theme: HubThemeMode;
+  settingsModalOpen: boolean;
+  activeSettingsTab: SettingsTabId;
 }
 
 const state: UiState = {
@@ -108,10 +125,16 @@ const state: UiState = {
   notice: null,
   error: null,
   busy: false,
+  theme: "light",
+  settingsModalOpen: false,
+  activeSettingsTab: "security",
 };
 
 let activePasswordInput: HTMLInputElement | null = null;
 let activeTotpInput: HTMLInputElement | null = null;
+let activeAlertHostEl: HTMLElement | null = null;
+let activeProtectedPillEl: HTMLButtonElement | null = null;
+let globalHubListenersAttached = false;
 
 const viewerController = new SecureViewerController({
   onStatusNotice: (message) => {
@@ -257,6 +280,9 @@ const workspaceBrowser = new WorkspaceBrowserController({
   onCloseDocument: handleCloseDocument,
   onTreeUpdated: (tree) => {
     wikiController.setWorkspaceTree(tree);
+  },
+  onSyncSnapshotChanged: () => {
+    updateAmbientHealthDom();
   },
   isDisplayProtectionBlocked: () => isDisplayProtectionBlocked(),
   requestRender: render,
@@ -1024,165 +1050,652 @@ function createField(
   return { wrapper, input };
 }
 
-function formatSessionStatusLabel(status: string): string {
-  switch (status) {
-    case "authenticated":
-      return "Signed In";
-    case "pending_totp":
-      return "Verification Required";
-    case "locked":
-      return "Locked";
-    case "unauthenticated":
-      return "Signed Out";
-    default:
-      return "Connecting";
+function applyThemeToDocument(theme: HubThemeMode): void {
+  if (typeof document === "undefined" || !document.documentElement) {
+    return;
+  }
+  if (theme === "dark") {
+    document.documentElement.setAttribute("data-theme", "dark");
+  } else {
+    document.documentElement.removeAttribute("data-theme");
   }
 }
 
-function renderTopBar(): HTMLElement {
-  const header = el("header", "topbar");
+function setThemeMode(theme: HubThemeMode): void {
+  state.theme = theme;
+  applyThemeToDocument(theme);
+  render();
+}
 
-  const brand = el("div", "brand");
-  brand.appendChild(el("span", "brand-mark", "V"));
-  const titles = el("div", "brand-titles");
-  titles.appendChild(el("h1", "brand-name", "Veil"));
-  titles.appendChild(
-    el(
-      "p",
-      "brand-subtitle",
-      "Zero-Knowledge Workspace",
-    ),
+function openSettingsModal(tab: SettingsTabId = "security"): void {
+  state.activeSettingsTab = tab;
+  state.settingsModalOpen = true;
+  render();
+}
+
+function closeSettingsModal(): void {
+  if (!state.settingsModalOpen) {
+    return;
+  }
+  state.settingsModalOpen = false;
+  clearAuthSecretInputs();
+  render();
+}
+
+function computeProtectionHealth(): ProtectionHealthSummary {
+  return evaluateProtectionHealth({
+    session: state.session,
+    status: state.status,
+    displayProtection: state.displayProtection,
+    securityPosture: state.securityPosture,
+    syncSnapshot: workspaceBrowser.getSyncSnapshot(),
+    nowMs: Date.now(),
+  });
+}
+
+async function handleVerifyDisplayProtection(): Promise<void> {
+  await runAction(async () => {
+    const snapshot = await verifyDisplayProtection();
+    applyDisplayProtectionSnapshot(snapshot, true);
+    if (snapshot.sensitive_documents_allowed) {
+      setBanner("Screen capture protection verified.", null);
+    }
+  });
+}
+
+function populateProtectedPillButton(
+  button: HTMLButtonElement,
+  health: ProtectionHealthSummary,
+): void {
+  button.replaceChildren();
+  button.className = `hub-protected-pill hub-protected-${health.tone}`;
+  button.setAttribute("data-protection-tone", health.tone);
+  button.setAttribute(
+    "aria-label",
+    `Security & Settings (${health.label})`,
   );
-  brand.appendChild(titles);
-  header.appendChild(brand);
+  button.title = "Open Security & Settings";
+  button.appendChild(el("span", "hub-protected-dot"));
+  button.appendChild(createNavIcon("shield", "hub-protected-icon"));
+  button.appendChild(el("span", "hub-protected-label", health.label));
+}
 
-  const controls = el("div", "topbar-actions");
+function populateAlertHost(
+  host: HTMLElement,
+  health: ProtectionHealthSummary,
+): void {
+  host.replaceChildren();
 
-  const statusText = state.session ? state.session.status : "initializing";
-  const pill = el(
-    "span",
-    `status-pill status-${statusText}`,
-    formatSessionStatusLabel(statusText),
-  );
-  controls.appendChild(pill);
+  for (const alert of health.alerts) {
+    const banner = el(
+      "div",
+      alert.severity === "error"
+        ? "hub-alert hub-alert-error"
+        : "hub-alert hub-alert-warning",
+    );
+    banner.setAttribute("role", "alert");
+    if (alert.isDisplayProtectionBlocked) {
+      banner.setAttribute("data-veil-display-protection-banner", "blocked");
+    }
 
-  const cspBadge = el(
-    "span",
-    "security-badge",
-    state.status?.csp_enforced ? "End-to-End Encrypted" : "Connecting",
-  );
-  controls.appendChild(cspBadge);
+    const left = el("div", "hub-alert-body");
+    left.appendChild(createNavIcon("alert", "hub-alert-icon"));
+    left.appendChild(el("span", "hub-alert-text", alert.message));
+    banner.appendChild(left);
 
-  if (
-    state.session &&
-    (state.session.status === "authenticated" ||
-      state.session.status === "pending_totp")
-  ) {
-    const lockBtn = el("button", "btn btn-secondary", "Lock");
-    lockBtn.type = "button";
-    lockBtn.disabled = state.busy;
-    lockBtn.addEventListener("click", () => {
-      void handleLock();
+    if (alert.actionLabel && alert.actionKind) {
+      const actionBtn = el("button", "btn btn-secondary btn-sm", alert.actionLabel);
+      actionBtn.type = "button";
+      actionBtn.disabled = state.busy;
+      const actionKind = alert.actionKind;
+      actionBtn.addEventListener("click", () => {
+        if (actionKind === "reverify_display") {
+          void handleVerifyDisplayProtection();
+        } else if (actionKind === "open_settings") {
+          openSettingsModal("security");
+        } else if (actionKind === "view_conflicts") {
+          workspaceBrowser.setConflictsOnly(true);
+        }
+      });
+      banner.appendChild(actionBtn);
+    }
+    host.appendChild(banner);
+  }
+
+  if (state.notice) {
+    const banner = el("div", "hub-alert hub-alert-notice");
+    banner.setAttribute("role", "status");
+    banner.appendChild(el("span", "hub-alert-text", state.notice));
+    const dismiss = el("button", "hub-icon-btn hub-alert-dismiss");
+    dismiss.type = "button";
+    dismiss.setAttribute("aria-label", "Dismiss notice");
+    dismiss.appendChild(createNavIcon("close", "hub-btn-icon"));
+    dismiss.addEventListener("click", () => {
+      setBanner(null, state.error);
+      updateAmbientHealthDom();
     });
-    controls.appendChild(lockBtn);
+    banner.appendChild(dismiss);
+    host.appendChild(banner);
+  }
 
-    const logoutBtn = el("button", "btn btn-danger", "Sign Out");
-    logoutBtn.type = "button";
-    logoutBtn.disabled = state.busy;
-    logoutBtn.addEventListener("click", () => {
-      void handleLogout();
+  if (state.error) {
+    const banner = el("div", "hub-alert hub-alert-error");
+    banner.setAttribute("role", "alert");
+    banner.appendChild(el("span", "hub-alert-text", state.error));
+    const dismiss = el("button", "hub-icon-btn hub-alert-dismiss");
+    dismiss.type = "button";
+    dismiss.setAttribute("aria-label", "Dismiss error");
+    dismiss.appendChild(createNavIcon("close", "hub-btn-icon"));
+    dismiss.addEventListener("click", () => {
+      setBanner(state.notice, null);
+      updateAmbientHealthDom();
     });
-    controls.appendChild(logoutBtn);
+    banner.appendChild(dismiss);
+    host.appendChild(banner);
   }
-
-  header.appendChild(controls);
-  return header;
 }
 
-function renderStatusCard(): HTMLElement {
-  const card = el("section", "card");
-  card.appendChild(el("h2", "card-title", "Security & Connection"));
-
-  const grid = el("dl", "meta-grid");
-  const rows: Array<[string, string]> = state.status
-    ? [
-        ["Version", `v${state.status.desktop_version}`],
-        ["Platform", state.status.platform],
-        ["Server", state.status.server_url],
-        ["Encryption", state.status.cipher_suites.join(", ")],
-        ["Storage", formatStorageStatusSummary(state.status)],
-        [
-          "Open Documents",
-          String(state.status.open_document_sessions),
-        ],
-        [
-          "Screen Protection",
-          formatDisplayProtectionSummary(state.displayProtection),
-        ],
-        [
-          "Process Isolation",
-          formatSecurityPostureSummary(state.securityPosture),
-        ],
-        [
-          "Office Editor",
-          state.lokRuntime === null
-            ? "Checking availability…"
-            : state.lokRuntime.available
-              ? "Full Editor Ready"
-              : "Basic Editor Only",
-        ],
-      ]
-    : [
-        ["Status", "Connecting to Veil…"],
-        [
-          "Screen Protection",
-          formatDisplayProtectionSummary(state.displayProtection),
-        ],
-        [
-          "Process Isolation",
-          formatSecurityPostureSummary(state.securityPosture),
-        ],
-      ];
-
-  for (const [k, v] of rows) {
-    const item = el("div", "meta-item");
-    item.appendChild(el("dt", "meta-key", k));
-    item.appendChild(el("dd", "meta-val", v));
-    grid.appendChild(item);
+function updateAmbientHealthDom(): void {
+  const health = computeProtectionHealth();
+  if (activeProtectedPillEl) {
+    populateProtectedPillButton(activeProtectedPillEl, health);
   }
-
-  const cryptoPosture = describeCryptoPosture(state.session, state.status);
-  const cryptoItem = el("div", "meta-item");
-  cryptoItem.appendChild(el("dt", "meta-key", "Quantum Protection"));
-  const cryptoVal = el("dd", "meta-val crypto-posture-wrap");
-  cryptoVal.appendChild(
-    el(
-      "span",
-      `crypto-posture-badge crypto-posture-${cryptoPosture.tone}`,
-      cryptoPosture.badgeLabel,
-    ),
-  );
-  cryptoVal.appendChild(el("span", "crypto-posture-detail", cryptoPosture.detail));
-  cryptoItem.appendChild(cryptoVal);
-  grid.appendChild(cryptoItem);
-
-  card.appendChild(grid);
-  return card;
+  if (activeAlertHostEl) {
+    populateAlertHost(activeAlertHostEl, health);
+  }
 }
 
-function renderAuthCard(): HTMLElement {
-  const card = el("section", "card");
+function renderSidebar(health: ProtectionHealthSummary): HTMLElement {
+  const sidebar = el("aside", "hub-sidebar");
+  sidebar.setAttribute("aria-label", "Veil navigation");
+
+  // Brand header: geometric V emblem + Veil wordmark
+  const brand = el("div", "hub-brand");
+  brand.appendChild(createVeilLogoMark("veil-logo-md"));
+  brand.appendChild(el("span", "hub-brand-name", "Veil"));
+  sidebar.appendChild(brand);
+
+  // Workspace switcher dropdown directly underneath
+  const switcherWrap = el("div", "hub-ws-switcher");
+  const wsSelect = el("select", "hub-ws-select");
+  wsSelect.setAttribute("aria-label", "Active workspace");
+  wsSelect.disabled = state.busy;
+
+  const activeTree = workspaceBrowser.getActiveTree();
+  const discovered = workspaceBrowser.getDiscoveredWorkspaces();
+  const seenIds = new Set<string>();
+
+  if (activeTree) {
+    const opt = el("option", undefined, activeTree.display_name);
+    opt.value = activeTree.workspace_id;
+    opt.selected = true;
+    wsSelect.appendChild(opt);
+    seenIds.add(activeTree.workspace_id);
+  } else {
+    const placeholder = el(
+      "option",
+      undefined,
+      discovered.length > 0 ? "Select workspace…" : "Open workspace…",
+    );
+    placeholder.value = "";
+    placeholder.selected = !workspaceBrowser.getSelectedWorkspaceInput();
+    wsSelect.appendChild(placeholder);
+  }
+
+  for (const ws of discovered) {
+    if (seenIds.has(ws.workspace_id)) {
+      continue;
+    }
+    const opt = el(
+      "option",
+      undefined,
+      formatWorkspaceShortLabel(ws.workspace_id),
+    );
+    opt.value = ws.workspace_id;
+    if (!activeTree && workspaceBrowser.getSelectedWorkspaceInput() === ws.workspace_id) {
+      opt.selected = true;
+    }
+    wsSelect.appendChild(opt);
+    seenIds.add(ws.workspace_id);
+  }
+
+  if (activeTree) {
+    const switchOther = el("option", undefined, "Switch workspace…");
+    switchOther.value = "__switch__";
+    wsSelect.appendChild(switchOther);
+  }
+
+  wsSelect.addEventListener("change", () => {
+    const chosen = wsSelect.value;
+    if (chosen === "__switch__") {
+      void workspaceBrowser.closeActiveWorkspace();
+    } else if (chosen) {
+      void workspaceBrowser.selectWorkspaceFromSwitcher(chosen);
+    }
+  });
+  switcherWrap.appendChild(wsSelect);
+  sidebar.appendChild(switcherWrap);
+
+  // Primary navigation items
+  const nav = el("nav", "hub-nav");
+  nav.setAttribute("aria-label", "Workspace views");
+  const activeSection = workspaceBrowser.getNavSection();
+  const navItems: Array<{
+    id: HubNavSection;
+    label: string;
+    icon: "my_files" | "recent" | "wiki" | "shared";
+  }> = [
+    { id: "my_files", label: "My Files", icon: "my_files" },
+    { id: "recent", label: "Recent", icon: "recent" },
+    { id: "wiki", label: "Wiki", icon: "wiki" },
+    { id: "shared", label: "Shared with me", icon: "shared" },
+  ];
+
+  for (const item of navItems) {
+    const isActive = activeSection === item.id;
+    const navBtn = el(
+      "button",
+      isActive ? "hub-nav-item is-active" : "hub-nav-item",
+    );
+    navBtn.type = "button";
+    navBtn.setAttribute("data-nav-section", item.id);
+    if (isActive) {
+      navBtn.setAttribute("aria-current", "page");
+    }
+    navBtn.appendChild(createNavIcon(item.icon, "hub-nav-svg"));
+    navBtn.appendChild(el("span", undefined, item.label));
+    navBtn.addEventListener("click", () => {
+      workspaceBrowser.setNavSection(item.id);
+    });
+    nav.appendChild(navBtn);
+  }
+  sidebar.appendChild(nav);
+
+  // Pinned bottom footer: quiet Protected pill + Lock button
+  const footer = el("div", "hub-sidebar-footer");
+  const protectedBtn = el("button", "hub-protected-pill");
+  protectedBtn.type = "button";
+  protectedBtn.id = "veil-protected-pill";
+  populateProtectedPillButton(protectedBtn, health);
+  protectedBtn.addEventListener("click", () => {
+    openSettingsModal("security");
+  });
+  activeProtectedPillEl = protectedBtn;
+  footer.appendChild(protectedBtn);
+
+  const lockBtn = el("button", "hub-lock-btn");
+  lockBtn.type = "button";
+  lockBtn.disabled = state.busy;
+  lockBtn.setAttribute("aria-label", "Lock Veil");
+  lockBtn.title = "Lock session and clear memory";
+  lockBtn.appendChild(createNavIcon("lock", "hub-lock-icon"));
+  lockBtn.appendChild(el("span", undefined, "Lock"));
+  lockBtn.addEventListener("click", () => {
+    void handleLock();
+  });
+  footer.appendChild(lockBtn);
+
+  sidebar.appendChild(footer);
+  return sidebar;
+}
+
+function renderSettingsModal(): HTMLElement {
+  const backdrop = el("div", "hub-modal-backdrop");
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) {
+      closeSettingsModal();
+    }
+  });
+
+  const dialog = el("section", "hub-modal");
+  dialog.id = "veil-settings-modal";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", "veil-settings-title");
+
+  const header = el("div", "hub-modal-header");
+  const titleGroup = el("div", "hub-modal-title-group");
+  titleGroup.appendChild(createNavIcon("shield", "hub-modal-icon"));
+  const title = el("h2", "hub-modal-title", "Security & Settings");
+  title.id = "veil-settings-title";
+  titleGroup.appendChild(title);
+  header.appendChild(titleGroup);
+
+  const closeBtn = el("button", "hub-icon-btn");
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", "Close Security & Settings");
+  closeBtn.appendChild(createNavIcon("close", "hub-btn-icon"));
+  closeBtn.addEventListener("click", () => {
+    closeSettingsModal();
+  });
+  header.appendChild(closeBtn);
+  dialog.appendChild(header);
+
+  // Tab bar
+  const tabBar = el("div", "hub-modal-tabs");
+  tabBar.setAttribute("role", "tablist");
+  const tabs: Array<{ id: SettingsTabId; label: string }> = [
+    { id: "security", label: "Security & Encryption" },
+    { id: "devices", label: "Devices" },
+    { id: "storage", label: "Storage" },
+    { id: "appearance", label: "Appearance" },
+  ];
+  for (const tab of tabs) {
+    const active = state.activeSettingsTab === tab.id;
+    const tabBtn = el(
+      "button",
+      active ? "hub-modal-tab is-active" : "hub-modal-tab",
+      tab.label,
+    );
+    tabBtn.type = "button";
+    tabBtn.setAttribute("role", "tab");
+    tabBtn.setAttribute("aria-selected", String(active));
+    tabBtn.setAttribute("data-settings-tab", tab.id);
+    tabBtn.addEventListener("click", () => {
+      switchSettingsModalTab(tab.id, {
+        getCurrentTab: () => state.activeSettingsTab,
+        setCurrentTab: (next) => {
+          state.activeSettingsTab = next;
+        },
+        clearAuthSecretInputs,
+        render,
+      });
+    });
+    tabBar.appendChild(tabBtn);
+  }
+  dialog.appendChild(tabBar);
+
+  const body = el("div", "hub-modal-body");
+  body.setAttribute("role", "tabpanel");
+
+  if (state.activeSettingsTab === "security") {
+    const grid = el("dl", "meta-grid");
+
+    // Quantum Protection (preserves describeCryptoPosture + crypto-posture-badge contract)
+    const cryptoPosture = describeCryptoPosture(state.session, state.status);
+    const cryptoItem = el("div", "meta-item");
+    cryptoItem.appendChild(el("dt", "meta-key", "Quantum Protection"));
+    const cryptoVal = el("dd", "meta-val crypto-posture-wrap");
+    cryptoVal.appendChild(
+      el(
+        "span",
+        `crypto-posture-badge crypto-posture-${cryptoPosture.tone}`,
+        cryptoPosture.badgeLabel,
+      ),
+    );
+    cryptoVal.appendChild(
+      el("span", "crypto-posture-detail", cryptoPosture.detail),
+    );
+    cryptoItem.appendChild(cryptoVal);
+    grid.appendChild(cryptoItem);
+
+    const securityRows: Array<[string, string]> = [
+      [
+        "Encryption",
+        state.status?.cipher_suites?.length
+          ? `End-to-end encrypted (${state.status.cipher_suites.join(", ")})`
+          : "End-to-end encrypted",
+      ],
+      [
+        "Screen Protection",
+        formatDisplayProtectionSummary(state.displayProtection),
+      ],
+      [
+        "Process Isolation",
+        formatSecurityPostureSummary(state.securityPosture),
+      ],
+      [
+        "Document Editor",
+        state.lokRuntime === null
+          ? "Checking availability…"
+          : state.lokRuntime.available
+            ? "Full Editor Ready"
+            : "Basic Editor Only",
+      ],
+      [
+        "Open Documents",
+        String(state.status?.open_document_sessions ?? 0),
+      ],
+    ];
+
+    for (const [k, v] of securityRows) {
+      const item = el("div", "meta-item");
+      item.appendChild(el("dt", "meta-key", k));
+      item.appendChild(el("dd", "meta-val", v));
+      grid.appendChild(item);
+    }
+    body.appendChild(grid);
+
+    const actionsRow = el("div", "hub-modal-actions-row");
+    const verifyDisplayBtn = el(
+      "button",
+      "btn btn-secondary btn-sm",
+      "Verify Screen Protection",
+    );
+    verifyDisplayBtn.type = "button";
+    verifyDisplayBtn.disabled = state.busy;
+    verifyDisplayBtn.addEventListener("click", () => {
+      void handleVerifyDisplayProtection();
+    });
+    actionsRow.appendChild(verifyDisplayBtn);
+    body.appendChild(actionsRow);
+
+    if (state.session?.status === "authenticated") {
+      const mfaSection = el("div", "hub-modal-section");
+      mfaSection.appendChild(el("h3", "hub-modal-subtitle", "Two-Factor Verification"));
+      const mfaStatus = state.session.totp_enrolled
+        ? state.session.step_up_valid
+          ? "Active — elevated verification window is valid."
+          : "Enrolled — enter a 6-digit code to refresh elevated verification."
+        : "Not enrolled on this account.";
+      mfaSection.appendChild(el("p", "section-meta", mfaStatus));
+
+      const totpForm = el("form", "form-inline");
+      const codeField = createField(
+        "Authenticator code",
+        "text",
+        "code",
+        "123456",
+      );
+      codeField.input.inputMode = "numeric";
+      codeField.input.maxLength = 8;
+      activeTotpInput = codeField.input;
+      totpForm.appendChild(codeField.wrapper);
+
+      const verifyBtn = el("button", "btn btn-primary", "Verify");
+      verifyBtn.type = "submit";
+      verifyBtn.disabled = state.busy;
+      totpForm.appendChild(verifyBtn);
+
+      totpForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const code = codeField.input.value.trim();
+        codeField.input.value = "";
+        void handleVerifyTotp(code);
+      });
+      mfaSection.appendChild(totpForm);
+      body.appendChild(mfaSection);
+    }
+  } else if (state.activeSettingsTab === "devices") {
+    const sess = state.session;
+    const grid = el("dl", "meta-grid");
+    const deviceRows: Array<[string, string]> = [
+      ["Account", sess?.username ?? "Not signed in"],
+      ["Role", sess?.role ?? "—"],
+      [
+        "Current Device",
+        sess?.active_device_id ? "This device (Enrolled)" : "This device",
+      ],
+      ["Platform", state.status?.platform ?? "—"],
+      [
+        "Hardware Protection",
+        state.securityPosture?.hardware_attestation?.verified
+          ? "Hardware verified"
+          : "Standard device protection",
+      ],
+      [
+        "Two-Factor Auth",
+        sess?.totp_enrolled
+          ? sess.totp_verified
+            ? "Verified"
+            : "Pending"
+          : "Not enrolled",
+      ],
+    ];
+    for (const [k, v] of deviceRows) {
+      const item = el("div", "meta-item");
+      item.appendChild(el("dt", "meta-key", k));
+      item.appendChild(el("dd", "meta-val", v));
+      grid.appendChild(item);
+    }
+    body.appendChild(grid);
+
+    if (
+      sess &&
+      (sess.status === "authenticated" || sess.status === "pending_totp")
+    ) {
+      const signOutRow = el("div", "hub-modal-actions-row");
+      const logoutBtn = el("button", "btn btn-danger", "Sign Out");
+      logoutBtn.type = "button";
+      logoutBtn.disabled = state.busy;
+      logoutBtn.addEventListener("click", () => {
+        state.settingsModalOpen = false;
+        void handleLogout();
+      });
+      signOutRow.appendChild(logoutBtn);
+      body.appendChild(signOutRow);
+    }
+  } else if (state.activeSettingsTab === "storage") {
+    const syncSnap = workspaceBrowser.getSyncSnapshot();
+    const grid = el("dl", "meta-grid");
+    const storageRows: Array<[string, string]> = [
+      ["Server", state.status?.server_url ?? "—"],
+      ["Storage", formatStorageStatusSummary(state.status)],
+      ["Workspace Sync", formatFriendlySyncStatus(syncSnap.state)],
+      [
+        "Veil Version",
+        state.status?.desktop_version ?? "—",
+      ],
+    ];
+    for (const [k, v] of storageRows) {
+      const item = el("div", "meta-item");
+      item.appendChild(el("dt", "meta-key", k));
+      item.appendChild(el("dd", "meta-val", v));
+      grid.appendChild(item);
+    }
+    body.appendChild(grid);
+  } else {
+    // Appearance tab: Light / Dark theme toggle + List / Grid default view
+    const themeSection = el("div", "hub-modal-section");
+    themeSection.appendChild(el("h3", "hub-modal-subtitle", "Theme"));
+    themeSection.appendChild(
+      el(
+        "p",
+        "section-meta",
+        "Choose a light or dark workspace appearance for this session.",
+      ),
+    );
+    const themeToggle = el("div", "hub-segmented");
+    themeToggle.setAttribute("role", "group");
+    themeToggle.setAttribute("aria-label", "Theme preference");
+
+    const lightBtn = el(
+      "button",
+      state.theme === "light" ? "hub-seg-btn is-active" : "hub-seg-btn",
+    );
+    lightBtn.type = "button";
+    lightBtn.setAttribute("data-theme-choice", "light");
+    lightBtn.setAttribute("aria-pressed", String(state.theme === "light"));
+    lightBtn.appendChild(createNavIcon("sun", "hub-btn-icon"));
+    lightBtn.appendChild(el("span", undefined, "Light"));
+    lightBtn.addEventListener("click", () => {
+      setThemeMode("light");
+    });
+    themeToggle.appendChild(lightBtn);
+
+    const darkBtn = el(
+      "button",
+      state.theme === "dark" ? "hub-seg-btn is-active" : "hub-seg-btn",
+    );
+    darkBtn.type = "button";
+    darkBtn.setAttribute("data-theme-choice", "dark");
+    darkBtn.setAttribute("aria-pressed", String(state.theme === "dark"));
+    darkBtn.appendChild(createNavIcon("moon", "hub-btn-icon"));
+    darkBtn.appendChild(el("span", undefined, "Dark"));
+    darkBtn.addEventListener("click", () => {
+      setThemeMode("dark");
+    });
+    themeToggle.appendChild(darkBtn);
+    themeSection.appendChild(themeToggle);
+    body.appendChild(themeSection);
+
+    const layoutSection = el("div", "hub-modal-section");
+    layoutSection.appendChild(el("h3", "hub-modal-subtitle", "File Layout"));
+    const layoutToggle = el("div", "hub-segmented");
+    layoutToggle.setAttribute("role", "group");
+    layoutToggle.setAttribute("aria-label", "File layout preference");
+
+    const curView = workspaceBrowser.getViewMode();
+    const listPrefBtn = el(
+      "button",
+      curView === "list" ? "hub-seg-btn is-active" : "hub-seg-btn",
+    );
+    listPrefBtn.type = "button";
+    listPrefBtn.setAttribute("aria-pressed", String(curView === "list"));
+    listPrefBtn.appendChild(createNavIcon("list", "hub-btn-icon"));
+    listPrefBtn.appendChild(el("span", undefined, "List"));
+    listPrefBtn.addEventListener("click", () => {
+      workspaceBrowser.setViewMode("list");
+      render();
+    });
+    layoutToggle.appendChild(listPrefBtn);
+
+    const gridPrefBtn = el(
+      "button",
+      curView === "grid" ? "hub-seg-btn is-active" : "hub-seg-btn",
+    );
+    gridPrefBtn.type = "button";
+    gridPrefBtn.setAttribute("aria-pressed", String(curView === "grid"));
+    gridPrefBtn.appendChild(createNavIcon("grid", "hub-btn-icon"));
+    gridPrefBtn.appendChild(el("span", undefined, "Grid"));
+    gridPrefBtn.addEventListener("click", () => {
+      workspaceBrowser.setViewMode("grid");
+      render();
+    });
+    layoutToggle.appendChild(gridPrefBtn);
+    layoutSection.appendChild(layoutToggle);
+    body.appendChild(layoutSection);
+  }
+
+  dialog.appendChild(body);
+  backdrop.appendChild(dialog);
+  return backdrop;
+}
+
+function renderAuthShell(health: ProtectionHealthSummary): HTMLElement {
+  const shell = el("div", "hub-auth-shell");
+  shell.id = "veil-app-shell";
+
+  const alertHost = el("div", "hub-alert-host hub-auth-alerts");
+  activeAlertHostEl = alertHost;
+  populateAlertHost(alertHost, health);
+  shell.appendChild(alertHost);
+
+  const card = el("section", "card hub-auth-card");
   card.id = "veil-auth-panel";
   const sess = state.session;
+
+  const brand = el("div", "hub-auth-brand");
+  brand.appendChild(createVeilLogoMark("veil-logo-lg"));
+  brand.appendChild(el("h1", "hub-auth-wordmark", "Veil"));
+  card.appendChild(brand);
 
   if (!sess || sess.status === "unauthenticated" || sess.status === "locked") {
     card.appendChild(
       el(
         "h2",
-        "card-title",
-        sess?.status === "locked"
-          ? "Session Locked — Sign In"
-          : "Sign In to Veil",
+        "hub-auth-heading",
+        sess?.status === "locked" ? "Welcome back" : "Sign in to Veil",
       ),
     );
 
@@ -1211,7 +1724,7 @@ function renderAuthCard(): HTMLElement {
       "Enter your password",
     );
     const totpField = createField(
-      "Authenticator Code (optional)",
+      "Authenticator code (optional)",
       "text",
       "totp_code",
       "6-digit code",
@@ -1226,7 +1739,7 @@ function renderAuthCard(): HTMLElement {
     form.appendChild(passwordField.wrapper);
     form.appendChild(totpField.wrapper);
 
-    const submit = el("button", "btn btn-primary", "Sign In");
+    const submit = el("button", "btn btn-primary hub-auth-submit", "Sign In");
     submit.type = "submit";
     submit.disabled = state.busy;
     form.appendChild(submit);
@@ -1236,89 +1749,74 @@ function renderAuthCard(): HTMLElement {
       const email = emailField.input.value.trim();
       const password = passwordField.input.value;
       const totp = totpField.input.value.trim();
-      // Immediately clear secret DOM inputs before awaiting IPC.
       passwordField.input.value = "";
       totpField.input.value = "";
       void handleLogin(email, password, totp.length > 0 ? totp : undefined);
     });
 
     card.appendChild(form);
-    return card;
-  }
-
-  activePasswordInput = null;
-
-  card.appendChild(
-    el(
-      "h2",
-      "card-title",
-      sess.status === "pending_totp"
-        ? "Two-Factor Verification"
-        : "Account & Session",
-    ),
-  );
-
-  if (sess.status === "pending_totp") {
+  } else {
+    activePasswordInput = null;
+    card.appendChild(el("h2", "hub-auth-heading", "Two-factor verification"));
     card.appendChild(
       el(
         "div",
         "wb-mfa-callout",
-        "Password verified. Enter the 6-digit code from your authenticator app to finish signing in.",
+        "Enter the 6-digit code from your authenticator app to finish signing in.",
       ),
     );
+
+    const totpForm = el("form", "form-stack");
+    const codeField = createField(
+      "6-digit authenticator code",
+      "text",
+      "code",
+      "123456",
+    );
+    codeField.input.inputMode = "numeric";
+    codeField.input.maxLength = 8;
+    activeTotpInput = codeField.input;
+    totpForm.appendChild(codeField.wrapper);
+
+    const btnRow = el("div", "hub-unlock-actions");
+    const verifyBtn = el("button", "btn btn-primary", "Verify");
+    verifyBtn.type = "submit";
+    verifyBtn.disabled = state.busy;
+    btnRow.appendChild(verifyBtn);
+
+    const signOutBtn = el("button", "btn btn-secondary", "Sign Out");
+    signOutBtn.type = "button";
+    signOutBtn.disabled = state.busy;
+    signOutBtn.addEventListener("click", () => {
+      void handleLogout();
+    });
+    btnRow.appendChild(signOutBtn);
+    totpForm.appendChild(btnRow);
+
+    totpForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const code = codeField.input.value.trim();
+      codeField.input.value = "";
+      void handleVerifyTotp(code);
+    });
+
+    card.appendChild(totpForm);
   }
 
-  const info = el("dl", "meta-grid");
-  const details: Array<[string, string]> = [
-    ["Account", sess.username ?? "-"],
-    ["Role", sess.role ?? "-"],
-    [
-      "Two-Factor Auth",
-      sess.totp_enrolled
-        ? sess.totp_verified
-          ? "Verified"
-          : "Pending"
-        : "Not enrolled",
-    ],
-    ["Verification", sess.step_up_valid ? "Active" : "Refresh required"],
-    ["Device", sess.active_device_id ?? "Default device"],
-  ];
-  for (const [k, v] of details) {
-    const item = el("div", "meta-item");
-    item.appendChild(el("dt", "meta-key", k));
-    item.appendChild(el("dd", "meta-val", v));
-    info.appendChild(item);
-  }
-  card.appendChild(info);
-
-  const totpForm = el("form", "form-inline");
-  const codeField = createField(
-    sess.status === "pending_totp"
-      ? "Enter 6-digit authenticator code"
-      : "Refresh two-factor verification",
-    "text",
-    "code",
-    "123456",
-  );
-  codeField.input.inputMode = "numeric";
-  codeField.input.maxLength = 8;
-  activeTotpInput = codeField.input;
-
-  totpForm.appendChild(codeField.wrapper);
-  const verifyBtn = el("button", "btn btn-primary", "Verify");
-  verifyBtn.type = "submit";
-  verifyBtn.disabled = state.busy;
-  totpForm.appendChild(verifyBtn);
-
-  totpForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const code = codeField.input.value.trim();
-    codeField.input.value = "";
-    void handleVerifyTotp(code);
+  const cardFooter = el("div", "hub-auth-footer");
+  const protectedBtn = el("button", "hub-protected-pill");
+  protectedBtn.type = "button";
+  protectedBtn.id = "veil-protected-pill";
+  populateProtectedPillButton(protectedBtn, health);
+  protectedBtn.addEventListener("click", () => {
+    openSettingsModal("security");
   });
+  activeProtectedPillEl = protectedBtn;
+  cardFooter.appendChild(protectedBtn);
+  card.appendChild(cardFooter);
 
-  card.appendChild(totpForm);
-  return card;
+  shell.appendChild(card);
+  return shell;
 }
 
 async function openDocumentInEditor(doc: OpenDocumentSessionDto): Promise<void> {
@@ -1355,24 +1853,17 @@ async function openDocumentInEditor(doc: OpenDocumentSessionDto): Promise<void> 
   });
 }
 
-function renderActiveDocumentsCard(
+function renderActiveDocumentsStrip(
   pendingMounts: PendingWatermarkMount[],
-): HTMLElement {
-  const card = el("section", "card card-full");
-  card.id = "veil-active-documents-panel";
-  card.appendChild(el("h2", "card-title", "Open Documents"));
-
+): HTMLElement | null {
   const docs = state.session?.open_document_sessions ?? [];
   if (docs.length === 0) {
-    card.appendChild(
-      el(
-        "p",
-        "empty-state",
-        "No documents are currently open.",
-      ),
-    );
-    return card;
+    return null;
   }
+
+  const card = el("section", "card hub-open-docs-panel");
+  card.id = "veil-active-documents-panel";
+  card.appendChild(el("h2", "card-title", "Open Documents"));
 
   const list = el("div", "doc-list");
   const dpBlocked = isDisplayProtectionBlocked();
@@ -1390,17 +1881,15 @@ function renderActiveDocumentsCard(
     const toolbar = el("div", "veil-doc-viewport-toolbar");
 
     const titleGroup = el("div", "veil-doc-viewport-title-group");
-    titleGroup.appendChild(el("strong", "mono", doc.virtual_path));
+    titleGroup.appendChild(el("strong", undefined, doc.original_filename));
     const accessLabel =
-      doc.access_mode === "editable" ? "Editable" : "View-Only";
+      doc.access_mode === "editable" ? "Editable" : "View only";
     titleGroup.appendChild(
       el(
         "p",
         "doc-sub",
-        `${doc.mime_hint} · ${doc.plaintext_bytes} B · ${accessLabel}` +
-          (doc.watermark_required
-            ? ` · Watermarked`
-            : ""),
+        `${doc.virtual_path} · ${accessLabel}` +
+          (doc.watermark_required ? " · Watermarked" : ""),
       ),
     );
     toolbar.appendChild(titleGroup);
@@ -1439,7 +1928,7 @@ function renderActiveDocumentsCard(
         el(
           "span",
           "veil-doc-watermark-badge veil-doc-watermark-badge-optional",
-          "No Watermark Required",
+          "Protected",
         ),
       );
     }
@@ -1568,17 +2057,11 @@ function renderActiveDocumentsCard(
     const viewport = el("div", "veil-doc-viewport");
     const body = el("div", "veil-doc-viewport-body");
     body.appendChild(
-      el(
-        "p",
-        "veil-doc-viewport-meta mono",
-        `Encrypted · ${doc.cipher_suite} · Key v${doc.key_version}`,
-      ),
+      el("p", "veil-doc-viewport-meta", "End-to-end encrypted document session"),
     );
     viewport.appendChild(body);
 
     if (isTamperLocked) {
-      // Preserve fail-closed tamper lock across re-renders with an actively guarded
-      // MutationObserver controller until document close or session lock/logout.
       const reason =
         watermarkCoordinator.getTamperLockedReason(docId) ??
         "Document display was locked for security. Close and reopen the document to continue.";
@@ -1602,8 +2085,6 @@ function renderActiveDocumentsCard(
     } else if (spec) {
       pendingMounts.push({ kind: "overlay", docId, viewport, spec });
     } else if (doc.watermark_required || wmError) {
-      // Fail-closed: actively guard document viewport content until Rust/server
-      // watermark verification succeeds.
       const title = wmError
         ? "Document Blocked — Watermark Verification Failed"
         : "Verifying Document Watermark…";
@@ -1629,10 +2110,12 @@ function renderActiveDocumentsCard(
 }
 
 /**
- * Dedicated viewport mount host containers hosting the integrated Phase 2 document viewports:
- * - `#veil-viewer-viewport-slot` (Story #40+#41 view-only PDF/image canvas renderer)
- * - `#veil-editor-viewport-slot` (Story #36 isolated embedded document editor)
- * Both slots host `#44`'s tamper-resistant dynamic watermark overlay without DOM collisions.
+ * Dedicated viewport mount host containers hosting the integrated document viewports:
+ * - `#veil-viewer-viewport-slot` (view-only PDF/image canvas renderer)
+ * - `#veil-wiki-viewport-slot` (Markdown Wiki reader/editor)
+ * - `#veil-lok-viewport-slot` (WYSIWYG Office editor)
+ * - `#veil-editor-viewport-slot` (embedded structured editor)
+ * All slots host `#44`'s tamper-resistant dynamic watermark overlay without DOM collisions.
  */
 function renderDocumentViewportHost(): HTMLElement {
   const host = el("section", "wb-viewport-host");
@@ -1690,36 +2173,57 @@ function render(): void {
   const hadLokCanvasFocus = lokController.hasCanvasFocus();
   isRendering = true;
   try {
+    applyThemeToDocument(state.theme);
     destroyAllWatermarks(false);
     root.replaceChildren();
-    root.appendChild(renderTopBar());
+    activePasswordInput = null;
+    activeTotpInput = null;
+    activeAlertHostEl = null;
+    activeProtectedPillEl = null;
 
-    if (isDisplayProtectionBlocked()) {
-      const dpBanner = el(
-        "div",
-        "banner banner-error",
-        getDisplayProtectionBlockedMessage(),
-      );
-      dpBanner.setAttribute("data-veil-display-protection-banner", "blocked");
-      root.appendChild(dpBanner);
-    }
-    if (state.notice) {
-      root.appendChild(el("div", "banner banner-notice", state.notice));
-    }
-    if (state.error) {
-      root.appendChild(el("div", "banner banner-error", state.error));
-    }
-
+    const health = computeProtectionHealth();
     const pendingMounts: PendingWatermarkMount[] = [];
-    const main = el("main", "content-grid");
-    main.appendChild(renderStatusCard());
-    main.appendChild(renderAuthCard());
-    main.appendChild(workspaceBrowser.renderCard());
-    main.appendChild(renderActiveDocumentsCard(pendingMounts));
-    main.appendChild(renderDocumentViewportHost());
-    root.appendChild(main);
+    const isAuthenticated = state.session?.status === "authenticated";
 
-    // Mount overlays AFTER appending `main` so initial canvas draw executes synchronously
+    if (!isAuthenticated) {
+      root.appendChild(renderAuthShell(health));
+    } else {
+      const shell = el("div", "hub-shell");
+      shell.id = "veil-app-shell";
+
+      shell.appendChild(renderSidebar(health));
+
+      const main = el("main", "hub-main");
+
+      const alertHost = el("div", "hub-alert-host");
+      activeAlertHostEl = alertHost;
+      populateAlertHost(alertHost, health);
+      main.appendChild(alertHost);
+
+      main.appendChild(workspaceBrowser.renderHubWorkspace());
+
+      const openDocsStrip = renderActiveDocumentsStrip(pendingMounts);
+      if (openDocsStrip) {
+        main.appendChild(openDocsStrip);
+      }
+
+      main.appendChild(renderDocumentViewportHost());
+      shell.appendChild(main);
+      root.appendChild(shell);
+    }
+
+    const modalHost = el("div", "hub-modal-host");
+    modalHost.id = "veil-modal-host";
+    if (state.settingsModalOpen) {
+      modalHost.appendChild(renderSettingsModal());
+    }
+    root.appendChild(modalHost);
+
+    const toastHost = el("div", "hub-toast-host");
+    toastHost.id = "veil-toast-host";
+    root.appendChild(toastHost);
+
+    // Mount overlays AFTER appending shell so initial canvas draw executes synchronously
     // with real attached bounding-rect dimensions, and fail-closed guards remain actively
     // protected by MutationObserver across every re-render.
     for (const mount of pendingMounts) {
@@ -1845,6 +2349,7 @@ async function handleVerifyTotp(code: string): Promise<void> {
 
 async function handleLock(): Promise<void> {
   await runAction(async () => {
+    state.settingsModalOpen = false;
     clearAuthSecretInputs();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("locked");
@@ -1865,6 +2370,7 @@ async function handleLock(): Promise<void> {
 
 async function handleLogout(): Promise<void> {
   await runAction(async () => {
+    state.settingsModalOpen = false;
     clearAuthSecretInputs();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
@@ -1945,7 +2451,8 @@ async function handleOpenDocument(
   deviceId: string | undefined,
   passphrase: string,
   hint?: { effectivePermission: EffectivePermission; filename: string },
-): Promise<void> {
+): Promise<boolean> {
+  let openedSuccessfully = false;
   await runAction(async () => {
     if (isDisplayProtectionBlocked()) {
       setBanner(null, getDisplayProtectionBlockedMessage());
@@ -2019,6 +2526,7 @@ async function handleOpenDocument(
         state.session?.session_id,
       );
       setBanner(`Opened "${doc.virtual_path}" in the wiki.`, null);
+      openedSuccessfully = true;
       return;
     }
 
@@ -2031,7 +2539,7 @@ async function handleOpenDocument(
     ) {
       const lokStatus = await ensureLokRuntimeStatusLoaded();
       if (lokStatus?.available) {
-        await openOfficeDocumentInLok(
+        openedSuccessfully = await openOfficeDocumentInLok(
           workspaceId,
           resourceId,
           deviceId,
@@ -2096,6 +2604,7 @@ async function handleOpenDocument(
       await refreshSnapshot(new Set([docId]));
       if (getActiveEditorDocumentId() === docId) {
         setBanner(`Opened "${doc.virtual_path}" in the document editor.`, null);
+        openedSuccessfully = true;
       } else if (getBlockedEditorDocumentId() === docId) {
         setBanner(
           null,
@@ -2158,6 +2667,7 @@ async function handleOpenDocument(
         const openedEditable = await openExistingEditableMarkdownInWiki(doc);
         if (openedEditable) {
           setBanner(`Opened "${doc.virtual_path}" in the wiki.`, null);
+          openedSuccessfully = true;
         }
       } else {
         const descriptor = await wikiController.openViewOnlyDocument(
@@ -2174,6 +2684,7 @@ async function handleOpenDocument(
             `Opened "${doc.virtual_path}" in read-only wiki mode.`,
             null,
           );
+          openedSuccessfully = true;
         }
       }
       return;
@@ -2186,6 +2697,7 @@ async function handleOpenDocument(
       await openDocumentInEditor(doc);
       if (getActiveEditorDocumentId() === docId) {
         setBanner(`Opened "${doc.virtual_path}" in the document editor.`, null);
+        openedSuccessfully = true;
       } else if (getBlockedEditorDocumentId() === docId) {
         setBanner(
           null,
@@ -2210,12 +2722,15 @@ async function handleOpenDocument(
           `Opened "${doc.virtual_path}" in protected view-only mode.`,
           null,
         );
+        openedSuccessfully = true;
       }
       return;
     }
 
     setBanner(`Opened "${doc.virtual_path}".`, null);
+    openedSuccessfully = true;
   });
+  return openedSuccessfully;
 }
 
 async function handleOpenInMarkdownWiki(
@@ -2351,7 +2866,7 @@ async function openOfficeDocumentInLok(
   resourceId: string,
   deviceId: string | undefined,
   passphrase: string,
-): Promise<void> {
+): Promise<boolean> {
   const prevLokDocId = lokController.getDisplayedDocumentSessionId();
   const opened = await lokOpenDocument({
     workspace_id: workspaceId,
@@ -2370,7 +2885,7 @@ async function openOfficeDocumentInLok(
     if (!wmGate.ok) {
       await closeOrphanedLokOnFailure(docId, true);
       setBanner(null, wmGate.reason);
-      return;
+      return false;
     }
     if (prevLokDocId && prevLokDocId !== docId) {
       destroyWatermarkForDocument(prevLokDocId);
@@ -2383,13 +2898,14 @@ async function openOfficeDocumentInLok(
     if (!openedInUi) {
       destroyWatermarkForDocument(docId);
       await refreshSnapshot();
-      return;
+      return false;
     }
   } catch (err) {
     await closeOrphanedLokOnFailure(docId, true);
     throw err;
   }
   setBanner(`Opened "${doc.virtual_path}" in the Office editor.`, null);
+  return true;
 }
 
 async function handleOpenExistingInLok(
@@ -2500,7 +3016,75 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
   });
 }
 
+function attachGlobalHubListeners(): void {
+  if (globalHubListenersAttached || typeof document === "undefined") {
+    return;
+  }
+  globalHubListenersAttached = true;
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      if (state.settingsModalOpen) {
+        event.preventDefault();
+        closeSettingsModal();
+        return;
+      }
+      if (workspaceBrowser.closeTransientMenus({ includeComposer: true })) {
+        event.preventDefault();
+      }
+      return;
+    }
+
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      if (state.settingsModalOpen) {
+        return;
+      }
+      if (lokController.hasCanvasFocus()) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        !shouldTriggerHubSearchShortcut({
+          key: event.key,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          settingsModalOpen: state.settingsModalOpen,
+          lokCanvasHasFocus: lokController.hasCanvasFocus(),
+          targetTagName: target?.tagName,
+          targetIsContentEditable: Boolean(
+            target !== null && target.isContentEditable,
+          ),
+          targetIsHubSearchInput: Boolean(
+            target !== null &&
+              target.classList?.contains("hub-search-input"),
+          ),
+        })
+      ) {
+        return;
+      }
+      if (workspaceBrowser.focusSearchInput()) {
+        event.preventDefault();
+      }
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (!target || typeof target.closest !== "function") {
+      return;
+    }
+    if (
+      target.closest(".hub-new-menu-wrap") ||
+      target.closest(".hub-row-actions")
+    ) {
+      return;
+    }
+    workspaceBrowser.closeTransientMenus();
+  });
+}
+
 async function bootstrap(): Promise<void> {
+  attachGlobalHubListeners();
   render();
   try {
     // Subscribe to display-protection transitions BEFORE querying startup status
@@ -2510,6 +3094,7 @@ async function bootstrap(): Promise<void> {
     });
     await onSessionLocked((evt) => {
       clearAuthSecretInputs();
+      state.settingsModalOpen = false;
       workspaceBrowser.purgeUiState(true);
       clearLocalActiveSessionState("locked");
       void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
@@ -2524,6 +3109,7 @@ async function bootstrap(): Promise<void> {
       void refreshSnapshot();
     });
     await onSessionPurged((evt) => {
+      state.settingsModalOpen = false;
       handleSessionPurgedPolicyEvent(evt, displayProtectionUiDeps);
     });
     await workspaceBrowser.attachSyncEventListener();

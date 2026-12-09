@@ -55,8 +55,9 @@
 }
 
 .viewer-badge-watermark {
-  border-color: var(--danger);
-  color: #fecaca;
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
 }
 
 .viewer-toolbar {
@@ -67,8 +68,8 @@
   gap: 10px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: var(--bg);
-  border: 1px solid #1f2937;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-subtle);
 }
 
 .viewer-control-group {
@@ -105,9 +106,9 @@
   padding: 8px 12px;
   border-radius: 8px;
   font-size: 0.8rem;
-  background: #2f1b0d;
-  border: 1px solid var(--warn);
-  color: #fde68a;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
 }
 
 .viewer-dlp-alert-hidden {
@@ -119,7 +120,7 @@
   width: 100%;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: #060a14;
+  background: var(--doc-stage-bg);
   overflow: hidden;
 }
 
@@ -129,7 +130,7 @@
   min-height: 460px;
   max-height: 70vh;
   overflow: auto;
-  background: #060a14;
+  background: var(--doc-stage-bg);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -153,8 +154,8 @@
 .viewer-canvas {
   display: block;
   margin: auto;
-  background: #0f172a;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  background: var(--doc-paper-bg);
+  box-shadow: var(--shadow-page);
   user-select: none;
   -webkit-user-select: none;
   -webkit-user-drag: none;
@@ -164,7 +165,7 @@
 .viewer-canvas-image {
   width: 100%;
   height: 460px;
-  background: #060a14;
+  background: var(--doc-stage-bg);
   box-shadow: none;
 }
 

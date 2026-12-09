@@ -44,8 +44,9 @@
 }
 
 .editor-save-pill-rotated {
-  border-color: #6366f1;
-  color: #a5b4fc;
+  border-color: var(--purple-border);
+  color: var(--purple-text);
+  background: var(--purple-soft);
 }
 
 .editor-save-passphrase-group {
@@ -96,7 +97,7 @@
   padding: 6px 8px;
   border-radius: 6px;
   background: var(--surface);
-  border: 1px solid #1f2937;
+  border: 1px solid var(--border-subtle);
 }
 
 .editor-save-banner {
@@ -107,19 +108,19 @@
 }
 
 .editor-save-banner-notice {
-  background: #0f293a;
-  border-color: var(--accent-strong);
-  color: #e0f2fe;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
 }
 
 .editor-save-banner-conflict {
-  background: #3a2608;
-  border-color: var(--warn);
-  color: #fef3c7;
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
 }
 
 .editor-save-banner-error {
-  background: #3b1116;
-  border-color: var(--danger);
-  color: #fee2e2;
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
 }

@@ -1,19 +1,38 @@
 /**
- * Authenticated Workspace Browser UI & Live Sync Coordinator (Story #34).
+ * Authenticated Workspace Hub Browser & Live Sync Coordinator (Stories #34, #148).
  *
  * Security & CSP Invariants:
- * - ZERO inline `style="..."` attributes (`style-src 'self'`).
+ * - ZERO `.css` imports here (stylesheet is imported centrally in `main.ts`) so
+ *   this controller is directly testable under Node 22 `--experimental-strip-types`.
+ * - ZERO inline `style="..."` attributes or `.style.*` mutations (`style-src 'self'`).
  * - ZERO `innerHTML` with dynamic/untrusted data (strictly `createElement` + `textContent`).
  * - ZERO WebView storage persistence (`localStorage`, `sessionStorage`, `IndexedDB`).
  * - Passphrase inputs are cleared immediately before IPC dispatch and on purge.
- * - All manifest decryption, Ed25519 capability verification, effective permission
- *   derivation, and StorageBackend::watch_sync_state subscriptions happen in Rust.
+ * - All manifest decryption, capability verification, effective permission derivation,
+ *   and sync-state watching happen in the trusted native backend.
  */
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { CapabilityAccessMode, OpenDocumentSessionDto, SessionStateDto } from "./ipc";
-import "./workspaceBrowser.css";
+import { createFileTypeIcon, createNavIcon } from "./icons.ts";
+import type {
+  CapabilityAccessMode,
+  SessionStateDto,
+} from "./ipc.ts";
+import { wikiCreatePage } from "./markdownWiki.ts";
+import {
+  buildDetailsInspectorModel,
+  buildFolderBreadcrumbs,
+  filterWorkspaceHubItems,
+  formatWorkspaceShortLabel,
+  getFolderChildrenAtPath,
+  normalizeFolderPath,
+  resolveConflictDisplayName,
+  type HubListItem,
+  type HubNavSection,
+  type HubRecentEntry,
+  type HubViewMode,
+} from "./workspaceHubModel.ts";
 
 export const EVENT_WORKSPACE_SYNC = "veil://workspace-sync";
 
@@ -100,7 +119,9 @@ export interface WorkspaceFileNodeDto {
   conflict_blobs: string[];
 }
 
-export type WorkspaceTreeNodeDto = WorkspaceFolderNodeDto | WorkspaceFileNodeDto;
+export type WorkspaceTreeNodeDto =
+  | WorkspaceFolderNodeDto
+  | WorkspaceFileNodeDto;
 
 export interface WorkspaceTreeDto {
   workspace_id: string;
@@ -118,6 +139,7 @@ export interface WorkspaceTreeDto {
   unindexed_blobs: string[];
   sync_snapshot: WorkspaceSyncSnapshotDto;
   purged_previous_document_sessions: number;
+  wiki_tree?: unknown;
 }
 
 export interface BrowseWorkspaceRequest {
@@ -181,8 +203,6 @@ export function onWorkspaceSync(
   });
 }
 
-type PermissionFilter = "all" | "edit" | "view_only" | "conflicts";
-
 export interface WorkspaceBrowserHostCallbacks {
   getSession: () => SessionStateDto | null;
   isBusy: () => boolean;
@@ -202,9 +222,10 @@ export interface WorkspaceBrowserHostCallbacks {
       effectivePermission: EffectivePermission;
       filename: string;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
   onTreeUpdated?: (tree: WorkspaceTreeDto | null) => void;
+  onSyncSnapshotChanged?: (snapshot: WorkspaceSyncSnapshotDto) => void;
   isDisplayProtectionBlocked?: () => boolean;
   requestRender: () => void;
 }
@@ -224,64 +245,44 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+function detectShortcutHint(): string {
+  const nav =
+    typeof navigator !== "undefined" ? navigator.platform ?? "" : "";
+  return /mac|iphone|ipad/i.test(nav) ? "⌘K" : "Ctrl+K";
 }
 
-function formatPermissionBadge(
-  permission: EffectivePermission,
-  reason: PermissionReason,
-): { label: string; className: string } {
-  if (permission === "edit") {
-    return { label: "Edit", className: "wb-perm-badge wb-perm-edit" };
+export function buildWikiPageVirtualPath(
+  folderPath: string,
+  rawTitle: string,
+): string {
+  const cleaned = rawTitle
+    .trim()
+    .replace(/\.\.+/g, "")
+    .replace(/\/+/g, "/")
+    .replace(/^\/+|\/+$/g, "");
+  const baseName = cleaned.length > 0 ? cleaned : "Untitled Page";
+  const withExt = /\.(md|markdown)$/i.test(baseName)
+    ? baseName
+    : `${baseName}.md`;
+  if (withExt.includes("/")) {
+    return `/${withExt}`;
   }
-  const suffix =
-    reason === "capability_view_only"
-      ? "View-Only (Policy)"
-      : "View-Only (Format)";
-  return { label: suffix, className: "wb-perm-badge wb-perm-view-only" };
+  const normalizedFolder = normalizeFolderPath(folderPath);
+  return normalizedFolder === "/"
+    ? `/${withExt}`
+    : `${normalizedFolder}/${withExt}`;
 }
 
-function formatSyncLabel(status: SyncStatusKind): string {
-  switch (status) {
-    case "synced":
-      return "Synced";
-    case "syncing":
-      return "Syncing";
-    case "conflict":
-      return "Conflict";
-    case "offline":
-      return "Offline";
-    case "error":
-      return "Sync Error";
-    case "idle":
-      return "Idle";
-  }
-}
-
-function formatTimestampUtc(timestampMs: number | undefined): string {
-  if (timestampMs === undefined || timestampMs <= 0) {
-    return "";
-  }
-  const date = new Date(timestampMs);
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-  return date.toISOString();
-}
-
-function collectFolderPaths(nodes: WorkspaceTreeNodeDto[], out: Set<string>): void {
-  for (const node of nodes) {
-    if (node.kind === "folder") {
-      out.add(node.path);
-      collectFolderPaths(node.children, out);
-    }
+function sectionDisplayTitle(section: HubNavSection): string {
+  switch (section) {
+    case "my_files":
+      return "My Files";
+    case "recent":
+      return "Recent";
+    case "wiki":
+      return "Wiki";
+    case "shared":
+      return "Shared with me";
   }
 }
 
@@ -299,16 +300,27 @@ export class WorkspaceBrowserController {
   private workspaceIdInput = "";
   private deviceIdInput = "";
   private searchQuery = "";
-  private permissionFilter: PermissionFilter = "all";
-  private expandedFolders: Set<string> = new Set();
+  private navSection: HubNavSection = "my_files";
+  private viewMode: HubViewMode = "list";
+  private currentFolderPath = "/";
+  private conflictsOnly = false;
+  private detailsOpen = false;
+  private selectedItemKey: string | null = null;
+  private newMenuOpen = false;
+  private openContextMenuKey: string | null = null;
+  private wikiCreateFormOpen = false;
+  private recentEntries: HubRecentEntry[] = [];
   private activePassphraseInput: HTMLInputElement | null = null;
+  private activeWikiPassphraseInput: HTMLInputElement | null = null;
   private activeSearchInput: HTMLInputElement | null = null;
-  private syncStripEl: HTMLElement | null = null;
+  private breadcrumbsHostEl: HTMLElement | null = null;
   private conflictHostEl: HTMLElement | null = null;
-  private summaryBarEl: HTMLElement | null = null;
-  private filterToolbarEl: HTMLElement | null = null;
-  private treeHostEl: HTMLElement | null = null;
-  private filterButtons: Map<PermissionFilter, HTMLButtonElement> = new Map();
+  private filesPaneEl: HTMLElement | null = null;
+  private detailsDrawerHostEl: HTMLElement | null = null;
+  private newMenuHostEl: HTMLElement | null = null;
+  private listViewBtnEl: HTMLButtonElement | null = null;
+  private gridViewBtnEl: HTMLButtonElement | null = null;
+  private infoToggleBtnEl: HTMLButtonElement | null = null;
 
   constructor(host: WorkspaceBrowserHostCallbacks) {
     this.host = host;
@@ -328,9 +340,175 @@ export class WorkspaceBrowserController {
     return this.tree;
   }
 
+  public getDiscoveredWorkspaces(): DiscoveredWorkspaceDto[] {
+    return this.discovered;
+  }
+
+  public getSelectedWorkspaceInput(): string {
+    return this.workspaceIdInput;
+  }
+
+  public getSyncSnapshot(): WorkspaceSyncSnapshotDto {
+    return this.syncSnapshot;
+  }
+
   public getActiveDeviceId(): string | undefined {
     const trimmed = this.deviceIdInput.trim();
     return trimmed.length > 0 ? trimmed : undefined;
+  }
+
+  public getNavSection(): HubNavSection {
+    return this.navSection;
+  }
+
+  public setNavSection(section: HubNavSection): void {
+    this.navSection = section;
+    this.conflictsOnly = false;
+    this.newMenuOpen = false;
+    this.openContextMenuKey = null;
+    if (section !== "my_files") {
+      this.currentFolderPath = "/";
+    }
+    this.host.requestRender();
+  }
+
+  public getViewMode(): HubViewMode {
+    return this.viewMode;
+  }
+
+  public setViewMode(mode: HubViewMode): void {
+    if (this.viewMode === mode) {
+      return;
+    }
+    this.viewMode = mode;
+    this.openContextMenuKey = null;
+    this.updateViewToggleDom();
+    this.updateFilesPaneDom();
+  }
+
+  public getCurrentFolderPath(): string {
+    return this.currentFolderPath;
+  }
+
+  public navigateToFolder(folderPath: string): void {
+    const prevSection = this.navSection;
+    this.navSection = "my_files";
+    this.currentFolderPath = normalizeFolderPath(folderPath);
+    this.searchQuery = "";
+    if (this.activeSearchInput) {
+      this.activeSearchInput.value = "";
+    }
+    this.conflictsOnly = false;
+    this.openContextMenuKey = null;
+    this.updateBreadcrumbsDom();
+    this.updateConflictBannerDom();
+    this.updateFilesPaneDom();
+    this.updateDetailsDrawerDom();
+    if (this.navSection !== prevSection) {
+      this.host.requestRender();
+    }
+  }
+
+  public getConflictsOnly(): boolean {
+    return this.conflictsOnly;
+  }
+
+  public setConflictsOnly(enabled: boolean): void {
+    const prevSection = this.navSection;
+    this.conflictsOnly = enabled;
+    if (enabled) {
+      this.navSection = "my_files";
+    }
+    this.openContextMenuKey = null;
+    this.updateBreadcrumbsDom();
+    this.updateConflictBannerDom();
+    this.updateFilesPaneDom();
+    if (this.navSection !== prevSection) {
+      this.host.requestRender();
+    }
+  }
+
+  public isDetailsOpen(): boolean {
+    return this.detailsOpen;
+  }
+
+  public setDetailsOpen(open: boolean): void {
+    this.detailsOpen = open;
+    this.updateInfoToggleDom();
+    this.updateDetailsDrawerDom();
+  }
+
+  public toggleDetailsDrawer(): void {
+    this.setDetailsOpen(!this.detailsOpen);
+  }
+
+  public closeTransientMenus(options?: { includeComposer?: boolean }): boolean {
+    const includeComposer = options?.includeComposer ?? false;
+    let closed = false;
+    if (this.newMenuOpen) {
+      this.newMenuOpen = false;
+      this.updateNewMenuDom();
+      closed = true;
+    }
+    if (this.openContextMenuKey !== null) {
+      this.openContextMenuKey = null;
+      this.updateFilesPaneDom();
+      closed = true;
+    }
+    if (includeComposer && this.wikiCreateFormOpen) {
+      this.wikiCreateFormOpen = false;
+      if (this.activeWikiPassphraseInput) {
+        this.activeWikiPassphraseInput.value = "";
+        this.activeWikiPassphraseInput = null;
+      }
+      this.host.requestRender();
+      closed = true;
+    }
+    return closed;
+  }
+
+  public focusSearchInput(): boolean {
+    if (
+      !this.activeSearchInput ||
+      this.activeSearchInput.disabled ||
+      this.activeSearchInput.isConnected === false
+    ) {
+      return false;
+    }
+    this.activeSearchInput.focus();
+    if (typeof this.activeSearchInput.select === "function") {
+      this.activeSearchInput.select();
+    }
+    return true;
+  }
+
+  public recordRecentOpen(entry: HubRecentEntry): void {
+    const filtered = this.recentEntries.filter(
+      (item) =>
+        !(
+          item.workspaceId === entry.workspaceId &&
+          item.resourceId === entry.resourceId
+        ),
+    );
+    filtered.unshift(entry);
+    this.recentEntries = filtered.slice(0, 40);
+  }
+
+  public async selectWorkspaceFromSwitcher(workspaceId: string): Promise<void> {
+    if (!workspaceId) {
+      await this.handleSwitchAndPurge(undefined);
+      return;
+    }
+    if (this.tree && this.tree.workspace_id !== workspaceId) {
+      await this.handleSwitchAndPurge(workspaceId);
+      return;
+    }
+    this.workspaceIdInput = workspaceId;
+    this.host.requestRender();
+  }
+
+  public async closeActiveWorkspace(): Promise<void> {
+    await this.handleSwitchAndPurge(undefined);
   }
 
   public async reloadActiveWorkspaceTree(passphrase: string): Promise<void> {
@@ -349,8 +527,13 @@ export class WorkspaceBrowserController {
     this.tree = null;
     this.host.onTreeUpdated?.(null);
     this.searchQuery = "";
-    this.permissionFilter = "all";
-    this.expandedFolders.clear();
+    this.currentFolderPath = "/";
+    this.conflictsOnly = false;
+    this.selectedItemKey = null;
+    this.newMenuOpen = false;
+    this.openContextMenuKey = null;
+    this.wikiCreateFormOpen = false;
+    this.recentEntries = [];
     this.syncSnapshot = {
       watching: false,
       state: "idle",
@@ -360,23 +543,30 @@ export class WorkspaceBrowserController {
     };
     if (this.activePassphraseInput) {
       this.activePassphraseInput.value = "";
+      this.activePassphraseInput = null;
+    }
+    if (this.activeWikiPassphraseInput) {
+      this.activeWikiPassphraseInput.value = "";
+      this.activeWikiPassphraseInput = null;
     }
     if (this.activeSearchInput) {
       this.activeSearchInput.value = "";
+      this.activeSearchInput = null;
     }
     if (clearWorkspaceSelection) {
       this.discovered = [];
       this.workspaceIdInput = "";
       this.deviceIdInput = "";
+      this.detailsOpen = false;
+      this.navSection = "my_files";
     }
-    // Immediately clear live DOM sub-containers so decrypted display names,
-    // filenames, conflicts, and sync badges disappear even while an async
-    // switch, lock, or logout IPC call is still in flight.
-    this.summaryBarEl?.replaceChildren();
-    this.filterToolbarEl?.replaceChildren();
-    this.treeHostEl?.replaceChildren();
+    this.updateBreadcrumbsDom();
+    this.updateNewMenuDom();
+    this.updateInfoToggleDom();
+    this.filesPaneEl?.replaceChildren();
+    this.detailsDrawerHostEl?.replaceChildren();
     this.updateConflictBannerDom();
-    this.updateSyncStripDom();
+    this.host.onSyncSnapshotChanged?.(this.syncSnapshot);
   }
 
   public async refreshDiscoveredWorkspaces(): Promise<void> {
@@ -405,176 +595,557 @@ export class WorkspaceBrowserController {
         }
       }
     } catch {
-      // Discovery is best-effort; manual workspace ID entry always remains available.
       this.discovered = [];
     }
   }
 
   public renderCard(): HTMLElement {
+    return this.renderHubWorkspace();
+  }
+
+  public renderHubWorkspace(): HTMLElement {
     const sess = this.host.getSession();
     const isAuthenticated = sess?.status === "authenticated";
-    const card = el("section", "card wb-card");
-    card.id = "veil-workspace-browser";
-
-    // Header row with live sync status indicator
-    const header = el("div", "wb-header");
-    header.appendChild(
-      el("h2", "wb-header-title", "Workspaces"),
-    );
-    const syncStrip = el("div", "wb-sync-strip");
-    this.syncStripEl = syncStrip;
-    this.populateSyncStrip(syncStrip);
-    header.appendChild(syncStrip);
-    card.appendChild(header);
+    const container = el("section", "hub-workspace");
+    container.id = "veil-workspace-browser";
 
     if (!isAuthenticated) {
       this.activePassphraseInput = null;
+      this.activeWikiPassphraseInput = null;
       this.activeSearchInput = null;
+      this.breadcrumbsHostEl = null;
       this.conflictHostEl = null;
-      this.summaryBarEl = null;
-      this.filterToolbarEl = null;
-      this.treeHostEl = null;
-      this.filterButtons.clear();
+      this.filesPaneEl = null;
+      this.detailsDrawerHostEl = null;
+      this.newMenuHostEl = null;
+      this.listViewBtnEl = null;
+      this.gridViewBtnEl = null;
+      this.infoToggleBtnEl = null;
       const message =
         sess?.status === "pending_totp"
           ? "Complete two-factor verification to view and open your workspaces."
-          : "Sign in and complete two-factor verification to browse your encrypted workspaces.";
-      card.appendChild(el("div", "wb-locked-callout", message));
-      return card;
+          : "Sign in to browse your encrypted workspaces.";
+      container.appendChild(el("div", "wb-locked-callout", message));
+      return container;
     }
 
-    // Discovered workspaces quick-select strip
-    if (this.discovered.length > 0) {
-      const chips = el("div", "wb-discovered-chips");
-      chips.appendChild(el("span", "wb-discovered-label", "Available workspaces:"));
-      for (const ws of this.discovered) {
-        const isCurrent = this.tree?.workspace_id === ws.workspace_id;
-        const chip = el(
-          "button",
-          isCurrent ? "wb-chip wb-chip-active mono" : "wb-chip mono",
-          ws.workspace_id,
-        );
-        chip.type = "button";
-        chip.disabled = this.host.isBusy();
-        chip.title = `Source: ${ws.source}`;
-        chip.addEventListener("click", () => {
-          void this.handleSelectDiscoveredWorkspace(ws.workspace_id);
-        });
-        chips.appendChild(chip);
-      }
-      card.appendChild(chips);
+    // Top Command Bar (Breadcrumbs | Search | + New, Upload, List/Grid, Info)
+    container.appendChild(this.renderCommandBar());
+
+    // Inline "+ New Wiki Page (.md)" composer when opened
+    if (this.wikiCreateFormOpen && this.tree) {
+      container.appendChild(this.renderWikiCreateForm(this.tree));
+    } else {
+      this.activeWikiPassphraseInput = null;
     }
 
-    // Workspace selector / passphrase form
-    card.appendChild(this.renderSwitcherForm(sess));
-
-    // Opaque conflict banner host (surgically updated on live sync events)
+    // Conflict details strip (surgically updated on live sync events when conflicts exist)
     const conflictHost = el("div", "wb-conflict-host");
     this.conflictHostEl = conflictHost;
     this.populateConflictHost(conflictHost);
-    card.appendChild(conflictHost);
+    container.appendChild(conflictHost);
 
-    // Decrypted virtual folder & file tree
-    if (this.tree) {
-      const summaryBar = this.renderWorkspaceSummaryBar(this.tree);
-      this.summaryBarEl = summaryBar;
-      card.appendChild(summaryBar);
-      const filterToolbar = this.renderFilterToolbar();
-      this.filterToolbarEl = filterToolbar;
-      card.appendChild(filterToolbar);
-      const treeContainer = el("div", "wb-tree-container");
-      this.treeHostEl = treeContainer;
-      this.populateTreeContainer(treeContainer, this.tree, sess);
-      card.appendChild(treeContainer);
-    } else {
-      this.activeSearchInput = null;
-      this.summaryBarEl = null;
-      this.filterToolbarEl = null;
-      this.treeHostEl = null;
-      this.filterButtons.clear();
-      card.appendChild(
-        el(
-          "p",
-          "empty-state",
-          "Select a workspace or enter a Workspace ID and passphrase to view your files.",
-        ),
-      );
+    if (!this.tree) {
+      this.filesPaneEl = null;
+      this.detailsDrawerHostEl = null;
+      container.appendChild(this.renderUnlockWorkspaceCard(sess));
+      return container;
     }
 
-    return card;
+    // Slim Wave 1 transitional passphrase strip for opening/creating files
+    container.appendChild(this.renderPassphraseStrip(this.tree));
+
+    // Main split body: File Table / Grid + Collapsible Right-Hand Details Inspector Drawer
+    const split = el("div", "hub-content-split");
+
+    const filesPane = el("div", "hub-files-pane");
+    this.filesPaneEl = filesPane;
+    this.populateFilesPane(filesPane, this.tree, sess);
+    split.appendChild(filesPane);
+
+    const drawerHost = el("div", "hub-details-host");
+    this.detailsDrawerHostEl = drawerHost;
+    this.populateDetailsDrawerHost(drawerHost, this.tree, sess);
+    split.appendChild(drawerHost);
+
+    container.appendChild(split);
+    return container;
   }
 
-  private populateSyncStrip(strip: HTMLElement): void {
-    strip.replaceChildren();
-    const badge = el(
-      "span",
-      `wb-sync-badge wb-sync-${this.syncSnapshot.state}`,
-    );
-    badge.appendChild(el("span", "wb-sync-dot"));
-    badge.appendChild(
-      el("span", undefined, formatSyncLabel(this.syncSnapshot.state)),
-    );
-    strip.appendChild(badge);
+  private renderCommandBar(): HTMLElement {
+    const bar = el("header", "hub-command-bar");
 
-    if (this.syncSnapshot.watching && this.syncSnapshot.workspace_id) {
-      const ts = formatTimestampUtc(this.syncSnapshot.last_event_timestamp_ms);
-      const metaText = ts ? `Live Sync · ${ts}` : "Live Sync Active";
-      strip.appendChild(el("span", "wb-sync-meta mono", metaText));
-    }
-    if (this.syncSnapshot.error_message) {
-      strip.appendChild(
-        el("span", "wb-sync-meta", this.syncSnapshot.error_message),
+    // Left: interactive breadcrumbs or section title
+    const breadcrumbHost = el("div", "hub-breadcrumbs-host");
+    this.breadcrumbsHostEl = breadcrumbHost;
+    this.populateBreadcrumbsHost(breadcrumbHost);
+    bar.appendChild(breadcrumbHost);
+
+    // Center: search input with icon + ⌘K / Ctrl+K shortcut badge
+    const searchWrap = el("div", "hub-search-wrap");
+    searchWrap.appendChild(createNavIcon("search", "hub-search-icon"));
+    const search = el("input", "hub-search-input");
+    search.type = "search";
+    search.name = "workspace_search";
+    search.placeholder = "Search files and wiki...";
+    search.setAttribute("aria-label", "Search files and wiki");
+    search.autocomplete = "off";
+    search.value = this.searchQuery;
+    search.disabled = !this.tree;
+    this.activeSearchInput = search;
+    search.addEventListener("input", () => {
+      this.searchQuery = search.value;
+      this.openContextMenuKey = null;
+      this.updateFilesPaneDom();
+    });
+    searchWrap.appendChild(search);
+    searchWrap.appendChild(el("kbd", "hub-search-kbd", detectShortcutHint()));
+    bar.appendChild(searchWrap);
+
+    // Right: + New dropdown, Upload, List/Grid view toggle, Info toggle
+    const actions = el("div", "hub-command-actions");
+
+    const newWrap = el("div", "hub-new-menu-wrap");
+    this.newMenuHostEl = newWrap;
+    this.populateNewMenuWrap(newWrap);
+    actions.appendChild(newWrap);
+
+    const uploadBtn = el("button", "btn btn-secondary hub-upload-btn");
+    uploadBtn.type = "button";
+    uploadBtn.disabled = this.host.isBusy();
+    uploadBtn.appendChild(createNavIcon("upload", "hub-btn-icon"));
+    uploadBtn.appendChild(el("span", undefined, "Upload"));
+    uploadBtn.addEventListener("click", () => {
+      this.newMenuOpen = false;
+      this.updateNewMenuDom();
+      this.host.setBanner(
+        "Direct file upload from the desktop app is coming soon. Add files to your connected Veil sync folder to encrypt and sync them automatically.",
+        null,
       );
-    }
+      this.host.requestRender();
+    });
+    actions.appendChild(uploadBtn);
+
+    const viewToggle = el("div", "hub-view-toggle");
+    viewToggle.setAttribute("role", "group");
+    viewToggle.setAttribute("aria-label", "File view mode");
+
+    const listBtn = el("button", "hub-icon-btn");
+    listBtn.type = "button";
+    listBtn.setAttribute("aria-label", "List view");
+    listBtn.title = "List view";
+    listBtn.appendChild(createNavIcon("list", "hub-btn-icon"));
+    listBtn.addEventListener("click", () => {
+      this.setViewMode("list");
+    });
+    this.listViewBtnEl = listBtn;
+    viewToggle.appendChild(listBtn);
+
+    const gridBtn = el("button", "hub-icon-btn");
+    gridBtn.type = "button";
+    gridBtn.setAttribute("aria-label", "Grid view");
+    gridBtn.title = "Grid view";
+    gridBtn.appendChild(createNavIcon("grid", "hub-btn-icon"));
+    gridBtn.addEventListener("click", () => {
+      this.setViewMode("grid");
+    });
+    this.gridViewBtnEl = gridBtn;
+    viewToggle.appendChild(gridBtn);
+
+    this.updateViewToggleDom();
+    actions.appendChild(viewToggle);
+
+    const infoBtn = el("button", "hub-icon-btn hub-info-toggle");
+    infoBtn.type = "button";
+    infoBtn.setAttribute("aria-label", "Toggle details panel");
+    infoBtn.title = "Details";
+    infoBtn.appendChild(createNavIcon("info", "hub-btn-icon"));
+    infoBtn.addEventListener("click", () => {
+      this.toggleDetailsDrawer();
+    });
+    this.infoToggleBtnEl = infoBtn;
+    this.updateInfoToggleDom();
+    actions.appendChild(infoBtn);
+
+    bar.appendChild(actions);
+    return bar;
   }
 
-  private populateConflictHost(host: HTMLElement): void {
+  private populateBreadcrumbsHost(host: HTMLElement): void {
     host.replaceChildren();
-    const conflictEntries = Object.entries(
-      this.syncSnapshot.active_conflicts ?? {},
+    const nav = el("nav", "hub-breadcrumbs");
+    nav.setAttribute("aria-label", "Breadcrumb");
+
+    if (!this.tree) {
+      nav.appendChild(
+        el("span", "hub-breadcrumb-current", sectionDisplayTitle(this.navSection)),
+      );
+      host.appendChild(nav);
+      return;
+    }
+
+    if (this.navSection !== "my_files") {
+      nav.appendChild(
+        el("span", "hub-breadcrumb-current", sectionDisplayTitle(this.navSection)),
+      );
+      host.appendChild(nav);
+      return;
+    }
+
+    const resolved = getFolderChildrenAtPath(this.tree, this.currentFolderPath);
+    if (resolved.resolvedPath !== this.currentFolderPath) {
+      this.currentFolderPath = resolved.resolvedPath;
+    }
+    const segments = buildFolderBreadcrumbs(
+      this.tree.display_name,
+      this.currentFolderPath,
     );
-    if (conflictEntries.length > 0) {
-      host.appendChild(this.renderConflictBanner(conflictEntries));
+
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (!seg) {
+        continue;
+      }
+      if (i > 0) {
+        nav.appendChild(
+          createNavIcon("chevron_right", "hub-breadcrumb-sep"),
+        );
+      }
+      if (seg.isCurrent) {
+        nav.appendChild(el("span", "hub-breadcrumb-current", seg.label));
+      } else {
+        const btn = el("button", "hub-breadcrumb-link", seg.label);
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          this.navigateToFolder(seg.path);
+        });
+        nav.appendChild(btn);
+      }
     }
+
+    if (this.conflictsOnly) {
+      const chip = el("button", "hub-filter-pill", "Conflicts ×");
+      chip.type = "button";
+      chip.title = "Clear conflict filter";
+      chip.addEventListener("click", () => {
+        this.setConflictsOnly(false);
+      });
+      nav.appendChild(chip);
+    }
+
+    host.appendChild(nav);
   }
 
-  private updateSyncStripDom(): void {
-    if (this.syncStripEl) {
-      this.populateSyncStrip(this.syncStripEl);
-    }
-  }
+  private populateNewMenuWrap(wrap: HTMLElement): void {
+    wrap.replaceChildren();
 
-  private updateConflictBannerDom(): void {
-    if (this.conflictHostEl) {
-      this.populateConflictHost(this.conflictHostEl);
-    }
-  }
+    const btn = el("button", "btn btn-primary hub-new-btn");
+    btn.type = "button";
+    btn.disabled = this.host.isBusy();
+    btn.setAttribute("aria-haspopup", "menu");
+    btn.setAttribute("aria-expanded", String(this.newMenuOpen));
+    btn.appendChild(createNavIcon("plus", "hub-btn-icon"));
+    btn.appendChild(el("span", undefined, "New"));
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.newMenuOpen = !this.newMenuOpen;
+      this.openContextMenuKey = null;
+      this.updateNewMenuDom();
+      this.updateFilesPaneDom();
+    });
+    wrap.appendChild(btn);
 
-  private updateFilterButtonStatesDom(): void {
-    for (const [key, btn] of this.filterButtons) {
-      btn.className =
-        this.permissionFilter === key
-          ? "wb-filter-btn wb-filter-btn-active"
-          : "wb-filter-btn";
-    }
-  }
-
-  private updateTreeDom(): void {
-    if (!this.treeHostEl || !this.tree) {
+    if (!this.newMenuOpen) {
       return;
     }
-    const sess = this.host.getSession();
-    if (!sess || sess.status !== "authenticated") {
-      return;
+
+    const menu = el("div", "hub-dropdown-menu");
+    menu.setAttribute("role", "menu");
+
+    const items: Array<{
+      id: "folder" | "docx" | "xlsx" | "pptx" | "wiki";
+      label: string;
+      icon: "folder" | "docx" | "xlsx" | "pptx" | "md";
+    }> = [
+      { id: "folder", label: "Folder", icon: "folder" },
+      { id: "docx", label: "Document (.docx)", icon: "docx" },
+      { id: "xlsx", label: "Spreadsheet (.xlsx)", icon: "xlsx" },
+      { id: "pptx", label: "Presentation (.pptx)", icon: "pptx" },
+      { id: "wiki", label: "Wiki Page (.md)", icon: "md" },
+    ];
+
+    for (const item of items) {
+      const menuBtn = el("button", "hub-menu-item");
+      menuBtn.type = "button";
+      menuBtn.setAttribute("role", "menuitem");
+      menuBtn.setAttribute("data-new-item", item.id);
+      menuBtn.appendChild(createFileTypeIcon(item.icon, "veil-file-icon-sm"));
+      menuBtn.appendChild(el("span", undefined, item.label));
+      menuBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.newMenuOpen = false;
+        this.updateNewMenuDom();
+        this.handleNewItemChoice(item.id);
+      });
+      menu.appendChild(menuBtn);
     }
-    this.populateTreeContainer(this.treeHostEl, this.tree, sess);
+
+    wrap.appendChild(menu);
   }
 
-  private renderSwitcherForm(sess: SessionStateDto): HTMLElement {
-    const form = el("form", "wb-switcher-bar");
+  private handleNewItemChoice(
+    choice: "folder" | "docx" | "xlsx" | "pptx" | "wiki",
+  ): void {
+    if (choice === "wiki") {
+      if (!this.tree) {
+        this.host.setBanner(
+          null,
+          "Open a workspace first to create a new Wiki page.",
+        );
+        this.host.requestRender();
+        return;
+      }
+      if (this.tree.access_mode !== "editable") {
+        this.host.setBanner(
+          null,
+          "This workspace is view only. New Wiki pages require edit access.",
+        );
+        this.host.requestRender();
+        return;
+      }
+      this.wikiCreateFormOpen = true;
+      this.host.requestRender();
+      return;
+    }
+
+    if (choice === "folder") {
+      this.host.setBanner(
+        "Folders are created automatically when you add a Wiki page or file inside a path (for example, Q4/Notes.md). Standalone empty folders are not yet supported.",
+        null,
+      );
+      this.host.requestRender();
+      return;
+    }
+
+    const kindLabel =
+      choice === "docx"
+        ? "Word document (.docx)"
+        : choice === "xlsx"
+          ? "Spreadsheet (.xlsx)"
+          : "Presentation (.pptx)";
+    this.host.setBanner(
+      `Creating blank ${kindLabel} files directly in Veil is coming soon. Sync an existing file into your workspace to edit it here.`,
+      null,
+    );
+    this.host.requestRender();
+  }
+
+  private renderWikiCreateForm(tree: WorkspaceTreeDto): HTMLElement {
+    const form = el("form", "hub-inline-composer");
+    form.setAttribute("aria-label", "Create Wiki Page");
+
+    const header = el("div", "hub-inline-composer-head");
+    const titleWrap = el("div", "hub-inline-composer-title");
+    titleWrap.appendChild(createFileTypeIcon("md", "veil-file-icon-sm"));
+    titleWrap.appendChild(
+      el(
+        "strong",
+        undefined,
+        `New Wiki Page in ${this.currentFolderPath === "/" ? tree.display_name : this.currentFolderPath}`,
+      ),
+    );
+    header.appendChild(titleWrap);
+    form.appendChild(header);
+
+    const row = el("div", "form-inline");
+
+    const titleField = el("label", "field");
+    titleField.appendChild(el("span", "field-label", "Page title"));
+    const titleInput = el("input", "field-input");
+    titleInput.type = "text";
+    titleInput.name = "wiki_page_title";
+    titleInput.placeholder = "e.g. Q4 Board Notes";
+    titleInput.autocomplete = "off";
+    titleField.appendChild(titleInput);
+    row.appendChild(titleField);
+
+    const passField = el("label", "field");
+    passField.appendChild(el("span", "field-label", "Passphrase"));
+    const passInput = el("input", "field-input");
+    passInput.type = "password";
+    passInput.name = "wiki_page_passphrase";
+    passInput.placeholder = "Enter encryption passphrase";
+    passInput.autocomplete = "off";
+    this.activeWikiPassphraseInput = passInput;
+    passField.appendChild(passInput);
+    row.appendChild(passField);
+
+    const createBtn = el("button", "btn btn-primary", "Create Page");
+    createBtn.type = "submit";
+    createBtn.disabled = this.host.isBusy();
+    row.appendChild(createBtn);
+
+    const cancelBtn = el("button", "btn btn-secondary", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => {
+      passInput.value = "";
+      this.activeWikiPassphraseInput = null;
+      this.wikiCreateFormOpen = false;
+      this.host.requestRender();
+    });
+    row.appendChild(cancelBtn);
+
+    form.appendChild(row);
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const rawTitle = titleInput.value.trim();
+      const passphrase =
+        passInput.value || this.activePassphraseInput?.value || "";
+      passInput.value = "";
+      if (this.activePassphraseInput) {
+        this.activePassphraseInput.value = "";
+      }
+      if (!rawTitle) {
+        this.host.setBanner(null, "Enter a title for the new Wiki page.");
+        this.host.requestRender();
+        return;
+      }
+      if (!passphrase) {
+        this.host.setBanner(
+          null,
+          "Enter your encryption passphrase to create the Wiki page.",
+        );
+        this.host.requestRender();
+        return;
+      }
+      const virtualPath = buildWikiPageVirtualPath(
+        this.currentFolderPath,
+        rawTitle,
+      );
+      const heading = rawTitle.replace(/\.(md|markdown)$/i, "");
+      const initialContent = `# ${heading}\n\n`;
+      void this.handleCreateWikiPage(
+        tree.workspace_id,
+        virtualPath,
+        initialContent,
+        passphrase,
+      );
+    });
+
+    return form;
+  }
+
+  private async handleCreateWikiPage(
+    workspaceId: string,
+    virtualPath: string,
+    initialContent: string,
+    passphrase: string,
+  ): Promise<void> {
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+    let created: Awaited<ReturnType<typeof wikiCreatePage>> | null = null;
+    await this.host.runAction(async () => {
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      const sess = this.host.getSession();
+      if (!sess || sess.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
+      created = await wikiCreatePage({
+        workspace_id: workspaceId,
+        virtual_path: virtualPath,
+        initial_content: initialContent,
+        passphrase,
+        device_id: this.getActiveDeviceId(),
+        expected_session_id: sess.session_id,
+      });
+    });
+    if (!created) {
+      return;
+    }
+    const createdPage = created as Awaited<ReturnType<typeof wikiCreatePage>>;
+    this.wikiCreateFormOpen = false;
+    if (this.activeWikiPassphraseInput) {
+      this.activeWikiPassphraseInput.value = "";
+      this.activeWikiPassphraseInput = null;
+    }
+    const filename =
+      createdPage.virtual_path.split("/").filter(Boolean).pop() ?? "Page.md";
+    this.host.setBanner(`Created Wiki page "${filename}".`, null);
+    const reloaded = await this.handleBrowseWorkspace(
+      workspaceId,
+      this.getActiveDeviceId(),
+      passphrase,
+    );
+    if (!reloaded) {
+      return;
+    }
+    await this.host.onOpenDocument(
+      workspaceId,
+      createdPage.resource_id,
+      this.getActiveDeviceId(),
+      passphrase,
+      {
+        effectivePermission: "edit",
+        filename,
+      },
+    );
+  }
+
+  private renderUnlockWorkspaceCard(sess: SessionStateDto): HTMLElement {
+    const card = el("div", "hub-unlock-card");
+    card.appendChild(createNavIcon("lock", "hub-unlock-icon"));
+    card.appendChild(el("h2", "hub-unlock-title", "Open an encrypted workspace"));
+    card.appendChild(
+      el(
+        "p",
+        "hub-unlock-subtitle",
+        "Select a workspace and enter your encryption passphrase to view your files.",
+      ),
+    );
+
+    const form = el("form", "form-stack hub-unlock-form");
+
+    if (this.discovered.length > 0) {
+      const selectField = el("label", "field");
+      selectField.appendChild(el("span", "field-label", "Workspace"));
+      const select = el("select", "field-input");
+      select.name = "discovered_workspace";
+      for (const ws of this.discovered) {
+        const opt = el(
+          "option",
+          undefined,
+          formatWorkspaceShortLabel(ws.workspace_id),
+        );
+        opt.value = ws.workspace_id;
+        if (ws.workspace_id === this.workspaceIdInput) {
+          opt.selected = true;
+        }
+        select.appendChild(opt);
+      }
+      select.addEventListener("change", () => {
+        this.workspaceIdInput = select.value;
+        wsInput.value = select.value;
+      });
+      selectField.appendChild(select);
+      form.appendChild(selectField);
+    }
 
     const wsWrap = el("label", "field");
-    wsWrap.appendChild(el("span", "field-label", "Workspace ID"));
+    wsWrap.appendChild(
+      el(
+        "span",
+        "field-label",
+        this.discovered.length > 0 ? "Or enter workspace ID" : "Workspace",
+      ),
+    );
     const wsInput = el("input", "field-input mono");
     wsInput.type = "text";
     wsInput.name = "workspace_id";
@@ -587,22 +1158,8 @@ export class WorkspaceBrowserController {
     wsWrap.appendChild(wsInput);
     form.appendChild(wsWrap);
 
-    const devWrap = el("label", "field");
-    devWrap.appendChild(el("span", "field-label", "Device ID (optional)"));
-    const devInput = el("input", "field-input mono");
-    devInput.type = "text";
-    devInput.name = "device_id";
-    devInput.placeholder = sess.active_device_id ?? "Select device";
-    devInput.autocomplete = "off";
-    devInput.value = this.deviceIdInput;
-    devInput.addEventListener("input", () => {
-      this.deviceIdInput = devInput.value;
-    });
-    devWrap.appendChild(devInput);
-    form.appendChild(devWrap);
-
     const passWrap = el("label", "field");
-    passWrap.appendChild(el("span", "field-label", "Passphrase"));
+    passWrap.appendChild(el("span", "field-label", "Encryption passphrase"));
     const passInput = el("input", "field-input");
     passInput.type = "password";
     passInput.name = "passphrase";
@@ -612,10 +1169,31 @@ export class WorkspaceBrowserController {
     passWrap.appendChild(passInput);
     form.appendChild(passWrap);
 
-    const loadBtn = el("button", "btn btn-primary", "Open Workspace");
-    loadBtn.type = "submit";
-    loadBtn.disabled = this.host.isBusy();
-    form.appendChild(loadBtn);
+    // Optional device override kept tucked away so raw device IDs never clutter main workspace
+    const advanced = el("details", "hub-advanced-disclosure");
+    advanced.appendChild(el("summary", undefined, "Advanced options"));
+    const devWrap = el("label", "field");
+    devWrap.appendChild(el("span", "field-label", "Device override (optional)"));
+    const devInput = el("input", "field-input mono");
+    devInput.type = "text";
+    devInput.name = "device_id";
+    devInput.placeholder = sess.active_device_id
+      ? "Using enrolled device"
+      : "Default device";
+    devInput.autocomplete = "off";
+    devInput.value = this.deviceIdInput;
+    devInput.addEventListener("input", () => {
+      this.deviceIdInput = devInput.value;
+    });
+    devWrap.appendChild(devInput);
+    advanced.appendChild(devWrap);
+    form.appendChild(advanced);
+
+    const btnRow = el("div", "hub-unlock-actions");
+    const openBtn = el("button", "btn btn-primary", "Open Workspace");
+    openBtn.type = "submit";
+    openBtn.disabled = this.host.isBusy();
+    btnRow.appendChild(openBtn);
 
     const refreshBtn = el("button", "btn btn-secondary", "Refresh");
     refreshBtn.type = "button";
@@ -629,24 +1207,14 @@ export class WorkspaceBrowserController {
         );
       });
     });
-    form.appendChild(refreshBtn);
-
-    if (this.tree || this.syncSnapshot.watching) {
-      const switchBtn = el("button", "btn btn-danger", "Close Workspace");
-      switchBtn.type = "button";
-      switchBtn.disabled = this.host.isBusy();
-      switchBtn.addEventListener("click", () => {
-        void this.handleSwitchAndPurge(undefined);
-      });
-      form.appendChild(switchBtn);
-    }
+    btnRow.appendChild(refreshBtn);
+    form.appendChild(btnRow);
 
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const workspaceId = wsInput.value.trim();
       const deviceId = devInput.value.trim();
       const passphrase = passInput.value;
-      // Immediately clear secret DOM input before IPC dispatch.
       passInput.value = "";
       this.workspaceIdInput = workspaceId;
       this.deviceIdInput = deviceId;
@@ -657,417 +1225,840 @@ export class WorkspaceBrowserController {
       );
     });
 
-    return form;
+    card.appendChild(form);
+    return card;
   }
 
-  private renderConflictBanner(
-    conflicts: Array<[string, ConflictDetailDto]>,
-  ): HTMLElement {
+  private renderPassphraseStrip(tree: WorkspaceTreeDto): HTMLElement {
+    const strip = el("form", "hub-passphrase-strip");
+
+    const label = el("label", "hub-passphrase-label");
+    label.appendChild(createNavIcon("lock", "hub-strip-icon"));
+    const passInput = el("input", "field-input hub-passphrase-input");
+    passInput.type = "password";
+    passInput.name = "passphrase";
+    passInput.placeholder = "Passphrase to open files or reload workspace";
+    passInput.setAttribute("aria-label", "Encryption passphrase");
+    passInput.autocomplete = "off";
+    this.activePassphraseInput = passInput;
+    label.appendChild(passInput);
+    strip.appendChild(label);
+
+    const reloadBtn = el("button", "btn btn-secondary btn-sm", "Reload");
+    reloadBtn.type = "submit";
+    reloadBtn.disabled = this.host.isBusy();
+    strip.appendChild(reloadBtn);
+
+    const closeWsBtn = el("button", "btn btn-ghost btn-sm", "Close Workspace");
+    closeWsBtn.type = "button";
+    closeWsBtn.disabled = this.host.isBusy();
+    closeWsBtn.addEventListener("click", () => {
+      void this.handleSwitchAndPurge(undefined);
+    });
+    strip.appendChild(closeWsBtn);
+
+    strip.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const passphrase = passInput.value;
+      passInput.value = "";
+      if (!passphrase) {
+        this.host.setBanner(
+          null,
+          "Enter your encryption passphrase to reload the workspace.",
+        );
+        this.host.requestRender();
+        return;
+      }
+      void this.handleBrowseWorkspace(
+        tree.workspace_id,
+        this.getActiveDeviceId(),
+        passphrase,
+      );
+    });
+
+    return strip;
+  }
+
+  private populateConflictHost(host: HTMLElement): void {
+    host.replaceChildren();
+    const conflictEntries = Object.entries(
+      this.syncSnapshot.active_conflicts ?? {},
+    );
+    if (conflictEntries.length === 0) {
+      return;
+    }
     const banner = el("div", "wb-conflict-banner");
-    banner.appendChild(
+    const header = el("div", "wb-conflict-header");
+    header.appendChild(
       el(
         "p",
         "wb-conflict-title",
-        `Sync Conflict Detected (${conflicts.length} file${conflicts.length === 1 ? "" : "s"})`,
+        `Sync conflict in ${conflictEntries.length} file${conflictEntries.length === 1 ? "" : "s"}`,
       ),
     );
+    const viewBtn = el(
+      "button",
+      "btn btn-secondary btn-sm",
+      this.conflictsOnly ? "Show all files" : "View conflicts",
+    );
+    viewBtn.type = "button";
+    viewBtn.addEventListener("click", () => {
+      this.setConflictsOnly(!this.conflictsOnly);
+      this.updateConflictBannerDom();
+    });
+    header.appendChild(viewBtn);
+    banner.appendChild(header);
+
     const list = el("ul", "wb-conflict-list");
-    for (const [blobId, detail] of conflicts) {
-      const parts = [`ID: ${blobId}`];
+    for (const [blobId, detail] of conflictEntries) {
+      const displayName = resolveConflictDisplayName(blobId, this.tree);
+      const parts = [displayName];
       if (detail.local_version) {
-        parts.push(`local: ${detail.local_version}`);
+        parts.push(`local ${detail.local_version}`);
       }
       if (detail.remote_version) {
-        parts.push(`remote: ${detail.remote_version}`);
+        parts.push(`remote ${detail.remote_version}`);
       }
-      if (detail.conflicting_blob_id) {
-        parts.push(`conflict: ${detail.conflicting_blob_id}`);
-      }
-      list.appendChild(el("li", "mono", parts.join(" · ")));
+      list.appendChild(el("li", undefined, parts.join(" · ")));
     }
     banner.appendChild(list);
-    return banner;
+    host.appendChild(banner);
   }
 
-  private renderWorkspaceSummaryBar(tree: WorkspaceTreeDto): HTMLElement {
-    const bar = el("div", "wb-summary-bar");
-    const identity = el("div", "wb-summary-identity");
-    identity.appendChild(el("span", "wb-ws-title", tree.display_name));
-    identity.appendChild(
-      el(
-        "span",
-        tree.access_mode === "editable"
-          ? "wb-perm-badge wb-perm-edit"
-          : "wb-perm-badge wb-perm-view-only",
-        tree.access_mode === "editable" ? "Editable" : "View-Only",
-      ),
-    );
-    bar.appendChild(identity);
-
-    const statsText =
-      `${tree.total_folders} folder${tree.total_folders === 1 ? "" : "s"} · ` +
-      `${tree.total_files} file${tree.total_files === 1 ? "" : "s"} ` +
-      `(${tree.editable_file_count} editable, ${tree.view_only_file_count} view-only)`;
-    bar.appendChild(el("span", "wb-ws-stats", statsText));
-    return bar;
+  private getCurrentHubItems(
+    tree: WorkspaceTreeDto,
+    sess: SessionStateDto,
+  ): HubListItem[] {
+    return filterWorkspaceHubItems(tree, {
+      navSection: this.navSection,
+      currentFolderPath: this.currentFolderPath,
+      searchQuery: this.searchQuery,
+      conflictsOnly: this.conflictsOnly,
+      openDocs: sess.open_document_sessions,
+      recentEntries: this.recentEntries,
+      syncSnapshot: this.syncSnapshot,
+    });
   }
 
-  private renderFilterToolbar(): HTMLElement {
-    const bar = el("div", "wb-filter-toolbar");
-
-    const search = el("input", "field-input wb-search-input");
-    search.type = "search";
-    search.name = "workspace_filter";
-    search.placeholder = "Search files and folders…";
-    search.autocomplete = "off";
-    search.value = this.searchQuery;
-    this.activeSearchInput = search;
-    search.addEventListener("input", () => {
-      this.searchQuery = search.value;
-      this.updateTreeDom();
-    });
-    bar.appendChild(search);
-
-    const filters = el("div", "wb-filter-group");
-    this.filterButtons.clear();
-    const filterButtons: Array<[PermissionFilter, string]> = [
-      ["all", "All"],
-      ["edit", "Edit"],
-      ["view_only", "View-Only"],
-      ["conflicts", "Conflicts"],
-    ];
-    for (const [key, label] of filterButtons) {
-      const btn = el(
-        "button",
-        this.permissionFilter === key
-          ? "wb-filter-btn wb-filter-btn-active"
-          : "wb-filter-btn",
-        label,
-      );
-      btn.type = "button";
-      btn.addEventListener("click", () => {
-        this.permissionFilter = key;
-        this.updateFilterButtonStatesDom();
-        this.updateTreeDom();
-      });
-      this.filterButtons.set(key, btn);
-      filters.appendChild(btn);
-    }
-
-    const expandAllBtn = el("button", "wb-filter-btn", "Expand All");
-    expandAllBtn.type = "button";
-    expandAllBtn.addEventListener("click", () => {
-      if (this.tree) {
-        collectFolderPaths(this.tree.nodes, this.expandedFolders);
-        this.updateTreeDom();
-      }
-    });
-    filters.appendChild(expandAllBtn);
-
-    const collapseAllBtn = el("button", "wb-filter-btn", "Collapse All");
-    collapseAllBtn.type = "button";
-    collapseAllBtn.addEventListener("click", () => {
-      this.expandedFolders.clear();
-      this.updateTreeDom();
-    });
-    filters.appendChild(collapseAllBtn);
-
-    bar.appendChild(filters);
-    return bar;
-  }
-
-  private populateTreeContainer(
-    container: HTMLElement,
+  private populateFilesPane(
+    pane: HTMLElement,
     tree: WorkspaceTreeDto,
     sess: SessionStateDto,
   ): void {
-    container.replaceChildren();
-    const openByResource = new Map<string, OpenDocumentSessionDto>();
-    for (const doc of sess.open_document_sessions) {
-      if (doc.workspace_id === tree.workspace_id) {
-        openByResource.set(doc.resource_id, doc);
-      }
-    }
+    pane.replaceChildren();
+    const items = this.getCurrentHubItems(tree, sess);
 
-    const query = this.searchQuery.trim().toLowerCase();
-    const isFiltering = query.length > 0 || this.permissionFilter !== "all";
-    const filtered = this.filterTreeNodes(tree.nodes, query);
-
-    if (filtered.nodes.length === 0) {
-      container.appendChild(
-        el(
-          "p",
-          "empty-state",
-          tree.total_files === 0
-            ? "This workspace doesn't have any documents yet."
-            : "No files match your search or filter.",
-        ),
-      );
+    if (items.length === 0) {
+      pane.appendChild(this.renderEmptyState(tree));
       return;
     }
 
-    const list = el("ul", "wb-tree-list");
-    for (const node of filtered.nodes) {
-      list.appendChild(
-        this.renderTreeNode(node, tree.workspace_id, openByResource, isFiltering),
-      );
+    if (this.viewMode === "grid") {
+      pane.appendChild(this.renderGridView(items, tree));
+    } else {
+      pane.appendChild(this.renderListView(items, tree));
     }
-    container.appendChild(list);
   }
 
-  private filterTreeNodes(
-    nodes: WorkspaceTreeNodeDto[],
-    query: string,
-  ): {
-    nodes: WorkspaceTreeNodeDto[];
-    fileCount: number;
-    conflictCount: number;
-  } {
-    const result: WorkspaceTreeNodeDto[] = [];
-    let fileCount = 0;
-    let conflictCount = 0;
+  private renderEmptyState(tree: WorkspaceTreeDto): HTMLElement {
+    const empty = el("div", "hub-empty-state");
+    const hasSearch = this.searchQuery.trim().length > 0;
+    let title = "No files yet";
+    let body = "Documents synced into this workspace will appear here.";
 
-    for (const node of nodes) {
-      if (node.kind === "folder") {
-        const sub = this.filterTreeNodes(node.children, query);
-        if (sub.nodes.length > 0) {
-          fileCount += sub.fileCount;
-          conflictCount += sub.conflictCount;
-          result.push({
-            ...node,
-            file_count: sub.fileCount,
-            conflict_count: sub.conflictCount,
-            children: sub.nodes,
-          });
-        }
-      } else if (this.matchesFileFilter(node, query)) {
-        fileCount += 1;
-        if (this.isFileInConflict(node)) {
-          conflictCount += 1;
-        }
-        result.push(node);
-      }
+    if (hasSearch) {
+      title = "No matching files";
+      body = `No files or Wiki pages match "${this.searchQuery.trim()}".`;
+    } else if (this.conflictsOnly) {
+      title = "No sync conflicts";
+      body = "All files in this workspace are up to date.";
+    } else if (this.navSection === "recent") {
+      title = "No recent files";
+      body = "Files you open in this session will appear here.";
+    } else if (this.navSection === "wiki") {
+      title = "No Wiki pages yet";
+      body = "Create an encrypted Markdown Wiki page to get started.";
+    } else if (this.navSection === "shared") {
+      title = "Nothing shared with you here";
+      body = "Read-only shared files in this workspace will appear here.";
     }
-    return { nodes: result, fileCount, conflictCount };
-  }
 
-  private isFileInConflict(file: WorkspaceFileNodeDto): boolean {
-    const liveStatus = this.effectiveBlobSyncStatus(file);
-    const activeConflicts = this.syncSnapshot.active_conflicts ?? {};
-    const conflictBlobs = file.conflict_blobs ?? [];
-    if (liveStatus === "conflict") {
-      return true;
-    }
-    if (liveStatus === "synced") {
-      return Boolean(activeConflicts[file.opaque_blob_id]);
-    }
-    return (
-      conflictBlobs.length > 0 ||
-      Boolean(activeConflicts[file.opaque_blob_id])
-    );
-  }
-
-  private matchesFileFilter(file: WorkspaceFileNodeDto, query: string): boolean {
-    const liveStatus = this.effectiveBlobSyncStatus(file);
-    const hasConflict = this.isFileInConflict(file);
+    empty.appendChild(el("p", "hub-empty-title", title));
+    empty.appendChild(el("p", "hub-empty-body", body));
 
     if (
-      this.permissionFilter === "edit" &&
-      file.effective_permission !== "edit"
+      !hasSearch &&
+      this.navSection === "wiki" &&
+      tree.access_mode === "editable"
     ) {
-      return false;
-    }
-    if (
-      this.permissionFilter === "view_only" &&
-      file.effective_permission !== "view_only"
-    ) {
-      return false;
-    }
-    if (this.permissionFilter === "conflicts" && !hasConflict) {
-      return false;
-    }
-
-    if (query.length === 0) {
-      return true;
-    }
-    const haystack = [
-      file.name,
-      file.virtual_path,
-      file.mime_hint,
-      file.effective_permission,
-      liveStatus,
-      file.resource_id ?? "",
-    ]
-      .join(" ")
-      .toLowerCase();
-    return haystack.includes(query);
-  }
-
-  private effectiveBlobSyncStatus(file: WorkspaceFileNodeDto): string {
-    const live = (this.syncSnapshot.blob_states ?? {})[file.opaque_blob_id];
-    if (live) {
-      return live;
-    }
-    if (this.syncSnapshot.state === "offline") {
-      return "offline";
-    }
-    return file.sync_status;
-  }
-
-  private renderTreeNode(
-    node: WorkspaceTreeNodeDto,
-    workspaceId: string,
-    openByResource: Map<string, OpenDocumentSessionDto>,
-    forceExpand: boolean,
-  ): HTMLLIElement {
-    const li = el("li");
-
-    if (node.kind === "folder") {
-      const expanded = forceExpand || this.expandedFolders.has(node.path);
-      const row = el("div", "wb-tree-folder-row");
-      const toggle = el("button", "wb-folder-toggle");
-      toggle.type = "button";
-      toggle.setAttribute("aria-expanded", String(expanded));
-      toggle.appendChild(
-        el("span", "wb-folder-caret", expanded ? "v" : ">"),
-      );
-      toggle.appendChild(el("span", undefined, node.name));
-      toggle.addEventListener("click", () => {
-        if (this.expandedFolders.has(node.path)) {
-          this.expandedFolders.delete(node.path);
-        } else {
-          this.expandedFolders.add(node.path);
-        }
-        this.updateTreeDom();
+      const btn = el("button", "btn btn-primary btn-sm", "New Wiki Page");
+      btn.type = "button";
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.wikiCreateFormOpen = true;
+        this.host.requestRender();
       });
-      row.appendChild(toggle);
-      row.appendChild(
-        el(
-          "span",
-          "wb-folder-count",
-          `${node.file_count} file${node.file_count === 1 ? "" : "s"}`,
-        ),
-      );
-      if (node.conflict_count > 0) {
-        row.appendChild(
-          el(
-            "span",
-            "wb-mini-badge wb-mini-conflict",
-            `${node.conflict_count} conflict`,
-          ),
+      empty.appendChild(btn);
+    }
+
+    return empty;
+  }
+
+  private renderListView(
+    items: HubListItem[],
+    tree: WorkspaceTreeDto,
+  ): HTMLElement {
+    const table = el("table", "hub-file-table");
+    const thead = el("thead");
+    const headRow = el("tr");
+    headRow.appendChild(el("th", "hub-col-name", "Name"));
+    headRow.appendChild(el("th", "hub-col-modified", "Modified"));
+    headRow.appendChild(el("th", "hub-col-size", "Size"));
+    headRow.appendChild(el("th", "hub-col-access", "Access"));
+    headRow.appendChild(el("th", "hub-col-actions", ""));
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = el("tbody");
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item) {
+        continue;
+      }
+      const isSelected = this.selectedItemKey === item.key;
+      const isMenuOpen = this.openContextMenuKey === item.key;
+      const isNearBottom = items.length >= 4 && i >= items.length - 2;
+      const rowClasses = ["hub-file-row"];
+      if (isSelected) {
+        rowClasses.push("is-selected");
+      }
+      if (isMenuOpen) {
+        rowClasses.push("hub-row-menu-open");
+      }
+
+      const tr = el("tr", rowClasses.join(" "));
+      tr.setAttribute("data-item-key", item.key);
+      tr.setAttribute("data-item-kind", item.kind);
+
+      tr.addEventListener("click", () => {
+        this.selectedItemKey = item.key;
+        const hadContextMenu = this.openContextMenuKey !== null;
+        if (hadContextMenu) {
+          this.openContextMenuKey = null;
+          this.updateFilesPaneDom();
+        } else {
+          this.syncSelectedItemClasses();
+        }
+        this.updateDetailsDrawerDom();
+      });
+
+      tr.addEventListener("dblclick", () => {
+        this.triggerPrimaryItemAction(item, tree);
+      });
+
+      tr.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        this.selectedItemKey = item.key;
+        this.openContextMenuKey = item.key;
+        this.newMenuOpen = false;
+        this.updateNewMenuDom();
+        this.updateFilesPaneDom();
+        this.updateDetailsDrawerDom();
+      });
+
+      // Name cell
+      const nameTd = el("td", "hub-cell-name");
+      const nameWrap = el("div", "hub-name-wrap");
+      nameWrap.appendChild(createFileTypeIcon(item.iconKind, "veil-file-icon-md"));
+      const nameTextWrap = el("div", "hub-name-text");
+      const nameBtn = el("button", "hub-item-name-btn", item.name);
+      nameBtn.type = "button";
+      nameBtn.title = item.virtualPath;
+      nameBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.selectedItemKey = item.key;
+        if (item.kind === "folder") {
+          this.navigateToFolder(item.virtualPath);
+        } else {
+          const hadContextMenu = this.openContextMenuKey !== null;
+          if (hadContextMenu) {
+            this.openContextMenuKey = null;
+            this.updateFilesPaneDom();
+          } else {
+            this.syncSelectedItemClasses();
+          }
+          this.updateDetailsDrawerDom();
+        }
+      });
+      nameTextWrap.appendChild(nameBtn);
+      if (this.searchQuery.trim().length > 0 || this.navSection !== "my_files") {
+        nameTextWrap.appendChild(
+          el("span", "hub-item-subpath", item.folderPath),
         );
       }
-      li.appendChild(row);
-
-      if (expanded) {
-        const childList = el("ul", "wb-tree-children");
-        for (const child of node.children) {
-          childList.appendChild(
-            this.renderTreeNode(child, workspaceId, openByResource, forceExpand),
-          );
-        }
-        li.appendChild(childList);
+      nameWrap.appendChild(nameTextWrap);
+      if (item.isOpen) {
+        nameWrap.appendChild(el("span", "hub-open-pill", "Open"));
       }
-      return li;
-    }
+      if (item.hasConflict) {
+        nameWrap.appendChild(el("span", "hub-conflict-pill", "Conflict"));
+      }
+      nameTd.appendChild(nameWrap);
+      tr.appendChild(nameTd);
 
-    const row = el("div", "wb-tree-file-row");
-    const main = el("div", "wb-file-main");
+      // Modified cell
+      tr.appendChild(el("td", "hub-cell-modified", item.modifiedText));
 
-    const titleRow = el("div", "wb-file-title-row");
-    titleRow.appendChild(el("span", "wb-file-name", node.name));
+      // Size cell
+      tr.appendChild(el("td", "hub-cell-size", item.sizeText));
 
-    const perm = formatPermissionBadge(
-      node.effective_permission,
-      node.permission_reason,
-    );
-    titleRow.appendChild(el("span", perm.className, perm.label));
-
-    const liveSync = this.effectiveBlobSyncStatus(node);
-    const syncClass = `wb-mini-badge wb-mini-${liveSync}`;
-    titleRow.appendChild(el("span", syncClass, liveSync));
-
-    const openDoc = node.resource_id
-      ? openByResource.get(node.resource_id)
-      : undefined;
-    if (openDoc) {
-      titleRow.appendChild(el("span", "wb-mini-badge wb-mini-open", "Open"));
-    }
-
-    main.appendChild(titleRow);
-
-    const metaParts = [
-      node.virtual_path,
-      formatBytes(node.size_bytes),
-    ];
-    const conflictBlobs = node.conflict_blobs ?? [];
-    if (conflictBlobs.length > 0) {
-      metaParts.push(
-        `${conflictBlobs.length} conflict${conflictBlobs.length === 1 ? "" : "s"}`,
+      // Access cell
+      const accessTd = el("td", "hub-cell-access");
+      const accessPill = el(
+        "span",
+        item.effectivePermission === "edit"
+          ? "hub-access-pill hub-access-editable"
+          : "hub-access-pill hub-access-view-only",
+        item.accessLabel,
       );
-    }
-    main.appendChild(el("span", "wb-file-meta mono", metaParts.join(" · ")));
-    row.appendChild(main);
+      accessPill.title = item.accessTooltip;
+      accessTd.appendChild(accessPill);
+      tr.appendChild(accessTd);
 
-    const actions = el("div", "wb-file-actions");
-    if (openDoc) {
-      const closeBtn = el("button", "btn btn-danger btn-sm", "Close");
-      closeBtn.type = "button";
-      closeBtn.disabled = this.host.isBusy();
-      closeBtn.addEventListener("click", () => {
-        void this.host.onCloseDocument(openDoc.document_session_id);
-      });
-      actions.appendChild(closeBtn);
-    } else if (node.resource_id) {
-      const openBtn = el(
+      // Hover quick actions + CSP-safe row-anchored context menu
+      const actionsTd = el("td", "hub-cell-actions");
+      const actionsWrap = el("div", "hub-row-actions");
+
+      const primaryBtn = el(
         "button",
-        "btn btn-secondary btn-sm",
-        node.effective_permission === "edit" ? "Open" : "View",
+        item.isOpen ? "btn btn-danger btn-sm" : "btn btn-secondary btn-sm",
+        item.kind === "folder" ? "Open" : item.isOpen ? "Close" : "Open",
       );
-      openBtn.type = "button";
-      openBtn.disabled = this.host.isBusy();
-      const resourceId = node.resource_id;
-      openBtn.addEventListener("click", () => {
-        const pass = this.activePassphraseInput?.value ?? "";
-        if (this.activePassphraseInput) {
-          this.activePassphraseInput.value = "";
+      primaryBtn.type = "button";
+      primaryBtn.disabled = this.host.isBusy();
+      primaryBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.triggerPrimaryItemAction(item, tree);
+      });
+      actionsWrap.appendChild(primaryBtn);
+
+      const moreBtn = el("button", "hub-icon-btn hub-more-btn");
+      moreBtn.type = "button";
+      moreBtn.setAttribute("aria-label", `More actions for ${item.name}`);
+      moreBtn.setAttribute("aria-haspopup", "menu");
+      moreBtn.setAttribute("aria-expanded", String(isMenuOpen));
+      moreBtn.appendChild(createNavIcon("more", "hub-btn-icon"));
+      moreBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.selectedItemKey = item.key;
+        this.openContextMenuKey = isMenuOpen ? null : item.key;
+        this.newMenuOpen = false;
+        this.updateNewMenuDom();
+        this.updateFilesPaneDom();
+        this.updateDetailsDrawerDom();
+      });
+      actionsWrap.appendChild(moreBtn);
+
+      if (isMenuOpen) {
+        actionsWrap.appendChild(
+          this.renderRowContextMenu(item, tree, isNearBottom),
+        );
+      }
+
+      actionsTd.appendChild(actionsWrap);
+      tr.appendChild(actionsTd);
+
+      tbody.appendChild(tr);
+    }
+
+    table.appendChild(tbody);
+    return table;
+  }
+
+  private renderGridView(
+    items: HubListItem[],
+    tree: WorkspaceTreeDto,
+  ): HTMLElement {
+    const grid = el("div", "hub-file-grid");
+    for (const item of items) {
+      const isSelected = this.selectedItemKey === item.key;
+      const isMenuOpen = this.openContextMenuKey === item.key;
+      const cardClasses = ["hub-grid-card"];
+      if (isSelected) {
+        cardClasses.push("is-selected");
+      }
+      if (isMenuOpen) {
+        cardClasses.push("hub-row-menu-open");
+      }
+
+      const card = el("div", cardClasses.join(" "));
+      card.setAttribute("data-item-key", item.key);
+      card.setAttribute("data-item-kind", item.kind);
+
+      card.addEventListener("click", () => {
+        this.selectedItemKey = item.key;
+        const hadContextMenu = this.openContextMenuKey !== null;
+        if (hadContextMenu) {
+          this.openContextMenuKey = null;
+          this.updateFilesPaneDom();
+        } else {
+          this.syncSelectedItemClasses();
         }
-        if (!pass) {
-          this.host.setBanner(
-            null,
-            "Enter your encryption passphrase in the workspace bar before opening a document.",
-          );
-          this.host.requestRender();
+        this.updateDetailsDrawerDom();
+      });
+
+      card.addEventListener("dblclick", () => {
+        this.triggerPrimaryItemAction(item, tree);
+      });
+
+      card.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        this.selectedItemKey = item.key;
+        this.openContextMenuKey = item.key;
+        this.newMenuOpen = false;
+        this.updateNewMenuDom();
+        this.updateFilesPaneDom();
+        this.updateDetailsDrawerDom();
+      });
+
+      const topRow = el("div", "hub-grid-card-top");
+      topRow.appendChild(createFileTypeIcon(item.iconKind, "veil-file-icon-lg"));
+
+      const menuAnchor = el("div", "hub-row-actions hub-grid-actions");
+      const moreBtn = el("button", "hub-icon-btn hub-more-btn");
+      moreBtn.type = "button";
+      moreBtn.setAttribute("aria-label", `More actions for ${item.name}`);
+      moreBtn.setAttribute("aria-haspopup", "menu");
+      moreBtn.setAttribute("aria-expanded", String(isMenuOpen));
+      moreBtn.appendChild(createNavIcon("more", "hub-btn-icon"));
+      moreBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.selectedItemKey = item.key;
+        this.openContextMenuKey = isMenuOpen ? null : item.key;
+        this.newMenuOpen = false;
+        this.updateNewMenuDom();
+        this.updateFilesPaneDom();
+        this.updateDetailsDrawerDom();
+      });
+      menuAnchor.appendChild(moreBtn);
+      if (isMenuOpen) {
+        menuAnchor.appendChild(this.renderRowContextMenu(item, tree, false));
+      }
+      topRow.appendChild(menuAnchor);
+      card.appendChild(topRow);
+
+      const titleEl = el("div", "hub-grid-card-name", item.name);
+      titleEl.title = item.virtualPath;
+      card.appendChild(titleEl);
+
+      const metaRow = el("div", "hub-grid-card-meta");
+      metaRow.appendChild(el("span", undefined, item.sizeText));
+      const accessPill = el(
+        "span",
+        item.effectivePermission === "edit"
+          ? "hub-access-pill hub-access-editable"
+          : "hub-access-pill hub-access-view-only",
+        item.accessLabel,
+      );
+      accessPill.title = item.accessTooltip;
+      metaRow.appendChild(accessPill);
+      card.appendChild(metaRow);
+
+      grid.appendChild(card);
+    }
+    return grid;
+  }
+
+  private renderRowContextMenu(
+    item: HubListItem,
+    tree: WorkspaceTreeDto,
+    openUpward: boolean,
+  ): HTMLElement {
+    const menu = el(
+      "div",
+      openUpward ? "hub-context-menu hub-row-menu-up" : "hub-context-menu",
+    );
+    menu.setAttribute("role", "menu");
+
+    const addItem = (
+      id: string,
+      label: string,
+      onClick: () => void,
+      disabled = false,
+      danger = false,
+    ) => {
+      const btn = el(
+        "button",
+        danger ? "hub-menu-item hub-menu-item-danger" : "hub-menu-item",
+        label,
+      );
+      btn.type = "button";
+      btn.setAttribute("role", "menuitem");
+      btn.setAttribute("data-context-action", id);
+      btn.disabled = disabled || this.host.isBusy();
+      btn.addEventListener("click", (event) => {
+        if (btn.disabled) {
           return;
         }
-        const deviceId = this.deviceIdInput.trim();
-        void this.host.onOpenDocument(
-          workspaceId,
-          resourceId,
-          deviceId || undefined,
-          pass,
-          {
-            effectivePermission: node.effective_permission,
-            filename: node.name,
-          },
-        );
+        event.stopPropagation();
+        this.openContextMenuKey = null;
+        this.updateFilesPaneDom();
+        onClick();
       });
-      actions.appendChild(openBtn);
-    }
-    row.appendChild(actions);
-    li.appendChild(row);
-    return li;
+      menu.appendChild(btn);
+    };
+
+    const primaryLabel =
+      item.kind === "folder"
+        ? "Open folder"
+        : item.isOpen
+          ? "Close"
+          : "Open";
+    addItem("open", primaryLabel, () => {
+      this.triggerPrimaryItemAction(item, tree);
+    });
+
+    addItem("details", "Details", () => {
+      this.selectedItemKey = item.key;
+      this.setDetailsOpen(true);
+    });
+
+    const isReadOnly = item.effectivePermission !== "edit";
+    addItem(
+      "rename",
+      "Rename",
+      () => {
+        this.host.setBanner(
+          `Renaming "${item.name}" directly in the desktop app is coming soon.`,
+          null,
+        );
+        this.host.requestRender();
+      },
+      isReadOnly,
+    );
+
+    addItem(
+      "move",
+      "Move",
+      () => {
+        this.host.setBanner(
+          `Moving "${item.name}" directly in the desktop app is coming soon.`,
+          null,
+        );
+        this.host.requestRender();
+      },
+      isReadOnly,
+    );
+
+    addItem(
+      "delete",
+      "Delete",
+      () => {
+        this.host.setBanner(
+          `Deleting "${item.name}" directly in the desktop app is coming soon.`,
+          null,
+        );
+        this.host.requestRender();
+      },
+      isReadOnly,
+      true,
+    );
+
+    return menu;
   }
 
-  private async handleSelectDiscoveredWorkspace(
-    workspaceId: string,
-  ): Promise<void> {
-    if (this.tree && this.tree.workspace_id !== workspaceId) {
-      await this.handleSwitchAndPurge(workspaceId);
+  private triggerPrimaryItemAction(
+    item: HubListItem,
+    tree: WorkspaceTreeDto,
+  ): void {
+    if (item.kind === "folder") {
+      this.navigateToFolder(item.virtualPath);
       return;
     }
-    this.workspaceIdInput = workspaceId;
-    this.host.requestRender();
+    if (item.isOpen && item.openDoc) {
+      void this.host.onCloseDocument(item.openDoc.document_session_id);
+      return;
+    }
+    if (!item.resourceId) {
+      this.host.setBanner(
+        null,
+        `Cannot open "${item.name}" because it has no indexed document identifier.`,
+      );
+      this.host.requestRender();
+      return;
+    }
+    const pass = this.activePassphraseInput?.value ?? "";
+    if (this.activePassphraseInput) {
+      this.activePassphraseInput.value = "";
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+    if (!pass) {
+      this.host.setBanner(
+        null,
+        "Enter your encryption passphrase above before opening a file.",
+      );
+      this.host.requestRender();
+      return;
+    }
+    const resourceId = item.resourceId;
+    const deviceId = this.deviceIdInput.trim();
+    void this.openItemAndRecordRecent(item, tree, resourceId, deviceId, pass);
+  }
+
+  private async openItemAndRecordRecent(
+    item: HubListItem,
+    tree: WorkspaceTreeDto,
+    resourceId: string,
+    deviceId: string,
+    passphrase: string,
+  ): Promise<void> {
+    try {
+      const opened = await this.host.onOpenDocument(
+        tree.workspace_id,
+        resourceId,
+        deviceId || undefined,
+        passphrase,
+        {
+          effectivePermission: item.effectivePermission,
+          filename: item.name,
+        },
+      );
+      if (opened === false) {
+        return;
+      }
+      if (
+        this.host.isDisplayProtectionBlocked?.() ||
+        this.tree?.workspace_id !== tree.workspace_id
+      ) {
+        return;
+      }
+      this.recordRecentOpen({
+        workspaceId: tree.workspace_id,
+        resourceId,
+        virtualPath: item.virtualPath,
+        name: item.name,
+        openedAtMs: Date.now(),
+      });
+      if (this.navSection === "recent") {
+        this.updateFilesPaneDom();
+      }
+    } catch {
+      // Do not populate Recent if opening the document rejects or fails.
+    }
+  }
+
+  private populateDetailsDrawerHost(
+    host: HTMLElement,
+    tree: WorkspaceTreeDto,
+    sess: SessionStateDto,
+  ): void {
+    host.replaceChildren();
+    if (!this.detailsOpen) {
+      host.className = "hub-details-host hub-details-collapsed";
+      return;
+    }
+    host.className = "hub-details-host";
+
+    const drawer = el("aside", "hub-details-drawer");
+    drawer.setAttribute("aria-label", "Item details");
+
+    const head = el("div", "hub-details-head");
+    head.appendChild(el("h3", "hub-details-title", "Details"));
+    const closeBtn = el("button", "hub-icon-btn");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close details panel");
+    closeBtn.appendChild(createNavIcon("close", "hub-btn-icon"));
+    closeBtn.addEventListener("click", () => {
+      this.setDetailsOpen(false);
+    });
+    head.appendChild(closeBtn);
+    drawer.appendChild(head);
+
+    const items = this.getCurrentHubItems(tree, sess);
+    const selected =
+      items.find((item) => item.key === this.selectedItemKey) ?? null;
+
+    if (!selected) {
+      const hero = el("div", "hub-details-hero");
+      hero.appendChild(createFileTypeIcon("folder", "veil-file-icon-xl"));
+      hero.appendChild(el("p", "hub-details-filename", tree.display_name));
+      const e2ePill = el("span", "hub-e2e-pill");
+      e2ePill.appendChild(createNavIcon("shield", "hub-e2e-icon"));
+      e2ePill.appendChild(el("span", undefined, "End-to-end encrypted"));
+      hero.appendChild(e2ePill);
+      drawer.appendChild(hero);
+      drawer.appendChild(
+        el(
+          "p",
+          "hub-details-hint",
+          "Select a file or folder to view its details.",
+        ),
+      );
+      host.appendChild(drawer);
+      return;
+    }
+
+    const openDoc = selected.resourceId
+      ? sess.open_document_sessions.find(
+          (doc) =>
+            doc.workspace_id === tree.workspace_id &&
+            doc.resource_id === selected.resourceId,
+        )
+      : undefined;
+    const model = buildDetailsInspectorModel(selected, tree, openDoc, sess);
+
+    const hero = el("div", "hub-details-hero");
+    hero.appendChild(createFileTypeIcon(model.iconKind, "veil-file-icon-xl"));
+    hero.appendChild(el("p", "hub-details-filename", model.name));
+    const e2ePill = el("span", "hub-e2e-pill");
+    e2ePill.appendChild(createNavIcon("shield", "hub-e2e-icon"));
+    e2ePill.appendChild(el("span", undefined, "End-to-end encrypted"));
+    hero.appendChild(e2ePill);
+    drawer.appendChild(hero);
+
+    const metaList = el("dl", "hub-details-meta");
+    const rows: Array<[string, string]> = [
+      ["Size", model.sizeText],
+      ["Last edited", model.lastEditedText],
+      ["Version", model.versionText],
+      ["Workspace", model.ownerWorkspaceText],
+      ["Access", model.accessLabel],
+      ["Location", model.virtualPath],
+      ["Sync", model.syncLabel],
+    ];
+    for (const [k, v] of rows) {
+      const row = el("div", "hub-details-row");
+      row.appendChild(el("dt", "hub-details-key", k));
+      row.appendChild(el("dd", "hub-details-val", v));
+      metaList.appendChild(row);
+    }
+    drawer.appendChild(metaList);
+
+    const footerAction = el("div", "hub-details-actions");
+    const actionBtn = el(
+      "button",
+      model.isOpen ? "btn btn-danger" : "btn btn-primary",
+      model.isFolder ? "Open Folder" : model.isOpen ? "Close File" : "Open File",
+    );
+    actionBtn.type = "button";
+    actionBtn.disabled = this.host.isBusy();
+    actionBtn.addEventListener("click", () => {
+      this.triggerPrimaryItemAction(selected, tree);
+    });
+    footerAction.appendChild(actionBtn);
+    drawer.appendChild(footerAction);
+
+    host.appendChild(drawer);
+  }
+
+  private updateBreadcrumbsDom(): void {
+    if (this.breadcrumbsHostEl) {
+      this.populateBreadcrumbsHost(this.breadcrumbsHostEl);
+    }
+  }
+
+  private updateNewMenuDom(): void {
+    if (this.newMenuHostEl) {
+      this.populateNewMenuWrap(this.newMenuHostEl);
+    }
+  }
+
+  private updateViewToggleDom(): void {
+    if (this.listViewBtnEl) {
+      this.listViewBtnEl.className =
+        this.viewMode === "list"
+          ? "hub-icon-btn hub-icon-btn-active"
+          : "hub-icon-btn";
+      this.listViewBtnEl.setAttribute(
+        "aria-pressed",
+        String(this.viewMode === "list"),
+      );
+    }
+    if (this.gridViewBtnEl) {
+      this.gridViewBtnEl.className =
+        this.viewMode === "grid"
+          ? "hub-icon-btn hub-icon-btn-active"
+          : "hub-icon-btn";
+      this.gridViewBtnEl.setAttribute(
+        "aria-pressed",
+        String(this.viewMode === "grid"),
+      );
+    }
+  }
+
+  private updateInfoToggleDom(): void {
+    if (this.infoToggleBtnEl) {
+      this.infoToggleBtnEl.className = this.detailsOpen
+        ? "hub-icon-btn hub-info-toggle hub-icon-btn-active"
+        : "hub-icon-btn hub-info-toggle";
+      this.infoToggleBtnEl.setAttribute("aria-pressed", String(this.detailsOpen));
+    }
+  }
+
+  private updateConflictBannerDom(): void {
+    if (this.conflictHostEl) {
+      this.populateConflictHost(this.conflictHostEl);
+    }
+  }
+
+  private syncSelectedItemClasses(): void {
+    if (!this.filesPaneEl) {
+      return;
+    }
+    const visit = (node: HTMLElement): void => {
+      const itemKey =
+        typeof node.getAttribute === "function"
+          ? node.getAttribute("data-item-key")
+          : null;
+      if (itemKey !== null) {
+        const shouldSelect = this.selectedItemKey === itemKey;
+        const classes = (node.className || "")
+          .split(/\s+/)
+          .filter((cls) => cls.length > 0 && cls !== "is-selected");
+        if (shouldSelect) {
+          classes.push("is-selected");
+        }
+        node.className = classes.join(" ");
+        return;
+      }
+      const children = node.children;
+      if (!children) {
+        return;
+      }
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child) {
+          visit(child as HTMLElement);
+        }
+      }
+    };
+    visit(this.filesPaneEl);
+  }
+
+  private updateFilesPaneDom(): void {
+    if (!this.filesPaneEl || !this.tree) {
+      return;
+    }
+    const sess = this.host.getSession();
+    if (!sess || sess.status !== "authenticated") {
+      return;
+    }
+    this.populateFilesPane(this.filesPaneEl, this.tree, sess);
+  }
+
+  private updateDetailsDrawerDom(): void {
+    if (!this.detailsDrawerHostEl || !this.tree) {
+      return;
+    }
+    const sess = this.host.getSession();
+    if (!sess || sess.status !== "authenticated") {
+      return;
+    }
+    this.populateDetailsDrawerHost(this.detailsDrawerHostEl, this.tree, sess);
   }
 
   private async handleSwitchAndPurge(
@@ -1097,25 +2088,49 @@ export class WorkspaceBrowserController {
     workspaceId: string,
     deviceId: string | undefined,
     passphrase: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
+    const preSession = this.host.getSession();
+    if (!preSession || preSession.status !== "authenticated") {
+      return false;
+    }
+    if (!workspaceId.trim() || !passphrase) {
+      this.host.setBanner(
+        null,
+        "Workspace and encryption passphrase are required.",
+      );
+      this.host.requestRender();
+      return false;
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return false;
+    }
+
+    let loaded = false;
     await this.host.runAction(async () => {
       const initialSession = this.host.getSession();
-      const expectedSessionId = initialSession?.session_id;
+      if (!initialSession || initialSession.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      const expectedSessionId = initialSession.session_id;
       const previousWs = this.tree?.workspace_id;
       const hadForeignOpenDocs =
-        initialSession?.open_document_sessions.some(
+        initialSession.open_document_sessions.some(
           (doc) => doc.workspace_id !== workspaceId,
         ) ?? false;
       const switchingWorkspace =
         (Boolean(previousWs) && previousWs !== workspaceId) ||
         hadForeignOpenDocs;
       if (previousWs && previousWs !== workspaceId) {
-        // Immediately drop old UI metadata before requesting the new workspace.
         this.purgeUiState(false);
       }
       if (switchingWorkspace) {
-        // Immediately purge any foreign view-only canvas, embedded editor buffer,
-        // and dynamic watermark overlays before awaiting `browse_workspace_tree`.
         await this.host.onWorkspacePurge?.("workspace_switch", workspaceId);
       }
 
@@ -1128,11 +2143,8 @@ export class WorkspaceBrowserController {
         });
       } catch (err) {
         if (switchingWorkspace) {
-          // Rust may have already purged prior open document sessions before failing.
           await this.host.refreshSnapshot().catch(() => undefined);
         }
-        // Synchronize sync strip with Rust because `browse_workspace_tree` stops any
-        // active watcher on entry (including failed same-workspace reloads).
         this.syncSnapshot = await getWorkspaceSyncState()
           .then((snap) => ({
             ...snap,
@@ -1146,8 +2158,8 @@ export class WorkspaceBrowserController {
             blob_states: this.syncSnapshot.blob_states ?? {},
             active_conflicts: this.syncSnapshot.active_conflicts ?? {},
           }));
-        this.updateSyncStripDom();
         this.updateConflictBannerDom();
+        this.host.onSyncSnapshotChanged?.(this.syncSnapshot);
         throw err;
       }
 
@@ -1162,14 +2174,17 @@ export class WorkspaceBrowserController {
       }
 
       this.tree = tree;
+      this.workspaceIdInput = tree.workspace_id;
+      this.currentFolderPath = "/";
+      this.selectedItemKey = null;
+      this.openContextMenuKey = null;
       this.host.onTreeUpdated?.(tree);
       this.syncSnapshot = {
         ...tree.sync_snapshot,
         blob_states: tree.sync_snapshot.blob_states ?? {},
         active_conflicts: tree.sync_snapshot.active_conflicts ?? {},
       };
-      this.expandedFolders.clear();
-      collectFolderPaths(tree.nodes, this.expandedFolders);
+      this.host.onSyncSnapshotChanged?.(this.syncSnapshot);
 
       if (tree.purged_previous_document_sessions > 0 || switchingWorkspace) {
         await this.host.refreshSnapshot();
@@ -1188,10 +2203,12 @@ export class WorkspaceBrowserController {
           ? ` Closed ${tree.purged_previous_document_sessions} document${tree.purged_previous_document_sessions === 1 ? "" : "s"} from the previous workspace.`
           : "";
       this.host.setBanner(
-        `Opened "${tree.display_name}" (${tree.total_files} file${tree.total_files === 1 ? "" : "s"}, ${tree.total_folders} folder${tree.total_folders === 1 ? "" : "s"}).${closedNote}`,
+        `Opened "${tree.display_name}".${closedNote}`,
         null,
       );
+      loaded = true;
     });
+    return loaded;
   }
 
   private handleLiveSyncEvent(event: WorkspaceSyncEventDto): void {
@@ -1251,10 +2268,11 @@ export class WorkspaceBrowserController {
       active_conflicts: nextConflicts,
     };
 
-    // Surgically update only the dynamic sync/conflict/tree sub-containers so
-    // active search focus and in-progress passphrase inputs are never wiped.
-    this.updateSyncStripDom();
+    // Surgically update only dynamic sub-containers so active search focus
+    // and in-progress passphrase inputs are never interrupted.
     this.updateConflictBannerDom();
-    this.updateTreeDom();
+    this.updateFilesPaneDom();
+    this.updateDetailsDrawerDom();
+    this.host.onSyncSnapshotChanged?.(this.syncSnapshot);
   }
 }

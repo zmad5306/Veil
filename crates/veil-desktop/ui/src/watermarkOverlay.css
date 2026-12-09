@@ -72,9 +72,9 @@
   gap: 8px;
   padding: 20px;
   text-align: center;
-  background: var(--bg, #0b1120);
-  color: var(--danger, #ef4444);
-  border: 1px solid var(--danger, #ef4444);
+  background: var(--bg, #ffffff);
+  color: var(--danger, #dc2626);
+  border: 1px solid var(--danger, #dc2626);
   border-radius: 10px;
   user-select: none;
   -webkit-user-select: none;
@@ -91,7 +91,7 @@
   margin: 0;
   max-width: 520px;
   font-size: 0.82rem;
-  color: var(--muted, #94a3b8);
+  color: var(--muted, #475569);
 }
 
 /* Active document viewport container used in main.ts */
@@ -101,8 +101,8 @@
   gap: 10px;
   padding: 12px;
   border-radius: 10px;
-  border: 1px solid var(--border, #334155);
-  background: var(--surface, #111827);
+  border: 1px solid var(--border, #e5e7eb);
+  background: var(--surface, #ffffff);
 }
 
 .veil-doc-viewport-toolbar {
@@ -133,32 +133,32 @@
   border-radius: 999px;
   font-size: 0.74rem;
   font-weight: 600;
-  border: 1px solid var(--border, #334155);
-  background: var(--surface-alt, #1e293b);
-  color: var(--muted, #94a3b8);
+  border: 1px solid var(--border, #e5e7eb);
+  background: var(--surface-alt, #f8fafc);
+  color: var(--muted, #475569);
 }
 
 .veil-doc-watermark-badge-verified {
-  border-color: var(--ok, #22c55e);
-  color: var(--ok, #22c55e);
+  border-color: var(--ok, #15803d);
+  color: var(--ok, #15803d);
 }
 
 .veil-doc-watermark-badge-optional {
-  border-color: var(--accent-strong, #0284c7);
-  color: var(--accent, #38bdf8);
+  border-color: var(--accent-strong, #0f6cbd);
+  color: var(--accent, #2563eb);
 }
 
 .veil-doc-watermark-badge-error {
-  border-color: var(--danger, #ef4444);
-  color: var(--danger, #ef4444);
+  border-color: var(--danger, #dc2626);
+  color: var(--danger-text, #991b1b);
 }
 
 .veil-doc-viewport {
   min-height: 200px;
   padding: 18px;
   border-radius: 8px;
-  border: 1px solid var(--border, #334155);
-  background: var(--surface-alt, #1e293b);
+  border: 1px solid var(--border, #e5e7eb);
+  background: var(--surface-alt, #f8fafc);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -174,5 +174,5 @@
 .veil-doc-viewport-meta {
   margin: 0;
   font-size: 0.82rem;
-  color: var(--muted, #94a3b8);
+  color: var(--muted, #475569);
 }
