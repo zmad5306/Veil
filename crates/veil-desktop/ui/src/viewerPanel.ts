@@ -329,6 +329,7 @@ export interface SecureViewerCallbacks {
   onStatusNotice?: (message: string) => void;
   onError?: (message: string) => void;
   onDocumentClosed?: (result: CloseViewOnlyDocumentResponseDto | null) => void;
+  onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   onViewportOpen?: (documentSessionId: string) => void;
   onViewportPurged?: () => void;
   onViewStateChanged?: () => void;
@@ -537,7 +538,13 @@ export class SecureViewerController {
     const actionsGroup = createEl("div", "viewer-control-group");
     const closeBtn = createEl("button", "btn btn-danger btn-sm", "Close");
     closeBtn.type = "button";
+    closeBtn.setAttribute("data-viewer-close-btn", "true");
     closeBtn.addEventListener("click", () => {
+      const activeDocId = this.getDisplayedDocumentSessionId();
+      if (this.callbacks.onRequestCloseTab && activeDocId) {
+        void this.callbacks.onRequestCloseTab(activeDocId);
+        return;
+      }
       void this.closeActiveDocument({ notifyRust: true, reason: "user_close" });
     });
     actionsGroup.appendChild(closeBtn);

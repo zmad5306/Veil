@@ -137,6 +137,8 @@ const DEFAULT_SAVE_IPC: EditorSaveControlsIpcDeps = {
 export interface EditorSaveControlsCallbacks {
   expectedSessionId?: string;
   documentLabel?: string;
+  /** Whether to render the Save bar's Close button (defaults to `true`). Set `false` when the host card renders its own Close button. */
+  showCloseButton?: boolean;
   onRender: () => void;
   onSaved?: (response: EditorSaveDocumentResponseDto) => void;
   onBeforeClose?: (documentSessionId: string) => void;
@@ -455,18 +457,20 @@ export class EditorSaveControlsController {
     });
     actions.appendChild(rotateBtn);
 
-    const closeBtn = createEl("button", "btn btn-danger btn-sm", "Close");
-    closeBtn.type = "button";
-    closeBtn.disabled = disabled;
-    closeBtn.setAttribute("data-editor-action", "close");
-    closeBtn.addEventListener("click", () => {
-      if (effectiveCallbacks.onRequestCloseTab) {
-        void effectiveCallbacks.onRequestCloseTab(buffer.document_session_id);
-        return;
-      }
-      void this.executeClose(buffer.document_session_id, effectiveCallbacks);
-    });
-    actions.appendChild(closeBtn);
+    if (effectiveCallbacks.showCloseButton !== false) {
+      const closeBtn = createEl("button", "btn btn-danger btn-sm", "Close");
+      closeBtn.type = "button";
+      closeBtn.disabled = disabled;
+      closeBtn.setAttribute("data-editor-action", "close");
+      closeBtn.addEventListener("click", () => {
+        if (effectiveCallbacks.onRequestCloseTab) {
+          void effectiveCallbacks.onRequestCloseTab(buffer.document_session_id);
+          return;
+        }
+        void this.executeClose(buffer.document_session_id, effectiveCallbacks);
+      });
+      actions.appendChild(closeBtn);
+    }
 
     row.appendChild(actions);
     wrapper.appendChild(row);
