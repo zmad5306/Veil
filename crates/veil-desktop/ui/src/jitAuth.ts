@@ -1279,6 +1279,23 @@ export function resolveAuthWizardView(
   return null;
 }
 
+/**
+ * Returns true when the main workspace shell (and any active JIT modal) should remain
+ * mounted. In addition to a fully unlocked workspace, keeps the shell mounted while an
+ * authenticated session is actively recovering from `vault_locked` via a JIT "vault"
+ * prompt so the user unlocks once in-place and auto-resumes their pending action
+ * without stranding an orphaned JIT modal behind Step 3.
+ */
+export function shouldRenderWorkspaceShell(
+  session: SessionStateDto | null,
+  activePromptKind: "totp" | "vault" | null,
+): boolean {
+  if (resolveAuthWizardView(session) === null) {
+    return true;
+  }
+  return session?.status === "authenticated" && activePromptKind === "vault";
+}
+
 export function resolvePostClearAuthStatus(
   currentStatus: SessionStateDto["status"] | null | undefined,
 ): "locked" | "unauthenticated" {

@@ -18,6 +18,7 @@ import {
   renderAuthWizardCard,
   resolveAuthWizardView,
   resolvePostClearAuthStatus,
+  shouldRenderWorkspaceShell,
   ToastManager,
 } from "../src/jitAuth.ts";
 import { shouldTriggerHubSearchShortcut } from "../src/workspaceHubModel.ts";
@@ -1372,8 +1373,9 @@ test("[#149] M3 & L1: isPromptBusy tracks in-flight JIT submission and main.ts/m
       "main.ts handleGlobalEscapeKey must ignore Escape while jitAuth.isPromptBusy()",
     );
     assert.ok(
-      mainSrc.includes("workspaceUnlocked ? jitAuth.renderActiveModal() : null"),
-      "main.ts must only mount jitAuth.renderActiveModal() when workspaceUnlocked is true",
+      mainSrc.includes("showWorkspaceShell ? jitAuth.renderActiveModal() : null") &&
+        mainSrc.includes("shouldRenderWorkspaceShell("),
+      "main.ts must mount workspace shell and jitAuth.renderActiveModal() via shouldRenderWorkspaceShell",
     );
     assert.ok(
       mainSrc.includes("onSessionInvalidated:"),
@@ -1393,3 +1395,177 @@ test("[#149] M3 & L1: isPromptBusy tracks in-flight JIT submission and main.ts/m
     restore();
   }
 });
+
+test("[#149] vault_locked recovery keeps workspace shell + JIT vault modal mounted, auto-resumes on single passphrase, and never orphans a prompt", async () => {
+  const restore = installMockDocument();
+  try {
+    // 1. Matrix check on shouldRenderWorkspaceShell
+    assert.equal(shouldRenderWorkspaceShell(null, null), false);
+    assert.equal(
+      shouldRenderWorkspaceShell(makeSession({ status: "unauthenticated", vault_unlocked: false }), "vault"),
+      false,
+    );
+    assert.equal(
+      shouldRenderWorkspaceShell(makeSession({ status: "locked", vault_unlocked: false }), "vault"),
+      false,
+    );
+    assert.equal(
+      shouldRenderWorkspaceShell(makeSession({ status: "pending_totp", vault_unlocked: false }), "vault"),
+      false,
+    );
+    assert.equal(
+      shouldRenderWorkspaceShell(makeSession({ status: "authenticated", vault_unlocked: false }), null),
+      false,
+      "authenticated + vault_unlocked=false with NO JIT vault prompt renders Step 3 wizard",
+    );
+    assert.equal(
+      shouldRenderWorkspaceShell(makeSession({ status: "authenticated", vault_unlocked: false }), "totp"),
+      false,
+      "authenticated + vault_unlocked=false must NOT keep workspace shell open for a TOTP prompt",
+    );
+    assert.equal(
+      shouldRenderWorkspaceShell(makeSession({ status: "authenticated", vault_unlocked: false }), "vault"),
+      true,
+      "authenticated + vault_unlocked=false WITH active JIT vault prompt keeps workspace shell + JIT modal mounted",
+    );
+    assert.equal(
+      shouldRenderWorkspaceShell(makeSession({ status: "authenticated", vault_unlocked: true }), null),
+      true,
+    );
+
+    // 2. Live runtime flow: action fails with vault_locked -> coordinator sets vault_unlocked=false & opens JIT vault modal.
+    //    Shell MUST stay mounted (NOT fall back to Step 3 and hide the JIT modal), user enters passphrase ONCE,
+    //    vault unlocks, action auto-resumes, and zero orphaned JIT prompt remains.
+    let session = makeSession({
+      session_id: "sess_vault_recover",
+      status: "authenticated",
+      vault_unlocked: true,
+    });
+    const unlockCalls = [];
+    const renderSnapshots = [];
+
+    const coord = new JitAuthCoordinator({
+      getSession: () => session,
+      setSession: (next) => {
+        session = next;
+      },
+      verifyTotp: async () => session,
+      unlockVault: async (req) => {
+        unlockCalls.push(req.passphrase);
+        return makeSession({
+          ...session,
+          vault_unlocked: true,
+        });
+      },
+      onStateChanged: () => {
+        const showShell = shouldRenderWorkspaceShell(
+          session,
+          coord.getActivePromptKind(),
+        );
+        const modal = showShell ? coord.renderActiveModal() : null;
+        renderSnapshots.push({
+          vaultUnlocked: Boolean(session?.vault_unlocked),
+          promptKind: coord.getActivePromptKind(),
+          showShell,
+          modalMounted: Boolean(modal),
+        });
+      },
+    });
+
+    let actionAttempts = 0;
+    const actionPromise = coord.runWithJitAuth(
+      { actionContext: "open ‘Budget.xlsx’" },
+      async () => {
+        actionAttempts += 1;
+        if (actionAttempts === 1) {
+          throw { code: "vault_locked", message: "Vault is locked" };
+        }
+        return "opened_budget";
+      },
+    );
+
+    // Yield microtask so actionFn throws and coordinator transitions to JIT vault prompt.
+    await new Promise((r) => setImmediate(r));
+    assert.equal(session.vault_unlocked, false);
+    assert.equal(coord.getActivePromptKind(), "vault");
+    assert.equal(
+      shouldRenderWorkspaceShell(session, coord.getActivePromptKind()),
+      true,
+      "workspace shell MUST stay visible while recovering from vault_locked via JIT modal",
+    );
+    const activeModal = coord.renderActiveModal();
+    assert.ok(activeModal, "JIT Unlock Veil modal MUST be mounted during vault_locked recovery");
+    assert.ok(
+      collectText(activeModal).includes("open ‘Budget.xlsx’"),
+      "JIT Unlock Veil modal must preserve exact action context",
+    );
+
+    // Submit passphrase ONCE inside the JIT modal -> auto-resumes actionFn without a second prompt.
+    const pwInput = findAll(activeModal, (n) => n.name === "vault_passphrase")[0];
+    const form = findAll(activeModal, (n) => n.tagName === "FORM")[0];
+    pwInput.value = "SingleEntry!42";
+    form.dispatch("submit");
+
+    const result = await actionPromise;
+    assert.equal(result, "opened_budget");
+    assert.equal(actionAttempts, 2);
+    assert.deepEqual(unlockCalls, ["SingleEntry!42"]);
+    assert.equal(session.vault_unlocked, true);
+    assert.equal(coord.isPromptOpen(), false);
+    assert.equal(coord.getActivePromptKind(), null);
+    assert.equal(coord.renderActiveModal(), null);
+    assert.ok(
+      renderSnapshots.some((s) => !s.vaultUnlocked && s.promptKind === "vault" && s.showShell && s.modalMounted),
+      "render cycle during vault_locked recovery must mount the JIT modal over the workspace shell",
+    );
+
+    // 3. Cancelling a JIT vault prompt while vault_unlocked=false cleanly falls back to Step 3 with zero orphan.
+    session = makeSession({
+      session_id: "sess_vault_recover",
+      status: "authenticated",
+      vault_unlocked: true,
+    });
+    const cancelledPromise = coord.runWithJitAuth(
+      { actionContext: "save ‘Notes.md’" },
+      async () => {
+        throw { code: "vault_locked", message: "Vault is locked" };
+      },
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(coord.getActivePromptKind(), "vault");
+    coord.cancelActivePrompt("cancel_button");
+    await assert.rejects(() => cancelledPromise, isJitAuthCancelledError);
+    assert.equal(coord.isPromptOpen(), false);
+    assert.equal(
+      shouldRenderWorkspaceShell(session, coord.getActivePromptKind()),
+      false,
+      "after cancelling JIT vault prompt while vault is locked, shell cleanly yields to Step 3",
+    );
+    assert.equal(resolveAuthWizardView(session), "signin_step3_vault");
+
+    // 4. Verify main.ts defensive cancel in handleUnlockVault and vault_unlocked=false in clearOpenDocumentSessions.
+    const mainSrc = fs
+      .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
+    const handleUnlockStart = mainSrc.indexOf("async function handleUnlockVault(");
+    assert.notEqual(handleUnlockStart, -1);
+    const handleUnlockSlice = mainSrc.slice(handleUnlockStart, handleUnlockStart + 1000);
+    assert.ok(
+      handleUnlockSlice.includes('jitAuth.getActivePromptKind() === "vault"') &&
+        handleUnlockSlice.includes("jitAuth.cancelActivePrompt("),
+      "handleUnlockVault must defensively cancel any active JIT vault prompt when Step 3 unlocks directly",
+    );
+
+    const clearDocsStart = mainSrc.indexOf("clearOpenDocumentSessions:");
+    assert.notEqual(clearDocsStart, -1);
+    const clearDocsSlice = mainSrc.slice(clearDocsStart, clearDocsStart + 450);
+    assert.ok(
+      clearDocsSlice.includes('state.session.status === "authenticated"') &&
+        clearDocsSlice.includes("vault_unlocked: false"),
+      "displayProtectionUiDeps.clearOpenDocumentSessions must set vault_unlocked: false when authenticated",
+    );
+  } finally {
+    restore();
+  }
+});
+

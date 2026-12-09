@@ -52,6 +52,7 @@ import {
   renderAuthWizardCard,
   resolveAuthWizardView,
   resolvePostClearAuthStatus,
+  shouldRenderWorkspaceShell,
   ToastManager,
   type AuthWizardRefs,
   type JitAuthActionOptions,
@@ -482,10 +483,14 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
   purgeWikiLocalOnly: (reason) => wikiController.purgeLocalOnly(reason, true),
   purgeLokLocalOnly: (reason) => lokController.purgeLocalOnly(reason),
   clearOpenDocumentSessions: () => {
+    jitAuth.cancelActivePrompt("display_protection_failed");
     if (state.session) {
       state.session = {
         ...state.session,
         open_document_sessions: [],
+        ...(state.session.status === "authenticated"
+          ? { vault_unlocked: false }
+          : {}),
       };
     }
   },
@@ -2094,8 +2099,12 @@ function render(): void {
     const health = computeProtectionHealth();
     const pendingMounts: PendingWatermarkMount[] = [];
     const workspaceUnlocked = isWorkspaceUnlocked();
+    const showWorkspaceShell = shouldRenderWorkspaceShell(
+      state.session,
+      jitAuth.getActivePromptKind(),
+    );
 
-    if (!workspaceUnlocked) {
+    if (!showWorkspaceShell) {
       root.appendChild(renderAuthShell(health));
     } else {
       const shell = el("div", "hub-shell");
@@ -2124,7 +2133,7 @@ function render(): void {
 
     const modalHost = el("div", "hub-modal-host");
     modalHost.id = "veil-modal-host";
-    const jitModal = workspaceUnlocked ? jitAuth.renderActiveModal() : null;
+    const jitModal = showWorkspaceShell ? jitAuth.renderActiveModal() : null;
     if (jitModal) {
       modalHost.appendChild(jitModal);
     } else {
@@ -2307,6 +2316,9 @@ async function handleUnlockVault(
     state.session = sess;
     state.authInlineError = null;
     if (sess.status === "authenticated" && sess.vault_unlocked) {
+      if (jitAuth.getActivePromptKind() === "vault") {
+        jitAuth.cancelActivePrompt("vault_unlocked_directly");
+      }
       await workspaceBrowser.refreshDiscoveredWorkspaces();
       showToast("Vault unlocked", "success");
       const discovered = workspaceBrowser.getDiscoveredWorkspaces();
