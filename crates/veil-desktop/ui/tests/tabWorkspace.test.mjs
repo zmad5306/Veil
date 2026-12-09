@@ -1182,3 +1182,182 @@ test("[Wave 3 MEDIUM-4] Split View divider drag listeners and .is-dragging state
   }
 });
 
+// ---------------------------------------------------------------------------
+// 10. Iteration 3 Regression Tests (Mid-Open Teardown Race & Duplicate Local Disposal)
+// ---------------------------------------------------------------------------
+
+test("[Wave 3 R3 HIGH-1 & MEDIUM-1] main.ts enforces globalTeardownGeneration, post-await eligibility gates, tri-state registerDocumentTab, and duplicate local controller disposal", () => {
+  const mainSrc = fs
+    .readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+
+  // 1. Monotonic globalTeardownGeneration incremented at the top of purgeAllTabsAndExitFocusMode
+  assert.ok(
+    /let\s+globalTeardownGeneration\s*=\s*0;/.test(mainSrc),
+    "main.ts must declare monotonic globalTeardownGeneration counter",
+  );
+  const purgeIdx = mainSrc.indexOf("async function purgeAllTabsAndExitFocusMode(");
+  assert.notEqual(purgeIdx, -1, "purgeAllTabsAndExitFocusMode must exist");
+  const purgeBody = mainSrc.slice(purgeIdx, purgeIdx + 350);
+  const genIncPos = purgeBody.indexOf("globalTeardownGeneration += 1;");
+  const clearInFlightPos = purgeBody.indexOf("inFlightDocumentOpens.clear();");
+  assert.ok(
+    genIncPos !== -1 && clearInFlightPos !== -1 && genIncPos < clearInFlightPos,
+    "purgeAllTabsAndExitFocusMode must increment globalTeardownGeneration at the top before clearing tabs",
+  );
+
+  // 2. isDocumentEligibleForTabRegistration checks teardown gen, unlock state, display protection, and open_document_sessions
+  const eligIdx = mainSrc.indexOf("function isDocumentEligibleForTabRegistration(");
+  assert.notEqual(eligIdx, -1, "isDocumentEligibleForTabRegistration helper must exist");
+  const eligEnd = mainSrc.indexOf("function disposeLocalTabEntryOnly(", eligIdx);
+  assert.notEqual(eligEnd, -1, "disposeLocalTabEntryOnly helper must exist after eligibility helper");
+  const eligBody = mainSrc.slice(eligIdx, eligEnd);
+  assert.ok(
+    eligBody.includes("expectedTeardownGen !== globalTeardownGeneration"),
+    "isDocumentEligibleForTabRegistration must reject stale teardown generations",
+  );
+  assert.ok(
+    eligBody.includes("!isWorkspaceUnlocked() || isDisplayProtectionBlocked()"),
+    "isDocumentEligibleForTabRegistration must fail closed when locked or display-protection blocked",
+  );
+  assert.ok(
+    eligBody.includes("state.session?.open_document_sessions.some("),
+    "isDocumentEligibleForTabRegistration must require active Rust open_document_sessions membership",
+  );
+
+  // 3. disposeLocalTabEntryOnly scrubs all 4 controller kinds WITHOUT closing Rust sessions or live watermarks
+  const dupRustIdx = mainSrc.indexOf("function disposeDuplicateTabEntryAndRustSession(", eligEnd);
+  assert.notEqual(dupRustIdx, -1, "disposeDuplicateTabEntryAndRustSession must exist");
+  const disposeLocalBody = mainSrc.slice(eligEnd, dupRustIdx);
+  assert.ok(disposeLocalBody.includes("entry.controller.dispose()"));
+  assert.ok(disposeLocalBody.includes('entry.controller.wipeForPurge("duplicate_tab_open")'));
+  assert.ok(disposeLocalBody.includes("entry.wrapperEl.replaceChildren()"));
+  assert.ok(disposeLocalBody.includes('entry.controller.purgeLocalOnly("duplicate_tab_open")'));
+  assert.ok(disposeLocalBody.includes('entry.controller.purgeLocalOnly("duplicate_tab_open", false)'));
+  assert.equal(
+    /destroyPerTabWatermark|lokCloseDocument|editorIoCloseDocument|closeViewOnlyDocument|closeDocumentSession/.test(
+      disposeLocalBody,
+    ),
+    false,
+    "disposeLocalTabEntryOnly must NEVER touch live tab watermarks or Rust sessions",
+  );
+
+  // 4. Tri-state registerDocumentTab runs eligibility gate FIRST, then duplicate docId local disposal
+  const regIdx = mainSrc.indexOf("function registerDocumentTab(");
+  assert.notEqual(regIdx, -1, "registerDocumentTab must exist");
+  const regEnd = mainSrc.indexOf("function getFocusedOrActiveLokController(", regIdx);
+  assert.notEqual(regEnd, -1);
+  const regBody = mainSrc.slice(regIdx, regEnd);
+  assert.ok(
+    /type\s+RegisterDocumentTabResult\s*=\s*"created"\s*\|\s*"duplicate_focused"\s*\|\s*"ineligible"/.test(
+      mainSrc,
+    ),
+    "main.ts must define tri-state RegisterDocumentTabResult",
+  );
+  assert.ok(
+    regBody.includes("expectedTeardownGen?: number"),
+    "registerDocumentTab must accept expectedTeardownGen",
+  );
+  const eligGatePos = regBody.indexOf("isDocumentEligibleForTabRegistration(");
+  const dupCheckPos = regBody.indexOf("if (openTabEntries.has(docId))");
+  assert.ok(
+    eligGatePos !== -1 && dupCheckPos !== -1 && eligGatePos < dupCheckPos,
+    "registerDocumentTab MUST check isDocumentEligibleForTabRegistration BEFORE duplicate docId handling",
+  );
+  assert.ok(
+    regBody.includes('return "ineligible";') &&
+      regBody.includes('return "duplicate_focused";') &&
+      regBody.includes('return "created";'),
+    "registerDocumentTab must return all 3 tri-state outcomes",
+  );
+  const dupBranchSlice = regBody.slice(dupCheckPos, regBody.indexOf('return "duplicate_focused";', dupCheckPos));
+  assert.ok(
+    dupBranchSlice.includes("disposeLocalTabEntryOnly(entry)"),
+    "registerDocumentTab duplicate docId branch must dispose redundant local controller via disposeLocalTabEntryOnly",
+  );
+
+  // 5. No legacy boolean `!registerDocumentTab(` call sites remain (which would falsely treat "ineligible" as success)
+  assert.equal(
+    /!\s*registerDocumentTab\s*\(/.test(mainSrc),
+    false,
+    "all registerDocumentTab call sites must inspect tri-state result rather than boolean negation",
+  );
+
+  // 6. All document-open entry points capture openTeardownGen and guard post-await writes
+  const openFns = [
+    "async function openDocumentInEditor(",
+    "async function openExistingEditableMarkdownInWiki(",
+    "async function handleOpenDocument(",
+    "async function handleOpenInMarkdownWiki(",
+    "async function handleOpenInSecureViewer(",
+    "async function openOfficeDocumentInLok(",
+    "async function handleOpenExistingInLok(",
+  ];
+  for (const sig of openFns) {
+    const start = mainSrc.indexOf(sig);
+    assert.notEqual(start, -1, `${sig} must exist`);
+    const nextFn = mainSrc.indexOf("\nasync function ", start + sig.length);
+    const fnBody = mainSrc.slice(start, nextFn === -1 ? mainSrc.length : nextFn);
+    assert.ok(
+      fnBody.includes("openTeardownGen"),
+      `${sig} must capture openTeardownGen`,
+    );
+    assert.ok(
+      fnBody.includes("expectedTeardownGen: openTeardownGen"),
+      `${sig} must pass expectedTeardownGen: openTeardownGen into registerDocumentTab`,
+    );
+    assert.ok(
+      fnBody.includes("isDocumentEligibleForTabRegistration("),
+      `${sig} must enforce post-await isDocumentEligibleForTabRegistration`,
+    );
+  }
+
+  // 7. openOfficeDocumentInLok checks eligibility AFTER refreshSnapshot and BEFORE watermarkCoordinator.setVerifiedSpec
+  const lokOpenIdx = mainSrc.indexOf("async function openOfficeDocumentInLok(");
+  const lokOpenEnd = mainSrc.indexOf("async function handleOpenExistingInLok(", lokOpenIdx);
+  const lokOpenBody = mainSrc.slice(lokOpenIdx, lokOpenEnd);
+  const lokRefreshPos = lokOpenBody.indexOf("await refreshSnapshot(new Set([docId]))");
+  const lokEligPos = lokOpenBody.indexOf("isDocumentEligibleForTabRegistration(docId, openTeardownGen)");
+  const lokSpecPos = lokOpenBody.indexOf("watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec)");
+  assert.ok(
+    lokRefreshPos !== -1 &&
+      lokEligPos !== -1 &&
+      lokSpecPos !== -1 &&
+      lokRefreshPos < lokEligPos &&
+      lokEligPos < lokSpecPos,
+    "openOfficeDocumentInLok must check isDocumentEligibleForTabRegistration after refreshSnapshot and BEFORE watermarkCoordinator.setVerifiedSpec",
+  );
+
+  // 8. Structured editor branch in handleOpenDocument checks eligibility before registerDocumentTab & NEVER sets openedSuccessfully on "ineligible"
+  const handleOpenIdx = mainSrc.indexOf("async function handleOpenDocument(");
+  const handleOpenEnd = mainSrc.indexOf("async function handleOpenInMarkdownWiki(", handleOpenIdx);
+  const handleOpenBody = mainSrc.slice(handleOpenIdx, handleOpenEnd);
+  const editorPipePos = handleOpenBody.indexOf("tabEditor.openEditableDocumentViaMemoryPipe(");
+  const editorRegPos = handleOpenBody.indexOf("registerDocumentTab(doc, placeholderEntry,", editorPipePos);
+  assert.notEqual(editorPipePos, -1);
+  assert.notEqual(editorRegPos, -1);
+  const postEditorSlice = handleOpenBody.slice(editorPipePos, editorRegPos);
+  assert.ok(
+    postEditorSlice.includes("isDocumentEligibleForTabRegistration(docId, openTeardownGen)"),
+    "structured editor open path must check eligibility post-await before registerDocumentTab",
+  );
+  const editorAfterReg = handleOpenBody.slice(editorRegPos, editorRegPos + 320);
+  assert.ok(
+    editorAfterReg.includes('if (regResult === "ineligible") {\n          return;\n        }'),
+    'structured editor open path must return without marking openedSuccessfully=true when registerDocumentTab returns "ineligible"',
+  );
+
+  // 9. Per-tab onViewportPurged guards live tab watermark from redundant duplicate controller disposal
+  const guardedPurgeMatches = mainSrc.match(
+    /onViewportPurged:\s*\(\)\s*=>\s*\{\s*const current = openTabEntries\.get\(docId\);\s*if \(!current \|\| current\.controller === ctrl\)/g,
+  );
+  assert.equal(
+    guardedPurgeMatches?.length ?? 0,
+    3,
+    "viewer, wiki, and lok per-tab factories must guard onViewportPurged against clobbering a live tab watermark",
+  );
+});
+
+
