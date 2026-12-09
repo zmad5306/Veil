@@ -15,7 +15,10 @@ import {
   createNavIcon,
   createVeilLogoMark,
 } from "../src/icons.ts";
-import { WorkspaceBrowserController } from "../src/workspaceBrowser.ts";
+import {
+  buildWikiPageVirtualPath,
+  WorkspaceBrowserController,
+} from "../src/workspaceBrowser.ts";
 import {
   buildDetailsInspectorModel,
   buildFolderBreadcrumbs,
@@ -26,6 +29,8 @@ import {
   formatFriendlyStorageBackend,
   formatFriendlySyncStatus,
   getFolderChildrenAtPath,
+  shouldTriggerHubSearchShortcut,
+  switchSettingsModalTab,
 } from "../src/workspaceHubModel.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1658,6 +1663,662 @@ test("Iteration 3 regressions: handleCreateWikiPage aborts onOpenDocument on rel
       null,
       "workspace tree must be purged when display protection blocks mid-flight",
     );
+  } finally {
+    restoreDoc();
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    if (prevTauri === undefined) {
+      delete globalThis.__TAURI_INTERNALS__;
+    } else {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
+test("PR #155 review Fix 2: global Cmd/Ctrl+K search shortcut does not hijack LOK canvas focus", async () => {
+  const restoreDoc = installMockDocument();
+  const prevWindow = globalThis.window;
+  const prevTauri = globalThis.__TAURI_INTERNALS__;
+  const tree = createSampleTree();
+  const session = createSampleSession();
+  const mockTauriInternals = {
+    invoke: async (cmd) => {
+      if (cmd === "browse_workspace_tree") return tree;
+      if (cmd === "get_workspace_sync_state") return tree.sync_snapshot;
+      if (cmd === "plugin:event|listen") return 1;
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    },
+    transformCallback: () => 1,
+    unregisterCallback: () => {},
+  };
+  globalThis.__TAURI_INTERNALS__ = mockTauriInternals;
+  globalThis.window = { __TAURI_INTERNALS__: mockTauriInternals };
+
+  try {
+    // 1. When LOK canvas has focus, neither Cmd+K nor Ctrl+K may hijack focus to search
+    assert.equal(
+      shouldTriggerHubSearchShortcut({
+        key: "k",
+        metaKey: true,
+        ctrlKey: false,
+        settingsModalOpen: false,
+        lokCanvasHasFocus: true,
+        targetTagName: "DIV",
+      }),
+      false,
+      "Cmd+K must NOT trigger hub search when LOK canvas has focus",
+    );
+    assert.equal(
+      shouldTriggerHubSearchShortcut({
+        key: "K",
+        metaKey: false,
+        ctrlKey: true,
+        settingsModalOpen: false,
+        lokCanvasHasFocus: true,
+        targetTagName: "CANVAS",
+      }),
+      false,
+      "Ctrl+K must NOT trigger hub search when LOK canvas has focus",
+    );
+
+    // 2. When outside LOK canvas (and outside Settings modal / editable inputs), Cmd/Ctrl+K focuses search
+    const controller = new WorkspaceBrowserController({
+      getSession: () => session,
+      isBusy: () => false,
+      runAction: async (fn) => {
+        await fn();
+      },
+      setBanner: () => {},
+      refreshSnapshot: async () => {},
+      onOpenDocument: async () => true,
+      onCloseDocument: async () => {},
+      requestRender: () => {},
+    });
+    let root = controller.renderHubWorkspace();
+    const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
+    findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
+      tree.workspace_id;
+    findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
+      "secret-pass";
+    unlockForm.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+    root = controller.renderHubWorkspace();
+
+    const searchInput = findAll(root, (n) =>
+      n.classList.contains("hub-search-input"),
+    )[0];
+    assert.ok(searchInput, "expected hub search input to be rendered");
+    assert.equal(searchInput.focused, false);
+
+    // Simulate blocked shortcut while LOK canvas has focus -> search remains unfocused
+    if (
+      shouldTriggerHubSearchShortcut({
+        key: "k",
+        metaKey: false,
+        ctrlKey: true,
+        settingsModalOpen: false,
+        lokCanvasHasFocus: true,
+        targetTagName: "DIV",
+      })
+    ) {
+      controller.focusSearchInput();
+    }
+    assert.equal(
+      searchInput.focused,
+      false,
+      "search input must stay unfocused when LOK canvas has focus",
+    );
+
+    // Simulate allowed shortcut outside LOK canvas -> search gains focus
+    assert.equal(
+      shouldTriggerHubSearchShortcut({
+        key: "k",
+        metaKey: false,
+        ctrlKey: true,
+        settingsModalOpen: false,
+        lokCanvasHasFocus: false,
+        targetTagName: "DIV",
+      }),
+      true,
+    );
+    assert.equal(controller.focusSearchInput(), true);
+    assert.equal(
+      searchInput.focused,
+      true,
+      "search input must be focused when Cmd/Ctrl+K fires outside LOK canvas",
+    );
+
+    // Editable inputs and Settings modal still suppress Cmd/Ctrl+K
+    assert.equal(
+      shouldTriggerHubSearchShortcut({
+        key: "k",
+        metaKey: true,
+        ctrlKey: false,
+        settingsModalOpen: true,
+        lokCanvasHasFocus: false,
+        targetTagName: "BODY",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldTriggerHubSearchShortcut({
+        key: "k",
+        metaKey: false,
+        ctrlKey: true,
+        settingsModalOpen: false,
+        lokCanvasHasFocus: false,
+        targetTagName: "TEXTAREA",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldTriggerHubSearchShortcut({
+        key: "k",
+        metaKey: false,
+        ctrlKey: true,
+        settingsModalOpen: false,
+        lokCanvasHasFocus: false,
+        targetTagName: "INPUT",
+        targetIsHubSearchInput: false,
+      }),
+      false,
+    );
+
+    // 3. Verify main.ts wires lokController.hasCanvasFocus() guard before focusSearchInput()
+    const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+    const listenerStart = mainSrc.indexOf("function attachGlobalHubListeners(");
+    assert.notEqual(listenerStart, -1);
+    const listenerBody = mainSrc.slice(listenerStart, listenerStart + 1600);
+    const lokGuardIdx = listenerBody.indexOf("lokController.hasCanvasFocus()");
+    const focusSearchIdx = listenerBody.indexOf(
+      "workspaceBrowser.focusSearchInput()",
+    );
+    assert.notEqual(
+      lokGuardIdx,
+      -1,
+      "attachGlobalHubListeners must guard Cmd/Ctrl+K with lokController.hasCanvasFocus()",
+    );
+    assert.ok(
+      lokGuardIdx < focusSearchIdx,
+      "lokController.hasCanvasFocus() check must precede workspaceBrowser.focusSearchInput()",
+    );
+  } finally {
+    restoreDoc();
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    if (prevTauri === undefined) {
+      delete globalThis.__TAURI_INTERNALS__;
+    } else {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
+test("PR #155 review Fix 3: handleCreateWikiPage blocks wiki_create_page IPC when display protection is blocked", async () => {
+  const restoreDoc = installMockDocument();
+  const prevWindow = globalThis.window;
+  const prevTauri = globalThis.__TAURI_INTERNALS__;
+  const tree = createSampleTree();
+  const session = createSampleSession();
+  let displayProtectionBlocked = false;
+  let wikiCreateCalls = 0;
+  let openDocCalls = 0;
+
+  const mockTauriInternals = {
+    invoke: async (cmd, payload) => {
+      if (cmd === "browse_workspace_tree") return tree;
+      if (cmd === "get_workspace_sync_state") return tree.sync_snapshot;
+      if (cmd === "wiki_create_page") {
+        wikiCreateCalls += 1;
+        return {
+          resource_id: "res_md_should_not_run",
+          virtual_path: payload?.request?.virtual_path ?? "/Blocked.md",
+        };
+      }
+      if (cmd === "plugin:event|listen") return 1;
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    },
+    transformCallback: () => 1,
+    unregisterCallback: () => {},
+  };
+  globalThis.__TAURI_INTERNALS__ = mockTauriInternals;
+  globalThis.window = { __TAURI_INTERNALS__: mockTauriInternals };
+
+  try {
+    const controller = new WorkspaceBrowserController({
+      getSession: () => session,
+      isBusy: () => false,
+      isDisplayProtectionBlocked: () => displayProtectionBlocked,
+      runAction: async (fn) => {
+        await fn();
+      },
+      setBanner: () => {},
+      refreshSnapshot: async () => {},
+      onOpenDocument: async () => {
+        openDocCalls += 1;
+        return true;
+      },
+      onCloseDocument: async () => {},
+      requestRender: () => {},
+    });
+
+    // Unlock workspace while display protection is healthy
+    let root = controller.renderHubWorkspace();
+    const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
+    findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
+      tree.workspace_id;
+    findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
+      "secret-pass";
+    unlockForm.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Open Wiki composer, fill title & passphrase, then degrade display protection BEFORE submit
+    root = controller.renderHubWorkspace();
+    findAll(root, (n) => n.classList.contains("hub-new-btn"))[0].dispatch(
+      "click",
+    );
+    findAll(
+      root,
+      (n) => n.getAttribute("data-new-item") === "wiki",
+    )[0].dispatch("click");
+    root = controller.renderHubWorkspace();
+    const composer = findAll(root, (n) =>
+      n.classList.contains("hub-inline-composer"),
+    )[0];
+    const titleInput = findAll(composer, (n) => n.name === "wiki_page_title")[0];
+    const passInput = findAll(
+      composer,
+      (n) => n.name === "wiki_page_passphrase",
+    )[0];
+    titleInput.value = "Sensitive Page";
+    passInput.value = "super-secret-passphrase";
+
+    displayProtectionBlocked = true;
+    composer.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(
+      wikiCreateCalls,
+      0,
+      "wiki_create_page IPC must NOT be invoked when display protection is blocked",
+    );
+    assert.equal(
+      openDocCalls,
+      0,
+      "onOpenDocument must NOT be invoked when display protection is blocked",
+    );
+    assert.equal(
+      passInput.value,
+      "",
+      "wiki passphrase input must be scrubbed immediately on submit",
+    );
+    assert.equal(
+      controller.getActiveTree(),
+      null,
+      "workspace UI state must be purged when display protection is blocked",
+    );
+  } finally {
+    restoreDoc();
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    if (prevTauri === undefined) {
+      delete globalThis.__TAURI_INTERNALS__;
+    } else {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
+test("PR #155 review Fix 4: recordRecentOpen populates Recent only after onOpenDocument resolves successfully", async () => {
+  const restoreDoc = installMockDocument();
+  const prevWindow = globalThis.window;
+  const prevTauri = globalThis.__TAURI_INTERNALS__;
+  const tree = createSampleTree();
+  const session = createSampleSession();
+  let openMode = "reject"; // "reject" | "false" | "true" | "void"
+  let displayProtectionBlocked = false;
+  let openCalls = 0;
+
+  const mockTauriInternals = {
+    invoke: async (cmd) => {
+      if (cmd === "browse_workspace_tree") return tree;
+      if (cmd === "get_workspace_sync_state") return tree.sync_snapshot;
+      if (cmd === "plugin:event|listen") return 1;
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    },
+    transformCallback: () => 1,
+    unregisterCallback: () => {},
+  };
+  globalThis.__TAURI_INTERNALS__ = mockTauriInternals;
+  globalThis.window = { __TAURI_INTERNALS__: mockTauriInternals };
+
+  try {
+    const controller = new WorkspaceBrowserController({
+      getSession: () => session,
+      isBusy: () => false,
+      isDisplayProtectionBlocked: () => displayProtectionBlocked,
+      runAction: async (fn) => {
+        await fn();
+      },
+      setBanner: () => {},
+      refreshSnapshot: async () => {},
+      onOpenDocument: async () => {
+        openCalls += 1;
+        if (openMode === "reject") {
+          throw new Error("Decryption failed");
+        }
+        if (openMode === "false") {
+          return false;
+        }
+        if (openMode === "true") {
+          return true;
+        }
+        return undefined;
+      },
+      onCloseDocument: async () => {},
+      requestRender: () => {},
+    });
+
+    // Unlock workspace
+    let root = controller.renderHubWorkspace();
+    const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
+    findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
+      tree.workspace_id;
+    findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
+      "secret-pass";
+    unlockForm.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const clickOpenOnFile = async (filename) => {
+      controller.setNavSection("my_files");
+      root = controller.renderHubWorkspace();
+      const passInput = findAll(root, (n) => n.name === "passphrase")[0];
+      assert.ok(passInput, "expected open passphrase input");
+      passInput.value = "secret-pass";
+      const rows = findAll(root, (n) => n.tagName === "TR" && n.getAttribute("data-item-key"));
+      const targetRow = rows.find((r) =>
+        findAll(r, (n) => n.classList.contains("hub-item-name-btn")).some(
+          (btn) => btn.textContent === filename,
+        ),
+      );
+      assert.ok(targetRow, `expected file row for ${filename}`);
+      const openBtn = findAll(
+        targetRow,
+        (n) => n.tagName === "BUTTON" && n.textContent === "Open",
+      )[0];
+      assert.ok(openBtn, `expected Open button for ${filename}`);
+      openBtn.dispatch("click");
+      await new Promise((r) => setTimeout(r, 20));
+    };
+
+    const getRecentRowNames = () => {
+      controller.setNavSection("recent");
+      const recentRoot = controller.renderHubWorkspace();
+      return findAll(recentRoot, (n) =>
+        n.classList.contains("hub-item-name-btn"),
+      ).map((n) => n.textContent);
+    };
+
+    // 1. Rejected onOpenDocument must NOT populate Recent
+    openMode = "reject";
+    await clickOpenOnFile("Executive_Summary.docx");
+    assert.equal(openCalls, 1);
+    assert.deepEqual(
+      getRecentRowNames(),
+      [],
+      "rejected onOpenDocument must NOT populate Recent",
+    );
+
+    // 2. Blocked/failed onOpenDocument returning false must NOT populate Recent
+    openMode = "false";
+    await clickOpenOnFile("Executive_Summary.docx");
+    assert.equal(openCalls, 2);
+    assert.deepEqual(
+      getRecentRowNames(),
+      [],
+      "onOpenDocument returning false must NOT populate Recent",
+    );
+
+    // 3. Successful onOpenDocument returning true DOES populate Recent
+    openMode = "true";
+    await clickOpenOnFile("Executive_Summary.docx");
+    assert.equal(openCalls, 3);
+    assert.deepEqual(
+      getRecentRowNames(),
+      ["Executive_Summary.docx"],
+      "successful onOpenDocument returning true must populate Recent",
+    );
+
+    // 4. Backward-compatible void-resolving onOpenDocument also populates Recent
+    openMode = "void";
+    await clickOpenOnFile("Audit_Report.pdf");
+    assert.equal(openCalls, 4);
+    assert.deepEqual(
+      getRecentRowNames(),
+      ["Audit_Report.pdf", "Executive_Summary.docx"],
+      "successful void-resolving onOpenDocument must populate Recent in recency order",
+    );
+
+    // 5. Display-protection block before open suppresses both onOpenDocument and Recent
+    displayProtectionBlocked = true;
+    await clickOpenOnFile("Handbook.md");
+    assert.equal(
+      openCalls,
+      4,
+      "onOpenDocument must NOT be called when display protection is blocked",
+    );
+    assert.equal(
+      controller.getActiveTree(),
+      null,
+      "workspace UI must be purged when display protection blocks open",
+    );
+  } finally {
+    restoreDoc();
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    if (prevTauri === undefined) {
+      delete globalThis.__TAURI_INTERNALS__;
+    } else {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
+test("PR #155 review Fix 5: switching Settings modal tabs clears auth secret inputs before re-render", () => {
+  let activeTab = "security";
+  const secretInputs = { password: "pw-secret", totp: "123456" };
+  const callOrder = [];
+
+  const deps = {
+    getCurrentTab: () => activeTab,
+    setCurrentTab: (next) => {
+      callOrder.push(`setTab:${next}`);
+      activeTab = next;
+    },
+    clearAuthSecretInputs: () => {
+      callOrder.push("clearAuthSecretInputs");
+      secretInputs.password = "";
+      secretInputs.totp = "";
+    },
+    render: () => {
+      callOrder.push("render");
+    },
+  };
+
+  // Switching from security -> devices must clear secrets before updating tab & rendering
+  const switched = switchSettingsModalTab("devices", deps);
+  assert.equal(switched, true);
+  assert.equal(activeTab, "devices");
+  assert.equal(secretInputs.password, "");
+  assert.equal(secretInputs.totp, "");
+  assert.deepEqual(callOrder, [
+    "clearAuthSecretInputs",
+    "setTab:devices",
+    "render",
+  ]);
+
+  // Clicking the already-active tab is a no-op
+  callOrder.length = 0;
+  secretInputs.totp = "654321";
+  const sameTab = switchSettingsModalTab("devices", deps);
+  assert.equal(sameTab, false);
+  assert.deepEqual(callOrder, []);
+  assert.equal(secretInputs.totp, "654321");
+
+  // Switching to storage clears secrets again
+  const toStorage = switchSettingsModalTab("storage", deps);
+  assert.equal(toStorage, true);
+  assert.equal(activeTab, "storage");
+  assert.equal(secretInputs.totp, "");
+  assert.deepEqual(callOrder, [
+    "clearAuthSecretInputs",
+    "setTab:storage",
+    "render",
+  ]);
+
+  // Verify main.ts wires clearAuthSecretInputs into Settings modal tab click handler
+  const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+  const tabAttrIdx = mainSrc.indexOf('setAttribute("data-settings-tab"');
+  assert.notEqual(tabAttrIdx, -1);
+  const tabHandlerSlice = mainSrc.slice(tabAttrIdx, tabAttrIdx + 420);
+  assert.ok(
+    tabHandlerSlice.includes("switchSettingsModalTab(") &&
+      tabHandlerSlice.includes("clearAuthSecretInputs"),
+    "Settings modal tab click handler in main.ts must clear auth secret inputs via switchSettingsModalTab",
+  );
+});
+
+test("PR #155 review Fix 6: buildWikiPageVirtualPath strips '..' before collapsing repeated slashes", async () => {
+  assert.equal(
+    buildWikiPageVirtualPath("/", "foo/../bar"),
+    "/foo/bar.md",
+    "foo/../bar must normalize to /foo/bar.md without double slashes",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/Docs", "foo/../bar"),
+    "/foo/bar.md",
+    "nested foo/../bar must normalize to /foo/bar.md without double slashes",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/", "../.."),
+    "/Untitled Page.md",
+    "../.. at root must normalize cleanly to /Untitled Page.md",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/Docs", "../.."),
+    "/Docs/Untitled Page.md",
+    "../.. in subfolder must normalize cleanly to /Docs/Untitled Page.md",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/", "a/../../b"),
+    "/a/b.md",
+    "a/../../b must collapse all intermediate slashes cleanly",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/Docs", "foo/.."),
+    "/Docs/foo.md",
+    "trailing /.. must not leave a trailing slash before .md",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/Docs", "../bar"),
+    "/Docs/bar.md",
+    "leading ../ must not produce a leading double slash",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/Docs", "  ///foo///..///bar///  "),
+    "/foo/bar.md",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/Docs", "Team/Runbook.md"),
+    "/Team/Runbook.md",
+  );
+  assert.equal(
+    buildWikiPageVirtualPath("/Docs", "Architecture"),
+    "/Docs/Architecture.md",
+  );
+
+  // End-to-end check through WorkspaceBrowserController Wiki composer submit
+  const restoreDoc = installMockDocument();
+  const prevWindow = globalThis.window;
+  const prevTauri = globalThis.__TAURI_INTERNALS__;
+  const tree = createSampleTree();
+  const session = createSampleSession();
+  const createdPaths = [];
+  const mockTauriInternals = {
+    invoke: async (cmd, payload) => {
+      if (cmd === "browse_workspace_tree") return tree;
+      if (cmd === "get_workspace_sync_state") return tree.sync_snapshot;
+      if (cmd === "wiki_create_page") {
+        createdPaths.push(payload?.request?.virtual_path);
+        return {
+          resource_id: "res_md_norm",
+          virtual_path: payload?.request?.virtual_path,
+        };
+      }
+      if (cmd === "plugin:event|listen") return 1;
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    },
+    transformCallback: () => 1,
+    unregisterCallback: () => {},
+  };
+  globalThis.__TAURI_INTERNALS__ = mockTauriInternals;
+  globalThis.window = { __TAURI_INTERNALS__: mockTauriInternals };
+
+  try {
+    const controller = new WorkspaceBrowserController({
+      getSession: () => session,
+      isBusy: () => false,
+      runAction: async (fn) => {
+        await fn();
+      },
+      setBanner: () => {},
+      refreshSnapshot: async () => {},
+      onOpenDocument: async () => true,
+      onCloseDocument: async () => {},
+      requestRender: () => {},
+    });
+
+    let root = controller.renderHubWorkspace();
+    const unlockForm = findAll(root, (n) => n.tagName === "FORM")[0];
+    findAll(unlockForm, (n) => n.name === "workspace_id")[0].value =
+      tree.workspace_id;
+    findAll(unlockForm, (n) => n.name === "passphrase")[0].value =
+      "secret-pass";
+    unlockForm.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+
+    root = controller.renderHubWorkspace();
+    findAll(root, (n) => n.classList.contains("hub-new-btn"))[0].dispatch(
+      "click",
+    );
+    findAll(
+      root,
+      (n) => n.getAttribute("data-new-item") === "wiki",
+    )[0].dispatch("click");
+    root = controller.renderHubWorkspace();
+    const composer = findAll(root, (n) =>
+      n.classList.contains("hub-inline-composer"),
+    )[0];
+    findAll(composer, (n) => n.name === "wiki_page_title")[0].value =
+      "foo/../bar";
+    findAll(composer, (n) => n.name === "wiki_page_passphrase")[0].value =
+      "secret-pass";
+    composer.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(createdPaths, ["/foo/bar.md"]);
   } finally {
     restoreDoc();
     if (prevWindow === undefined) {

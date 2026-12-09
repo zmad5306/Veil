@@ -73,3 +73,10 @@ test("main.ts uses Workspace Hub shell and moves security diagnostics into tabbe
     "main.ts must not display the removed Zero-Knowledge Workspace subtitle",
   );
 });
+
+test("tauri.conf.json main window title matches Veil branding", () => {
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.resolve(UI_SRC_DIR, "../../tauri.conf.json"), "utf8"),
+  );
+  assert.equal(tauriConf.app.windows[0].title, "Veil");
+});

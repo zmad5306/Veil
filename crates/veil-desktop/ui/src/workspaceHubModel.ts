@@ -980,3 +980,51 @@ export function buildDetailsInspectorModel(
     documentSessionId: effectiveOpenDoc?.document_session_id,
   };
 }
+
+export interface GlobalSearchShortcutContext {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  settingsModalOpen: boolean;
+  lokCanvasHasFocus: boolean;
+  targetTagName?: string | null;
+  targetIsContentEditable?: boolean;
+  targetIsHubSearchInput?: boolean;
+}
+
+export function shouldTriggerHubSearchShortcut(
+  ctx: GlobalSearchShortcutContext,
+): boolean {
+  if (!(ctx.metaKey || ctx.ctrlKey) || ctx.key.toLowerCase() !== "k") {
+    return false;
+  }
+  if (ctx.settingsModalOpen || ctx.lokCanvasHasFocus) {
+    return false;
+  }
+  const tag = (ctx.targetTagName ?? "").toUpperCase();
+  const isEditableTarget =
+    tag === "TEXTAREA" ||
+    Boolean(ctx.targetIsContentEditable) ||
+    (tag === "INPUT" && !ctx.targetIsHubSearchInput);
+  return !isEditableTarget;
+}
+
+export interface SettingsTabSwitchDeps {
+  getCurrentTab: () => SettingsTabId;
+  setCurrentTab: (next: SettingsTabId) => void;
+  clearAuthSecretInputs: () => void;
+  render: () => void;
+}
+
+export function switchSettingsModalTab(
+  nextTab: SettingsTabId,
+  deps: SettingsTabSwitchDeps,
+): boolean {
+  if (deps.getCurrentTab() === nextTab) {
+    return false;
+  }
+  deps.clearAuthSecretInputs();
+  deps.setCurrentTab(nextTab);
+  deps.render();
+  return true;
+}

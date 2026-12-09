@@ -94,6 +94,8 @@ import {
   evaluateProtectionHealth,
   formatFriendlySyncStatus,
   formatWorkspaceShortLabel,
+  shouldTriggerHubSearchShortcut,
+  switchSettingsModalTab,
   type HubNavSection,
   type HubThemeMode,
   type ProtectionHealthSummary,
@@ -1390,8 +1392,14 @@ function renderSettingsModal(): HTMLElement {
     tabBtn.setAttribute("aria-selected", String(active));
     tabBtn.setAttribute("data-settings-tab", tab.id);
     tabBtn.addEventListener("click", () => {
-      state.activeSettingsTab = tab.id;
-      render();
+      switchSettingsModalTab(tab.id, {
+        getCurrentTab: () => state.activeSettingsTab,
+        setCurrentTab: (next) => {
+          state.activeSettingsTab = next;
+        },
+        clearAuthSecretInputs,
+        render,
+      });
     });
     tabBar.appendChild(tabBtn);
   }
@@ -2443,7 +2451,8 @@ async function handleOpenDocument(
   deviceId: string | undefined,
   passphrase: string,
   hint?: { effectivePermission: EffectivePermission; filename: string },
-): Promise<void> {
+): Promise<boolean> {
+  let openedSuccessfully = false;
   await runAction(async () => {
     if (isDisplayProtectionBlocked()) {
       setBanner(null, getDisplayProtectionBlockedMessage());
@@ -2517,6 +2526,7 @@ async function handleOpenDocument(
         state.session?.session_id,
       );
       setBanner(`Opened "${doc.virtual_path}" in the wiki.`, null);
+      openedSuccessfully = true;
       return;
     }
 
@@ -2529,7 +2539,7 @@ async function handleOpenDocument(
     ) {
       const lokStatus = await ensureLokRuntimeStatusLoaded();
       if (lokStatus?.available) {
-        await openOfficeDocumentInLok(
+        openedSuccessfully = await openOfficeDocumentInLok(
           workspaceId,
           resourceId,
           deviceId,
@@ -2594,6 +2604,7 @@ async function handleOpenDocument(
       await refreshSnapshot(new Set([docId]));
       if (getActiveEditorDocumentId() === docId) {
         setBanner(`Opened "${doc.virtual_path}" in the document editor.`, null);
+        openedSuccessfully = true;
       } else if (getBlockedEditorDocumentId() === docId) {
         setBanner(
           null,
@@ -2656,6 +2667,7 @@ async function handleOpenDocument(
         const openedEditable = await openExistingEditableMarkdownInWiki(doc);
         if (openedEditable) {
           setBanner(`Opened "${doc.virtual_path}" in the wiki.`, null);
+          openedSuccessfully = true;
         }
       } else {
         const descriptor = await wikiController.openViewOnlyDocument(
@@ -2672,6 +2684,7 @@ async function handleOpenDocument(
             `Opened "${doc.virtual_path}" in read-only wiki mode.`,
             null,
           );
+          openedSuccessfully = true;
         }
       }
       return;
@@ -2684,6 +2697,7 @@ async function handleOpenDocument(
       await openDocumentInEditor(doc);
       if (getActiveEditorDocumentId() === docId) {
         setBanner(`Opened "${doc.virtual_path}" in the document editor.`, null);
+        openedSuccessfully = true;
       } else if (getBlockedEditorDocumentId() === docId) {
         setBanner(
           null,
@@ -2708,12 +2722,15 @@ async function handleOpenDocument(
           `Opened "${doc.virtual_path}" in protected view-only mode.`,
           null,
         );
+        openedSuccessfully = true;
       }
       return;
     }
 
     setBanner(`Opened "${doc.virtual_path}".`, null);
+    openedSuccessfully = true;
   });
+  return openedSuccessfully;
 }
 
 async function handleOpenInMarkdownWiki(
@@ -2849,7 +2866,7 @@ async function openOfficeDocumentInLok(
   resourceId: string,
   deviceId: string | undefined,
   passphrase: string,
-): Promise<void> {
+): Promise<boolean> {
   const prevLokDocId = lokController.getDisplayedDocumentSessionId();
   const opened = await lokOpenDocument({
     workspace_id: workspaceId,
@@ -2868,7 +2885,7 @@ async function openOfficeDocumentInLok(
     if (!wmGate.ok) {
       await closeOrphanedLokOnFailure(docId, true);
       setBanner(null, wmGate.reason);
-      return;
+      return false;
     }
     if (prevLokDocId && prevLokDocId !== docId) {
       destroyWatermarkForDocument(prevLokDocId);
@@ -2881,13 +2898,14 @@ async function openOfficeDocumentInLok(
     if (!openedInUi) {
       destroyWatermarkForDocument(docId);
       await refreshSnapshot();
-      return;
+      return false;
     }
   } catch (err) {
     await closeOrphanedLokOnFailure(docId, true);
     throw err;
   }
   setBanner(`Opened "${doc.virtual_path}" in the Office editor.`, null);
+  return true;
 }
 
 async function handleOpenExistingInLok(
@@ -3021,14 +3039,27 @@ function attachGlobalHubListeners(): void {
       if (state.settingsModalOpen) {
         return;
       }
+      if (lokController.hasCanvasFocus()) {
+        return;
+      }
       const target = event.target as HTMLElement | null;
-      const tag = target?.tagName?.toUpperCase() ?? "";
-      const isEditableTarget =
-        tag === "TEXTAREA" ||
-        (target !== null && target.isContentEditable) ||
-        (tag === "INPUT" &&
-          !(target as HTMLInputElement).classList.contains("hub-search-input"));
-      if (isEditableTarget) {
+      if (
+        !shouldTriggerHubSearchShortcut({
+          key: event.key,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          settingsModalOpen: state.settingsModalOpen,
+          lokCanvasHasFocus: lokController.hasCanvasFocus(),
+          targetTagName: target?.tagName,
+          targetIsContentEditable: Boolean(
+            target !== null && target.isContentEditable,
+          ),
+          targetIsHubSearchInput: Boolean(
+            target !== null &&
+              target.classList?.contains("hub-search-input"),
+          ),
+        })
+      ) {
         return;
       }
       if (workspaceBrowser.focusSearchInput()) {

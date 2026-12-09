@@ -222,7 +222,7 @@ export interface WorkspaceBrowserHostCallbacks {
       effectivePermission: EffectivePermission;
       filename: string;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
   onTreeUpdated?: (tree: WorkspaceTreeDto | null) => void;
   onSyncSnapshotChanged?: (snapshot: WorkspaceSyncSnapshotDto) => void;
@@ -251,12 +251,15 @@ function detectShortcutHint(): string {
   return /mac|iphone|ipad/i.test(nav) ? "⌘K" : "Ctrl+K";
 }
 
-function buildWikiPageVirtualPath(folderPath: string, rawTitle: string): string {
+export function buildWikiPageVirtualPath(
+  folderPath: string,
+  rawTitle: string,
+): string {
   const cleaned = rawTitle
     .trim()
-    .replace(/^\/+/, "")
+    .replace(/\.\.+/g, "")
     .replace(/\/+/g, "/")
-    .replace(/\.\.+/g, "");
+    .replace(/^\/+|\/+$/g, "");
   const baseName = cleaned.length > 0 ? cleaned : "Untitled Page";
   const withExt = /\.(md|markdown)$/i.test(baseName)
     ? baseName
@@ -1039,16 +1042,29 @@ export class WorkspaceBrowserController {
     initialContent: string,
     passphrase: string,
   ): Promise<void> {
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
     let created: Awaited<ReturnType<typeof wikiCreatePage>> | null = null;
     await this.host.runAction(async () => {
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
       const sess = this.host.getSession();
+      if (!sess || sess.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
       created = await wikiCreatePage({
         workspace_id: workspaceId,
         virtual_path: virtualPath,
         initial_content: initialContent,
         passphrase,
         device_id: this.getActiveDeviceId(),
-        expected_session_id: sess?.session_id,
+        expected_session_id: sess.session_id,
       });
     });
     if (!created) {
@@ -1775,6 +1791,11 @@ export class WorkspaceBrowserController {
     if (this.activePassphraseInput) {
       this.activePassphraseInput.value = "";
     }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
     if (!pass) {
       this.host.setBanner(
         null,
@@ -1784,24 +1805,50 @@ export class WorkspaceBrowserController {
       return;
     }
     const resourceId = item.resourceId;
-    this.recordRecentOpen({
-      workspaceId: tree.workspace_id,
-      resourceId,
-      virtualPath: item.virtualPath,
-      name: item.name,
-      openedAtMs: Date.now(),
-    });
     const deviceId = this.deviceIdInput.trim();
-    void this.host.onOpenDocument(
-      tree.workspace_id,
-      resourceId,
-      deviceId || undefined,
-      pass,
-      {
-        effectivePermission: item.effectivePermission,
-        filename: item.name,
-      },
-    );
+    void this.openItemAndRecordRecent(item, tree, resourceId, deviceId, pass);
+  }
+
+  private async openItemAndRecordRecent(
+    item: HubListItem,
+    tree: WorkspaceTreeDto,
+    resourceId: string,
+    deviceId: string,
+    passphrase: string,
+  ): Promise<void> {
+    try {
+      const opened = await this.host.onOpenDocument(
+        tree.workspace_id,
+        resourceId,
+        deviceId || undefined,
+        passphrase,
+        {
+          effectivePermission: item.effectivePermission,
+          filename: item.name,
+        },
+      );
+      if (opened === false) {
+        return;
+      }
+      if (
+        this.host.isDisplayProtectionBlocked?.() ||
+        this.tree?.workspace_id !== tree.workspace_id
+      ) {
+        return;
+      }
+      this.recordRecentOpen({
+        workspaceId: tree.workspace_id,
+        resourceId,
+        virtualPath: item.virtualPath,
+        name: item.name,
+        openedAtMs: Date.now(),
+      });
+      if (this.navSection === "recent") {
+        this.updateFilesPaneDom();
+      }
+    } catch {
+      // Do not populate Recent if opening the document rejects or fails.
+    }
   }
 
   private populateDetailsDrawerHost(
