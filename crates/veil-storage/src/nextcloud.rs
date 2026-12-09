@@ -82,8 +82,65 @@ pub const DEFAULT_MAX_DIR_ENTRIES: usize = 50_000;
 
 #[cfg(windows)]
 const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const WIN_FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+const WIN_FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const WIN_FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+const WIN_FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
+const WIN_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const WIN_CFAPI_DEHYDRATED_ATTR_MASK: u32 = WIN_FILE_ATTRIBUTE_OFFLINE
+    | WIN_FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | WIN_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+const WIN_CFAPI_ANY_ATTR_MASK: u32 =
+    WIN_CFAPI_DEHYDRATED_ATTR_MASK | WIN_FILE_ATTRIBUTE_PINNED | WIN_FILE_ATTRIBUTE_UNPINNED;
+
+/// Classification of a Windows filesystem entry's symlink and NTFS reparse attributes.
+///
+/// Rust's `FileType::is_symlink()` on Windows inspects the NTFS reparse tag via
+/// `IsReparseTagNameSurrogate`, returning `true` for file/directory symlinks
+/// (`IO_REPARSE_TAG_SYMLINK`), NTFS junctions and mount points (`IO_REPARSE_TAG_MOUNT_POINT`),
+/// and WSL symlinks, while returning `false` for Cloud Files API (`IO_REPARSE_TAG_CLOUD*`)
+/// sync roots and placeholders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsReparseVerdict {
+    /// Ordinary non-reparse regular file or directory.
+    Regular,
+    /// Verified non-symlink dehydrated Windows CFAPI placeholder (`OFFLINE`/`RECALL_*`).
+    CfapiDehydratedPlaceholder,
+    /// Verified non-symlink Windows CFAPI sync root directory or hydrated cloud placeholder.
+    CfapiHydratedOrSyncRoot,
+    /// Disallowed symlink, NTFS junction/mount point, or unknown non-CFAPI reparse point.
+    Disallowed,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const fn classify_windows_reparse_attributes(
+    is_symlink: bool,
+    is_dir: bool,
+    file_attributes: u32,
+    len: u64,
+) -> WindowsReparseVerdict {
+    if is_symlink {
+        return WindowsReparseVerdict::Disallowed;
+    }
+    if (file_attributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return WindowsReparseVerdict::Regular;
+    }
+    if is_dir {
+        // Non-symlink directory reparse point (CFAPI sync root / cloud directory).
+        // Directory symlinks and NTFS junctions have `is_symlink == true` and are
+        // rejected above.
+        return WindowsReparseVerdict::CfapiHydratedOrSyncRoot;
+    }
+    if (file_attributes & WIN_CFAPI_DEHYDRATED_ATTR_MASK) != 0 {
+        return WindowsReparseVerdict::CfapiDehydratedPlaceholder;
+    }
+    if (file_attributes & WIN_CFAPI_ANY_ATTR_MASK) != 0 || len > 0 {
+        return WindowsReparseVerdict::CfapiHydratedOrSyncRoot;
+    }
+    // Reject unknown 0-byte non-CFAPI reparse points (e.g., APPEXECLINK / AF_UNIX).
+    WindowsReparseVerdict::Disallowed
+}
 
 /// Configuration for optional direct Nextcloud `WebDAV` remote fetch integration hooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1209,7 +1266,7 @@ fn open_local_blob_or_classify(
 
     match fs::symlink_metadata(&target_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
                 return Err(StorageError::Io(format!(
                     "refusing to read non-regular blob path `{}`",
                     target_path.display()
@@ -1222,9 +1279,11 @@ fn open_local_blob_or_classify(
                 return Ok(LocalGetOutcome::DelegateToWebDav);
             }
 
-            // Explicit `get_blob` is the ONLY path permitted to open/hydrate a file,
-            // and opens strictly without following symlinks/reparse points.
-            let file = open_regular_file_no_follow(&target_path, address)?;
+            // Explicit `get_blob` is the ONLY path permitted to open/hydrate a file.
+            // Open with `FILE_FLAG_OPEN_REPARSE_POINT` everywhere EXCEPT when intentionally
+            // hydrating a verified non-symlink dehydrated Windows CFAPI placeholder.
+            let allow_cfapi_hydration = is_verified_dehydrated_cfapi_placeholder(&meta);
+            let file = open_regular_file_no_follow(&target_path, address, allow_cfapi_hydration)?;
             let opened_meta = file.metadata().map_err(|err| {
                 StorageError::Io(format!(
                     "failed to inspect opened opaque blob `{address}` metadata: {err}"
@@ -1347,8 +1406,12 @@ fn is_symlink_or_reparse_point(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        classify_windows_reparse_attributes(
+            meta.file_type().is_symlink(),
+            meta.is_dir(),
+            meta.file_attributes(),
+            meta.len(),
+        ) == WindowsReparseVerdict::Disallowed
     }
     #[cfg(not(windows))]
     {
@@ -1356,18 +1419,43 @@ fn is_symlink_or_reparse_point(meta: &Metadata) -> bool {
     }
 }
 
-fn open_regular_file_no_follow(path: &Path, address: &BlobAddress) -> Result<File, StorageError> {
+fn is_verified_dehydrated_cfapi_placeholder(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        classify_windows_reparse_attributes(
+            meta.file_type().is_symlink(),
+            meta.is_dir(),
+            meta.file_attributes(),
+            meta.len(),
+        ) == WindowsReparseVerdict::CfapiDehydratedPlaceholder
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn open_regular_file_no_follow(
+    path: &Path,
+    address: &BlobAddress,
+    allow_cfapi_hydration: bool,
+) -> Result<File, StorageError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = allow_cfapi_hydration;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+        if !allow_cfapi_hydration {
+            opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+        }
     }
     opts.open(path).map_err(|err| {
         #[cfg(unix)]
@@ -2615,6 +2703,103 @@ mod tests {
         assert_eq!(
             cfg.blob_url(&addr),
             "http://127.0.0.1:8088/remote.php/dav/files/veil_dev/Veil/ws_0194f1e0/blob_abcdef01"
+        );
+    }
+
+    #[test]
+    fn windows_reparse_classifier_allows_cfapi_and_rejects_symlinks_junctions_and_unknown_reparse()
+    {
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+
+        // Regular file and directory.
+        assert_eq!(
+            classify_windows_reparse_attributes(false, false, FILE_ATTRIBUTE_ARCHIVE, 128),
+            WindowsReparseVerdict::Regular
+        );
+        assert_eq!(
+            classify_windows_reparse_attributes(false, true, FILE_ATTRIBUTE_DIRECTORY, 0),
+            WindowsReparseVerdict::Regular
+        );
+
+        // Symlink file & NTFS directory junction (`is_symlink == true`) MUST be rejected.
+        assert_eq!(
+            classify_windows_reparse_attributes(
+                true,
+                false,
+                WIN_FILE_ATTRIBUTE_REPARSE_POINT | WIN_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                128
+            ),
+            WindowsReparseVerdict::Disallowed
+        );
+        assert_eq!(
+            classify_windows_reparse_attributes(
+                true,
+                true,
+                FILE_ATTRIBUTE_DIRECTORY | WIN_FILE_ATTRIBUTE_REPARSE_POINT,
+                0
+            ),
+            WindowsReparseVerdict::Disallowed
+        );
+
+        // CFAPI sync root directory (`is_dir == true`, `!is_symlink`, `REPARSE_POINT`) is allowed.
+        assert_eq!(
+            classify_windows_reparse_attributes(
+                false,
+                true,
+                FILE_ATTRIBUTE_DIRECTORY | WIN_FILE_ATTRIBUTE_REPARSE_POINT,
+                0
+            ),
+            WindowsReparseVerdict::CfapiHydratedOrSyncRoot
+        );
+
+        // Dehydrated CFAPI placeholders (`OFFLINE`, `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS`)
+        // are allowed and specifically classified for WebDAV delegation / intentional hydration.
+        for attr in [
+            WIN_FILE_ATTRIBUTE_OFFLINE,
+            WIN_FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            WIN_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        ] {
+            assert_eq!(
+                classify_windows_reparse_attributes(
+                    false,
+                    false,
+                    WIN_FILE_ATTRIBUTE_REPARSE_POINT | attr,
+                    0
+                ),
+                WindowsReparseVerdict::CfapiDehydratedPlaceholder
+            );
+        }
+
+        // Hydrated CFAPI placeholders (`PINNED`, `UNPINNED`, or non-zero `$DATA` stream) are allowed.
+        assert_eq!(
+            classify_windows_reparse_attributes(
+                false,
+                false,
+                WIN_FILE_ATTRIBUTE_REPARSE_POINT | WIN_FILE_ATTRIBUTE_PINNED,
+                0
+            ),
+            WindowsReparseVerdict::CfapiHydratedOrSyncRoot
+        );
+        assert_eq!(
+            classify_windows_reparse_attributes(
+                false,
+                false,
+                WIN_FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_ARCHIVE,
+                4096
+            ),
+            WindowsReparseVerdict::CfapiHydratedOrSyncRoot
+        );
+
+        // Unknown 0-byte non-CFAPI reparse point (e.g., APPEXECLINK / AF_UNIX) MUST be rejected.
+        assert_eq!(
+            classify_windows_reparse_attributes(
+                false,
+                false,
+                WIN_FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_ARCHIVE,
+                0
+            ),
+            WindowsReparseVerdict::Disallowed
         );
     }
 }

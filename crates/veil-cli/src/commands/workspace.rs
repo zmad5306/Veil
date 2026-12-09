@@ -861,8 +861,12 @@ async fn add_member_inner(
                     error = %rollback_err,
                     "failed to roll back newly granted workspace role after add-member error"
                 );
+                let rendered_rollback = rollback_err.to_string();
                 eprintln!(
-                    "warning: failed to roll back newly granted workspace role for `{target_user_id}` in workspace `{core_ws_id}`: {rollback_err}"
+                    "warning: failed to roll back newly granted workspace role for `{}` in workspace `{}`: {}",
+                    sanitize_terminal_text(target_user_id.as_str()),
+                    sanitize_terminal_text(core_ws_id.as_str()),
+                    sanitize_terminal_text(&rendered_rollback),
                 );
             }
             return Err(err);

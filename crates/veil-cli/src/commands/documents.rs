@@ -2472,9 +2472,20 @@ async fn collect_target_device_pubkeys(
     Ok((recipients, surviving_collaborators))
 }
 
+/// Conservative framing-overhead budget reserved for the encrypted blob envelope,
+/// AEAD stream header, and per-chunk authentication tags (`DEFAULT_CHUNK_SIZE = 64 KiB`
+/// over 256 MiB yields <= 4096 chunks * 21 B = ~86 KiB plus encrypted metadata).
+const DOCUMENT_BLOB_FRAMING_RESERVE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum plaintext file size permitted by `veil encrypt` and `veil update` so that
+/// the resulting sealed blob never exceeds `MAX_DOCUMENT_BLOB_BYTES` (256 MiB) and
+/// cannot cause unbounded client RAM OOM or unreadable uploads.
+const MAX_DOCUMENT_PLAINTEXT_BYTES: u64 =
+    (MAX_DOCUMENT_BLOB_BYTES as u64).saturating_sub(DOCUMENT_BLOB_FRAMING_RESERVE_BYTES);
+
 /// Opens an input file exactly once without following symlinks or reparse points,
-/// validates that the open handle refers to a regular file, and returns `(File, byte_len)`
-/// strictly from that handle's metadata.
+/// validates that the open handle refers to a regular file within the plaintext size
+/// ceiling, and returns `(File, byte_len)` strictly from that handle's metadata.
 fn open_regular_input_file_nofollow(path: &Path) -> Result<(File, u64), CliError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -2508,8 +2519,17 @@ fn open_regular_input_file_nofollow(path: &Path) -> Result<(File, u64), CliError
             path.display()
         )));
     }
+    let len = meta.len();
+    if len > MAX_DOCUMENT_PLAINTEXT_BYTES {
+        return Err(CliError::InvalidInput(format!(
+            "input file `{}` is {} bytes, exceeding the maximum supported plaintext size of {} bytes",
+            path.display(),
+            len,
+            MAX_DOCUMENT_PLAINTEXT_BYTES
+        )));
+    }
 
-    Ok((file, meta.len()))
+    Ok((file, len))
 }
 
 /// Reader wrapper enforcing that an already-open input handle yields the exact byte length
@@ -2533,6 +2553,9 @@ impl<R> ExactLengthReader<R> {
 
 impl<R: io::Read> io::Read for ExactLengthReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let n = self.inner.read(buf)?;
         if n == 0 {
             if self.read_so_far != self.expected {
@@ -3124,6 +3147,12 @@ mod tests {
         empty.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, Vec::<u8>::new());
 
+        let mut exact = ExactLengthReader::new(Cursor::new(b"abcd".to_vec()), 4);
+        assert_eq!(exact.read(&mut []).unwrap(), 0);
+        let mut exact_out = Vec::new();
+        exact.read_to_end(&mut exact_out).unwrap();
+        assert_eq!(exact_out, b"abcd");
+
         let mut shrank = ExactLengthReader::new(Cursor::new(b"abc".to_vec()), 4);
         let err = shrank.read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
@@ -3131,6 +3160,21 @@ mod tests {
         let mut grew = ExactLengthReader::new(Cursor::new(b"abcde".to_vec()), 4);
         let err = grew.read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn open_regular_input_file_nofollow_rejects_plaintext_exceeding_max_document_ceiling() {
+        let tmp = tempdir().unwrap();
+        let oversized = tmp.path().join("too_large.bin");
+        let file = File::create(&oversized).unwrap();
+        file.set_len(MAX_DOCUMENT_PLAINTEXT_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = open_regular_input_file_nofollow(&oversized).unwrap_err();
+        assert!(
+            matches!(err, CliError::InvalidInput(ref msg) if msg.contains("exceeding the maximum supported plaintext size")),
+            "expected InvalidInput size ceiling rejection, got {err:?}"
+        );
     }
 
     #[cfg(unix)]
