@@ -1959,3 +1959,50 @@ async fn totp_enroll_already_confirmed_returns_409_even_with_wrong_password_and_
         assert_eq!(body["error"]["code"], "TOTP_ALREADY_ENROLLED");
     }
 }
+
+#[tokio::test]
+async fn ipv6_slash_64_rate_limiting_blocks_128_rotation_on_login() {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        cfg.behind_tls_proxy = true;
+        cfg.auth_rate_limit_max_requests = 2;
+        cfg.auth_rate_limit_window_secs = 60;
+    })
+    .await;
+
+    // Two failed logins from distinct /128 addresses inside the SAME /64 exhaust the bucket.
+    for addr in ["2001:db8:abcd:0042::1", "2001:db8:abcd:0042::dead:beef"] {
+        let resp = srv
+            .client
+            .post(srv.url("/v1/auth/login"))
+            .header("x-forwarded-for", addr)
+            .json(&json!({ "username": "nobody@veil.test", "password": "WrongPassword!11" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // A 3rd /128 inside the same /64 MUST be rejected with 429 AUTH_RATE_LIMITED.
+    let limited = srv
+        .client
+        .post(srv.url("/v1/auth/login"))
+        .header("x-forwarded-for", "2001:db8:abcd:0042:1234:5678:9abc:def0")
+        .json(&json!({ "username": "nobody@veil.test", "password": "WrongPassword!11" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let limited_body: Value = limited.json().await.unwrap();
+    assert_eq!(limited_body["error"]["code"], "AUTH_RATE_LIMITED");
+
+    // A different /64 subnet is still admitted cleanly.
+    let other_subnet = srv
+        .client
+        .post(srv.url("/v1/auth/login"))
+        .header("x-forwarded-for", "2001:db8:abcd:0043::1")
+        .json(&json!({ "username": "nobody@veil.test", "password": "WrongPassword!11" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_subnet.status(), StatusCode::UNAUTHORIZED);
+}

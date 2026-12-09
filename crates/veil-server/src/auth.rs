@@ -344,12 +344,13 @@ impl AuthService {
 
     /// Verifies the authenticated caller's current password via `Argon2id` under
     /// admission control before allowing sensitive first-factor actions such as
-    /// initiating TOTP MFA enrollment.
+    /// initiating TOTP MFA enrollment, returning the account's observed
+    /// `credentials_version` so callers can guard downstream writes atomically.
     pub async fn verify_current_password(
         &self,
         user_id: &UserId,
         current_password: &SecretString,
-    ) -> Result<(), ServerError> {
+    ) -> Result<i64, ServerError> {
         let raw = current_password.expose_secret();
         if raw.is_empty() || raw.len() > MAX_PASSWORD_LEN {
             return Err(ServerError::InvalidCredentials);
@@ -367,6 +368,7 @@ impl AuthService {
             });
         }
 
+        let credentials_version = account.credentials_version;
         let stored_hash = account.password_hash;
         let current_clone = current_password.clone();
         let verified = self
@@ -378,7 +380,7 @@ impl AuthService {
         if !verified {
             return Err(ServerError::InvalidCredentials);
         }
-        Ok(())
+        Ok(credentials_version)
     }
 
     /// Registers a new user account with a per-user salted `Argon2id` password hash.
@@ -701,14 +703,14 @@ impl AuthService {
     }
 
     /// Verifies the current password, rotates to a new `Argon2id` hash with a
-    /// fresh random per-user salt under atomic `credentials_version` + confirmed-TOTP
-    /// step-up guards, and revokes all other active sessions.
+    /// fresh random per-user salt under atomic `credentials_version` + live
+    /// confirmed-TOTP step-up guards, and revokes all other active sessions.
     pub async fn rotate_credentials(
         &self,
         claims: &SessionClaims,
         current_password: &SecretString,
         new_password: &SecretString,
-        totp_step_up_verified: bool,
+        step_up_assertion_id: Option<Uuid>,
     ) -> Result<CredentialRotationResult, ServerError> {
         let raw_current = current_password.expose_secret();
         if raw_current.is_empty() || raw_current.len() > MAX_PASSWORD_LEN {
@@ -764,7 +766,7 @@ impl AuthService {
                 expected_credentials_version: account.credentials_version,
                 new_password_hash: new_hash,
                 keep_session_id: claims.session_id,
-                totp_step_up_verified,
+                step_up_assertion_id,
                 now,
             })
             .await?;
@@ -1095,14 +1097,14 @@ mod tests {
 
         let new_pw = SecretString::new("RotateLenNewStrongPass!2");
         let empty_err = auth
-            .rotate_credentials(&claims, &SecretString::new(""), &new_pw, false)
+            .rotate_credentials(&claims, &SecretString::new(""), &new_pw, None)
             .await
             .unwrap_err();
         assert!(matches!(empty_err, ServerError::InvalidCredentials));
 
         let oversized_current = SecretString::new("A".repeat(MAX_PASSWORD_LEN + 1));
         let oversized_err = auth
-            .rotate_credentials(&claims, &oversized_current, &new_pw, false)
+            .rotate_credentials(&claims, &oversized_current, &new_pw, None)
             .await
             .unwrap_err();
         assert!(matches!(oversized_err, ServerError::InvalidCredentials));

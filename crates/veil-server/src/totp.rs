@@ -267,12 +267,14 @@ impl TotpService {
 
     /// Generates a new RFC 6238 TOTP secret, encrypts it at rest bound to
     /// `user_id`, atomically stores a pending enrollment bound to `session_id`
-    /// with a short confirmation TTL, and returns the one-time `otpauth://` URI payload.
+    /// and `expected_credentials_version` with a short confirmation TTL, and
+    /// returns the one-time `otpauth://` URI payload.
     pub async fn begin_enrollment(
         &self,
         user_id: &UserId,
         username: &str,
         session_id: Uuid,
+        expected_credentials_version: i64,
     ) -> Result<TotpEnrollmentPayload, ServerError> {
         if let Some(existing) = self.store.find_totp_enrollment(user_id).await?
             && existing.confirmed
@@ -312,7 +314,10 @@ impl TotpService {
             enrolled_by_session_id: Some(session_id),
             pending_expires_at,
         };
-        let enrollment_generation = self.store.upsert_totp_enrollment(record).await?;
+        let enrollment_generation = self
+            .store
+            .upsert_totp_enrollment(record, expected_credentials_version, now)
+            .await?;
 
         tracing::info!(
             user_id = %user_id,

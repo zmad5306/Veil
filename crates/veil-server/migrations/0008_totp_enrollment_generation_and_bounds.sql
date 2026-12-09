@@ -26,5 +26,13 @@ CREATE INDEX IF NOT EXISTS idx_ephemeral_exchange_sessions_active
     ON ephemeral_exchange_sessions (expires_at)
     WHERE consumed_at IS NULL;
 
+CREATE INDEX IF NOT EXISTS idx_ephemeral_exchange_sessions_user_expires
+    ON ephemeral_exchange_sessions (user_id, expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_totp_enrollments_pending_session
+    ON totp_enrollments (enrolled_by_session_id)
+    WHERE enrolled_by_session_id IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_device_public_keys_user_enrolled
     ON device_public_keys (user_id, enrolled_at ASC, device_id ASC);
+

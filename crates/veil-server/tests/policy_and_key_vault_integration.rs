@@ -2970,12 +2970,28 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 pending_expires_at: Some(now + chrono::TimeDelta::seconds(300)),
             };
             let g1 = identity_store
-                .upsert_totp_enrollment(mk_pg_totp(pg_sids[2]))
+                .upsert_totp_enrollment(mk_pg_totp(pg_sids[2]), 1, now)
                 .await
                 .unwrap();
             assert_eq!(g1, 1);
+            // Stale credentials_version and nonexistent session fail closed atomically.
+            assert!(matches!(
+                identity_store
+                    .upsert_totp_enrollment(mk_pg_totp(active_sid), 99, now)
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "CREDENTIALS_CONFLICT",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                identity_store
+                    .upsert_totp_enrollment(mk_pg_totp(Uuid::new_v4()), 1, now)
+                    .await,
+                Err(ServerError::SessionInvalid)
+            ));
             let g2 = identity_store
-                .upsert_totp_enrollment(mk_pg_totp(active_sid))
+                .upsert_totp_enrollment(mk_pg_totp(active_sid), 1, now)
                 .await
                 .unwrap();
             assert_eq!(g2, 2);
@@ -3009,7 +3025,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             );
             assert!(matches!(
                 identity_store
-                    .upsert_totp_enrollment(mk_pg_totp(active_sid))
+                    .upsert_totp_enrollment(mk_pg_totp(active_sid), 1, now)
                     .await,
                 Err(ServerError::Conflict {
                     code: "TOTP_ALREADY_ENROLLED",
@@ -3017,7 +3033,21 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 })
             ));
 
-            // 159.4 + 159.3: rotate_password_hash guards credentials_version & confirmed-TOTP step-up.
+            // 159.4 + 159.3: rotate_password_hash guards credentials_version & live confirmed-TOTP step-up.
+            let pg_step_up_id = Uuid::new_v4();
+            identity_store
+                .create_step_up_assertion(veil_server::store::StepUpRecord {
+                    assertion_id: pg_step_up_id,
+                    session_id: active_sid,
+                    user_id: pg_user_id.clone(),
+                    token_hash: [0x99u8; 32],
+                    verified_time_step: 500,
+                    issued_at: now,
+                    expires_at: now + chrono::TimeDelta::seconds(300),
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
             assert!(matches!(
                 identity_store
                     .rotate_password_hash(PasswordRotation {
@@ -3025,7 +3055,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                         expected_credentials_version: 99,
                         new_password_hash: "$argon2id$v2".to_owned(),
                         keep_session_id: active_sid,
-                        totp_step_up_verified: true,
+                        step_up_assertion_id: Some(pg_step_up_id),
                         now,
                     })
                     .await,
@@ -3041,11 +3071,24 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                         expected_credentials_version: 1,
                         new_password_hash: "$argon2id$v2".to_owned(),
                         keep_session_id: active_sid,
-                        totp_step_up_verified: false,
+                        step_up_assertion_id: None,
                         now,
                     })
                     .await,
                 Err(ServerError::TotpStepUpRequired)
+            ));
+            assert!(matches!(
+                identity_store
+                    .rotate_password_hash(PasswordRotation {
+                        user_id: pg_user_id.clone(),
+                        expected_credentials_version: 1,
+                        new_password_hash: "$argon2id$v2".to_owned(),
+                        keep_session_id: active_sid,
+                        step_up_assertion_id: Some(pg_step_up_id),
+                        now: now + chrono::TimeDelta::seconds(301),
+                    })
+                    .await,
+                Err(ServerError::TotpStepUpExpired)
             ));
             let (rotated_ver, _) = identity_store
                 .rotate_password_hash(PasswordRotation {
@@ -3053,7 +3096,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                     expected_credentials_version: 1,
                     new_password_hash: "$argon2id$v2".to_owned(),
                     keep_session_id: active_sid,
-                    totp_step_up_verified: true,
+                    step_up_assertion_id: Some(pg_step_up_id),
                     now,
                 })
                 .await

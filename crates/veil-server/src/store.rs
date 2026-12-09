@@ -30,8 +30,8 @@ use crate::audit::{
 };
 use crate::auth::{AccountRole, AccountStatus};
 use crate::capability::{
-    EphemeralExchangeSession, ExchangeSessionBinding, ExchangeSessionStore,
-    MAX_CACHED_EXCHANGE_SESSIONS,
+    DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER, EphemeralExchangeSession, ExchangeSessionBinding,
+    ExchangeSessionStore, MAX_CACHED_EXCHANGE_SESSIONS,
 };
 use crate::config::DEFAULT_MAX_DEVICES_PER_USER;
 use crate::error::ServerError;
@@ -369,7 +369,7 @@ pub struct SessionCreationLimits {
 }
 
 /// Parameters for atomically rotating an account password under `credentials_version`,
-/// account status, caller-session liveness, and confirmed-TOTP step-up guards.
+/// account status, caller-session liveness, and live confirmed-TOTP step-up guards.
 #[derive(Clone)]
 pub struct PasswordRotation {
     /// Target user identifier.
@@ -380,8 +380,10 @@ pub struct PasswordRotation {
     pub new_password_hash: String,
     /// Caller's currently active session preserved across rotation.
     pub keep_session_id: Uuid,
-    /// Whether the caller verified a fresh `X-Veil-Step-Up` TOTP assertion for this request.
-    pub totp_step_up_verified: bool,
+    /// Verified `X-Veil-Step-Up` assertion identifier whose live unrevoked/unexpired
+    /// status is re-verified atomically inside the password-rotation transaction when
+    /// the account has confirmed TOTP enrollment.
+    pub step_up_assertion_id: Option<Uuid>,
     /// Current server timestamp.
     pub now: DateTime<Utc>,
 }
@@ -396,7 +398,7 @@ impl fmt::Debug for PasswordRotation {
             )
             .field("new_password_hash", &"[REDACTED]")
             .field("keep_session_id", &self.keep_session_id)
-            .field("totp_step_up_verified", &self.totp_step_up_verified)
+            .field("step_up_assertion_id", &self.step_up_assertion_id)
             .field("now", &self.now)
             .finish()
     }
@@ -437,7 +439,7 @@ pub trait IdentityStore: Send + Sync + fmt::Debug {
     ) -> Result<Option<AccountRecord>, ServerError>;
 
     /// Atomically verifies `expected_credentials_version`, active account status,
-    /// live `keep_session_id`, and confirmed-TOTP step-up requirement, replaces the
+    /// live `keep_session_id`, and live confirmed-TOTP step-up assertion, replaces the
     /// `Argon2id` password hash, increments `credentials_version`, and revokes all
     /// sessions other than `keep_session_id` (plus their step-ups).
     async fn rotate_password_hash(
@@ -485,13 +487,17 @@ pub trait IdentityStore: Send + Sync + fmt::Debug {
     async fn revoke_session(&self, session_id: Uuid, now: DateTime<Utc>)
     -> Result<(), ServerError>;
 
-    /// Atomically inserts a pending unconfirmed TOTP enrollment (`enrollment_generation = 1`)
+    /// Atomically verifies `accounts.status == Active`, `credentials_version == expected_credentials_version`,
+    /// and that `record.enrolled_by_session_id` is an active, unrevoked, unexpired session owned by
+    /// `record.user_id`, then inserts a pending unconfirmed TOTP enrollment (`enrollment_generation = 1`)
     /// or replaces an existing UNCONFIRMED enrollment (incrementing `enrollment_generation`).
     /// Fails closed with `409 TOTP_ALREADY_ENROLLED` if a confirmed enrollment already exists.
     /// Returns the committed `enrollment_generation`.
     async fn upsert_totp_enrollment(
         &self,
         record: TotpEnrollmentRecord,
+        expected_credentials_version: i64,
+        now: DateTime<Utc>,
     ) -> Result<i64, ServerError>;
 
     /// Loads a user's TOTP enrollment record, if any.
@@ -671,9 +677,24 @@ impl IdentityStore for InMemoryIdentityStore {
             .totp_by_user
             .get(rotation.user_id.as_str())
             .is_some_and(|rec| rec.confirmed)
-            && !rotation.totp_step_up_verified
         {
-            return Err(ServerError::TotpStepUpRequired);
+            let Some(assertion_id) = rotation.step_up_assertion_id else {
+                return Err(ServerError::TotpStepUpRequired);
+            };
+            let step_up = guard
+                .step_ups_by_hash
+                .values()
+                .find(|s| s.assertion_id == assertion_id)
+                .ok_or(ServerError::TotpStepUpInvalid)?;
+            if step_up.user_id != rotation.user_id
+                || step_up.session_id != rotation.keep_session_id
+                || step_up.revoked_at.is_some()
+            {
+                return Err(ServerError::TotpStepUpInvalid);
+            }
+            if rotation.now >= step_up.expires_at {
+                return Err(ServerError::TotpStepUpExpired);
+            }
         }
 
         let account = guard
@@ -922,6 +943,8 @@ impl IdentityStore for InMemoryIdentityStore {
     async fn upsert_totp_enrollment(
         &self,
         mut record: TotpEnrollmentRecord,
+        expected_credentials_version: i64,
+        now: DateTime<Utc>,
     ) -> Result<i64, ServerError> {
         if record.confirmed {
             return Err(ServerError::BadRequest {
@@ -930,7 +953,44 @@ impl IdentityStore for InMemoryIdentityStore {
                     .to_owned(),
             });
         }
+        let session_id = record
+            .enrolled_by_session_id
+            .ok_or(ServerError::SessionInvalid)?;
+
         let mut guard = self.state.write().await;
+
+        let account = guard
+            .accounts_by_id
+            .get(record.user_id.as_str())
+            .ok_or(ServerError::SessionInvalid)?;
+        if account.status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive {
+                status: account.status,
+            });
+        }
+        if account.credentials_version != expected_credentials_version {
+            return Err(ServerError::Conflict {
+                code: "CREDENTIALS_CONFLICT",
+                message:
+                    "account credentials were modified concurrently; retry with current credentials"
+                        .to_owned(),
+            });
+        }
+
+        let session = guard
+            .sessions_by_id
+            .get(&session_id)
+            .ok_or(ServerError::SessionInvalid)?;
+        if session.user_id != record.user_id {
+            return Err(ServerError::SessionInvalid);
+        }
+        if session.revoked_at.is_some() {
+            return Err(ServerError::SessionRevoked);
+        }
+        if now >= session.access_expires_at {
+            return Err(ServerError::SessionExpired);
+        }
+
         let next_gen = if let Some(existing) = guard.totp_by_user.get(record.user_id.as_str()) {
             if existing.confirmed {
                 return Err(ServerError::Conflict {
@@ -981,6 +1041,13 @@ impl IdentityStore for InMemoryIdentityStore {
         now: DateTime<Utc>,
     ) -> Result<TotpCommitOutcome, ServerError> {
         let mut guard = self.state.write().await;
+        if let Some(account) = guard.accounts_by_id.get(user_id.as_str())
+            && account.status != AccountStatus::Active
+        {
+            return Err(ServerError::AccountInactive {
+                status: account.status,
+            });
+        }
         let record = guard
             .totp_by_user
             .get_mut(user_id.as_str())
@@ -1561,7 +1628,7 @@ impl IdentityStore for PostgresIdentityStore {
 
         let account_row = sqlx::query(
             "SELECT status, credentials_version \
-             FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE",
+             FROM accounts WHERE user_id = $1 FOR UPDATE",
         )
         .bind(rotation.user_id.as_str())
         .fetch_optional(&mut *tx)
@@ -1629,8 +1696,41 @@ impl IdentityStore for PostgresIdentityStore {
                 })
                 .transpose()?
                 .unwrap_or(false);
-        if totp_confirmed && !rotation.totp_step_up_verified {
-            return Err(ServerError::TotpStepUpRequired);
+        if totp_confirmed {
+            let Some(assertion_id) = rotation.step_up_assertion_id else {
+                return Err(ServerError::TotpStepUpRequired);
+            };
+            let step_up_row = sqlx::query(
+                "SELECT user_id, session_id, expires_at, revoked_at \
+                 FROM step_up_assertions WHERE assertion_id = $1 FOR SHARE",
+            )
+            .bind(assertion_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("lock step_up_assertion for rotate_password_hash", &err))?
+            .ok_or(ServerError::TotpStepUpInvalid)?;
+
+            let step_up_user_id: String = step_up_row
+                .try_get("user_id")
+                .map_err(|err| map_sqlx_err("read step_up.user_id", &err))?;
+            let step_up_session_id: Uuid = step_up_row
+                .try_get("session_id")
+                .map_err(|err| map_sqlx_err("read step_up.session_id", &err))?;
+            let step_up_revoked_at: Option<DateTime<Utc>> = step_up_row
+                .try_get("revoked_at")
+                .map_err(|err| map_sqlx_err("read step_up.revoked_at", &err))?;
+            if step_up_user_id != rotation.user_id.as_str()
+                || step_up_session_id != rotation.keep_session_id
+                || step_up_revoked_at.is_some()
+            {
+                return Err(ServerError::TotpStepUpInvalid);
+            }
+            let step_up_expires_at: DateTime<Utc> = step_up_row
+                .try_get("expires_at")
+                .map_err(|err| map_sqlx_err("read step_up.expires_at", &err))?;
+            if rotation.now >= step_up_expires_at {
+                return Err(ServerError::TotpStepUpExpired);
+            }
         }
 
         let row = sqlx::query(
@@ -1979,9 +2079,12 @@ impl IdentityStore for PostgresIdentityStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn upsert_totp_enrollment(
         &self,
         record: TotpEnrollmentRecord,
+        expected_credentials_version: i64,
+        now: DateTime<Utc>,
     ) -> Result<i64, ServerError> {
         if record.confirmed {
             return Err(ServerError::BadRequest {
@@ -1990,6 +2093,74 @@ impl IdentityStore for PostgresIdentityStore {
                     .to_owned(),
             });
         }
+        let session_id = record
+            .enrolled_by_session_id
+            .ok_or(ServerError::SessionInvalid)?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_err("begin upsert_totp_enrollment tx", &err))?;
+
+        let account_row = sqlx::query(
+            "SELECT status, credentials_version \
+             FROM accounts WHERE user_id = $1 FOR SHARE",
+        )
+        .bind(record.user_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("lock account for upsert_totp_enrollment", &err))?
+        .ok_or(ServerError::SessionInvalid)?;
+
+        let raw_status: String = account_row
+            .try_get("status")
+            .map_err(|err| map_sqlx_err("read account.status", &err))?;
+        let status = AccountStatus::from_db_str(&raw_status)?;
+        if status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive { status });
+        }
+        let current_version: i64 = account_row
+            .try_get("credentials_version")
+            .map_err(|err| map_sqlx_err("read account.credentials_version", &err))?;
+        if current_version != expected_credentials_version {
+            return Err(ServerError::Conflict {
+                code: "CREDENTIALS_CONFLICT",
+                message:
+                    "account credentials were modified concurrently; retry with current credentials"
+                        .to_owned(),
+            });
+        }
+
+        let session_row = sqlx::query(
+            "SELECT user_id, revoked_at, access_expires_at \
+             FROM sessions WHERE session_id = $1 FOR SHARE",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("lock session for upsert_totp_enrollment", &err))?
+        .ok_or(ServerError::SessionInvalid)?;
+
+        let session_user_id: String = session_row
+            .try_get("user_id")
+            .map_err(|err| map_sqlx_err("read session.user_id", &err))?;
+        if session_user_id != record.user_id.as_str() {
+            return Err(ServerError::SessionInvalid);
+        }
+        let session_revoked_at: Option<DateTime<Utc>> = session_row
+            .try_get("revoked_at")
+            .map_err(|err| map_sqlx_err("read session.revoked_at", &err))?;
+        if session_revoked_at.is_some() {
+            return Err(ServerError::SessionRevoked);
+        }
+        let session_access_expires_at: DateTime<Utc> = session_row
+            .try_get("access_expires_at")
+            .map_err(|err| map_sqlx_err("read session.access_expires_at", &err))?;
+        if now >= session_access_expires_at {
+            return Err(ServerError::SessionExpired);
+        }
+
         let maybe_row = sqlx::query(
             "INSERT INTO totp_enrollments \
              (user_id, encrypted_seed, seed_nonce, key_version, enrollment_generation, \
@@ -2021,9 +2192,9 @@ impl IdentityStore for PostgresIdentityStore {
         .bind(record.key_version)
         .bind(record.created_at)
         .bind(record.updated_at)
-        .bind(record.enrolled_by_session_id)
+        .bind(Some(session_id))
         .bind(record.pending_expires_at)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|err| map_sqlx_err("upsert_totp_enrollment", &err))?;
 
@@ -2032,8 +2203,15 @@ impl IdentityStore for PostgresIdentityStore {
             message: "TOTP MFA is already enrolled and confirmed for this account".to_owned(),
         })?;
 
-        row.try_get::<i64, _>("enrollment_generation")
-            .map_err(|err| map_sqlx_err("read totp.enrollment_generation", &err))
+        let generation = row
+            .try_get::<i64, _>("enrollment_generation")
+            .map_err(|err| map_sqlx_err("read totp.enrollment_generation", &err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_err("commit upsert_totp_enrollment tx", &err))?;
+
+        Ok(generation)
     }
 
     async fn find_totp_enrollment(
@@ -2069,6 +2247,23 @@ impl IdentityStore for PostgresIdentityStore {
             .begin()
             .await
             .map_err(|err| map_sqlx_err("begin record_totp_success tx", &err))?;
+
+        // Lock `accounts` FOR SHARE before `totp_enrollments` FOR UPDATE so TOTP
+        // confirmation serializes cleanly against `rotate_password_hash` (`accounts FOR UPDATE`),
+        // closing the READ COMMITTED phantom-row window with zero deadlock risk.
+        let account_row = sqlx::query("SELECT status FROM accounts WHERE user_id = $1 FOR SHARE")
+            .bind(user_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_err("lock account for record_totp_success", &err))?
+            .ok_or(ServerError::SessionInvalid)?;
+        let raw_status: String = account_row
+            .try_get("status")
+            .map_err(|err| map_sqlx_err("read account.status", &err))?;
+        let status = AccountStatus::from_db_str(&raw_status)?;
+        if status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive { status });
+        }
 
         let row = sqlx::query(
             "SELECT enrollment_generation, confirmed, last_used_time_step, locked_until, \
@@ -6963,24 +7158,50 @@ impl AuditStore for PostgresAuditStore {
 pub struct PostgresExchangeSessionStore {
     pool: PgPool,
     max_sessions: usize,
+    max_sessions_per_user: usize,
 }
 
 impl PostgresExchangeSessionStore {
     /// Creates a PostgreSQL-backed [`ExchangeSessionStore`] over an existing pool
-    /// enforcing the default hard capacity (`MAX_CACHED_EXCHANGE_SESSIONS`).
+    /// enforcing the default hard capacity (`MAX_CACHED_EXCHANGE_SESSIONS`) and
+    /// per-user cap (`DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER`).
     #[must_use]
     pub const fn new(pool: PgPool) -> Self {
-        Self::with_max_sessions(pool, MAX_CACHED_EXCHANGE_SESSIONS)
+        Self::with_limits(
+            pool,
+            MAX_CACHED_EXCHANGE_SESSIONS,
+            DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER,
+        )
     }
 
     /// Creates a PostgreSQL-backed [`ExchangeSessionStore`] enforcing an explicit
     /// hard maximum number of tracked sessions (clamped to at least 1).
     #[must_use]
     pub const fn with_max_sessions(pool: PgPool, max_sessions: usize) -> Self {
-        let clamped = if max_sessions == 0 { 1 } else { max_sessions };
+        Self::with_limits(pool, max_sessions, DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER)
+    }
+
+    /// Creates a PostgreSQL-backed [`ExchangeSessionStore`] enforcing explicit
+    /// global and per-user active session ceilings (each clamped to at least 1,
+    /// and per-user clamped to `<= max_sessions`).
+    #[must_use]
+    pub const fn with_limits(
+        pool: PgPool,
+        max_sessions: usize,
+        max_sessions_per_user: usize,
+    ) -> Self {
+        let clamped_global = if max_sessions == 0 { 1 } else { max_sessions };
+        let clamped_per_user = if max_sessions_per_user == 0 {
+            1
+        } else if max_sessions_per_user > clamped_global {
+            clamped_global
+        } else {
+            max_sessions_per_user
+        };
         Self {
             pool,
-            max_sessions: clamped,
+            max_sessions: clamped_global,
+            max_sessions_per_user: clamped_per_user,
         }
     }
 
@@ -6989,10 +7210,17 @@ impl PostgresExchangeSessionStore {
     pub const fn max_sessions(&self) -> usize {
         self.max_sessions
     }
+
+    /// Returns the configured per-user active exchange session cap.
+    #[must_use]
+    pub const fn max_sessions_per_user(&self) -> usize {
+        self.max_sessions_per_user
+    }
 }
 
 #[async_trait]
 impl ExchangeSessionStore for PostgresExchangeSessionStore {
+    #[allow(clippy::too_many_lines)]
     async fn create_session(
         &self,
         user_id: UserId,
@@ -7009,6 +7237,7 @@ impl ExchangeSessionStore for PostgresExchangeSessionStore {
         let retrieval_nonce = generate_opaque_token().expose_secret().to_owned();
         let nonce_hash = hash_token(&retrieval_nonce);
         let max_sessions_i64 = i64::try_from(self.max_sessions).unwrap_or(i64::MAX);
+        let max_per_user_i64 = i64::try_from(self.max_sessions_per_user).unwrap_or(i64::MAX);
 
         let mut tx = self
             .pool
@@ -7029,39 +7258,117 @@ impl ExchangeSessionStore for PostgresExchangeSessionStore {
             .await
             .map_err(|err| map_sqlx_err("prune expired ephemeral exchange sessions", &err))?;
 
-        // Step 2: Check table count; only reclaim unexpired consumed rows when at capacity
-        // so normal replay detection still returns EXCHANGE_SESSION_REPLAYED.
+        // Step 2: Enforce per-user active (unconsumed, unexpired) session cap BEFORE
+        // touching global capacity or reclaiming any other tenant's consumed nonces.
+        let user_active_row = sqlx::query(
+            "SELECT COUNT(*)::BIGINT AS cnt \
+             FROM ephemeral_exchange_sessions \
+             WHERE user_id = $1 AND consumed_at IS NULL AND expires_at > $2",
+        )
+        .bind(user_id.as_str())
+        .bind(issued_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("count user active ephemeral exchange sessions", &err))?;
+        let user_active_count: i64 = user_active_row.try_get("cnt").map_err(|err| {
+            map_sqlx_err("read user active ephemeral exchange session count", &err)
+        })?;
+        if user_active_count >= max_per_user_i64 {
+            tx.commit()
+                .await
+                .map_err(|err| map_sqlx_err("commit exchange session cleanup tx", &err))?;
+            return Err(ServerError::TooManyRequests {
+                code: "EXCHANGE_SESSION_CAPACITY_EXCEEDED",
+                message: "too many active key-exchange sessions for this user; retry shortly"
+                    .to_owned(),
+                retry_after_secs: 5,
+            });
+        }
+
+        // Step 3: Bound per-user consumed rows (evicting only THIS user's oldest
+        // consumed nonces beyond `max_sessions_per_user`) so a single user looping
+        // create+consume cannot fill global capacity and flush other tenants' nonces.
+        sqlx::query(
+            "DELETE FROM ephemeral_exchange_sessions \
+             WHERE exchange_session_id IN ( \
+                 SELECT exchange_session_id \
+                 FROM ephemeral_exchange_sessions \
+                 WHERE user_id = $1 AND consumed_at IS NOT NULL \
+                 ORDER BY consumed_at DESC, issued_at DESC \
+                 OFFSET $2 \
+             )",
+        )
+        .bind(user_id.as_str())
+        .bind(max_per_user_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err("prune user consumed ephemeral exchange sessions", &err))?;
+
+        // Step 4: Check global table count; reclaim only caller's consumed rows first,
+        // then only the oldest global consumed rows needed to open a single slot.
         let total_row =
             sqlx::query("SELECT COUNT(*)::BIGINT AS cnt FROM ephemeral_exchange_sessions")
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|err| map_sqlx_err("count ephemeral exchange sessions", &err))?;
-        let total_count: i64 = total_row
+        let mut total_count: i64 = total_row
             .try_get("cnt")
             .map_err(|err| map_sqlx_err("read ephemeral exchange session count", &err))?;
 
         if total_count >= max_sessions_i64 {
-            sqlx::query("DELETE FROM ephemeral_exchange_sessions WHERE consumed_at IS NOT NULL")
-                .execute(&mut *tx)
-                .await
-                .map_err(|err| {
-                    map_sqlx_err("reclaim consumed ephemeral exchange sessions", &err)
-                })?;
+            sqlx::query(
+                "DELETE FROM ephemeral_exchange_sessions \
+                 WHERE user_id = $1 AND consumed_at IS NOT NULL",
+            )
+            .bind(user_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                map_sqlx_err("reclaim caller consumed ephemeral exchange sessions", &err)
+            })?;
+
+            total_count =
+                sqlx::query("SELECT COUNT(*)::BIGINT AS cnt FROM ephemeral_exchange_sessions")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|err| map_sqlx_err("recount ephemeral exchange sessions", &err))?
+                    .try_get("cnt")
+                    .map_err(|err| map_sqlx_err("read ephemeral exchange session recount", &err))?;
+        }
+
+        if total_count >= max_sessions_i64 {
+            let needed = total_count
+                .saturating_sub(max_sessions_i64)
+                .saturating_add(1);
+            sqlx::query(
+                "DELETE FROM ephemeral_exchange_sessions \
+                 WHERE exchange_session_id IN ( \
+                     SELECT exchange_session_id \
+                     FROM ephemeral_exchange_sessions \
+                     WHERE consumed_at IS NOT NULL \
+                     ORDER BY consumed_at ASC, issued_at ASC \
+                     LIMIT $1 \
+                 )",
+            )
+            .bind(needed)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                map_sqlx_err("reclaim oldest consumed ephemeral exchange sessions", &err)
+            })?;
 
             let active_row = sqlx::query(
                 "SELECT COUNT(*)::BIGINT AS cnt \
-                 FROM ephemeral_exchange_sessions \
-                 WHERE consumed_at IS NULL AND expires_at > $1",
+                 FROM ephemeral_exchange_sessions",
             )
-            .bind(issued_at)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|err| map_sqlx_err("count active ephemeral exchange sessions", &err))?;
-            let active_count: i64 = active_row.try_get("cnt").map_err(|err| {
-                map_sqlx_err("read active ephemeral exchange session count", &err)
+            .map_err(|err| map_sqlx_err("count remaining ephemeral exchange sessions", &err))?;
+            let remaining_count: i64 = active_row.try_get("cnt").map_err(|err| {
+                map_sqlx_err("read remaining ephemeral exchange session count", &err)
             })?;
 
-            if active_count >= max_sessions_i64 {
+            if remaining_count >= max_sessions_i64 {
                 // Persist cleanup before rejecting so repeated floods do not re-scan deleted rows.
                 tx.commit()
                     .await
@@ -7481,7 +7788,7 @@ mod tests {
         );
 
         let statements = split_sql_statements(MIGRATION_0008_SQL);
-        assert_eq!(statements.len(), 7);
+        assert_eq!(statements.len(), 9);
         assert!(
             statements[..4]
                 .iter()
@@ -7523,6 +7830,8 @@ mod tests {
         );
         assert!(sql_without_comments.contains("idx_sessions_user_created"));
         assert!(sql_without_comments.contains("idx_ephemeral_exchange_sessions_active"));
+        assert!(sql_without_comments.contains("idx_ephemeral_exchange_sessions_user_expires"));
+        assert!(sql_without_comments.contains("idx_totp_enrollments_pending_session"));
         assert!(sql_without_comments.contains("idx_device_public_keys_user_enrolled"));
 
         for forbidden_col in [
@@ -7674,7 +7983,7 @@ mod tests {
                 expected_credentials_version: 0,
                 new_password_hash: "$argon2id$v2".to_owned(),
                 keep_session_id: keep_sid,
-                totp_step_up_verified: false,
+                step_up_assertion_id: None,
                 now,
             })
             .await;
@@ -7693,31 +8002,35 @@ mod tests {
                 expected_credentials_version: 1,
                 new_password_hash: "$argon2id$v2".to_owned(),
                 keep_session_id: keep_sid,
-                totp_step_up_verified: false,
+                step_up_assertion_id: None,
                 now: now + TimeDelta::seconds(901),
             })
             .await;
         assert!(matches!(expired, Err(ServerError::SessionExpired)));
 
-        // Enroll and confirm TOTP -> rotation without totp_step_up_verified MUST fail closed.
+        // Enroll and confirm TOTP -> rotation without live step_up_assertion_id MUST fail closed.
         let enrollment_gen = store
-            .upsert_totp_enrollment(TotpEnrollmentRecord {
-                user_id: user_id.clone(),
-                encrypted_seed: vec![1, 2, 3],
-                seed_nonce: [9u8; 12],
-                key_version: 1,
-                enrollment_generation: 1,
-                confirmed: false,
-                last_used_time_step: None,
-                failed_attempts: 0,
-                window_started_at: None,
-                locked_until: None,
-                created_at: now,
-                updated_at: now,
-                confirmed_at: None,
-                enrolled_by_session_id: Some(keep_sid),
-                pending_expires_at: Some(now + TimeDelta::seconds(600)),
-            })
+            .upsert_totp_enrollment(
+                TotpEnrollmentRecord {
+                    user_id: user_id.clone(),
+                    encrypted_seed: vec![1, 2, 3],
+                    seed_nonce: [9u8; 12],
+                    key_version: 1,
+                    enrollment_generation: 1,
+                    confirmed: false,
+                    last_used_time_step: None,
+                    failed_attempts: 0,
+                    window_started_at: None,
+                    locked_until: None,
+                    created_at: now,
+                    updated_at: now,
+                    confirmed_at: None,
+                    enrolled_by_session_id: Some(keep_sid),
+                    pending_expires_at: Some(now + TimeDelta::seconds(600)),
+                },
+                1,
+                now,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -7734,7 +8047,7 @@ mod tests {
                 expected_credentials_version: 1,
                 new_password_hash: "$argon2id$v2".to_owned(),
                 keep_session_id: keep_sid,
-                totp_step_up_verified: false,
+                step_up_assertion_id: None,
                 now,
             })
             .await;
@@ -7743,14 +8056,104 @@ mod tests {
             Err(ServerError::TotpStepUpRequired)
         ));
 
-        // With totp_step_up_verified == true, rotation succeeds and increments version to 2.
+        // Unknown step_up_assertion_id -> TotpStepUpInvalid.
+        let unknown_step_up = store
+            .rotate_password_hash(PasswordRotation {
+                user_id: user_id.clone(),
+                expected_credentials_version: 1,
+                new_password_hash: "$argon2id$v2".to_owned(),
+                keep_session_id: keep_sid,
+                step_up_assertion_id: Some(Uuid::new_v4()),
+                now,
+            })
+            .await;
+        assert!(matches!(
+            unknown_step_up,
+            Err(ServerError::TotpStepUpInvalid)
+        ));
+
+        // Expired step_up_assertion_id -> TotpStepUpExpired.
+        let expired_step_up_id = Uuid::new_v4();
+        store
+            .create_step_up_assertion(StepUpRecord {
+                assertion_id: expired_step_up_id,
+                session_id: keep_sid,
+                user_id: user_id.clone(),
+                token_hash: [0x51; 32],
+                verified_time_step: 100,
+                issued_at: now - TimeDelta::seconds(300),
+                expires_at: now - TimeDelta::seconds(1),
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        let expired_step_up = store
+            .rotate_password_hash(PasswordRotation {
+                user_id: user_id.clone(),
+                expected_credentials_version: 1,
+                new_password_hash: "$argon2id$v2".to_owned(),
+                keep_session_id: keep_sid,
+                step_up_assertion_id: Some(expired_step_up_id),
+                now,
+            })
+            .await;
+        assert!(matches!(
+            expired_step_up,
+            Err(ServerError::TotpStepUpExpired)
+        ));
+
+        // Revoked step_up_assertion_id -> TotpStepUpInvalid.
+        let revoked_step_up_id = Uuid::new_v4();
+        store
+            .create_step_up_assertion(StepUpRecord {
+                assertion_id: revoked_step_up_id,
+                session_id: keep_sid,
+                user_id: user_id.clone(),
+                token_hash: [0x52; 32],
+                verified_time_step: 101,
+                issued_at: now,
+                expires_at: now + TimeDelta::seconds(300),
+                revoked_at: Some(now),
+            })
+            .await
+            .unwrap();
+        let revoked_step_up = store
+            .rotate_password_hash(PasswordRotation {
+                user_id: user_id.clone(),
+                expected_credentials_version: 1,
+                new_password_hash: "$argon2id$v2".to_owned(),
+                keep_session_id: keep_sid,
+                step_up_assertion_id: Some(revoked_step_up_id),
+                now,
+            })
+            .await;
+        assert!(matches!(
+            revoked_step_up,
+            Err(ServerError::TotpStepUpInvalid)
+        ));
+
+        // With a live, unrevoked, unexpired step_up_assertion_id bound to keep_sid, rotation succeeds.
+        let live_step_up_id = Uuid::new_v4();
+        store
+            .create_step_up_assertion(StepUpRecord {
+                assertion_id: live_step_up_id,
+                session_id: keep_sid,
+                user_id: user_id.clone(),
+                token_hash: [0x53; 32],
+                verified_time_step: 102,
+                issued_at: now,
+                expires_at: now + TimeDelta::seconds(300),
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
         let (new_ver, _) = store
             .rotate_password_hash(PasswordRotation {
                 user_id: user_id.clone(),
                 expected_credentials_version: 1,
                 new_password_hash: "$argon2id$v2".to_owned(),
                 keep_session_id: keep_sid,
-                totp_step_up_verified: true,
+                step_up_assertion_id: Some(live_step_up_id),
                 now,
             })
             .await
@@ -7765,7 +8168,7 @@ mod tests {
                 expected_credentials_version: 2,
                 new_password_hash: "$argon2id$v3".to_owned(),
                 keep_session_id: keep_sid,
-                totp_step_up_verified: true,
+                step_up_assertion_id: Some(live_step_up_id),
                 now,
             })
             .await;
@@ -7773,12 +8176,52 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn in_memory_totp_enrollment_generation_guards_upsert_success_and_failure() {
         let store = InMemoryIdentityStore::new();
         let now = Utc::now();
         let user_id = UserId::new("usr_totp_gen_1").unwrap();
         let sid_a = Uuid::new_v4();
         let sid_b = Uuid::new_v4();
+
+        store
+            .create_account(AccountRecord {
+                user_id: user_id.clone(),
+                username: "totp_gen@veil.test".to_owned(),
+                password_hash: "$argon2id$v1".to_owned(),
+                role: AccountRole::User,
+                status: AccountStatus::Active,
+                credentials_version: 1,
+                created_at: now,
+                updated_at: now,
+                status_changed_at: None,
+            })
+            .await
+            .unwrap();
+        let limits = SessionCreationLimits {
+            max_active_per_user: 4,
+            max_retained_per_user: 8,
+        };
+        for (idx, sid) in [(1u8, sid_a), (2u8, sid_b)] {
+            store
+                .create_session(
+                    SessionRecord {
+                        session_id: sid,
+                        user_id: user_id.clone(),
+                        access_token_hash: [0x60 + idx; 32],
+                        refresh_token_hash: [0x70 + idx; 32],
+                        access_expires_at: now + TimeDelta::seconds(900),
+                        refresh_expires_at: now + TimeDelta::seconds(3600),
+                        revoked_at: None,
+                        created_at: now,
+                        last_refreshed_at: None,
+                    },
+                    1,
+                    limits,
+                )
+                .await
+                .unwrap();
+        }
 
         let mk_pending = |sid: Uuid, exp: DateTime<Utc>| TotpEnrollmentRecord {
             user_id: user_id.clone(),
@@ -7798,15 +8241,48 @@ mod tests {
             pending_expires_at: Some(exp),
         };
 
+        // Stale credentials_version -> 409 CREDENTIALS_CONFLICT (closes TOCTOU).
+        assert!(matches!(
+            store
+                .upsert_totp_enrollment(mk_pending(sid_a, now + TimeDelta::seconds(300)), 99, now)
+                .await,
+            Err(ServerError::Conflict {
+                code: "CREDENTIALS_CONFLICT",
+                ..
+            })
+        ));
+        // Nonexistent session -> SessionInvalid (never FK 500).
+        assert!(matches!(
+            store
+                .upsert_totp_enrollment(
+                    mk_pending(Uuid::new_v4(), now + TimeDelta::seconds(300)),
+                    1,
+                    now
+                )
+                .await,
+            Err(ServerError::SessionInvalid)
+        ));
+        // Expired session -> SessionExpired.
+        assert!(matches!(
+            store
+                .upsert_totp_enrollment(
+                    mk_pending(sid_a, now + TimeDelta::seconds(300)),
+                    1,
+                    now + TimeDelta::seconds(901)
+                )
+                .await,
+            Err(ServerError::SessionExpired)
+        ));
+
         let gen1 = store
-            .upsert_totp_enrollment(mk_pending(sid_a, now + TimeDelta::seconds(300)))
+            .upsert_totp_enrollment(mk_pending(sid_a, now + TimeDelta::seconds(300)), 1, now)
             .await
             .unwrap();
         assert_eq!(gen1, 1);
 
         // Unconfirmed re-enrollment increments generation 1 -> 2.
         let gen2 = store
-            .upsert_totp_enrollment(mk_pending(sid_b, now + TimeDelta::seconds(300)))
+            .upsert_totp_enrollment(mk_pending(sid_b, now + TimeDelta::seconds(300)), 1, now)
             .await
             .unwrap();
         assert_eq!(gen2, 2);
@@ -7868,7 +8344,7 @@ mod tests {
 
         // Subsequent upsert_totp_enrollment on confirmed enrollment MUST fail closed with 409.
         let overwrite = store
-            .upsert_totp_enrollment(mk_pending(sid_b, now + TimeDelta::seconds(300)))
+            .upsert_totp_enrollment(mk_pending(sid_b, now + TimeDelta::seconds(300)), 1, now)
             .await;
         assert!(matches!(
             overwrite,
@@ -7949,23 +8425,27 @@ mod tests {
             if idx == 0 {
                 // Bind a pending TOTP enrollment to session 0 to verify ON DELETE SET NULL mirror.
                 store
-                    .upsert_totp_enrollment(TotpEnrollmentRecord {
-                        user_id: user_id.clone(),
-                        encrypted_seed: vec![1, 2, 3],
-                        seed_nonce: [5u8; 12],
-                        key_version: 1,
-                        enrollment_generation: 1,
-                        confirmed: false,
-                        last_used_time_step: None,
-                        failed_attempts: 0,
-                        window_started_at: None,
-                        locked_until: None,
-                        created_at: ts,
-                        updated_at: ts,
-                        confirmed_at: None,
-                        enrolled_by_session_id: Some(sid),
-                        pending_expires_at: Some(ts + TimeDelta::seconds(600)),
-                    })
+                    .upsert_totp_enrollment(
+                        TotpEnrollmentRecord {
+                            user_id: user_id.clone(),
+                            encrypted_seed: vec![1, 2, 3],
+                            seed_nonce: [5u8; 12],
+                            key_version: 1,
+                            enrollment_generation: 1,
+                            confirmed: false,
+                            last_used_time_step: None,
+                            failed_attempts: 0,
+                            window_started_at: None,
+                            locked_until: None,
+                            created_at: ts,
+                            updated_at: ts,
+                            confirmed_at: None,
+                            enrolled_by_session_id: Some(sid),
+                            pending_expires_at: Some(ts + TimeDelta::seconds(600)),
+                        },
+                        1,
+                        ts,
+                    )
                     .await
                     .unwrap();
             }

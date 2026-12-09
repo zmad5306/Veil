@@ -6,10 +6,10 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::hash::Hash;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -147,6 +147,27 @@ enum AuthRateLimitKey {
     UnknownSource,
 }
 
+/// Normalizes a client IP address for rate-limit bucketing:
+/// - IPv4 addresses (and IPv4-mapped IPv6 addresses) are keyed by exact IPv4 address.
+/// - Native IPv6 addresses are masked to their `/64` network prefix so `/128` interface-ID
+///   rotation within a single allocation cannot bypass rate limits or saturate buckets.
+fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let octets = v6.octets();
+                IpAddr::V6(Ipv6Addr::from([
+                    octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6],
+                    octets[7], 0, 0, 0, 0, 0, 0, 0, 0,
+                ]))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AuditDenialThrottleKey {
     actor_user_id: String,
@@ -160,35 +181,102 @@ struct WindowCounter {
     count: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaturationPolicy {
+    /// Reject new unseen keys with `Err(retry_after_secs)` when all buckets hold active
+    /// windows instead of evicting active rate-limited buckets (fail-closed).
+    FailClosed,
+    /// Evict the oldest live bucket in O(1) when saturated (suitable for audit-denial
+    /// throttling where shedding an older throttle bucket only permits writing an audit row).
+    EvictOldest,
+}
+
+#[derive(Debug)]
+struct LimiterInner<K> {
+    map: HashMap<K, WindowCounter>,
+    /// FIFO queue of `(key, window_started_at)` snapshots. Because `window_secs` is
+    /// constant, entries expire in FIFO order under monotonic time, enabling amortized
+    /// O(1) expiry pruning and O(1) oldest-bucket inspection without scanning `map`.
+    order: VecDeque<(K, DateTime<Utc>)>,
+}
+
 #[derive(Debug)]
 struct BoundedWindowLimiter<K> {
     max_per_window: u32,
     window_secs: i64,
     max_buckets: usize,
-    buckets: Mutex<HashMap<K, WindowCounter>>,
+    saturation_policy: SaturationPolicy,
+    inner: Mutex<LimiterInner<K>>,
 }
 
 impl<K> BoundedWindowLimiter<K>
 where
     K: Eq + Hash + Clone,
 {
-    fn new(max_per_window: u32, window_secs: i64, max_buckets: usize) -> Self {
+    fn new(
+        max_per_window: u32,
+        window_secs: i64,
+        max_buckets: usize,
+        saturation_policy: SaturationPolicy,
+    ) -> Self {
         Self {
             max_per_window: max_per_window.max(1),
             window_secs: window_secs.max(1),
             max_buckets: max_buckets.max(1),
-            buckets: Mutex::new(HashMap::new()),
+            saturation_policy,
+            inner: Mutex::new(LimiterInner {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn prune_expired_front(inner: &mut LimiterInner<K>, now: DateTime<Utc>, window: TimeDelta) {
+        while let Some((front_key, queued_at)) = inner.order.front() {
+            match inner.map.get(front_key) {
+                None => {
+                    inner.order.pop_front();
+                }
+                Some(current) if current.window_started_at != *queued_at => {
+                    // Stale queue snapshot superseded by a refreshed window for the same key.
+                    inner.order.pop_front();
+                }
+                Some(current)
+                    if now >= current.window_started_at + window
+                        || now < current.window_started_at =>
+                {
+                    if let Some((expired_key, _)) = inner.order.pop_front() {
+                        inner.map.remove(&expired_key);
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn compact_order_if_bloated(inner: &mut LimiterInner<K>, max_buckets: usize) {
+        // Bound tombstones in `order` when hot keys repeatedly roll over windows while
+        // older keys remain live. Triggering at 4x `max_buckets` ensures amortized O(1).
+        let threshold = max_buckets.saturating_mul(4).max(16);
+        if inner.order.len() >= threshold {
+            let map = &inner.map;
+            inner.order.retain(|(k, queued_at)| {
+                map.get(k)
+                    .is_some_and(|entry| entry.window_started_at == *queued_at)
+            });
         }
     }
 
     fn check_and_record(&self, key: K, now: DateTime<Utc>) -> Result<(), u64> {
-        let mut map = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let window = TimeDelta::seconds(self.window_secs);
 
-        if let Some(entry) = map.get_mut(&key) {
+        if let Some(entry) = inner.map.get_mut(&key) {
             if now >= entry.window_started_at + window || now < entry.window_started_at {
                 entry.window_started_at = now;
                 entry.count = 1;
+                inner.order.push_back((key, now));
+                Self::compact_order_if_bloated(&mut inner, self.max_buckets);
                 return Ok(());
             }
             if entry.count >= self.max_per_window {
@@ -201,33 +289,43 @@ where
             return Ok(());
         }
 
-        if map.len() >= self.max_buckets {
-            map.retain(|_, v| now < v.window_started_at + window && now >= v.window_started_at);
-            if map.len() >= self.max_buckets
-                && let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, v)| v.window_started_at)
-                    .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
+        // Amortized O(1) FIFO expiry pruning before checking saturation.
+        Self::prune_expired_front(&mut inner, now, window);
+
+        if inner.map.len() >= self.max_buckets {
+            match self.saturation_policy {
+                SaturationPolicy::FailClosed => {
+                    let retry_after = inner.order.front().map_or(1, |(_, started_at)| {
+                        (*started_at + window - now).num_seconds().max(1)
+                    });
+                    return Err(u64::try_from(retry_after).unwrap_or(1));
+                }
+                SaturationPolicy::EvictOldest => {
+                    if let Some((oldest_key, _)) = inner.order.pop_front() {
+                        inner.map.remove(&oldest_key);
+                    }
+                }
             }
         }
 
-        map.insert(
-            key,
+        inner.map.insert(
+            key.clone(),
             WindowCounter {
                 window_started_at: now,
                 count: 1,
             },
         );
+        inner.order.push_back((key, now));
+        Self::compact_order_if_bloated(&mut inner, self.max_buckets);
         Ok(())
     }
 
     #[cfg(test)]
     fn bucket_count(&self) -> usize {
-        self.buckets
+        self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .map
             .len()
     }
 }
@@ -313,14 +411,16 @@ impl AppState {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
         let max_exchange_sessions = config.max_exchange_sessions;
+        let max_exchange_sessions_per_user = config.max_exchange_sessions_per_user;
         Self::with_all_stores(
             config,
             store,
             policy_store,
             key_vault,
             audit_store,
-            Arc::new(ExchangeSessionManager::with_max_sessions(
+            Arc::new(ExchangeSessionManager::with_limits(
                 max_exchange_sessions,
+                max_exchange_sessions_per_user,
             )),
             clock,
         )
@@ -353,11 +453,13 @@ impl AppState {
             config.auth_rate_limit_max_requests,
             config.auth_rate_limit_window_secs,
             MAX_AUTH_RATE_LIMIT_BUCKETS,
+            SaturationPolicy::FailClosed,
         ));
         let audit_denial_throttler = Arc::new(BoundedWindowLimiter::new(
             config.audit_denial_burst,
             config.audit_denial_window_secs,
             MAX_AUDIT_DENIAL_THROTTLE_BUCKETS,
+            SaturationPolicy::EvictOldest,
         ));
         Ok(Self {
             config,
@@ -391,9 +493,12 @@ impl AppState {
                 config.max_devices_per_user,
             ));
         let audit_store: Arc<dyn AuditStore> = Arc::new(PostgresAuditStore::new(pool.clone()));
-        let exchange_sessions: Arc<dyn ExchangeSessionStore> = Arc::new(
-            PostgresExchangeSessionStore::with_max_sessions(pool, config.max_exchange_sessions),
-        );
+        let exchange_sessions: Arc<dyn ExchangeSessionStore> =
+            Arc::new(PostgresExchangeSessionStore::with_limits(
+                pool,
+                config.max_exchange_sessions,
+                config.max_exchange_sessions_per_user,
+            ));
         Self::with_all_stores(
             config,
             identity_store,
@@ -1683,6 +1788,7 @@ fn enforce_auth_rate_limit(
 ) -> Result<(), ServerError> {
     let key = observed_ip
         .rate_limit_source_ip()
+        .map(normalize_rate_limit_ip)
         .map_or(AuthRateLimitKey::UnknownSource, AuthRateLimitKey::Ip);
     state
         .auth_rate_limiter
@@ -1856,19 +1962,19 @@ async fn rotate_credentials_handler(
         .await?
         .is_some_and(|rec| rec.confirmed);
 
-    let totp_step_up_verified = if totp_enrolled {
+    let step_up_assertion_id = if totp_enrolled {
         let header_name = HeaderName::from_static(STEP_UP_HEADER);
         let raw_step_up = headers
             .get(&header_name)
             .and_then(|val| val.to_str().ok())
             .map(str::trim);
-        let _step_up = state
+        let step_up = state
             .totp
             .validate_step_up_token(&claims.user_id, claims.session_id, raw_step_up)
             .await?;
-        true
+        Some(step_up.assertion_id)
     } else {
-        false
+        None
     };
 
     let result = state
@@ -1877,7 +1983,7 @@ async fn rotate_credentials_handler(
             &claims,
             &payload.current_password,
             &payload.new_password,
-            totp_step_up_verified,
+            step_up_assertion_id,
         )
         .await?;
     Ok(Json(result))
@@ -1907,13 +2013,18 @@ async fn totp_enroll_handler(
         });
     }
 
-    state
+    let expected_credentials_version = state
         .auth
         .verify_current_password(&claims.user_id, &payload.current_password)
         .await?;
     let payload = state
         .totp
-        .begin_enrollment(&claims.user_id, &claims.username, claims.session_id)
+        .begin_enrollment(
+            &claims.user_id,
+            &claims.username,
+            claims.session_id,
+            expected_credentials_version,
+        )
         .await?;
     Ok(Json(payload))
 }
@@ -5277,37 +5388,115 @@ mod tests {
     }
 
     #[test]
-    fn bounded_window_limiter_enforces_burst_window_reset_and_max_bucket_cap() {
-        let limiter = BoundedWindowLimiter::new(2, 60, 4);
+    fn bounded_window_limiter_enforces_burst_window_reset_fail_closed_and_ipv6_64() {
+        // 1. EvictOldest mode (used for audit-denial throttling) bounds buckets in O(1).
+        let evict_limiter = BoundedWindowLimiter::new(2, 60, 4, SaturationPolicy::EvictOldest);
         let t0 = Utc::now();
 
-        assert_eq!(limiter.check_and_record("alice".to_owned(), t0), Ok(()));
         assert_eq!(
-            limiter.check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(5)),
+            evict_limiter.check_and_record("alice".to_owned(), t0),
             Ok(())
         );
-        let retry = limiter
+        assert_eq!(
+            evict_limiter.check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(5)),
+            Ok(())
+        );
+        let retry = evict_limiter
             .check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(10))
             .unwrap_err();
         assert!((49..=50).contains(&retry));
 
         // Window expiry resets the counter.
         assert_eq!(
-            limiter.check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(61)),
+            evict_limiter.check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(61)),
             Ok(())
         );
 
         // Hard bucket cap prevents attacker key-rotation OOM.
         for idx in 0..50u32 {
             assert_eq!(
-                limiter.check_and_record(format!("attacker_{idx}"), t0 + TimeDelta::seconds(62)),
+                evict_limiter
+                    .check_and_record(format!("attacker_{idx}"), t0 + TimeDelta::seconds(62)),
                 Ok(())
             );
             assert!(
-                limiter.bucket_count() <= 4,
+                evict_limiter.bucket_count() <= 4,
                 "bucket count must never exceed max_buckets"
             );
         }
+
+        // 2. FailClosed mode (used for auth_rate_limiter) rejects unseen keys when saturated
+        //    and NEVER evicts active rate-limited buckets.
+        let auth_limiter = BoundedWindowLimiter::new(1, 60, 2, SaturationPolicy::FailClosed);
+        assert_eq!(
+            auth_limiter.check_and_record("victim_or_attacker_1".to_owned(), t0),
+            Ok(())
+        );
+        assert_eq!(
+            auth_limiter.check_and_record(
+                "victim_or_attacker_2".to_owned(),
+                t0 + TimeDelta::seconds(1)
+            ),
+            Ok(())
+        );
+        // Active bucket 1 is rate-limited.
+        assert!(
+            auth_limiter
+                .check_and_record(
+                    "victim_or_attacker_1".to_owned(),
+                    t0 + TimeDelta::seconds(2)
+                )
+                .is_err()
+        );
+        // Saturated limiter MUST fail closed for a brand-new key instead of evicting bucket 1.
+        for idx in 0..10u32 {
+            assert!(
+                auth_limiter
+                    .check_and_record(format!("flood_{idx}"), t0 + TimeDelta::seconds(3))
+                    .is_err()
+            );
+            assert_eq!(auth_limiter.bucket_count(), 2);
+        }
+        // Bucket 1 MUST still be rate-limited (was never evicted by the flood).
+        assert!(
+            auth_limiter
+                .check_and_record(
+                    "victim_or_attacker_1".to_owned(),
+                    t0 + TimeDelta::seconds(4)
+                )
+                .is_err()
+        );
+        // Once the window expires, FIFO pruning frees capacity and admits new keys cleanly.
+        assert_eq!(
+            auth_limiter.check_and_record("after_expiry".to_owned(), t0 + TimeDelta::seconds(62)),
+            Ok(())
+        );
+        assert_eq!(auth_limiter.bucket_count(), 1);
+
+        // 3. IPv6 /64 normalization collapses /128 interface-ID rotations into one bucket,
+        //    while preserving IPv4-mapped IPv6 addresses as distinct IPv4 keys.
+        let v6_a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:0012:ffff:ffff:ffff:fffe".parse().unwrap();
+        let v6_other_subnet: IpAddr = "2001:db8:abcd:0013::1".parse().unwrap();
+        assert_eq!(normalize_rate_limit_ip(v6_a), normalize_rate_limit_ip(v6_b));
+        assert_eq!(
+            normalize_rate_limit_ip(v6_a),
+            "2001:db8:abcd:0012::".parse::<IpAddr>().unwrap()
+        );
+        assert_ne!(
+            normalize_rate_limit_ip(v6_a),
+            normalize_rate_limit_ip(v6_other_subnet)
+        );
+        let v4_mapped_1: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        let v4_mapped_2: IpAddr = "::ffff:192.0.2.11".parse().unwrap();
+        assert_eq!(
+            normalize_rate_limit_ip(v4_mapped_1),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        assert_ne!(
+            normalize_rate_limit_ip(v4_mapped_1),
+            normalize_rate_limit_ip(v4_mapped_2)
+        );
     }
 
     #[tokio::test]
@@ -5353,23 +5542,27 @@ mod tests {
         let now = clock.now();
 
         let gen1 = store
-            .upsert_totp_enrollment(TotpEnrollmentRecord {
-                user_id: user_id.clone(),
-                encrypted_seed: vec![0xAA; 36],
-                seed_nonce: [0xBB; 12],
-                key_version: 1,
-                enrollment_generation: 1,
-                confirmed: false,
-                last_used_time_step: None,
-                failed_attempts: 0,
-                window_started_at: None,
-                locked_until: None,
-                created_at: now,
-                updated_at: now,
-                confirmed_at: None,
-                enrolled_by_session_id: Some(claims.session_id),
-                pending_expires_at: Some(now + TimeDelta::seconds(300)),
-            })
+            .upsert_totp_enrollment(
+                TotpEnrollmentRecord {
+                    user_id: user_id.clone(),
+                    encrypted_seed: vec![0xAA; 36],
+                    seed_nonce: [0xBB; 12],
+                    key_version: 1,
+                    enrollment_generation: 1,
+                    confirmed: false,
+                    last_used_time_step: None,
+                    failed_attempts: 0,
+                    window_started_at: None,
+                    locked_until: None,
+                    created_at: now,
+                    updated_at: now,
+                    confirmed_at: None,
+                    enrolled_by_session_id: Some(claims.session_id),
+                    pending_expires_at: Some(now + TimeDelta::seconds(300)),
+                },
+                1,
+                now,
+            )
             .await
             .unwrap();
         let commit = store

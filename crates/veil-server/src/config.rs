@@ -83,6 +83,10 @@ pub const DEFAULT_MAX_DEVICES_PER_USER: usize = 64;
 /// Default maximum tracked ephemeral key-exchange sessions across the store.
 pub const DEFAULT_MAX_EXCHANGE_SESSIONS: usize = crate::capability::MAX_CACHED_EXCHANGE_SESSIONS;
 
+/// Default maximum concurrent active ephemeral key-exchange sessions per user.
+pub const DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER: usize =
+    crate::capability::DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER;
+
 /// Default per-principal burst of denied-request audit events per window before throttling.
 pub const DEFAULT_AUDIT_DENIAL_BURST: u32 = 10;
 
@@ -244,6 +248,8 @@ pub struct ServerConfig {
     pub max_devices_per_user: usize,
     /// Maximum tracked ephemeral exchange sessions (`VEIL_MAX_EXCHANGE_SESSIONS`).
     pub max_exchange_sessions: usize,
+    /// Maximum concurrent active ephemeral exchange sessions per user (`VEIL_MAX_EXCHANGE_SESSIONS_PER_USER`).
+    pub max_exchange_sessions_per_user: usize,
     /// Per-principal denied-request audit burst before throttling (`VEIL_AUDIT_DENIAL_BURST`).
     pub audit_denial_burst: u32,
     /// Per-principal denied-request audit throttle window in seconds (`VEIL_AUDIT_DENIAL_WINDOW_SECS`).
@@ -278,21 +284,27 @@ impl ServerConfig {
             lookup("VEIL_ALLOW_INSECURE_DEV_DEFAULTS").as_deref(),
         )?;
 
+        let dev_default_totp_key = parse_hex_key32(
+            "DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX",
+            DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX,
+        )?;
+        let zero_totp_key = SecretBytes32::new([0u8; 32]);
+
         let (totp_encryption_key, using_dev_totp_key) = if let Some(raw_hex) =
             lookup("VEIL_TOTP_ENCRYPTION_KEY").filter(|v| !v.trim().is_empty())
         {
-            (
-                parse_hex_key32("VEIL_TOTP_ENCRYPTION_KEY", &raw_hex)?,
-                false,
-            )
+            let parsed = parse_hex_key32("VEIL_TOTP_ENCRYPTION_KEY", &raw_hex)?;
+            let is_insecure_key = parsed == zero_totp_key || parsed == dev_default_totp_key;
+            if is_insecure_key && !allow_insecure_dev_defaults {
+                return Err(CoreError::InvalidConfig(
+                    "VEIL_TOTP_ENCRYPTION_KEY must not be all-zero or the public development default key \
+                     (set VEIL_ALLOW_INSECURE_DEV_DEFAULTS=true only for isolated local development)"
+                        .to_owned(),
+                ));
+            }
+            (parsed, is_insecure_key)
         } else if allow_insecure_dev_defaults {
-            (
-                parse_hex_key32(
-                    "DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX",
-                    DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX,
-                )?,
-                true,
-            )
+            (dev_default_totp_key, true)
         } else {
             return Err(CoreError::InvalidConfig(
                 "VEIL_TOTP_ENCRYPTION_KEY must be set to a 64-hex-char (256-bit) key \
@@ -424,6 +436,12 @@ impl ServerConfig {
             lookup("VEIL_MAX_EXCHANGE_SESSIONS").as_deref(),
             DEFAULT_MAX_EXCHANGE_SESSIONS,
         )?;
+        let max_exchange_sessions_per_user = parse_positive_usize(
+            "VEIL_MAX_EXCHANGE_SESSIONS_PER_USER",
+            lookup("VEIL_MAX_EXCHANGE_SESSIONS_PER_USER").as_deref(),
+            DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER.min(max_exchange_sessions),
+        )?
+        .min(max_exchange_sessions);
         let audit_denial_burst = parse_positive_u32(
             "VEIL_AUDIT_DENIAL_BURST",
             lookup("VEIL_AUDIT_DENIAL_BURST").as_deref(),
@@ -465,6 +483,7 @@ impl ServerConfig {
             max_retained_sessions_per_user,
             max_devices_per_user,
             max_exchange_sessions,
+            max_exchange_sessions_per_user,
             audit_denial_burst,
             audit_denial_window_secs,
         })
@@ -700,6 +719,10 @@ impl fmt::Debug for ServerConfig {
             )
             .field("max_devices_per_user", &self.max_devices_per_user)
             .field("max_exchange_sessions", &self.max_exchange_sessions)
+            .field(
+                "max_exchange_sessions_per_user",
+                &self.max_exchange_sessions_per_user,
+            )
             .field("audit_denial_burst", &self.audit_denial_burst)
             .field("audit_denial_window_secs", &self.audit_denial_window_secs)
             .finish()
@@ -1022,5 +1045,43 @@ mod tests {
                 "invalid VEIL_TRUSTED_PROXY_CIDRS `{bad}` must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn server_config_rejects_all_zero_and_public_dev_totp_keys_without_opt_in() {
+        let zero_hex = "00".repeat(32);
+
+        // All-zero key rejected when VEIL_ALLOW_INSECURE_DEV_DEFAULTS is unset or false.
+        let err_zero = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some(zero_hex.clone()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_zero, CoreError::InvalidConfig(_)));
+
+        // Public DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX rejected when opt-in is unset.
+        let err_dev = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some(DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX.to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_dev, CoreError::InvalidConfig(_)));
+
+        // Allowed only with explicit VEIL_ALLOW_INSECURE_DEV_DEFAULTS=true and flagged as dev key.
+        let dev_ok = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some(DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX.to_owned()),
+            "VEIL_ALLOW_INSECURE_DEV_DEFAULTS" => Some("true".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(dev_ok.using_dev_totp_key);
+
+        let zero_ok = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some(zero_hex.clone()),
+            "VEIL_ALLOW_INSECURE_DEV_DEFAULTS" => Some("true".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(zero_ok.using_dev_totp_key);
     }
 }
