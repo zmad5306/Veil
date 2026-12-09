@@ -1,13 +1,13 @@
 # Veil on Windows — Feature Showcase
 
-This walkthrough showcases Veil's end-to-end zero-knowledge document workflow running locally on **Windows 11 (`x86_64`)** against the full local stack:
+This walkthrough showcases Veil's end-to-end zero-knowledge document workflow running locally on **Windows 11 (`x86_64`)** after the desktop UI overhaul (light-first Workspace Hub, geometric **V** emblem, 3-step Sign-In Wizard, Ambient Security & Settings modal, single-window tabbed multi-document workspace, Side-by-Side Split View, and Calm Lock Screen) against the full local stack:
 
 - **Orchestration & Key Management Server (`veil-server`)** listening on `http://127.0.0.1:8443` backed by isolated Docker PostgreSQL (`127.0.0.1:15432`).
-- **Blind Storage (`Nextcloud` + local sync directory)** storing exclusively opaque workspace directories (`ws_<uuid>`) and AEAD-encrypted blobs (`blob_<uuid>`) with zero plaintext filenames or extensions on disk.
+- **Blind Storage (`Nextcloud` / local sync directory)** storing exclusively opaque workspace directories (`ws_<uuid>`) and AEAD-encrypted blobs (`blob_<uuid>`) with zero plaintext filenames or extensions on disk.
 - **Hardened Desktop Client (`veil-desktop`)** built with Tauri v2 + Windows WebView2, strict Content Security Policy (CSP), Post-Quantum Hybrid (`X25519 + ML-KEM-768`, FIPS 203) device keystores, swap-pinned Rust memory (`VirtualLock` + `SecretBuffer` + `PurgeRegistry`), zero-capability Windows `AppContainer`-isolated LibreOfficeKit (`veil-lok-worker`) WYSIWYG tile-canvas editing, the Collectives Markdown Wiki, view-only DLP canvas rendering, tamper-resistant dynamic watermarks, and native Windows OS display-capture protection (`WDA_MONITOR`).
 
 > [!NOTE]
-> **Why native OS screen capture is blocked on `veil-desktop`:** On Windows, Veil enforces `SetWindowDisplayAffinity(WDA_MONITOR)` fail-closed from frame 0 and re-verifies via `GetWindowDisplayAffinity` on window creation, focus, move, resize, and scale-factor changes (see [Section 8](#8-windows-os-display-capture-protection-appcontainer-windows-sandbox--vbs-enclave-verification)). Because Windows DWM renders protected windows as solid black to Snipping Tool, `BitBlt`, and screen-sharing apps, the UI screenshots below were captured from the live local Windows debug build via WebView2's built-in DevTools (`cfg!(debug_assertions)`) wired to the real `veil-desktop` Rust backend (`DesktopAppState`, `WorkspaceSyncManager`, `LokBridgeManager` + `veil-lok-worker`, `MarkdownWikiController`, `ViewerState`, `WatermarkState`) and live `veil-server` without weakening `WDA_MONITOR`.
+> **Why native OS screen capture is blocked on `veil-desktop`:** On Windows, Veil enforces `SetWindowDisplayAffinity(WDA_MONITOR)` fail-closed from frame 0 and re-verifies via `GetWindowDisplayAffinity` on window creation, focus, move, resize, and scale-factor changes (see [Section 10](#10-windows-os-display-capture-protection-appcontainer-windows-sandbox--vbs-enclave-verification)). Because Windows DWM renders protected windows as solid black to Snipping Tool, `BitBlt`, and screen-sharing apps, the UI screenshots below were captured from the live local Windows debug build via WebView2's built-in DevTools (`cfg!(debug_assertions)`) wired to the real `veil-desktop` Rust backend (`DesktopAppState`, `WorkspaceSyncManager`, `LokBridgeManager` + `veil-lok-worker`, `MarkdownWikiController`, `ViewerState`, `WatermarkState`) and live `veil-server` without weakening `WDA_MONITOR`.
 
 ---
 
@@ -15,154 +15,181 @@ This walkthrough showcases Veil's end-to-end zero-knowledge document workflow ru
 
 | Capability | Implementation on Windows |
 | :--- | :--- |
+| **Focused 3-Step Sign-In Wizard & Unlock-Once Vault** | Progressive disclosure guides users through Email & Password -> 6-digit RFC 6238 TOTP MFA -> local vault passphrase unlock once per session (`SecretBuffer` cached in swap-pinned Rust RAM); no raw keys or passphrases linger in WebView DOM inputs. |
+| **Light-First Workspace Hub & Details Drawer** | Distraction-free two-column file browser featuring Veil's geometric **V** emblem, workspace switcher, `My Files` / `Recent` / `Wiki` / `Shared with me` navigation, color-coded file icons, `Editable` vs. `View only` access badges, `Ctrl+K` quick search, and a collapsible Details inspector drawer. |
+| **Ambient Security & Settings Modal** | Compact `Protected` shield pill surfaces real-time Post-Quantum protection posture, cipher suites, `WDA_MONITOR` status (`Active (1/1 window protected)`), `windows_app_container` isolation, LibreOfficeKit readiness, and elevated TOTP verification status without cluttering the primary workspace. |
 | **Zero-Knowledge IPC Boundary** | Raw keys, passphrases, auth tokens, and decrypted document plaintexts stay in Rust memory (`#![forbid(unsafe_code)]` in `veil-desktop`); strict CSP (`default-src 'none'; script-src 'self'`), navigation lockdown, and popup denial (`NewWindowResponse::Deny`). |
-| **Post-Quantum Hybrid KEM** | Keystore v2 combines classical `X25519` with NIST FIPS 203 `ML-KEM-768` via HKDF-SHA256 (`x25519-mlkem768`), enforcing no-downgrade wrapping (`--require-pq`) and surfacing live `Post-Quantum Protected` posture in the desktop shell. |
-| **Mandatory TOTP MFA** | Password authentication transitions into `Verification Required` (`pending_totp`); workspace discovery and manifest decryption remain locked until a live 6-digit RFC 6238 TOTP code (with replay protection) is verified. |
-| **Encrypted VFS & Live Sync** | Client-side manifest decryption builds the virtual folder/file tree with effective `Edit` vs. `View-Only (Format)` badges while blind storage observes only opaque `ws_*` / `blob_*` files. |
+| **Post-Quantum Hybrid KEM** | Keystore v2 combines classical `X25519` with NIST FIPS 203 `ML-KEM-768` via HKDF-SHA256 (`x25519-mlkem768`), enforcing no-downgrade wrapping (`--require-pq`) and surfacing live `Post-Quantum Protected` posture in Security & Settings. |
+| **Single-Window Tabbed Workspace & Split View** | Open multiple encrypted `.docx`, `.xlsx`, `.pptx`, `.md`, `.pdf`, and image files simultaneously inside one hardened `WDA_MONITOR`-protected window with persistent top tabs, Focus Mode, and Side-by-Side Split View across independent rendering engines. |
 | **Sandboxed LibreOfficeKit Editor** | Out-of-process `veil-lok-worker.exe` dynamically loads `C:\Program Files\LibreOffice\program\mergedlo.dll` inside a zero-capability Windows `AppContainer` (`TokenIsAppContainer = 1`, `TokenCapabilities = 0`, isolated hidden Win32 desktop, Job Object `KILL_ON_JOB_CLOSE`), streaming RGBA tiles for `.docx`, `.xlsx`, and `.pptx` with AutoRecovery, backups, macros, and export/print UNO commands disabled. |
-| **Atomic Save & DEK Key Rotation** | Re-encrypts strictly in RAM with fresh CSPRNG nonces, optional DEK rotation (`Key v1 -> Key v2` via `POST /v1/keys/rotate`), and optimistic-concurrency blind storage commits. |
+| **Atomic Save & DEK Key Rotation** | Re-encrypts strictly in RAM with fresh CSPRNG nonces, optional DEK rotation (`POST /v1/keys/rotate`) with RAM-cached vault credentials (and JIT TOTP step-up when required), and optimistic-concurrency blind storage commits. |
 | **Collectives Markdown Wiki** | Encrypted in-memory Markdown knowledge base supporting YAML frontmatter, callouts, tables, fenced code blocks, `[[wikilinks]]`, sidebar page hierarchy, Read/Split/Edit modes, and live key rotation. |
 | **View-Only DLP Canvas Renderer** | Streams `.pdf` (PDF.js offline canvas) and `.png`/`.jpg`/`.webp` (WebGL2/Canvas) as raw binary `ArrayBuffer` bytes over IPC — zero Base64, zero `blob:` URLs, zero disk writes, with save/print/copy/context-menu/drag-drop/selection disabled. |
 | **Dynamic Tamper-Resistant Watermark** | Server-verified diagonal overlay displaying user identity, client IP, capability mode, and live UTC timestamp inside a `MutationObserver`-guarded fail-closed overlay. |
-| **Deterministic Memory Purge** | Session lock, logout, workspace switch, document close, or window exit triggers `PurgeRegistry` zeroization across all `VirtualLock`-pinned Rust `SecretBuffer` pages and wipes WebView canvases/inputs. |
+| **Calm Lock Screen & Deterministic Memory Purge** | Clicking **Lock** (or signing out, switching workspaces, closing tabs, or exiting) tears down WebView canvases/workers and runs `PurgeRegistry` zeroization across all `VirtualLock`-pinned Rust `SecretBuffer` pages. |
 | **Windows OS Hardening** | `SetWindowDisplayAffinity(WDA_MONITOR)` display-capture protection with readback verification, `VirtualLock` key pinning, zero-capability Windows `AppContainer` process isolation with per-session hidden desktop and scratch ACLs, ephemeral Windows Sandbox (`.wsb`) manifests, and VBS enclave bindings. |
 
 ---
 
-## 1. Hardened Desktop Shell, Post-Quantum Posture & Zero-Knowledge Runtime Boundary
+## 1. Focused Sign-In Wizard & Zero-Knowledge Runtime Boundary
 
-Launching Veil on Windows initializes the Tauri v2 + WebView2 shell with strict CSP enforcement (`End-to-End Encrypted`), zero ambient network calls from WebView JavaScript, frame-0 `WDA_MONITOR` display-capture protection, live Windows `AppContainer` isolation detection, LibreOfficeKit discovery, and runtime telemetry from `veil-desktop` and `veil-core`.
+Launching Veil on Windows opens a calm, centered **Sign-In Wizard** inside the hardened Tauri v2 + WebView2 shell with strict CSP enforcement, zero ambient WebView network calls, frame-0 `WDA_MONITOR` display-capture protection, and an expandable **Connection settings** disclosure for server and blind-storage diagnostics.
 
-![Veil Desktop initial unauthenticated runtime status and login screen on Windows](./images/windows-showcase/01-login-and-runtime-status.png)
+![Veil Desktop Sign-In Wizard Step 1 with expanded Connection settings and active Protected pill on Windows](./images/windows-showcase/01-signin-wizard.png)
 
 **What is shown:**
-- **Security & Connection card:** Reports host platform (`windows`), desktop version (`v0.1.0`), connected Orchestration Server (`http://127.0.0.1:8443`), supported AEAD cipher suites (`aes-256-gcm`, `chacha20-poly1305`), blind-storage sync readiness (`Connected`), active OS screen protection (`Active (1/1 window protected)`), active process isolation (`Active (windows_app_container)`), LibreOfficeKit runtime discovery (`Full Editor Ready`), Post-Quantum protection readiness (`Ready`), and open document count (`0`).
-- **Sign In to Veil card:** Password inputs are cleared synchronously in the DOM before IPC dispatch so credentials never linger in WebView memory.
+- **Minimalist authentication card:** Pairs Veil's geometric **V** mark with Email and Password inputs that clear synchronously from DOM memory before IPC dispatch.
+- **Expandable Connection settings:** Shows the live Orchestration Server (`http://127.0.0.1:8443`), connected blind-storage backend (`Nextcloud (Local Folder) — Connected`), and active storage folder path without exposing technical jargon by default.
+- **Ambient protection status:** Bottom-left green `Protected` shield pill confirms native Windows screen-capture protection (`WDA_MONITOR`) is verified from frame 0.
 
 ---
 
-## 2. Mandatory RFC 6238 TOTP MFA Step-Up Authentication
+## 2. Mandatory RFC 6238 TOTP MFA Verification
 
-After verifying the account password against `veil-server`, accounts with TOTP MFA enrolled enter `Verification Required` (`pending_totp`) state. Workspace discovery, encrypted manifest decryption, and document access stay fail-closed until a fresh 6-digit RFC 6238 authenticator code is verified (with server-side per-timestep replay detection).
+After verifying the account password against `veil-server`, accounts with TOTP MFA enrolled advance automatically to **Step 2 of 3** in the Sign-In Wizard. Workspace discovery, encrypted manifest decryption, and document access stay fail-closed until a fresh 6-digit RFC 6238 authenticator code (with server-side per-timestep replay detection) is entered, followed by a single vault passphrase unlock (**Step 3 of 3**) that caches the unlocked keystore strictly in `VirtualLock`-pinned Rust RAM for the session.
 
-![Veil Desktop mandatory TOTP MFA challenge screen on Windows](./images/windows-showcase/02-totp-mfa-challenge.png)
+![Veil Desktop Sign-In Wizard Step 2 showing 6-digit RFC 6238 TOTP verification boxes on Windows](./images/windows-showcase/02-totp-mfa-challenge.png)
 
 **What is shown:**
-- Top-bar lifecycle pill transitions to amber `Verification Required` and exposes **Lock** and **Sign Out** controls.
-- **Quantum Protection** updates immediately to green `Post-Quantum Protected — Hybrid quantum-resistant encryption active` for the enrolled `x25519-mlkem768` device keystore.
-- The **Two-Factor Verification** card displays the enrolled account (`elena.vance@veil-demo.local`), RBAC role (`admin`), active Windows device identifier (`win11-workstation-x64`), and pending verification status while **Workspaces** and **Open Documents** remain locked.
+- **Step progress indicator (`Step 2 of 3`):** Guides users through **Two-factor verification** with six dedicated numeric OTP inputs (`elena.vance@veil-demo.local`) and auto-advance/auto-submit ergonomics.
+- **Fail-closed progression:** Workspaces and files remain completely inaccessible until TOTP verification and local Hybrid `X25519 + ML-KEM-768` keystore unlock succeed.
 
 ---
 
-## 3. Zero-Knowledge Workspace Discovery, Encrypted VFS & Live Sync
+## 3. Light-First Workspace Hub, Encrypted VFS & Details Inspector
 
-Once TOTP MFA succeeds, Veil discovers mounted opaque workspaces (`ws_<uuid>`) and unlocks the selected workspace manifest strictly inside Rust using the local Argon2id-protected Hybrid `X25519 + ML-KEM-768` device keystore (`win11-workstation-x64`).
+Once unlocked, Veil opens the redesigned light-first **Workspace Hub**, decrypting the selected workspace manifest strictly inside Rust via the local Argon2id-protected Post-Quantum Hybrid (`x25519-mlkem768`) device keystore (`win11-workstation-x64`).
 
-![Authenticated Workspace Browser showing decrypted virtual folder tree and live sync status on Windows](./images/windows-showcase/03-workspace-browser-tree.png)
+![Redesigned Light-First Veil Workspace Hub with geometric V rail, color-coded file list, and Details inspector drawer on Windows](./images/windows-showcase/03-workspace-hub.png)
 
 **What is shown:**
-- **Multi-workspace discovery:** Both `ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace` (*Windows Security Vault*, AES-256-GCM) and `ws_81b6918d-a204-48b4-bdbc-a4f723629e1f` (*Incident Response Playbooks*, ChaCha20-Poly1305) are discovered automatically; switching workspaces deterministically purges all active document sessions.
-- **Live sync & capability classification:** Header reports `● SYNCED Live Sync Active` alongside `Windows Security Vault` (`Editable`) and manifest summary (`7 folders · 9 files (7 editable, 2 view-only)`).
-- **Effective permission badges:** Editable Office, Markdown, and text formats (`.docx`, `.xlsx`, `.pptx`, `.md`, `.txt`) surface `Edit` and `Open`, while view-only formats (`.pdf`, `.png`) automatically enforce `View-Only (Format)` and `View`.
+- **Left navigation rail:** Displays Veil's **V** mark, active workspace selector (`Windows Security Vault` with instant switching to `Incident Response Playbooks`), `My Files`, `Recent`, `Wiki`, and `Shared with me` views, plus quick access to the ambient `Protected` security modal and one-click `Lock`.
+- **Clean, scannable file table:** Renders folder and file rows with color-coded format icons (`Wiki` folder, `.pptx`, `.txt`, `.xlsx`, `.docx`, `.png`, `.pdf`), sync status (`Synced`), human-readable sizes, effective `Editable` vs. `View only` access pills, `Ctrl+K` quick search, and `New` / `Upload` / `Reload` actions.
+- **Collapsible Details inspector drawer:** Selecting `Windows_Security_Review.docx` opens a structured metadata sidebar showing the `End-to-end encrypted` badge, size (`3.8 KB`), manifest revision (`Workspace rev. 11`), workspace & owner (`Windows Security Vault · elena.vance@veil-demo.local`), effective access (`Editable`), virtual path (`/Windows_Security_Review.docx`), sync state, and primary `Open File` action.
 
-Meanwhile, inspecting the blind-storage sync directory on Windows (`.dev-data\nextcloud-sync\Veil\`) confirms that **zero plaintext folder names, filenames, or extensions** ever exist on disk, and scanning all 13 opaque blobs for filenames or plaintext sentinels returns **0 matches**:
+Meanwhile, inspecting the blind-storage sync directory on Windows (`.dev-data\nextcloud-sync\Veil\`) confirms that **zero plaintext folder names, filenames, or extensions** ever exist on disk, and scanning all 13 opaque blobs for filenames, workspace names, emails, or plaintext sentinels returns **0 matches**:
 
 ```text
-.dev-data\nextcloud-sync\Veil\ws_81b6918d-a204-48b4-bdbc-a4f723629e1f\blob_32c3d162-a6b3-4a2d-b906-8b0c39835159     566 B
-.dev-data\nextcloud-sync\Veil\ws_81b6918d-a204-48b4-bdbc-a4f723629e1f\blob_3849f336-7b7e-4415-b57c-8791a902dc35     555 B
-.dev-data\nextcloud-sync\Veil\ws_81b6918d-a204-48b4-bdbc-a4f723629e1f\blob_4142cb05-7e99-4239-a306-ec7c79325bfa     691 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_00a9ee3b-4e00-44bb-b178-db2d58f6205f     743 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_07a07cb8-4fb8-435e-8adb-0ca412194bcd    1463 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_302e7bbb-25a1-4176-887f-3c661a762bbe     708 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_7e6c6320-2b6c-4fbb-ac5a-cf21eec508a2    8635 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_900043e9-405c-46a9-9494-208328aae5cc    8336 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_982a873c-14e8-43b2-ac25-9598fcbea163    1846 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_dbb6e5d0-cd66-4447-b0d0-25faaa566d53     846 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_dbfd73dc-0ce6-485d-97d0-a4fe78123004    5258 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_e6af5806-8328-49ea-9e8d-43f774b40d03    3870 B
-.dev-data\nextcloud-sync\Veil\ws_fa4e2405-2fb4-4d9c-904e-1064769d2ace\blob_f645a609-9a0a-4a2f-949f-9512b20e2977  121320 B
+.dev-data\nextcloud-sync\Veil\ws_c2de2f95-4ea1-47ac-a668-59011c2a415a\blob_355adb71-ed92-48b5-872b-27b45c50b1f8     691 B
+.dev-data\nextcloud-sync\Veil\ws_c2de2f95-4ea1-47ac-a668-59011c2a415a\blob_a83cc215-ad79-4f67-8713-0daedd51d84c     566 B
+.dev-data\nextcloud-sync\Veil\ws_c2de2f95-4ea1-47ac-a668-59011c2a415a\blob_fa490d1f-8068-4ce1-bf31-66859a065954     555 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_0906af8b-909c-41cb-b3a4-d43348a999cd    1590 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_1d5d30ef-3e8c-45bd-86b3-00ab163ecbf1    3870 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_2ad3c5c7-eef8-4651-aab2-c1cb72022d74     743 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_2ebb18ce-b508-4f56-9b94-d76375491d43    8651 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_367a5bcf-9afc-4e7f-b480-cc7ff56e06f2     708 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_476fddbc-0a61-4a7c-adc1-c7177f21e779    8635 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_79490803-9215-422d-a875-315991cd793d     846 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_88e8de2d-ed84-416e-a455-b816be4e6349  121320 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_d93e8b6e-4549-4ffa-a091-0d94dbc72a51    1463 B
+.dev-data\nextcloud-sync\Veil\ws_f9e082b3-ea1e-499c-893b-8e48943b312b\blob_eaf20b74-f8fe-4946-9dd4-26756828e23b    5258 B
 ```
 
 ---
 
-## 4. Sandboxed LibreOfficeKit (LOK) WYSIWYG Tile Canvas Editor & Dynamic Watermark Overlay
+## 4. Ambient Security & Settings Modal
 
-Opening an editable Office document verifies the server's pinned Ed25519 capability claim, decrypts the AEAD payload strictly into `VirtualLock`-pinned Rust RAM, and spawns an isolated out-of-process `veil-lok-worker.exe` inside a zero-capability Windows `AppContainer` (`TokenIsAppContainer = 1`, `TokenCapabilities = 0`, private hidden Win32 desktop, per-session scratch ACL, Job Object `KILL_ON_JOB_CLOSE`). LibreOfficeKit streams rendered RGBA tiles over anonymous IPC directly into the WebView2 `<canvas>` while AutoRecovery, backups, MRU history, macros, and export/print UNO commands stay blocked fail-closed.
+Clicking the ambient `Protected` pill anywhere in the Workspace Hub opens the unified **Security & Settings** modal (`Security & Encryption`, `Devices`, `Storage`, and `Appearance`), replacing wall-to-wall diagnostic banners with on-demand cryptographic and OS-hardening verification.
 
-### 4.1 `.docx` Document Rendering & Live Watermark Overlay
-
-![Sandboxed LibreOfficeKit DOCX tile canvas editor with formatting ribbon and dynamic watermark overlay on Windows](./images/windows-showcase/04-lok-editor-docx-watermark.png)
+![Ambient Security & Settings modal verifying Post-Quantum protection, WDA_MONITOR screen protection, Windows AppContainer isolation, and Full Editor readiness](./images/windows-showcase/04-security-settings-modal.png)
 
 **What is shown:**
-- **Open Documents session card:** Confirms `/Engineering/Windows_Security_Review.docx` (`3506 B · Editable`), `Encrypted · aes-256-gcm · Key v1`, `Watermark Verified`, and `Editing in Office` (with fallback access to `Basic Editor` and single-click `Close`).
-- **LOK Writer canvas & ribbon:** Displays `DOCX`, green `Sandboxed`, purple `Watermark Verified`, `Saved`, rich formatting controls (`Liberation Sans`, `11`, bold/italic/underline/strikethrough, alignment, lists, table insert, zoom, `Fit Width`, `Page 1 / 3`), and crisp WYSIWYG rendering of the decrypted document.
-- **Dynamic tamper-resistant watermark:** Diagonal overlay renders the server-verified identity (`elena.vance@veil-demo.local`, user ID, client IP `127.0.0.1`, `EDITABLE` mode, and live UTC timestamp) guarded by a fail-closed `MutationObserver`.
-
-### 4.2 `.xlsx` Multi-Sheet Editing & Atomic Save with DEK Key Rotation
-
-![Sandboxed LibreOfficeKit XLSX spreadsheet editor after atomic save and DEK key rotation from v1 to v2 on Windows](./images/windows-showcase/05-lok-editor-xlsx-key-rotation.png)
-
-**What is shown:**
-- **Multi-sheet Calc rendering:** Renders `/Finance/Q4_Security_Budget.xlsx` with the live formula bar (`A1 fx Initiative`), styled column headers, evaluated `=SUM(...)` totals (`345,000`, `321,700`), number formatting buttons (`123`, `$`, `%`, `Wrap Text`), and sheet tabs (`Security_Budget`, `Platform_Matrix`).
-- **Atomic Save & Key Rotation (`Save & Rotate Key`):** Re-encrypts the workbook strictly in RAM under a fresh `AES-256-GCM` Data Encryption Key (`Key v1 -> Key v2`) and fresh CSPRNG nonces, revokes prior envelopes via `POST /v1/keys/rotate`, and commits an optimistic-concurrency write to blind storage — confirmed immediately by `Saved & key rotated (v2)` in the editor bar and `Encrypted · aes-256-gcm · Key v2` in the Open Documents card.
-
-### 4.3 `.pptx` Multi-Slide Presentation Editor
-
-![Sandboxed LibreOfficeKit PPTX slide deck editor with slide thumbnails and dynamic watermark overlay on Windows](./images/windows-showcase/06-lok-editor-pptx-slides.png)
-
-**What is shown:**
-- Opening `/Board/Architecture_Review.pptx` streams the presentation into a fresh AppContainer-isolated `veil-lok-worker.exe` and renders interactive slide thumbnails (`1. Slide 1`, `2. Slide 2`, `3. Slide 3`), slide controls (`+ New Slide`, `Duplicate Slide`, `Delete Slide`, `Insert Text Box`), and `Fit Width` (`60%`) slide scaling protected by the live watermark overlay.
+- **Quantum Protection:** Green `Post-Quantum Protected` (`Hybrid quantum-resistant encryption active`) for the enrolled `x25519-mlkem768` keystore.
+- **Encryption & OS Hardening:** Live status for `End-to-end encrypted (aes-256-gcm, chacha20-poly1305)`, `SCREEN PROTECTION: Active (1/1 window protected)`, `PROCESS ISOLATION: Active (windows_app_container)`, `DOCUMENT EDITOR: Full Editor Ready`, and active `OPEN DOCUMENTS` count, plus an on-demand **Verify Screen Protection** button.
+- **Two-Factor Verification:** Reports active elevated verification window (`Active — elevated verification window is valid for 5 minutes`) with **Refresh Verification** for step-up operations.
 
 ---
 
-## 5. Collectives Markdown Wiki (Encrypted In-Memory Knowledge Base)
+## 5. Tabbed Sandboxed LibreOfficeKit (LOK) WYSIWYG Editor & Dynamic Watermark Overlay
 
-Markdown files (`.md` / `.markdown`) open directly inside Veil's **Collectives Markdown Wiki** with zero external network fetches and zero temporary disk writes.
+Opening any editable Office document verifies the server's pinned Ed25519 capability claim, decrypts the AEAD payload strictly into `VirtualLock`-pinned Rust RAM, and opens a dedicated tab inside the single hardened desktop window backed by an isolated out-of-process `veil-lok-worker.exe` running inside a zero-capability Windows `AppContainer` (`TokenIsAppContainer = 1`, `TokenCapabilities = 0`, private hidden Win32 desktop, per-session scratch ACL, Job Object `KILL_ON_JOB_CLOSE`). LibreOfficeKit streams rendered RGBA tiles over anonymous IPC directly into the WebView2 `<canvas>` while AutoRecovery, backups, MRU history, macros, and export/print UNO commands stay blocked fail-closed.
 
-![Collectives Markdown Wiki in Split mode displaying encrypted page tree, tags, callouts, wikilinks, and dynamic watermark on Windows](./images/windows-showcase/07-markdown-wiki-collectives.png)
+### 5.1 `.docx` Document Rendering & Live Watermark Overlay
+
+![Tabbed AppContainer LibreOfficeKit DOCX tile canvas editor with distraction-free header, formatting ribbon, and dynamic watermark overlay on Windows](./images/windows-showcase/05-lok-editor-docx-watermark.png)
+
+**What is shown:**
+- **Persistent top tab bar & distraction-free header:** Displays `Files | Windows_Security_Review.docx`, inline `Saved` status, `Find in document…`, ambient protection shield, `Share`, zoom selector, Split View toggle, and Focus Mode toggle.
+- **LOK Writer canvas & ribbon:** Shows `DOCX`, green `Sandboxed`, purple `Watermark Verified`, `Save`, `Save & Rotate Key`, full formatting toolbar (`Liberation Sans`, `11`, bold/italic/underline/strikethrough, alignment, lists, table insert, zoom, `Fit Width`, `Page 1 / 3`), and a minimal bottom status bar (`Page 1 of 3 · 100%`, `End-to-end encrypted`, zoom slider).
+- **Dynamic tamper-resistant watermark:** Diagonal overlay renders the server-verified identity (`elena.vance@veil-demo.local`, user ID, client IP `127.0.0.1`, `EDITABLE` mode, and live UTC timestamp) guarded by a fail-closed `MutationObserver`.
+
+### 5.2 `.xlsx` Multi-Sheet Editing & Atomic Save with DEK Key Rotation
+
+![Tabbed AppContainer LibreOfficeKit XLSX spreadsheet editor after atomic save and DEK key rotation on Windows](./images/windows-showcase/06-lok-editor-xlsx-key-rotation.png)
+
+**What is shown:**
+- **Multi-sheet Calc rendering in its own tab:** Opens `/Q4_Security_Budget.xlsx` alongside `Windows_Security_Review.docx` in the top tab strip, rendering the formula bar (`A1 fx Initiative`), styled column headers, evaluated `=SUM(...)` totals (`345,000`, `321,700`), number formatting buttons (`123`, `$`, `%`, `Wrap Text`), and sheet tabs (`Security_Budget`, `Platform_Matrix`).
+- **Atomic Save & Key Rotation (`Save & Rotate Key`):** Re-encrypts the workbook strictly in RAM under a fresh `AES-256-GCM` Data Encryption Key (`Key v2 -> Key v3`) and fresh CSPRNG nonces using the RAM-cached vault session (zero repetitive passphrase prompts), revokes prior envelopes via `POST /v1/keys/rotate`, and commits an optimistic-concurrency write to blind storage — confirmed immediately by `Saved & key rotated (v3)` in the editor toolbar and the `Saved & key rotated` toast.
+
+### 5.3 `.pptx` Multi-Slide Presentation Editor
+
+![Tabbed AppContainer LibreOfficeKit PPTX slide deck editor with slide thumbnails and dynamic watermark overlay on Windows](./images/windows-showcase/07-lok-editor-pptx-slides.png)
+
+**What is shown:**
+- Opening `/Architecture_Review.pptx` in a third document tab spawns a fresh AppContainer-isolated `veil-lok-worker.exe` and renders interactive slide thumbnails (`1. Slide 1`, `2. Slide 2`, `3. Slide 3`), slide controls (`+ New Slide`, `Duplicate Slide`, `Delete Slide`, `Insert Text Box`), `Fit Width` (`75%`) slide scaling, and the bottom status bar (`Slide 1 of 3 · 75%`, `End-to-end encrypted`), protected throughout by the live dynamic watermark overlay.
+
+---
+
+## 6. Collectives Markdown Wiki (Encrypted In-Memory Knowledge Base)
+
+Markdown files (`.md` / `.markdown`) open inside Veil's **Collectives Markdown Wiki** in their own document tab with zero external network fetches and zero temporary disk writes.
+
+![Collectives Markdown Wiki in Split mode displaying encrypted page tree, tags, callouts, wikilinks, TOC, and dynamic watermark on Windows](./images/windows-showcase/08-markdown-wiki-collectives.png)
 
 **What is shown:**
 - **Workspace wiki navigation:** Sidebar displays the decrypted page hierarchy (`Post-Quantum-KEM`, `Windows Security Wiki`, `Windows-AppContainer`) with `+ New Page`, `+ New Subpage`, breadcrumb trail (`Windows Security Vault / Wiki / Windows Security Wiki`), YAML frontmatter tags (`#windows #architecture #zero-knowledge`), and an auto-generated **On This Page** table of contents.
-- **Live Split editing & rich rendering:** Simultaneous Markdown editor toolbar (`H1`–`H3`, formatting, code blocks, checklists, callouts, tables, links) and rendered preview featuring GitHub-style `Important` callouts, resolved `[[wikilinks]]`, atomic **Save**, and **Save & Rotate Key**, all overlaid with the verified dynamic watermark.
+- **Live Split editing & rich rendering:** Simultaneous Markdown editor toolbar (`H1`–`H3`, formatting, code blocks, checklists, callouts, tables, links) and rendered preview featuring GitHub-style `Important` callouts, resolved `[[wikilinks]]`, atomic **Save**, **Save & Rotate Key**, and bottom status bar (`145 words · Split`, `End-to-end encrypted`), all overlaid with the verified dynamic watermark.
 
 ---
 
-## 6. View-Only DLP Canvas Renderer (`.pdf` & Images)
+## 7. Multi-Document Tab Bar & Side-by-Side Split View
+
+Toggling **Split View** from the document header renders two live encrypted documents side-by-side inside the same `WDA_MONITOR`-protected window—even across completely different security engines—while keeping independent scrollbars, toolbars, watermarks, zoom controls, and status bars in each pane.
+
+![Side-by-Side Split View rendering View-Only DLP PDF.js canvas alongside AppContainer LibreOfficeKit DOCX editor in one window on Windows](./images/windows-showcase/09-split-view-multi-document.png)
+
+**What is shown:**
+- **Unified multi-document tab strip:** `Files | Windows_Security_Review.docx | Zero_Knowledge_Compliance_Brief.pdf` remains accessible at the top of the single hardened desktop window.
+- **Left pane (View-Only DLP PDF.js canvas):** Displays `Zero_Knowledge_Compliance_Brief.pdf` (`PDF Document`, `Protected · View-Only`, `1 / 2`, `Page 1 of 2 · View only · 100%`, `End-to-end encrypted`) with live watermark overlay.
+- **Right pane (Sandboxed AppContainer LibreOfficeKit editor):** Simultaneously displays `Windows_Security_Review.docx` (`DOCX`, `Sandboxed`, `Watermark Verified`, `Fit Width` at `60%`, `Page 1 of 3 · 60%`, `End-to-end encrypted`) with its full formatting ribbon and independent save/key-rotation controls.
+
+---
+
+## 8. View-Only DLP Canvas Renderer (`.pdf` & Images)
 
 View-only documents (`.pdf`, `.png`, `.jpg`/`.jpeg`, `.webp`) never enter the editor runtime and are never written to disk, browser caches, `blob:` URLs, or Base64 strings. Rust validates the extension, MIME type, and payload magic bytes, then streams raw binary bytes over Tauri IPC directly into an in-memory `Uint8Array` that is zeroed (`fill(0)`) immediately after canvas decode.
 
-### 6.1 PDF.js Offline Canvas Viewer with DLP Controls
+### 8.1 PDF.js Offline Canvas Viewer with DLP Controls
 
-![Secure View-Only PDF.js offline canvas renderer displaying encrypted compliance brief with dynamic watermark on Windows](./images/windows-showcase/08-view-only-pdf-dlp-canvas.png)
+![Secure View-Only PDF.js offline canvas renderer displaying encrypted compliance brief with dynamic watermark on Windows](./images/windows-showcase/10-view-only-pdf-dlp-canvas.png)
 
 **What is shown:**
 - **DLP lockdown badges:** `PDF Document` and `Protected · View-Only` — save, print, clipboard copy, context menu, drag-and-drop, and text selection are blocked across the viewport.
-- **Interactive pagination & zoom:** Multi-page navigation (`1 / 2`), zoom controls (`Zoom -`, `100%`, `Zoom +`, `Reset`), and single-click **Close** with zero filesystem or storage sync writes.
+- **Interactive pagination & zoom:** Multi-page navigation (`1 / 2`), zoom controls (`Zoom -`, `100%`, `Zoom +`, `Reset`), bottom status bar (`Page 1 of 2 · View only · 100%`, `End-to-end encrypted`), and single-click **Close** with zero filesystem or storage sync writes.
 - **Server-verified watermark overlay:** Drawn directly over the rendered PDF canvas.
 
-### 6.2 WebGL2 / Canvas Image Pipeline
+### 8.2 WebGL2 / Canvas Image Pipeline
 
-![Secure View-Only WebGL2 and Canvas image renderer displaying Windows zero-knowledge pipeline diagram with dynamic watermark](./images/windows-showcase/09-view-only-image-webgl-canvas.png)
+![Secure View-Only WebGL2 and Canvas image renderer displaying Windows zero-knowledge pipeline diagram with dynamic watermark](./images/windows-showcase/11-view-only-image-webgl-canvas.png)
 
 **What is shown:**
-- Opening `/Diagrams/Windows_Zero_Knowledge_Pipeline.png` (`120,935 B`) routes through the `WebGL2 / Canvas Image Pipeline` under identical `Protected · View-Only` DLP enforcement and tamper-resistant dynamic watermarking.
+- Opening `/Windows_Zero_Knowledge_Pipeline.png` (`120,935 B`) routes through the `WebGL2 / Canvas Image Pipeline` under identical `Protected · View-Only` DLP enforcement, bottom status indicator (`Image · View only · 100%`, `End-to-end encrypted`), and tamper-resistant dynamic watermarking.
 
 ---
 
-## 7. Deterministic Session Lock & `PurgeRegistry` Memory Zeroization
+## 9. Calm Lock Screen & Deterministic `PurgeRegistry` Memory Zeroization
 
-Clicking **Lock** (or signing out, closing the window, or exiting the app) immediately tears down all WebView2 viewports/canvases, stops live workspace sync watchers, terminates any active sandboxed `veil-lok-worker.exe`, and runs Rust `PurgeRegistry::on_file_close()` across every active document session and `VirtualLock`-pinned `SecretBuffer`.
+Clicking **Lock** (or signing out, closing the window, or exiting the app) immediately closes all document tabs, tears down WebView2 viewports/canvases, stops live workspace sync watchers, terminates every active sandboxed `veil-lok-worker.exe`, and runs Rust `PurgeRegistry::on_file_close()` across every active document session and `VirtualLock`-pinned `SecretBuffer`.
 
-![Veil Desktop locked session state on Windows confirming purged document sessions and scrubbed memory](./images/windows-showcase/10-session-lock-memory-purge.png)
+![Veil Desktop Calm Lock Screen on Windows confirming all decrypted documents have been cleared from memory](./images/windows-showcase/12-lock-screen-memory-purge.png)
 
 **What is shown:**
-- Top-bar status transitions to `Locked` and displays the deterministic purge confirmation banner:
-  `Session locked. All open documents have been cleared from memory.`
-- `OPEN DOCUMENTS` resets to `0`, all RAM session tokens and decrypted buffers are wiped, and re-authentication is required to re-unlock any workspace.
+- **Calm Lock Screen (`Welcome back — Unlock Veil`):** Displays the deterministic purge confirmation (`Veil is locked and decrypted documents have been cleared from memory.`), pre-fills only the account identity (`elena.vance@veil-demo.local`) with an empty password field, and offers **Continue to Unlock** or **Switch account**.
+- **Active protection & purge confirmation:** The bottom-left `Protected` pill confirms `WDA_MONITOR` remains active while locked, paired with the `Veil locked` confirmation toast.
 
 ---
 
-## 8. Windows OS Display-Capture Protection, AppContainer, Windows Sandbox & VBS Enclave Verification
+## 10. Windows OS Display-Capture Protection, AppContainer, Windows Sandbox & VBS Enclave Verification
 
 Beyond the WebView2 UI, Veil enforces native Windows OS-level security boundaries via `crates/veil-sandbox` (see [docs/sandbox/windows-sandbox-and-vbs.md](./sandbox/windows-sandbox-and-vbs.md) and [docs/libreofficekit-setup.md](./libreofficekit-setup.md) for the full specifications):
 
@@ -187,7 +214,7 @@ Beyond the WebView2 UI, Veil enforces native Windows OS-level security boundarie
          "last_trigger": "ipc_verify",
          "apply_count": 3,
          "verified_apply_count": 3,
-         "updated_at": "2026-12-08T20:22:39.580540300Z"
+         "updated_at": "2026-12-09T14:12:50.007957200Z"
        }
      ]
    }
@@ -229,7 +256,7 @@ Beyond the WebView2 UI, Veil enforces native Windows OS-level security boundarie
 
 ---
 
-## 9. Reproducing Locally on Windows
+## 11. Reproducing Locally on Windows
 
 ```powershell
 # 1. Start isolated Docker PostgreSQL (127.0.0.1:15432) and Nextcloud (127.0.0.1:8088)
@@ -240,7 +267,8 @@ make server-run
 
 # 3. Build the desktop UI bundle, veil-lok-worker.exe, and launch Veil natively on Windows
 #    (Ensure 64-bit LibreOffice is installed at C:\Program Files\LibreOffice\program;
-#     see docs/libreofficekit-setup.md)
+#     see docs/libreofficekit-setup.md. To use the local sync folder directly without WebDAV,
+#     set VEIL_STORAGE_BACKEND=nextcloud-local and VEIL_SYNC_ROOT=.dev-data\nextcloud-sync.)
 make desktop-run
 
 # 4. Run the Windows AppContainer, .wsb, and VBS enclave integration suite
