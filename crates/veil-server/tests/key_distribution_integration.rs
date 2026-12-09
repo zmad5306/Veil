@@ -308,6 +308,16 @@ impl KeyVaultStore for SpyKeyVaultStore {
             .await
     }
 
+    async fn list_active_envelope_resources_for_user(
+        &self,
+        workspace_id: &WorkspaceId,
+        recipient_user_id: &UserId,
+    ) -> Result<Vec<ResourceId>, ServerError> {
+        self.inner
+            .list_active_envelope_resources_for_user(workspace_id, recipient_user_id)
+            .await
+    }
+
     async fn create_resource_with_envelopes(
         &self,
         resource: OpaqueResourceRecord,
@@ -1322,7 +1332,7 @@ async fn policy_denials_never_query_wrapped_envelopes_and_audit_zero_secrets() {
     assert_eq!(wrong_dev.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         wrong_dev.json::<Value>().await.unwrap()["error"]["code"],
-        "DEVICE_OWNERSHIP_MISMATCH"
+        "DEVICE_ACCESS_DENIED"
     );
     assert_eq!(srv.key_vault.list_envelopes_count(), 0);
 

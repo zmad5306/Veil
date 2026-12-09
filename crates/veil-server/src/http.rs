@@ -2394,13 +2394,28 @@ async fn revoke_device_handler(
 ) -> Result<Json<DeviceRevokeResponse>, ServerError> {
     let client_ip = observed_ip.abac_client_ip();
     let device_id = DeviceId::new(raw_device_id)?;
-    let existing = state
-        .key_vault
-        .find_device_key(&device_id)
-        .await?
-        .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
-
     let now = state.clock.now();
+    let Some(existing) = state.key_vault.find_device_key(&device_id).await? else {
+        // Record a denied audit event uniformly on nonexistent device_id lookups too so
+        // Postgres audit-insert latency cannot leak whether a foreign device_id exists.
+        append_denied_audit_event(
+            &state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "device_revoke",
+                "deny",
+                "DEVICE_NOT_FOUND",
+                json!({
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(device_id)),
+        )
+        .await?;
+        return Err(ServerError::NotFound("device key not found".to_owned()));
+    };
+
     if existing.user_id != claims.user_id && claims.role != AccountRole::Admin {
         append_denied_audit_event(
             &state,
@@ -2867,6 +2882,61 @@ async fn execute_role_revocation(
             now,
         )
         .await?;
+
+        // For workspace-wide cascade revocations (`resource_id.is_none() && !workspace_only`),
+        // also enforce resource-scoped & tag-gated `KeyRevoke` ABAC policies against EVERY
+        // non-manifest resource in the workspace where the target currently holds an active
+        // resource-scoped role or active wrapped envelope, failing closed BEFORE any mutation.
+        if resource_id.is_none() && !workspace_only {
+            let mut affected_resources: std::collections::BTreeSet<ResourceId> =
+                std::collections::BTreeSet::new();
+
+            for assignment in state
+                .policy_store
+                .list_user_role_assignments(&workspace_id, &target_user_id)
+                .await?
+            {
+                if assignment.revoked_at.is_none()
+                    && let Some(res_id) = assignment.resource_id
+                    && !is_workspace_manifest_resource_id(res_id.as_str())
+                {
+                    affected_resources.insert(res_id);
+                }
+            }
+
+            for res_id in state
+                .key_vault
+                .list_active_envelope_resources_for_user(&workspace_id, &target_user_id)
+                .await?
+            {
+                if !is_workspace_manifest_resource_id(res_id.as_str()) {
+                    affected_resources.insert(res_id);
+                }
+            }
+
+            for res_id in affected_resources {
+                let tags = state
+                    .key_vault
+                    .find_opaque_resource(&workspace_id, &res_id)
+                    .await?
+                    .map_or_else(Vec::new, |r| r.classification_tags);
+                let _ = enforce_policy_allow(
+                    state,
+                    actor,
+                    step_up,
+                    client_ip,
+                    None,
+                    PolicyAction::KeyRevoke,
+                    &PolicyScope::Resource {
+                        workspace_id: workspace_id.clone(),
+                        resource_id: res_id,
+                    },
+                    tags,
+                    now,
+                )
+                .await?;
+            }
+        }
     }
 
     let revoked = state
@@ -3295,9 +3365,11 @@ async fn verify_caller_active_device(
             .with_resource(resource_id.cloned()),
         )
         .await?;
+        // Return an identical client-facing 403 code & message for missing vs foreign
+        // device_id so non-admin callers cannot probe foreign device_id existence.
         return Err(ServerError::PolicyDenied {
-            code: "DEVICE_NOT_REGISTERED",
-            message: "target device is not registered".to_owned(),
+            code: "DEVICE_ACCESS_DENIED",
+            message: "target device is not registered to the authenticated user".to_owned(),
         });
     };
 
@@ -3320,8 +3392,8 @@ async fn verify_caller_active_device(
         )
         .await?;
         return Err(ServerError::PolicyDenied {
-            code: "DEVICE_OWNERSHIP_MISMATCH",
-            message: "target device does not belong to the authenticated user".to_owned(),
+            code: "DEVICE_ACCESS_DENIED",
+            message: "target device is not registered to the authenticated user".to_owned(),
         });
     }
 

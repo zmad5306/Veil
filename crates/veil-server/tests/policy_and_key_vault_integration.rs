@@ -383,6 +383,11 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         .await
         .unwrap();
     assert_eq!(dup_same.status(), StatusCode::CONFLICT);
+    let dup_same_body: Value = dup_same.json().await.unwrap();
+    assert_eq!(
+        cross_body["error"], dup_same_body["error"],
+        "cross-user and same-user duplicate device_id conflicts must return identical error payloads"
+    );
 
     // 4. GET /v1/devices lists Alice's device.
     let list_resp: Value = srv
@@ -3140,6 +3145,27 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             assert!(matches!(
                 pg_kv_capped
                     .register_device_key(veil_server::DevicePublicKeyRecord {
+                        device_id: d1.clone(),
+                        user_id: pg_user_id.clone(),
+                        public_key_x25519: [0x44; 32],
+                        public_key_mlkem768: None,
+                        algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
+                        trust_posture: DeviceTrustPosture::Trusted,
+                        hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                        label: None,
+                        status: DeviceKeyStatus::Active,
+                        enrolled_at: now + chrono::TimeDelta::seconds(4),
+                        revoked_at: None,
+                    })
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "DEVICE_QUOTA_EXCEEDED",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                pg_kv_capped
+                    .register_device_key(veil_server::DevicePublicKeyRecord {
                         device_id: d3,
                         user_id: pg_user_id.clone(),
                         public_key_x25519: [0x45; 32],
@@ -3158,6 +3184,11 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                     ..
                 })
             ));
+            let pg_active_res = pg_kv_capped
+                .list_active_envelope_resources_for_user(&ws_id, &pg_user_id)
+                .await
+                .unwrap();
+            assert_eq!(pg_active_res, Vec::<ResourceId>::new());
             let pg_page = pg_kv_capped
                 .list_user_devices_paginated(&pg_user_id, true, 1, 0)
                 .await
@@ -5193,7 +5224,9 @@ async fn revoke_device_normalizes_foreign_and_nonexistent_device_errors_for_non_
         .unwrap();
     assert_eq!(alice_dev.status, DeviceKeyStatus::Active);
 
-    // Private audit trail records Bob's denied attempts against Alice's foreign devices (not nonexistent).
+    // Private audit trail records Bob's denied attempts uniformly for BOTH foreign devices
+    // (DEVICE_OWNERSHIP_MISMATCH) and nonexistent devices (DEVICE_NOT_FOUND) to eliminate
+    // asymmetric audit-write timing oracles while preserving distinct internal reasons.
     let entries = srv.audit_store.list_audit_entries(None).await.unwrap();
     verify_audit_chain(&entries).unwrap();
     assert!(entries.iter().any(|e| {
@@ -5204,9 +5237,12 @@ async fn revoke_device_normalizes_foreign_and_nonexistent_device_errors_for_non_
             && e.actor_device_id.as_deref() == Some("dev_alice_active")
             && e.metadata_json["target_user_id"] == alice_id
     }));
-    assert!(!entries.iter().any(|e| {
-        e.actor_device_id.as_deref() == Some("dev_does_not_exist_999")
-            && e.reason_code == "DEVICE_OWNERSHIP_MISMATCH"
+    assert!(entries.iter().any(|e| {
+        e.actor_user_id.as_str() == bob_id
+            && e.action == "device_revoke"
+            && e.decision == "deny"
+            && e.reason_code == "DEVICE_NOT_FOUND"
+            && e.actor_device_id.as_deref() == Some("dev_does_not_exist_999")
     }));
 
     // Admin visibility preserved: 404 for nonexistent, 200 OK for revoking Alice's active device!
@@ -5232,4 +5268,301 @@ async fn revoke_device_normalizes_foreign_and_nonexistent_device_errors_for_non_
     let admin_body: Value = admin_revoke.json().await.unwrap();
     assert_eq!(admin_body["status"], "revoked");
     assert_eq!(admin_body["user_id"], alice_id);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn verify_caller_active_device_and_register_device_close_foreign_existence_oracles() {
+    let srv = PolicyVaultTestServer::spawn_with_config(|cfg| {
+        cfg.max_devices_per_user = 1;
+    })
+    .await;
+
+    let (_alice_id, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("oracle_alice@veil.test", "OracleAlice!123", false)
+        .await;
+    let (_bob_id, bob_access, bob_step_up) = srv
+        .provision_actor_with_step_up("oracle_bob@veil.test", "OracleBob!123", false)
+        .await;
+
+    // Enroll Alice's device and Bob's sole quota slot device.
+    let reg_alice = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "device_id": "dev_oracle_alice_01",
+            "public_key_b64": valid_x25519_b64(0x31)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_alice.status(), StatusCode::OK);
+
+    let reg_bob = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .json(&json!({
+            "device_id": "dev_oracle_bob_01",
+            "public_key_b64": valid_x25519_b64(0x32)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_bob.status(), StatusCode::OK);
+
+    // 1. Bob is at device quota (1/1). Probing Alice's foreign device_id vs a nonexistent
+    //    device_id on /v1/devices/enroll MUST both return identical 409 DEVICE_QUOTA_EXCEEDED.
+    let probe_foreign_at_quota = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .json(&json!({
+            "device_id": "dev_oracle_alice_01",
+            "public_key_b64": valid_x25519_b64(0x33)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_foreign_at_quota.status(), StatusCode::CONFLICT);
+    let foreign_quota_body: Value = probe_foreign_at_quota.json().await.unwrap();
+    assert_eq!(foreign_quota_body["error"]["code"], "DEVICE_QUOTA_EXCEEDED");
+
+    let probe_missing_at_quota = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .json(&json!({
+            "device_id": "dev_oracle_nonexistent_99",
+            "public_key_b64": valid_x25519_b64(0x34)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_missing_at_quota.status(), StatusCode::CONFLICT);
+    let missing_quota_body: Value = probe_missing_at_quota.json().await.unwrap();
+    assert_eq!(foreign_quota_body["error"], missing_quota_body["error"]);
+
+    // 2. Across verify_caller_active_device (e.g. GET /v1/keys/envelopes/...),
+    //    Bob probing Alice's foreign device_id vs a nonexistent device_id MUST receive
+    //    byte-identical 403 DEVICE_ACCESS_DENIED responses while audit logs keep distinct reasons.
+    let foreign_get = srv
+        .client
+        .get(
+            srv.url("/v1/keys/envelopes/res_any?workspace_id=ws_any&device_id=dev_oracle_alice_01"),
+        )
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_get.status(), StatusCode::FORBIDDEN);
+    let foreign_get_bytes = foreign_get.bytes().await.unwrap().to_vec();
+    let foreign_get_json: Value = serde_json::from_slice(&foreign_get_bytes).unwrap();
+    assert_eq!(foreign_get_json["error"]["code"], "DEVICE_ACCESS_DENIED");
+
+    let missing_get = srv
+        .client
+        .get(srv.url(
+            "/v1/keys/envelopes/res_any?workspace_id=ws_any&device_id=dev_oracle_nonexistent_99",
+        ))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_get.status(), StatusCode::FORBIDDEN);
+    let missing_get_bytes = missing_get.bytes().await.unwrap().to_vec();
+    assert_eq!(
+        foreign_get_bytes, missing_get_bytes,
+        "foreign vs nonexistent device_id on verify_caller_active_device must return identical 403 body"
+    );
+
+    let audit = srv.audit_store.list_audit_entries(None).await.unwrap();
+    assert!(audit.iter().any(|e| {
+        e.reason_code == "DEVICE_OWNERSHIP_MISMATCH"
+            && e.actor_device_id.as_deref() == Some("dev_oracle_alice_01")
+    }));
+    assert!(audit.iter().any(|e| {
+        e.reason_code == "DEVICE_NOT_REGISTERED"
+            && e.actor_device_id.as_deref() == Some("dev_oracle_nonexistent_99")
+    }));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workspace_wide_cascade_role_revocation_enforces_resource_and_tag_gated_key_revoke_abac() {
+    let srv = PolicyVaultTestServer::spawn().await;
+    let (_admin_id, admin_access, admin_step_up) = srv
+        .provision_actor_with_step_up("cascade_admin@veil.test", "CascadeAdmin!123", true)
+        .await;
+    let (owner_id, owner_access, owner_step_up) = srv
+        .provision_actor_with_step_up("cascade_owner@veil.test", "CascadeOwner!123", false)
+        .await;
+    let (member_id, member_access, member_step_up) = srv
+        .provision_actor_with_step_up("cascade_target@veil.test", "CascadeTarget!123", false)
+        .await;
+
+    let ws = WorkspaceId::new("ws_cascade_abac").unwrap();
+    let res = ResourceId::new("res_cascade_restricted").unwrap();
+    let now = srv.clock.now();
+
+    // Enroll target device.
+    let reg = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&member_access)
+        .header(STEP_UP_HEADER, &member_step_up)
+        .json(&json!({
+            "device_id": "dev_cascade_target_01",
+            "public_key_b64": valid_x25519_b64(0x41)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::OK);
+
+    // Assign Owner (workspace-level) and Member (workspace-level Viewer + resource-level Editor).
+    for (uid, role, rid) in [
+        (&owner_id, "owner", None),
+        (&member_id, "viewer", None),
+        (&member_id, "editor", Some("res_cascade_restricted")),
+    ] {
+        let mut body = json!({ "user_id": uid, "role": role });
+        if let Some(r) = rid {
+            body["resource_id"] = json!(r);
+        }
+        let resp = srv
+            .client
+            .post(srv.url("/v1/policies/ws_cascade_abac/roles"))
+            .bearer_auth(&admin_access)
+            .header(STEP_UP_HEADER, &admin_step_up)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    // Create a restricted-tagged resource and active envelope for Member in ws_cascade_abac.
+    let owner_user = UserId::new(&owner_id).unwrap();
+    let member_user = UserId::new(&member_id).unwrap();
+    let member_dev = DeviceId::new("dev_cascade_target_01").unwrap();
+    srv.key_vault
+        .create_resource_with_envelopes(
+            OpaqueResourceRecord {
+                workspace_id: ws.clone(),
+                resource_id: res.clone(),
+                current_blob_id: BlobId::new("blob_cascade_01").unwrap(),
+                current_key_version: 1,
+                classification_tags: vec!["restricted".to_owned()],
+                created_by: owner_user,
+                created_at: now,
+                updated_at: now,
+            },
+            vec![make_envelope(
+                &ws,
+                &res,
+                &member_user,
+                &member_dev,
+                1,
+                0x55,
+                now,
+            )],
+        )
+        .await
+        .unwrap();
+
+    // Add a tag-gated Deny(KeyRevoke) rule on "restricted" resources.
+    let add_deny = srv
+        .client
+        .post(srv.url("/v1/policies/ws_cascade_abac/rules"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "resource_id": "res_cascade_restricted",
+            "effect": "deny",
+            "priority": 100,
+            "condition": {
+                "type": "all",
+                "conditions": [
+                    { "type": "action_in", "actions": ["key_revoke"] },
+                    { "type": "resource_has_any_tag", "tags": ["restricted"] }
+                ]
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_deny.status(), StatusCode::CREATED);
+
+    // Owner attempts a workspace-wide cascade revocation (`resource_id = None, workspace_only = false`).
+    // MUST fail closed with 403 BEFORE mutating ANY role or revoking ANY envelope!
+    let cascade_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_cascade_abac/roles/revoke"))
+        .bearer_auth(&owner_access)
+        .header(STEP_UP_HEADER, &owner_step_up)
+        .json(&json!({
+            "user_id": member_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cascade_resp.status(), StatusCode::FORBIDDEN);
+    let cascade_err: Value = cascade_resp.json().await.unwrap();
+    assert_eq!(cascade_err["error"]["code"], "EXPLICIT_ABAC_DENY");
+
+    // Verify zero roles and zero envelopes were mutated on failed cascade revocation.
+    let roles_after = srv
+        .policy_store
+        .list_user_role_assignments(&ws, &member_user)
+        .await
+        .unwrap();
+    assert_eq!(
+        roles_after
+            .iter()
+            .filter(|r| r.revoked_at.is_none())
+            .count(),
+        2,
+        "workspace and resource roles must remain intact after denied cascade revocation"
+    );
+    let active_envs_after = srv
+        .key_vault
+        .list_wrapped_envelopes(&ws, &res, Some(&member_user), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        active_envs_after.len(),
+        1,
+        "restricted resource envelope must remain active after denied cascade revocation"
+    );
+
+    // Workspace-only revocation (`workspace_only = true`) does NOT touch resource roles or
+    // document envelopes, so it still succeeds while leaving the restricted document intact.
+    let ws_only_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_cascade_abac/roles/revoke"))
+        .bearer_auth(&owner_access)
+        .header(STEP_UP_HEADER, &owner_step_up)
+        .json(&json!({
+            "user_id": member_id,
+            "workspace_only": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_only_resp.status(), StatusCode::OK);
+    let active_envs_still = srv
+        .key_vault
+        .list_wrapped_envelopes(&ws, &res, Some(&member_user), true)
+        .await
+        .unwrap();
+    assert_eq!(active_envs_still.len(), 1);
 }
