@@ -6,8 +6,8 @@
 //!   device keystore primitives without duplicating cryptography.
 //! - Keeps `veil-core` strictly free of OS/UI/windowing dependencies.
 //! - Exposes only high-level typed Tauri IPC commands (`app_status`, `session_state`,
-//!   `login`, `verify_totp`, `logout`, `lock_session`, `list_workspace_entries`,
-//!   `open_document_session`, `close_document_session`).
+//!   `login`, `verify_totp`, `unlock_vault`, `refresh_session`, `logout`, `lock_session`,
+//!   `list_workspace_entries`, `open_document_session`, `close_document_session`).
 //! - Raw private keys, WKEKs, DEKs, keystore passphrases, bearer/refresh/step-up
 //!   tokens, and decrypted document plaintexts NEVER cross IPC into `WebView` JS memory.
 //! - Enforces top-level navigation lockdown (`veil-nav-guard` plugin + window
@@ -245,6 +245,7 @@ pub fn build_app_with_display_protection(
             ipc::login,
             ipc::verify_totp,
             ipc::unlock_vault,
+            ipc::refresh_session,
             ipc::logout,
             ipc::lock_session,
             ipc::list_workspace_entries,

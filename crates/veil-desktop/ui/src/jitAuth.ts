@@ -932,6 +932,11 @@ export type ContextualModalConfig =
       itemName: string;
       itemKind: "folder" | "file";
       onConfirm: () => void | Promise<void>;
+    }
+  | {
+      kind: "reauthenticate_confirm";
+      filenames: string[];
+      onConfirm: () => void | Promise<void>;
     };
 
 export class ContextualModalController {
@@ -995,7 +1000,9 @@ export class ContextualModalController {
           ? "New Folder"
           : cfg.kind === "rename"
             ? "Rename"
-            : `Delete ${cfg.itemKind === "folder" ? "Folder" : "File"}`;
+            : cfg.kind === "reauthenticate_confirm"
+              ? "Unsaved changes"
+              : `Delete ${cfg.itemKind === "folder" ? "Folder" : "File"}`;
 
     const header = el("div", "hub-modal-header");
     const titleEl = el("h2", "hub-modal-title", titleText);
@@ -1026,6 +1033,21 @@ export class ContextualModalController {
           `Are you sure you want to delete ‘${cfg.itemName}’?`,
         ),
       );
+    } else if (cfg.kind === "reauthenticate_confirm") {
+      const count = cfg.filenames.length;
+      const singleName = cfg.filenames[0] ?? "this document";
+      const message =
+        count <= 1
+          ? `You have unsaved changes in ‘${singleName}’. Signing in again will close open documents and discard unsaved edits.`
+          : `You have unsaved changes in ${count} documents. Signing in again will close open documents and discard unsaved edits.`;
+      body.appendChild(el("p", "jit-modal-subtitle", message));
+      if (count > 1) {
+        const list = el("ul", "dirty-close-file-list");
+        for (const filename of cfg.filenames) {
+          list.appendChild(el("li", undefined, filename));
+        }
+        body.appendChild(list);
+      }
     } else {
       const subtitle =
         cfg.kind === "new_wiki_page"
@@ -1093,10 +1115,14 @@ export class ContextualModalController {
           ? "Create Folder"
           : cfg.kind === "rename"
             ? "Rename"
-            : "Delete";
+            : cfg.kind === "reauthenticate_confirm"
+              ? "Discard & Sign In Again"
+              : "Delete";
+    const isDestructive =
+      cfg.kind === "delete_confirm" || cfg.kind === "reauthenticate_confirm";
     const confirmBtn = el(
       "button",
-      cfg.kind === "delete_confirm" ? "btn btn-danger" : "btn btn-primary",
+      isDestructive ? "btn btn-danger" : "btn btn-primary",
       this.busy ? "Working…" : confirmLabel,
     );
     confirmBtn.type = "submit";
@@ -1112,7 +1138,7 @@ export class ContextualModalController {
       if (this.busy) {
         return;
       }
-      if (cfg.kind === "delete_confirm") {
+      if (cfg.kind === "delete_confirm" || cfg.kind === "reauthenticate_confirm") {
         const handler = cfg.onConfirm;
         this.close();
         void handler();

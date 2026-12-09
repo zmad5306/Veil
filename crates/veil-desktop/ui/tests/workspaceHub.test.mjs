@@ -23,12 +23,19 @@ import {
 import {
   buildDetailsInspectorModel,
   buildFolderBreadcrumbs,
+  canRefreshSession,
   classifyFileIconKind,
   evaluateProtectionHealth,
   filterWorkspaceHubItems,
   formatAccessLabel,
   formatFriendlySyncStatus,
+  formatSessionStatusSummary,
   getFolderChildrenAtPath,
+  SESSION_ACTIVITY_WINDOW_MS,
+  SESSION_AUTO_REFRESH_INTERVAL_MS,
+  SESSION_AUTO_REFRESH_LEAD_MS,
+  SESSION_EXPIRY_WARNING_MS,
+  shouldAttemptSilentSessionRefresh,
   shouldTriggerHubSearchShortcut,
   switchSettingsModalTab,
 } from "../src/workspaceHubModel.ts";
@@ -714,29 +721,66 @@ test("evaluateProtectionHealth produces calm healthy state with zero alerts and 
   assert.equal(conflict.alerts[0].id, "sync_conflict");
   assert.equal(conflict.alerts[0].actionKind, "view_conflicts");
 
-  // Session expiring within 10 minutes -> warning + session_expiring alert
-  const expiring = evaluateProtectionHealth({
+  // 5 minutes remaining is healthy under the 3-minute warning threshold
+  assert.equal(SESSION_EXPIRY_WARNING_MS, 3 * 60 * 1000);
+  const fiveMinsLeft = evaluateProtectionHealth({
     ...healthyInputs,
     session: {
       ...healthyInputs.session,
       access_expires_at: "2026-12-09T00:05:00.000Z",
+      refresh_expires_at: "2026-12-09T01:00:00.000Z",
+    },
+  });
+  assert.equal(fiveMinsLeft.tone, "healthy");
+  assert.equal(fiveMinsLeft.label, "Protected");
+  assert.equal(fiveMinsLeft.alerts.length, 0);
+
+  // Session expiring within 3 minutes with valid refresh window -> Extend Session
+  const expiring = evaluateProtectionHealth({
+    ...healthyInputs,
+    session: {
+      ...healthyInputs.session,
+      access_expires_at: "2026-12-09T00:03:00.000Z",
+      refresh_expires_at: "2026-12-09T01:00:00.000Z",
     },
   });
   assert.equal(expiring.tone, "warning");
-  assert.ok(expiring.alerts.some((a) => a.id === "session_expiring"));
+  assert.equal(expiring.alerts.length, 1);
+  assert.equal(expiring.alerts[0].id, "session_expiring");
+  assert.equal(expiring.alerts[0].actionLabel, "Extend Session");
+  assert.equal(expiring.alerts[0].actionKind, "refresh_session");
+  assert.doesNotMatch(
+    expiring.alerts[0].message,
+    /\b(jwt|bearer|access_token|refresh_token)\b/i,
+  );
 
-  // Exact expiry boundary (remainingMs === 0) must stay warning with expired message
+  // Unknown refresh_expires_at within 3 minutes still offers Extend Session
+  const expiringUnknownRefresh = evaluateProtectionHealth({
+    ...healthyInputs,
+    session: {
+      ...healthyInputs.session,
+      access_expires_at: "2026-12-09T00:02:00.000Z",
+    },
+  });
+  assert.equal(expiringUnknownRefresh.tone, "warning");
+  assert.equal(expiringUnknownRefresh.alerts[0].actionLabel, "Extend Session");
+  assert.equal(expiringUnknownRefresh.alerts[0].actionKind, "refresh_session");
+
+  // Exact expiry boundary (remainingMs === 0) with valid refresh window -> warning + Extend Session
   const expiredAtBoundary = evaluateProtectionHealth({
     ...healthyInputs,
     session: {
       ...healthyInputs.session,
       access_expires_at: "2026-12-09T00:00:00.000Z",
+      refresh_expires_at: "2026-12-09T01:00:00.000Z",
     },
   });
   assert.equal(expiredAtBoundary.tone, "warning");
   assert.equal(expiredAtBoundary.label, "Attention");
   assert.equal(expiredAtBoundary.alerts.length, 1);
   assert.equal(expiredAtBoundary.alerts[0].id, "session_expiring");
+  assert.equal(expiredAtBoundary.alerts[0].actionLabel, "Extend Session");
+  assert.equal(expiredAtBoundary.alerts[0].actionKind, "refresh_session");
   assert.match(expiredAtBoundary.alerts[0].message, /Your session has expired/i);
   assert.doesNotMatch(expiredAtBoundary.alerts[0].message, /\b0 minutes\b|-/);
 
@@ -746,13 +790,50 @@ test("evaluateProtectionHealth produces calm healthy state with zero alerts and 
     session: {
       ...healthyInputs.session,
       access_expires_at: "2026-12-08T23:55:00.000Z",
+      refresh_expires_at: "2026-12-09T01:00:00.000Z",
     },
   });
   assert.equal(expiredPast.tone, "warning");
   assert.equal(expiredPast.label, "Attention");
   assert.equal(expiredPast.alerts.length, 1);
   assert.equal(expiredPast.alerts[0].id, "session_expiring");
+  assert.equal(expiredPast.alerts[0].actionKind, "refresh_session");
   assert.match(expiredPast.alerts[0].message, /Your session has expired/i);
+
+  // Expired refresh window -> Sign In Again (reauthenticate)
+  const refreshExpired = evaluateProtectionHealth({
+    ...healthyInputs,
+    session: {
+      ...healthyInputs.session,
+      access_expires_at: "2026-12-09T00:02:00.000Z",
+      refresh_expires_at: "2026-12-09T00:00:00.000Z",
+    },
+  });
+  assert.equal(refreshExpired.tone, "warning");
+  assert.equal(refreshExpired.alerts.length, 1);
+  assert.equal(refreshExpired.alerts[0].id, "session_expiring");
+  assert.equal(refreshExpired.alerts[0].actionLabel, "Sign In Again");
+  assert.equal(refreshExpired.alerts[0].actionKind, "reauthenticate");
+  assert.doesNotMatch(
+    refreshExpired.alerts[0].message,
+    /\b(jwt|bearer|access_token|refresh_token)\b/i,
+  );
+
+  // Prior auth/session refresh failure -> Sign In Again even if access token appears >3m away
+  const refreshFailed = evaluateProtectionHealth({
+    ...healthyInputs,
+    sessionRefreshFailed: true,
+    session: {
+      ...healthyInputs.session,
+      access_expires_at: "2026-12-09T00:10:00.000Z",
+      refresh_expires_at: "2026-12-09T01:00:00.000Z",
+    },
+  });
+  assert.equal(refreshFailed.tone, "warning");
+  assert.equal(refreshFailed.alerts.length, 1);
+  assert.equal(refreshFailed.alerts[0].id, "session_expiring");
+  assert.equal(refreshFailed.alerts[0].actionLabel, "Sign In Again");
+  assert.equal(refreshFailed.alerts[0].actionKind, "reauthenticate");
 
   // Friendly formatters
   assert.equal(formatAccessLabel("edit"), "Editable");
@@ -2449,5 +2530,694 @@ test("[#149] createFolderInCurrentFolder preserves currentFolderPath for nested 
     }
   }
 });
+
+test("Fix 1 silent auto-refresh gating, session status summary, and main.ts session refresh wiring", () => {
+  const nowMs = Date.parse("2026-12-09T00:00:00.000Z");
+  assert.equal(SESSION_AUTO_REFRESH_LEAD_MS, 2 * 60 * 1000);
+  assert.equal(SESSION_ACTIVITY_WINDOW_MS, 2 * 60 * 1000);
+  assert.equal(SESSION_AUTO_REFRESH_INTERVAL_MS, 30 * 1000);
+
+  const activeSession = {
+    ...createSampleSession(),
+    access_expires_at: "2026-12-09T00:01:30.000Z",
+    refresh_expires_at: "2026-12-09T01:00:00.000Z",
+  };
+
+  // Active within 2m + access within 2m + refresh valid + not in flight -> true
+  assert.equal(
+    shouldAttemptSilentSessionRefresh({
+      session: activeSession,
+      nowMs,
+      lastUserActivityMs: nowMs - 30_000,
+      refreshInFlight: false,
+      sessionRefreshFailed: false,
+    }),
+    true,
+  );
+
+  // Access > 2m remaining -> false
+  assert.equal(
+    shouldAttemptSilentSessionRefresh({
+      session: {
+        ...activeSession,
+        access_expires_at: "2026-12-09T00:02:30.000Z",
+      },
+      nowMs,
+      lastUserActivityMs: nowMs - 10_000,
+      refreshInFlight: false,
+    }),
+    false,
+  );
+
+  // Idle > 2m or zero activity -> false
+  assert.equal(
+    shouldAttemptSilentSessionRefresh({
+      session: activeSession,
+      nowMs,
+      lastUserActivityMs: nowMs - (2 * 60 * 1000 + 1000),
+      refreshInFlight: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAttemptSilentSessionRefresh({
+      session: activeSession,
+      nowMs,
+      lastUserActivityMs: 0,
+      refreshInFlight: false,
+    }),
+    false,
+  );
+  // Backward clock skew (lastUserActivityMs in the future relative to nowMs) -> false
+  assert.equal(
+    shouldAttemptSilentSessionRefresh({
+      session: activeSession,
+      nowMs,
+      lastUserActivityMs: nowMs + 60_000,
+      refreshInFlight: false,
+    }),
+    false,
+  );
+
+  // Already in flight, prior auth refresh failure, expired refresh, or non-authenticated -> false
+  assert.equal(
+    shouldAttemptSilentSessionRefresh({
+      session: activeSession,
+      nowMs,
+      lastUserActivityMs: nowMs - 5_000,
+      refreshInFlight: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAttemptSilentSessionRefresh({
+      session: activeSession,
+      nowMs,
+      lastUserActivityMs: nowMs - 5_000,
+      refreshInFlight: false,
+      sessionRefreshFailed: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAttemptSilentSessionRefresh({
+      session: {
+        ...activeSession,
+        refresh_expires_at: "2026-12-09T00:00:00.000Z",
+      },
+      nowMs,
+      lastUserActivityMs: nowMs - 5_000,
+      refreshInFlight: false,
+    }),
+    false,
+  );
+  for (const status of ["locked", "unauthenticated", "pending_totp"]) {
+    assert.equal(
+      shouldAttemptSilentSessionRefresh({
+        session: { ...activeSession, status },
+        nowMs,
+        lastUserActivityMs: nowMs - 5_000,
+        refreshInFlight: false,
+      }),
+      false,
+    );
+  }
+
+  // canRefreshSession & formatSessionStatusSummary (zero jargon)
+  assert.equal(canRefreshSession(activeSession, nowMs, false), true);
+  assert.equal(canRefreshSession(activeSession, nowMs, true), false);
+  const summaryPlural = formatSessionStatusSummary(
+    { ...activeSession, access_expires_at: "2026-12-09T00:05:00.000Z" },
+    nowMs,
+  );
+  assert.equal(summaryPlural, "Active — expires in 5 minutes.");
+  const summarySingular = formatSessionStatusSummary(
+    { ...activeSession, access_expires_at: "2026-12-09T00:00:45.000Z" },
+    nowMs,
+  );
+  assert.equal(summarySingular, "Active — expires in 1 minute.");
+  const summaryExpiredRefreshable = formatSessionStatusSummary(
+    { ...activeSession, access_expires_at: "2026-12-08T23:59:00.000Z" },
+    nowMs,
+  );
+  assert.match(summaryExpiredRefreshable, /extend your session/i);
+  const summaryUnrefreshableBeforeExpiry = formatSessionStatusSummary(
+    { ...activeSession, access_expires_at: "2026-12-09T00:05:00.000Z" },
+    nowMs,
+    true,
+  );
+  assert.equal(
+    summaryUnrefreshableBeforeExpiry,
+    "Session can no longer be extended — save your work and sign in again.",
+  );
+  const summaryUnrefreshableWindowExpiredBeforeAccess = formatSessionStatusSummary(
+    {
+      ...activeSession,
+      access_expires_at: "2026-12-09T00:05:00.000Z",
+      refresh_expires_at: "2026-12-08T23:59:00.000Z",
+    },
+    nowMs,
+    false,
+  );
+  assert.equal(
+    summaryUnrefreshableWindowExpiredBeforeAccess,
+    "Session can no longer be extended — save your work and sign in again.",
+  );
+  const summaryUnrefreshableAfterExpiry = formatSessionStatusSummary(
+    { ...activeSession, access_expires_at: "2026-12-08T23:59:00.000Z" },
+    nowMs,
+    true,
+  );
+  assert.equal(
+    summaryUnrefreshableAfterExpiry,
+    "Session expired — sign in again to continue.",
+  );
+  for (const msg of [
+    summaryPlural,
+    summarySingular,
+    summaryExpiredRefreshable,
+    summaryUnrefreshableBeforeExpiry,
+    summaryUnrefreshableWindowExpiredBeforeAccess,
+    summaryUnrefreshableAfterExpiry,
+  ]) {
+    assert.doesNotMatch(msg, /\b(jwt|bearer|access_token|refresh_token)\b/i);
+  }
+
+  // main.ts static wiring verification for Fix 1
+  const mainSrc = fs
+    .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
+  assert.ok(mainSrc.includes('actionKind === "refresh_session"'));
+  assert.ok(mainSrc.includes('actionKind === "reauthenticate"'));
+  assert.ok(mainSrc.includes('data-settings-extend-session'));
+  assert.ok(mainSrc.includes("refreshSession()"));
+  assert.ok(mainSrc.includes("shouldAttemptSilentSessionRefresh("));
+  assert.ok(mainSrc.includes("SESSION_AUTO_REFRESH_INTERVAL_MS"));
+  assert.ok(mainSrc.includes("inFlightSessionRefresh"));
+  assert.ok(mainSrc.includes("inFlightRefreshSessionId"));
+  assert.ok(mainSrc.includes("inFlightRefreshNotifyManual"));
+  assert.ok(mainSrc.includes("inFlightRefreshSessionId === expectedSessionId"));
+  assert.ok(mainSrc.includes("if (inFlightSessionRefresh === task)"));
+  assert.ok(mainSrc.includes("updated.session_id !== expectedSessionId"));
+  const clearIdx = mainSrc.indexOf("function clearLocalActiveSessionState(");
+  assert.notEqual(clearIdx, -1);
+  const clearSlice = mainSrc.slice(clearIdx, clearIdx + 650);
+  assert.ok(clearSlice.includes("detachInFlightSessionRefresh()"));
+  assert.ok(clearSlice.includes("refresh_expires_at: undefined"));
+  const unlockIdx = mainSrc.indexOf("async function handleUnlockVault(");
+  assert.notEqual(unlockIdx, -1);
+  const unlockSlice = mainSrc.slice(unlockIdx, unlockIdx + 1200);
+  assert.ok(
+    !unlockSlice.includes("state.sessionRefreshFailed = false"),
+    "handleUnlockVault must not reset state.sessionRefreshFailed",
+  );
+});
+
+test("Fix 2 Open Workspace auto-discovery without vault_unlocked, synced single-workspace dropdown submit, manual override, switch reuse, and sidebar JIT unlock", async () => {
+  const restoreDoc = installMockDocument();
+  const prevWindow = globalThis.window;
+  const prevTauri = globalThis.__TAURI_INTERNALS__;
+
+  try {
+    const ws1Tree = createSampleTree();
+    const ws2Id = "ws_second_team_002";
+    let discoveredResponse = [
+      { workspace_id: ws1Tree.workspace_id, source: "workspace_state" },
+    ];
+    const browseCalls = [];
+    let discoverCalls = 0;
+    let switchCalls = 0;
+
+    const tauriMock = {
+      invoke: async (cmd, payload) => {
+        if (cmd === "discover_workspaces") {
+          discoverCalls += 1;
+          return { workspaces: discoveredResponse };
+        }
+        if (cmd === "browse_workspace_tree") {
+          browseCalls.push(payload.request);
+          return {
+            ...ws1Tree,
+            workspace_id: payload.request.workspace_id,
+          };
+        }
+        if (cmd === "switch_workspace") {
+          switchCalls += 1;
+          return {
+            purged_document_sessions: 0,
+            purged_secret_targets: 0,
+          };
+        }
+        if (cmd === "get_workspace_sync_state") {
+          return ws1Tree.sync_snapshot;
+        }
+        return {};
+      },
+      transformCallback: () => 1,
+      unregisterCallback: () => {},
+    };
+    globalThis.__TAURI_INTERNALS__ = tauriMock;
+    globalThis.window = { __TAURI_INTERNALS__: tauriMock };
+
+    let currentSession = {
+      ...createSampleSession(),
+      vault_unlocked: false,
+    };
+    const jitRequests = [];
+
+    const controller = new WorkspaceBrowserController({
+      getSession: () => currentSession,
+      isBusy: () => false,
+      runAction: async (fn) => {
+        await fn();
+      },
+      setBanner: () => {},
+      runWithJitAuth: async (options, actionFn) => {
+        jitRequests.push(options);
+        if (options.requiresVault && !currentSession.vault_unlocked) {
+          currentSession = { ...currentSession, vault_unlocked: true };
+        }
+        return actionFn();
+      },
+      refreshSnapshot: async () => {},
+      onOpenDocument: async () => true,
+      onCloseDocument: async () => {},
+      requestRender: () => {},
+    });
+
+    // 1. Auto-discovery works even while vault_unlocked === false and defaults selection to ws1
+    await controller.refreshDiscoveredWorkspaces();
+    assert.equal(discoverCalls, 1);
+    assert.equal(controller.getDiscoveredWorkspaces().length, 1);
+    assert.equal(controller.getSelectedWorkspaceInput(), ws1Tree.workspace_id);
+
+    // 2. Single discovered workspace: <select> is primary, manual input tucked inside <details>,
+    //    and submitting directly without clicking Refresh opens ws1 cleanly
+    let cardRoot = controller.renderHubWorkspace();
+    const allCardNodes = findAll(cardRoot, () => true);
+    assert.equal(
+      allCardNodes.some((n) => n.getAttribute("style") !== null),
+      false,
+      "Open Workspace card must have zero inline style attributes",
+    );
+    const form1 = findAll(cardRoot, (n) => n.tagName === "FORM")[0];
+    assert.ok(form1);
+    const select1 = findAll(
+      form1,
+      (n) => n.tagName === "SELECT" && n.name === "discovered_workspace",
+    )[0];
+    assert.ok(select1, "expected primary discovered_workspace <select>");
+    assert.equal(select1.value, ws1Tree.workspace_id);
+    const select1Opts = findAll(select1, (n) => n.tagName === "OPTION");
+    assert.equal(select1Opts.length, 1);
+    assert.equal(select1Opts[0].selected, true);
+
+    const details1 = findAll(form1, (n) => n.tagName === "DETAILS")[0];
+    assert.ok(details1, "expected Advanced options <details>");
+    const manualInputInDetails = findAll(
+      details1,
+      (n) => n.tagName === "INPUT" && n.name === "workspace_id",
+    )[0];
+    assert.ok(
+      manualInputInDetails,
+      "manual workspace_id override must live inside Advanced options <details> when discovered.length > 0",
+    );
+    assert.equal(manualInputInDetails.value, "");
+
+    form1.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(browseCalls.length, 1);
+    assert.equal(browseCalls[0].workspace_id, ws1Tree.workspace_id);
+    assert.equal(controller.getActiveWorkspaceId(), ws1Tree.workspace_id);
+
+    // 3. closeActiveWorkspace() / "Switch workspace..." keeps discovered list intact and
+    //    immediately ready to reopen without clicking Refresh
+    await controller.closeActiveWorkspace();
+    assert.equal(switchCalls, 1);
+    assert.equal(controller.getActiveTree(), null);
+    assert.equal(controller.getDiscoveredWorkspaces().length, 1);
+    assert.equal(controller.getSelectedWorkspaceInput(), ws1Tree.workspace_id);
+
+    cardRoot = controller.renderHubWorkspace();
+    const formAfterClose = findAll(cardRoot, (n) => n.tagName === "FORM")[0];
+    formAfterClose.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(browseCalls.length, 2);
+    assert.equal(browseCalls[1].workspace_id, ws1Tree.workspace_id);
+    assert.equal(controller.getActiveWorkspaceId(), ws1Tree.workspace_id);
+
+    // 4. Manual override inside Advanced options & dropdown change clearing override,
+    //    plus post-unlock refresh preserving explicit selection
+    await controller.closeActiveWorkspace();
+    discoveredResponse = [
+      { workspace_id: ws1Tree.workspace_id, source: "workspace_state" },
+      { workspace_id: ws2Id, source: "sync_root" },
+    ];
+    await controller.refreshDiscoveredWorkspaces();
+    cardRoot = controller.renderHubWorkspace();
+    const formMulti = findAll(cardRoot, (n) => n.tagName === "FORM")[0];
+    const selectMulti = findAll(
+      formMulti,
+      (n) => n.name === "discovered_workspace",
+    )[0];
+    const wsManual = findAll(formMulti, (n) => n.name === "workspace_id")[0];
+    wsManual.value = "ws_manual_override_99";
+    wsManual.dispatch("input");
+
+    // Post-unlock refresh must preserve explicit user selection
+    await controller.refreshDiscoveredWorkspaces();
+    assert.equal(controller.getSelectedWorkspaceInput(), "ws_manual_override_99");
+
+    // Submitting with manual override sends manual ID
+    formMulti.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(browseCalls[2].workspace_id, "ws_manual_override_99");
+
+    // Changing dropdown clears manual override and submits dropdown selection
+    await controller.closeActiveWorkspace();
+    cardRoot = controller.renderHubWorkspace();
+    const formMulti2 = findAll(cardRoot, (n) => n.tagName === "FORM")[0];
+    const selectMulti2 = findAll(
+      formMulti2,
+      (n) => n.name === "discovered_workspace",
+    )[0];
+    const wsManual2 = findAll(formMulti2, (n) => n.name === "workspace_id")[0];
+    wsManual2.value = "ws_temp_typed";
+    wsManual2.dispatch("input");
+    selectMulti2.value = ws2Id;
+    selectMulti2.dispatch("change");
+    assert.equal(wsManual2.value, "");
+    formMulti2.dispatch("submit");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(browseCalls[3].workspace_id, ws2Id);
+
+    // 5. Sidebar switcher triggers workspace open & JIT Vault Unlock when vault_unlocked === false
+    await controller.closeActiveWorkspace();
+    currentSession = { ...currentSession, vault_unlocked: false };
+    const jitCountBefore = jitRequests.length;
+    await controller.selectWorkspaceFromSwitcher(ws1Tree.workspace_id);
+    assert.equal(
+      jitRequests.length,
+      jitCountBefore + 1,
+      "selectWorkspaceFromSwitcher must invoke runWithJitAuth when vault_unlocked === false",
+    );
+    assert.equal(jitRequests[jitRequests.length - 1].requiresVault, true);
+    assert.equal(currentSession.vault_unlocked, true);
+    assert.equal(controller.getActiveWorkspaceId(), ws1Tree.workspace_id);
+
+    // 6. When discovered === [], primary Workspace ID input stays outside <details>
+    await controller.closeActiveWorkspace();
+    discoveredResponse = [];
+    await controller.refreshDiscoveredWorkspaces();
+    cardRoot = controller.renderHubWorkspace();
+    const formEmpty = findAll(cardRoot, (n) => n.tagName === "FORM")[0];
+    assert.equal(
+      findAll(formEmpty, (n) => n.name === "discovered_workspace").length,
+      0,
+    );
+    const detailsEmpty = findAll(formEmpty, (n) => n.tagName === "DETAILS")[0];
+    assert.equal(
+      findAll(detailsEmpty, (n) => n.name === "workspace_id").length,
+      0,
+      "when discovered is empty, workspace_id input must be outside <details>",
+    );
+    assert.equal(
+      findAll(formEmpty, (n) => n.name === "workspace_id").length,
+      1,
+    );
+
+    // 7. Static wiring check on main.ts for Fix 2
+    const mainSrc = fs
+      .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
+    const sliceFn = (sig, len) => {
+      const idx = mainSrc.indexOf(sig);
+      assert.notEqual(idx, -1, `expected ${sig} in main.ts`);
+      return mainSrc.slice(idx, idx + len);
+    };
+    const loginSlice = sliceFn("async function handleLogin(", 1500);
+    assert.ok(loginSlice.includes("workspaceBrowser.refreshDiscoveredWorkspaces()"));
+    assert.ok(
+      !loginSlice.includes('sess.status === "authenticated" && sess.vault_unlocked'),
+      "handleLogin must not gate workspace discovery on sess.vault_unlocked",
+    );
+
+    const totpSlice = sliceFn("async function handleVerifyTotp(", 1000);
+    assert.ok(totpSlice.includes("workspaceBrowser.refreshDiscoveredWorkspaces()"));
+    assert.ok(
+      !totpSlice.includes('sess.status === "authenticated" && sess.vault_unlocked'),
+      "handleVerifyTotp must not gate workspace discovery on sess.vault_unlocked",
+    );
+
+    const bootstrapSlice = sliceFn("async function bootstrap(", 2400);
+    assert.ok(
+      bootstrapSlice.includes("workspaceBrowser.refreshDiscoveredWorkspaces()"),
+    );
+    assert.ok(bootstrapSlice.includes("!isDisplayProtectionBlocked()"));
+    assert.ok(
+      !bootstrapSlice.includes("state.session.vault_unlocked"),
+      "bootstrap must not gate workspace discovery on state.session.vault_unlocked",
+    );
+
+    const unlockSlice = sliceFn("async function handleUnlockVault(", 1400);
+    assert.ok(
+      unlockSlice.includes("workspaceBrowser.refreshDiscoveredWorkspaces()"),
+    );
+
+    const sidebarSlice = sliceFn("function renderSidebar(", 2200);
+    assert.ok(
+      sidebarSlice.includes("placeholder.selected = true;"),
+      "renderSidebar must keep placeholder selected when no workspace is open",
+    );
+  } finally {
+    restoreDoc();
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    if (prevTauri === undefined) {
+      delete globalThis.__TAURI_INTERNALS__;
+    } else {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
+test("Fix 2 shrinking discovered workspace list resets stale non-manual selections cleanly while preserving pre-discovery manual typing", async () => {
+  const restoreDoc = installMockDocument();
+  const prevWindow = globalThis.window;
+  const prevTauri = globalThis.__TAURI_INTERNALS__;
+
+  try {
+    const sampleTree = createSampleTree();
+    let discoveredResponse = [];
+    let failDiscover = false;
+    const browseCalls = [];
+
+    const tauriMock = {
+      invoke: async (cmd, payload) => {
+        if (cmd === "discover_workspaces") {
+          if (failDiscover) {
+            throw new Error("discover failed");
+          }
+          return { workspaces: discoveredResponse };
+        }
+        if (cmd === "browse_workspace_tree") {
+          browseCalls.push(payload.request.workspace_id);
+          return {
+            ...sampleTree,
+            workspace_id: payload.request.workspace_id,
+          };
+        }
+        if (cmd === "switch_workspace") {
+          return { purged_document_sessions: 0, purged_secret_targets: 0 };
+        }
+        if (cmd === "get_workspace_sync_state") {
+          return sampleTree.sync_snapshot;
+        }
+        return {};
+      },
+      transformCallback: () => 1,
+      unregisterCallback: () => {},
+    };
+    globalThis.__TAURI_INTERNALS__ = tauriMock;
+    globalThis.window = { __TAURI_INTERNALS__: tauriMock };
+
+    const makeController = () =>
+      new WorkspaceBrowserController({
+        getSession: () => ({ ...createSampleSession(), vault_unlocked: true }),
+        isBusy: () => false,
+        runAction: async (fn) => {
+          await fn();
+        },
+        setBanner: () => {},
+        runWithJitAuth: async (_options, actionFn) => actionFn(),
+        refreshSnapshot: async () => {},
+        onOpenDocument: async () => true,
+        onCloseDocument: async () => {},
+        requestRender: () => {},
+      });
+
+    // 1. Shrinking discovered ([ws_removed, ws_surviving] -> [ws_surviving]) resets
+    //    auto-defaulted stale selection cleanly without opening <details>.
+    {
+      const ctrl = makeController();
+      discoveredResponse = [
+        { workspace_id: "ws_removed", source: "workspace_state" },
+        { workspace_id: "ws_surviving", source: "workspace_state" },
+      ];
+      await ctrl.refreshDiscoveredWorkspaces();
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "ws_removed");
+
+      discoveredResponse = [
+        { workspace_id: "ws_surviving", source: "workspace_state" },
+      ];
+      await ctrl.refreshDiscoveredWorkspaces();
+
+      const card = ctrl.renderHubWorkspace();
+      const form = findAll(card, (n) => n.tagName === "FORM")[0];
+      const select = findAll(form, (n) => n.name === "discovered_workspace")[0];
+      const wsInput = findAll(form, (n) => n.name === "workspace_id")[0];
+      const details = findAll(form, (n) => n.tagName === "DETAILS")[0];
+
+      assert.equal(select.value, "ws_surviving");
+      assert.equal(wsInput.value, "");
+      assert.equal(Boolean(details.open), false);
+
+      form.dispatch("submit");
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(browseCalls[browseCalls.length - 1], "ws_surviving");
+    }
+
+    // 2. Shrinking discovered after explicit dropdown pick ([ws_1, ws_2] pick ws_2 -> [ws_1])
+    //    resets cleanly to ws_1 with empty manual input and closed <details>.
+    {
+      const ctrl = makeController();
+      discoveredResponse = [
+        { workspace_id: "ws_1", source: "workspace_state" },
+        { workspace_id: "ws_2", source: "workspace_state" },
+      ];
+      await ctrl.refreshDiscoveredWorkspaces();
+
+      const initialCard = ctrl.renderHubWorkspace();
+      const initialSelect = findAll(
+        initialCard,
+        (n) => n.name === "discovered_workspace",
+      )[0];
+      initialSelect.value = "ws_2";
+      initialSelect.dispatch("change");
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "ws_2");
+
+      discoveredResponse = [{ workspace_id: "ws_1", source: "workspace_state" }];
+      await ctrl.refreshDiscoveredWorkspaces();
+
+      const card = ctrl.renderHubWorkspace();
+      const form = findAll(card, (n) => n.tagName === "FORM")[0];
+      const select = findAll(form, (n) => n.name === "discovered_workspace")[0];
+      const wsInput = findAll(form, (n) => n.name === "workspace_id")[0];
+      const details = findAll(form, (n) => n.tagName === "DETAILS")[0];
+
+      assert.equal(select.value, "ws_1");
+      assert.equal(wsInput.value, "");
+      assert.equal(Boolean(details.open), false);
+
+      form.dispatch("submit");
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(browseCalls[browseCalls.length - 1], "ws_1");
+    }
+
+    // 3. Pre-discovery manual typing (discovered = [] -> type "ws_manual" -> discovered = [ws_disc])
+    //    still preserves "ws_manual" with details.open === true and submits "ws_manual".
+    {
+      const ctrl = makeController();
+      discoveredResponse = [];
+      await ctrl.refreshDiscoveredWorkspaces();
+
+      const emptyCard = ctrl.renderHubWorkspace();
+      const emptyInput = findAll(
+        emptyCard,
+        (n) => n.name === "workspace_id",
+      )[0];
+      emptyInput.value = "ws_manual";
+      emptyInput.dispatch("input");
+
+      discoveredResponse = [
+        { workspace_id: "ws_disc", source: "workspace_state" },
+      ];
+      await ctrl.refreshDiscoveredWorkspaces();
+
+      const card = ctrl.renderHubWorkspace();
+      const form = findAll(card, (n) => n.tagName === "FORM")[0];
+      const wsInput = findAll(form, (n) => n.name === "workspace_id")[0];
+      const details = findAll(form, (n) => n.tagName === "DETAILS")[0];
+
+      assert.equal(wsInput.value, "ws_manual");
+      assert.equal(Boolean(details.open), true);
+
+      form.dispatch("submit");
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(browseCalls[browseCalls.length - 1], "ws_manual");
+    }
+
+    // 4. Shrinking discovered from [ws_1] -> [] clears stale non-manual workspaceIdInput,
+    //    rendering an empty manual input instead of leaving stale ws_1 behind.
+    {
+      const ctrl = makeController();
+      discoveredResponse = [{ workspace_id: "ws_1", source: "workspace_state" }];
+      await ctrl.refreshDiscoveredWorkspaces();
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "ws_1");
+
+      discoveredResponse = [];
+      await ctrl.refreshDiscoveredWorkspaces();
+      assert.equal(ctrl.getDiscoveredWorkspaces().length, 0);
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "");
+
+      const card = ctrl.renderHubWorkspace();
+      const wsInput = findAll(card, (n) => n.name === "workspace_id")[0];
+      assert.ok(wsInput);
+      assert.equal(wsInput.value, "");
+    }
+
+    // 5. discover_workspaces error fallback clears stale non-manual selection,
+    //    while preserving an explicit manual workspace ID override.
+    {
+      const ctrl = makeController();
+      discoveredResponse = [{ workspace_id: "ws_1", source: "workspace_state" }];
+      await ctrl.refreshDiscoveredWorkspaces();
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "ws_1");
+
+      failDiscover = true;
+      await ctrl.refreshDiscoveredWorkspaces();
+      failDiscover = false;
+      assert.equal(ctrl.getDiscoveredWorkspaces().length, 0);
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "");
+
+      // Now type a manual override and verify error fallback preserves it.
+      const card = ctrl.renderHubWorkspace();
+      const wsInput = findAll(card, (n) => n.name === "workspace_id")[0];
+      wsInput.value = "ws_keep_manual";
+      wsInput.dispatch("input");
+
+      failDiscover = true;
+      await ctrl.refreshDiscoveredWorkspaces();
+      failDiscover = false;
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "ws_keep_manual");
+    }
+  } finally {
+    restoreDoc();
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    if (prevTauri === undefined) {
+      delete globalThis.__TAURI_INTERNALS__;
+    } else {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
 
 

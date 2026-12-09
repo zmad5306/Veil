@@ -6,8 +6,10 @@ import { fileURLToPath } from "node:url";
 
 import {
   formatFriendlyAuthError,
+  isSessionRefreshAuthError,
   isTotpStepUpError,
   isVaultLockedError,
+  refreshSession,
 } from "../src/ipc.ts";
 import {
   ContextualModalController,
@@ -1571,4 +1573,173 @@ test("[#149] vault_locked recovery keeps workspace shell + JIT vault modal mount
     restore();
   }
 });
+
+test("Fix 1 IPC refreshSession(), isSessionRefreshAuthError(), formatFriendlyAuthError('refresh'), and reauthenticate_confirm modal", async () => {
+  // 1. Auth/session refresh error classification (non-retriable vs transient)
+  for (const code of [
+    "not_authenticated",
+    "session_locked",
+    "totp_required",
+    "security_policy_violation",
+    "SESSION_INVALID",
+    "SESSION_EXPIRED",
+    "SESSION_REVOKED",
+    "UNAUTHORIZED",
+    "ACCOUNT_SUSPENDED",
+    "ACCOUNT_REVOKED",
+  ]) {
+    assert.equal(
+      isSessionRefreshAuthError({ code, message: "auth failure" }),
+      true,
+      `expected ${code} to be classified as session refresh auth error`,
+    );
+  }
+  assert.equal(
+    isSessionRefreshAuthError({
+      code: "CUSTOM_UNAUTHORIZED",
+      status: 401,
+      message: "unauthorized",
+    }),
+    true,
+  );
+  assert.equal(
+    isSessionRefreshAuthError({
+      code: "transport_error",
+      message: "offline",
+    }),
+    false,
+  );
+  assert.equal(
+    isSessionRefreshAuthError({
+      code: "INTERNAL_ERROR",
+      status: 500,
+      message: "server error",
+    }),
+    false,
+  );
+  assert.equal(isSessionRefreshAuthError(null), false);
+  assert.equal(isSessionRefreshAuthError(new Error("plain error")), false);
+
+  // 2. Friendly refresh error copy (zero jargon)
+  const offlineMsg = formatFriendlyAuthError(
+    { code: "transport_error", message: "connection refused" },
+    "refresh",
+  );
+  assert.match(offlineMsg, /Unable to reach the Veil server/i);
+  assert.doesNotMatch(offlineMsg, /\b(jwt|bearer|refresh_token|access_token)\b/i);
+
+  const authMsg = formatFriendlyAuthError(
+    { code: "SESSION_REVOKED", status: 401, message: "revoked" },
+    "refresh",
+  );
+  assert.match(authMsg, /sign in again/i);
+  assert.doesNotMatch(authMsg, /\b(jwt|bearer|refresh_token|access_token)\b/i);
+
+  const serverErrMsg = formatFriendlyAuthError(
+    { code: "INTERNAL_ERROR", status: 500, message: "internal server error" },
+    "refresh",
+  );
+  assert.equal(
+    serverErrMsg,
+    "Unable to extend your session right now. Please try again.",
+  );
+  assert.doesNotMatch(serverErrMsg, /\[INTERNAL_ERROR\]/i);
+
+  // 3. refreshSession() invokes Tauri command "refresh_session"
+  const prevWindow = globalThis.window;
+  const prevTauri = globalThis.__TAURI_INTERNALS__;
+  const invoked = [];
+  const sampleRefreshed = makeSession({
+    session_id: "sess_refreshed_1",
+    status: "authenticated",
+    access_expires_at: "2026-12-09T01:15:00.000Z",
+    refresh_expires_at: "2026-12-09T03:00:00.000Z",
+  });
+  try {
+    const tauriMock = {
+      invoke: async (cmd, payload) => {
+        invoked.push({ cmd, payload });
+        return sampleRefreshed;
+      },
+      transformCallback: () => 1,
+      unregisterCallback: () => {},
+    };
+    globalThis.__TAURI_INTERNALS__ = tauriMock;
+    globalThis.window = { __TAURI_INTERNALS__: tauriMock };
+
+    const res = await refreshSession();
+    assert.equal(invoked.length, 1);
+    assert.equal(invoked[0].cmd, "refresh_session");
+    assert.equal(res.refresh_expires_at, "2026-12-09T03:00:00.000Z");
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    if (prevTauri === undefined) {
+      delete globalThis.__TAURI_INTERNALS__;
+    } else {
+      globalThis.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+
+  // 4. ContextualModalController kind: "reauthenticate_confirm" (singular, plural, cancel, confirm)
+  const restoreDoc = installMockDocument();
+  try {
+    let confirmed = 0;
+    const modal = new ContextualModalController(() => {});
+
+    // Singular unsaved file + Cancel does not invoke onConfirm
+    modal.open({
+      kind: "reauthenticate_confirm",
+      filenames: ["Budget.xlsx"],
+      onConfirm: () => {
+        confirmed += 1;
+      },
+    });
+    assert.equal(modal.getActiveKind(), "reauthenticate_confirm");
+    const singleEl = modal.renderModal();
+    assert.ok(singleEl);
+    assert.match(collectText(singleEl), /Unsaved changes/);
+    assert.match(collectText(singleEl), /Budget\.xlsx/);
+    const cancelBtn = findAll(
+      singleEl,
+      (n) => n.getAttribute("data-crud-cancel") === "true",
+    )[0];
+    assert.ok(cancelBtn);
+    cancelBtn.dispatch("click");
+    assert.equal(modal.isOpen(), false);
+    assert.equal(confirmed, 0);
+
+    // Plural unsaved files + Confirm invokes onConfirm
+    modal.open({
+      kind: "reauthenticate_confirm",
+      filenames: ["Draft.docx", "Notes.md"],
+      onConfirm: () => {
+        confirmed += 1;
+      },
+    });
+    const pluralEl = modal.renderModal();
+    assert.ok(pluralEl);
+    const pluralText = collectText(pluralEl);
+    assert.match(pluralText, /2 documents/);
+    assert.match(pluralText, /Draft\.docx/);
+    assert.match(pluralText, /Notes\.md/);
+    const confirmBtn = findAll(
+      pluralEl,
+      (n) => n.getAttribute("data-crud-confirm") === "true",
+    )[0];
+    assert.ok(confirmBtn);
+    assert.equal(confirmBtn.textContent, "Discard & Sign In Again");
+    const form = findAll(pluralEl, (n) => n.tagName === "FORM")[0];
+    assert.ok(form);
+    form.dispatch("submit");
+    assert.equal(modal.isOpen(), false);
+    assert.equal(confirmed, 1);
+  } finally {
+    restoreDoc();
+  }
+});
+
 

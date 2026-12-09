@@ -326,6 +326,7 @@ export class WorkspaceBrowserController {
     active_conflicts: {},
   };
   private workspaceIdInput = "";
+  private manualWorkspaceIdInput = "";
   private deviceIdInput = "";
   private searchQuery = "";
   private navSection: HubNavSection = "my_files";
@@ -526,8 +527,9 @@ export class WorkspaceBrowserController {
       await this.handleSwitchAndPurge(workspaceId);
     }
     this.workspaceIdInput = workspaceId;
+    this.manualWorkspaceIdInput = "";
     const sess = this.host.getSession();
-    if (sess?.status === "authenticated" && sess.vault_unlocked) {
+    if (sess?.status === "authenticated") {
       await this.handleBrowseWorkspace(workspaceId, this.getActiveDeviceId());
       return;
     }
@@ -539,6 +541,7 @@ export class WorkspaceBrowserController {
     deviceId?: string,
   ): Promise<boolean> {
     this.workspaceIdInput = workspaceId;
+    this.manualWorkspaceIdInput = "";
     return this.handleBrowseWorkspace(
       workspaceId,
       deviceId ?? this.getActiveDeviceId(),
@@ -585,6 +588,7 @@ export class WorkspaceBrowserController {
     if (clearWorkspaceSelection) {
       this.discovered = [];
       this.workspaceIdInput = "";
+      this.manualWorkspaceIdInput = "";
       this.deviceIdInput = "";
       this.detailsOpen = false;
       this.navSection = "my_files";
@@ -617,14 +621,27 @@ export class WorkspaceBrowserController {
         return;
       }
       this.discovered = res.workspaces;
-      if (!this.workspaceIdInput && this.discovered.length > 0) {
-        const first = this.discovered[0];
-        if (first) {
-          this.workspaceIdInput = first.workspace_id;
+      if (!this.manualWorkspaceIdInput.trim()) {
+        if (this.discovered.length > 0) {
+          const trimmedSelection = this.workspaceIdInput.trim();
+          const stillDiscovered =
+            trimmedSelection.length > 0 &&
+            this.discovered.some((ws) => ws.workspace_id === trimmedSelection);
+          if (!stillDiscovered) {
+            const first = this.discovered[0];
+            if (first) {
+              this.workspaceIdInput = first.workspace_id;
+            }
+          }
+        } else {
+          this.workspaceIdInput = "";
         }
       }
     } catch {
       this.discovered = [];
+      if (!this.manualWorkspaceIdInput.trim()) {
+        this.workspaceIdInput = "";
+      }
     }
   }
 
@@ -1161,12 +1178,31 @@ export class WorkspaceBrowserController {
     );
 
     const form = el("form", "form-stack hub-unlock-form");
+    const hasDiscovered = this.discovered.length > 0;
+    const firstDiscovered = this.discovered[0];
+    const trimmedSelection = this.workspaceIdInput.trim();
+    const matchesDiscovered = this.discovered.some(
+      (ws) => ws.workspace_id === trimmedSelection,
+    );
+    const selectedDropdownId = matchesDiscovered
+      ? trimmedSelection
+      : (firstDiscovered?.workspace_id ?? "");
+    const effectiveManualValue = this.manualWorkspaceIdInput;
+    if (
+      hasDiscovered &&
+      !effectiveManualValue.trim() &&
+      !matchesDiscovered &&
+      selectedDropdownId
+    ) {
+      this.workspaceIdInput = selectedDropdownId;
+    }
 
-    if (this.discovered.length > 0) {
+    let select: HTMLSelectElement | null = null;
+    if (hasDiscovered) {
       const selectField = el("label", "field");
       selectField.appendChild(el("span", "field-label", "Workspace"));
-      const select = el("select", "field-input");
-      select.name = "discovered_workspace";
+      const selectEl = el("select", "field-input");
+      selectEl.name = "discovered_workspace";
       for (const ws of this.discovered) {
         const opt = el(
           "option",
@@ -1174,16 +1210,14 @@ export class WorkspaceBrowserController {
           formatWorkspaceShortLabel(ws.workspace_id),
         );
         opt.value = ws.workspace_id;
-        if (ws.workspace_id === this.workspaceIdInput) {
+        if (ws.workspace_id === selectedDropdownId) {
           opt.selected = true;
         }
-        select.appendChild(opt);
+        selectEl.appendChild(opt);
       }
-      select.addEventListener("change", () => {
-        this.workspaceIdInput = select.value;
-        wsInput.value = select.value;
-      });
-      selectField.appendChild(select);
+      selectEl.value = selectedDropdownId;
+      select = selectEl;
+      selectField.appendChild(selectEl);
       form.appendChild(selectField);
     }
 
@@ -1192,7 +1226,9 @@ export class WorkspaceBrowserController {
       el(
         "span",
         "field-label",
-        this.discovered.length > 0 ? "Or enter workspace ID" : "Workspace",
+        hasDiscovered
+          ? "Enter a different workspace ID (optional)"
+          : "Workspace ID",
       ),
     );
     const wsInput = el("input", "field-input mono");
@@ -1200,16 +1236,38 @@ export class WorkspaceBrowserController {
     wsInput.name = "workspace_id";
     wsInput.placeholder = "ws_...";
     wsInput.autocomplete = "off";
-    wsInput.value = this.workspaceIdInput;
+    wsInput.value = hasDiscovered ? effectiveManualValue : this.workspaceIdInput;
     wsInput.addEventListener("input", () => {
-      this.workspaceIdInput = wsInput.value;
+      this.manualWorkspaceIdInput = wsInput.value;
+      if (select) {
+        this.workspaceIdInput = wsInput.value.trim() || select.value;
+      } else {
+        this.workspaceIdInput = wsInput.value;
+      }
     });
     wsWrap.appendChild(wsInput);
-    form.appendChild(wsWrap);
 
-    // Optional device override kept tucked away so raw device IDs never clutter main workspace
+    if (select) {
+      const activeSelect = select;
+      activeSelect.addEventListener("change", () => {
+        this.workspaceIdInput = activeSelect.value;
+        this.manualWorkspaceIdInput = "";
+        wsInput.value = "";
+      });
+    } else {
+      form.appendChild(wsWrap);
+    }
+
+    // Optional manual workspace ID and device override tucked away in Advanced options
     const advanced = el("details", "hub-advanced-disclosure");
+    if (hasDiscovered && effectiveManualValue.trim().length > 0) {
+      advanced.open = true;
+    }
     advanced.appendChild(el("summary", undefined, "Advanced options"));
+    const advancedBody = el("div", "form-stack");
+    if (hasDiscovered) {
+      advancedBody.appendChild(wsWrap);
+    }
     const devWrap = el("label", "field");
     devWrap.appendChild(el("span", "field-label", "Device override (optional)"));
     const devInput = el("input", "field-input mono");
@@ -1224,7 +1282,8 @@ export class WorkspaceBrowserController {
       this.deviceIdInput = devInput.value;
     });
     devWrap.appendChild(devInput);
-    advanced.appendChild(devWrap);
+    advancedBody.appendChild(devWrap);
+    advanced.appendChild(advancedBody);
     form.appendChild(advanced);
 
     const btnRow = el("div", "hub-unlock-actions");
@@ -1250,8 +1309,11 @@ export class WorkspaceBrowserController {
 
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      const workspaceId = wsInput.value.trim();
+      const manualId = wsInput.value.trim();
+      const selectedId = select ? select.value.trim() : "";
+      const workspaceId = manualId || selectedId;
       const deviceId = devInput.value.trim();
+      this.manualWorkspaceIdInput = manualId;
       this.workspaceIdInput = workspaceId;
       this.deviceIdInput = deviceId;
       void this.handleBrowseWorkspace(workspaceId, deviceId || undefined);
@@ -2138,7 +2200,9 @@ export class WorkspaceBrowserController {
         target_workspace_id: targetWorkspaceId,
       });
       this.purgeUiState(false);
-      this.workspaceIdInput = targetWorkspaceId ?? "";
+      this.manualWorkspaceIdInput = "";
+      this.workspaceIdInput =
+        targetWorkspaceId ?? this.discovered[0]?.workspace_id ?? "";
       await this.host.refreshSnapshot();
       const closedNote =
         res.purged_document_sessions > 0
@@ -2249,6 +2313,7 @@ export class WorkspaceBrowserController {
 
       this.tree = tree;
       this.workspaceIdInput = tree.workspace_id;
+      this.manualWorkspaceIdInput = "";
       this.currentFolderPath = "/";
       this.selectedItemKey = null;
       this.openContextMenuKey = null;
