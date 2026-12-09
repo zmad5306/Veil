@@ -2558,8 +2558,8 @@ impl DesktopAppState {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
 
-        let Some((refresh_token_handle, expected_session_id, expected_user_id)) = self
-            .prepare_refresh_token(initial_session_id, initial_refresh_epoch, &op_registry)?
+        let Some((refresh_token_handle, expected_session_id, expected_user_id)) =
+            self.prepare_refresh_token(initial_session_id, initial_refresh_epoch, &op_registry)?
         else {
             drop(refresh_guard);
             return Ok(self.session_state());
@@ -8090,9 +8090,10 @@ mod tests {
                         let resp_user_id = lock_unpoisoned(&cfg.override_user_id)
                             .clone()
                             .unwrap_or_else(|| cfg.user_id.clone());
-                        let resp_session_id = lock_unpoisoned(&cfg.override_session_id)
-                            .unwrap_or(cfg.session_id);
-                        let access_expires_at = now + chrono::Duration::seconds(cfg.access_ttl_secs);
+                        let resp_session_id =
+                            lock_unpoisoned(&cfg.override_session_id).unwrap_or(cfg.session_id);
+                        let access_expires_at =
+                            now + chrono::Duration::seconds(cfg.access_ttl_secs);
                         let refresh_expires_at =
                             now + chrono::Duration::seconds(cfg.refresh_ttl_secs);
 
@@ -8255,7 +8256,10 @@ mod tests {
 
         let (doc_id, _meta_handle, pt_handle) =
             state.insert_test_document_session(b"OPEN_DOC_SURVIVES_REFRESH");
-        if let Some(doc) = lock_unpoisoned(&state.active_documents).docs.get_mut(&doc_id) {
+        if let Some(doc) = lock_unpoisoned(&state.active_documents)
+            .docs
+            .get_mut(&doc_id)
+        {
             doc.summary.claim_expires_at = base_time + chrono::Duration::seconds(3600);
         }
 
@@ -8282,8 +8286,14 @@ mod tests {
 
         let before = harness.state.session_state();
         assert_eq!(before.status, SessionLifecycleStatus::Authenticated);
-        assert_eq!(before.access_expires_at, Some(base + chrono::Duration::seconds(120)));
-        assert_eq!(before.refresh_expires_at, Some(base + chrono::Duration::seconds(3600)));
+        assert_eq!(
+            before.access_expires_at,
+            Some(base + chrono::Duration::seconds(120))
+        );
+        assert_eq!(
+            before.refresh_expires_at,
+            Some(base + chrono::Duration::seconds(3600))
+        );
         assert!(before.vault_unlocked);
         assert!(before.step_up_valid);
         assert_eq!(before.open_document_sessions.len(), 1);
@@ -8295,8 +8305,14 @@ mod tests {
         let after = harness.state.refresh_session().await.unwrap();
         assert_eq!(after.status, SessionLifecycleStatus::Authenticated);
         assert_eq!(after.session_id, Some(harness.session_id));
-        assert_eq!(after.access_expires_at, Some(t1 + chrono::Duration::seconds(900)));
-        assert_eq!(after.refresh_expires_at, Some(t1 + chrono::Duration::seconds(7200)));
+        assert_eq!(
+            after.access_expires_at,
+            Some(t1 + chrono::Duration::seconds(900))
+        );
+        assert_eq!(
+            after.refresh_expires_at,
+            Some(t1 + chrono::Duration::seconds(7200))
+        );
         assert!(after.vault_unlocked);
         assert!(after.step_up_valid);
         assert_eq!(after.open_document_sessions.len(), 1);
@@ -8336,7 +8352,10 @@ mod tests {
         harness.clock_unix.store(t2.timestamp(), Ordering::SeqCst);
         let recovered = harness.state.refresh_session().await.unwrap();
         assert_eq!(recovered.status, SessionLifecycleStatus::Authenticated);
-        assert_eq!(recovered.access_expires_at, Some(t2 + chrono::Duration::seconds(900)));
+        assert_eq!(
+            recovered.access_expires_at,
+            Some(t2 + chrono::Duration::seconds(900))
+        );
         assert!(recovered.vault_unlocked);
         assert_eq!(recovered.open_document_sessions.len(), 1);
         harness.session_handle.with_lock(|s| {
@@ -8369,7 +8388,10 @@ mod tests {
 
             let err = task.await.unwrap().unwrap_err();
             assert!(matches!(err, DesktopError::SessionLocked(_)));
-            assert_eq!(harness.state.session_state().status, SessionLifecycleStatus::Locked);
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
             assert_eq!(harness.state.open_document_session_count(), 0);
             assert!(harness.session_handle.is_purged());
             harness.server_handle.abort();
@@ -8604,9 +8626,10 @@ mod tests {
         //    session remains Authenticated with open docs intact until access expires.
         {
             let harness = build_refresh_harness(base, 300, 100).await;
-            harness
-                .clock_unix
-                .store((base + chrono::Duration::seconds(150)).timestamp(), Ordering::SeqCst);
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(150)).timestamp(),
+                Ordering::SeqCst,
+            );
             let err = harness.state.refresh_session().await.unwrap_err();
             assert!(matches!(err, DesktopError::SessionLocked(_)));
             assert_eq!(harness.mock_cfg.request_count.load(Ordering::SeqCst), 0);
@@ -8620,13 +8643,17 @@ mod tests {
         // 5. Refresh expired AND access expired -> SessionLocked, 0 HTTP calls, atomically purges/locks.
         {
             let harness = build_refresh_harness(base, 120, 200).await;
-            harness
-                .clock_unix
-                .store((base + chrono::Duration::seconds(200)).timestamp(), Ordering::SeqCst);
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(200)).timestamp(),
+                Ordering::SeqCst,
+            );
             let err = harness.state.refresh_session().await.unwrap_err();
             assert!(matches!(err, DesktopError::SessionLocked(_)));
             assert_eq!(harness.mock_cfg.request_count.load(Ordering::SeqCst), 0);
-            assert_eq!(harness.state.session_state().status, SessionLifecycleStatus::Locked);
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
             assert_eq!(harness.state.open_document_session_count(), 0);
             assert!(harness.vault_handle.is_purged());
             assert!(harness.pt_handle.is_purged());
@@ -8670,7 +8697,10 @@ mod tests {
         let new_refresh_expires_at = refresh_now + chrono::Duration::seconds(7200);
         assert_eq!(refreshed_dto.status, SessionLifecycleStatus::Authenticated);
         assert_eq!(refreshed_dto.access_expires_at, Some(new_access_expires_at));
-        assert_eq!(refreshed_dto.refresh_expires_at, Some(new_refresh_expires_at));
+        assert_eq!(
+            refreshed_dto.refresh_expires_at,
+            Some(new_refresh_expires_at)
+        );
 
         // Advance clock strictly past `old_access_expires_at` (T+300s) while still well
         // before `new_access_expires_at` (T+1150s), then release `verify_totp`.
