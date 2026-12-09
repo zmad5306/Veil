@@ -822,3 +822,528 @@ export class ViewerMemoryScrubber {
     };
   }
 }
+
+export interface PrintLeaseOptions {
+  onBeforePrint: () => void;
+  onBlockedPrintAction?: () => void;
+}
+
+export interface ViewOnlyDlpLeaseOptions {
+  viewerRoot: DlpNodeLike;
+  devtoolsDisabled: boolean;
+  isActivePane?: () => boolean;
+  onBlockedAction?: (action: BlockedDlpAction) => void;
+  onBeforePrint: () => void;
+}
+
+export interface DlpLeaseHandle {
+  release(): void;
+  isActive(): boolean;
+}
+
+/**
+ * Reference-counted multi-tab Print & View-Only DLP coordinator (Story #150).
+ *
+ * Guarantees:
+ * - Opening N tabs installs ONE shared `window.print` / `beforeprint` / `Ctrl+P` guard.
+ * - Closing 1 of N tabs decrements the refcount without restoring `window.print` or
+ *   removing protection for sibling tabs; original `window.print` is restored strictly
+ *   when the last print lease releases (`count: 1 -> 0`).
+ * - In Split View (View-Only PDF + Editable DOCX/MD), view-only DLP (copy/cut/selection/
+ *   context-menu/drag-drop/save) is enforced on the view-only pane without breaking
+ *   editing or saving in the editable sibling pane.
+ */
+export class PrintAndDlpCoordinator {
+  private readonly targetDocument: DlpEventTargetLike;
+  private readonly targetWindow: DlpWindowLike;
+  private nextLeaseId = 1;
+  private readonly printLeases = new Map<number, PrintLeaseOptions>();
+  private readonly viewOnlyLeases = new Map<
+    number,
+    ViewOnlyDlpLeaseOptions & {
+      printLease: DlpLeaseHandle;
+      onSelectStart: (event: DlpEventLike) => void;
+    }
+  >();
+
+  private printGuardsAttached = false;
+  private hadOwnPrint = false;
+  private originalPrintDescriptor: PropertyDescriptor | undefined;
+  private originalPrint: (() => void) | undefined;
+  private printOverrideMode: "none" | "assign" | "define" = "none";
+
+  private viewOnlyGuardsAttached = false;
+
+  private readonly onWindowBeforePrint = (event: DlpEventLike): void => {
+    if (this.printLeases.size === 0) {
+      return;
+    }
+    blockEvent(event);
+    const snapshot = Array.from(this.printLeases.values());
+    for (const lease of snapshot) {
+      lease.onBeforePrint();
+      lease.onBlockedPrintAction?.();
+    }
+  };
+
+  private readonly onWindowPrintKeyDown = (rawEvent: DlpEventLike): void => {
+    if (this.printLeases.size === 0) {
+      return;
+    }
+    const keyEvent = rawEvent as DlpKeyboardEventLike;
+    const key = (keyEvent.key ?? "").toLowerCase();
+    const code = keyEvent.code ?? "";
+    const primaryMod = keyEvent.ctrlKey || keyEvent.metaKey;
+    if (primaryMod && !keyEvent.altKey && (key === "p" || code === "KeyP")) {
+      blockEvent(keyEvent);
+      const snapshot = Array.from(this.printLeases.values());
+      for (const lease of snapshot) {
+        lease.onBeforePrint();
+        lease.onBlockedPrintAction?.();
+      }
+    }
+  };
+
+  private readonly onViewOnlyKeyDown = (rawEvent: DlpEventLike): void => {
+    if (this.viewOnlyLeases.size === 0) {
+      return;
+    }
+    const keyEvent = rawEvent as DlpKeyboardEventLike;
+    const targetLease = this.findLeaseForTarget(keyEvent.target);
+    const anyDevtoolsDisabled = Array.from(this.viewOnlyLeases.values()).some(
+      (lease) => lease.devtoolsDisabled,
+    );
+
+    if (targetLease) {
+      const blocked = classifyBlockedShortcut(
+        keyEvent,
+        targetLease.viewerRoot,
+        targetLease.devtoolsDisabled,
+      );
+      if (blocked !== null && blocked !== "print") {
+        blockEvent(keyEvent);
+        targetLease.onBlockedAction?.(blocked);
+      }
+      return;
+    }
+
+    // Outside any view-only pane root:
+    // 1. Always enforce devtools / view_source if ANY view-only lease disables devtools.
+    const dummyRoot: DlpNodeLike = {
+      addEventListener() {},
+      removeEventListener() {},
+      contains() {
+        return false;
+      },
+    };
+    const globalBlocked = classifyBlockedShortcut(
+      keyEvent,
+      dummyRoot,
+      anyDevtoolsDisabled,
+    );
+    if (globalBlocked === "devtools" || globalBlocked === "view_source") {
+      blockEvent(keyEvent);
+      for (const lease of Array.from(this.viewOnlyLeases.values())) {
+        if (lease.devtoolsDisabled) {
+          lease.onBlockedAction?.(globalBlocked);
+        }
+      }
+      return;
+    }
+
+    // 2. If target is inside an editable form control or another non-viewer pane, do NOT
+    // block sibling editable shortcuts (e.g. Split View PDF + Editable Markdown/DOCX).
+    if (this.isEditableControlTarget(keyEvent.target)) {
+      return;
+    }
+    if (this.isInsideSiblingEditablePane(keyEvent.target)) {
+      return;
+    }
+
+    const activeLease = this.findActiveViewOnlyLease();
+    if (!activeLease) {
+      return;
+    }
+    const activeBlocked = classifyBlockedShortcut(
+      keyEvent,
+      activeLease.viewerRoot,
+      activeLease.devtoolsDisabled,
+    );
+    if (activeBlocked !== null && activeBlocked !== "print") {
+      blockEvent(keyEvent);
+      activeLease.onBlockedAction?.(activeBlocked);
+    }
+  };
+
+  private readonly onViewOnlyContextMenu = (event: DlpEventLike): void => {
+    const lease = this.resolveScopedViewOnlyLease(event.target);
+    if (!lease) {
+      return;
+    }
+    blockEvent(event);
+    lease.onBlockedAction?.("context_menu");
+  };
+
+  private readonly onViewOnlyCopy = (rawEvent: DlpEventLike): void => {
+    const lease = this.resolveScopedViewOnlyLease(rawEvent.target);
+    if (!lease) {
+      return;
+    }
+    const clipEvent = rawEvent as DlpClipboardEventLike;
+    try {
+      clipEvent.clipboardData?.clearData?.();
+      clipEvent.clipboardData?.setData?.("text/plain", "");
+    } catch {
+      // Ignore restricted clipboardData mutations.
+    }
+    blockEvent(clipEvent);
+    lease.onBlockedAction?.("clipboard_copy");
+  };
+
+  private readonly onViewOnlyCut = (rawEvent: DlpEventLike): void => {
+    const lease = this.resolveScopedViewOnlyLease(rawEvent.target);
+    if (!lease) {
+      return;
+    }
+    const clipEvent = rawEvent as DlpClipboardEventLike;
+    try {
+      clipEvent.clipboardData?.clearData?.();
+      clipEvent.clipboardData?.setData?.("text/plain", "");
+    } catch {
+      // Ignore restricted clipboardData mutations.
+    }
+    blockEvent(clipEvent);
+    lease.onBlockedAction?.("clipboard_cut");
+  };
+
+  private readonly onViewOnlyDragBlocked = (event: DlpEventLike): void => {
+    const lease = this.resolveScopedViewOnlyLease(event.target);
+    if (!lease) {
+      return;
+    }
+    blockEvent(event);
+    lease.onBlockedAction?.("drag_drop");
+  };
+
+  constructor(
+    targetDocument: DlpEventTargetLike,
+    targetWindow: DlpWindowLike,
+  ) {
+    this.targetDocument = targetDocument;
+    this.targetWindow = targetWindow;
+  }
+
+  private findLeaseForTarget(
+    target: unknown,
+  ): ViewOnlyDlpLeaseOptions | null {
+    if (!target || typeof target !== "object") {
+      return null;
+    }
+    for (const lease of this.viewOnlyLeases.values()) {
+      if (
+        typeof lease.viewerRoot.contains === "function" &&
+        lease.viewerRoot.contains(target)
+      ) {
+        return lease;
+      }
+    }
+    return null;
+  }
+
+  private findActiveViewOnlyLease(): ViewOnlyDlpLeaseOptions | null {
+    for (const lease of this.viewOnlyLeases.values()) {
+      if (lease.isActivePane ? lease.isActivePane() : true) {
+        return lease;
+      }
+    }
+    return null;
+  }
+
+  private isEditableControlTarget(target: unknown): boolean {
+    if (!target || typeof target !== "object") {
+      return false;
+    }
+    const maybeNode = target as { tagName?: unknown; isContentEditable?: unknown };
+    const tag =
+      typeof maybeNode.tagName === "string"
+        ? maybeNode.tagName.toUpperCase()
+        : "";
+    return (
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      maybeNode.isContentEditable === true
+    );
+  }
+
+  private isInsideSiblingEditablePane(target: unknown): boolean {
+    if (!target || typeof target !== "object") {
+      return false;
+    }
+    const maybeEl = target as {
+      closest?: (selector: string) => unknown;
+    };
+    if (typeof maybeEl.closest !== "function") {
+      return false;
+    }
+    try {
+      return Boolean(maybeEl.closest('[data-tab-access-mode="editable"]'));
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveScopedViewOnlyLease(
+    target: unknown,
+  ): ViewOnlyDlpLeaseOptions | null {
+    const direct = this.findLeaseForTarget(target);
+    if (direct) {
+      return direct;
+    }
+    if (
+      this.isEditableControlTarget(target) ||
+      this.isInsideSiblingEditablePane(target)
+    ) {
+      return null;
+    }
+    return this.findActiveViewOnlyLease();
+  }
+
+  private installPrintGuardsIfNeeded(): void {
+    if (this.printGuardsAttached) {
+      return;
+    }
+    this.printGuardsAttached = true;
+    this.hadOwnPrint = Object.prototype.hasOwnProperty.call(
+      this.targetWindow,
+      "print",
+    );
+    this.originalPrintDescriptor = this.hadOwnPrint
+      ? Object.getOwnPropertyDescriptor(this.targetWindow, "print")
+      : undefined;
+    this.originalPrint = this.targetWindow.print;
+    this.printOverrideMode = "none";
+
+    const blockedPrint = (): void => {
+      const snapshot = Array.from(this.printLeases.values());
+      for (const lease of snapshot) {
+        lease.onBeforePrint();
+        lease.onBlockedPrintAction?.();
+      }
+    };
+
+    try {
+      this.targetWindow.print = blockedPrint;
+      if (this.targetWindow.print === blockedPrint) {
+        this.printOverrideMode = "assign";
+      }
+    } catch {
+      // Direct assignment can throw when prototype is frozen.
+    }
+    if (this.printOverrideMode === "none") {
+      try {
+        Object.defineProperty(this.targetWindow, "print", {
+          value: blockedPrint,
+          configurable: true,
+          writable: true,
+        });
+        if (this.targetWindow.print === blockedPrint) {
+          this.printOverrideMode = "define";
+        }
+      } catch {
+        // Non-configurable window.print; shortcut + beforeprint + @media print still guard.
+      }
+    }
+
+    this.targetWindow.addEventListener("beforeprint", this.onWindowBeforePrint, true);
+    this.targetWindow.addEventListener("keydown", this.onWindowPrintKeyDown, true);
+  }
+
+  private teardownPrintGuardsIfUnused(): void {
+    if (!this.printGuardsAttached || this.printLeases.size > 0) {
+      return;
+    }
+    this.printGuardsAttached = false;
+    this.targetWindow.removeEventListener(
+      "beforeprint",
+      this.onWindowBeforePrint,
+      true,
+    );
+    this.targetWindow.removeEventListener(
+      "keydown",
+      this.onWindowPrintKeyDown,
+      true,
+    );
+
+    if (this.printOverrideMode === "assign") {
+      try {
+        this.targetWindow.print = this.originalPrint;
+      } catch {
+        // Ignore restore errors on non-configurable globals.
+      }
+    } else if (this.printOverrideMode === "define") {
+      try {
+        if (this.hadOwnPrint && this.originalPrintDescriptor) {
+          Object.defineProperty(
+            this.targetWindow,
+            "print",
+            this.originalPrintDescriptor,
+          );
+        } else {
+          delete (this.targetWindow as { print?: unknown }).print;
+        }
+      } catch {
+        // Ignore restore errors on non-configurable globals.
+      }
+    }
+    this.printOverrideMode = "none";
+  }
+
+  private installViewOnlyGuardsIfNeeded(): void {
+    if (this.viewOnlyGuardsAttached) {
+      return;
+    }
+    this.viewOnlyGuardsAttached = true;
+    this.targetWindow.addEventListener("keydown", this.onViewOnlyKeyDown, true);
+    this.targetDocument.addEventListener(
+      "contextmenu",
+      this.onViewOnlyContextMenu,
+      true,
+    );
+    this.targetDocument.addEventListener("copy", this.onViewOnlyCopy, true);
+    this.targetDocument.addEventListener("cut", this.onViewOnlyCut, true);
+    this.targetDocument.addEventListener(
+      "dragstart",
+      this.onViewOnlyDragBlocked,
+      true,
+    );
+    this.targetDocument.addEventListener(
+      "dragover",
+      this.onViewOnlyDragBlocked,
+      true,
+    );
+    this.targetDocument.addEventListener(
+      "drop",
+      this.onViewOnlyDragBlocked,
+      true,
+    );
+  }
+
+  private teardownViewOnlyGuardsIfUnused(): void {
+    if (!this.viewOnlyGuardsAttached || this.viewOnlyLeases.size > 0) {
+      return;
+    }
+    this.viewOnlyGuardsAttached = false;
+    this.targetWindow.removeEventListener(
+      "keydown",
+      this.onViewOnlyKeyDown,
+      true,
+    );
+    this.targetDocument.removeEventListener(
+      "contextmenu",
+      this.onViewOnlyContextMenu,
+      true,
+    );
+    this.targetDocument.removeEventListener("copy", this.onViewOnlyCopy, true);
+    this.targetDocument.removeEventListener("cut", this.onViewOnlyCut, true);
+    this.targetDocument.removeEventListener(
+      "dragstart",
+      this.onViewOnlyDragBlocked,
+      true,
+    );
+    this.targetDocument.removeEventListener(
+      "dragover",
+      this.onViewOnlyDragBlocked,
+      true,
+    );
+    this.targetDocument.removeEventListener(
+      "drop",
+      this.onViewOnlyDragBlocked,
+      true,
+    );
+  }
+
+  acquirePrintGuard(options: PrintLeaseOptions): DlpLeaseHandle {
+    const id = this.nextLeaseId;
+    this.nextLeaseId += 1;
+    this.printLeases.set(id, options);
+    this.installPrintGuardsIfNeeded();
+    let active = true;
+    return {
+      release: (): void => {
+        if (!active) {
+          return;
+        }
+        active = false;
+        this.printLeases.delete(id);
+        this.teardownPrintGuardsIfUnused();
+      },
+      isActive: (): boolean => active,
+    };
+  }
+
+  acquireViewOnlyDlpGuard(options: ViewOnlyDlpLeaseOptions): DlpLeaseHandle {
+    const id = this.nextLeaseId;
+    this.nextLeaseId += 1;
+    const printLease = this.acquirePrintGuard({
+      onBeforePrint: options.onBeforePrint,
+      onBlockedPrintAction: () => options.onBlockedAction?.("print"),
+    });
+    const onSelectStart = (event: DlpEventLike): void => {
+      blockEvent(event);
+      options.onBlockedAction?.("selection");
+    };
+    options.viewerRoot.addEventListener("selectstart", onSelectStart, true);
+    this.viewOnlyLeases.set(id, {
+      ...options,
+      printLease,
+      onSelectStart,
+    });
+    this.installViewOnlyGuardsIfNeeded();
+
+    let active = true;
+    return {
+      release: (): void => {
+        if (!active) {
+          return;
+        }
+        active = false;
+        const entry = this.viewOnlyLeases.get(id);
+        if (entry) {
+          entry.viewerRoot.removeEventListener(
+            "selectstart",
+            entry.onSelectStart,
+            true,
+          );
+          entry.printLease.release();
+          this.viewOnlyLeases.delete(id);
+        }
+        this.teardownViewOnlyGuardsIfUnused();
+      },
+      isActive: (): boolean => active,
+    };
+  }
+
+  getPrintLeaseCount(): number {
+    return this.printLeases.size;
+  }
+
+  getViewOnlyLeaseCount(): number {
+    return this.viewOnlyLeases.size;
+  }
+}
+
+let sharedPrintAndDlpCoordinator: PrintAndDlpCoordinator | null = null;
+
+export function getSharedPrintAndDlpCoordinator(): PrintAndDlpCoordinator | null {
+  if (sharedPrintAndDlpCoordinator) {
+    return sharedPrintAndDlpCoordinator;
+  }
+  if (typeof document === "undefined" || typeof window === "undefined") {
+    return null;
+  }
+  sharedPrintAndDlpCoordinator = new PrintAndDlpCoordinator(
+    document as unknown as DlpEventTargetLike,
+    window as unknown as DlpWindowLike,
+  );
+  return sharedPrintAndDlpCoordinator;
+}

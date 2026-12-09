@@ -70,8 +70,8 @@ pub use crate::ipc::{
     AppStatusDto, CloseDocumentSessionRequest, CloseDocumentSessionResponseDto,
     EVENT_SESSION_LOCKED, EVENT_SESSION_PURGED, ListWorkspaceEntriesRequest,
     LockSessionResponseDto, LoginRequest, LogoutResponseDto, OpenDocumentSessionDto,
-    OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, UnlockVaultRequest,
-    VerifyTotpRequest, WorkspaceEntriesDto, WorkspaceEntryDto,
+    OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, SetWindowFullscreenRequest,
+    UnlockVaultRequest, VerifyTotpRequest, WorkspaceEntriesDto, WorkspaceEntryDto,
 };
 pub use crate::lok_bridge::{
     ChannelLokEventSink, DEFAULT_LOK_IPC_TIMEOUT, EVENT_LOK_CELL_ADDRESS, EVENT_LOK_CELL_FORMULA,
@@ -221,6 +221,7 @@ pub fn build_app_with_display_protection(
                     .ensure_sensitive_document_access_allowed()
                     .is_err()
                 {
+                    ipc::exit_main_window_fullscreen_best_effort(window.app_handle());
                     let _summary = display_protection::handle_display_protection_loss(
                         &setup_state,
                         &setup_display_protection,
@@ -248,6 +249,7 @@ pub fn build_app_with_display_protection(
             ipc::list_workspace_entries,
             ipc::open_document_session,
             ipc::close_document_session,
+            ipc::set_window_fullscreen,
             // Workspace browser (#34)
             workspace_browser::discover_workspaces,
             workspace_browser::browse_workspace_tree,
@@ -337,6 +339,7 @@ pub fn build_app_with_display_protection(
                         error = %err,
                         "OS display-capture re-verification failed; purging active document sessions"
                     );
+                    ipc::exit_main_window_fullscreen_best_effort(window.app_handle());
                     let _summary = display_protection::handle_display_protection_loss(
                         &window_state,
                         &event_display_protection,

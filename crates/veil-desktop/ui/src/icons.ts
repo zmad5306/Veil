@@ -39,7 +39,12 @@ export type NavIconKind =
   | "sun"
   | "moon"
   | "alert"
-  | "settings";
+  | "settings"
+  | "split_view"
+  | "focus_enter"
+  | "focus_exit"
+  | "share"
+  | "chevron_down";
 
 function svgEl<K extends keyof SVGElementTagNameMap>(
   tag: K,
@@ -431,6 +436,62 @@ export function createNavIcon(
         svgEl("path", {
           ...strokeAttrs,
           d: "M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z",
+        }),
+      );
+      break;
+    case "split_view":
+      svg.appendChild(
+        svgEl("rect", {
+          ...strokeAttrs,
+          x: "3.5",
+          y: "4.5",
+          width: "17",
+          height: "15",
+          rx: "2",
+        }),
+      );
+      svg.appendChild(
+        svgEl("path", {
+          ...strokeAttrs,
+          d: "M12 4.5v15",
+        }),
+      );
+      break;
+    case "focus_enter":
+      svg.appendChild(
+        svgEl("path", {
+          ...strokeAttrs,
+          d: "M14.5 4.5h5v5M9.5 19.5h-5v-5M19.5 4.5L14 10M4.5 19.5L10 14",
+        }),
+      );
+      break;
+    case "focus_exit":
+      svg.appendChild(
+        svgEl("path", {
+          ...strokeAttrs,
+          d: "M9.5 10h-5V5M14.5 14h5v5M4.5 4.5L10 10M19.5 19.5L14 14",
+        }),
+      );
+      break;
+    case "share":
+      svg.appendChild(
+        svgEl("path", {
+          ...strokeAttrs,
+          d: "M12 15V4m0 0l-4 4m4-4l4 4",
+        }),
+      );
+      svg.appendChild(
+        svgEl("path", {
+          ...strokeAttrs,
+          d: "M5 13v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5",
+        }),
+      );
+      break;
+    case "chevron_down":
+      svg.appendChild(
+        svgEl("path", {
+          ...strokeAttrs,
+          d: "M6 9l6 6 6-6",
         }),
       );
       break;

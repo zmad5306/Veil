@@ -23,6 +23,7 @@
 //!   deterministically kill and reap the worker and suppress post-close events.
 
 use core::fmt;
+use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder};
@@ -1201,6 +1202,7 @@ impl SpawnedSupervisor {
             document_session_id,
             owner_session_id,
             format,
+            session_epoch: 0,
             sandbox_tier: inner.actual_sandbox_tier,
             worker_pid: inner.worker_pid,
             worker_purge_registry: inner.worker_purge_registry,
@@ -1921,6 +1923,7 @@ struct ActiveLokSession {
     document_session_id: Uuid,
     owner_session_id: Uuid,
     format: LokDocumentFormat,
+    session_epoch: u64,
     sandbox_tier: SandboxConfinementTier,
     worker_pid: Option<u32>,
     worker_purge_registry: PurgeRegistry,
@@ -2048,9 +2051,49 @@ impl Drop for FreshDocSessionGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LokSessionOpToken {
+    doc_id: Uuid,
+    owner_session_id: Uuid,
+    session_epoch: u64,
+    global_teardown_epoch: u64,
+}
+
+struct CheckedOutLokSession {
+    cmd_tx: mpsc::Sender<SupervisorCmd>,
+    format: LokDocumentFormat,
+    token: LokSessionOpToken,
+}
+
 #[derive(Default)]
 struct LokBridgeInner {
-    active_session: Option<ActiveLokSession>,
+    sessions: BTreeMap<Uuid, ActiveLokSession>,
+    last_active_doc_id: Option<Uuid>,
+    next_session_epoch: u64,
+}
+
+impl LokBridgeInner {
+    fn resolve_last_active_session(&self) -> Option<&ActiveLokSession> {
+        if let Some(last_id) = self.last_active_doc_id
+            && let Some(session) = self.sessions.get(&last_id)
+            && session.active.load(Ordering::SeqCst)
+        {
+            return Some(session);
+        }
+        self.sessions
+            .values()
+            .find(|s| s.active.load(Ordering::SeqCst))
+    }
+
+    fn refresh_last_active_doc_id(&mut self, removed_doc_id: Uuid) {
+        if self.last_active_doc_id == Some(removed_doc_id) {
+            self.last_active_doc_id = self
+                .sessions
+                .values()
+                .find(|s| s.active.load(Ordering::SeqCst))
+                .map(|s| s.document_session_id);
+        }
+    }
 }
 
 /// Manages sandboxed out-of-process `veil-lok-worker` sessions, lifecycle teardown hooks,
@@ -2064,12 +2107,23 @@ pub struct LokBridgeManager {
 
 impl fmt::Debug for LokBridgeManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let active_doc = lock_unpoisoned(&self.inner)
-            .active_session
-            .as_ref()
-            .map(|s| s.document_session_id);
+        let (active_count, active_doc, active_docs) = {
+            let guard = lock_unpoisoned(&self.inner);
+            let active_docs: Vec<Uuid> = guard
+                .sessions
+                .values()
+                .filter(|s| s.active.load(Ordering::SeqCst))
+                .map(|s| s.document_session_id)
+                .collect();
+            let active_doc = guard
+                .resolve_last_active_session()
+                .map(|s| s.document_session_id);
+            (active_docs.len(), active_doc, active_docs)
+        };
         f.debug_struct("LokBridgeManager")
+            .field("active_session_count", &active_count)
             .field("active_document_session_id", &active_doc)
+            .field("active_document_session_ids", &active_docs)
             .field(
                 "teardown_epoch",
                 &self.teardown_epoch.load(Ordering::Relaxed),
@@ -2116,32 +2170,76 @@ impl LokBridgeManager {
         lock_unpoisoned(&self.config).clone()
     }
 
-    /// Returns the currently active LOK document session ID, if any.
+    /// Returns the most recently active LOK document session ID, if any.
     #[must_use]
     pub fn active_document_session_id(&self) -> Option<Uuid> {
         lock_unpoisoned(&self.inner)
-            .active_session
-            .as_ref()
-            .filter(|s| s.active.load(Ordering::SeqCst))
+            .resolve_last_active_session()
             .map(|s| s.document_session_id)
     }
 
-    /// Returns the OS PID of the currently active sandboxed `veil-lok-worker`, if any.
+    /// Returns the OS PID of the most recently active sandboxed `veil-lok-worker`, if any.
     #[must_use]
     pub fn active_worker_pid(&self) -> Option<u32> {
         lock_unpoisoned(&self.inner)
-            .active_session
-            .as_ref()
+            .resolve_last_active_session()
+            .and_then(|s| s.worker_pid)
+    }
+
+    /// Returns the active sandbox confinement tier of the most recently active running worker, if any.
+    #[must_use]
+    pub fn active_worker_sandbox_tier(&self) -> Option<SandboxConfinementTier> {
+        lock_unpoisoned(&self.inner)
+            .resolve_last_active_session()
+            .map(|s| s.sandbox_tier)
+    }
+
+    /// Returns the count of currently active concurrent LOK document sessions.
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .values()
+            .filter(|s| s.active.load(Ordering::SeqCst))
+            .count()
+    }
+
+    /// Returns all currently active LOK document session IDs in deterministic `BTreeMap` order.
+    #[must_use]
+    pub fn active_document_session_ids(&self) -> Vec<Uuid> {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .values()
+            .filter(|s| s.active.load(Ordering::SeqCst))
+            .map(|s| s.document_session_id)
+            .collect()
+    }
+
+    /// Returns `true` if `doc_id` currently has an active sandboxed LOK worker session.
+    #[must_use]
+    pub fn is_document_active(&self, doc_id: Uuid) -> bool {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .get(&doc_id)
+            .is_some_and(|s| s.active.load(Ordering::SeqCst))
+    }
+
+    /// Returns the OS PID of the active sandboxed `veil-lok-worker` for `doc_id`, if any.
+    #[must_use]
+    pub fn worker_pid_for_document(&self, doc_id: Uuid) -> Option<u32> {
+        lock_unpoisoned(&self.inner)
+            .sessions
+            .get(&doc_id)
             .filter(|s| s.active.load(Ordering::SeqCst))
             .and_then(|s| s.worker_pid)
     }
 
-    /// Returns the active sandbox confinement tier of the running worker, if any.
+    /// Returns the active sandbox confinement tier of the running worker for `doc_id`, if any.
     #[must_use]
-    pub fn active_worker_sandbox_tier(&self) -> Option<SandboxConfinementTier> {
+    pub fn worker_sandbox_tier_for_document(&self, doc_id: Uuid) -> Option<SandboxConfinementTier> {
         lock_unpoisoned(&self.inner)
-            .active_session
-            .as_ref()
+            .sessions
+            .get(&doc_id)
             .filter(|s| s.active.load(Ordering::SeqCst))
             .map(|s| s.sandbox_tier)
     }
@@ -2193,18 +2291,43 @@ impl LokBridgeManager {
         hook_id
     }
 
-    /// Immediately terminates and reaps the active LOK worker if it matches `doc_id`.
+    /// Immediately terminates and reaps the active LOK worker for `doc_id` without
+    /// disturbing sibling document tabs or bumping the global purge `teardown_epoch`.
     /// Returns `(was_active, purged_targets)`.
     pub fn force_kill_document(&self, doc_id: Uuid, reason: &str) -> (bool, usize) {
         let removed = {
             let mut guard = lock_unpoisoned(&self.inner);
+            let removed = guard.sessions.remove(&doc_id);
+            if removed.is_some() {
+                guard.refresh_last_active_doc_id(doc_id);
+            }
+            removed
+        };
+        match removed {
+            Some(session) => (true, session.terminate_and_reap(reason)),
+            None => (false, 0),
+        }
+    }
+
+    /// Terminates and reaps `doc_id` ONLY if the stored session still matches `expected_session_epoch`.
+    /// Used by `open_document` rollback paths so a failing open can never tear down a
+    /// concurrently committed replacement session for the same `doc_id`.
+    fn force_kill_document_if_epoch(
+        &self,
+        doc_id: Uuid,
+        expected_session_epoch: u64,
+        reason: &str,
+    ) -> (bool, usize) {
+        let removed = {
+            let mut guard = lock_unpoisoned(&self.inner);
             if guard
-                .active_session
-                .as_ref()
-                .is_some_and(|s| s.document_session_id == doc_id)
+                .sessions
+                .get(&doc_id)
+                .is_some_and(|s| s.session_epoch == expected_session_epoch)
             {
-                self.teardown_epoch.fetch_add(1, Ordering::SeqCst);
-                guard.active_session.take()
+                let removed = guard.sessions.remove(&doc_id);
+                guard.refresh_last_active_doc_id(doc_id);
+                removed
             } else {
                 None
             }
@@ -2215,18 +2338,28 @@ impl LokBridgeManager {
         }
     }
 
-    /// Immediately terminates and reaps any active LOK worker across all documents.
+    /// Immediately terminates and reaps ALL active LOK workers across all documents and
+    /// increments the global `teardown_epoch` to abort any in-flight RPCs fail-closed.
     #[must_use]
     pub fn shutdown_all_for_purge(&self, reason: &str) -> usize {
-        let removed = {
+        let drained: Vec<ActiveLokSession> = {
             let mut guard = lock_unpoisoned(&self.inner);
             self.teardown_epoch.fetch_add(1, Ordering::SeqCst);
-            guard.active_session.take()
+            guard.last_active_doc_id = None;
+            let keys: Vec<Uuid> = guard.sessions.keys().copied().collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(session) = guard.sessions.remove(&key) {
+                    out.push(session);
+                }
+            }
+            out
         };
-        match removed {
-            Some(session) => session.terminate_and_reap(reason),
-            None => 0,
+        let mut total_purged = 0usize;
+        for session in drained {
+            total_purged = total_purged.saturating_add(session.terminate_and_reap(reason));
         }
+        total_purged
     }
 
     /// Probes non-secret `LibreOfficeKit` runtime availability, worker binary availability,
@@ -2342,50 +2475,61 @@ impl LokBridgeManager {
         }
     }
 
-    /// Resolves `(cmd_tx, owner_session_id, format, teardown_epoch)` after enforcing ALL
-    /// security gates fail-closed:
-    /// 1. OS display-capture protection
-    /// 2. OS sandbox posture compliance
+    /// Resolves a [`CheckedOutLokSession`] after enforcing ALL security gates fail-closed:
+    /// 1. OS display-capture protection (global purge on failure)
+    /// 2. OS sandbox posture compliance (global purge on failure)
     /// 3. Authenticated session continuity + access-token expiry + capability-claim expiry + `Editable`
     /// 4. Mandatory `#44` server-verified `WatermarkState` & fail-closed tamper latch
     ///
-    /// If watermark, session, or display-capture verification fails, immediately kills any
-    /// active worker for `document_session_id`.
+    /// If per-document watermark or session verification fails, immediately kills ONLY
+    /// the worker for `document_session_id` without disturbing healthy sibling tabs.
     fn verify_and_checkout_session(
         &self,
         state: &DesktopAppState,
         document_session_id: Uuid,
         expected_session_id: Option<Uuid>,
         require_fresh_watermark_ttl: bool,
-    ) -> Result<(mpsc::Sender<SupervisorCmd>, Uuid, LokDocumentFormat, u64), DesktopError> {
+    ) -> Result<CheckedOutLokSession, DesktopError> {
         if let Err(err) = state.ensure_display_capture_protection_for_document_access() {
-            let _ = self.force_kill_document(document_session_id, "display_protection_denied");
+            let _ = self.shutdown_all_for_purge("display_protection_denied");
             return Err(err);
         }
         if let Err(err) = state.ensure_sandbox_allowed() {
-            let _ = self.force_kill_document(document_session_id, "sandbox_posture_denied");
+            let _ = self.shutdown_all_for_purge("sandbox_posture_denied");
             return Err(err);
         }
 
-        let (cmd_tx, owner_session_id, format, epoch) = {
-            let guard = lock_unpoisoned(&self.inner);
-            let session = guard
-                .active_session
-                .as_ref()
-                .ok_or(DesktopError::DocumentSessionNotFound(document_session_id))?;
-            if session.document_session_id != document_session_id
-                || !session.active.load(Ordering::SeqCst)
-            {
-                return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+        let checked_out = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            let (cmd_tx, owner_session_id, format, session_epoch) = {
+                let session = guard
+                    .sessions
+                    .get(&document_session_id)
+                    .ok_or(DesktopError::DocumentSessionNotFound(document_session_id))?;
+                if !session.active.load(Ordering::SeqCst) {
+                    return Err(DesktopError::DocumentSessionNotFound(document_session_id));
+                }
+                (
+                    session.cmd_tx.clone(),
+                    session.owner_session_id,
+                    session.format,
+                    session.session_epoch,
+                )
+            };
+            guard.last_active_doc_id = Some(document_session_id);
+            CheckedOutLokSession {
+                cmd_tx,
+                format,
+                token: LokSessionOpToken {
+                    doc_id: document_session_id,
+                    owner_session_id,
+                    session_epoch,
+                    global_teardown_epoch: self.teardown_epoch.load(Ordering::SeqCst),
+                },
             }
-            (
-                session.cmd_tx.clone(),
-                session.owner_session_id,
-                session.format,
-                self.teardown_epoch.load(Ordering::SeqCst),
-            )
         };
 
+        let owner_session_id = checked_out.token.owner_session_id;
         if let Some(expected) = expected_session_id
             && expected != owner_session_id
         {
@@ -2412,46 +2556,47 @@ impl LokBridgeManager {
             return Err(err);
         }
 
-        Ok((cmd_tx, owner_session_id, format, epoch))
+        Ok(checked_out)
     }
 
     /// Re-verifies all security gates AFTER an async worker round-trip and emits drained
-    /// `veil://lok-*` events ONLY if the session, epoch, display protection, and `#44`
-    /// watermark are all still valid (guaranteeing zero post-close/post-purge event leakage).
+    /// `veil://lok-*` events ONLY if the global purge epoch, per-document session epoch,
+    /// owner session, display protection, and `#44` watermark are all still valid
+    /// (guaranteeing zero post-close/post-purge event leakage while allowing sibling tabs
+    /// to open/close concurrently without aborting in-flight operations).
     fn verify_post_op_and_emit_events(
         &self,
         state: &DesktopAppState,
         sink: &dyn LokEventSink,
-        doc_id: Uuid,
-        owner_session_id: Uuid,
-        initial_epoch: u64,
+        token: LokSessionOpToken,
         events: Vec<LokCallbackEvent>,
     ) -> Result<usize, DesktopError> {
         let still_same_session = {
             let guard = lock_unpoisoned(&self.inner);
-            self.teardown_epoch.load(Ordering::SeqCst) == initial_epoch
-                && guard.active_session.as_ref().is_some_and(|s| {
-                    s.document_session_id == doc_id
-                        && s.owner_session_id == owner_session_id
+            self.teardown_epoch.load(Ordering::SeqCst) == token.global_teardown_epoch
+                && guard.sessions.get(&token.doc_id).is_some_and(|s| {
+                    s.session_epoch == token.session_epoch
+                        && s.owner_session_id == token.owner_session_id
                         && s.active.load(Ordering::SeqCst)
                 })
         };
         if !still_same_session {
-            return Err(DesktopError::DocumentSessionNotFound(doc_id));
+            return Err(DesktopError::DocumentSessionNotFound(token.doc_id));
         }
 
         state.ensure_display_capture_protection_for_document_access()?;
-        state.verify_authenticated_session_continuity(owner_session_id, Some(doc_id))?;
+        state
+            .verify_authenticated_session_continuity(token.owner_session_id, Some(token.doc_id))?;
         state.watermark_state().ensure_document_watermark_verified(
             state,
-            doc_id,
-            Some(owner_session_id),
+            token.doc_id,
+            Some(token.owner_session_id),
             false,
         )?;
 
         let mut emitted = 0usize;
         for evt in events {
-            let (event_name, payload) = callback_event_to_tauri_payload(doc_id, evt);
+            let (event_name, payload) = callback_event_to_tauri_payload(token.doc_id, evt);
             sink.emit_event(event_name, payload);
             emitted = emitted.saturating_add(1);
         }
@@ -2469,6 +2614,7 @@ impl LokBridgeManager {
         sink: &dyn LokEventSink,
         request: LokOpenDocumentRequest,
     ) -> Result<LokOpenDocumentResponseDto, DesktopError> {
+        let initial_global_teardown_epoch = self.teardown_epoch.load(Ordering::SeqCst);
         state.ensure_display_capture_protection_for_document_access()?;
         state.ensure_sandbox_allowed()?;
 
@@ -2603,7 +2749,7 @@ impl LokBridgeManager {
                 DesktopError::Runtime(format!("LOK worker startup task failed: {join_err}"))
             })??;
 
-        let (active_session, metadata, initial_events) = spawned
+        let (mut active_session, metadata, initial_events) = spawned
             .into_active_session(doc_id, owner_session_id, lok_format)
             .ok_or_else(|| {
                 DesktopError::Runtime(
@@ -2631,18 +2777,39 @@ impl LokBridgeManager {
             return Err(err);
         }
 
-        // Step 5: Close any previous LOK session (and optionally previous document sessions).
-        let (previous_session, active_epoch) = {
+        // Step 5: Commit into multi-session map (and optionally close previous sessions).
+        let (previous_sessions, session_epoch) = {
             let mut guard = lock_unpoisoned(&self.inner);
-            let epoch = self
-                .teardown_epoch
-                .fetch_add(1, Ordering::SeqCst)
-                .wrapping_add(1);
-            (guard.active_session.replace(active_session), epoch)
+            if self.teardown_epoch.load(Ordering::SeqCst) != initial_global_teardown_epoch {
+                drop(guard);
+                let _ = active_session.terminate_and_reap("open_global_purge_race");
+                return Err(DesktopError::SessionLocked(
+                    "session or display protection purged while opening LibreOfficeKit document"
+                        .to_owned(),
+                ));
+            }
+            guard.next_session_epoch = guard.next_session_epoch.wrapping_add(1);
+            let session_epoch = guard.next_session_epoch;
+            active_session.session_epoch = session_epoch;
+
+            let mut previous_sessions = Vec::new();
+            if request.close_previous_sessions {
+                let keys: Vec<Uuid> = guard.sessions.keys().copied().collect();
+                for key in keys {
+                    if let Some(prev) = guard.sessions.remove(&key) {
+                        previous_sessions.push(prev);
+                    }
+                }
+                guard.sessions.insert(doc_id, active_session);
+            } else if let Some(prev_same) = guard.sessions.insert(doc_id, active_session) {
+                previous_sessions.push(prev_same);
+            }
+            guard.last_active_doc_id = Some(doc_id);
+            (previous_sessions, session_epoch)
         };
 
         let mut purged_previous_sessions = 0usize;
-        if let Some(prev) = previous_session {
+        for prev in previous_sessions {
             let prev_doc_id = prev.document_session_id;
             let _ = prev.terminate_and_reap("replaced_by_new_lok_document");
             purged_previous_sessions = purged_previous_sessions.saturating_add(1);
@@ -2671,7 +2838,11 @@ impl LokBridgeManager {
         ) {
             Ok(id) => id,
             Err(err) => {
-                let _ = self.force_kill_document(doc_id, "channel_registration_failed");
+                let _ = self.force_kill_document_if_epoch(
+                    doc_id,
+                    session_epoch,
+                    "channel_registration_failed",
+                );
                 return Err(err);
             }
         };
@@ -2698,15 +2869,20 @@ impl LokBridgeManager {
             .collect();
 
         // Final TOCTOU verification & emit initial callback events (e.g., cursor/state/formula).
-        if let Err(err) = self.verify_post_op_and_emit_events(
-            state,
-            sink,
+        let open_token = LokSessionOpToken {
             doc_id,
             owner_session_id,
-            active_epoch,
-            initial_events,
-        ) {
-            let _ = self.force_kill_document(doc_id, "open_final_toctou_failed");
+            session_epoch,
+            global_teardown_epoch: initial_global_teardown_epoch,
+        };
+        if let Err(err) =
+            self.verify_post_op_and_emit_events(state, sink, open_token, initial_events)
+        {
+            let _ = self.force_kill_document_if_epoch(
+                doc_id,
+                session_epoch,
+                "open_final_toctou_failed",
+            );
             let _ = editor_io.close_channel(doc_id);
             return Err(err);
         }
@@ -2758,7 +2934,7 @@ impl LokBridgeManager {
             ));
         }
 
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
@@ -2766,7 +2942,8 @@ impl LokBridgeManager {
         )?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::RenderTile {
                 params: RenderTileParams {
                     part: request.part,
@@ -2791,9 +2968,7 @@ impl LokBridgeManager {
         let _ = self.verify_post_op_and_emit_events(
             state,
             &NoopLokEventSink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
+            checked.token,
             Vec::new(),
         )?;
 
@@ -2818,7 +2993,7 @@ impl LokBridgeManager {
             MAX_PREVIEW_DIMENSION_PX,
         )?;
 
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
@@ -2826,7 +3001,8 @@ impl LokBridgeManager {
         )?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::RenderPartPreview {
                 part: request.part,
                 max_width_px: request.max_width_px,
@@ -2844,9 +3020,7 @@ impl LokBridgeManager {
         let _ = self.verify_post_op_and_emit_events(
             state,
             &NoopLokEventSink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
+            checked.token,
             Vec::new(),
         )?;
 
@@ -2860,14 +3034,15 @@ impl LokBridgeManager {
         sink: &dyn LokEventSink,
         request: LokPostKeyRequest,
     ) -> Result<LokCommandAckDto, DesktopError> {
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::PostKey {
                 event_type: request.event_type,
                 char_code: request.char_code,
@@ -2880,14 +3055,8 @@ impl LokBridgeManager {
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during key event".to_owned())
         })??;
-        let events_emitted = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let events_emitted =
+            self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(LokCommandAckDto {
             ok: true,
             events_emitted,
@@ -2901,14 +3070,15 @@ impl LokBridgeManager {
         sink: &dyn LokEventSink,
         request: LokPostMouseRequest,
     ) -> Result<LokCommandAckDto, DesktopError> {
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::PostMouse {
                 params: MouseEventParams {
                     event_type: request.event_type,
@@ -2926,14 +3096,8 @@ impl LokBridgeManager {
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during mouse event".to_owned())
         })??;
-        let events_emitted = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let events_emitted =
+            self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(LokCommandAckDto {
             ok: true,
             events_emitted,
@@ -2962,14 +3126,15 @@ impl LokBridgeManager {
         )
         .map_err(|err| DesktopError::SecurityPolicyViolation(err.to_string()))?;
 
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::PostUnoCommand {
                 command: request.command,
                 arguments_json: args_zeroizing,
@@ -2981,14 +3146,8 @@ impl LokBridgeManager {
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during UNO command".to_owned())
         })??;
-        let events_emitted = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let events_emitted =
+            self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(LokCommandAckDto {
             ok: true,
             events_emitted,
@@ -3008,14 +3167,15 @@ impl LokBridgeManager {
                 request.part
             )));
         }
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::SetPart {
                 part: request.part,
                 reply: reply_tx,
@@ -3026,14 +3186,7 @@ impl LokBridgeManager {
         let (metadata, events) = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during set_part".to_owned())
         })??;
-        let _ = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let _ = self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(metadata)
     }
 
@@ -3050,14 +3203,15 @@ impl LokBridgeManager {
         }
         let formula = Zeroizing::new(request.formula.expose_secret().to_owned());
 
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::SetCellFormula {
                 cell_address: request.cell_address,
                 formula,
@@ -3069,14 +3223,8 @@ impl LokBridgeManager {
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during set_cell_formula".to_owned())
         })??;
-        let events_emitted = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let events_emitted =
+            self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(LokCommandAckDto {
             ok: true,
             events_emitted,
@@ -3103,14 +3251,15 @@ impl LokBridgeManager {
             ));
         }
 
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::SetClientZoom {
                 tile_pixel_width: request.tile_pixel_width,
                 tile_pixel_height: request.tile_pixel_height,
@@ -3124,14 +3273,8 @@ impl LokBridgeManager {
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during set_client_zoom".to_owned())
         })??;
-        let events_emitted = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let events_emitted =
+            self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(LokCommandAckDto {
             ok: true,
             events_emitted,
@@ -3145,14 +3288,15 @@ impl LokBridgeManager {
         sink: &dyn LokEventSink,
         request: LokSelectTextRequest,
     ) -> Result<LokCommandAckDto, DesktopError> {
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::SelectText {
                 selection_type: request.selection_type,
                 x_twips: request.x_twips,
@@ -3165,14 +3309,8 @@ impl LokBridgeManager {
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during select_text".to_owned())
         })??;
-        let events_emitted = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let events_emitted =
+            self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(LokCommandAckDto {
             ok: true,
             events_emitted,
@@ -3186,14 +3324,15 @@ impl LokBridgeManager {
         sink: &dyn LokEventSink,
         request: LokDocumentSessionRefRequest,
     ) -> Result<LokCommandAckDto, DesktopError> {
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::ResetSelection { reply: reply_tx })
             .map_err(|_| {
                 DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
@@ -3201,14 +3340,8 @@ impl LokBridgeManager {
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during reset_selection".to_owned())
         })??;
-        let events_emitted = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let events_emitted =
+            self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(LokCommandAckDto {
             ok: true,
             events_emitted,
@@ -3222,14 +3355,15 @@ impl LokBridgeManager {
         sink: &dyn LokEventSink,
         request: LokDocumentSessionRefRequest,
     ) -> Result<LokCommandAckDto, DesktopError> {
-        let (cmd_tx, owner_session_id, _format, epoch) = self.verify_and_checkout_session(
+        let checked = self.verify_and_checkout_session(
             state,
             request.document_session_id,
             request.expected_session_id,
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::PollEvents { reply: reply_tx })
             .map_err(|_| {
                 DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
@@ -3237,14 +3371,8 @@ impl LokBridgeManager {
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during poll_events".to_owned())
         })??;
-        let events_emitted = self.verify_post_op_and_emit_events(
-            state,
-            sink,
-            request.document_session_id,
-            owner_session_id,
-            epoch,
-            events,
-        )?;
+        let events_emitted =
+            self.verify_post_op_and_emit_events(state, sink, checked.token, events)?;
         Ok(LokCommandAckDto {
             ok: true,
             events_emitted,
@@ -3264,13 +3392,14 @@ impl LokBridgeManager {
         let doc_id = request.document_session_id;
         let close_after_save = request.close_after_save;
 
-        let (cmd_tx, owner_session_id, format, epoch) =
+        let checked =
             self.verify_and_checkout_session(state, doc_id, request.expected_session_id, false)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        cmd_tx
+        checked
+            .cmd_tx
             .send(SupervisorCmd::SaveDocument {
-                target_format: format,
+                target_format: checked.format,
                 reply: reply_tx,
             })
             .map_err(|_| {
@@ -3285,9 +3414,7 @@ impl LokBridgeManager {
         let _ = self.verify_post_op_and_emit_events(
             state,
             &NoopLokEventSink,
-            doc_id,
-            owner_session_id,
-            epoch,
+            checked.token,
             Vec::new(),
         )?;
 
@@ -3862,5 +3989,38 @@ mod tests {
         assert!(!real_pol.allow_network);
         assert!(!real_pol.allow_clipboard);
         assert!(real_pol.validate_hardened().is_ok());
+    }
+
+    #[test]
+    fn lok_bridge_multi_session_empty_accessors_and_serde_defaults() {
+        let posture = Arc::new(SandboxPostureManager::new(
+            crate::sandbox_posture::SandboxSecurityConfig::default(),
+        ));
+        let mgr = LokBridgeManager::new_with_sandbox_posture(posture);
+        let random_doc = Uuid::new_v4();
+
+        assert_eq!(mgr.session_count(), 0);
+        assert_eq!(mgr.active_document_session_ids(), Vec::<Uuid>::new());
+        assert!(mgr.active_document_session_id().is_none());
+        assert!(mgr.active_worker_pid().is_none());
+        assert!(mgr.active_worker_sandbox_tier().is_none());
+        assert!(!mgr.is_document_active(random_doc));
+        assert!(mgr.worker_pid_for_document(random_doc).is_none());
+        assert!(mgr.worker_sandbox_tier_for_document(random_doc).is_none());
+
+        let default_req: LokOpenDocumentRequest = serde_json::from_str("{}")
+            .expect("empty LokOpenDocumentRequest should deserialize with defaults");
+        assert!(
+            default_req.close_previous_sessions,
+            "close_previous_sessions must default to true for backwards compatibility"
+        );
+
+        let multi_tab_req: LokOpenDocumentRequest =
+            serde_json::from_str(r#"{"close_previous_sessions":false}"#)
+                .expect("explicit close_previous_sessions=false should deserialize");
+        assert!(
+            !multi_tab_req.close_previous_sessions,
+            "multi-tab requests must preserve close_previous_sessions=false"
+        );
     }
 }

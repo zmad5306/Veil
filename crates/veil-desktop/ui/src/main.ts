@@ -13,6 +13,7 @@ import {
   onSessionPurged,
   openDocumentSession,
   sessionState,
+  setWindowFullscreen,
   unlockVault,
   verifyDisplayProtection,
   verifyTotp,
@@ -26,6 +27,7 @@ import "./editorSaveControls.css";
 import "./editorViewport.css";
 import "./lokEditor.css";
 import "./markdownWiki.css";
+import "./tabWorkspace.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
 import "./workspaceBrowser.css";
@@ -73,19 +75,25 @@ import {
 } from "./markdownWikiTree";
 import {
   destroyEditorViewportWatermark,
+  EditorViewportController,
   getActiveEditorDocumentId,
   getBlockedEditorDocumentId,
   getPendingEditorDocumentId,
   lockEditorViewportFailClosed,
   mountEditorViewportWatermark,
-  openEditableDocumentViaMemoryPipe,
-  openInEmbeddedEditor,
-  renderEditorViewportCard,
   syncEditorWatermarkError,
   syncEditorWatermarkSpec,
   triggerActiveEditorSave,
   wipeEditorViewportForPurge,
 } from "./editorViewport";
+import {
+  classifyTabWorkspaceShortcut,
+  deriveTabIconKind,
+  FILES_TAB_ID,
+  TabWorkspaceManager,
+  type DocumentTabDescriptor,
+} from "./tabWorkspace";
+import { getSharedPrintAndDlpCoordinator } from "./viewerDlp";
 import {
   closeViewOnlyDocument,
   isSupportedViewOnlyDocument,
@@ -192,119 +200,648 @@ function runWithJitAuth<T>(
   return jitAuth.runWithJitAuth(options, actionFn);
 }
 
-const viewerController = new SecureViewerController({
-  onStatusNotice: (message) => {
-    showToast(message, "info");
-  },
-  onError: (message) => {
-    setBanner(null, message);
-    render();
-  },
-  onDocumentClosed: () => {
-    destroyViewerWatermark(false);
-    void refreshSnapshot();
-  },
-  onViewportOpen: (documentSessionId) => {
-    mountViewerWatermarkForDocument(documentSessionId);
-  },
-  onViewportPurged: () => {
-    destroyViewerWatermark(false);
-  },
-});
+const printDlpCoordinator = getSharedPrintAndDlpCoordinator();
 
-const wikiController = new MarkdownWikiController({
-  onStatusNotice: (message) => {
-    showToast(message, "info");
-  },
-  onError: (message) => {
-    setBanner(null, message);
-    render();
-  },
-  onDocumentClosed: (docId) => {
-    destroyWatermarkForDocument(docId);
-    void refreshSnapshot();
-  },
-  onViewportOpen: (documentSessionId) => {
-    mountWikiWatermarkForDocument(documentSessionId);
-  },
-  onViewportPurged: () => {
-    destroyWikiWatermark(false);
-  },
-  onDocumentSaved: (res) => {
-    showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
-    void refreshSnapshot();
-  },
-  onNavigateToPage: async (workspaceId, resourceId, virtualPath, passphrase) => {
-    const activeTree = workspaceBrowser.getActiveTree();
-    const entry = activeTree?.entries.find(
-      (e) => e.resource_id === resourceId || e.virtual_path === virtualPath,
-    );
-    await handleOpenDocument(
-      workspaceId,
-      resourceId,
-      workspaceBrowser.getActiveDeviceId(),
-      passphrase,
-      {
-        effectivePermission:
-          entry?.effective_permission ??
-          (activeTree?.access_mode === "editable" ? "edit" : "view_only"),
-        filename: entry?.name ?? virtualPath.split("/").pop() ?? "Page.md",
-      },
-    );
-  },
-  onPageCreated: async (resp, passphrase) => {
-    await workspaceBrowser.reloadActiveWorkspaceTree(passphrase);
-    showToast("Wiki page created", "success");
-    await handleOpenDocument(
-      resp.workspace_id,
-      resp.resource_id,
-      workspaceBrowser.getActiveDeviceId(),
-      passphrase,
-      {
-        effectivePermission: "edit",
-        filename: resp.virtual_path.split("/").pop() ?? "Page.md",
-      },
-    );
-  },
-  runWithJitAuth,
-  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
-});
+type OpenDocumentTabEntry =
+  | {
+      kind: "lok";
+      docId: string;
+      controller: LokEditorController;
+      paneEl: HTMLElement;
+    }
+  | {
+      kind: "wiki";
+      docId: string;
+      controller: MarkdownWikiController;
+      paneEl: HTMLElement;
+    }
+  | {
+      kind: "viewer";
+      docId: string;
+      controller: SecureViewerController;
+      paneEl: HTMLElement;
+    }
+  | {
+      kind: "editor";
+      docId: string;
+      controller: EditorViewportController;
+      wrapperEl: HTMLElement;
+      paneEl: HTMLElement;
+    };
 
-const lokController = new LokEditorController({
-  onStatusNotice: (message) => {
-    showToast(message, "info");
-  },
-  onError: (message) => {
-    setBanner(null, message);
+const openTabEntries = new Map<string, OpenDocumentTabEntry>();
+const perTabWatermarks = new Map<string, MountedViewerWatermarkEntry>();
+
+let persistentDocStageEl: HTMLElement | null = null;
+let lastFullscreenRequested = false;
+
+function syncNativeFullscreenBestEffort(fullscreen: boolean): void {
+  if (lastFullscreenRequested === fullscreen) {
+    return;
+  }
+  lastFullscreenRequested = fullscreen;
+  void setWindowFullscreen({ fullscreen }).catch(() => {
+    // Graceful no-op outside Tauri or if native fullscreen is unavailable.
+  });
+}
+
+function isTabPaneCurrentlyActive(docId: string): boolean {
+  if (tabWorkspace.isFilesTabActive()) {
+    return false;
+  }
+  return (
+    tabWorkspace.getFocusedPaneTabId() === docId ||
+    tabWorkspace.getVisibleDocumentTabIds().includes(docId)
+  );
+}
+
+const tabWorkspace = new TabWorkspaceManager({
+  onStateChanged: () => {
     render();
   },
-  onDocumentClosed: (docId) => {
-    destroyWatermarkForDocument(docId);
-    void refreshSnapshot();
-  },
-  onViewportOpen: (documentSessionId) => {
-    mountLokWatermarkForDocument(documentSessionId);
-  },
-  onViewportPurged: () => {
-    destroyLokWatermark(false);
-  },
-  onDocumentSaved: (res) => {
-    showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
-    void refreshSnapshot();
-  },
-  onRequestFallbackEditor: (doc) => {
-    if (doc) {
-      void openDocumentInEditor(doc);
-    } else {
-      showToast(
-        "Reopen the document from your workspace to continue in the basic editor.",
-        "info",
-      );
+  onTabActivated: (tabId) => {
+    if (tabId !== FILES_TAB_ID) {
+      refreshTabHeaderAndStatus(tabId);
     }
   },
-  runWithJitAuth,
-  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  onVisiblePanesChanged: (visibleTabIds) => {
+    for (const tabId of visibleTabIds) {
+      const wm = perTabWatermarks.get(tabId);
+      wm?.controller.refresh();
+      const entry = openTabEntries.get(tabId);
+      if (entry?.kind === "editor") {
+        entry.controller.refreshWatermark();
+      }
+      if (entry?.kind === "lok") {
+        void entry.controller.renderVisibleTiles();
+      }
+    }
+  },
+  onSaveTab: async (tabId) => saveTabById(tabId),
+  onCloseTabConfirmed: async (tabId) => {
+    await executeCloseSingleDocumentTab(tabId);
+  },
+  onFocusModeChanged: (focusMode) => {
+    syncNativeFullscreenBestEffort(focusMode);
+  },
+  onOpenSecuritySettings: () => {
+    openSettingsModal("security");
+  },
+  onShareTab: (tab) => {
+    void handleShareDocumentTab(tab);
+  },
+  onInDocSearch: (tabId, query) => {
+    handleInDocSearch(tabId, query);
+  },
+  onZoomChange: (tabId, zoom) => {
+    handleTabZoomChange(tabId, zoom);
+  },
+  onToast: showToast,
+  onWindowCloseApproved: () => {
+    void handleLock();
+  },
 });
+
+function refreshTabHeaderAndStatus(docId: string): void {
+  const entry = openTabEntries.get(docId);
+  if (!entry) {
+    return;
+  }
+  if (entry.kind === "lok") {
+    tabWorkspace.updateTabMeta(docId, {
+      dirty: entry.controller.isDocumentDirty(),
+      zoom: entry.controller.getZoom(),
+      statusSummary: entry.controller.getStatusSummary(),
+    });
+  } else if (entry.kind === "wiki") {
+    tabWorkspace.updateTabMeta(docId, {
+      dirty: entry.controller.isDocumentDirty(),
+      statusSummary: entry.controller.getStatusSummary(),
+    });
+  } else if (entry.kind === "viewer") {
+    tabWorkspace.updateTabMeta(docId, {
+      dirty: false,
+      zoom: entry.controller.getZoom(),
+      statusSummary: entry.controller.getStatusSummary(),
+    });
+  } else if (entry.kind === "editor") {
+    tabWorkspace.updateTabMeta(docId, {
+      dirty: entry.controller.isDirty(),
+      statusSummary: entry.controller.getStatusSummary(),
+    });
+  }
+}
+
+function renderEditorTabWrapper(entry: Extract<OpenDocumentTabEntry, { kind: "editor" }>): void {
+  const card = entry.controller.renderCard(state.busy, () => {
+    renderEditorTabWrapper(entry);
+    refreshTabHeaderAndStatus(entry.docId);
+  }, {
+    expectedSessionId: state.session?.session_id,
+    runWithJitAuth,
+    onDirtyChanged: (docId, dirty) => {
+      tabWorkspace.updateTabMeta(docId, { dirty });
+    },
+    onDocumentSaved: (res) => {
+      tabWorkspace.updateTabMeta(res.document_session_id, { dirty: false });
+      showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
+      void refreshSnapshot();
+    },
+    onDocumentClosed: (docId) => {
+      cleanupClosedTabLocally(docId);
+      showToast("Document closed", "info");
+      void refreshSnapshot();
+    },
+  });
+  entry.wrapperEl.replaceChildren(card);
+  entry.controller.mountWatermark();
+  refreshTabHeaderAndStatus(entry.docId);
+}
+
+async function saveTabById(tabId: string): Promise<boolean> {
+  const entry = openTabEntries.get(tabId);
+  if (!entry) {
+    return false;
+  }
+  if (entry.kind === "lok") {
+    return entry.controller.saveDocumentAsync(false);
+  }
+  if (entry.kind === "wiki") {
+    return entry.controller.saveDocumentAsync(false);
+  }
+  if (entry.kind === "editor") {
+    return entry.controller.saveDocumentAsync(
+      () => {
+        renderEditorTabWrapper(entry);
+      },
+      {
+        expectedSessionId: state.session?.session_id,
+        runWithJitAuth,
+        onDirtyChanged: (docId, dirty) => {
+          tabWorkspace.updateTabMeta(docId, { dirty });
+        },
+        onDocumentSaved: (res) => {
+          tabWorkspace.updateTabMeta(res.document_session_id, { dirty: false });
+          showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
+          void refreshSnapshot();
+        },
+        onDocumentClosed: (docId) => {
+          cleanupClosedTabLocally(docId);
+          void refreshSnapshot();
+        },
+      },
+      false,
+    );
+  }
+  return true;
+}
+
+async function handleShareDocumentTab(tab: DocumentTabDescriptor): Promise<void> {
+  try {
+    await runWithJitAuth(
+      {
+        actionContext: `share ‘${tab.filename}’`,
+        requiresStepUp: true,
+        requiresVault: false,
+      },
+      async () => {
+        showToast(
+          `Verified — sharing controls for ‘${tab.filename}’ are ready.`,
+          "success",
+        );
+      },
+    );
+  } catch (err) {
+    if (!isJitAuthCancelledError(err)) {
+      setBanner(null, formatIpcError(err));
+      render();
+    }
+  }
+}
+
+function handleInDocSearch(tabId: string, query: string): void {
+  const entry = openTabEntries.get(tabId);
+  if (!entry) {
+    return;
+  }
+  if (entry.kind === "wiki") {
+    const matches = entry.controller.findInDocument(query);
+    if (query.trim()) {
+      tabWorkspace.updateTabMeta(tabId, {
+        statusSummary: `${matches} match${matches === 1 ? "" : "es"} · ${entry.controller.getStatusSummary()}`,
+      });
+    } else {
+      refreshTabHeaderAndStatus(tabId);
+    }
+  } else if (entry.kind === "editor") {
+    const matches = entry.controller.findInDocument(query);
+    if (query.trim()) {
+      tabWorkspace.updateTabMeta(tabId, {
+        statusSummary: `${matches} match${matches === 1 ? "" : "es"} · ${entry.controller.getStatusSummary()}`,
+      });
+    } else {
+      refreshTabHeaderAndStatus(tabId);
+    }
+  }
+}
+
+function handleTabZoomChange(tabId: string, zoom: number): void {
+  const entry = openTabEntries.get(tabId);
+  if (!entry) {
+    return;
+  }
+  if (entry.kind === "lok") {
+    void entry.controller.setZoom(zoom);
+    tabWorkspace.updateTabMeta(tabId, {
+      zoom,
+      statusSummary: entry.controller.getStatusSummary(),
+    });
+  } else if (entry.kind === "viewer") {
+    entry.controller.setZoom(zoom);
+    tabWorkspace.updateTabMeta(tabId, {
+      zoom,
+      statusSummary: entry.controller.getStatusSummary(),
+    });
+  } else {
+    tabWorkspace.updateTabMeta(tabId, { zoom });
+  }
+}
+
+function createPerTabViewerController(docId: string): SecureViewerController {
+  const ctrl = new SecureViewerController({
+    printDlpCoordinator,
+    isActivePane: () => isTabPaneCurrentlyActive(docId),
+    onStatusNotice: (message) => {
+      showToast(message, "info");
+    },
+    onError: (message) => {
+      setBanner(null, message);
+      render();
+    },
+    onDocumentClosed: () => {
+      cleanupClosedTabLocally(docId);
+      void refreshSnapshot();
+    },
+    onViewportOpen: (documentSessionId) => {
+      mountPerTabWatermarkForHost(
+        documentSessionId,
+        ctrl.getWatermarkHostElement(),
+      );
+    },
+    onViewportPurged: () => {
+      destroyPerTabWatermark(docId, false);
+    },
+    onViewStateChanged: () => {
+      refreshTabHeaderAndStatus(docId);
+    },
+  });
+  return ctrl;
+}
+
+function createPerTabWikiController(docId: string): MarkdownWikiController {
+  const ctrl = new MarkdownWikiController({
+    printDlpCoordinator,
+    isActivePane: () => isTabPaneCurrentlyActive(docId),
+    onStatusNotice: (message) => {
+      showToast(message, "info");
+    },
+    onError: (message) => {
+      setBanner(null, message);
+      render();
+    },
+    onDocumentClosed: (closedDocId) => {
+      cleanupClosedTabLocally(closedDocId);
+      void refreshSnapshot();
+    },
+    onViewportOpen: (documentSessionId) => {
+      mountWikiWatermarkForDocument(documentSessionId, ctrl);
+    },
+    onViewportPurged: () => {
+      destroyPerTabWatermark(docId, false);
+    },
+    onDirtyChanged: (dirtyDocId, dirty) => {
+      tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
+    },
+    onViewStateChanged: () => {
+      refreshTabHeaderAndStatus(docId);
+    },
+    onDocumentSaved: (res) => {
+      tabWorkspace.updateTabMeta(res.document_session_id, { dirty: false });
+      showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
+      void refreshSnapshot();
+    },
+    onNavigateToPage: async (workspaceId, resourceId, virtualPath, passphrase) => {
+      const activeTree = workspaceBrowser.getActiveTree();
+      const entry = activeTree?.entries.find(
+        (e) => e.resource_id === resourceId || e.virtual_path === virtualPath,
+      );
+      await handleOpenDocument(
+        workspaceId,
+        resourceId,
+        workspaceBrowser.getActiveDeviceId(),
+        passphrase,
+        {
+          effectivePermission:
+            entry?.effective_permission ??
+            (activeTree?.access_mode === "editable" ? "edit" : "view_only"),
+          filename: entry?.name ?? virtualPath.split("/").pop() ?? "Page.md",
+        },
+      );
+    },
+    onPageCreated: async (resp, passphrase) => {
+      await workspaceBrowser.reloadActiveWorkspaceTree(passphrase);
+      showToast("Wiki page created", "success");
+      await handleOpenDocument(
+        resp.workspace_id,
+        resp.resource_id,
+        workspaceBrowser.getActiveDeviceId(),
+        passphrase,
+        {
+          effectivePermission: "edit",
+          filename: resp.virtual_path.split("/").pop() ?? "Page.md",
+        },
+      );
+    },
+    runWithJitAuth,
+    getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  });
+  ctrl.setWorkspaceTree(workspaceBrowser.getActiveTree());
+  return ctrl;
+}
+
+function createPerTabLokController(docId: string): LokEditorController {
+  const ctrl = new LokEditorController({
+    printDlpCoordinator,
+    isActivePane: () => isTabPaneCurrentlyActive(docId),
+    onStatusNotice: (message) => {
+      showToast(message, "info");
+    },
+    onError: (message) => {
+      setBanner(null, message);
+      render();
+    },
+    onDocumentClosed: (closedDocId) => {
+      cleanupClosedTabLocally(closedDocId);
+      void refreshSnapshot();
+    },
+    onViewportOpen: (documentSessionId) => {
+      mountLokWatermarkForDocument(documentSessionId, ctrl);
+    },
+    onViewportPurged: () => {
+      destroyPerTabWatermark(docId, false);
+    },
+    onDirtyChanged: (dirtyDocId, dirty) => {
+      tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
+    },
+    onViewStateChanged: () => {
+      refreshTabHeaderAndStatus(docId);
+    },
+    onDocumentSaved: (res) => {
+      tabWorkspace.updateTabMeta(res.document_session_id, { dirty: false });
+      showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
+      void refreshSnapshot();
+    },
+    onRequestFallbackEditor: (doc) => {
+      if (doc) {
+        void openDocumentInEditor(doc);
+      } else {
+        showToast(
+          "Reopen the document from your workspace to continue in the basic editor.",
+          "info",
+        );
+      }
+    },
+    runWithJitAuth,
+    getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  });
+  ctrl.setDisplayProtectionBlocked(isDisplayProtectionBlocked());
+  return ctrl;
+}
+
+function registerDocumentTab(
+  doc: OpenDocumentSessionDto,
+  entry: OpenDocumentTabEntry,
+  options?: { openToSide?: boolean },
+): void {
+  const initialStatus =
+    entry.kind === "lok"
+      ? entry.controller.getStatusSummary()
+      : entry.kind === "wiki"
+        ? entry.controller.getStatusSummary()
+        : entry.kind === "viewer"
+          ? entry.controller.getStatusSummary()
+          : entry.controller.getStatusSummary();
+  const desc: DocumentTabDescriptor = {
+    tabId: doc.document_session_id,
+    documentSessionId: doc.document_session_id,
+    workspaceId: doc.workspace_id,
+    resourceId: doc.resource_id,
+    filename: doc.original_filename,
+    virtualPath: doc.virtual_path,
+    mimeHint: doc.mime_hint,
+    iconKind: deriveTabIconKind(doc.original_filename, doc.mime_hint),
+    kind: entry.kind,
+    accessMode: doc.access_mode,
+    dirty: false,
+    zoom: 1.0,
+    statusSummary: initialStatus,
+    watermarkVerified: Boolean(
+      watermarkCoordinator.getSpec(doc.document_session_id)?.server_verified,
+    ),
+    tamperLocked: watermarkCoordinator.isTamperLocked(doc.document_session_id),
+  };
+  const bodyEl =
+    entry.kind === "editor"
+      ? entry.wrapperEl
+      : entry.controller.getElement();
+  const refs = tabWorkspace.createDocumentTabPane(desc, bodyEl);
+  entry.paneEl = refs.paneEl;
+  openTabEntries.set(doc.document_session_id, entry);
+  tabWorkspace.openOrFocusTab(desc, refs.paneEl, options);
+}
+
+function getFocusedOrActiveLokController(): LokEditorController | null {
+  const focusedId = tabWorkspace.getFocusedPaneTabId();
+  const focused = openTabEntries.get(focusedId);
+  if (focused?.kind === "lok") {
+    return focused.controller;
+  }
+  const active = openTabEntries.get(tabWorkspace.getActiveTabId());
+  if (active?.kind === "lok") {
+    return active.controller;
+  }
+  for (const entry of openTabEntries.values()) {
+    if (entry.kind === "lok") {
+      return entry.controller;
+    }
+  }
+  return null;
+}
+
+function getFocusedOrActiveWikiController(): MarkdownWikiController | null {
+  const focusedId = tabWorkspace.getFocusedPaneTabId();
+  const focused = openTabEntries.get(focusedId);
+  if (focused?.kind === "wiki") {
+    return focused.controller;
+  }
+  const active = openTabEntries.get(tabWorkspace.getActiveTabId());
+  if (active?.kind === "wiki") {
+    return active.controller;
+  }
+  for (const entry of openTabEntries.values()) {
+    if (entry.kind === "wiki") {
+      return entry.controller;
+    }
+  }
+  return null;
+}
+
+function getFocusedOrActiveViewerController(): SecureViewerController | null {
+  const focusedId = tabWorkspace.getFocusedPaneTabId();
+  const focused = openTabEntries.get(focusedId);
+  if (focused?.kind === "viewer") {
+    return focused.controller;
+  }
+  const active = openTabEntries.get(tabWorkspace.getActiveTabId());
+  if (active?.kind === "viewer") {
+    return active.controller;
+  }
+  for (const entry of openTabEntries.values()) {
+    if (entry.kind === "viewer") {
+      return entry.controller;
+    }
+  }
+  return null;
+}
+
+// Multi-tab facades preserving exact controller ergonomics across all open document tabs
+const viewerController = {
+  getDisplayedDocumentSessionId: () =>
+    getFocusedOrActiveViewerController()?.getDisplayedDocumentSessionId() ?? null,
+  getActiveDocumentSessionId: () =>
+    getFocusedOrActiveViewerController()?.getActiveDocumentSessionId() ?? null,
+  purgeLocalOnly: async (reason: string) => {
+    const tasks: Promise<unknown>[] = [];
+    for (const entry of openTabEntries.values()) {
+      if (entry.kind === "viewer") {
+        tasks.push(entry.controller.purgeLocalOnly(reason));
+      }
+    }
+    await Promise.all(tasks);
+  },
+  purgeDocumentLocalOnly: async (docId: string, reason: string) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "viewer") {
+      await entry.controller.purgeLocalOnly(reason);
+    }
+  },
+};
+
+const wikiController = {
+  getDisplayedDocumentSessionId: () =>
+    getFocusedOrActiveWikiController()?.getDisplayedDocumentSessionId() ?? null,
+  getActiveDocumentSessionId: () =>
+    getFocusedOrActiveWikiController()?.getActiveDocumentSessionId() ?? null,
+  getMode: () => getFocusedOrActiveWikiController()?.getMode() ?? null,
+  setWorkspaceTree: (tree: ReturnType<typeof workspaceBrowser.getActiveTree>) => {
+    for (const entry of openTabEntries.values()) {
+      if (entry.kind === "wiki") {
+        entry.controller.setWorkspaceTree(tree);
+      }
+    }
+  },
+  purgeLocalOnly: (reason: string, clearTree = false) => {
+    for (const entry of openTabEntries.values()) {
+      if (entry.kind === "wiki") {
+        entry.controller.purgeLocalOnly(reason, clearTree);
+      }
+    }
+  },
+  purgeDocumentLocalOnly: (docId: string, reason: string, clearTree = false) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "wiki") {
+      entry.controller.purgeLocalOnly(reason, clearTree);
+    }
+  },
+  syncWatermarkSpec: (docId: string, spec: WatermarkSpecDto) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "wiki") {
+      entry.controller.syncWatermarkSpec(docId, spec);
+    }
+  },
+  syncWatermarkError: (docId: string, errMsg: string) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "wiki") {
+      entry.controller.syncWatermarkError(docId, errMsg);
+    }
+  },
+  lockFailClosed: (docId: string, reason: string) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "wiki") {
+      entry.controller.lockFailClosed(docId, reason);
+    }
+  },
+  triggerSave: (rotateKey = false) =>
+    getFocusedOrActiveWikiController()?.triggerSave(rotateKey) ?? false,
+};
+
+const lokController = {
+  getDisplayedDocumentSessionId: () =>
+    getFocusedOrActiveLokController()?.getDisplayedDocumentSessionId() ?? null,
+  getActiveDocumentSessionId: () =>
+    getFocusedOrActiveLokController()?.getActiveDocumentSessionId() ?? null,
+  hasCanvasFocus: () => {
+    for (const entry of openTabEntries.values()) {
+      if (entry.kind === "lok" && entry.controller.hasCanvasFocus()) {
+        return true;
+      }
+    }
+    return false;
+  },
+  focusCanvas: () => {
+    getFocusedOrActiveLokController()?.focusCanvas();
+  },
+  setDisplayProtectionBlocked: (blocked: boolean) => {
+    for (const entry of openTabEntries.values()) {
+      if (entry.kind === "lok") {
+        entry.controller.setDisplayProtectionBlocked(blocked);
+      }
+    }
+  },
+  purgeLocalOnly: (reason: string) => {
+    for (const entry of openTabEntries.values()) {
+      if (entry.kind === "lok") {
+        entry.controller.purgeLocalOnly(reason);
+      }
+    }
+  },
+  purgeDocumentLocalOnly: (docId: string, reason: string) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "lok") {
+      entry.controller.purgeLocalOnly(reason);
+    }
+  },
+  syncWatermarkSpec: (docId: string, spec: WatermarkSpecDto) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "lok") {
+      entry.controller.syncWatermarkSpec(docId, spec);
+    }
+  },
+  syncWatermarkError: (docId: string, errMsg: string) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "lok") {
+      entry.controller.syncWatermarkError(docId, errMsg);
+    }
+  },
+  lockViewportFailClosed: (docId: string, reason: string) => {
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "lok") {
+      entry.controller.lockViewportFailClosed(docId, reason);
+    }
+  },
+  triggerSave: (rotateKey = false) =>
+    getFocusedOrActiveLokController()?.triggerSave(rotateKey) ?? false,
+};
 
 const workspaceBrowser = new WorkspaceBrowserController({
   getSession: () => state.session,
@@ -319,7 +856,41 @@ const workspaceBrowser = new WorkspaceBrowserController({
   refreshSnapshot,
   onWorkspacePurge: handleWorkspacePurge,
   onOpenDocument: handleOpenDocument,
-  onCloseDocument: handleCloseDocument,
+  onFocusOpenDocument: (documentSessionId) => {
+    if (tabWorkspace.getTab(documentSessionId)) {
+      tabWorkspace.activateTab(documentSessionId);
+      return;
+    }
+    const existingDoc = state.session?.open_document_sessions.find(
+      (d) => d.document_session_id === documentSessionId,
+    );
+    if (existingDoc) {
+      void focusOrMountExistingSession(existingDoc);
+    }
+  },
+  onOpenDocumentToSide: async (workspaceId, resourceId, deviceId, hint) => {
+    if (hint?.openDocumentSessionId && tabWorkspace.getTab(hint.openDocumentSessionId)) {
+      tabWorkspace.openTabToSide(hint.openDocumentSessionId);
+      return true;
+    }
+    const existingTab = tabWorkspace.findTabByResource(workspaceId, resourceId);
+    if (existingTab) {
+      tabWorkspace.openTabToSide(existingTab.tabId);
+      return true;
+    }
+    return handleOpenDocument(workspaceId, resourceId, deviceId, undefined, {
+      effectivePermission: hint?.effectivePermission ?? "view_only",
+      filename: hint?.filename ?? "Document",
+      openToSide: true,
+    });
+  },
+  onCloseDocument: async (documentSessionId) => {
+    if (tabWorkspace.getTab(documentSessionId)) {
+      await tabWorkspace.requestCloseTab(documentSessionId);
+      return;
+    }
+    await handleCloseDocument(documentSessionId);
+  },
   onTreeUpdated: (tree) => {
     wikiController.setWorkspaceTree(tree);
   },
@@ -364,27 +935,7 @@ interface MountedViewerWatermarkEntry extends MountedWatermarkEntry {
   docId: string;
 }
 
-type PendingWatermarkMount =
-  | {
-      kind: "overlay";
-      docId: string;
-      viewport: HTMLElement;
-      spec: WatermarkSpecDto;
-      initialFailClosedReason?: string;
-    }
-  | {
-      kind: "fail_closed_guard";
-      docId: string;
-      viewport: HTMLElement;
-      reason: string;
-      title?: string;
-      persistFailClosedOnRerender: boolean;
-    };
-
 const watermarkControllers = new Map<string, MountedWatermarkEntry>();
-let viewerWatermark: MountedViewerWatermarkEntry | null = null;
-let wikiWatermark: MountedViewerWatermarkEntry | null = null;
-let lokWatermark: MountedViewerWatermarkEntry | null = null;
 let isRendering = false;
 
 const watermarkCoordinator = new DesktopWatermarkCoordinator({
@@ -401,13 +952,37 @@ const watermarkCoordinator = new DesktopWatermarkCoordinator({
     ),
   getDocumentWatermarkSpec,
   reportWatermarkFailClosed,
-  syncEditorWatermarkSpec,
-  syncEditorWatermarkError,
-  lockEditorViewportFailClosed,
+  syncEditorWatermarkSpec: (docId, spec) => {
+    syncEditorWatermarkSpec(docId, spec);
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "editor") {
+      entry.controller.syncWatermarkSpec(docId, spec);
+    }
+  },
+  syncEditorWatermarkError: (docId, errorMessage) => {
+    syncEditorWatermarkError(docId, errorMessage);
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "editor") {
+      entry.controller.syncWatermarkError(docId, errorMessage);
+      renderEditorTabWrapper(entry);
+    }
+  },
+  lockEditorViewportFailClosed: (docId, reason) => {
+    lockEditorViewportFailClosed(docId, reason);
+    const entry = openTabEntries.get(docId);
+    if (entry?.kind === "editor") {
+      entry.controller.lockViewportFailClosed(docId, reason);
+      renderEditorTabWrapper(entry);
+    }
+  },
   getDisplayedViewerDocId: () => viewerController.getDisplayedDocumentSessionId(),
   purgeViewerLocalOnly: (reason) => viewerController.purgeLocalOnly(reason),
+  purgeViewerDocumentLocalOnly: (docId, reason) =>
+    viewerController.purgeDocumentLocalOnly(docId, reason),
   getDisplayedWikiDocId: () => wikiController.getDisplayedDocumentSessionId(),
   purgeWikiLocalOnly: (reason) => wikiController.purgeLocalOnly(reason, false),
+  purgeWikiDocumentLocalOnly: (docId, reason) =>
+    wikiController.purgeDocumentLocalOnly(docId, reason, false),
   syncWikiWatermarkSpec: (docId, spec) => {
     wikiController.syncWatermarkSpec(docId, spec);
   },
@@ -419,6 +994,8 @@ const watermarkCoordinator = new DesktopWatermarkCoordinator({
   },
   getDisplayedLokDocId: () => lokController.getDisplayedDocumentSessionId(),
   purgeLokLocalOnly: (reason) => lokController.purgeLocalOnly(reason),
+  purgeLokDocumentLocalOnly: (docId, reason) =>
+    lokController.purgeDocumentLocalOnly(docId, reason),
   syncLokWatermarkSpec: (docId, spec) => {
     lokController.syncWatermarkSpec(docId, spec);
   },
@@ -432,6 +1009,7 @@ const watermarkCoordinator = new DesktopWatermarkCoordinator({
     render();
   },
   onRuntimeFailClosed: (docId, wasAlreadyLocked) => {
+    tabWorkspace.updateTabMeta(docId, { tamperLocked: true });
     if (!wasAlreadyLocked && !isRendering) {
       queueMicrotask(() => {
         if (
@@ -458,6 +1036,30 @@ function getDisplayProtectionBlockedMessage(): string {
     : "Screen capture protection is unavailable. Access to protected documents has been blocked.";
 }
 
+async function purgeAllTabsAndExitFocusMode(reason: string): Promise<void> {
+  tabWorkspace.purgeAllForGlobalTeardown();
+  syncNativeFullscreenBestEffort(false);
+
+  const viewerPurges: Promise<unknown>[] = [];
+  for (const [docId, entry] of Array.from(openTabEntries.entries())) {
+    destroyPerTabWatermark(docId, true);
+    if (entry.kind === "lok") {
+      entry.controller.purgeLocalOnly(reason);
+    } else if (entry.kind === "wiki") {
+      entry.controller.purgeLocalOnly(reason, true);
+    } else if (entry.kind === "viewer") {
+      entry.controller.dispose();
+      viewerPurges.push(entry.controller.purgeLocalOnly(reason));
+    } else if (entry.kind === "editor") {
+      entry.controller.wipeForPurge(reason);
+      entry.wrapperEl.replaceChildren();
+    }
+  }
+  openTabEntries.clear();
+  wipeEditorViewportForPurge(reason);
+  await Promise.all(viewerPurges);
+}
+
 const displayProtectionUiDeps: DisplayProtectionUiDeps = {
   setDisplayProtection: (snapshot) => {
     state.displayProtection = snapshot;
@@ -468,6 +1070,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
       jitAuth.cancelActivePrompt("display_protection_blocked");
       contextualModal.close();
       clearAuthSecretInputs();
+      void purgeAllTabsAndExitFocusMode("display_protection_blocked");
     }
   },
   purgeWorkspaceBrowser: (clearDiscovered) => {
@@ -477,7 +1080,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
     destroyAllWatermarks(clearMetadata);
   },
   wipeEditorViewport: (reason) => {
-    wipeEditorViewportForPurge(reason);
+    void purgeAllTabsAndExitFocusMode(reason);
   },
   purgeViewerLocalOnly: (reason) => viewerController.purgeLocalOnly(reason),
   purgeWikiLocalOnly: (reason) => wikiController.purgeLocalOnly(reason, true),
@@ -529,12 +1132,12 @@ function recordRuntimeFailClosed(docId: string, reason: string): void {
   watermarkCoordinator.recordRuntimeFailClosed(docId, reason);
 }
 
-function destroyViewerWatermark(clearMetadata: boolean): void {
-  if (!viewerWatermark) {
+function destroyPerTabWatermark(docId: string, clearMetadata: boolean): void {
+  const entry = perTabWatermarks.get(docId);
+  if (!entry) {
     return;
   }
-  const entry = viewerWatermark;
-  viewerWatermark = null;
+  perTabWatermarks.delete(docId);
   if (
     !clearMetadata &&
     entry.persistFailClosedOnRerender &&
@@ -548,12 +1151,14 @@ function destroyViewerWatermark(clearMetadata: boolean): void {
   entry.controller.destroy();
 }
 
-function mountViewerWatermarkForDocument(docId: string): void {
-  destroyViewerWatermark(false);
+function mountPerTabWatermarkForHost(
+  docId: string,
+  hostEl: HTMLElement,
+): void {
+  destroyPerTabWatermark(docId, false);
   if (state.session?.status !== "authenticated") {
     return;
   }
-  const hostEl = viewerController.getWatermarkHostElement();
   const doc = state.session.open_document_sessions.find(
     (d) => d.document_session_id === docId,
   );
@@ -562,11 +1167,11 @@ function mountViewerWatermarkForDocument(docId: string): void {
       hostEl,
       "This document is no longer open. Display has been blocked.",
     );
-    viewerWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: false,
-    };
+    });
     return;
   }
 
@@ -583,11 +1188,11 @@ function mountViewerWatermarkForDocument(docId: string): void {
           initialFailClosedReason: reason,
         })
       : attachFailClosedGuard(hostEl, reason);
-    viewerWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: true,
-    };
+    });
     return;
   }
 
@@ -595,11 +1200,11 @@ function mountViewerWatermarkForDocument(docId: string): void {
     const controller = attachWatermarkOverlay(hostEl, spec, {
       onFailClosed: (reason) => recordRuntimeFailClosed(docId, reason),
     });
-    viewerWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: true,
-    };
+    });
     if (controller.isFailClosed()) {
       const reason =
         controller.getFailClosedReason() ??
@@ -609,7 +1214,7 @@ function mountViewerWatermarkForDocument(docId: string): void {
     return;
   }
 
-  if (doc.watermark_required) {
+  if (doc.watermark_required || wmError) {
     const title = wmError
       ? "Document Blocked — Watermark Verification Failed"
       : "Verifying Document Watermark…";
@@ -617,31 +1222,12 @@ function mountViewerWatermarkForDocument(docId: string): void {
       wmError ??
       "This document requires a verified watermark before it can be displayed.";
     const controller = attachFailClosedGuard(hostEl, reason, title);
-    viewerWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: false,
-    };
+    });
   }
-}
-
-function destroyWikiWatermark(clearMetadata: boolean): void {
-  if (!wikiWatermark) {
-    return;
-  }
-  const entry = wikiWatermark;
-  wikiWatermark = null;
-  if (
-    !clearMetadata &&
-    entry.persistFailClosedOnRerender &&
-    entry.controller.isFailClosed()
-  ) {
-    watermarkCoordinator.markTamperLockedLocally(
-      entry.docId,
-      entry.controller.getFailClosedReason(),
-    );
-  }
-  entry.controller.destroy();
 }
 
 function isWikiDocumentStillEligibleForDisplay(
@@ -675,8 +1261,11 @@ function isWikiDocumentStillEligibleForDisplay(
   return true;
 }
 
-function mountWikiWatermarkForDocument(docId: string): void {
-  destroyWikiWatermark(false);
+function mountWikiWatermarkForDocument(
+  docId: string,
+  targetWiki?: MarkdownWikiController,
+): void {
+  destroyPerTabWatermark(docId, false);
   if (
     state.session?.status !== "authenticated" ||
     isDisplayProtectionBlocked()
@@ -684,7 +1273,13 @@ function mountWikiWatermarkForDocument(docId: string): void {
     wikiController.purgeLocalOnly("session_inactive", true);
     return;
   }
-  const hostEl = wikiController.getWatermarkHostElement();
+  const entry = openTabEntries.get(docId);
+  const ctrl =
+    targetWiki ?? (entry?.kind === "wiki" ? entry.controller : null);
+  if (!ctrl) {
+    return;
+  }
+  const hostEl = ctrl.getWatermarkHostElement();
   const doc = state.session.open_document_sessions.find(
     (d) => d.document_session_id === docId,
   );
@@ -693,11 +1288,11 @@ function mountWikiWatermarkForDocument(docId: string): void {
       hostEl,
       "This page is no longer open. Display has been blocked.",
     );
-    wikiWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: false,
-    };
+    });
     return;
   }
 
@@ -714,24 +1309,24 @@ function mountWikiWatermarkForDocument(docId: string): void {
           initialFailClosedReason: reason,
         })
       : attachFailClosedGuard(hostEl, reason);
-    wikiWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: true,
-    };
+    });
     return;
   }
 
   if (spec) {
-    wikiController.syncWatermarkSpec(docId, spec);
+    ctrl.syncWatermarkSpec(docId, spec);
     const controller = attachWatermarkOverlay(hostEl, spec, {
       onFailClosed: (reason) => recordRuntimeFailClosed(docId, reason),
     });
-    wikiWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: true,
-    };
+    });
     if (controller.isFailClosed()) {
       const reason =
         controller.getFailClosedReason() ??
@@ -749,35 +1344,19 @@ function mountWikiWatermarkForDocument(docId: string): void {
       wmError ??
       "This page requires a verified watermark before it can be displayed.";
     const controller = attachFailClosedGuard(hostEl, reason, title);
-    wikiWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: false,
-    };
+    });
   }
 }
 
-function destroyLokWatermark(clearMetadata: boolean): void {
-  if (!lokWatermark) {
-    return;
-  }
-  const entry = lokWatermark;
-  lokWatermark = null;
-  if (
-    !clearMetadata &&
-    entry.persistFailClosedOnRerender &&
-    entry.controller.isFailClosed()
-  ) {
-    watermarkCoordinator.markTamperLockedLocally(
-      entry.docId,
-      entry.controller.getFailClosedReason(),
-    );
-  }
-  entry.controller.destroy();
-}
-
-function mountLokWatermarkForDocument(docId: string): void {
-  destroyLokWatermark(false);
+function mountLokWatermarkForDocument(
+  docId: string,
+  targetLok?: LokEditorController,
+): void {
+  destroyPerTabWatermark(docId, false);
   if (
     state.session?.status !== "authenticated" ||
     isDisplayProtectionBlocked()
@@ -785,7 +1364,13 @@ function mountLokWatermarkForDocument(docId: string): void {
     lokController.purgeLocalOnly("session_inactive");
     return;
   }
-  const hostEl = lokController.getWatermarkHostElement();
+  const entry = openTabEntries.get(docId);
+  const ctrl =
+    targetLok ?? (entry?.kind === "lok" ? entry.controller : null);
+  if (!ctrl) {
+    return;
+  }
+  const hostEl = ctrl.getWatermarkHostElement();
   const doc = state.session.open_document_sessions.find(
     (d) => d.document_session_id === docId,
   );
@@ -794,11 +1379,11 @@ function mountLokWatermarkForDocument(docId: string): void {
       hostEl,
       "This document is no longer open. Display has been blocked.",
     );
-    lokWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: false,
-    };
+    });
     return;
   }
 
@@ -815,11 +1400,11 @@ function mountLokWatermarkForDocument(docId: string): void {
           initialFailClosedReason: reason,
         })
       : attachFailClosedGuard(hostEl, reason);
-    lokWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: true,
-    };
+    });
     return;
   }
 
@@ -827,11 +1412,11 @@ function mountLokWatermarkForDocument(docId: string): void {
     const controller = attachWatermarkOverlay(hostEl, spec, {
       onFailClosed: (reason) => recordRuntimeFailClosed(docId, reason),
     });
-    lokWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: true,
-    };
+    });
     if (controller.isFailClosed()) {
       const reason =
         controller.getFailClosedReason() ??
@@ -839,7 +1424,7 @@ function mountLokWatermarkForDocument(docId: string): void {
       recordRuntimeFailClosed(docId, reason);
       return;
     }
-    lokController.syncWatermarkSpec(docId, spec);
+    ctrl.syncWatermarkSpec(docId, spec);
     return;
   }
 
@@ -851,19 +1436,24 @@ function mountLokWatermarkForDocument(docId: string): void {
       wmError ??
       "This document requires a verified watermark before it can be displayed.";
     const controller = attachFailClosedGuard(hostEl, reason, title);
-    lokWatermark = {
+    perTabWatermarks.set(docId, {
       docId,
       controller,
       persistFailClosedOnRerender: false,
-    };
+    });
   }
 }
 
 function destroyAllWatermarks(clearMetadata: boolean): void {
-  destroyViewerWatermark(clearMetadata);
-  destroyWikiWatermark(clearMetadata);
-  destroyLokWatermark(clearMetadata);
+  for (const docId of Array.from(perTabWatermarks.keys())) {
+    destroyPerTabWatermark(docId, clearMetadata);
+  }
   destroyEditorViewportWatermark(clearMetadata);
+  for (const entry of openTabEntries.values()) {
+    if (entry.kind === "editor") {
+      entry.controller.destroyWatermark(clearMetadata);
+    }
+  }
   if (!clearMetadata) {
     for (const [docId, entry] of watermarkControllers.entries()) {
       if (entry.persistFailClosedOnRerender && entry.controller.isFailClosed()) {
@@ -884,14 +1474,10 @@ function destroyAllWatermarks(clearMetadata: boolean): void {
 }
 
 function destroyWatermarkForDocument(documentSessionId: string): void {
-  if (viewerWatermark?.docId === documentSessionId) {
-    destroyViewerWatermark(true);
-  }
-  if (wikiWatermark?.docId === documentSessionId) {
-    destroyWikiWatermark(true);
-  }
-  if (lokWatermark?.docId === documentSessionId) {
-    destroyLokWatermark(true);
+  destroyPerTabWatermark(documentSessionId, true);
+  const tabEntry = openTabEntries.get(documentSessionId);
+  if (tabEntry?.kind === "editor") {
+    tabEntry.controller.wipeForPurge("document_closed");
   }
   if (
     getActiveEditorDocumentId() === documentSessionId ||
@@ -906,6 +1492,25 @@ function destroyWatermarkForDocument(documentSessionId: string): void {
     watermarkControllers.delete(documentSessionId);
   }
   watermarkCoordinator.clearDocument(documentSessionId);
+}
+
+function cleanupClosedTabLocally(documentSessionId: string): void {
+  const entry = openTabEntries.get(documentSessionId);
+  openTabEntries.delete(documentSessionId);
+  destroyWatermarkForDocument(documentSessionId);
+  if (entry) {
+    if (entry.kind === "viewer") {
+      entry.controller.dispose();
+    } else if (entry.kind === "editor") {
+      entry.controller.wipeForPurge("document_closed");
+      entry.wrapperEl.replaceChildren();
+    } else if (entry.kind === "lok") {
+      entry.controller.purgeLocalOnly("document_closed");
+    } else if (entry.kind === "wiki") {
+      entry.controller.purgeLocalOnly("document_closed", false);
+    }
+  }
+  tabWorkspace.removeTabImmediately(documentSessionId);
 }
 
 function clearLocalActiveSessionState(
@@ -932,18 +1537,14 @@ async function handleWorkspacePurge(
 ): Promise<void> {
   if (preserveWorkspaceId === undefined) {
     destroyAllWatermarks(true);
-    wipeEditorViewportForPurge(reason);
-    wikiController.purgeLocalOnly(reason, true);
-    lokController.purgeLocalOnly(reason);
+    await purgeAllTabsAndExitFocusMode(reason);
     if (state.session) {
       state.session = {
         ...state.session,
         open_document_sessions: [],
       };
     }
-    const viewerPurgePromise = viewerController.purgeLocalOnly(reason);
     render();
-    await viewerPurgePromise;
     return;
   }
 
@@ -963,22 +1564,14 @@ async function handleWorkspacePurge(
     };
   }
 
-  const trackedIds = watermarkCoordinator.getTrackedDocumentIds(
-    watermarkControllers.keys(),
-  );
+  const trackedIds = watermarkCoordinator.getTrackedDocumentIds([
+    ...watermarkControllers.keys(),
+    ...openTabEntries.keys(),
+  ]);
   for (const id of trackedIds) {
     if (!preservedDocIds.has(id)) {
-      destroyWatermarkForDocument(id);
+      cleanupClosedTabLocally(id);
     }
-  }
-  if (viewerWatermark && !preservedDocIds.has(viewerWatermark.docId)) {
-    destroyViewerWatermark(true);
-  }
-  if (wikiWatermark && !preservedDocIds.has(wikiWatermark.docId)) {
-    destroyWikiWatermark(true);
-  }
-  if (lokWatermark && !preservedDocIds.has(lokWatermark.docId)) {
-    destroyLokWatermark(true);
   }
 
   const activeEditorDocId = getActiveEditorDocumentId();
@@ -990,24 +1583,6 @@ async function handleWorkspacePurge(
     (blockedEditorDocId && !preservedDocIds.has(blockedEditorDocId))
   ) {
     wipeEditorViewportForPurge(reason);
-  }
-
-  const displayedWikiDocId = wikiController.getDisplayedDocumentSessionId();
-  if (displayedWikiDocId && !preservedDocIds.has(displayedWikiDocId)) {
-    wikiController.purgeLocalOnly(reason, true);
-  }
-
-  const displayedLokDocId = lokController.getDisplayedDocumentSessionId();
-  if (displayedLokDocId && !preservedDocIds.has(displayedLokDocId)) {
-    lokController.purgeLocalOnly(reason);
-  }
-
-  const displayedViewerDocId = viewerController.getDisplayedDocumentSessionId();
-  if (displayedViewerDocId && !preservedDocIds.has(displayedViewerDocId)) {
-    const viewerPurgePromise = viewerController.purgeLocalOnly(reason);
-    render();
-    await viewerPurgePromise;
-    return;
   }
 
   render();
@@ -1029,26 +1604,15 @@ async function refreshSnapshot(
   if (session.status !== "authenticated") {
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
-    void viewerController.purgeLocalOnly("session_inactive");
-    wikiController.purgeLocalOnly("session_inactive", true);
-    lokController.purgeLocalOnly("session_inactive");
-    wipeEditorViewportForPurge("session_inactive");
+    await purgeAllTabsAndExitFocusMode("session_inactive");
   } else {
     const activeIds = new Set(
       session.open_document_sessions.map((d) => d.document_session_id),
     );
-    const displayedViewerDocId =
-      viewerController.getDisplayedDocumentSessionId();
-    if (displayedViewerDocId && !activeIds.has(displayedViewerDocId)) {
-      void viewerController.purgeLocalOnly("document_closed");
-    }
-    const displayedWikiDocId = wikiController.getDisplayedDocumentSessionId();
-    if (displayedWikiDocId && !activeIds.has(displayedWikiDocId)) {
-      wikiController.purgeLocalOnly("document_closed", false);
-    }
-    const displayedLokDocId = lokController.getDisplayedDocumentSessionId();
-    if (displayedLokDocId && !activeIds.has(displayedLokDocId)) {
-      lokController.purgeLocalOnly("document_closed");
+    for (const tabDocId of Array.from(openTabEntries.keys())) {
+      if (!activeIds.has(tabDocId)) {
+        cleanupClosedTabLocally(tabDocId);
+      }
     }
     const activeEditorDocId = getActiveEditorDocumentId();
     const pendingEditorDocId = getPendingEditorDocumentId();
@@ -1735,25 +2299,37 @@ function renderAuthShell(health: ProtectionHealthSummary): HTMLElement {
   return shell;
 }
 
-async function openDocumentInEditor(doc: OpenDocumentSessionDto): Promise<void> {
+async function openDocumentInEditor(
+  doc: OpenDocumentSessionDto,
+  options?: { openToSide?: boolean },
+): Promise<void> {
   if (isDisplayProtectionBlocked()) {
     setBanner(null, getDisplayProtectionBlockedMessage());
     render();
     return;
   }
   const docId = doc.document_session_id;
-  const prevEditorDocId =
-    getActiveEditorDocumentId() ?? getBlockedEditorDocumentId();
-  if (prevEditorDocId && prevEditorDocId !== docId) {
-    destroyWatermarkForDocument(prevEditorDocId);
-    await editorIoCloseDocument({
-      document_session_id: prevEditorDocId,
-      close_document_session: true,
-    }).catch(() => undefined);
-    await refreshSnapshot(new Set([docId]));
+  if (tabWorkspace.getTab(docId)) {
+    if (options?.openToSide) {
+      tabWorkspace.openTabToSide(docId);
+    } else {
+      tabWorkspace.activateTab(docId);
+    }
+    return;
   }
+  const ctrl = new EditorViewportController();
+  const wrapperEl = el("div", "editor-tab-wrapper");
+  const entry: Extract<OpenDocumentTabEntry, { kind: "editor" }> = {
+    kind: "editor",
+    docId,
+    controller: ctrl,
+    wrapperEl,
+    paneEl: wrapperEl,
+  };
   const isTamperLocked = watermarkCoordinator.isTamperLocked(docId);
-  await openInEmbeddedEditor(docId, state.session?.session_id, render, {
+  await ctrl.openInEmbeddedEditor(docId, state.session?.session_id, () => {
+    renderEditorTabWrapper(entry);
+  }, {
     watermarkRequired: doc.watermark_required,
     isTamperLocked,
     tamperReason: watermarkCoordinator.getTamperLockedReason(docId),
@@ -1766,314 +2342,44 @@ async function openDocumentInEditor(doc: OpenDocumentSessionDto): Promise<void> 
     onWatermarkFailClosed: (lockedDocId, reason) => {
       recordRuntimeFailClosed(lockedDocId, reason);
     },
+    onDirtyChanged: (dirtyDocId, dirty) => {
+      tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
+    },
   });
+  registerDocumentTab(doc, entry, options);
+  renderEditorTabWrapper(entry);
 }
 
-function renderActiveDocumentsStrip(
-  pendingMounts: PendingWatermarkMount[],
-): HTMLElement | null {
-  const docs = state.session?.open_document_sessions ?? [];
-  if (docs.length === 0) {
-    return null;
+async function focusOrMountExistingSession(
+  doc: OpenDocumentSessionDto,
+): Promise<void> {
+  const docId = doc.document_session_id;
+  if (tabWorkspace.getTab(docId)) {
+    tabWorkspace.activateTab(docId);
+    return;
   }
-
-  const card = el("section", "card hub-open-docs-panel");
-  card.id = "veil-active-documents-panel";
-  card.appendChild(el("h2", "card-title", "Open Documents"));
-
-  const list = el("div", "doc-list");
-  const dpBlocked = isDisplayProtectionBlocked();
-  for (const doc of docs) {
-    const docId = doc.document_session_id;
-    const spec = watermarkCoordinator.getSpec(docId);
-    const wmError = watermarkCoordinator.getError(docId);
-    const wmInFlight = watermarkCoordinator.isInFlight(docId);
-    const isTamperLocked = watermarkCoordinator.isTamperLocked(docId);
-    const mandatoryWmNotReady =
-      Boolean(wmError) ||
-      (doc.watermark_required && (!spec || !spec.server_verified));
-
-    const cardWrap = el("div", "veil-doc-viewport-card");
-    const toolbar = el("div", "veil-doc-viewport-toolbar");
-
-    const titleGroup = el("div", "veil-doc-viewport-title-group");
-    titleGroup.appendChild(el("strong", undefined, doc.original_filename));
-    const accessLabel =
-      doc.access_mode === "editable" ? "Editable" : "View only";
-    titleGroup.appendChild(
-      el(
-        "p",
-        "doc-sub",
-        `${doc.virtual_path} · ${accessLabel}` +
-          (doc.watermark_required ? " · Watermarked" : ""),
-      ),
-    );
-    toolbar.appendChild(titleGroup);
-
-    const actions = el("div", "veil-doc-viewport-actions");
-    if (isTamperLocked) {
-      actions.appendChild(
-        el(
-          "span",
-          "veil-doc-watermark-badge veil-doc-watermark-badge-error",
-          "Security Locked",
-        ),
-      );
-    } else if (spec && spec.server_verified) {
-      actions.appendChild(
-        el(
-          "span",
-          "veil-doc-watermark-badge veil-doc-watermark-badge-verified",
-          "Watermark Verified",
-        ),
-      );
-    } else if (wmError) {
-      actions.appendChild(
-        el(
-          "span",
-          "veil-doc-watermark-badge veil-doc-watermark-badge-error",
-          "Watermark Blocked",
-        ),
-      );
-    } else if (doc.watermark_required) {
-      actions.appendChild(
-        el("span", "veil-doc-watermark-badge", "Verifying Watermark…"),
-      );
-    } else {
-      actions.appendChild(
-        el(
-          "span",
-          "veil-doc-watermark-badge veil-doc-watermark-badge-optional",
-          "Protected",
-        ),
-      );
-    }
-
-    const refreshWmBtn = el(
-      "button",
-      "btn btn-secondary btn-sm",
-      "Verify Watermark",
-    );
-    refreshWmBtn.type = "button";
-    refreshWmBtn.disabled =
-      state.busy || wmInFlight || isTamperLocked || dpBlocked;
-    refreshWmBtn.addEventListener("click", () => {
-      void syncWatermarkForDocument(doc, true);
-    });
-    actions.appendChild(refreshWmBtn);
-
-    if (isSupportedViewOnlyDocument(doc.original_filename, doc.mime_hint)) {
-      const viewBtn = el(
-        "button",
-        "btn btn-primary btn-sm",
-        viewerController.getActiveDocumentSessionId() === docId
-          ? "Viewing"
-          : "Open Viewer",
-      );
-      viewBtn.type = "button";
-      viewBtn.disabled =
-        state.busy ||
-        isTamperLocked ||
-        dpBlocked ||
-        wmInFlight ||
-        mandatoryWmNotReady;
-      viewBtn.addEventListener("click", () => {
-        void handleOpenInSecureViewer(docId);
-      });
-      actions.appendChild(viewBtn);
-    }
-
-    if (isSupportedMarkdownDocument(doc.original_filename, doc.mime_hint)) {
-      const wikiBtn = el(
-        "button",
-        "btn btn-primary btn-sm",
-        wikiController.getActiveDocumentSessionId() === docId
-          ? "Open in Wiki"
-          : "Open Wiki",
-      );
-      wikiBtn.type = "button";
-      wikiBtn.disabled =
-        state.busy ||
-        isTamperLocked ||
-        dpBlocked ||
-        wmInFlight ||
-        mandatoryWmNotReady;
-      wikiBtn.addEventListener("click", () => {
-        void handleOpenInMarkdownWiki(doc);
-      });
-      actions.appendChild(wikiBtn);
-    } else if (
-      doc.access_mode === "editable" &&
-      isOfficeLokFilename(doc.original_filename)
-    ) {
-      if (state.lokRuntime?.available) {
-        const lokBtn = el(
-          "button",
-          "btn btn-primary btn-sm",
-          lokController.getActiveDocumentSessionId() === docId
-            ? "Editing in Office"
-            : "Open Office Editor",
-        );
-        lokBtn.type = "button";
-        lokBtn.disabled =
-          state.busy ||
-          isTamperLocked ||
-          dpBlocked ||
-          wmInFlight ||
-          mandatoryWmNotReady;
-        lokBtn.addEventListener("click", () => {
-          void handleOpenExistingInLok(doc);
-        });
-        actions.appendChild(lokBtn);
-      }
-      const editBtn = el(
-        "button",
-        "btn btn-secondary btn-sm",
-        state.lokRuntime?.available ? "Basic Editor" : "Open Editor",
-      );
-      editBtn.type = "button";
-      editBtn.disabled =
-        state.busy ||
-        isTamperLocked ||
-        dpBlocked ||
-        wmInFlight ||
-        mandatoryWmNotReady;
-      editBtn.addEventListener("click", () => {
-        void openDocumentInEditor(doc);
-      });
-      actions.appendChild(editBtn);
-    } else if (
-      doc.access_mode === "editable" &&
-      isEditableDocumentFilename(doc.original_filename)
-    ) {
-      const editBtn = el("button", "btn btn-primary btn-sm", "Open Editor");
-      editBtn.type = "button";
-      editBtn.disabled =
-        state.busy ||
-        isTamperLocked ||
-        dpBlocked ||
-        wmInFlight ||
-        mandatoryWmNotReady;
-      editBtn.addEventListener("click", () => {
-        void openDocumentInEditor(doc);
-      });
-      actions.appendChild(editBtn);
-    }
-
-    const closeBtn = el("button", "btn btn-danger btn-sm", "Close");
-    closeBtn.type = "button";
-    closeBtn.disabled = state.busy;
-    closeBtn.addEventListener("click", () => {
-      void handleCloseDocument(docId);
-    });
-    actions.appendChild(closeBtn);
-    toolbar.appendChild(actions);
-    cardWrap.appendChild(toolbar);
-
-    const viewport = el("div", "veil-doc-viewport");
-    const body = el("div", "veil-doc-viewport-body");
-    body.appendChild(
-      el("p", "veil-doc-viewport-meta", "End-to-end encrypted document session"),
-    );
-    viewport.appendChild(body);
-
-    if (isTamperLocked) {
-      const reason =
-        watermarkCoordinator.getTamperLockedReason(docId) ??
-        "Document display was locked for security. Close and reopen the document to continue.";
-      if (spec) {
-        pendingMounts.push({
-          kind: "overlay",
-          docId,
-          viewport,
-          spec,
-          initialFailClosedReason: reason,
-        });
-      } else {
-        pendingMounts.push({
-          kind: "fail_closed_guard",
-          docId,
-          viewport,
-          reason,
-          persistFailClosedOnRerender: true,
-        });
-      }
-    } else if (spec) {
-      pendingMounts.push({ kind: "overlay", docId, viewport, spec });
-    } else if (doc.watermark_required || wmError) {
-      const title = wmError
-        ? "Document Blocked — Watermark Verification Failed"
-        : "Verifying Document Watermark…";
-      const reason =
-        wmError ??
-        "This document requires a verified watermark before it can be displayed.";
-      pendingMounts.push({
-        kind: "fail_closed_guard",
-        docId,
-        viewport,
-        reason,
-        title,
-        persistFailClosedOnRerender: false,
-      });
-    }
-
-    cardWrap.appendChild(viewport);
-    list.appendChild(cardWrap);
+  if (isSupportedMarkdownDocument(doc.original_filename, doc.mime_hint)) {
+    await handleOpenInMarkdownWiki(doc);
+    return;
   }
-
-  card.appendChild(list);
-  return card;
-}
-
-/**
- * Dedicated viewport mount host containers hosting the integrated document viewports:
- * - `#veil-viewer-viewport-slot` (view-only PDF/image canvas renderer)
- * - `#veil-wiki-viewport-slot` (Markdown Wiki reader/editor)
- * - `#veil-lok-viewport-slot` (WYSIWYG Office editor)
- * - `#veil-editor-viewport-slot` (embedded structured editor)
- * All slots host `#44`'s tamper-resistant dynamic watermark overlay without DOM collisions.
- */
-function renderDocumentViewportHost(): HTMLElement {
-  const host = el("section", "wb-viewport-host");
-  host.id = "veil-document-viewport-host";
-
-  const viewerSlot = el("div", "wb-viewport-slot");
-  viewerSlot.id = "veil-viewer-viewport-slot";
-  viewerSlot.appendChild(viewerController.getElement());
-  host.appendChild(viewerSlot);
-
-  const wikiSlot = el("div", "wb-viewport-slot");
-  wikiSlot.id = "veil-wiki-viewport-slot";
-  wikiSlot.appendChild(wikiController.getElement());
-  host.appendChild(wikiSlot);
-
-  const lokSlot = el("div", "wb-viewport-slot");
-  lokSlot.id = "veil-lok-viewport-slot";
-  lokSlot.appendChild(lokController.getElement());
-  host.appendChild(lokSlot);
-
-  const editorSlot = el("div", "wb-viewport-slot");
-  editorSlot.id = "veil-editor-viewport-slot";
-  if (state.session?.status === "authenticated") {
-    editorSlot.appendChild(
-      renderEditorViewportCard(state.busy, render, {
-        expectedSessionId: state.session.session_id,
-        runWithJitAuth,
-        onDocumentSaved: (res) => {
-          showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
-          void refreshSnapshot();
-        },
-        onDocumentClosed: (docId) => {
-          destroyWatermarkForDocument(docId);
-          showToast("Document closed", "info");
-          void refreshSnapshot();
-        },
-      }),
-    );
+  if (
+    doc.access_mode === "editable" &&
+    isOfficeLokFilename(doc.original_filename) &&
+    state.lokRuntime?.available
+  ) {
+    await handleOpenExistingInLok(doc);
+    return;
   }
-  host.appendChild(editorSlot);
-
-  return host;
+  if (
+    doc.access_mode === "editable" &&
+    isEditableDocumentFilename(doc.original_filename)
+  ) {
+    await openDocumentInEditor(doc);
+    return;
+  }
+  if (isSupportedViewOnlyDocument(doc.original_filename, doc.mime_hint)) {
+    await handleOpenInSecureViewer(docId);
+  }
 }
 
 function isWorkspaceUnlocked(): boolean {
@@ -2090,14 +2396,12 @@ function render(): void {
   isRendering = true;
   try {
     applyThemeToDocument(state.theme);
-    destroyAllWatermarks(false);
     root.replaceChildren();
     activeAuthWizardRefs = null;
     activeAlertHostEl = null;
     activeProtectedPillEl = null;
 
     const health = computeProtectionHealth();
-    const pendingMounts: PendingWatermarkMount[] = [];
     const workspaceUnlocked = isWorkspaceUnlocked();
     const showWorkspaceShell = shouldRenderWorkspaceShell(
       state.session,
@@ -2105,29 +2409,54 @@ function render(): void {
     );
 
     if (!showWorkspaceShell) {
+      destroyAllWatermarks(false);
       root.appendChild(renderAuthShell(health));
     } else {
-      const shell = el("div", "hub-shell");
+      const shellClasses = ["hub-shell", "tabbed-shell"];
+      if (tabWorkspace.isFocusMode()) {
+        shellClasses.push("veil-focus-mode");
+      }
+      const shell = el("div", shellClasses.join(" "));
       shell.id = "veil-app-shell";
 
-      shell.appendChild(renderSidebar(health));
+      // 1. Single-window Top Tab Bar (Pinned Files + Open Document Tabs)
+      shell.appendChild(tabWorkspace.renderTabBar());
+
+      // 2. Main Workspace Stage switching cleanly between Files Hub & Document Workspace
+      const stage = el("div", "veil-workspace-stage");
+      const filesActive = tabWorkspace.isFilesTabActive();
+
+      // 2A. Files Hub Pane (preserves sidebar, folder path, view mode across tab switches)
+      const filesPane = el(
+        "div",
+        filesActive
+          ? "veil-files-hub-pane"
+          : "veil-files-hub-pane tab-view-hidden",
+      );
+      filesPane.id = "veil-files-hub-pane";
+      filesPane.appendChild(renderSidebar(health));
 
       const main = el("main", "hub-main");
-
       const alertHost = el("div", "hub-alert-host");
       activeAlertHostEl = alertHost;
       populateAlertHost(alertHost, health);
       main.appendChild(alertHost);
-
       main.appendChild(workspaceBrowser.renderHubWorkspace());
+      filesPane.appendChild(main);
+      stage.appendChild(filesPane);
 
-      const openDocsStrip = renderActiveDocumentsStrip(pendingMounts);
-      if (openDocsStrip) {
-        main.appendChild(openDocsStrip);
+      // 2B. Persistent Document Tab Stage (single pane or side-by-side Split View)
+      if (!persistentDocStageEl) {
+        persistentDocStageEl = el("div", "veil-doc-workspace-pane");
+        persistentDocStageEl.id = "veil-doc-workspace-pane";
       }
+      persistentDocStageEl.className = filesActive
+        ? "veil-doc-workspace-pane tab-view-hidden"
+        : "veil-doc-workspace-pane";
+      tabWorkspace.syncDocumentStageDom(persistentDocStageEl);
+      stage.appendChild(persistentDocStageEl);
 
-      main.appendChild(renderDocumentViewportHost());
-      shell.appendChild(main);
+      shell.appendChild(stage);
       root.appendChild(shell);
     }
 
@@ -2137,11 +2466,18 @@ function render(): void {
     if (jitModal) {
       modalHost.appendChild(jitModal);
     } else {
-      const crudModal = workspaceUnlocked ? contextualModal.renderModal() : null;
-      if (crudModal) {
-        modalHost.appendChild(crudModal);
-      } else if (state.settingsModalOpen) {
-        modalHost.appendChild(renderSettingsModal());
+      const dirtyModal = workspaceUnlocked
+        ? tabWorkspace.renderDirtyCloseModal()
+        : null;
+      if (dirtyModal) {
+        modalHost.appendChild(dirtyModal);
+      } else {
+        const crudModal = workspaceUnlocked ? contextualModal.renderModal() : null;
+        if (crudModal) {
+          modalHost.appendChild(crudModal);
+        } else if (state.settingsModalOpen) {
+          modalHost.appendChild(renderSettingsModal());
+        }
       }
     }
     root.appendChild(modalHost);
@@ -2151,63 +2487,33 @@ function render(): void {
     root.appendChild(toastHost);
     toastManager.attachHost(toastHost);
 
-    // Mount overlays AFTER appending shell so initial canvas draw executes synchronously
-    // with real attached bounding-rect dimensions, and fail-closed guards remain actively
-    // protected by MutationObserver across every re-render.
-    for (const mount of pendingMounts) {
-      if (mount.kind === "overlay") {
-        const controller = attachWatermarkOverlay(
-          mount.viewport,
-          mount.spec,
-          mount.initialFailClosedReason
-            ? { initialFailClosedReason: mount.initialFailClosedReason }
-            : {
-                onFailClosed: (reason) =>
-                  recordRuntimeFailClosed(mount.docId, reason),
-              },
-        );
-        watermarkControllers.set(mount.docId, {
-          controller,
-          persistFailClosedOnRerender: true,
-        });
-        if (controller.isFailClosed()) {
-          const reason =
-            controller.getFailClosedReason() ??
-            "Document display was locked for security.";
-          recordRuntimeFailClosed(mount.docId, reason);
+    if (workspaceUnlocked) {
+      // Refresh watermarks on all currently visible document tab panes without
+      // tearing down live overlays or destroying sibling tabs.
+      for (const visibleId of tabWorkspace.getVisibleDocumentTabIds()) {
+        const entry = openTabEntries.get(visibleId);
+        if (!entry) {
+          continue;
         }
-      } else {
-        const controller = attachFailClosedGuard(
-          mount.viewport,
-          mount.reason,
-          mount.title,
-        );
-        watermarkControllers.set(mount.docId, {
-          controller,
-          persistFailClosedOnRerender: mount.persistFailClosedOnRerender,
-        });
+        const existingWm = perTabWatermarks.get(visibleId);
+        if (existingWm) {
+          existingWm.controller.refresh();
+        } else if (entry.kind === "viewer") {
+          mountPerTabWatermarkForHost(
+            visibleId,
+            entry.controller.getWatermarkHostElement(),
+          );
+        } else if (entry.kind === "wiki") {
+          mountWikiWatermarkForDocument(visibleId, entry.controller);
+        } else if (entry.kind === "lok") {
+          mountLokWatermarkForDocument(visibleId, entry.controller);
+        } else if (entry.kind === "editor") {
+          entry.controller.refreshWatermark();
+        }
       }
-    }
-
-    const activeViewerDocId = viewerController.getDisplayedDocumentSessionId();
-    if (activeViewerDocId) {
-      mountViewerWatermarkForDocument(activeViewerDocId);
-    }
-
-    const activeWikiDocId = wikiController.getDisplayedDocumentSessionId();
-    if (activeWikiDocId) {
-      mountWikiWatermarkForDocument(activeWikiDocId);
-    }
-
-    const activeLokDocId = lokController.getDisplayedDocumentSessionId();
-    if (activeLokDocId) {
-      mountLokWatermarkForDocument(activeLokDocId);
       if (hadLokCanvasFocus) {
         lokController.focusCanvas();
       }
-    }
-
-    if (workspaceUnlocked) {
       mountEditorViewportWatermark();
     }
   } finally {
@@ -2247,12 +2553,9 @@ async function handleLogin(email: string, password: string): Promise<void> {
     contextualModal.close();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState(priorStatus);
-    wipeEditorViewportForPurge("login");
-    wikiController.purgeLocalOnly("login", true);
-    lokController.purgeLocalOnly("login");
-    const viewerPurgePromise = viewerController.purgeLocalOnly("login");
+    const tabPurgePromise = purgeAllTabsAndExitFocusMode("login");
     render();
-    await viewerPurgePromise;
+    await tabPurgePromise;
     await stopWorkspaceSyncWatch().catch(() => false);
 
     const sess = await login({ email, password });
@@ -2358,12 +2661,9 @@ async function handleLock(): Promise<void> {
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("locked");
-    wipeEditorViewportForPurge("lock_session");
-    wikiController.purgeLocalOnly("lock_session", true);
-    lokController.purgeLocalOnly("lock_session");
-    const viewerPurgePromise = viewerController.purgeLocalOnly("lock_session");
+    const tabPurgePromise = purgeAllTabsAndExitFocusMode("lock_session");
     render();
-    await viewerPurgePromise;
+    await tabPurgePromise;
     await lockSession();
     await refreshSnapshot();
     showToast("Veil locked", "info");
@@ -2380,12 +2680,9 @@ async function handleLogout(): Promise<void> {
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
-    wipeEditorViewportForPurge("logout");
-    wikiController.purgeLocalOnly("logout", true);
-    lokController.purgeLocalOnly("logout");
-    const viewerPurgePromise = viewerController.purgeLocalOnly("logout");
+    const tabPurgePromise = purgeAllTabsAndExitFocusMode("logout");
     render();
-    await viewerPurgePromise;
+    await tabPurgePromise;
     await logout();
     await refreshSnapshot();
     showToast("Signed out", "info");
@@ -2421,12 +2718,15 @@ async function closePreviousWikiSessionIfDifferent(
 
 async function openExistingEditableMarkdownInWiki(
   doc: OpenDocumentSessionDto,
+  options?: { openToSide?: boolean },
 ): Promise<boolean> {
   const docId = doc.document_session_id;
-  if (
-    wikiController.getActiveDocumentSessionId() === docId &&
-    wikiController.getMode() === "editable"
-  ) {
+  if (tabWorkspace.getTab(docId)) {
+    if (options?.openToSide) {
+      tabWorkspace.openTabToSide(docId);
+    } else {
+      tabWorkspace.activateTab(docId);
+    }
     return true;
   }
   const buffer = await editorOpenSession({
@@ -2436,7 +2736,15 @@ async function openExistingEditableMarkdownInWiki(
     wikiController.purgeLocalOnly("session_inactive", false);
     return false;
   }
-  wikiController.openEditableBuffer(
+  const ctrl = createPerTabWikiController(docId);
+  const entry: Extract<OpenDocumentTabEntry, { kind: "wiki" }> = {
+    kind: "wiki",
+    docId,
+    controller: ctrl,
+    paneEl: ctrl.getElement(),
+  };
+  registerDocumentTab(doc, entry, options);
+  ctrl.openEditableBuffer(
     {
       document: doc,
       buffer,
@@ -2445,6 +2753,7 @@ async function openExistingEditableMarkdownInWiki(
     workspaceBrowser.getActiveTree(),
     state.session?.session_id,
   );
+  refreshTabHeaderAndStatus(docId);
   return true;
 }
 
@@ -2453,8 +2762,23 @@ async function handleOpenDocument(
   resourceId: string,
   deviceId: string | undefined,
   passphrase?: string,
-  hint?: { effectivePermission: EffectivePermission; filename: string },
+  hint?: {
+    effectivePermission: EffectivePermission;
+    filename: string;
+    openToSide?: boolean;
+  },
 ): Promise<boolean> {
+  // Multi-tab deduplication: re-opening an already-open document focuses its existing tab.
+  const existingTab = tabWorkspace.findTabByResource(workspaceId, resourceId);
+  if (existingTab) {
+    if (hint?.openToSide) {
+      tabWorkspace.openTabToSide(existingTab.tabId);
+    } else {
+      tabWorkspace.activateTab(existingTab.tabId);
+    }
+    return true;
+  }
+
   let openedSuccessfully = false;
   const openContext = hint?.filename
     ? `open ‘${hint.filename}’`
@@ -2465,14 +2789,12 @@ async function handleOpenDocument(
       return;
     }
 
-    // Route Editable `.md`/`.markdown` directly into Collectives Markdown Wiki via
-    // #37 `editor_io_open_document` (OS memory pipe + mandatory #44 watermark enforcement).
+    // Route Editable `.md`/`.markdown` into a dedicated Markdown Wiki tab via
+    // #37 `editor_io_open_document` with `close_previous_editor_sessions: false`.
     if (
       hint?.effectivePermission === "edit" &&
       isMarkdownFilename(hint.filename)
     ) {
-      const prevWikiDocId = wikiController.getDisplayedDocumentSessionId();
-      const prevWikiMode = wikiController.getMode();
       const opened = await runWithJitAuth(
         {
           actionContext: openContext,
@@ -2486,7 +2808,7 @@ async function handleOpenDocument(
             device_id: deviceId,
             ...(passphrase !== undefined ? { passphrase } : {}),
             expected_session_id: state.session?.session_id,
-            close_previous_editor_sessions: true,
+            close_previous_editor_sessions: false,
           }),
       );
       const doc = opened.document;
@@ -2497,7 +2819,6 @@ async function handleOpenDocument(
       await refreshSnapshot(new Set([docId]));
       const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
       if (!wmGate.ok) {
-        // Fail closed: close newly opened Rust session without exposing any unwatermarked page.
         try {
           await editorIoCloseDocument({
             document_session_id: docId,
@@ -2507,45 +2828,34 @@ async function handleOpenDocument(
           // Best-effort close on watermark gate failure.
         }
         destroyWatermarkForDocument(docId);
-        if (
-          prevWikiDocId &&
-          prevWikiDocId !== docId &&
-          prevWikiMode === "editable"
-        ) {
-          wikiController.purgeLocalOnly("watermark_gate_failed", false);
-          destroyWatermarkForDocument(prevWikiDocId);
-        }
         await refreshSnapshot();
         setBanner(null, wmGate.reason);
         return;
-      }
-      if (prevWikiDocId && prevWikiDocId !== docId) {
-        // Synchronously scrub previous page DOM BEFORE destroying its watermark and closing Rust state.
-        wikiController.purgeLocalOnly("switch_document", false);
-        await closePreviousWikiSessionIfDifferent(
-          prevWikiDocId,
-          prevWikiMode,
-          docId,
-          true,
-        );
-        await refreshSnapshot(new Set([docId]));
       }
       if (!isWikiDocumentStillEligibleForDisplay(doc)) {
         wikiController.purgeLocalOnly("session_inactive", false);
         return;
       }
-      wikiController.openEditableBuffer(
+      const ctrl = createPerTabWikiController(docId);
+      const entry: Extract<OpenDocumentTabEntry, { kind: "wiki" }> = {
+        kind: "wiki",
+        docId,
+        controller: ctrl,
+        paneEl: ctrl.getElement(),
+      };
+      registerDocumentTab(doc, entry, { openToSide: hint.openToSide });
+      ctrl.openEditableBuffer(
         opened,
         workspaceBrowser.getActiveTree(),
         state.session?.session_id,
       );
+      refreshTabHeaderAndStatus(docId);
       openedSuccessfully = true;
       return;
     }
 
-    // Route Editable `.docx`/`.xlsx`/`.pptx` into sandboxed LibreOfficeKit WYSIWYG
-    // tiled canvas when LibreOffice is installed; otherwise show clear setup guidance
-    // and fall through cleanly to the pure-Rust OOXML fallback editor below.
+    // Route Editable `.docx`/`.xlsx`/`.pptx` into a dedicated sandboxed LibreOfficeKit
+    // WYSIWYG tab when LibreOffice is installed (`close_previous_sessions: false`).
     if (
       hint?.effectivePermission === "edit" &&
       isOfficeLokFilename(hint.filename)
@@ -2558,29 +2868,34 @@ async function handleOpenDocument(
           deviceId,
           passphrase,
           openContext,
+          { openToSide: hint.openToSide },
         );
         return;
       }
       if (lokStatus) {
-        lokController.showRuntimeUnavailableNotice(lokStatus, {
-          workspaceId,
-          resourceId,
-          filename: hint.filename,
-        });
+        showToast(
+          "LibreOfficeKit runtime is unavailable — opening in the built-in structured editor.",
+          "info",
+        );
       }
     }
 
-    // Route other editable documents directly through #37 `editor_io_open_document`
-    // (authenticated in-memory duplex pipe + deterministic previous-session purge),
-    // while keeping view-only .pdf/image documents routed through #40+#41 untouched.
+    // Route other editable documents into a dedicated EditorViewportController tab
+    // via #37 `editor_io_open_document` (`close_previous_editor_sessions: false`)
+    // without touching sibling view-only or editable tabs' watermarks.
     if (
       hint?.effectivePermission === "edit" &&
       isEditableDocumentFilename(hint.filename)
     ) {
-      const prevEditorDocId =
-        getActiveEditorDocumentId() ??
-        getBlockedEditorDocumentId() ??
-        getPendingEditorDocumentId();
+      const tabEditor = new EditorViewportController();
+      const wrapperEl = el("div", "editor-tab-wrapper");
+      const placeholderEntry: Extract<OpenDocumentTabEntry, { kind: "editor" }> = {
+        kind: "editor",
+        docId: "",
+        controller: tabEditor,
+        wrapperEl,
+        paneEl: wrapperEl,
+      };
       const opened = await runWithJitAuth(
         {
           actionContext: openContext,
@@ -2588,16 +2903,20 @@ async function handleOpenDocument(
           deviceId,
         },
         () =>
-          openEditableDocumentViaMemoryPipe(
+          tabEditor.openEditableDocumentViaMemoryPipe(
             {
               workspace_id: workspaceId,
               resource_id: resourceId,
               device_id: deviceId,
               ...(passphrase !== undefined ? { passphrase } : {}),
               expected_session_id: state.session?.session_id,
-              close_previous_editor_sessions: true,
+              close_previous_editor_sessions: false,
             },
-            render,
+            () => {
+              if (placeholderEntry.docId) {
+                renderEditorTabWrapper(placeholderEntry);
+              }
+            },
             {
               watermarkRequired: true,
               onWatermarkSpecLoaded: (loadedSpec) => {
@@ -2612,6 +2931,9 @@ async function handleOpenDocument(
               onWatermarkFailClosed: (lockedDocId, reason) => {
                 recordRuntimeFailClosed(lockedDocId, reason);
               },
+              onDirtyChanged: (dirtyDocId, dirty) => {
+                tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
+              },
             },
           ),
       );
@@ -2620,13 +2942,16 @@ async function handleOpenDocument(
       }
       const doc = opened.document;
       const docId = doc.document_session_id;
-      if (prevEditorDocId && prevEditorDocId !== docId) {
-        destroyWatermarkForDocument(prevEditorDocId);
-      }
+      placeholderEntry.docId = docId;
       await refreshSnapshot(new Set([docId]));
-      if (getActiveEditorDocumentId() === docId) {
+      if (tabEditor.getActiveDocumentId() === docId) {
+        registerDocumentTab(doc, placeholderEntry, {
+          openToSide: hint.openToSide,
+        });
+        renderEditorTabWrapper(placeholderEntry);
         openedSuccessfully = true;
-      } else if (getBlockedEditorDocumentId() === docId) {
+      } else if (tabEditor.getBlockedDocumentId() === docId) {
+        tabEditor.wipeForPurge("watermark_blocked");
         setBanner(
           null,
           `Opened "${doc.virtual_path}", but editing is blocked until watermark verification completes.`,
@@ -2635,8 +2960,6 @@ async function handleOpenDocument(
       return;
     }
 
-    const prevWikiDocId = wikiController.getDisplayedDocumentSessionId();
-    const prevWikiMode = wikiController.getMode();
     const doc = await runWithJitAuth(
       {
         actionContext: openContext,
@@ -2678,37 +3001,41 @@ async function handleOpenDocument(
         setBanner(null, wmGate.reason);
         return;
       }
-      if (prevWikiDocId && prevWikiDocId !== docId) {
-        wikiController.purgeLocalOnly("switch_document", false);
-        await closePreviousWikiSessionIfDifferent(
-          prevWikiDocId,
-          prevWikiMode,
-          docId,
-          false,
-        );
-        await refreshSnapshot(new Set([docId]));
-      }
       if (!isWikiDocumentStillEligibleForDisplay(doc)) {
         wikiController.purgeLocalOnly("session_inactive", false);
         return;
       }
       if (doc.access_mode === "editable") {
-        const openedEditable = await openExistingEditableMarkdownInWiki(doc);
+        const openedEditable = await openExistingEditableMarkdownInWiki(doc, {
+          openToSide: hint?.openToSide,
+        });
         if (openedEditable) {
           openedSuccessfully = true;
         }
       } else {
-        const descriptor = await wikiController.openViewOnlyDocument(
+        const ctrl = createPerTabWikiController(docId);
+        const entry: Extract<OpenDocumentTabEntry, { kind: "wiki" }> = {
+          kind: "wiki",
+          docId,
+          controller: ctrl,
+          paneEl: ctrl.getElement(),
+        };
+        registerDocumentTab(doc, entry, { openToSide: hint?.openToSide });
+        const descriptor = await ctrl.openViewOnlyDocument(
           docId,
           state.session?.session_id,
           workspaceBrowser.getActiveTree(),
         );
         if (descriptor && !isWikiDocumentStillEligibleForDisplay(doc)) {
+          cleanupClosedTabLocally(docId);
           wikiController.purgeLocalOnly("session_inactive", false);
           return;
         }
         if (descriptor) {
+          refreshTabHeaderAndStatus(docId);
           openedSuccessfully = true;
+        } else {
+          cleanupClosedTabLocally(docId);
         }
       }
       return;
@@ -2718,10 +3045,14 @@ async function handleOpenDocument(
       doc.access_mode === "editable" &&
       isEditableDocumentFilename(doc.original_filename)
     ) {
-      await openDocumentInEditor(doc);
-      if (getActiveEditorDocumentId() === docId) {
+      await openDocumentInEditor(doc, { openToSide: hint?.openToSide });
+      const editorEntry = openTabEntries.get(docId);
+      if (
+        editorEntry?.kind === "editor" &&
+        editorEntry.controller.getActiveDocumentId() === docId
+      ) {
         openedSuccessfully = true;
-      } else if (getBlockedEditorDocumentId() === docId) {
+      } else {
         setBanner(
           null,
           `Opened "${doc.virtual_path}", but editing is blocked until watermark verification completes.`,
@@ -2733,15 +3064,33 @@ async function handleOpenDocument(
     if (isSupportedViewOnlyDocument(doc.original_filename, doc.mime_hint)) {
       const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
       if (!wmGate.ok) {
+        try {
+          await closeDocumentSession({ document_session_id: docId });
+        } catch {
+          // Best-effort close on watermark gate failure.
+        }
+        destroyWatermarkForDocument(docId);
+        await refreshSnapshot();
         setBanner(null, wmGate.reason);
         return;
       }
-      const descriptor = await viewerController.openDocument(
+      const ctrl = createPerTabViewerController(docId);
+      const entry: Extract<OpenDocumentTabEntry, { kind: "viewer" }> = {
+        kind: "viewer",
+        docId,
+        controller: ctrl,
+        paneEl: ctrl.getElement(),
+      };
+      registerDocumentTab(doc, entry, { openToSide: hint?.openToSide });
+      const descriptor = await ctrl.openDocument(
         docId,
         state.session?.session_id,
       );
       if (descriptor) {
+        refreshTabHeaderAndStatus(docId);
         openedSuccessfully = true;
+      } else {
+        cleanupClosedTabLocally(docId);
       }
       return;
     }
@@ -2760,32 +3109,30 @@ async function handleOpenInMarkdownWiki(
       return;
     }
     const docId = doc.document_session_id;
-    // Preserve active Editable or ViewOnly session if already open in the matching mode.
-    if (
-      wikiController.getActiveDocumentSessionId() === docId &&
-      ((doc.access_mode === "editable" &&
-        wikiController.getMode() === "editable") ||
-        (doc.access_mode === "view_only" &&
-          wikiController.getMode() === "view_only"))
-    ) {
+    const existingEntry = openTabEntries.get(docId);
+    if (existingEntry?.kind === "wiki") {
+      const existingMode = existingEntry.controller.getMode();
+      const desiredMode =
+        doc.access_mode === "editable" ? "editable" : "view_only";
+      if (existingMode === desiredMode) {
+        tabWorkspace.activateTab(docId);
+        return;
+      }
+      await closePreviousWikiSessionIfDifferent(
+        existingEntry.docId,
+        existingMode,
+        `${docId}:reopen`,
+        false,
+      );
+      cleanupClosedTabLocally(docId);
+    } else if (tabWorkspace.getTab(docId)) {
+      tabWorkspace.activateTab(docId);
       return;
     }
     const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
     if (!wmGate.ok) {
       setBanner(null, wmGate.reason);
       return;
-    }
-    const prevWikiDocId = wikiController.getDisplayedDocumentSessionId();
-    const prevWikiMode = wikiController.getMode();
-    if (prevWikiDocId && prevWikiDocId !== docId) {
-      wikiController.purgeLocalOnly("switch_document", false);
-      await closePreviousWikiSessionIfDifferent(
-        prevWikiDocId,
-        prevWikiMode,
-        docId,
-        false,
-      );
-      await refreshSnapshot(new Set([docId]));
     }
     if (!isWikiDocumentStillEligibleForDisplay(doc)) {
       wikiController.purgeLocalOnly("session_inactive", false);
@@ -2794,14 +3141,28 @@ async function handleOpenInMarkdownWiki(
     if (doc.access_mode === "editable") {
       await openExistingEditableMarkdownInWiki(doc);
     } else {
-      const descriptor = await wikiController.openViewOnlyDocument(
+      const ctrl = createPerTabWikiController(docId);
+      const entry: Extract<OpenDocumentTabEntry, { kind: "wiki" }> = {
+        kind: "wiki",
+        docId,
+        controller: ctrl,
+        paneEl: ctrl.getElement(),
+      };
+      registerDocumentTab(doc, entry);
+      const descriptor = await ctrl.openViewOnlyDocument(
         docId,
         state.session?.session_id,
         workspaceBrowser.getActiveTree(),
       );
       if (descriptor && !isWikiDocumentStillEligibleForDisplay(doc)) {
+        cleanupClosedTabLocally(docId);
         wikiController.purgeLocalOnly("session_inactive", false);
         return;
+      }
+      if (!descriptor) {
+        cleanupClosedTabLocally(docId);
+      } else {
+        refreshTabHeaderAndStatus(docId);
       }
     }
   });
@@ -2813,6 +3174,10 @@ async function handleOpenInSecureViewer(
   await runAction(async () => {
     if (isDisplayProtectionBlocked()) {
       setBanner(null, getDisplayProtectionBlockedMessage());
+      return;
+    }
+    if (tabWorkspace.getTab(documentSessionId)) {
+      tabWorkspace.activateTab(documentSessionId);
       return;
     }
     const doc = state.session?.open_document_sessions.find(
@@ -2830,10 +3195,23 @@ async function handleOpenInSecureViewer(
       setBanner(null, wmGate.reason);
       return;
     }
-    await viewerController.openDocument(
+    const ctrl = createPerTabViewerController(documentSessionId);
+    const entry: Extract<OpenDocumentTabEntry, { kind: "viewer" }> = {
+      kind: "viewer",
+      docId: documentSessionId,
+      controller: ctrl,
+      paneEl: ctrl.getElement(),
+    };
+    registerDocumentTab(doc, entry);
+    const descriptor = await ctrl.openDocument(
       documentSessionId,
       state.session?.session_id,
     );
+    if (!descriptor) {
+      cleanupClosedTabLocally(documentSessionId);
+    } else {
+      refreshTabHeaderAndStatus(documentSessionId);
+    }
   });
 }
 
@@ -2870,8 +3248,7 @@ async function closeOrphanedLokOnFailure(
   } catch {
     // Best-effort cleanup so an IPC failure never masks the original open failure.
   }
-  destroyWatermarkForDocument(docId);
-  lokController.purgeLocalOnly("open_ui_failed");
+  cleanupClosedTabLocally(docId);
   try {
     await refreshSnapshot();
   } catch {
@@ -2885,8 +3262,8 @@ async function openOfficeDocumentInLok(
   deviceId: string | undefined,
   passphrase?: string,
   actionContext = "open this document",
+  options?: { openToSide?: boolean },
 ): Promise<boolean> {
-  const prevLokDocId = lokController.getDisplayedDocumentSessionId();
   const opened = await runWithJitAuth(
     {
       actionContext,
@@ -2900,7 +3277,7 @@ async function openOfficeDocumentInLok(
         device_id: deviceId,
         ...(passphrase !== undefined ? { passphrase } : {}),
         expected_session_id: state.session?.session_id,
-        close_previous_sessions: true,
+        close_previous_sessions: false,
       }),
   );
   const doc = opened.document;
@@ -2914,19 +3291,25 @@ async function openOfficeDocumentInLok(
       setBanner(null, wmGate.reason);
       return false;
     }
-    if (prevLokDocId && prevLokDocId !== docId) {
-      destroyWatermarkForDocument(prevLokDocId);
-    }
-    const openedInUi = await lokController.openOpenedDocument(
+    const ctrl = createPerTabLokController(docId);
+    const entry: Extract<OpenDocumentTabEntry, { kind: "lok" }> = {
+      kind: "lok",
+      docId,
+      controller: ctrl,
+      paneEl: ctrl.getElement(),
+    };
+    registerDocumentTab(doc, entry, options);
+    const openedInUi = await ctrl.openOpenedDocument(
       opened,
       state.session?.session_id,
       { closeDocumentSessionOnFailure: true },
     );
     if (!openedInUi) {
-      destroyWatermarkForDocument(docId);
+      cleanupClosedTabLocally(docId);
       await refreshSnapshot();
       return false;
     }
+    refreshTabHeaderAndStatus(docId);
   } catch (err) {
     await closeOrphanedLokOnFailure(docId, true);
     throw err;
@@ -2943,6 +3326,10 @@ async function handleOpenExistingInLok(
       return;
     }
     const docId = doc.document_session_id;
+    if (tabWorkspace.getTab(docId)) {
+      tabWorkspace.activateTab(docId);
+      return;
+    }
     const wmGate = await watermarkCoordinator.ensureMandatoryWatermarkReady(doc);
     if (!wmGate.ok) {
       setBanner(null, wmGate.reason);
@@ -2955,16 +3342,25 @@ async function handleOpenExistingInLok(
     });
     try {
       watermarkCoordinator.setVerifiedSpec(docId, opened.watermark_spec);
-      const openedInUi = await lokController.openOpenedDocument(
+      const ctrl = createPerTabLokController(docId);
+      const entry: Extract<OpenDocumentTabEntry, { kind: "lok" }> = {
+        kind: "lok",
+        docId,
+        controller: ctrl,
+        paneEl: ctrl.getElement(),
+      };
+      registerDocumentTab(doc, entry);
+      const openedInUi = await ctrl.openOpenedDocument(
         opened,
         state.session?.session_id,
         { closeDocumentSessionOnFailure: false },
       );
       if (!openedInUi) {
-        destroyWatermarkForDocument(docId);
+        cleanupClosedTabLocally(docId);
         await refreshSnapshot();
         return;
       }
+      refreshTabHeaderAndStatus(docId);
     } catch (err) {
       await closeOrphanedLokOnFailure(docId, false);
       throw err;
@@ -2972,22 +3368,15 @@ async function handleOpenExistingInLok(
   });
 }
 
-async function handleCloseDocument(documentSessionId: string): Promise<void> {
+async function executeCloseSingleDocumentTab(
+  documentSessionId: string,
+): Promise<void> {
   await runAction(async () => {
-    const wasActiveInViewer =
-      viewerController.getDisplayedDocumentSessionId() === documentSessionId;
-    const wasActiveInWiki =
-      wikiController.getDisplayedDocumentSessionId() === documentSessionId;
-    const wasActiveInLok =
-      lokController.getDisplayedDocumentSessionId() === documentSessionId;
-    const wasActiveInEditor =
-      getActiveEditorDocumentId() === documentSessionId ||
-      getPendingEditorDocumentId() === documentSessionId ||
-      getBlockedEditorDocumentId() === documentSessionId;
+    const entry = openTabEntries.get(documentSessionId);
+    openTabEntries.delete(documentSessionId);
     destroyWatermarkForDocument(documentSessionId);
-    if (wasActiveInEditor) {
-      wipeEditorViewportForPurge("document_closed");
-    }
+    tabWorkspace.removeTabImmediately(documentSessionId);
+
     if (state.session) {
       state.session = {
         ...state.session,
@@ -2996,35 +3385,48 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
         ),
       };
     }
-    if (wasActiveInLok) {
-      const closePromise = lokController.closeActiveDocument({
+
+    if (entry?.kind === "lok") {
+      const closePromise = entry.controller.closeActiveDocument({
         notifyRust: true,
-        reason: "close_document",
+        reason: "close_tab",
       });
       render();
       await closePromise;
+      await refreshSnapshot();
+      showToast("Document closed", "info");
       return;
     }
-    if (wasActiveInWiki) {
-      const closePromise = wikiController.closeActiveDocument({
+
+    if (entry?.kind === "wiki") {
+      const closePromise = entry.controller.closeActiveDocument({
         notifyRust: true,
-        reason: "close_document",
+        reason: "close_tab",
       });
       render();
       await closePromise;
+      await refreshSnapshot();
+      showToast("Document closed", "info");
       return;
     }
-    if (wasActiveInViewer) {
-      const closePromise = viewerController.closeActiveDocument({
+
+    if (entry?.kind === "viewer") {
+      const closePromise = entry.controller.closeActiveDocument({
         notifyRust: true,
-        reason: "close_document",
+        reason: "close_tab",
       });
+      entry.controller.dispose();
       render();
       await closePromise;
+      await refreshSnapshot();
+      showToast("Document closed", "info");
       return;
     }
-    render();
-    if (wasActiveInEditor) {
+
+    if (entry?.kind === "editor") {
+      entry.controller.wipeForPurge("close_tab");
+      entry.wrapperEl.replaceChildren();
+      render();
       await editorIoCloseDocument({
         document_session_id: documentSessionId,
         close_document_session: true,
@@ -3033,6 +3435,8 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
       showToast("Document closed", "info");
       return;
     }
+
+    render();
     await closeDocumentSession({
       document_session_id: documentSessionId,
     });
@@ -3041,11 +3445,19 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
   });
 }
 
+async function handleCloseDocument(documentSessionId: string): Promise<void> {
+  await executeCloseSingleDocumentTab(documentSessionId);
+}
+
 function handleGlobalEscapeKey(): boolean {
   if (jitAuth.isPromptOpen()) {
     if (!jitAuth.isPromptBusy()) {
       jitAuth.cancelActivePrompt("escape");
     }
+    return true;
+  }
+  if (tabWorkspace.hasPendingDirtyClosePrompt()) {
+    void tabWorkspace.resolveDirtyClosePrompt("cancel");
     return true;
   }
   if (contextualModal.isOpen()) {
@@ -3056,6 +3468,9 @@ function handleGlobalEscapeKey(): boolean {
     closeSettingsModal();
     return true;
   }
+  if (tabWorkspace.closeTransientMenus()) {
+    return true;
+  }
   return workspaceBrowser.closeTransientMenus();
 }
 
@@ -3064,6 +3479,15 @@ function attachGlobalHubListeners(): void {
     return;
   }
   globalHubListenersAttached = true;
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("beforeunload", (event) => {
+      if (tabWorkspace.hasDirtyTabs()) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
+  }
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
@@ -3077,18 +3501,64 @@ function attachGlobalHubListeners(): void {
       return;
     }
 
+    const modalOpen =
+      state.settingsModalOpen ||
+      jitAuth.isPromptOpen() ||
+      contextualModal.isOpen() ||
+      tabWorkspace.hasPendingDirtyClosePrompt();
+
+    const target = event.target as HTMLElement | null;
+    const tabShortcut = classifyTabWorkspaceShortcut({
+      key: event.key,
+      code: event.code,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      shiftKey: event.shiftKey,
+      altKey: event.altKey,
+      workspaceUnlocked: true,
+      modalOpen,
+      activeTabId: tabWorkspace.getActiveTabId(),
+      focusMode: tabWorkspace.isFocusMode(),
+      lokCanvasHasFocus: lokController.hasCanvasFocus(),
+      targetTagName: target?.tagName,
+      targetIsContentEditable: Boolean(
+        target !== null && target.isContentEditable,
+      ),
+    });
+
+    if (tabShortcut === "toggle_focus_mode") {
+      event.preventDefault();
+      tabWorkspace.toggleFocusMode();
+      return;
+    }
+    if (tabShortcut === "close_active_tab") {
+      event.preventDefault();
+      void tabWorkspace.requestCloseTab(tabWorkspace.getFocusedPaneTabId());
+      return;
+    }
+    if (tabShortcut === "next_tab") {
+      event.preventDefault();
+      tabWorkspace.cycleTab(1);
+      return;
+    }
+    if (tabShortcut === "prev_tab") {
+      event.preventDefault();
+      tabWorkspace.cycleTab(-1);
+      return;
+    }
+    if (tabShortcut === "jump_files_tab") {
+      event.preventDefault();
+      tabWorkspace.activateTab(FILES_TAB_ID);
+      return;
+    }
+
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-      if (
-        state.settingsModalOpen ||
-        jitAuth.isPromptOpen() ||
-        contextualModal.isOpen()
-      ) {
+      if (modalOpen) {
         return;
       }
       if (lokController.hasCanvasFocus()) {
         return;
       }
-      const target = event.target as HTMLElement | null;
       if (
         !shouldTriggerHubSearchShortcut({
           key: event.key,
@@ -3112,6 +3582,9 @@ function attachGlobalHubListeners(): void {
       ) {
         return;
       }
+      if (!tabWorkspace.isFilesTabActive()) {
+        tabWorkspace.activateTab(FILES_TAB_ID);
+      }
       if (workspaceBrowser.focusSearchInput()) {
         event.preventDefault();
       }
@@ -3124,25 +3597,27 @@ function attachGlobalHubListeners(): void {
       !event.shiftKey &&
       event.key.toLowerCase() === "s"
     ) {
-      if (
-        jitAuth.isPromptOpen() ||
-        contextualModal.isOpen() ||
-        state.settingsModalOpen ||
-        isDisplayProtectionBlocked()
-      ) {
+      if (modalOpen || isDisplayProtectionBlocked()) {
         return;
       }
-      if (lokController.getDisplayedDocumentSessionId()) {
+      const focusedTabId = tabWorkspace.getFocusedPaneTabId();
+      const focusedEntry = openTabEntries.get(focusedTabId);
+      if (focusedEntry?.kind === "lok") {
         event.preventDefault();
-        lokController.triggerSave(false);
+        focusedEntry.controller.triggerSave(false);
         return;
       }
       if (
-        wikiController.getDisplayedDocumentSessionId() &&
-        wikiController.getMode() === "editable"
+        focusedEntry?.kind === "wiki" &&
+        focusedEntry.controller.getMode() === "editable"
       ) {
         event.preventDefault();
-        wikiController.triggerSave(false);
+        focusedEntry.controller.triggerSave(false);
+        return;
+      }
+      if (focusedEntry?.kind === "editor") {
+        event.preventDefault();
+        void saveTabById(focusedTabId);
         return;
       }
       if (getActiveEditorDocumentId()) {
@@ -3168,6 +3643,12 @@ function attachGlobalHubListeners(): void {
     const target = event.target as HTMLElement | null;
     if (!target || typeof target.closest !== "function") {
       return;
+    }
+    if (
+      !target.closest(".tab-overflow-wrap") &&
+      !target.closest(".veil-tab-item")
+    ) {
+      tabWorkspace.closeTransientMenus();
     }
     if (
       target.closest(".hub-new-menu-wrap") ||
@@ -3197,10 +3678,7 @@ async function bootstrap(): Promise<void> {
       state.authInlineError = null;
       workspaceBrowser.purgeUiState(true);
       clearLocalActiveSessionState("locked");
-      void viewerController.purgeLocalOnly(`session_locked:${evt.reason}`);
-      wikiController.purgeLocalOnly(`session_locked:${evt.reason}`, true);
-      lokController.purgeLocalOnly(`session_locked:${evt.reason}`);
-      wipeEditorViewportForPurge(evt.reason);
+      void purgeAllTabsAndExitFocusMode(`session_locked:${evt.reason}`);
       render();
       void refreshSnapshot();
     });
@@ -3210,6 +3688,7 @@ async function bootstrap(): Promise<void> {
       contextualModal.close();
       toastManager.clearAll();
       state.settingsModalOpen = false;
+      void purgeAllTabsAndExitFocusMode(`session_purged:${evt.reason}`);
       handleSessionPurgedPolicyEvent(evt, displayProtectionUiDeps);
     });
     await workspaceBrowser.attachSyncEventListener();

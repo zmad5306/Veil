@@ -765,24 +765,24 @@ test("[MEDIUM-1] main.ts handleOpenDocument does not blindly destroy watermarks 
 
   // Regression guard: editable open path must NEVER iterate state.session.open_document_sessions
   // to destroy watermarks (which would strip #44 overlays and clear watermarkTamperLocked
-  // on still-open #40+#41 view-only viewer documents).
+  // on still-open #40+#41 view-only viewer documents or sibling editable tabs).
   assert.equal(
     /open_document_sessions/.test(editableBranchBody),
     false,
     "editable branch of handleOpenDocument must NOT iterate open_document_sessions to destroy non-editor watermarks",
   );
 
-  // Must scope prior watermark cleanup strictly to the previous editor document ID
-  // and delegate authoritative Rust-closed session cleanup to refreshSnapshot.
+  // Wave 3 multi-tab contract: opening a new editable document MUST pass
+  // `close_previous_editor_sessions: false` so sibling view-only AND sibling editable
+  // tabs keep their active sessions and #44 watermarks intact, while still delegating
+  // authoritative session reconciliation to refreshSnapshot(new Set([docId])).
   assert.ok(
-    editableBranchBody.includes("getActiveEditorDocumentId()") &&
-      editableBranchBody.includes("getBlockedEditorDocumentId()") &&
-      editableBranchBody.includes("getPendingEditorDocumentId()"),
-    "handleOpenDocument must capture only the previously open editor document ID",
+    editableBranchBody.includes("close_previous_editor_sessions: false"),
+    "handleOpenDocument must pass close_previous_editor_sessions: false to preserve sibling tabs",
   );
   assert.ok(
-    editableBranchBody.includes("destroyWatermarkForDocument(prevEditorDocId)"),
-    "handleOpenDocument must only destroy watermark for prevEditorDocId",
+    editableBranchBody.includes("new EditorViewportController()"),
+    "handleOpenDocument must instantiate an isolated per-tab EditorViewportController",
   );
   assert.ok(
     editableBranchBody.includes("refreshSnapshot(new Set([docId]))"),

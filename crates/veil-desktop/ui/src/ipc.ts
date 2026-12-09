@@ -203,6 +203,10 @@ export interface CloseDocumentSessionResponseDto {
   remaining_open_sessions: number;
 }
 
+export interface SetWindowFullscreenRequest {
+  fullscreen: boolean;
+}
+
 export interface SessionPurgeEventDto {
   reason: string;
   purged_document_sessions: number;
@@ -298,6 +302,12 @@ export function closeDocumentSession(
   return invoke<CloseDocumentSessionResponseDto>("close_document_session", {
     request,
   });
+}
+
+export function setWindowFullscreen(
+  request: SetWindowFullscreenRequest,
+): Promise<void> {
+  return invoke<void>("set_window_fullscreen", { request });
 }
 
 export function onSessionLocked(

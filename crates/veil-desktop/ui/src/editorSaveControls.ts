@@ -158,17 +158,381 @@ interface SaveControlsState {
   error: string | null;
 }
 
-const saveState: SaveControlsState = {
-  activeDocumentId: null,
-  closingDocumentId: null,
-  busy: false,
-  lastSave: null,
-  notice: null,
-  conflict: null,
-  error: null,
-};
+export class EditorSaveControlsController {
+  private readonly state: SaveControlsState = {
+    activeDocumentId: null,
+    closingDocumentId: null,
+    busy: false,
+    lastSave: null,
+    notice: null,
+    conflict: null,
+    error: null,
+  };
+  private generation = 0;
 
-let saveGeneration = 0;
+  /**
+   * Immediately wipes all save/rotation status and conflict banners
+   * on close, document switch, lock, logout, tamper-lock, or purge.
+   */
+  wipe(): void {
+    this.generation += 1;
+    this.state.activeDocumentId = null;
+    this.state.closingDocumentId = null;
+    this.state.busy = false;
+    this.state.lastSave = null;
+    this.state.notice = null;
+    this.state.conflict = null;
+    this.state.error = null;
+  }
+
+  /**
+   * Resets save status cleanly when switching to a different active editable document.
+   * Does NOT invalidate an in-flight `executeClose` for the same document.
+   */
+  syncDocument(documentSessionId: string | null): void {
+    if (documentSessionId === null) {
+      this.wipe();
+      return;
+    }
+    if (
+      this.state.closingDocumentId !== null &&
+      this.state.closingDocumentId === documentSessionId
+    ) {
+      return;
+    }
+    if (this.state.activeDocumentId !== documentSessionId) {
+      this.generation += 1;
+      this.state.activeDocumentId = documentSessionId;
+      this.state.closingDocumentId = null;
+      this.state.busy = false;
+      this.state.lastSave = null;
+      this.state.notice = null;
+      this.state.conflict = null;
+      this.state.error = null;
+    }
+  }
+
+  /**
+   * Returns the latest committed save/rotation summary for the currently active editor document.
+   */
+  getLastSaveResponse(): EditorSaveDocumentResponseDto | null {
+    return this.state.lastSave;
+  }
+
+  /**
+   * Returns `true` when an atomic save or close IPC call is currently in flight.
+   */
+  isBusy(): boolean {
+    return this.state.busy;
+  }
+
+  /**
+   * Executes an atomic in-memory save (standard fresh-nonce or key-rotating) via Rust IPC.
+   * When `passphrase` is omitted, Rust uses the active session's RAM-only unlocked vault
+   * and `runWithJitAuth` handles `vault_locked` or `TOTP_STEP_UP_*` seamlessly.
+   */
+  async executeSave(
+    documentSessionId: string,
+    passphrase: string | undefined,
+    rotateKey: boolean,
+    callbacks: EditorSaveControlsCallbacks,
+  ): Promise<EditorSaveDocumentResponseDto | null> {
+    if (this.state.busy) {
+      return null;
+    }
+    this.syncDocument(documentSessionId);
+    if (passphrase !== undefined && passphrase.length === 0) {
+      this.state.error = "Vault passphrase must not be empty.";
+      this.state.conflict = null;
+      this.state.notice = null;
+      callbacks.onRender();
+      return null;
+    }
+
+    const ipc: EditorSaveControlsIpcDeps = {
+      ...DEFAULT_SAVE_IPC,
+      ...callbacks.ipc,
+    };
+    const generation = this.generation;
+    this.state.busy = true;
+    this.state.error = null;
+    this.state.conflict = null;
+    this.state.notice = rotateKey
+      ? "Encrypting and rotating document key…"
+      : "Encrypting and saving…";
+    callbacks.onRender();
+
+    const label = callbacks.documentLabel
+      ? `‘${callbacks.documentLabel}’`
+      : "this document";
+    const actionContext = rotateKey
+      ? `save and rotate the encryption key for ${label}`
+      : `save ${label}`;
+
+    try {
+      const dispatchSave = () =>
+        ipc.editorIoSaveDocument({
+          document_session_id: documentSessionId,
+          ...(passphrase !== undefined ? { passphrase } : {}),
+          expected_session_id: callbacks.expectedSessionId,
+          rotate_key: rotateKey,
+          close_after_save: false,
+        });
+      const response = callbacks.runWithJitAuth
+        ? await callbacks.runWithJitAuth(
+            {
+              actionContext,
+              requiresVault: passphrase === undefined,
+              requiresStepUp: rotateKey,
+            },
+            dispatchSave,
+          )
+        : await dispatchSave();
+      if (
+        generation !== this.generation ||
+        this.state.activeDocumentId !== documentSessionId
+      ) {
+        return null;
+      }
+      this.state.lastSave = response;
+      this.state.error = null;
+      this.state.conflict = null;
+      this.state.notice = response.rotated
+        ? `Saved and rotated encryption key (v${response.document_version}).`
+        : `Saved (v${response.document_version}).`;
+      callbacks.onSaved?.(response);
+      return response;
+    } catch (err) {
+      if (
+        generation !== this.generation ||
+        this.state.activeDocumentId !== documentSessionId
+      ) {
+        return null;
+      }
+      this.state.notice = null;
+      if (isJitAuthCancelledError(err)) {
+        this.state.conflict = null;
+        this.state.error = null;
+        return null;
+      }
+      if (isStorageConflictError(err)) {
+        this.state.conflict = `Sync conflict: this document was updated elsewhere (${formatIpcError(err)}). Your local changes have been preserved.`;
+        this.state.error = null;
+      } else {
+        this.state.conflict = null;
+        this.state.error = formatIpcError(err);
+      }
+      return null;
+    } finally {
+      if (
+        generation === this.generation &&
+        this.state.activeDocumentId === documentSessionId
+      ) {
+        this.state.busy = false;
+        callbacks.onRender();
+      }
+    }
+  }
+
+  /**
+   * Closes and zeroizes the active editor session, in-memory I/O pipe, and Rust document session.
+   */
+  async executeClose(
+    documentSessionId: string,
+    callbacks: EditorSaveControlsCallbacks,
+  ): Promise<EditorIoCloseResponseDto | null> {
+    if (this.state.busy) {
+      return null;
+    }
+    const ipc: EditorSaveControlsIpcDeps = {
+      ...DEFAULT_SAVE_IPC,
+      ...callbacks.ipc,
+    };
+    // Synchronously scrub editor viewport plaintext & controls BEFORE awaiting Rust IPC.
+    callbacks.onBeforeClose?.(documentSessionId);
+    this.wipe();
+    const generation = this.generation;
+    this.state.busy = true;
+    this.state.closingDocumentId = documentSessionId;
+    callbacks.onRender();
+
+    try {
+      const response = await ipc.editorIoCloseDocument({
+        document_session_id: documentSessionId,
+        close_document_session: true,
+      });
+      if (generation !== this.generation) {
+        return null;
+      }
+      this.state.closingDocumentId = null;
+      this.state.notice = "Document closed and cleared from memory.";
+      callbacks.onClosed?.(documentSessionId, response);
+      return response;
+    } catch (err) {
+      if (generation !== this.generation) {
+        return null;
+      }
+      this.state.closingDocumentId = null;
+      this.state.error = formatIpcError(err);
+      callbacks.onClosed?.(documentSessionId, undefined);
+      return null;
+    } finally {
+      if (generation === this.generation) {
+        this.state.busy = false;
+        this.state.closingDocumentId = null;
+        callbacks.onRender();
+      }
+    }
+  }
+
+  /**
+   * Renders the atomic Save, Save & Rotate Key, and Close controls bar for an active
+   * editable document viewport.
+   */
+  renderBar(
+    buffer: EditorBufferDto,
+    parentDisabled: boolean,
+    callbacks: EditorSaveControlsCallbacks,
+  ): HTMLElement {
+    this.syncDocument(buffer.document_session_id);
+
+    const disabled = parentDisabled || this.state.busy;
+    const wrapper = createEl("div", "editor-save-controls");
+    wrapper.setAttribute("data-editor-save-controls", "true");
+
+    const row = createEl("div", "editor-save-row");
+
+    const dirtyPill = createEl(
+      "span",
+      buffer.dirty
+        ? "editor-save-pill editor-save-pill-dirty"
+        : "editor-save-pill editor-save-pill-clean",
+      buffer.dirty ? "Unsaved changes" : "Saved",
+    );
+    dirtyPill.setAttribute(
+      "data-editor-dirty-state",
+      buffer.dirty ? "dirty" : "clean",
+    );
+    row.appendChild(dirtyPill);
+
+    const actions = createEl("div", "editor-save-actions");
+
+    const effectiveCallbacks: EditorSaveControlsCallbacks = {
+      ...callbacks,
+      documentLabel: callbacks.documentLabel ?? buffer.original_filename,
+    };
+
+    const saveBtn = createEl("button", "btn btn-primary btn-sm", "Save");
+    saveBtn.type = "button";
+    saveBtn.disabled = disabled;
+    saveBtn.setAttribute("data-editor-action", "save");
+    saveBtn.addEventListener("click", () => {
+      void this.executeSave(
+        buffer.document_session_id,
+        undefined,
+        false,
+        effectiveCallbacks,
+      );
+    });
+    actions.appendChild(saveBtn);
+
+    const rotateBtn = createEl(
+      "button",
+      "btn btn-secondary btn-sm",
+      "Save & Rotate Key",
+    );
+    rotateBtn.type = "button";
+    rotateBtn.disabled = disabled;
+    rotateBtn.setAttribute("data-editor-action", "save-rotate");
+    rotateBtn.addEventListener("click", () => {
+      void this.executeSave(
+        buffer.document_session_id,
+        undefined,
+        true,
+        effectiveCallbacks,
+      );
+    });
+    actions.appendChild(rotateBtn);
+
+    const closeBtn = createEl("button", "btn btn-danger btn-sm", "Close");
+    closeBtn.type = "button";
+    closeBtn.disabled = disabled;
+    closeBtn.setAttribute("data-editor-action", "close");
+    closeBtn.addEventListener("click", () => {
+      void this.executeClose(buffer.document_session_id, effectiveCallbacks);
+    });
+    actions.appendChild(closeBtn);
+
+    row.appendChild(actions);
+    wrapper.appendChild(row);
+
+    if (this.state.lastSave) {
+      const ls = this.state.lastSave;
+      const status = createEl("div", "editor-save-status mono");
+      status.setAttribute("data-editor-save-status", "true");
+      status.appendChild(
+        createEl(
+          "span",
+          undefined,
+          `Version ${ls.document_version} · Key v${ls.key_version} · ${ls.ciphertext_bytes} B encrypted`,
+        ),
+      );
+      if (ls.rotated) {
+        status.appendChild(
+          createEl(
+            "span",
+            "editor-save-pill editor-save-pill-rotated",
+            `Key Rotated (v${ls.previous_key_version} → v${ls.key_version})`,
+          ),
+        );
+      }
+      if (ls.nonce_refreshed) {
+        status.appendChild(
+          createEl(
+            "span",
+            "editor-save-pill editor-save-pill-clean",
+            "Encrypted",
+          ),
+        );
+      }
+      wrapper.appendChild(status);
+    }
+
+    if (this.state.notice) {
+      const notice = createEl(
+        "div",
+        "editor-save-banner editor-save-banner-notice",
+        this.state.notice,
+      );
+      notice.setAttribute("data-editor-save-notice", "true");
+      wrapper.appendChild(notice);
+    }
+
+    if (this.state.conflict) {
+      const conflict = createEl(
+        "div",
+        "editor-save-banner editor-save-banner-conflict",
+        this.state.conflict,
+      );
+      conflict.setAttribute("data-editor-save-conflict", "true");
+      wrapper.appendChild(conflict);
+    }
+
+    if (this.state.error) {
+      const errEl = createEl(
+        "div",
+        "editor-save-banner editor-save-banner-error",
+        this.state.error,
+      );
+      errEl.setAttribute("data-editor-save-error", "true");
+      wrapper.appendChild(errEl);
+    }
+
+    return wrapper;
+  }
+}
+
+export const defaultEditorSaveControls = new EditorSaveControlsController();
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -198,14 +562,7 @@ export function isStorageConflictError(err: unknown): boolean {
  * on close, document switch, lock, logout, tamper-lock, or purge.
  */
 export function wipeEditorSaveControlsState(): void {
-  saveGeneration += 1;
-  saveState.activeDocumentId = null;
-  saveState.closingDocumentId = null;
-  saveState.busy = false;
-  saveState.lastSave = null;
-  saveState.notice = null;
-  saveState.conflict = null;
-  saveState.error = null;
+  defaultEditorSaveControls.wipe();
 }
 
 /**
@@ -213,199 +570,48 @@ export function wipeEditorSaveControlsState(): void {
  * Does NOT invalidate an in-flight `executeEditorIoClose` for the same document.
  */
 export function syncSaveControlsDocument(documentSessionId: string | null): void {
-  if (documentSessionId === null) {
-    wipeEditorSaveControlsState();
-    return;
-  }
-  if (
-    saveState.closingDocumentId !== null &&
-    saveState.closingDocumentId === documentSessionId
-  ) {
-    return;
-  }
-  if (saveState.activeDocumentId !== documentSessionId) {
-    saveGeneration += 1;
-    saveState.activeDocumentId = documentSessionId;
-    saveState.closingDocumentId = null;
-    saveState.busy = false;
-    saveState.lastSave = null;
-    saveState.notice = null;
-    saveState.conflict = null;
-    saveState.error = null;
-  }
+  defaultEditorSaveControls.syncDocument(documentSessionId);
 }
 
 /**
  * Returns the latest committed save/rotation summary for the currently active editor document.
  */
 export function getLastEditorSaveResponse(): EditorSaveDocumentResponseDto | null {
-  return saveState.lastSave;
+  return defaultEditorSaveControls.getLastSaveResponse();
 }
 
 /**
  * Returns `true` when an atomic save or close IPC call is currently in flight.
  */
 export function isEditorSaveBusy(): boolean {
-  return saveState.busy;
+  return defaultEditorSaveControls.isBusy();
 }
 
 /**
  * Executes an atomic in-memory save (standard fresh-nonce or key-rotating) via Rust IPC.
- * When `passphrase` is omitted, Rust uses the active session's RAM-only unlocked vault
- * and `runWithJitAuth` handles `vault_locked` or `TOTP_STEP_UP_*` seamlessly.
  */
-export async function executeEditorSave(
+export function executeEditorSave(
   documentSessionId: string,
   passphrase: string | undefined,
   rotateKey: boolean,
   callbacks: EditorSaveControlsCallbacks,
 ): Promise<EditorSaveDocumentResponseDto | null> {
-  if (saveState.busy) {
-    return null;
-  }
-  syncSaveControlsDocument(documentSessionId);
-  if (passphrase !== undefined && passphrase.length === 0) {
-    saveState.error = "Vault passphrase must not be empty.";
-    saveState.conflict = null;
-    saveState.notice = null;
-    callbacks.onRender();
-    return null;
-  }
-
-  const ipc: EditorSaveControlsIpcDeps = {
-    ...DEFAULT_SAVE_IPC,
-    ...callbacks.ipc,
-  };
-  const generation = saveGeneration;
-  saveState.busy = true;
-  saveState.error = null;
-  saveState.conflict = null;
-  saveState.notice = rotateKey
-    ? "Encrypting and rotating document key…"
-    : "Encrypting and saving…";
-  callbacks.onRender();
-
-  const label = callbacks.documentLabel
-    ? `‘${callbacks.documentLabel}’`
-    : "this document";
-  const actionContext = rotateKey
-    ? `save and rotate the encryption key for ${label}`
-    : `save ${label}`;
-
-  try {
-    const dispatchSave = () =>
-      ipc.editorIoSaveDocument({
-        document_session_id: documentSessionId,
-        ...(passphrase !== undefined ? { passphrase } : {}),
-        expected_session_id: callbacks.expectedSessionId,
-        rotate_key: rotateKey,
-        close_after_save: false,
-      });
-    const response = callbacks.runWithJitAuth
-      ? await callbacks.runWithJitAuth(
-          {
-            actionContext,
-            requiresVault: passphrase === undefined,
-            requiresStepUp: rotateKey,
-          },
-          dispatchSave,
-        )
-      : await dispatchSave();
-    if (
-      generation !== saveGeneration ||
-      saveState.activeDocumentId !== documentSessionId
-    ) {
-      return null;
-    }
-    saveState.lastSave = response;
-    saveState.error = null;
-    saveState.conflict = null;
-    saveState.notice = response.rotated
-      ? `Saved and rotated encryption key (v${response.document_version}).`
-      : `Saved (v${response.document_version}).`;
-    callbacks.onSaved?.(response);
-    return response;
-  } catch (err) {
-    if (
-      generation !== saveGeneration ||
-      saveState.activeDocumentId !== documentSessionId
-    ) {
-      return null;
-    }
-    saveState.notice = null;
-    if (isJitAuthCancelledError(err)) {
-      saveState.conflict = null;
-      saveState.error = null;
-      return null;
-    }
-    if (isStorageConflictError(err)) {
-      saveState.conflict = `Sync conflict: this document was updated elsewhere (${formatIpcError(err)}). Your local changes have been preserved.`;
-      saveState.error = null;
-    } else {
-      saveState.conflict = null;
-      saveState.error = formatIpcError(err);
-    }
-    return null;
-  } finally {
-    if (
-      generation === saveGeneration &&
-      saveState.activeDocumentId === documentSessionId
-    ) {
-      saveState.busy = false;
-      callbacks.onRender();
-    }
-  }
+  return defaultEditorSaveControls.executeSave(
+    documentSessionId,
+    passphrase,
+    rotateKey,
+    callbacks,
+  );
 }
 
 /**
  * Closes and zeroizes the active editor session, in-memory I/O pipe, and Rust document session.
  */
-export async function executeEditorIoClose(
+export function executeEditorIoClose(
   documentSessionId: string,
   callbacks: EditorSaveControlsCallbacks,
 ): Promise<EditorIoCloseResponseDto | null> {
-  if (saveState.busy) {
-    return null;
-  }
-  const ipc: EditorSaveControlsIpcDeps = {
-    ...DEFAULT_SAVE_IPC,
-    ...callbacks.ipc,
-  };
-  // Synchronously scrub editor viewport plaintext & controls BEFORE awaiting Rust IPC.
-  callbacks.onBeforeClose?.(documentSessionId);
-  wipeEditorSaveControlsState();
-  const generation = saveGeneration;
-  saveState.busy = true;
-  saveState.closingDocumentId = documentSessionId;
-  callbacks.onRender();
-
-  try {
-    const response = await ipc.editorIoCloseDocument({
-      document_session_id: documentSessionId,
-      close_document_session: true,
-    });
-    if (generation !== saveGeneration) {
-      return null;
-    }
-    saveState.closingDocumentId = null;
-    saveState.notice = "Document closed and cleared from memory.";
-    callbacks.onClosed?.(documentSessionId, response);
-    return response;
-  } catch (err) {
-    if (generation !== saveGeneration) {
-      return null;
-    }
-    saveState.closingDocumentId = null;
-    saveState.error = formatIpcError(err);
-    callbacks.onClosed?.(documentSessionId, undefined);
-    return null;
-  } finally {
-    if (generation === saveGeneration) {
-      saveState.busy = false;
-      saveState.closingDocumentId = null;
-      callbacks.onRender();
-    }
-  }
+  return defaultEditorSaveControls.executeClose(documentSessionId, callbacks);
 }
 
 /**
@@ -417,136 +623,5 @@ export function renderEditorSaveControlsBar(
   parentDisabled: boolean,
   callbacks: EditorSaveControlsCallbacks,
 ): HTMLElement {
-  syncSaveControlsDocument(buffer.document_session_id);
-
-  const disabled = parentDisabled || saveState.busy;
-  const wrapper = createEl("div", "editor-save-controls");
-  wrapper.setAttribute("data-editor-save-controls", "true");
-
-  const row = createEl("div", "editor-save-row");
-
-  const dirtyPill = createEl(
-    "span",
-    buffer.dirty
-      ? "editor-save-pill editor-save-pill-dirty"
-      : "editor-save-pill editor-save-pill-clean",
-    buffer.dirty ? "Unsaved changes" : "Saved",
-  );
-  dirtyPill.setAttribute("data-editor-dirty-state", buffer.dirty ? "dirty" : "clean");
-  row.appendChild(dirtyPill);
-
-  const actions = createEl("div", "editor-save-actions");
-
-  const effectiveCallbacks: EditorSaveControlsCallbacks = {
-    ...callbacks,
-    documentLabel: callbacks.documentLabel ?? buffer.original_filename,
-  };
-
-  const saveBtn = createEl("button", "btn btn-primary btn-sm", "Save");
-  saveBtn.type = "button";
-  saveBtn.disabled = disabled;
-  saveBtn.setAttribute("data-editor-action", "save");
-  saveBtn.addEventListener("click", () => {
-    void executeEditorSave(
-      buffer.document_session_id,
-      undefined,
-      false,
-      effectiveCallbacks,
-    );
-  });
-  actions.appendChild(saveBtn);
-
-  const rotateBtn = createEl(
-    "button",
-    "btn btn-secondary btn-sm",
-    "Save & Rotate Key",
-  );
-  rotateBtn.type = "button";
-  rotateBtn.disabled = disabled;
-  rotateBtn.setAttribute("data-editor-action", "save-rotate");
-  rotateBtn.addEventListener("click", () => {
-    void executeEditorSave(
-      buffer.document_session_id,
-      undefined,
-      true,
-      effectiveCallbacks,
-    );
-  });
-  actions.appendChild(rotateBtn);
-
-  const closeBtn = createEl("button", "btn btn-danger btn-sm", "Close");
-  closeBtn.type = "button";
-  closeBtn.disabled = disabled;
-  closeBtn.setAttribute("data-editor-action", "close");
-  closeBtn.addEventListener("click", () => {
-    void executeEditorIoClose(buffer.document_session_id, effectiveCallbacks);
-  });
-  actions.appendChild(closeBtn);
-
-  row.appendChild(actions);
-  wrapper.appendChild(row);
-
-  if (saveState.lastSave) {
-    const ls = saveState.lastSave;
-    const status = createEl("div", "editor-save-status mono");
-    status.setAttribute("data-editor-save-status", "true");
-    status.appendChild(
-      createEl(
-        "span",
-        undefined,
-        `Version ${ls.document_version} · Key v${ls.key_version} · ${ls.ciphertext_bytes} B encrypted`,
-      ),
-    );
-    if (ls.rotated) {
-      status.appendChild(
-        createEl(
-          "span",
-          "editor-save-pill editor-save-pill-rotated",
-          `Key Rotated (v${ls.previous_key_version} → v${ls.key_version})`,
-        ),
-      );
-    }
-    if (ls.nonce_refreshed) {
-      status.appendChild(
-        createEl(
-          "span",
-          "editor-save-pill editor-save-pill-clean",
-          "Encrypted",
-        ),
-      );
-    }
-    wrapper.appendChild(status);
-  }
-
-  if (saveState.notice) {
-    const notice = createEl(
-      "div",
-      "editor-save-banner editor-save-banner-notice",
-      saveState.notice,
-    );
-    notice.setAttribute("data-editor-save-notice", "true");
-    wrapper.appendChild(notice);
-  }
-
-  if (saveState.conflict) {
-    const conflict = createEl(
-      "div",
-      "editor-save-banner editor-save-banner-conflict",
-      saveState.conflict,
-    );
-    conflict.setAttribute("data-editor-save-conflict", "true");
-    wrapper.appendChild(conflict);
-  }
-
-  if (saveState.error) {
-    const errEl = createEl(
-      "div",
-      "editor-save-banner editor-save-banner-error",
-      saveState.error,
-    );
-    errEl.setAttribute("data-editor-save-error", "true");
-    wrapper.appendChild(errEl);
-  }
-
-  return wrapper;
+  return defaultEditorSaveControls.renderBar(buffer, parentDisabled, callbacks);
 }

@@ -3196,15 +3196,27 @@ impl DesktopAppState {
         })
     }
 
-    /// Synchronously purges all open document sessions and active session tokens
-    /// when a desktop window is closed (`WindowEvent::CloseRequested` / `Destroyed`).
+    /// Immediately closes and zeroizes ALL open Rust-side document sessions, triggers
+    /// all registered subsystem purge hooks (LOK workers, embedded editor buffers, I/O
+    /// channels, viewer sessions, watermark cache, sync watchers), and scrubs active
+    /// RAM-only session tokens & unlocked vault keys, transitioning the session to `Locked`.
+    ///
+    /// Preserves canonical lock order (`session` -> `active_documents`) and runs all
+    /// teardown hooks strictly after releasing locks.
     #[must_use]
-    pub fn purge_all_for_window_close(&self) -> PurgeSummary {
+    pub fn purge_all_sessions(&self) -> PurgeSummary {
         let lock_res = self.lock_session();
         PurgeSummary {
             purged_document_sessions: lock_res.purged_document_sessions,
             purged_secret_targets: lock_res.purged_secret_targets,
         }
+    }
+
+    /// Synchronously purges all open document sessions and active session tokens
+    /// when a desktop window is closed (`WindowEvent::CloseRequested` / `Destroyed`).
+    #[must_use]
+    pub fn purge_all_for_window_close(&self) -> PurgeSummary {
+        self.purge_all_sessions()
     }
 
     /// Synchronously purges all open document sessions and triggers
@@ -7645,5 +7657,46 @@ mod tests {
             pending_handle.is_purged(),
             "expired PendingTotp session must purge its token handle on verify_totp"
         );
+    }
+
+    #[test]
+    fn multi_tab_single_doc_close_zeroizes_only_target_and_purge_all_sessions_scrubs_siblings() {
+        let tmp = tempdir().unwrap();
+        let state = test_state(&tmp);
+
+        let closed_hook_ids: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_sink = Arc::clone(&closed_hook_ids);
+        state.register_document_close_hook(move |doc_id| {
+            lock_unpoisoned(&hook_sink).push(doc_id);
+            1
+        });
+
+        let (_doc_a, meta_a, pt_a) = state.insert_test_document_session(b"TAB_A_PLAINTEXT");
+        let (doc_b, meta_b, pt_b) = state.insert_test_document_session(b"TAB_B_PLAINTEXT");
+        let (_doc_c, meta_c, pt_c) = state.insert_test_document_session(b"TAB_C_PLAINTEXT");
+        assert_eq!(state.open_document_session_count(), 3);
+
+        // Close ONLY doc_b: doc_b is zeroized, hook fires ONLY for doc_b, siblings stay intact.
+        let close_b = state.close_document_session(doc_b).unwrap();
+        assert!(close_b.closed);
+        assert_eq!(close_b.remaining_open_sessions, 2);
+        assert!(pt_b.is_purged());
+        assert!(meta_b.is_purged());
+        assert!(!pt_a.is_purged());
+        assert!(!meta_a.is_purged());
+        assert!(!pt_c.is_purged());
+        assert!(!meta_c.is_purged());
+        assert_eq!(*lock_unpoisoned(&closed_hook_ids), vec![doc_b]);
+        assert_eq!(state.open_document_session_count(), 2);
+
+        // Canonical purge_all_sessions() zeroizes remaining doc_a and doc_c.
+        let purge_summary = state.purge_all_sessions();
+        assert_eq!(purge_summary.purged_document_sessions, 2);
+        assert!(purge_summary.purged_secret_targets >= 4);
+        assert_eq!(state.open_document_session_count(), 0);
+        assert!(pt_a.is_purged());
+        assert!(meta_a.is_purged());
+        assert!(pt_c.is_purged());
+        assert!(meta_c.is_purged());
     }
 }

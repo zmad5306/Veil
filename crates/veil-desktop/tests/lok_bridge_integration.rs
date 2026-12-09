@@ -74,8 +74,8 @@ use veil_desktop::{
     LokPostUnoCommandRequest, LokRenderPartPreviewRequest, LokRenderTileRequest,
     LokSetCellFormulaRequest, LokSetClientZoomRequest, LokSetPartRequest, LokWorkerLaunchMode,
     NoopLokEventSink, ReportWatermarkFailClosedRequest, SandboxPostureManager,
-    SandboxSecurityConfig, VerifyTotpRequest, discover_worker_binary, encode_tile_binary_payload,
-    report_watermark_fail_closed_inner,
+    SandboxSecurityConfig, UnlockVaultRequest, VerifyTotpRequest, discover_worker_binary,
+    encode_tile_binary_payload, report_watermark_fail_closed_inner,
 };
 use veil_lok_worker::{
     LokDocumentFormat, LokDocumentType, LokKeyEventType, LokMouseEventType,
@@ -3334,5 +3334,832 @@ async fn lok_open_document_returns_initial_events_for_writer_and_calc() {
         }),
         "Calc initial_events must include initial A1 cell formula/address event, got: {:?}",
         xlsx_open.initial_events
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Wave 3 Multi-Tab Concurrent LOK Sessions, Isolated Close & Global Purge
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn lok_multi_tab_concurrent_sessions_isolated_close_and_global_purge() {
+    let h = LokIntegrationHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice_cfg = h.work_dir.path().join("alice-multitab");
+    fs::create_dir_all(&alice_cfg).unwrap();
+
+    let (alice_id, alice_totp) = h
+        .provision_user(
+            &alice_cfg,
+            "alice-multitab@veil.test",
+            "AliceMultiTab!99",
+            "dev-multitab-1",
+            "multitab-ks-99",
+        )
+        .await;
+    let ws_id = h
+        .create_workspace(&mut admin, &alice_id, &alice_cfg, &alice_totp, "MultiTabWS")
+        .await;
+
+    let (docx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "multitab-ks-99",
+            &alice_totp,
+            "memo.docx",
+            "office/memo.docx",
+            &build_real_docx_fixture("Multi-tab Writer memo"),
+        )
+        .await;
+    let (xlsx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "multitab-ks-99",
+            &alice_totp,
+            "budget.xlsx",
+            "office/budget.xlsx",
+            &build_real_xlsx_fixture("Multi-tab Calc sheet"),
+        )
+        .await;
+    let (pptx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "multitab-ks-99",
+            &alice_totp,
+            "deck.pptx",
+            "office/deck.pptx",
+            &build_real_pptx_fixture("Multi-tab Impress deck"),
+        )
+        .await;
+
+    let state = h.desktop_state(&alice_cfg);
+    let session_id = h
+        .login_desktop(
+            &state,
+            "alice-multitab@veil.test",
+            "AliceMultiTab!99",
+            &alice_totp,
+        )
+        .await;
+    let unlocked = state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new("multitab-ks-99"),
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(unlocked.vault_unlocked);
+
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+    let lok_bridge = Arc::new(LokBridgeManager::with_config(
+        LokBridgeConfig {
+            launch_mode: LokWorkerLaunchMode::InProcessMockPipe,
+            ..LokBridgeConfig::default()
+        },
+        state.sandbox_posture_manager(),
+    ));
+    let _lok_hook = lok_bridge.attach_to_desktop_state(&state, &editor_io);
+    let (sink, mut event_rx) = ChannelLokEventSink::pair();
+
+    // Open Tab A (.docx) using RAM-only unlocked vault (passphrase: None) + close_previous_sessions: false.
+    let open_a = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &sink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(docx_res.clone()),
+                device_id: None,
+                passphrase: None,
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_a = open_a.document.document_session_id;
+    let obs_a = editor_io.channel_purge_observer(doc_a).unwrap();
+
+    // Open Tab B (.xlsx) concurrently with close_previous_sessions: false.
+    let open_b = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &sink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(xlsx_res.clone()),
+                device_id: None,
+                passphrase: Some(SecretText::new("multitab-ks-99")),
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_b = open_b.document.document_session_id;
+    let obs_b = editor_io.channel_purge_observer(doc_b).unwrap();
+
+    assert_eq!(open_b.purged_previous_sessions, 0);
+    assert_eq!(lok_bridge.session_count(), 2);
+    assert!(lok_bridge.is_document_active(doc_a));
+    assert!(lok_bridge.is_document_active(doc_b));
+    assert_eq!(lok_bridge.active_document_session_ids().len(), 2);
+    assert_eq!(editor_io.active_channel_count(), 2);
+    assert_eq!(state.open_document_session_count(), 2);
+    let _ = drain_events(&mut event_rx);
+
+    // Interleave edits & tile renders across BOTH concurrent tabs and verify strict event tagging.
+    lok_bridge
+        .post_key(
+            &state,
+            &sink,
+            LokPostKeyRequest {
+                document_session_id: doc_a,
+                expected_session_id: Some(session_id),
+                event_type: LokKeyEventType::KeyInput,
+                char_code: i32::from(b'A'),
+                key_code: 0,
+            },
+        )
+        .await
+        .unwrap();
+    lok_bridge
+        .post_uno_command(
+            &state,
+            &sink,
+            LokPostUnoCommandRequest {
+                document_session_id: doc_a,
+                expected_session_id: Some(session_id),
+                command: ".uno:Bold".to_owned(),
+                arguments_json: None,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_a_events = drain_events(&mut event_rx);
+    assert_ne!(doc_a_events.len(), 0);
+    for (_, payload) in &doc_a_events {
+        assert_eq!(
+            payload.get("document_session_id").and_then(Value::as_str),
+            Some(doc_a.to_string().as_str())
+        );
+    }
+
+    let tile_a = lok_bridge
+        .render_tile(
+            &state,
+            LokRenderTileRequest {
+                document_session_id: doc_a,
+                expected_session_id: Some(session_id),
+                part: 0,
+                canvas_width_px: 128,
+                canvas_height_px: 128,
+                tile_pos_x_twips: 0,
+                tile_pos_y_twips: 0,
+                tile_width_twips: 1920,
+                tile_height_twips: 1920,
+            },
+        )
+        .await
+        .unwrap();
+    assert_non_uniform_rgba(&tile_a.rgba_bytes, "concurrent tab A tile");
+
+    lok_bridge
+        .set_cell_formula(
+            &state,
+            &sink,
+            LokSetCellFormulaRequest {
+                document_session_id: doc_b,
+                expected_session_id: Some(session_id),
+                cell_address: Some("A3".to_owned()),
+                formula: SecretText::new("=SUM(A1:A2)"),
+            },
+        )
+        .await
+        .unwrap();
+    let doc_b_events = drain_events(&mut event_rx);
+    assert_ne!(doc_b_events.len(), 0);
+    for (_, payload) in &doc_b_events {
+        assert_eq!(
+            payload.get("document_session_id").and_then(Value::as_str),
+            Some(doc_b.to_string().as_str())
+        );
+    }
+    let tile_b = lok_bridge
+        .render_tile(
+            &state,
+            LokRenderTileRequest {
+                document_session_id: doc_b,
+                expected_session_id: Some(session_id),
+                part: 0,
+                canvas_width_px: 128,
+                canvas_height_px: 128,
+                tile_pos_x_twips: 0,
+                tile_pos_y_twips: 0,
+                tile_width_twips: 1920,
+                tile_height_twips: 1920,
+            },
+        )
+        .await
+        .unwrap();
+    assert_non_uniform_rgba(&tile_b.rgba_bytes, "concurrent tab B tile");
+
+    // Single-tab close isolation: close ONLY doc_a; doc_b MUST stay active, renderable, and saveable!
+    let closed_a = lok_bridge
+        .close_document(
+            &state,
+            &editor_io,
+            EditorIoCloseRequest {
+                document_session_id: doc_a,
+                close_document_session: true,
+            },
+        )
+        .unwrap();
+    assert!(closed_a.editor_session_closed);
+    assert!(closed_a.document_session_closed);
+    assert!(obs_a.is_fully_purged());
+    assert!(!obs_b.is_fully_purged());
+    assert!(!lok_bridge.is_document_active(doc_a));
+    assert!(lok_bridge.is_document_active(doc_b));
+    assert_eq!(lok_bridge.session_count(), 1);
+    assert_eq!(editor_io.active_channel_count(), 1);
+    assert_eq!(state.open_document_session_count(), 1);
+    assert_eq!(lok_bridge.active_document_session_id(), Some(doc_b));
+
+    let err_closed_a = lok_bridge
+        .render_tile(
+            &state,
+            LokRenderTileRequest {
+                document_session_id: doc_a,
+                expected_session_id: Some(session_id),
+                part: 0,
+                canvas_width_px: 128,
+                canvas_height_px: 128,
+                tile_pos_x_twips: 0,
+                tile_pos_y_twips: 0,
+                tile_width_twips: 1920,
+                tile_height_twips: 1920,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_closed_a,
+        DesktopError::DocumentSessionNotFound(id) if id == doc_a
+    ));
+
+    // Sibling doc_b still edits, renders, and saves cleanly!
+    lok_bridge
+        .post_key(
+            &state,
+            &sink,
+            LokPostKeyRequest {
+                document_session_id: doc_b,
+                expected_session_id: Some(session_id),
+                event_type: LokKeyEventType::KeyInput,
+                char_code: i32::from(b'B'),
+                key_code: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let tile_b2 = lok_bridge
+        .render_tile(
+            &state,
+            LokRenderTileRequest {
+                document_session_id: doc_b,
+                expected_session_id: Some(session_id),
+                part: 0,
+                canvas_width_px: 128,
+                canvas_height_px: 128,
+                tile_pos_x_twips: 0,
+                tile_pos_y_twips: 0,
+                tile_width_twips: 1920,
+                tile_height_twips: 1920,
+            },
+        )
+        .await
+        .unwrap();
+    assert_non_uniform_rgba(&tile_b2.rgba_bytes, "sibling tab B after closing A");
+    let save_b = lok_bridge
+        .save_document(
+            &state,
+            &editor_io,
+            EditorSaveDocumentRequest {
+                document_session_id: doc_b,
+                device_id: None,
+                passphrase: None,
+                expected_session_id: Some(session_id),
+                rotate_key: false,
+                cipher_suite: None,
+                additional_recipient_users: Vec::new(),
+                close_after_save: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(save_b.nonce_refreshed);
+    assert!(!save_b.closed_after_save);
+
+    // Per-tab watermark tamper isolation: open doc_c (.pptx), trip watermark fail-closed on doc_c ONLY.
+    let open_c = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &sink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(pptx_res.clone()),
+                device_id: None,
+                passphrase: None,
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_c = open_c.document.document_session_id;
+    let obs_c = editor_io.channel_purge_observer(doc_c).unwrap();
+    assert_eq!(lok_bridge.session_count(), 2);
+
+    report_watermark_fail_closed_inner(
+        &state,
+        &state.watermark_state(),
+        &ReportWatermarkFailClosedRequest {
+            document_session_id: doc_c,
+            reason: "mutation_observer_removed_overlay".to_owned(),
+        },
+    )
+    .unwrap();
+    assert!(!lok_bridge.is_document_active(doc_c));
+    assert!(obs_c.is_fully_purged());
+    assert!(
+        lok_bridge.is_document_active(doc_b),
+        "per-tab watermark tamper on doc_c MUST NOT kill healthy sibling doc_b"
+    );
+    assert!(!obs_b.is_fully_purged());
+    let _ = lok_bridge
+        .render_tile(
+            &state,
+            LokRenderTileRequest {
+                document_session_id: doc_b,
+                expected_session_id: Some(session_id),
+                part: 0,
+                canvas_width_px: 128,
+                canvas_height_px: 128,
+                tile_pos_x_twips: 0,
+                tile_pos_y_twips: 0,
+                tile_width_twips: 1920,
+                tile_height_twips: 1920,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Global purge teardown #1: purge_all_sessions() scrubs ALL concurrent tabs & vault!
+    let open_d = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &sink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(docx_res.clone()),
+                device_id: None,
+                passphrase: None,
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .unwrap();
+    let doc_d = open_d.document.document_session_id;
+    let obs_d = editor_io.channel_purge_observer(doc_d).unwrap();
+    assert_eq!(lok_bridge.session_count(), 2);
+    let _ = drain_events(&mut event_rx);
+
+    let purge_summary = state.purge_all_sessions();
+    assert_eq!(
+        purge_summary.purged_document_sessions, 3,
+        "purge_all_sessions must purge doc_b, doc_d, and the tamper-locked doc_c session"
+    );
+    assert_eq!(lok_bridge.session_count(), 0);
+    assert!(lok_bridge.active_document_session_id().is_none());
+    assert_eq!(editor_io.active_channel_count(), 0);
+    assert_eq!(state.open_document_session_count(), 0);
+    assert!(obs_b.is_fully_purged());
+    assert!(obs_d.is_fully_purged());
+    assert!(!state.session_state().vault_unlocked);
+    assert_eq!(drain_events(&mut event_rx).len(), 0);
+
+    // Global purge teardown #2: display_protection_loss & logout across concurrent tabs.
+    let session_id_2 = h
+        .login_desktop(
+            &state,
+            "alice-multitab@veil.test",
+            "AliceMultiTab!99",
+            &alice_totp,
+        )
+        .await;
+    let _ = state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new("multitab-ks-99"),
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    for res_id in [&docx_res, &xlsx_res] {
+        let _ = lok_bridge
+            .open_document(
+                &state,
+                &editor_io,
+                &sink,
+                LokOpenDocumentRequest {
+                    document_session_id: None,
+                    workspace_id: Some(ws_id.clone()),
+                    resource_id: Some(res_id.clone()),
+                    device_id: None,
+                    passphrase: None,
+                    expected_session_id: Some(session_id_2),
+                    close_previous_sessions: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(lok_bridge.session_count(), 2);
+    let dp_purge = state.purge_documents_for_display_protection_loss();
+    assert_eq!(dp_purge.purged_document_sessions, 2);
+    assert_eq!(lok_bridge.session_count(), 0);
+    assert_eq!(editor_io.active_channel_count(), 0);
+
+    // Re-open 2 tabs and verify logout() purges all concurrent workers & sessions.
+    for res_id in [&docx_res, &pptx_res] {
+        let _ = lok_bridge
+            .open_document(
+                &state,
+                &editor_io,
+                &sink,
+                LokOpenDocumentRequest {
+                    document_session_id: None,
+                    workspace_id: Some(ws_id.clone()),
+                    resource_id: Some(res_id.clone()),
+                    device_id: None,
+                    passphrase: None,
+                    expected_session_id: Some(session_id_2),
+                    close_previous_sessions: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(lok_bridge.session_count(), 2);
+    let _ = state.logout().await.unwrap();
+    assert_eq!(lok_bridge.session_count(), 0);
+    assert_eq!(editor_io.active_channel_count(), 0);
+    assert_eq!(state.open_document_session_count(), 0);
+}
+
+#[tokio::test]
+async fn lok_multi_tab_concurrent_in_flight_sibling_close_does_not_abort_active_tab() {
+    let h = LokIntegrationHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice_cfg = h.work_dir.path().join("alice-inflight");
+    fs::create_dir_all(&alice_cfg).unwrap();
+
+    let (alice_id, alice_totp) = h
+        .provision_user(
+            &alice_cfg,
+            "alice-inflight@veil.test",
+            "AliceInFlight!99",
+            "dev-inflight-1",
+            "inflight-ks-99",
+        )
+        .await;
+    let ws_id = h
+        .create_workspace(&mut admin, &alice_id, &alice_cfg, &alice_totp, "InFlightWS")
+        .await;
+    let (docx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "inflight-ks-99",
+            &alice_totp,
+            "a.docx",
+            "office/a.docx",
+            &build_real_docx_fixture("In-flight tab A"),
+        )
+        .await;
+    let (xlsx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "inflight-ks-99",
+            &alice_totp,
+            "b.xlsx",
+            "office/b.xlsx",
+            &build_real_xlsx_fixture("In-flight tab B"),
+        )
+        .await;
+
+    let state = h.desktop_state(&alice_cfg);
+    let session_id = h
+        .login_desktop(
+            &state,
+            "alice-inflight@veil.test",
+            "AliceInFlight!99",
+            &alice_totp,
+        )
+        .await;
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+    let lok_bridge = Arc::new(LokBridgeManager::with_config(
+        LokBridgeConfig {
+            launch_mode: LokWorkerLaunchMode::InProcessMockPipe,
+            ..LokBridgeConfig::default()
+        },
+        state.sandbox_posture_manager(),
+    ));
+    let _lok_hook = lok_bridge.attach_to_desktop_state(&state, &editor_io);
+
+    let doc_a = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &NoopLokEventSink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(docx_res),
+                device_id: None,
+                passphrase: Some(SecretText::new("inflight-ks-99")),
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .unwrap()
+        .document
+        .document_session_id;
+    let doc_b = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &NoopLokEventSink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id),
+                resource_id: Some(xlsx_res),
+                device_id: None,
+                passphrase: Some(SecretText::new("inflight-ks-99")),
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .unwrap()
+        .document
+        .document_session_id;
+
+    // Run tile renders on doc_a concurrently with closing sibling doc_b!
+    let render_fut = async {
+        for _ in 0..4 {
+            let tile = lok_bridge
+                .render_tile(
+                    &state,
+                    LokRenderTileRequest {
+                        document_session_id: doc_a,
+                        expected_session_id: Some(session_id),
+                        part: 0,
+                        canvas_width_px: 128,
+                        canvas_height_px: 128,
+                        tile_pos_x_twips: 0,
+                        tile_pos_y_twips: 0,
+                        tile_width_twips: 1920,
+                        tile_height_twips: 1920,
+                    },
+                )
+                .await?;
+            assert_non_uniform_rgba(
+                &tile.rgba_bytes,
+                "concurrent render_tile during sibling close",
+            );
+        }
+        Ok::<(), DesktopError>(())
+    };
+
+    let close_fut = async {
+        tokio::task::yield_now().await;
+        lok_bridge.close_document(
+            &state,
+            &editor_io,
+            EditorIoCloseRequest {
+                document_session_id: doc_b,
+                close_document_session: true,
+            },
+        )
+    };
+
+    let (render_res, close_res) = tokio::join!(render_fut, close_fut);
+    render_res.expect("closing sibling doc_b MUST NOT abort in-flight render_tile on doc_a");
+    let closed_b = close_res.expect("sibling doc_b close must succeed");
+    assert!(closed_b.editor_session_closed);
+    assert!(!lok_bridge.is_document_active(doc_b));
+    assert!(lok_bridge.is_document_active(doc_a));
+    assert_eq!(lok_bridge.session_count(), 1);
+}
+
+#[tokio::test]
+async fn lok_multi_tab_sandboxed_binary_isolated_pid_reap_and_global_purge() {
+    let Ok(worker_bin) = discover_worker_binary(None, None) else {
+        let require_real = std::env::var(REQUIRE_REAL_ENV)
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        assert!(
+            !require_real,
+            "{REQUIRE_REAL_ENV}=1 is set, but `veil-lok-worker` binary was not built/found"
+        );
+        return;
+    };
+
+    let _scratch_lock = EPHEMERAL_SCRATCH_TEST_LOCK.lock().await;
+    let primary_before = snapshot_ephemeral_lok_entries(primary_ephemeral_scratch_dir());
+    let temp_before = snapshot_ephemeral_lok_entries(&std::env::temp_dir());
+
+    let h = LokIntegrationHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice_cfg = h.work_dir.path().join("alice-dual-pid");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let (alice_id, alice_totp) = h
+        .provision_user(
+            &alice_cfg,
+            "alice-dual-pid@veil.test",
+            "AliceDualPid!99",
+            "dev-dual-pid-1",
+            "dual-pid-ks-99",
+        )
+        .await;
+    let ws_id = h
+        .create_workspace(&mut admin, &alice_id, &alice_cfg, &alice_totp, "DualPidWS")
+        .await;
+    let (docx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "dual-pid-ks-99",
+            &alice_totp,
+            "dual_a.docx",
+            "office/dual_a.docx",
+            &build_real_docx_fixture("Dual PID doc A"),
+        )
+        .await;
+    let (xlsx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "dual-pid-ks-99",
+            &alice_totp,
+            "dual_b.xlsx",
+            "office/dual_b.xlsx",
+            &build_real_xlsx_fixture("Dual PID doc B"),
+        )
+        .await;
+
+    let state = h.desktop_state(&alice_cfg);
+    let session_id = h
+        .login_desktop(
+            &state,
+            "alice-dual-pid@veil.test",
+            "AliceDualPid!99",
+            &alice_totp,
+        )
+        .await;
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+    let lok_bridge = Arc::new(LokBridgeManager::with_config(
+        LokBridgeConfig {
+            worker_bin_override: Some(worker_bin),
+            launch_mode: LokWorkerLaunchMode::MockSandboxedBinary,
+            ..LokBridgeConfig::default()
+        },
+        state.sandbox_posture_manager(),
+    ));
+    let _lok_hook = lok_bridge.attach_to_desktop_state(&state, &editor_io);
+
+    let doc_a = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &NoopLokEventSink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(docx_res),
+                device_id: None,
+                passphrase: Some(SecretText::new("dual-pid-ks-99")),
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .unwrap()
+        .document
+        .document_session_id;
+    let doc_b = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &NoopLokEventSink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id),
+                resource_id: Some(xlsx_res),
+                device_id: None,
+                passphrase: Some(SecretText::new("dual-pid-ks-99")),
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .unwrap()
+        .document
+        .document_session_id;
+
+    let pid_a = lok_bridge
+        .worker_pid_for_document(doc_a)
+        .expect("doc_a worker PID");
+    let pid_b = lok_bridge
+        .worker_pid_for_document(doc_b)
+        .expect("doc_b worker PID");
+    assert_ne!(
+        pid_a, pid_b,
+        "concurrent LOK tabs MUST run in isolated OS worker processes"
+    );
+    assert!(lok_bridge.worker_sandbox_tier_for_document(doc_a).is_some());
+    assert!(lok_bridge.worker_sandbox_tier_for_document(doc_b).is_some());
+
+    // Close ONLY doc_a: pid_a must be reaped while pid_b stays alive and renders tiles!
+    let closed_a = lok_bridge
+        .close_document(
+            &state,
+            &editor_io,
+            EditorIoCloseRequest {
+                document_session_id: doc_a,
+                close_document_session: true,
+            },
+        )
+        .unwrap();
+    assert!(closed_a.editor_session_closed);
+    assert!(lok_bridge.worker_pid_for_document(doc_a).is_none());
+    assert_eq!(lok_bridge.worker_pid_for_document(doc_b), Some(pid_b));
+    #[cfg(target_os = "linux")]
+    assert_linux_pid_reaped(pid_a);
+
+    let tile_b = lok_bridge
+        .render_tile(
+            &state,
+            LokRenderTileRequest {
+                document_session_id: doc_b,
+                expected_session_id: Some(session_id),
+                part: 0,
+                canvas_width_px: 128,
+                canvas_height_px: 128,
+                tile_pos_x_twips: 0,
+                tile_pos_y_twips: 0,
+                tile_width_twips: 1920,
+                tile_height_twips: 1920,
+            },
+        )
+        .await
+        .unwrap();
+    assert_non_uniform_rgba(&tile_b.rgba_bytes, "doc_b worker alive after doc_a reaped");
+
+    // Global purge_all_sessions() reaps doc_b and leaves zero leaked scratch directories!
+    let purge = state.purge_all_sessions();
+    assert_eq!(purge.purged_document_sessions, 1);
+    assert_eq!(lok_bridge.session_count(), 0);
+    assert!(lok_bridge.worker_pid_for_document(doc_b).is_none());
+    #[cfg(target_os = "linux")]
+    assert_linux_pid_reaped(pid_b);
+
+    drop(lok_bridge);
+    let primary_after = snapshot_ephemeral_lok_entries(primary_ephemeral_scratch_dir());
+    let temp_after = snapshot_ephemeral_lok_entries(&std::env::temp_dir());
+    assert_eq!(
+        primary_before, primary_after,
+        "zero ephemeral scratch dirs may leak in primary scratch dir after multi-tab purge"
+    );
+    assert_eq!(
+        temp_before, temp_after,
+        "zero ephemeral scratch dirs may leak in temp_dir after multi-tab purge"
     );
 }
