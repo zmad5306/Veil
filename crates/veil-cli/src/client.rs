@@ -783,6 +783,8 @@ struct ShareResourceEnvelopesPayload<'a> {
 #[derive(Serialize)]
 struct AssignWorkspaceRolePayload<'a> {
     user_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_id: Option<&'a str>,
     role: &'a str,
 }
 
@@ -1069,9 +1071,54 @@ impl VeilApiClient {
         user_id: &UserId,
         role: &str,
     ) -> Result<(), CliError> {
+        self.assign_role_scoped(
+            access_token,
+            step_up_token,
+            workspace_id,
+            None,
+            user_id,
+            role,
+        )
+        .await
+    }
+
+    /// Assigns a resource-scoped RBAC role (`viewer` / `editor`) via
+    /// `POST /v1/policies/{workspace_id}/roles` with `resource_id` set
+    /// (global Admin or Workspace Owner/Admin with fresh TOTP step-up).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assign_resource_role(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        user_id: &UserId,
+        role: &str,
+    ) -> Result<(), CliError> {
+        self.assign_role_scoped(
+            access_token,
+            step_up_token,
+            workspace_id,
+            Some(resource_id),
+            user_id,
+            role,
+        )
+        .await
+    }
+
+    async fn assign_role_scoped(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        user_id: &UserId,
+        role: &str,
+    ) -> Result<(), CliError> {
         let path = format!("/v1/policies/{}/roles", workspace_id.as_str());
         let payload = AssignWorkspaceRolePayload {
             user_id: user_id.as_str(),
+            resource_id: resource_id.map(ResourceId::as_str),
             role,
         };
         let resp = self
@@ -1810,5 +1857,108 @@ mod tests {
         let legacy_pubkey: UserDevicePublicKeyDto =
             serde_json::from_value(legacy_pubkey_json).unwrap();
         assert_eq!(legacy_pubkey.hardware_isolation_posture, "software_only");
+    }
+
+    #[tokio::test]
+    async fn assign_workspace_role_omits_resource_id_and_assign_resource_role_includes_it() {
+        use std::net::Ipv4Addr;
+        use std::sync::{Arc, Mutex};
+
+        use axum::http::{HeaderMap as AxumHeaderMap, StatusCode as AxumStatusCode};
+
+        type CapturedRoleRequest = (String, Option<String>, Option<String>, serde_json::Value);
+
+        let captured: Arc<Mutex<Vec<CapturedRoleRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let app = axum::Router::new().route(
+            "/v1/policies/{workspace_id}/roles",
+            axum::routing::post(
+                move |axum::extract::Path(ws_id): axum::extract::Path<String>,
+                      headers: AxumHeaderMap,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let captured_clone = Arc::clone(&captured_clone);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let step_up = headers
+                            .get(STEP_UP_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        captured_clone
+                            .lock()
+                            .unwrap()
+                            .push((ws_id, auth, step_up, body));
+                        (AxumStatusCode::CREATED, axum::Json(serde_json::json!({})))
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}")).unwrap();
+        let access_token = SecretText::new("access-token-test");
+        let step_up_token = SecretText::new("step-up-token-test");
+        let ws_id = WorkspaceId::new("ws_role_test").unwrap();
+        let res_id = ResourceId::new("res_doc_01").unwrap();
+        let user_id = UserId::new("usr_bob").unwrap();
+
+        client
+            .assign_workspace_role(
+                &access_token,
+                Some(&step_up_token),
+                &ws_id,
+                &user_id,
+                "editor",
+            )
+            .await
+            .unwrap();
+
+        client
+            .assign_resource_role(
+                &access_token,
+                Some(&step_up_token),
+                &ws_id,
+                &res_id,
+                &user_id,
+                "viewer",
+            )
+            .await
+            .unwrap();
+
+        server_handle.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+
+        assert_eq!(requests[0].0, "ws_role_test");
+        assert_eq!(requests[0].1.as_deref(), Some("Bearer access-token-test"));
+        assert_eq!(requests[0].2.as_deref(), Some("step-up-token-test"));
+        assert_eq!(
+            requests[0].3,
+            serde_json::json!({ "user_id": "usr_bob", "role": "editor" })
+        );
+        assert!(requests[0].3.get("resource_id").is_none());
+
+        assert_eq!(requests[1].0, "ws_role_test");
+        assert_eq!(requests[1].1.as_deref(), Some("Bearer access-token-test"));
+        assert_eq!(requests[1].2.as_deref(), Some("step-up-token-test"));
+        assert_eq!(
+            requests[1].3,
+            serde_json::json!({
+                "user_id": "usr_bob",
+                "resource_id": "res_doc_01",
+                "role": "viewer"
+            })
+        );
     }
 }

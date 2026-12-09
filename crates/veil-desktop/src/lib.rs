@@ -68,10 +68,12 @@ pub use crate::editor_runtime::{
 pub use crate::error::{DesktopError, IpcErrorDto};
 pub use crate::ipc::{
     AppStatusDto, CloseDocumentSessionRequest, CloseDocumentSessionResponseDto,
-    EVENT_SESSION_LOCKED, EVENT_SESSION_PURGED, EVENT_WINDOW_CLOSE_REQUESTED,
-    ListWorkspaceEntriesRequest, LockSessionResponseDto, LoginRequest, LogoutResponseDto,
-    OpenDocumentSessionDto, OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto,
-    SetWindowFullscreenRequest, UnlockVaultRequest, VerifyTotpRequest, WorkspaceEntriesDto,
+    DocumentAccessGrantDto, DocumentAccessListDto, EVENT_SESSION_LOCKED, EVENT_SESSION_PURGED,
+    EVENT_WINDOW_CLOSE_REQUESTED, ListDocumentAccessRequest, ListWorkspaceEntriesRequest,
+    LockSessionResponseDto, LoginRequest, LogoutResponseDto, OpenDocumentSessionDto,
+    OpenDocumentSessionRequest, RevokeDocumentAccessRequest, RevokeDocumentAccessResponseDto,
+    SessionPurgeEventDto, SessionStateDto, SetWindowFullscreenRequest, ShareDocumentResponseDto,
+    ShareDocumentWithUserRequest, UnlockVaultRequest, VerifyTotpRequest, WorkspaceEntriesDto,
     WorkspaceEntryDto,
 };
 pub use crate::lok_bridge::{
@@ -253,6 +255,10 @@ pub fn build_app_with_display_protection(
             ipc::close_document_session,
             ipc::set_window_fullscreen,
             ipc::approve_window_close,
+            // Document sharing (#174)
+            ipc::list_document_access,
+            ipc::share_document_with_user,
+            ipc::revoke_document_access,
             // Workspace browser (#34)
             workspace_browser::discover_workspaces,
             workspace_browser::browse_workspace_tree,

@@ -842,7 +842,26 @@ test("Static CSP, semantic CSS token, main.ts multi-tab wiring, and frozen secur
   assert.ok(mainTs.includes("close_previous_sessions: false"));
   assert.ok(mainTs.includes("close_previous_editor_sessions: false"));
   assert.ok(mainTs.includes("getSharedPrintAndDlpCoordinator"));
-  assert.ok(mainTs.includes("requiresStepUp: true"));
+  const shareModalTs = fs.readFileSync(
+    path.join(UI_ROOT, "src", "shareModal.ts"),
+    "utf8",
+  );
+  assert.ok(
+    shareModalTs.includes("requiresStepUp: true"),
+    "shareModal.ts must enforce fresh TOTP step-up via requiresStepUp: true",
+  );
+  assert.ok(
+    mainTs.includes("new ShareModalController("),
+    "main.ts must wire ShareModalController for document sharing",
+  );
+  const legacyShareStubRe = new RegExp(
+    `Verified \\u2014 sharing${" "}controls|sharing${" "}controls${" "}for`,
+  );
+  assert.equal(
+    legacyShareStubRe.test(mainTs),
+    false,
+    "main.ts must not retain the placeholder sharing toast",
+  );
   assert.ok(
     mainTs.includes("persistentWorkspaceShell"),
     "main.ts must mount a persistent authenticated shell without detaching #veil-doc-workspace-pane on routine renders",

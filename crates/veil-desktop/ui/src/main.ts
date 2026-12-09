@@ -7,6 +7,7 @@ import {
   getDisplayProtectionStatus,
   getSecurityPosture,
   isSessionRefreshAuthError,
+  listDocumentAccess,
   lockSession,
   login,
   logout,
@@ -16,8 +17,10 @@ import {
   onWindowCloseRequested,
   openDocumentSession,
   refreshSession,
+  revokeDocumentAccess,
   sessionState,
   setWindowFullscreen,
+  shareDocumentWithUser,
   unlockVault,
   verifyDisplayProtection,
   verifyTotp,
@@ -31,10 +34,15 @@ import "./editorSaveControls.css";
 import "./editorViewport.css";
 import "./lokEditor.css";
 import "./markdownWiki.css";
+import "./shareModal.css";
 import "./tabWorkspace.css";
 import "./viewerPanel.css";
 import "./watermarkOverlay.css";
 import "./workspaceBrowser.css";
+import {
+  ShareModalController,
+  type ShareDocumentTarget,
+} from "./shareModal";
 import {
   applyDisplayProtectionPolicySnapshot,
   describeCryptoPosture,
@@ -241,6 +249,18 @@ function runWithJitAuth<T>(
   return jitAuth.runWithJitAuth(options, actionFn);
 }
 
+const shareModal = new ShareModalController({
+  listDocumentAccess,
+  shareDocumentWithUser,
+  revokeDocumentAccess,
+  runWithJitAuth,
+  getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  onStateChanged: () => {
+    render();
+  },
+  onToast: showToast,
+});
+
 const printDlpCoordinator = getSharedPrintAndDlpCoordinator();
 
 type OpenDocumentTabEntry =
@@ -360,6 +380,7 @@ async function finalizeApprovedWindowClose(): Promise<void> {
   clearAuthSecretInputs();
   jitAuth.cancelActivePrompt("window_close");
   contextualModal.close();
+  shareModal.close();
   await purgeAllTabsAndExitFocusMode("window_close");
   try {
     await approveWindowClose();
@@ -495,27 +516,27 @@ async function saveTabById(tabId: string): Promise<boolean> {
   return true;
 }
 
-async function handleShareDocumentTab(tab: DocumentTabDescriptor): Promise<void> {
-  try {
-    await runWithJitAuth(
-      {
-        actionContext: `share ‘${tab.filename}’`,
-        requiresStepUp: true,
-        requiresVault: false,
-      },
-      async () => {
-        showToast(
-          `Verified — sharing controls for ‘${tab.filename}’ are ready.`,
-          "success",
-        );
-      },
-    );
-  } catch (err) {
-    if (!isJitAuthCancelledError(err)) {
-      setBanner(null, formatIpcError(err));
-      render();
-    }
+function openShareDocumentModal(target: ShareDocumentTarget): void {
+  if (!isWorkspaceUnlocked() || isDisplayProtectionBlocked()) {
+    return;
   }
+  state.settingsModalOpen = false;
+  contextualModal.close();
+  void shareModal.open({
+    workspaceId: target.workspaceId,
+    resourceId: target.resourceId,
+    filename: target.filename,
+    deviceId: target.deviceId ?? workspaceBrowser.getActiveDeviceId(),
+  });
+}
+
+function handleShareDocumentTab(tab: DocumentTabDescriptor): void {
+  openShareDocumentModal({
+    workspaceId: tab.workspaceId,
+    resourceId: tab.resourceId,
+    filename: tab.filename,
+    deviceId: workspaceBrowser.getActiveDeviceId(),
+  });
 }
 
 function handleInDocSearch(
@@ -1126,6 +1147,9 @@ const workspaceBrowser = new WorkspaceBrowserController({
     }
     await handleCloseDocument(documentSessionId);
   },
+  onShareDocument: (target) => {
+    openShareDocumentModal(target);
+  },
   onTreeUpdated: (tree) => {
     wikiController.setWorkspaceTree(tree);
   },
@@ -1306,6 +1330,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
     if (!snapshot.sensitive_documents_allowed) {
       jitAuth.cancelActivePrompt("display_protection_blocked");
       contextualModal.close();
+      shareModal.close();
       clearAuthSecretInputs();
       void purgeAllTabsAndExitFocusMode("display_protection_blocked");
     }
@@ -1324,6 +1349,7 @@ const displayProtectionUiDeps: DisplayProtectionUiDeps = {
   purgeLokLocalOnly: (reason) => lokController.purgeLocalOnly(reason),
   clearOpenDocumentSessions: () => {
     jitAuth.cancelActivePrompt("display_protection_failed");
+    shareModal.close();
     if (state.session) {
       state.session = {
         ...state.session,
@@ -1789,6 +1815,7 @@ async function handleWorkspacePurge(
   preserveWorkspaceId?: string,
 ): Promise<void> {
   if (preserveWorkspaceId === undefined) {
+    shareModal.close();
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode(reason);
     if (state.session) {
@@ -1799,6 +1826,11 @@ async function handleWorkspacePurge(
     }
     render();
     return;
+  }
+
+  const activeShareWs = shareModal.getActiveWorkspaceId();
+  if (activeShareWs !== null && activeShareWs !== preserveWorkspaceId) {
+    shareModal.close();
   }
 
   const currentDocs = state.session?.open_document_sessions ?? [];
@@ -1862,6 +1894,7 @@ async function refreshSnapshot(
     state.sessionRefreshFailed = false;
   }
   if (session.status !== "authenticated") {
+    shareModal.close();
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode("session_inactive");
@@ -1925,6 +1958,7 @@ function setThemeMode(theme: HubThemeMode): void {
 }
 
 function openSettingsModal(tab: SettingsTabId = "security"): void {
+  shareModal.close();
   state.activeSettingsTab = tab;
   state.settingsModalOpen = true;
   render();
@@ -2882,6 +2916,11 @@ function populateModalHost(modalHost: HTMLElement): void {
     modalHost.appendChild(crudModal);
     return;
   }
+  const activeShareModal = workspaceUnlocked ? shareModal.renderModal() : null;
+  if (activeShareModal) {
+    modalHost.appendChild(activeShareModal);
+    return;
+  }
   if (state.settingsModalOpen) {
     modalHost.appendChild(renderSettingsModal());
   }
@@ -3079,6 +3118,7 @@ async function handleLogin(email: string, password: string): Promise<void> {
     clearAuthSecretInputs();
     jitAuth.cancelActivePrompt("login");
     contextualModal.close();
+    shareModal.close();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState(priorStatus);
     const tabPurgePromise = purgeAllTabsAndExitFocusMode("login");
@@ -3197,6 +3237,7 @@ async function handleLock(): Promise<void> {
     clearAuthSecretInputs();
     jitAuth.cancelActivePrompt("lock_session");
     contextualModal.close();
+    shareModal.close();
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("locked");
@@ -3216,6 +3257,7 @@ async function handleLogout(): Promise<void> {
     clearAuthSecretInputs();
     jitAuth.cancelActivePrompt("logout");
     contextualModal.close();
+    shareModal.close();
     toastManager.clearAll();
     workspaceBrowser.purgeUiState(true);
     clearLocalActiveSessionState("unauthenticated");
@@ -4256,6 +4298,12 @@ function handleGlobalEscapeKey(): boolean {
     contextualModal.close();
     return true;
   }
+  if (shareModal.isOpen()) {
+    if (!shareModal.isBusy()) {
+      shareModal.close();
+    }
+    return true;
+  }
   if (state.settingsModalOpen) {
     closeSettingsModal();
     return true;
@@ -4301,6 +4349,7 @@ function attachGlobalHubListeners(): void {
         state.settingsModalOpen ||
         jitAuth.isPromptOpen() ||
         contextualModal.isOpen() ||
+        shareModal.isOpen() ||
         tabWorkspace.hasPendingDirtyClosePrompt();
 
       const target = event.target as HTMLElement | null;
@@ -4371,7 +4420,9 @@ function attachGlobalHubListeners(): void {
             shiftKey: event.shiftKey,
             settingsModalOpen: state.settingsModalOpen,
             jitOrContextualModalOpen:
-              jitAuth.isPromptOpen() || contextualModal.isOpen(),
+              jitAuth.isPromptOpen() ||
+              contextualModal.isOpen() ||
+              shareModal.isOpen(),
             lokCanvasHasFocus: lokCanvasFocused,
             targetTagName: target?.tagName,
             targetIsContentEditable: Boolean(
@@ -4505,6 +4556,7 @@ async function bootstrap(): Promise<void> {
       clearAuthSecretInputs();
       jitAuth.cancelActivePrompt(`session_locked:${evt.reason}`);
       contextualModal.close();
+      shareModal.close();
       toastManager.clearAll();
       state.settingsModalOpen = false;
       state.authInlineError = null;
@@ -4521,6 +4573,7 @@ async function bootstrap(): Promise<void> {
       clearAuthSecretInputs();
       jitAuth.cancelActivePrompt(`session_purged:${evt.reason}`);
       contextualModal.close();
+      shareModal.close();
       toastManager.clearAll();
       state.settingsModalOpen = false;
       state.sessionRefreshFailed = false;

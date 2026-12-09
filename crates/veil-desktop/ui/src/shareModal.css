@@ -1,0 +1,229 @@
+/* Document Share Modal — semantic design tokens only (zero bare hex/rgb literals) */
+
+.share-modal {
+  width: 100%;
+  max-width: 540px;
+}
+
+.share-modal-title {
+  overflow-wrap: anywhere;
+}
+
+.share-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.share-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.share-section-title {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.share-add-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.share-recipient-input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.share-role-select {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 112px;
+}
+
+.share-submit-btn {
+  flex: 0 0 auto;
+}
+
+.share-access-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.share-access-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-alt);
+}
+
+.share-access-row-readonly {
+  background: var(--surface);
+}
+
+.share-access-identity {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.share-user-id {
+  display: block;
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.share-access-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.share-role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.74rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+}
+
+.share-role-badge-editor {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.share-role-badge-viewer {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
+.share-role-badge-inherited {
+  background: var(--surface-alt);
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.share-empty-state {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border);
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.share-permission-denied {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.share-permission-denied-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.share-permission-denied-text {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+.share-loading-state {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.share-retry-row {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.share-refresh-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.share-refresh-error-text {
+  flex: 1 1 200px;
+}
+
+.share-inherited-disclosure {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  background: var(--surface-alt);
+}
+
+.share-inherited-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.share-inherited-summary::-webkit-details-marker {
+  display: none;
+}
+
+.share-inherited-disclosure[open] .share-inherited-summary {
+  margin-bottom: 8px;
+}
+
+.share-inherited-chevron {
+  transition: transform 140ms ease;
+}
+
+.share-inherited-disclosure[open] .share-inherited-chevron {
+  transform: rotate(180deg);
+}
+
+.share-modal-footer {
+  margin-top: 4px;
+}
+
+@media print {
+  .share-modal-backdrop,
+  .share-modal {
+    display: none !important;
+  }
+}
