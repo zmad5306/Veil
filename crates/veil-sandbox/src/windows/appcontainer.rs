@@ -665,6 +665,37 @@ pub fn query_current_process_appcontainer_status() -> Result<AppContainerTokenIn
     ))
 }
 
+/// Replaces the DACL on `path` (file or directory) with a minimal, inheritance-protected
+/// owner-only DACL (`PROTECTED_DACL_SECURITY_INFORMATION`) granting `FILE_ALL_ACCESS`
+/// solely to the current user SID, `NT AUTHORITY\SYSTEM`, and `BUILTIN\Administrators`.
+///
+/// Opens `path` without following symlinks or NTFS reparse points (`FILE_FLAG_OPEN_REPARSE_POINT`),
+/// rejecting symlinks/junctions fail-closed. Returns [`SandboxError::UnsupportedPlatform`] on
+/// non-Windows targets.
+#[cfg(target_os = "windows")]
+pub fn apply_owner_only_protected_dacl(path: &Path) -> Result<(), SandboxError> {
+    win32_appcontainer::apply_owner_only_protected_dacl_impl(path)
+}
+
+/// Non-Windows fallback returning [`SandboxError::UnsupportedPlatform`].
+#[cfg(not(target_os = "windows"))]
+pub fn apply_owner_only_protected_dacl(_path: &Path) -> Result<(), SandboxError> {
+    Err(SandboxError::UnsupportedPlatform(
+        "apply_owner_only_protected_dacl requires target_os = \"windows\"".to_owned(),
+    ))
+}
+
+/// Applies the same minimal inheritance-protected owner-only DACL directly to an already-open
+/// Windows [`std::fs::File`] handle (opened with `WRITE_DAC` permission), eliminating any
+/// TOCTOU window between file creation and secret writes.
+#[cfg(target_os = "windows")]
+pub fn apply_owner_only_protected_dacl_handle(
+    file: &std::fs::File,
+    is_dir: bool,
+) -> Result<(), SandboxError> {
+    win32_appcontainer::apply_owner_only_protected_dacl_handle_impl(file, is_dir)
+}
+
 /// Active Windows `AppContainer` child process handle (re-exported on Windows targets).
 #[cfg(target_os = "windows")]
 pub use win32_appcontainer::AppContainerProcess;
@@ -2595,6 +2626,251 @@ mod win32_appcontainer {
         }
         Ok(String::from_utf16_lossy(&units))
     }
+
+    // -------------------------------------------------------------------------
+    // Owner-only inheritance-protected DACL helpers (Item 162.1b — CLI session
+    // & plaintext export hardening on Windows without adding new unsafe files).
+    // -------------------------------------------------------------------------
+
+    const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    pub(super) fn apply_owner_only_protected_dacl_impl(path: &Path) -> Result<(), SandboxError> {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, WRITE_DAC};
+
+        let file = fs::OpenOptions::new()
+            .access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .map_err(|err| {
+                SandboxError::SpawnFailed(format!(
+                    "failed opening path for protected owner-only DACL update: {err}"
+                ))
+            })?;
+        let meta = file.metadata().map_err(|err| {
+            SandboxError::SpawnFailed(format!(
+                "failed inspecting handle metadata for protected owner-only DACL update: {err}"
+            ))
+        })?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(SandboxError::InvalidConfig(
+                "refusing to apply protected owner-only DACL to symbolic link or reparse point"
+                    .to_owned(),
+            ));
+        }
+        apply_owner_only_protected_dacl_handle_impl(&file, meta.is_dir())
+    }
+
+    pub(super) fn apply_owner_only_protected_dacl_handle_impl(
+        file: &fs::File,
+        is_dir: bool,
+    ) -> Result<(), SandboxError> {
+        use windows_sys::Win32::Security::{
+            TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        let token = os_open_current_process_token()?;
+        let token_raw: HANDLE = token.as_raw_handle().cast();
+        // Keep `user_buf` alive across `SetEntriesInAclW` because `token_user.User.Sid` points into it.
+        let user_buf = os_query_token_variable(token_raw, TokenUser)?;
+        let token_user = read_token_user(&user_buf)?;
+
+        let mut system_sid_buf = [0u32; 17];
+        os_create_well_known_sid(WinLocalSystemSid, &mut system_sid_buf)?;
+
+        let mut admins_sid_buf = [0u32; 17];
+        os_create_well_known_sid(WinBuiltinAdministratorsSid, &mut admins_sid_buf)?;
+
+        let inheritance = if is_dir {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        };
+
+        let entries = [
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_ALL_ACCESS,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: token_user.User.Sid.cast::<u16>(),
+                },
+            },
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_ALL_ACCESS,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: system_sid_buf.as_mut_ptr().cast::<u16>(),
+                },
+            },
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_ALL_ACCESS,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: admins_sid_buf.as_mut_ptr().cast::<u16>(),
+                },
+            },
+        ];
+
+        let (new_dacl, _new_dacl_guard) = os_set_entries_in_acl_slice(&entries, ptr::null())?;
+        let handle: HANDLE = file.as_raw_handle().cast();
+        os_set_file_handle_protected_dacl(handle, new_dacl)
+    }
+
+    #[allow(unsafe_code)]
+    fn read_token_user(
+        buf: &[usize],
+    ) -> Result<windows_sys::Win32::Security::TOKEN_USER, SandboxError> {
+        use windows_sys::Win32::Security::TOKEN_USER;
+
+        let byte_len = buf.len().saturating_mul(size_of::<usize>());
+        if byte_len < size_of::<TOKEN_USER>() {
+            return Err(SandboxError::SpawnFailed(
+                "TokenUser buffer smaller than TOKEN_USER".to_owned(),
+            ));
+        }
+        let ptr_user: *const TOKEN_USER = buf.as_ptr().cast();
+        // SAFETY: `buf` is pointer-aligned and contains at least `size_of::<TOKEN_USER>()` bytes
+        // initialized by `GetTokenInformation(TokenUser)`.
+        let token_user = unsafe { ptr::read(ptr_user) };
+        if token_user.User.Sid.is_null() {
+            return Err(SandboxError::SpawnFailed(
+                "GetTokenInformation(TokenUser) returned null user SID".to_owned(),
+            ));
+        }
+        Ok(token_user)
+    }
+
+    #[allow(unsafe_code)]
+    fn os_create_well_known_sid(sid_type: i32, buf: &mut [u32; 17]) -> Result<(), SandboxError> {
+        let mut sid_size = u32::try_from(size_of::<[u32; 17]>()).unwrap_or(68);
+        // SAFETY: `buf` is a 68-byte (`SECURITY_MAX_SID_SIZE`) 4-byte-aligned writable buffer.
+        let ok = unsafe {
+            CreateWellKnownSid(
+                sid_type,
+                ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &raw mut sid_size,
+            )
+        };
+        if ok == 0 {
+            return Err(SandboxError::SpawnFailed(format!(
+                "CreateWellKnownSid({sid_type}) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_set_entries_in_acl_slice(
+        entries: &[EXPLICIT_ACCESS_W],
+        old_dacl: *const ACL,
+    ) -> Result<(*mut ACL, LocalFreeGuard), SandboxError> {
+        let count = u32::try_from(entries.len()).map_err(|_| {
+            SandboxError::InvalidConfig("EXPLICIT_ACCESS_W slice length overflow".to_owned())
+        })?;
+        let mut new_dacl: *mut ACL = ptr::null_mut();
+        // SAFETY: `entries` points to `count` initialized `EXPLICIT_ACCESS_W` structs and
+        // `old_dacl` is valid or null; `new_dacl` is freed by the returned `LocalFreeGuard`.
+        let rc = unsafe { SetEntriesInAclW(count, entries.as_ptr(), old_dacl, &raw mut new_dacl) };
+        let guard = LocalFreeGuard {
+            ptr: new_dacl.cast(),
+        };
+        if rc != ERROR_SUCCESS || new_dacl.is_null() {
+            return Err(SandboxError::SpawnFailed(format!(
+                "SetEntriesInAclW failed with Win32 error {rc}"
+            )));
+        }
+        Ok((new_dacl, guard))
+    }
+
+    #[allow(unsafe_code)]
+    fn os_set_file_handle_protected_dacl(
+        handle: HANDLE,
+        new_dacl: *const ACL,
+    ) -> Result<(), SandboxError> {
+        use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
+
+        // SAFETY: `handle` is an open Win32 file/directory handle with `WRITE_DAC` and `new_dacl`
+        // is a valid ACL returned by `SetEntriesInAclW`.
+        let rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                new_dacl,
+                ptr::null(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(SandboxError::SpawnFailed(format!(
+                "SetSecurityInfo(SE_FILE_OBJECT, PROTECTED_DACL) failed with Win32 error {rc}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(unsafe_code)]
+    pub(super) fn query_path_dacl_is_protected(path: &Path) -> Result<bool, SandboxError> {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorControl, SE_DACL_PROTECTED};
+
+        let path_wide = encode_os_str_wide_nul(path.as_os_str());
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `path_wide` is NUL-terminated; `sd` is freed by `LocalFreeGuard`.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut dacl,
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        let _guard = LocalFreeGuard { ptr: sd };
+        if rc != ERROR_SUCCESS || sd.is_null() {
+            return Err(SandboxError::SpawnFailed(format!(
+                "GetNamedSecurityInfoW failed with Win32 error {rc}"
+            )));
+        }
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        // SAFETY: `sd` is a valid security descriptor owned by `_guard`.
+        let ok = unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) };
+        if ok == 0 {
+            return Err(SandboxError::SpawnFailed(format!(
+                "GetSecurityDescriptorControl failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok((control & SE_DACL_PROTECTED) != 0)
+    }
 }
 
 #[cfg(test)]
@@ -2698,5 +2974,46 @@ mod tests {
         assert_eq!(a.len(), "veil_ac_".len() + 16);
         assert!(a["veil_ac_".len()..].chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn apply_owner_only_protected_dacl_returns_unsupported_on_non_windows() {
+        let err = apply_owner_only_protected_dacl(Path::new("/tmp/veil-test")).unwrap_err();
+        assert!(matches!(err, SandboxError::UnsupportedPlatform(_)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn apply_owner_only_protected_dacl_sets_protected_flag_on_dir_and_file() {
+        let unique = format!(
+            "veil-owner-dacl-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let file_path = dir.join("session.json");
+        std::fs::write(&file_path, b"{}").expect("create temp test file");
+
+        apply_owner_only_protected_dacl(&dir).expect("apply protected DACL on dir");
+        apply_owner_only_protected_dacl(&file_path).expect("apply protected DACL on file");
+
+        assert!(
+            win32_appcontainer::query_path_dacl_is_protected(&dir).expect("query dir DACL control")
+        );
+        assert!(
+            win32_appcontainer::query_path_dacl_is_protected(&file_path)
+                .expect("query file DACL control")
+        );
+        // Owner can still read and remove the hardened file and directory.
+        assert_eq!(
+            std::fs::read(&file_path).expect("read hardened file"),
+            b"{}"
+        );
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

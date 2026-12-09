@@ -38,7 +38,11 @@ import {
 } from "./editorSaveControls.ts";
 import { isJitAuthCancelledError, type JitAuthActionOptions } from "./jitAuth.ts";
 import {
+  createBudgetExceededMarkdownDocument,
+  exceedsByteLineLimit,
   extractMarkdownToc,
+  MAX_MARKDOWN_INPUT_CHARS,
+  MAX_MARKDOWN_LINES,
   parseMarkdownDocument,
   renderMarkdownAstToDom,
   toggleTaskCheckboxAtLine,
@@ -626,9 +630,12 @@ export class MarkdownWikiController {
         return null;
       }
 
-      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
-        rawBytes,
-      );
+      const exceedsBudget =
+        rawBytes.byteLength > MAX_MARKDOWN_INPUT_CHARS ||
+        exceedsByteLineLimit(rawBytes, MAX_MARKDOWN_LINES);
+      const decoded = exceedsBudget
+        ? ""
+        : new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
       zeroizeBuffer(rawBytes);
       rawBytes = null;
 
@@ -655,7 +662,11 @@ export class MarkdownWikiController {
       if (workspaceTree) {
         this.rawWorkspaceTree = workspaceTree;
       }
-      this.parseAndCacheCurrentPage();
+      if (exceedsBudget) {
+        this.parsedDoc = createBudgetExceededMarkdownDocument();
+      } else {
+        this.parseAndCacheCurrentPage();
+      }
       this.rebuildWikiTreeIndex();
       this.expandAncestorsForPath(this.activeVirtualPath);
 

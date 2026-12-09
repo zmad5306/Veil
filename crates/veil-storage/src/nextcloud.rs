@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -75,6 +76,14 @@ pub const DEFAULT_READ_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Default metadata-only continuous filesystem observation interval (100 ms).
 pub const DEFAULT_WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Default maximum directory entries inspected in a single workspace scan or reconciliation pass.
+pub const DEFAULT_MAX_DIR_ENTRIES: usize = 50_000;
+
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Configuration for optional direct Nextcloud `WebDAV` remote fetch integration hooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +160,8 @@ pub struct NextcloudSyncConfig {
     pub watch_interval: Duration,
     /// Optional Nextcloud `WebDAV` endpoint configuration for remote fetch hooks.
     pub webdav: Option<NextcloudWebDavHookConfig>,
+    /// Maximum directory entries inspected during a single scan/reconciliation pass.
+    pub max_dir_entries: usize,
 }
 
 impl NextcloudSyncConfig {
@@ -166,6 +177,7 @@ impl NextcloudSyncConfig {
             event_capacity: DEFAULT_EVENT_CAPACITY,
             watch_interval: DEFAULT_WATCH_INTERVAL,
             webdav: None,
+            max_dir_entries: DEFAULT_MAX_DIR_ENTRIES,
         }
     }
 
@@ -219,6 +231,13 @@ impl NextcloudSyncConfig {
     #[must_use]
     pub fn with_webdav_config(mut self, config: NextcloudWebDavHookConfig) -> Self {
         self.webdav = Some(config);
+        self
+    }
+
+    /// Configures the maximum directory entries inspected in a single scan/reconciliation pass.
+    #[must_use]
+    pub fn with_max_dir_entries(mut self, max_entries: usize) -> Self {
+        self.max_dir_entries = max_entries.max(1);
         self
     }
 
@@ -301,6 +320,9 @@ impl WorkspaceSnapshot {
 struct MountedWorkspace {
     workspace_id: WorkspaceId,
     dir: PathBuf,
+    canonical_dir: PathBuf,
+    max_dir_entries: usize,
+    write_generation: AtomicU64,
     write_lock: Mutex<()>,
     snapshot: Mutex<WorkspaceSnapshot>,
     broker: WorkspaceEventBroker,
@@ -311,9 +333,28 @@ impl MountedWorkspace {
         self.dir.join(blob_id.as_str())
     }
 
-    fn vfs_placeholder_path(&self, blob_id: &BlobId) -> PathBuf {
-        self.dir
-            .join(format!("{}{}", blob_id.as_str(), NEXTCLOUD_VFS_SUFFIX))
+    fn anchored_child_path(&self, name: &str) -> Result<PathBuf, StorageError> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(StorageError::Io(format!(
+                "refusing invalid workspace child filename `{name}`"
+            )));
+        }
+        Ok(self.canonical_dir.join(name))
+    }
+
+    fn anchored_blob_path(&self, blob_id: &BlobId) -> Result<PathBuf, StorageError> {
+        self.anchored_child_path(blob_id.as_str())
+    }
+
+    fn anchored_vfs_placeholder_path(&self, blob_id: &BlobId) -> Result<PathBuf, StorageError> {
+        let name = format!("{}{}", blob_id.as_str(), NEXTCLOUD_VFS_SUFFIX);
+        self.anchored_child_path(&name)
     }
 }
 
@@ -512,7 +553,12 @@ impl NextcloudSyncBackend {
         workspace_id: &WorkspaceId,
     ) -> Result<Vec<(BlobId, BlobMetadata)>, StorageError> {
         let mounted = self.get_mounted(workspace_id)?;
-        let scanned = scan_workspace_dir_metadata(&mounted.workspace_id, &mounted.dir)?;
+        verify_mounted_dir_anchor(&mounted)?;
+        let scanned = scan_workspace_dir_metadata(
+            &mounted.workspace_id,
+            &mounted.canonical_dir,
+            mounted.max_dir_entries,
+        )?;
         let mut conflicts = Vec::new();
         for entry in scanned.blobs.into_values() {
             if let Some(orig_id) = entry.is_conflict_copy {
@@ -533,6 +579,7 @@ impl NextcloudSyncBackend {
         Ok(reconcile_mounted_workspace(&mounted))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn mount_workspace_dir(
         &self,
         workspace_id: WorkspaceId,
@@ -552,29 +599,99 @@ impl NextcloudSyncBackend {
             }
         }
 
-        if self.inner.config.create_missing_dirs {
-            fs::create_dir_all(&dir).map_err(|err| {
-                StorageError::Io(format!(
-                    "failed to create workspace directory `{}`: {err}",
-                    dir.display()
-                ))
-            })?;
-        } else {
-            let meta = fs::symlink_metadata(&dir).map_err(|err| {
-                StorageError::Offline(format!(
+        // Reject symlinked/reparse sync_root when mounting under the configured sync root.
+        if dir.starts_with(&self.inner.config.sync_root)
+            && let Ok(root_meta) = fs::symlink_metadata(&self.inner.config.sync_root)
+            && (is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir())
+        {
+            return Err(StorageError::Io(format!(
+                "refusing to mount workspace under symlinked or non-directory sync root `{}`",
+                self.inner.config.sync_root.display()
+            )));
+        }
+
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(StorageError::Io(format!(
+                        "refusing to mount symlinked workspace directory `{}`",
+                        dir.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(StorageError::Io(format!(
+                        "workspace mount path `{}` is not a directory",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !self.inner.config.create_missing_dirs {
+                    return Err(StorageError::Offline(format!(
+                        "workspace directory `{}` is not accessible: {err}",
+                        dir.display()
+                    )));
+                }
+                if dir.starts_with(&self.inner.config.sync_root) {
+                    if let Err(root_err) = fs::create_dir_all(&self.inner.config.sync_root) {
+                        return Err(StorageError::Io(format!(
+                            "failed to create Nextcloud sync root `{}`: {root_err}",
+                            self.inner.config.sync_root.display()
+                        )));
+                    }
+                    let root_meta =
+                        fs::symlink_metadata(&self.inner.config.sync_root).map_err(|e| {
+                            StorageError::Io(format!(
+                                "failed to stat Nextcloud sync root `{}`: {e}",
+                                self.inner.config.sync_root.display()
+                            ))
+                        })?;
+                    if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+                        return Err(StorageError::Io(format!(
+                            "refusing to mount workspace under symlinked sync root `{}`",
+                            self.inner.config.sync_root.display()
+                        )));
+                    }
+                }
+                fs::create_dir_all(&dir).map_err(|create_err| {
+                    StorageError::Io(format!(
+                        "failed to create workspace directory `{}`: {create_err}",
+                        dir.display()
+                    ))
+                })?;
+                let created_meta = fs::symlink_metadata(&dir).map_err(|stat_err| {
+                    StorageError::Io(format!(
+                        "failed to stat created workspace directory `{}`: {stat_err}",
+                        dir.display()
+                    ))
+                })?;
+                if is_symlink_or_reparse_point(&created_meta) || !created_meta.is_dir() {
+                    return Err(StorageError::Io(format!(
+                        "refusing to mount symlinked or non-directory workspace `{}`",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(err) => {
+                return Err(StorageError::Offline(format!(
                     "workspace directory `{}` is not accessible: {err}",
-                    dir.display()
-                ))
-            })?;
-            if !meta.is_dir() {
-                return Err(StorageError::Io(format!(
-                    "workspace mount path `{}` is not a directory",
                     dir.display()
                 )));
             }
         }
 
-        let initial_scan = scan_workspace_dir_metadata(&workspace_id, &dir)?;
+        let canonical_dir = fs::canonicalize(&dir).map_err(|err| {
+            StorageError::Io(format!(
+                "failed to canonicalize mounted workspace directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+
+        let initial_scan = scan_workspace_dir_metadata(
+            &workspace_id,
+            &canonical_dir,
+            self.inner.config.max_dir_entries,
+        )?;
 
         let mut initial_snapshot = WorkspaceSnapshot::new();
         for (blob_id, entry) in initial_scan.blobs {
@@ -593,6 +710,9 @@ impl NextcloudSyncBackend {
         let mounted = Arc::new(MountedWorkspace {
             workspace_id: workspace_id.clone(),
             dir,
+            canonical_dir,
+            max_dir_entries: self.inner.config.max_dir_entries,
+            write_generation: AtomicU64::new(0),
             write_lock: Mutex::new(()),
             snapshot: Mutex::new(initial_snapshot),
             broker: WorkspaceEventBroker::new(
@@ -800,11 +920,12 @@ impl StorageBackend for NextcloudSyncBackend {
                 address.blob_id.as_str(),
                 Uuid::new_v4()
             );
-            let staging_path = mounted.dir.join(staging_name);
-            let staging_guard = StagingFileGuard::new(staging_path.clone());
+            let staging_path = mounted.anchored_child_path(&staging_name)?;
 
+            let mounted_stage = Arc::clone(&mounted);
             let open_path = staging_path.clone();
-            let mut file = run_blocking(move || create_staging_file(&open_path)).await??;
+            let (mut file, staging_guard) =
+                run_blocking(move || create_staging_file(&mounted_stage, &open_path)).await??;
 
             while let Some(chunk_res) = stream.next_chunk().await {
                 let chunk = chunk_res?;
@@ -853,7 +974,7 @@ impl StorageBackend for NextcloudSyncBackend {
             let expected_owned = expected_version.cloned();
 
             let (result, wakers) = run_blocking(move || {
-                ensure_workspace_dir_online(&mounted).map_or_else(
+                verify_mounted_dir_anchor(&mounted).map_or_else(
                     |err| (Err(err), Vec::new()),
                     |()| delete_blob_locked(&inner, &mounted, &addr_owned, expected_owned.as_ref()),
                 )
@@ -872,10 +993,14 @@ impl StorageBackend for NextcloudSyncBackend {
         Box::pin(async move {
             let mounted = self.get_mounted(workspace_id)?;
             run_blocking(move || {
-                ensure_workspace_dir_online(&mounted)?;
+                verify_mounted_dir_anchor(&mounted)?;
                 // Strictly inspects directory entries and `symlink_metadata` — never opens files,
                 // guaranteeing Nextcloud VFS placeholders remain dehydrated.
-                let scanned = scan_workspace_dir_metadata(&mounted.workspace_id, &mounted.dir)?;
+                let scanned = scan_workspace_dir_metadata(
+                    &mounted.workspace_id,
+                    &mounted.canonical_dir,
+                    mounted.max_dir_entries,
+                )?;
                 Ok(scanned
                     .blobs
                     .into_values()
@@ -914,14 +1039,30 @@ where
 }
 
 /// RAII cleanup guard ensuring temporary encrypted staging files are ALWAYS removed
-/// on error, cancellation, or drop unless explicitly disarmed after atomic rename.
+/// safely inside the anchored workspace directory on error, cancellation, or drop unless
+/// explicitly disarmed after atomic rename.
 struct StagingFileGuard {
+    mounted: Arc<MountedWorkspace>,
     path: Option<PathBuf>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
 }
 
 impl StagingFileGuard {
-    const fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+    fn new(mounted: Arc<MountedWorkspace>, path: PathBuf, meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let _ = meta;
+        Self {
+            mounted,
+            path: Some(path),
+            #[cfg(unix)]
+            dev_ino,
+        }
     }
 
     fn disarm(&mut self) {
@@ -931,7 +1072,19 @@ impl StagingFileGuard {
 
 impl Drop for StagingFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
+        if let Some(path) = self.path.take()
+            && verify_mounted_dir_anchor(&self.mounted).is_ok()
+            && let Ok(meta) = fs::symlink_metadata(&path)
+            && !is_symlink_or_reparse_point(&meta)
+            && meta.is_file()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if (meta.dev(), meta.ino()) != self.dev_ino {
+                    return;
+                }
+            }
             let _ = fs::remove_file(path);
         }
     }
@@ -1049,10 +1202,10 @@ fn open_local_blob_or_classify(
     chunk_size: usize,
     has_webdav_hook: bool,
 ) -> Result<LocalGetOutcome, StorageError> {
-    ensure_workspace_dir_online(mounted)?;
+    verify_mounted_dir_anchor(mounted)?;
 
-    let target_path = mounted.blob_path(&address.blob_id);
-    let vfs_path = mounted.vfs_placeholder_path(&address.blob_id);
+    let target_path = mounted.anchored_blob_path(&address.blob_id)?;
+    let vfs_path = mounted.anchored_vfs_placeholder_path(&address.blob_id)?;
 
     match fs::symlink_metadata(&target_path) {
         Ok(meta) => {
@@ -1069,11 +1222,20 @@ fn open_local_blob_or_classify(
                 return Ok(LocalGetOutcome::DelegateToWebDav);
             }
 
-            // Explicit `get_blob` is the ONLY path permitted to open/hydrate a file.
-            let file = File::open(&target_path).map_err(|err| {
-                StorageError::Io(format!("failed to open opaque blob `{address}`: {err}"))
+            // Explicit `get_blob` is the ONLY path permitted to open/hydrate a file,
+            // and opens strictly without following symlinks/reparse points.
+            let file = open_regular_file_no_follow(&target_path, address)?;
+            let opened_meta = file.metadata().map_err(|err| {
+                StorageError::Io(format!(
+                    "failed to inspect opened opaque blob `{address}` metadata: {err}"
+                ))
             })?;
-            let opened_meta = file.metadata().unwrap_or(meta);
+            if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.file_type().is_file() {
+                return Err(StorageError::Io(format!(
+                    "refusing to read symlink or non-regular blob handle for `{address}`"
+                )));
+            }
+            verify_mounted_dir_anchor(mounted)?;
             let blob_meta = build_blob_metadata(
                 &address.workspace_id,
                 &address.blob_id,
@@ -1085,7 +1247,7 @@ fn open_local_blob_or_classify(
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let has_vfs_placeholder = fs::symlink_metadata(&vfs_path)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+                .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_file());
 
             if has_webdav_hook {
                 return Ok(LocalGetOutcome::DelegateToWebDav);
@@ -1106,7 +1268,7 @@ fn fast_check_put_precondition(
     address: &BlobAddress,
     condition: &WriteCondition,
 ) -> (Result<(), StorageError>, Vec<Waker>) {
-    if let Err(err) = ensure_workspace_dir_online(mounted) {
+    if let Err(err) = verify_mounted_dir_anchor(mounted) {
         return (Err(err), Vec::new());
     }
     let _guard = mounted
@@ -1181,26 +1343,91 @@ fn run_metadata_watch_loop(
     }
 }
 
-fn create_staging_file(path: &Path) -> Result<File, StorageError> {
+fn is_symlink_or_reparse_point(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn open_regular_file_no_follow(path: &Path, address: &BlobAddress) -> Result<File, StorageError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return StorageError::Io(format!(
+                "refusing to follow symbolic link for opaque blob `{address}`"
+            ));
+        }
+        StorageError::Io(format!("failed to open opaque blob `{address}`: {err}"))
+    })
+}
+
+fn create_staging_file(
+    mounted: &Arc<MountedWorkspace>,
+    path: &Path,
+) -> Result<(File, StagingFileGuard), StorageError> {
+    verify_mounted_dir_anchor(mounted)?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    opts.open(path).map_err(|err| {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).map_err(|err| {
         StorageError::Io(format!(
             "failed to create encrypted staging file `{}`: {err}",
             path.display()
         ))
-    })
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        StorageError::Io(format!(
+            "failed to inspect encrypted staging file `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+        return Err(StorageError::Io(format!(
+            "refusing non-regular staging file `{}`",
+            path.display()
+        )));
+    }
+    let guard = StagingFileGuard::new(Arc::clone(mounted), path.to_path_buf(), &meta);
+    Ok((file, guard))
 }
 
 fn sync_parent_dir_best_effort(dir: &Path) {
     #[cfg(unix)]
     {
-        if let Ok(dir_file) = File::open(dir) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if let Ok(dir_file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+        {
             let _ = dir_file.sync_all();
         }
     }
@@ -1210,28 +1437,57 @@ fn sync_parent_dir_best_effort(dir: &Path) {
     }
 }
 
-fn ensure_workspace_dir_online(mounted: &MountedWorkspace) -> Result<(), StorageError> {
+/// Verifies that the mounted workspace directory still exists as a real non-symlinked
+/// directory resolving to its anchored canonical path (rejecting symlink swaps while
+/// preserving offline-removal + real-recreate recovery).
+fn verify_mounted_dir_anchor(mounted: &MountedWorkspace) -> Result<(), StorageError> {
     match fs::symlink_metadata(&mounted.dir) {
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(StorageError::Offline(format!(
-            "mounted workspace path `{}` is no longer a directory",
-            mounted.dir.display()
-        ))),
-        Err(err) => Err(StorageError::Offline(format!(
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(StorageError::Io(format!(
+                    "mounted workspace directory `{}` was replaced with a symlink or reparse point",
+                    mounted.dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(StorageError::Offline(format!(
+                    "mounted workspace path `{}` is no longer a directory",
+                    mounted.dir.display()
+                )));
+            }
+        }
+        Err(err) => {
+            return Err(StorageError::Offline(format!(
+                "mounted workspace `{}` is offline or unreachable at `{}`: {err}",
+                mounted.workspace_id,
+                mounted.dir.display()
+            )));
+        }
+    }
+
+    let resolved = fs::canonicalize(&mounted.dir).map_err(|err| {
+        StorageError::Offline(format!(
             "mounted workspace `{}` is offline or unreachable at `{}`: {err}",
             mounted.workspace_id,
             mounted.dir.display()
-        ))),
+        ))
+    })?;
+    if resolved != mounted.canonical_dir {
+        return Err(StorageError::Io(format!(
+            "mounted workspace directory `{}` escaped its anchored canonical path",
+            mounted.dir.display()
+        )));
     }
+    Ok(())
 }
 
 fn read_current_blob_version(
     mounted: &MountedWorkspace,
     blob_id: &BlobId,
 ) -> Result<Option<VersionToken>, StorageError> {
-    let target_path = mounted.blob_path(blob_id);
+    let target_path = mounted.anchored_blob_path(blob_id)?;
     match fs::symlink_metadata(&target_path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+        Ok(meta) if !is_symlink_or_reparse_point(&meta) && meta.is_file() => {
             let hydration = detect_os_vfs_hydration(&meta);
             return Ok(Some(version_token_from_metadata(&meta, hydration)));
         }
@@ -1250,9 +1506,9 @@ fn read_current_blob_version(
         }
     }
 
-    let vfs_path = mounted.vfs_placeholder_path(blob_id);
+    let vfs_path = mounted.anchored_vfs_placeholder_path(blob_id)?;
     match fs::symlink_metadata(&vfs_path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Ok(Some(
+        Ok(meta) if !is_symlink_or_reparse_point(&meta) && meta.is_file() => Ok(Some(
             version_token_from_metadata(&meta, BlobHydrationState::DehydratedPlaceholder),
         )),
         Ok(_) | Err(_) => Ok(None),
@@ -1281,10 +1537,12 @@ fn publish_write_conflict(
 }
 
 /// Scans a mounted workspace directory purely via `read_dir` + `symlink_metadata` (never
-/// calling `open()` or reading bytes), returning deterministic `BlobId`-ordered metadata.
+/// calling `open()` or reading bytes), enforcing a strict `max_dir_entries` work budget
+/// across ALL directory entries and returning deterministic `BlobId`-ordered metadata.
 fn scan_workspace_dir_metadata(
     workspace_id: &WorkspaceId,
     dir: &Path,
+    max_dir_entries: usize,
 ) -> Result<ScannedWorkspace, StorageError> {
     let read_dir = fs::read_dir(dir).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
@@ -1303,8 +1561,16 @@ fn scan_workspace_dir_metadata(
     let mut blobs: BTreeMap<BlobId, TrackedBlob> = BTreeMap::new();
     let mut active_partials: BTreeSet<BlobId> = BTreeSet::new();
     let mut non_opaque_conflicts: BTreeMap<BlobId, BTreeSet<String>> = BTreeMap::new();
+    let mut seen_entries = 0_usize;
 
     for entry_res in read_dir {
+        seen_entries = seen_entries.saturating_add(1);
+        if seen_entries > max_dir_entries {
+            return Err(StorageError::BackendUnavailable(format!(
+                "Nextcloud workspace directory `{workspace_id}` exceeded maximum directory entry budget ({max_dir_entries})"
+            )));
+        }
+
         let entry = entry_res.map_err(|err| {
             StorageError::Io(format!(
                 "failed iterating workspace directory `{}`: {err}",
@@ -1419,6 +1685,7 @@ fn record_non_opaque_conflict_if_applicable(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn commit_staged_blob(
     inner: &NextcloudInner,
     mounted: &Arc<MountedWorkspace>,
@@ -1458,6 +1725,12 @@ fn commit_staged_blob(
         );
     }
 
+    if let Err(err) = verify_mounted_dir_anchor(mounted) {
+        drop(file);
+        drop(staging_guard);
+        return (Err(err), wakers_to_notify);
+    }
+
     let existing = match read_current_blob_version(mounted, &address.blob_id) {
         Ok(ver) => ver,
         Err(err) => {
@@ -1475,10 +1748,89 @@ fn commit_staged_blob(
     }
 
     bump_mtime_if_version_collides(&file, existing.as_ref());
+    let stage_handle_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            drop(file);
+            drop(staging_guard);
+            return (
+                Err(StorageError::Io(format!(
+                    "failed inspecting staged handle metadata for `{address}`: {err}"
+                ))),
+                wakers_to_notify,
+            );
+        }
+    };
     // Close the file descriptor before atomic rename (required on Windows).
     drop(file);
 
-    let target_path = mounted.blob_path(&address.blob_id);
+    if let Err(err) = verify_mounted_dir_anchor(mounted) {
+        drop(staging_guard);
+        return (Err(err), wakers_to_notify);
+    }
+
+    match fs::symlink_metadata(staging_path) {
+        Ok(stage_lstat) if !is_symlink_or_reparse_point(&stage_lstat) && stage_lstat.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if (stage_lstat.dev(), stage_lstat.ino())
+                    != (stage_handle_meta.dev(), stage_handle_meta.ino())
+                {
+                    drop(staging_guard);
+                    return (
+                        Err(StorageError::Io(format!(
+                            "staging file identity changed before commit for `{address}`"
+                        ))),
+                        wakers_to_notify,
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = &stage_handle_meta;
+        }
+        _ => {
+            drop(staging_guard);
+            return (
+                Err(StorageError::Io(format!(
+                    "staging file missing or replaced before commit for `{address}`"
+                ))),
+                wakers_to_notify,
+            );
+        }
+    }
+
+    let target_path = match mounted.anchored_blob_path(&address.blob_id) {
+        Ok(p) => p,
+        Err(err) => {
+            drop(staging_guard);
+            return (Err(err), wakers_to_notify);
+        }
+    };
+    match fs::symlink_metadata(&target_path) {
+        Ok(meta) if is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+            drop(staging_guard);
+            return (
+                Err(StorageError::Io(format!(
+                    "refusing to rename over symlink or non-regular target `{}`",
+                    target_path.display()
+                ))),
+                wakers_to_notify,
+            );
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            drop(staging_guard);
+            return (
+                Err(StorageError::Io(format!(
+                    "failed to stat commit target `{address}`: {err}"
+                ))),
+                wakers_to_notify,
+            );
+        }
+    }
+
     if let Err(err) = fs::rename(staging_path, &target_path) {
         drop(staging_guard);
         return (
@@ -1490,11 +1842,14 @@ fn commit_staged_blob(
     }
     staging_guard.disarm();
 
-    let vfs_placeholder = mounted.vfs_placeholder_path(&address.blob_id);
-    if fs::symlink_metadata(&vfs_placeholder).is_ok() {
+    if let Ok(vfs_placeholder) = mounted.anchored_vfs_placeholder_path(&address.blob_id)
+        && verify_mounted_dir_anchor(mounted).is_ok()
+        && fs::symlink_metadata(&vfs_placeholder)
+            .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_file())
+    {
         let _ = fs::remove_file(&vfs_placeholder);
     }
-    sync_parent_dir_best_effort(&mounted.dir);
+    sync_parent_dir_best_effort(&mounted.canonical_dir);
 
     let final_fs_meta = match fs::symlink_metadata(&target_path) {
         Ok(meta) => meta,
@@ -1515,6 +1870,7 @@ fn commit_staged_blob(
     );
 
     record_published_blob_in_snapshot(mounted, &address.blob_id, &blob_meta);
+    mounted.write_generation.fetch_add(1, Ordering::SeqCst);
 
     // Emit Syncing -> Synced only after atomic rename succeeds so failed renames never
     // leave subscribers stuck in Syncing.
@@ -1580,9 +1936,9 @@ fn resolve_deletable_blob_path(
     mounted: &MountedWorkspace,
     address: &BlobAddress,
 ) -> Result<(PathBuf, VersionToken), StorageError> {
-    let target_path = mounted.blob_path(&address.blob_id);
+    let target_path = mounted.anchored_blob_path(&address.blob_id)?;
     if let Ok(meta) = fs::symlink_metadata(&target_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
             return Err(StorageError::Io(format!(
                 "refusing to delete non-regular blob path `{}`",
                 target_path.display()
@@ -1592,9 +1948,9 @@ fn resolve_deletable_blob_path(
         return Ok((target_path, version_token_from_metadata(&meta, hydration)));
     }
 
-    let vfs_path = mounted.vfs_placeholder_path(&address.blob_id);
+    let vfs_path = mounted.anchored_vfs_placeholder_path(&address.blob_id)?;
     if let Ok(meta) = fs::symlink_metadata(&vfs_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
             return Err(StorageError::Io(format!(
                 "refusing to delete non-regular placeholder path `{}`",
                 vfs_path.display()
@@ -1633,6 +1989,10 @@ fn delete_blob_locked(
         );
     }
 
+    if let Err(err) = verify_mounted_dir_anchor(mounted) {
+        return (Err(err), wakers_to_notify);
+    }
+
     let (remove_path, current_version) = match resolve_deletable_blob_path(mounted, address) {
         Ok(found) => found,
         Err(err) => return (Err(err), wakers_to_notify),
@@ -1661,6 +2021,10 @@ fn delete_blob_locked(
         );
     }
 
+    if let Err(err) = verify_mounted_dir_anchor(mounted) {
+        return (Err(err), wakers_to_notify);
+    }
+
     if let Err(err) = fs::remove_file(&remove_path) {
         return (
             Err(StorageError::Io(format!(
@@ -1671,14 +2035,19 @@ fn delete_blob_locked(
     }
 
     // Also remove any transiently coexisting `.nextcloud` placeholder so the deleted blob
-    // cannot be resurrected by the next watcher scan.
-    let vfs_placeholder = mounted.vfs_placeholder_path(&address.blob_id);
-    if remove_path != vfs_placeholder && fs::symlink_metadata(&vfs_placeholder).is_ok() {
+    // cannot be resurrected by the next watcher scan (only if still a real non-symlink file).
+    if let Ok(vfs_placeholder) = mounted.anchored_vfs_placeholder_path(&address.blob_id)
+        && remove_path != vfs_placeholder
+        && verify_mounted_dir_anchor(mounted).is_ok()
+        && fs::symlink_metadata(&vfs_placeholder)
+            .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_file())
+    {
         let _ = fs::remove_file(&vfs_placeholder);
     }
-    sync_parent_dir_best_effort(&mounted.dir);
+    sync_parent_dir_best_effort(&mounted.canonical_dir);
 
     let resolved_orig = remove_blob_from_snapshot(mounted, &address.blob_id);
+    mounted.write_generation.fetch_add(1, Ordering::SeqCst);
 
     // Emit Syncing -> Synced only after removal succeeds so failed deletes never leave
     // subscribers stuck in Syncing.
@@ -1863,18 +2232,32 @@ fn transition_workspace_posture_locked(
 }
 
 /// Reconciles a mounted workspace directory purely via metadata (`read_dir` + `symlink_metadata`),
-/// serialized with `mounted.write_lock` (strict lock order `write_lock -> snapshot -> broker`)
-/// so local commits/deletes can never race with stale directory scans.
+/// scanning directory entries WITHOUT holding `mounted.write_lock` so concurrent `put_blob_atomic`/
+/// `delete_blob` operations are never starved, then briefly acquiring `write_lock` to validate
+/// `write_generation` and apply the snapshot diff (strict lock order `write_lock -> snapshot -> broker`).
+///
+/// On directory entry budget or I/O errors, preserves the last complete `snap.blobs` intact so
+/// partial scans never emit phantom deletions.
+#[allow(clippy::too_many_lines)]
 fn reconcile_mounted_workspace(mounted: &MountedWorkspace) -> Vec<SyncEvent> {
-    let (emitted, wakers) = {
-        let _write_guard = mounted
-            .write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    const MAX_CONCURRENT_WRITE_RETRIES: usize = 2;
 
-        let scanned = match scan_workspace_dir_metadata(&mounted.workspace_id, &mounted.dir) {
-            Ok(s) => s,
+    for _attempt in 0..=MAX_CONCURRENT_WRITE_RETRIES {
+        let gen_before = mounted.write_generation.load(Ordering::SeqCst);
+        let scan_res = verify_mounted_dir_anchor(mounted).and_then(|()| {
+            scan_workspace_dir_metadata(
+                &mounted.workspace_id,
+                &mounted.canonical_dir,
+                mounted.max_dir_entries,
+            )
+        });
+
+        match scan_res {
             Err(StorageError::Offline(_)) => {
+                let _write_guard = mounted
+                    .write_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 return wake_and_return(transition_workspace_posture_locked(
                     mounted,
                     SyncState::Offline,
@@ -1884,78 +2267,101 @@ fn reconcile_mounted_workspace(mounted: &MountedWorkspace) -> Vec<SyncEvent> {
                 tracing::warn!(
                     workspace_id = %mounted.workspace_id,
                     error = %err,
-                    "Nextcloud workspace metadata scan failed"
+                    "Nextcloud workspace metadata scan failed; preserving last complete snapshot"
                 );
+                let _write_guard = mounted
+                    .write_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 return wake_and_return(transition_workspace_posture_locked(
                     mounted,
                     SyncState::Error(err.to_string()),
                 ));
             }
-        };
+            Ok(scanned) => {
+                let (emitted, wakers) = {
+                    let _write_guard = mounted
+                        .write_lock
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
 
-        let mut emitted = Vec::new();
-        let mut wakers = Vec::new();
-        let ts = now_epoch_ms();
+                    if mounted.write_generation.load(Ordering::SeqCst) != gen_before {
+                        // A local commit/delete raced with our unlocked scan; retry cleanly
+                        // without applying a stale directory view or emitting phantom deletions.
+                        continue;
+                    }
 
-        {
-            let mut snap = mounted
-                .snapshot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+                    let mut emitted = Vec::new();
+                    let mut wakers = Vec::new();
+                    let ts = now_epoch_ms();
 
-            if snap.sync_state != SyncState::Synced {
-                snap.sync_state = SyncState::Synced;
-                let (evt, w) =
-                    mounted
-                        .broker
-                        .publish_locked(None, SyncState::Synced, None, None, ts);
-                emitted.push(evt);
-                wakers.extend(w);
+                    {
+                        let mut snap = mounted
+                            .snapshot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+
+                        if snap.sync_state != SyncState::Synced {
+                            snap.sync_state = SyncState::Synced;
+                            let (evt, w) = mounted.broker.publish_locked(
+                                None,
+                                SyncState::Synced,
+                                None,
+                                None,
+                                ts,
+                            );
+                            emitted.push(evt);
+                            wakers.extend(w);
+                        }
+
+                        let changed_ids = reconcile_changed_blobs(
+                            mounted,
+                            &mut snap,
+                            &scanned.blobs,
+                            ts,
+                            &mut emitted,
+                            &mut wakers,
+                        );
+                        reconcile_partial_transfers(
+                            mounted,
+                            &mut snap,
+                            scanned.active_partials,
+                            &scanned.blobs,
+                            &changed_ids,
+                            ts,
+                            &mut emitted,
+                            &mut wakers,
+                        );
+                        reconcile_non_opaque_conflicts(
+                            mounted,
+                            &mut snap,
+                            scanned.non_opaque_conflicts,
+                            &scanned.blobs,
+                            ts,
+                            &mut emitted,
+                            &mut wakers,
+                        );
+                        reconcile_removed_blobs(
+                            mounted,
+                            &mut snap,
+                            &scanned.blobs,
+                            ts,
+                            &mut emitted,
+                            &mut wakers,
+                        );
+                        snap.blobs = scanned.blobs;
+                    }
+
+                    (emitted, wakers)
+                };
+
+                wake_all(wakers);
+                return emitted;
             }
-
-            let changed_ids = reconcile_changed_blobs(
-                mounted,
-                &mut snap,
-                &scanned.blobs,
-                ts,
-                &mut emitted,
-                &mut wakers,
-            );
-            reconcile_partial_transfers(
-                mounted,
-                &mut snap,
-                scanned.active_partials,
-                &scanned.blobs,
-                &changed_ids,
-                ts,
-                &mut emitted,
-                &mut wakers,
-            );
-            reconcile_non_opaque_conflicts(
-                mounted,
-                &mut snap,
-                scanned.non_opaque_conflicts,
-                &scanned.blobs,
-                ts,
-                &mut emitted,
-                &mut wakers,
-            );
-            reconcile_removed_blobs(
-                mounted,
-                &mut snap,
-                &scanned.blobs,
-                ts,
-                &mut emitted,
-                &mut wakers,
-            );
-            snap.blobs = scanned.blobs;
         }
+    }
 
-        (emitted, wakers)
-    };
-
-    wake_all(wakers);
-    emitted
+    Vec::new()
 }
 
 fn wake_and_return((emitted, wakers): (Vec<SyncEvent>, Vec<Waker>)) -> Vec<SyncEvent> {

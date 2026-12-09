@@ -7,7 +7,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::client::{AccountSummaryDto, DeviceKeyDto};
-use crate::commands::CommandContext;
+use crate::commands::{CommandContext, sanitize_terminal_text};
 use crate::error::CliError;
 use crate::keystore::EncryptedDeviceKeystore;
 use crate::session::{LocalSession, SESSION_SCHEMA_VERSION, SessionStore};
@@ -105,10 +105,26 @@ pub async fn register(
         ctx.write_json(&summary)?;
     } else {
         writeln!(ctx.stdout, "Registered account:")?;
-        writeln!(ctx.stdout, "  user_id:  {}", summary.user_id)?;
-        writeln!(ctx.stdout, "  email:    {}", summary.username)?;
-        writeln!(ctx.stdout, "  role:     {}", summary.role)?;
-        writeln!(ctx.stdout, "  status:   {}", summary.status)?;
+        writeln!(
+            ctx.stdout,
+            "  user_id:  {}",
+            sanitize_terminal_text(&summary.user_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  email:    {}",
+            sanitize_terminal_text(&summary.username)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  role:     {}",
+            sanitize_terminal_text(&summary.role)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  status:   {}",
+            sanitize_terminal_text(&summary.status)
+        )?;
         writeln!(ctx.stdout, "  created:  {}", summary.created_at)?;
         ctx.stdout.flush()?;
     }
@@ -285,10 +301,22 @@ fn render_login_output(ctx: &mut CommandContext<'_>, output: &LoginOutput) -> Re
     }
 
     writeln!(ctx.stdout, "Authenticated session:")?;
-    writeln!(ctx.stdout, "  user_id:       {}", output.user_id)?;
-    writeln!(ctx.stdout, "  email:         {}", output.username)?;
+    writeln!(
+        ctx.stdout,
+        "  user_id:       {}",
+        sanitize_terminal_text(&output.user_id)
+    )?;
+    writeln!(
+        ctx.stdout,
+        "  email:         {}",
+        sanitize_terminal_text(&output.username)
+    )?;
     writeln!(ctx.stdout, "  session_id:    {}", output.session_id)?;
-    writeln!(ctx.stdout, "  role:          {}", output.role)?;
+    writeln!(
+        ctx.stdout,
+        "  role:          {}",
+        sanitize_terminal_text(&output.role)
+    )?;
     writeln!(ctx.stdout, "  totp_enrolled: {}", output.totp_enrolled)?;
     writeln!(ctx.stdout, "  totp_verified: {}", output.totp_verified)?;
     writeln!(ctx.stdout, "  expires_at:    {}", output.access_expires_at)?;
@@ -379,10 +407,26 @@ pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliErr
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Active Veil account:")?;
-        writeln!(ctx.stdout, "  server:        {}", output.server_url)?;
-        writeln!(ctx.stdout, "  user_id:       {}", output.user_id)?;
-        writeln!(ctx.stdout, "  email:         {}", output.username)?;
-        writeln!(ctx.stdout, "  role:          {}", output.role)?;
+        writeln!(
+            ctx.stdout,
+            "  server:        {}",
+            sanitize_terminal_text(&output.server_url)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  user_id:       {}",
+            sanitize_terminal_text(&output.user_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  email:         {}",
+            sanitize_terminal_text(&output.username)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  role:          {}",
+            sanitize_terminal_text(&output.role)
+        )?;
         writeln!(ctx.stdout, "  session_id:    {}", output.session_id)?;
         writeln!(ctx.stdout, "  expires_at:    {}", output.expires_at)?;
         writeln!(ctx.stdout, "  totp_enrolled: {}", output.totp_enrolled)?;
@@ -393,7 +437,7 @@ pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliErr
         writeln!(
             ctx.stdout,
             "  active_device: {}",
-            output.active_device_id.as_deref().unwrap_or("<none>")
+            sanitize_terminal_text(output.active_device_id.as_deref().unwrap_or("<none>"))
         )?;
         writeln!(ctx.stdout, "  devices ({}):", output.devices.len())?;
         for dev in &output.devices {
@@ -405,7 +449,10 @@ pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliErr
             writeln!(
                 ctx.stdout,
                 "    - {} ({}, {}, {}){marker}",
-                dev.device_id, dev.algorithm, dev.trust_posture, dev.status
+                sanitize_terminal_text(&dev.device_id),
+                sanitize_terminal_text(&dev.algorithm),
+                sanitize_terminal_text(&dev.trust_posture),
+                sanitize_terminal_text(&dev.status)
             )?;
         }
         ctx.stdout.flush()?;

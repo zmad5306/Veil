@@ -20,9 +20,9 @@ use crate::commands::documents::{
     UnlockedManifestContext, ensure_workspace_members_pq_only, update_workspace_manifest_with_retry,
 };
 use crate::commands::{
-    CommandContext, ensure_step_up, ephemeral_retrieve_verified, load_device_keystore,
-    open_mounted_storage, resolve_device_id, sync_pending_workspace_manifest_envelope,
-    unlock_device_keypair,
+    CommandContext, MAX_DOCUMENT_BLOB_BYTES, MAX_MANIFEST_BLOB_BYTES, ensure_step_up,
+    ephemeral_retrieve_verified, load_device_keystore, open_mounted_storage, resolve_device_id,
+    sanitize_terminal_text, sync_pending_workspace_manifest_envelope, unlock_device_keypair,
 };
 use crate::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
@@ -251,7 +251,15 @@ async fn create_inner(
             ..
         }) if code == "NO_ROLE_ASSIGNMENT" => (false, wrapped_envelopes),
         Err(err) => {
-            let _ = backend.delete_blob(&manifest_addr, None).await;
+            if err.is_definitive_server_rejection() {
+                let _ = backend.delete_blob(&manifest_addr, None).await;
+            } else {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    opaque_blob_id = %manifest_blob_name,
+                    "retaining staged manifest blob because server create outcome was ambiguous"
+                );
+            }
             return Err(err);
         }
     };
@@ -292,27 +300,27 @@ async fn create_inner(
         writeln!(
             ctx.stdout,
             "  workspace_id:         {}",
-            output.workspace_id
+            sanitize_terminal_text(&output.workspace_id)
         )?;
         writeln!(
             ctx.stdout,
             "  manifest_resource_id: {}",
-            output.manifest_resource_id
+            sanitize_terminal_text(&output.manifest_resource_id)
         )?;
         writeln!(
             ctx.stdout,
             "  manifest_blob_id:     {}",
-            output.manifest_blob_id
+            sanitize_terminal_text(&output.manifest_blob_id)
         )?;
         writeln!(
             ctx.stdout,
             "  cipher_suite:         {}",
-            output.cipher_suite
+            sanitize_terminal_text(&output.cipher_suite)
         )?;
         writeln!(
             ctx.stdout,
             "  workspace_dir:        {}",
-            output.workspace_dir
+            sanitize_terminal_text(&output.workspace_dir)
         )?;
         writeln!(
             ctx.stdout,
@@ -409,17 +417,17 @@ async fn mount_inner(
         writeln!(
             ctx.stdout,
             "  workspace_id:         {}",
-            output.workspace_id
+            sanitize_terminal_text(&output.workspace_id)
         )?;
         writeln!(
             ctx.stdout,
             "  workspace_dir:        {}",
-            output.workspace_dir
+            sanitize_terminal_text(&output.workspace_dir)
         )?;
         writeln!(
             ctx.stdout,
             "  manifest_resource_id: {}",
-            output.manifest_resource_id
+            sanitize_terminal_text(&output.manifest_resource_id)
         )?;
         ctx.stdout.flush()?;
     }
@@ -895,10 +903,22 @@ async fn add_member_inner(
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Onboarded workspace member (O(1) WKEK wrap):")?;
-        writeln!(ctx.stdout, "  workspace_id:     {}", output.workspace_id)?;
-        writeln!(ctx.stdout, "  user_id:          {}", output.user_id)?;
+        writeln!(
+            ctx.stdout,
+            "  workspace_id:     {}",
+            sanitize_terminal_text(&output.workspace_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  user_id:          {}",
+            sanitize_terminal_text(&output.user_id)
+        )?;
         if let Some(ref role) = output.assigned_role {
-            writeln!(ctx.stdout, "  assigned_role:    {role}")?;
+            writeln!(
+                ctx.stdout,
+                "  assigned_role:    {}",
+                sanitize_terminal_text(role)
+            )?;
         }
         writeln!(ctx.stdout, "  wk_version:       {}", output.wk_version)?;
         writeln!(
@@ -1114,8 +1134,16 @@ async fn add_device_inner(
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Wrapped workspace WKEK for device(s):")?;
-        writeln!(ctx.stdout, "  workspace_id:     {}", output.workspace_id)?;
-        writeln!(ctx.stdout, "  user_id:          {}", output.user_id)?;
+        writeln!(
+            ctx.stdout,
+            "  workspace_id:     {}",
+            sanitize_terminal_text(&output.workspace_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  user_id:          {}",
+            sanitize_terminal_text(&output.user_id)
+        )?;
         writeln!(ctx.stdout, "  wk_version:       {}", output.wk_version)?;
         writeln!(
             ctx.stdout,
@@ -1380,7 +1408,7 @@ async fn rotate_wkek_inner(
     let (old_manifest_bytes, old_manifest_meta) = backend
         .get_blob(&old_manifest_addr)
         .await?
-        .into_bytes()
+        .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
         .await?;
     let old_encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&old_manifest_bytes)?;
     let manifest = old_wkek_key_handle.with_lock(|key| {
@@ -1501,7 +1529,7 @@ async fn rotate_wkek_inner(
     .await?;
 
     // Step 7: Commit atomically via `POST /v1/keys/rotate` on `res_workspace_manifest`;
-    // delete new uncommitted manifest blob on ANY server failure!
+    // delete new uncommitted manifest blob ONLY on definitive server rejection!
     let rotate_resp = match ctx
         .api
         .rotate_keys_checked(
@@ -1519,9 +1547,17 @@ async fn rotate_wkek_inner(
     {
         Ok(resp) => resp,
         Err(err) => {
-            let _ = backend
-                .delete_blob(&new_manifest_addr, Some(&new_manifest_meta.version))
-                .await;
+            if err.is_definitive_server_rejection() {
+                let _ = backend
+                    .delete_blob(&new_manifest_addr, Some(&new_manifest_meta.version))
+                    .await;
+            } else {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    opaque_blob_id = %new_manifest_blob_name,
+                    "retaining staged rotated manifest blob because server rotation outcome was ambiguous"
+                );
+            }
             return Err(err);
         }
     };
@@ -1576,7 +1612,11 @@ async fn rotate_wkek_inner(
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Rotated workspace WKEK:")?;
-        writeln!(ctx.stdout, "  workspace_id:    {}", output.workspace_id)?;
+        writeln!(
+            ctx.stdout,
+            "  workspace_id:    {}",
+            sanitize_terminal_text(&output.workspace_id)
+        )?;
         writeln!(
             ctx.stdout,
             "  wk_version:      {} -> {}",
@@ -1585,7 +1625,8 @@ async fn rotate_wkek_inner(
         writeln!(
             ctx.stdout,
             "  manifest_blob:   {} -> {}",
-            output.previous_manifest_blob_id, output.new_manifest_blob_id
+            sanitize_terminal_text(&output.previous_manifest_blob_id),
+            sanitize_terminal_text(&output.new_manifest_blob_id)
         )?;
         writeln!(
             ctx.stdout,
@@ -1709,7 +1750,7 @@ async fn rotate_all_inner(
     let (manifest_bytes, _) = backend
         .get_blob(&mctx.manifest_addr)
         .await?
-        .into_bytes()
+        .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
         .await?;
     let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
     let opened_manifest = mctx.wkek_handle.with_lock(|key| {
@@ -1814,8 +1855,11 @@ async fn rotate_all_inner(
             let old_blob_name = OpaqueBlobName::parse(&doc_retrieved.current_blob_id)?;
             let old_blob_addr =
                 BlobAddress::new(storage_ws_id.clone(), BlobId::new(old_blob_name.as_str())?);
-            let (old_blob_bytes, old_blob_meta) =
-                backend.get_blob(&old_blob_addr).await?.into_bytes().await?;
+            let (old_blob_bytes, old_blob_meta) = backend
+                .get_blob(&old_blob_addr)
+                .await?
+                .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
+                .await?;
             let sealed_old = SealedBlob {
                 workspace_id: crypto_ws_id.clone(),
                 blob_name: old_blob_name.clone(),
@@ -1919,9 +1963,18 @@ async fn rotate_all_inner(
                 )
                 .await
             {
-                let _ = backend
-                    .delete_blob(&new_blob_addr, Some(&new_blob_meta.version))
-                    .await;
+                if err.is_definitive_server_rejection() {
+                    let _ = backend
+                        .delete_blob(&new_blob_addr, Some(&new_blob_meta.version))
+                        .await;
+                } else {
+                    tracing::warn!(
+                        workspace_id = %core_ws_id,
+                        resource_id = %doc_res_id,
+                        opaque_blob_id = %new_blob_name,
+                        "retaining staged rotated document blob because server rotation outcome was ambiguous"
+                    );
+                }
                 return Err(err);
             }
 
@@ -2001,7 +2054,7 @@ async fn rotate_all_inner(
         writeln!(
             ctx.stdout,
             "  workspace_id:            {}",
-            output.workspace_id
+            sanitize_terminal_text(&output.workspace_id)
         )?;
         writeln!(
             ctx.stdout,

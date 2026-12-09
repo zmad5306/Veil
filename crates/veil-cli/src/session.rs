@@ -2,9 +2,10 @@
 //! atomic writes, redacted `Debug` formatting, and zero-overwrite deletion.
 
 use core::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -272,13 +273,27 @@ impl SessionStore {
 
     /// Loads the active local session if present, returning `Ok(None)` when not logged in.
     ///
-    /// Rejects unsupported session schema versions fail-closed.
+    /// Opens the session directory and file without following symlinks and rejects oversized
+    /// or unsupported session schema versions fail-closed.
     pub fn load_optional(&self) -> Result<Option<LocalSession>, CliError> {
-        let path = self.session_path();
-        let raw = match fs::read(&path) {
-            Ok(bytes) => Zeroizing::new(bytes),
+        let dir_meta = match fs::symlink_metadata(&self.config_dir) {
+            Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(CliError::Io(err)),
+        };
+        if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+            return Err(CliError::Config(format!(
+                "session configuration directory `{}` must be a real non-symlinked directory",
+                self.config_dir.display()
+            )));
+        }
+        let dir_handle = open_dir_nofollow(&self.config_dir)?;
+        let canonical_dir = fs::canonicalize(&self.config_dir)?;
+        verify_dir_identity(&canonical_dir, &dir_handle, &canonical_dir)?;
+
+        let path = canonical_dir.join(SESSION_FILENAME);
+        let Some(raw) = read_regular_file_nofollow_bounded(&path, MAX_SESSION_FILE_BYTES)? else {
+            return Ok(None);
         };
 
         let mut session: LocalSession = serde_json::from_slice(raw.as_slice()).map_err(|_| {
@@ -324,47 +339,320 @@ impl SessionStore {
 
     /// Overwrites the local session token file with zero bytes and deletes it.
     ///
+    /// Anchors and validates the session directory (non-symlinked, owner-controlled,
+    /// non-group/world-writable on Unix) before scrubbing `session.json`.
+    ///
     /// Returns `true` if a session file existed and was scrubbed/removed.
     pub fn clear(&self) -> Result<bool, CliError> {
-        secure_remove_file(&self.session_path())
+        let dir_meta = match fs::symlink_metadata(&self.config_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(CliError::Io(err)),
+        };
+        if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+            return Err(CliError::Config(format!(
+                "refusing to clear session inside symlinked or non-directory `{}`",
+                self.config_dir.display()
+            )));
+        }
+        let dir_handle = open_dir_nofollow(&self.config_dir)?;
+        let handle_meta = dir_handle.metadata()?;
+        if is_symlink_or_reparse(&handle_meta) || !handle_meta.is_dir() {
+            return Err(CliError::Config(format!(
+                "refusing to clear session inside symlinked or non-directory `{}`",
+                self.config_dir.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = handle_meta.permissions().mode() & 0o777;
+            if (mode & 0o022) != 0 {
+                return Err(CliError::Config(format!(
+                    "refusing to scrub session inside group/world-writable directory `{}` (mode {mode:04o})",
+                    self.config_dir.display()
+                )));
+            }
+            // Handle-based no-op fchmod fails with EPERM if the current user does not own `dir_handle`.
+            dir_handle
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|err| {
+                    CliError::Config(format!(
+                        "refusing to scrub session inside directory `{}` not owned by current user: {err}",
+                        self.config_dir.display()
+                    ))
+                })?;
+        }
+        let canonical_dir = fs::canonicalize(&self.config_dir)?;
+        verify_dir_identity(&canonical_dir, &dir_handle, &canonical_dir)?;
+        secure_remove_file(&canonical_dir.join(SESSION_FILENAME))
     }
 }
 
-/// Ensures `dir` exists with owner-only `0o700` permissions on Unix.
-pub fn ensure_secure_dir(dir: &Path) -> Result<(), CliError> {
-    if !dir.exists() {
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
+const MAX_SESSION_FILE_BYTES: usize = 1024 * 1024;
+
+#[cfg(windows)]
+const WIN_GENERIC_WRITE: u32 = 0x4000_0000;
+#[cfg(windows)]
+const WIN_WRITE_DAC: u32 = 0x0004_0000;
+#[cfg(windows)]
+const WIN_FILE_READ_ATTRIBUTES: u32 = 0x0080;
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Returns `true` if `meta` describes a symbolic link or Windows NTFS reparse point.
+pub(crate) fn is_symlink_or_reparse(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Opens an existing directory without following a symlink or Windows reparse point on the
+/// final path component.
+pub(crate) fn open_dir_nofollow(dir: &Path) -> Result<File, CliError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.access_mode(WIN_FILE_READ_ATTRIBUTES)
+            .custom_flags(WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let handle = match opts.open(dir) {
+        Ok(handle) => handle,
         #[cfg(unix)]
+        Err(err)
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || err.raw_os_error() == Some(libc::ENOTDIR) =>
         {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
+            return Err(CliError::Config(format!(
+                "path `{}` must be a real non-symlinked directory",
+                dir.display()
+            )));
         }
-        builder.create(dir)?;
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    let meta = handle.metadata()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Err(CliError::Config(format!(
+            "path `{}` must be a real non-symlinked directory",
+            dir.display()
+        )));
+    }
+    Ok(handle)
+}
+
+/// Verifies that `dir_path` still refers to the same non-symlinked directory anchored by
+/// `expected_handle` / `expected_canonical`.
+pub(crate) fn verify_dir_identity(
+    dir_path: &Path,
+    expected_handle: &File,
+    expected_canonical: &Path,
+) -> Result<(), CliError> {
+    let current_meta = fs::symlink_metadata(dir_path)?;
+    if is_symlink_or_reparse(&current_meta) || !current_meta.is_dir() {
+        return Err(CliError::Config(format!(
+            "directory `{}` was replaced by a symlink or non-directory",
+            dir_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let _ = expected_canonical;
+        let expected_meta = expected_handle.metadata()?;
+        if (current_meta.dev(), current_meta.ino()) != (expected_meta.dev(), expected_meta.ino()) {
+            return Err(CliError::Config(format!(
+                "directory `{}` identity changed during operation",
+                dir_path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_handle;
+        let current_canonical = fs::canonicalize(dir_path)?;
+        if current_canonical != expected_canonical {
+            return Err(CliError::Config(format!(
+                "directory `{}` canonical target changed during operation",
+                dir_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Extracts a single normal filename component from `target`.
+pub(crate) fn validate_normal_file_name(target: &Path) -> Result<OsString, CliError> {
+    let mut comps = target.components();
+    let Some(Component::Normal(name)) = comps.next_back() else {
+        return Err(CliError::Config(format!(
+            "target path `{}` must end with a normal filename component",
+            target.display()
+        )));
+    };
+    Ok(name.to_os_string())
+}
+
+fn read_regular_file_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>, CliError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CliError::Config(format!(
+                "refusing to read symbolic link `{}`",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let meta = file.metadata()?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing to read non-regular file or symbolic link `{}`",
+            path.display()
+        )));
+    }
+    if meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
+        return Err(CliError::Config(format!(
+            "file `{}` exceeds maximum allowed size of {max_bytes} byte(s)",
+            path.display()
+        )));
+    }
+
+    let mut out = Zeroizing::new(Vec::new());
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(limit).read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(CliError::Config(format!(
+            "file `{}` exceeds maximum allowed size of {max_bytes} byte(s)",
+            path.display()
+        )));
+    }
+    Ok(Some(out))
+}
+
+/// Ensures `dir` exists with owner-only `0o700` permissions on Unix and an
+/// inheritance-protected owner-only DACL on Windows, rejecting symlinks fail-closed.
+pub fn ensure_secure_dir(dir: &Path) -> Result<(), CliError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(CliError::Config(format!(
+                    "secure directory `{}` must be a real non-symlinked directory",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(dir)?;
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    }
+
+    let dir_handle = open_dir_nofollow(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        // Handle-based fchmod avoids symlink TOCTOU and rejects non-owner directories with EPERM.
+        dir_handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = dir_handle;
+        veil_sandbox::windows::apply_owner_only_protected_dacl(dir).map_err(|err| {
+            CliError::Config(format!(
+                "failed to apply owner-only Windows ACL to secure directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = dir_handle;
     }
 
     Ok(())
 }
 
-/// Atomically writes `contents` to `target` with owner-only `0o600` permissions
-/// on Unix (no TOCTOU window where secrets exist on disk with wider permissions).
+/// Atomically writes `contents` to `target` with owner-only `0o600` permissions on Unix
+/// and an inheritance-protected owner-only DACL on Windows applied directly on the newly
+/// created handle BEFORE any secret bytes are written (zero TOCTOU window).
 pub fn write_secure_file_atomic(target: &Path, contents: &[u8]) -> Result<(), CliError> {
-    let parent = target.parent().ok_or_else(|| {
-        CliError::Config(format!(
-            "cannot write secure file `{}` without parent directory",
-            target.display()
-        ))
-    })?;
+    let file_name = validate_normal_file_name(target)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            CliError::Config(format!(
+                "cannot write secure file `{}` without parent directory",
+                target.display()
+            ))
+        })?;
     ensure_secure_dir(parent)?;
 
+    let canonical_parent = fs::canonicalize(parent)?;
+    let parent_handle = open_dir_nofollow(&canonical_parent)?;
+    let final_path = canonical_parent.join(&file_name);
+
+    match fs::symlink_metadata(&final_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                return Err(CliError::Config(format!(
+                    "refusing to overwrite symlink or non-regular file `{}`",
+                    final_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CliError::Io(err)),
+    }
+
     let tmp_name = format!(".veil-tmp-{}.part", Uuid::new_v4().simple());
-    let tmp_path = parent.join(tmp_name);
+    let tmp_path = canonical_parent.join(tmp_name);
 
     let write_res = (|| -> Result<(), CliError> {
         let mut opts = OpenOptions::new();
@@ -372,22 +660,50 @@ pub fn write_secure_file_atomic(target: &Path, contents: &[u8]) -> Result<(), Cl
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.access_mode(WIN_GENERIC_WRITE | WIN_WRITE_DAC | WIN_FILE_READ_ATTRIBUTES)
+                .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
         }
 
         let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            veil_sandbox::windows::apply_owner_only_protected_dacl_handle(&file, false).map_err(
+                |err| {
+                    CliError::Config(format!(
+                        "failed to apply owner-only Windows ACL to temporary secure file: {err}"
+                    ))
+                },
+            )?;
+        }
+
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
 
-        fs::rename(&tmp_path, target)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
+        verify_dir_identity(&canonical_parent, &parent_handle, &canonical_parent)?;
+        match fs::symlink_metadata(&final_path) {
+            Ok(meta) if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() => {
+                return Err(CliError::Config(format!(
+                    "refusing to replace symlink or non-regular file `{}`",
+                    final_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CliError::Io(err)),
         }
 
+        fs::rename(&tmp_path, &final_path)?;
         Ok(())
     })();
 
@@ -398,31 +714,133 @@ pub fn write_secure_file_atomic(target: &Path, contents: &[u8]) -> Result<(), Cl
     write_res
 }
 
-/// Overwrites a file on disk with zero bytes, flushes, and unlinks it.
+/// Overwrites a regular file on disk with zero bytes, flushes, and unlinks it using
+/// handle-anchored no-follow verification (refusing symlinks, reparse points, hardlinks,
+/// and swapped inodes).
 ///
 /// Returns `Ok(false)` if the file does not exist.
+#[allow(clippy::too_many_lines)]
 pub fn secure_remove_file(path: &Path) -> Result<bool, CliError> {
-    let meta = match fs::symlink_metadata(path) {
+    let parent_anchor = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => {
+            let parent_meta = match fs::symlink_metadata(parent) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(CliError::Io(err)),
+            };
+            if is_symlink_or_reparse(&parent_meta) || !parent_meta.is_dir() {
+                return Err(CliError::Config(format!(
+                    "refusing to scrub file inside symlinked or non-directory `{}`",
+                    parent.display()
+                )));
+            }
+            let handle = open_dir_nofollow(parent)?;
+            let canonical = fs::canonicalize(parent)?;
+            Some((parent.to_path_buf(), handle, canonical))
+        }
+        None => None,
+    };
+
+    let lstat = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(CliError::Io(err)),
     };
 
-    if meta.is_file() {
-        let len = usize::try_from(meta.len()).unwrap_or(0);
-        if len > 0
-            && let Ok(mut file) = OpenOptions::new().write(true).open(path)
-        {
-            let zeros = vec![0u8; len.min(64 * 1024)];
-            let mut remaining = len;
-            while remaining > 0 {
-                let chunk = remaining.min(zeros.len());
-                if file.write_all(&zeros[..chunk]).is_err() {
-                    break;
-                }
-                remaining -= chunk;
-            }
-            let _ = file.sync_all();
+    if is_symlink_or_reparse(&lstat) || !lstat.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing to scrub symbolic link or non-regular file `{}`",
+            path.display()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CliError::Config(format!(
+                "refusing to scrub symbolic link `{}`",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let handle_meta = file.metadata()?;
+    if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing to scrub symbolic link or non-regular file `{}`",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (handle_meta.dev(), handle_meta.ino()) != (lstat.dev(), lstat.ino()) {
+            return Err(CliError::Config(format!(
+                "refusing to scrub `{}` because file identity changed during open",
+                path.display()
+            )));
+        }
+        if handle_meta.nlink() != 1 {
+            return Err(CliError::Config(format!(
+                "refusing to scrub hardlinked file `{}` (nlink = {})",
+                path.display(),
+                handle_meta.nlink()
+            )));
+        }
+    }
+
+    let mut remaining = handle_meta.len();
+    if remaining > 0 {
+        let zeros = vec![0u8; 64 * 1024].into_boxed_slice();
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
+            file.write_all(&zeros[..chunk])?;
+            remaining -= chunk as u64;
+        }
+        file.sync_all()?;
+    }
+    drop(file);
+
+    if let Some((ref parent_path, ref parent_handle, ref parent_canonical)) = parent_anchor {
+        verify_dir_identity(parent_path, parent_handle, parent_canonical)?;
+    }
+
+    let pre_unlink = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if is_symlink_or_reparse(&pre_unlink) || !pre_unlink.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing to unlink `{}` because it was replaced with a symlink or non-regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_unlink.dev(), pre_unlink.ino()) != (handle_meta.dev(), handle_meta.ino()) {
+            return Err(CliError::Config(format!(
+                "refusing to unlink `{}` because file identity changed after scrub",
+                path.display()
+            )));
         }
     }
 
@@ -525,5 +943,66 @@ mod tests {
 
         session.purge();
         assert!(session.is_purged());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_remove_file_refuses_symlink_and_preserves_target() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let sentinel = tmp.path().join("sentinel.txt");
+        fs::write(&sentinel, b"DO_NOT_SCRUB_ME").unwrap();
+
+        let link = tmp.path().join("session.json");
+        symlink(&sentinel, &link).unwrap();
+
+        let err = secure_remove_file(&link).unwrap_err();
+        assert!(matches!(err, CliError::Config(_)));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_SCRUB_ME");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_remove_file_rejects_hardlinked_file() {
+        let tmp = tempdir().unwrap();
+        let original = tmp.path().join("original.txt");
+        let hardlink = tmp.path().join("hardlink.txt");
+        fs::write(&original, b"KEEP_INTACT").unwrap();
+        fs::hard_link(&original, &hardlink).unwrap();
+
+        let err = secure_remove_file(&hardlink).unwrap_err();
+        assert!(matches!(err, CliError::Config(_)));
+        assert_eq!(fs::read(&original).unwrap(), b"KEEP_INTACT");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_store_rejects_symlinked_and_group_writable_config_dir() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let symlink_dir = tmp.path().join("link-cfg");
+        symlink(&real_dir, &symlink_dir).unwrap();
+
+        let symlink_store = SessionStore::new(symlink_dir.clone());
+        assert!(matches!(
+            ensure_secure_dir(&symlink_dir),
+            Err(CliError::Config(_))
+        ));
+        assert!(matches!(symlink_store.clear(), Err(CliError::Config(_))));
+        assert!(matches!(
+            symlink_store.load_optional(),
+            Err(CliError::Config(_))
+        ));
+
+        let wide_dir = tmp.path().join("wide-cfg");
+        fs::create_dir(&wide_dir).unwrap();
+        fs::write(wide_dir.join(SESSION_FILENAME), b"{}").unwrap();
+        fs::set_permissions(&wide_dir, fs::Permissions::from_mode(0o770)).unwrap();
+        let wide_store = SessionStore::new(wide_dir);
+        assert!(matches!(wide_store.clear(), Err(CliError::Config(_))));
     }
 }

@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod error;
 pub mod gdrive;
+pub(crate) mod http_bounds;
 pub mod mock;
 pub mod nextcloud;
 pub mod nextcloud_webdav;
@@ -30,15 +31,17 @@ pub use gdrive::{
     DEFAULT_WATCH_POLL_INTERVAL, GOOGLE_DRIVE_API_BASE_URL, GOOGLE_DRIVE_FOLDER_MIME_TYPE,
     GOOGLE_DRIVE_RESUMABLE_CHUNK_GRANULARITY, GOOGLE_DRIVE_UPLOAD_BASE_URL,
     GOOGLE_DRIVE_VEIL_ROOT_FOLDER, GoogleDriveConfig, GoogleDriveRoot, GoogleDriveStorageBackend,
-    StaticTokenProvider, TokenProvider as GoogleDriveTokenProvider,
+    MAX_GDRIVE_CHANGE_PAGES_PER_POLL, MAX_GDRIVE_LIST_PAGES, StaticTokenProvider,
+    TokenProvider as GoogleDriveTokenProvider,
 };
 pub use mock::{
     DEFAULT_CLOCK_STEP_MS, DEFAULT_EPOCH_MS, DEFAULT_EVENT_CAPACITY, InMemoryBlobStore, MockConfig,
 };
 pub use nextcloud::{
-    DEFAULT_READ_CHUNK_SIZE, DEFAULT_WATCH_INTERVAL, NEXTCLOUD_CONFLICT_MARKER,
-    NEXTCLOUD_VEIL_ROOT_DIR, NEXTCLOUD_VFS_SUFFIX, NextcloudSyncBackend, NextcloudSyncConfig,
-    NextcloudWebDavHook, NextcloudWebDavHookConfig, parse_nextcloud_conflict_filename,
+    DEFAULT_MAX_DIR_ENTRIES, DEFAULT_READ_CHUNK_SIZE, DEFAULT_WATCH_INTERVAL,
+    NEXTCLOUD_CONFLICT_MARKER, NEXTCLOUD_VEIL_ROOT_DIR, NEXTCLOUD_VFS_SUFFIX, NextcloudSyncBackend,
+    NextcloudSyncConfig, NextcloudWebDavHook, NextcloudWebDavHookConfig,
+    parse_nextcloud_conflict_filename,
 };
 pub use nextcloud_webdav::{
     DEFAULT_NEXTCLOUD_CHUNK_SIZE, DEFAULT_NEXTCLOUD_CHUNK_THRESHOLD,
@@ -61,7 +64,7 @@ pub use onedrive::{
 };
 pub use s3::{
     DEFAULT_S3_CONNECT_TIMEOUT, DEFAULT_S3_MULTIPART_PART_SIZE, DEFAULT_S3_REQUEST_TIMEOUT,
-    DEFAULT_S3_WATCH_INTERVAL, MAX_S3_MULTIPART_PARTS, MAX_S3_WATCH_BACKOFF,
+    DEFAULT_S3_WATCH_INTERVAL, MAX_S3_LIST_PAGES, MAX_S3_MULTIPART_PARTS, MAX_S3_WATCH_BACKOFF,
     MIN_S3_MULTIPART_PART_SIZE, S3Credentials, S3StorageBackend, S3StorageConfig, SecretString,
 };
 pub use stream::{AsyncByteStream, BLOB_CONTENT_TYPE, BlobStream, BoxFuture};

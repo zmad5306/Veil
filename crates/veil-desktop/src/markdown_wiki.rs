@@ -59,14 +59,36 @@ pub const MAX_FRONTMATTER_EMOJI_CHARS: usize = 16;
 pub const MAX_MARKDOWN_NESTING_DEPTH: usize = 16;
 /// Maximum columns parsed in a single GFM pipe table.
 pub const MAX_TABLE_COLUMNS: usize = 64;
+/// Maximum body rows parsed in a single GFM pipe table.
+pub const MAX_TABLE_ROWS: usize = 2_000;
+/// Maximum cumulative cells parsed across all GFM pipe tables in a single document.
+pub const MAX_TABLE_CELLS: usize = 20_000;
+/// Maximum lines allowed in a single Markdown document before line splitting.
+pub const MAX_MARKDOWN_LINES: usize = 50_000;
+/// Maximum Table-of-Contents heading entries collected per Markdown document.
+pub const MAX_TOC_HEADINGS: usize = 2_048;
+/// Maximum items parsed in a single Markdown list block.
+pub const MAX_LIST_ITEMS: usize = 4_096;
 /// Maximum top-level / nested blocks emitted per Markdown document.
 pub const MAX_MARKDOWN_BLOCKS: usize = 16_384;
+/// Maximum total inline AST nodes emitted across a single Markdown document.
+pub const MAX_MARKDOWN_INLINE_NODES: usize = 65_536;
 /// Maximum byte length of a single wiki page filename segment.
 pub const MAX_WIKI_SEGMENT_BYTES: usize = 200;
 /// Maximum byte length inspected inside an angle-bracket autolink `<...>`.
 const MAX_AUTOLINK_BYTES: usize = 2048;
 /// Maximum byte length of a Markdown reference link label `[ref]`.
 const MAX_REF_KEY_BYTES: usize = 512;
+/// Maximum byte length of a single reference-link destination URL.
+pub const MAX_REF_URL_BYTES: usize = 2_048;
+/// Maximum cumulative bytes stored across all reference-link definitions in one document.
+pub const MAX_TOTAL_REF_DEF_BYTES: usize = 128 * 1024;
+/// Maximum cumulative bytes of resolved URLs emitted across inline link/image AST nodes.
+pub const MAX_TOTAL_INLINE_URL_BYTES: usize = 1024 * 1024;
+/// Maximum total folder + page nodes emitted by [`build_wiki_tree`].
+pub const MAX_WIKI_TREE_NODES: usize = 25_000;
+/// Maximum cumulative virtual path bytes accepted by [`build_wiki_tree`].
+pub const MAX_WIKI_TREE_PATH_BYTES: usize = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Part A: Collectives Wiki Tree Indexer & Link Resolution
@@ -289,6 +311,20 @@ struct WikiFolderBuilder {
 }
 
 impl WikiFolderBuilder {
+    fn count_missing_folders(&self, folder_segments: &[String]) -> (usize, usize) {
+        let mut cur = self;
+        for (idx, seg) in folder_segments.iter().enumerate() {
+            if let Some(child) = cur.subfolders.get(seg) {
+                cur = child;
+            } else {
+                let remaining = &folder_segments[idx..];
+                let bytes: usize = remaining.iter().map(|s| s.len().saturating_add(1)).sum();
+                return (remaining.len(), bytes);
+            }
+        }
+        (0, 0)
+    }
+
     fn insert(&mut self, folder_segments: &[String], entry: WorkspaceBrowserEntryDto) {
         if let Some((first, rest)) = folder_segments.split_first() {
             self.subfolders
@@ -422,7 +458,8 @@ fn split_bounded_folder_segments(virtual_path: &str) -> Vec<String> {
 /// Builds a deterministic Collectives-compatible in-memory wiki tree from decrypted
 /// workspace entries, handling `Readme.md` / `README.md` / `index.md` folder landing pages,
 /// virtual folder sections, dual-path coexistence (`/Section.md` and `/Section/Sub.md`),
-/// and `MAX_TREE_DEPTH` clamping.
+/// `MAX_TREE_DEPTH` clamping, and aggregate node / path-byte `DoS` budgets
+/// ([`MAX_WIKI_TREE_NODES`], [`MAX_WIKI_TREE_PATH_BYTES`]).
 #[must_use]
 pub fn build_wiki_tree(
     workspace_id: &str,
@@ -430,15 +467,47 @@ pub fn build_wiki_tree(
     access_mode: CapabilityAccessMode,
     entries: &[WorkspaceBrowserEntryDto],
 ) -> WorkspaceWikiTreeDto {
+    build_wiki_tree_with_limits(
+        workspace_id,
+        display_name,
+        access_mode,
+        entries,
+        MAX_WIKI_TREE_NODES,
+        MAX_WIKI_TREE_PATH_BYTES,
+    )
+}
+
+fn build_wiki_tree_with_limits(
+    workspace_id: &str,
+    display_name: &str,
+    access_mode: CapabilityAccessMode,
+    entries: &[WorkspaceBrowserEntryDto],
+    max_nodes: usize,
+    max_path_bytes: usize,
+) -> WorkspaceWikiTreeDto {
     let mut root = WikiFolderBuilder::default();
     let mut total_pages = 0usize;
+    let mut allocated_nodes = 0usize;
+    let mut allocated_path_bytes = 0usize;
 
     for entry in entries {
         if !is_markdown_virtual_path(&entry.virtual_path) {
             continue;
         }
-        total_pages += 1;
         let folder_segments = split_bounded_folder_segments(&entry.virtual_path);
+        let (new_folders, new_folder_bytes) = root.count_missing_folders(&folder_segments);
+        let next_nodes = allocated_nodes
+            .saturating_add(new_folders)
+            .saturating_add(1);
+        let next_path_bytes = allocated_path_bytes
+            .saturating_add(new_folder_bytes)
+            .saturating_add(entry.virtual_path.len());
+        if next_nodes > max_nodes || next_path_bytes > max_path_bytes {
+            continue;
+        }
+        allocated_nodes = next_nodes;
+        allocated_path_bytes = next_path_bytes;
+        total_pages += 1;
         root.insert(&folder_segments, entry.clone());
     }
 
@@ -1951,12 +2020,44 @@ fn has_url_scheme(raw: &str) -> bool {
     fail_closed || extract_url_scheme(&norm).is_some()
 }
 
+#[derive(Clone)]
 enum ClassifiedUrl {
     Internal {
         target: String,
         fragment: Option<String>,
     },
     Blocked(BlockedUrlReason),
+}
+
+struct CachedRefLink {
+    raw_url: String,
+    classified: ClassifiedUrl,
+    image_block_reason: BlockedUrlReason,
+}
+
+enum ResolvedRefLink {
+    Internal {
+        target: String,
+        fragment: Option<String>,
+    },
+    InternalOverBudget,
+    Blocked {
+        display_target: String,
+        reason: BlockedUrlReason,
+    },
+}
+
+fn exceeds_markdown_line_limit(raw: &str, max_lines: usize) -> bool {
+    let mut lines = 1usize;
+    for &b in raw.as_bytes() {
+        if b == b'\n' {
+            lines += 1;
+            if lines > max_lines {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn classify_markdown_url(raw: &str) -> ClassifiedUrl {
@@ -2027,11 +2128,15 @@ fn classify_markdown_url(raw: &str) -> ClassifiedUrl {
 struct ParserState {
     seen_slugs: BTreeMap<String, usize>,
     toc: Vec<WikiTocEntryDto>,
-    ref_links: BTreeMap<String, String>,
+    ref_links: BTreeMap<String, CachedRefLink>,
     max_ref_key_len: usize,
+    total_ref_def_bytes: usize,
+    inline_url_bytes: usize,
+    table_cell_count: usize,
     first_h1: Option<String>,
     blocked_external_count: usize,
     block_count: usize,
+    inline_node_count: usize,
 }
 
 impl ParserState {
@@ -2041,10 +2146,31 @@ impl ParserState {
             toc: Vec::new(),
             ref_links: BTreeMap::new(),
             max_ref_key_len: 0,
+            total_ref_def_bytes: 0,
+            inline_url_bytes: 0,
+            table_cell_count: 0,
             first_h1: None,
             blocked_external_count: 0,
             block_count: 0,
+            inline_node_count: 0,
         }
+    }
+
+    fn try_consume_inline_node(&mut self) -> bool {
+        if self.inline_node_count >= MAX_MARKDOWN_INLINE_NODES {
+            return false;
+        }
+        self.inline_node_count += 1;
+        true
+    }
+
+    fn try_consume_inline_url_bytes(&mut self, len: usize) -> bool {
+        let next = self.inline_url_bytes.saturating_add(len);
+        if next > MAX_TOTAL_INLINE_URL_BYTES {
+            return false;
+        }
+        self.inline_url_bytes = next;
+        true
     }
 }
 
@@ -2182,7 +2308,7 @@ fn parse_ref_link_def(line: &str) -> Option<(String, String)> {
     } else {
         rest.to_owned()
     };
-    if url.is_empty() {
+    if url.is_empty() || url.len() > MAX_REF_URL_BYTES {
         None
     } else {
         Some((label, url))
@@ -2513,7 +2639,7 @@ fn extract_inline_link_destination(raw_field: &str) -> &str {
 
 #[allow(clippy::too_many_lines)]
 fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<MarkdownInlineDto> {
-    if depth >= MAX_MARKDOWN_NESTING_DEPTH {
+    if depth >= MAX_MARKDOWN_NESTING_DEPTH || state.inline_node_count >= MAX_MARKDOWN_INLINE_NODES {
         return if input.is_empty() {
             Vec::new()
         } else {
@@ -2545,6 +2671,10 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
     let mut paren_cache: Option<HashMap<usize, usize>> = None;
 
     while i < bytes.len() {
+        if state.inline_node_count >= MAX_MARKDOWN_INLINE_NODES {
+            push_text(&mut out, &input[i..]);
+            break;
+        }
         let rest = &input[i..];
 
         // 1. Backslash escape
@@ -2575,6 +2705,7 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                 } else {
                     code_raw
                 };
+                let _ = state.try_consume_inline_node();
                 out.push(MarkdownInlineDto::Code {
                     code: code.to_owned(),
                 });
@@ -2603,9 +2734,15 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                     ClassifiedUrl::Internal { .. } => BlockedUrlReason::ExternalMediaPolicy,
                 };
                 state.blocked_external_count += 1;
+                let _ = state.try_consume_inline_node();
+                let display_src = if state.try_consume_inline_url_bytes(raw_src.len()) {
+                    raw_src.to_owned()
+                } else {
+                    String::new()
+                };
                 out.push(MarkdownInlineDto::BlockedImage {
                     alt: alt.to_owned(),
-                    display_src: raw_src.to_owned(),
+                    display_src,
                     reason,
                 });
                 i = url_end_abs + 1;
@@ -2630,27 +2767,52 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                 } else {
                     ref_key_raw
                 };
-                let resolved_url = if !state.ref_links.is_empty()
+                let cached_hit = if !state.ref_links.is_empty()
                     && !key_src.is_empty()
                     && key_src.len() <= state.max_ref_key_len
                 {
                     let lookup_key = key_src.to_ascii_lowercase();
-                    state
-                        .ref_links
-                        .get(&lookup_key)
-                        .cloned()
-                        .unwrap_or(lookup_key)
+                    state.ref_links.get(&lookup_key).map(|cached| {
+                        let within_budget =
+                            state.inline_url_bytes.saturating_add(cached.raw_url.len())
+                                <= MAX_TOTAL_INLINE_URL_BYTES;
+                        let url = if within_budget {
+                            Some(cached.raw_url.clone())
+                        } else {
+                            None
+                        };
+                        (url, cached.image_block_reason)
+                    })
                 } else {
-                    key_src.to_owned()
+                    None
                 };
-                let reason = match classify_markdown_url(&resolved_url) {
-                    ClassifiedUrl::Blocked(r) => r,
-                    ClassifiedUrl::Internal { .. } => BlockedUrlReason::ExternalMediaPolicy,
+                let (display_src, reason) = if let Some((maybe_url, reason)) = cached_hit {
+                    let display_src = match maybe_url {
+                        Some(url) => {
+                            state.inline_url_bytes =
+                                state.inline_url_bytes.saturating_add(url.len());
+                            url
+                        }
+                        None => String::new(),
+                    };
+                    (display_src, reason)
+                } else {
+                    let reason = match classify_markdown_url(key_src) {
+                        ClassifiedUrl::Blocked(r) => r,
+                        ClassifiedUrl::Internal { .. } => BlockedUrlReason::ExternalMediaPolicy,
+                    };
+                    let display_src = if state.try_consume_inline_url_bytes(key_src.len()) {
+                        key_src.to_owned()
+                    } else {
+                        String::new()
+                    };
+                    (display_src, reason)
                 };
                 state.blocked_external_count += 1;
+                let _ = state.try_consume_inline_node();
                 out.push(MarkdownInlineDto::BlockedImage {
                     alt: alt.to_owned(),
-                    display_src: resolved_url,
+                    display_src,
                     reason,
                 });
                 i = ref_end_abs + 1;
@@ -2665,15 +2827,31 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                 let trimmed_alt = alt.trim();
                 if !trimmed_alt.is_empty() && trimmed_alt.len() <= state.max_ref_key_len {
                     let shortcut_key = trimmed_alt.to_ascii_lowercase();
-                    if let Some(resolved_url) = state.ref_links.get(&shortcut_key).cloned() {
-                        let reason = match classify_markdown_url(&resolved_url) {
-                            ClassifiedUrl::Blocked(r) => r,
-                            ClassifiedUrl::Internal { .. } => BlockedUrlReason::ExternalMediaPolicy,
+                    let cached_hit = state.ref_links.get(&shortcut_key).map(|cached| {
+                        let within_budget =
+                            state.inline_url_bytes.saturating_add(cached.raw_url.len())
+                                <= MAX_TOTAL_INLINE_URL_BYTES;
+                        let url = if within_budget {
+                            Some(cached.raw_url.clone())
+                        } else {
+                            None
+                        };
+                        (url, cached.image_block_reason)
+                    });
+                    if let Some((maybe_url, reason)) = cached_hit {
+                        let display_src = match maybe_url {
+                            Some(url) => {
+                                state.inline_url_bytes =
+                                    state.inline_url_bytes.saturating_add(url.len());
+                                url
+                            }
+                            None => String::new(),
                         };
                         state.blocked_external_count += 1;
+                        let _ = state.try_consume_inline_node();
                         out.push(MarkdownInlineDto::BlockedImage {
                             alt: alt.to_owned(),
-                            display_src: resolved_url,
+                            display_src,
                             reason,
                         });
                         i = after_alt_idx;
@@ -2702,18 +2880,30 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                             .filter(|l| !l.is_empty())
                             .unwrap_or(raw_target)
                             .to_owned();
-                        out.push(MarkdownInlineDto::InternalLink {
-                            label: vec![MarkdownInlineDto::Text { text: label_text }],
-                            target,
-                            is_wikilink: true,
-                            fragment,
-                        });
+                        let _ = state.try_consume_inline_node();
+                        if state.try_consume_inline_url_bytes(target.len()) {
+                            out.push(MarkdownInlineDto::InternalLink {
+                                label: vec![MarkdownInlineDto::Text { text: label_text }],
+                                target,
+                                is_wikilink: true,
+                                fragment,
+                            });
+                        } else {
+                            out.push(MarkdownInlineDto::Text { text: label_text });
+                        }
                     }
                     ClassifiedUrl::Blocked(reason) => {
                         state.blocked_external_count += 1;
+                        let _ = state.try_consume_inline_node();
+                        let display_target = if state.try_consume_inline_url_bytes(raw_target.len())
+                        {
+                            raw_target.to_owned()
+                        } else {
+                            String::new()
+                        };
                         out.push(MarkdownInlineDto::BlockedExternalLink {
                             label: custom_label.unwrap_or(raw_target).to_owned(),
-                            display_target: raw_target.to_owned(),
+                            display_target,
                             reason,
                         });
                     }
@@ -2738,19 +2928,30 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                     extract_inline_link_destination(&input[after_label_idx + 1..url_end_abs]);
                 match classify_markdown_url(raw_url) {
                     ClassifiedUrl::Internal { target, fragment } => {
+                        let _ = state.try_consume_inline_node();
                         let label = parse_inlines(label_raw, state, depth + 1);
-                        out.push(MarkdownInlineDto::InternalLink {
-                            label,
-                            target,
-                            is_wikilink: false,
-                            fragment,
-                        });
+                        if state.try_consume_inline_url_bytes(target.len()) {
+                            out.push(MarkdownInlineDto::InternalLink {
+                                label,
+                                target,
+                                is_wikilink: false,
+                                fragment,
+                            });
+                        } else {
+                            out.extend(label);
+                        }
                     }
                     ClassifiedUrl::Blocked(reason) => {
                         state.blocked_external_count += 1;
+                        let _ = state.try_consume_inline_node();
+                        let display_target = if state.try_consume_inline_url_bytes(raw_url.len()) {
+                            raw_url.to_owned()
+                        } else {
+                            String::new()
+                        };
                         out.push(MarkdownInlineDto::BlockedExternalLink {
                             label: label_raw.to_owned(),
-                            display_target: raw_url.to_owned(),
+                            display_target,
                             reason,
                         });
                     }
@@ -2778,9 +2979,45 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                 };
                 if !key_src.is_empty() && key_src.len() <= state.max_ref_key_len {
                     let lookup_key = key_src.to_ascii_lowercase();
-                    if let Some(resolved_url) = state.ref_links.get(&lookup_key).cloned() {
-                        match classify_markdown_url(&resolved_url) {
-                            ClassifiedUrl::Internal { target, fragment } => {
+                    let resolved =
+                        state
+                            .ref_links
+                            .get(&lookup_key)
+                            .map(|cached| match &cached.classified {
+                                ClassifiedUrl::Internal { target, fragment } => {
+                                    if state.inline_url_bytes.saturating_add(target.len())
+                                        <= MAX_TOTAL_INLINE_URL_BYTES
+                                    {
+                                        ResolvedRefLink::Internal {
+                                            target: target.clone(),
+                                            fragment: fragment.clone(),
+                                        }
+                                    } else {
+                                        ResolvedRefLink::InternalOverBudget
+                                    }
+                                }
+                                ClassifiedUrl::Blocked(reason) => {
+                                    let display_target = if state
+                                        .inline_url_bytes
+                                        .saturating_add(cached.raw_url.len())
+                                        <= MAX_TOTAL_INLINE_URL_BYTES
+                                    {
+                                        cached.raw_url.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    ResolvedRefLink::Blocked {
+                                        display_target,
+                                        reason: *reason,
+                                    }
+                                }
+                            });
+                    if let Some(resolved) = resolved {
+                        match resolved {
+                            ResolvedRefLink::Internal { target, fragment } => {
+                                state.inline_url_bytes =
+                                    state.inline_url_bytes.saturating_add(target.len());
+                                let _ = state.try_consume_inline_node();
                                 let label = parse_inlines(label_raw, state, depth + 1);
                                 out.push(MarkdownInlineDto::InternalLink {
                                     label,
@@ -2789,11 +3026,22 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                                     fragment,
                                 });
                             }
-                            ClassifiedUrl::Blocked(reason) => {
+                            ResolvedRefLink::InternalOverBudget => {
+                                let _ = state.try_consume_inline_node();
+                                let label = parse_inlines(label_raw, state, depth + 1);
+                                out.extend(label);
+                            }
+                            ResolvedRefLink::Blocked {
+                                display_target,
+                                reason,
+                            } => {
+                                state.inline_url_bytes =
+                                    state.inline_url_bytes.saturating_add(display_target.len());
                                 state.blocked_external_count += 1;
+                                let _ = state.try_consume_inline_node();
                                 out.push(MarkdownInlineDto::BlockedExternalLink {
                                     label: label_raw.to_owned(),
-                                    display_target: resolved_url,
+                                    display_target,
                                     reason,
                                 });
                             }
@@ -2824,9 +3072,15 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                         ClassifiedUrl::Internal { .. } => BlockedUrlReason::ExternalNetwork,
                     };
                     state.blocked_external_count += 1;
+                    let _ = state.try_consume_inline_node();
+                    let display_target = if state.try_consume_inline_url_bytes(candidate.len()) {
+                        candidate.to_owned()
+                    } else {
+                        String::new()
+                    };
                     out.push(MarkdownInlineDto::BlockedExternalLink {
                         label: candidate.to_owned(),
-                        display_target: candidate.to_owned(),
+                        display_target,
                         reason,
                     });
                     i = gt_abs + 1;
@@ -2847,6 +3101,7 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
             if let Some(end_abs) = end_opt
                 && end_abs > i + 2
             {
+                let _ = state.try_consume_inline_node();
                 let children = parse_inlines(&input[i + 2..end_abs], state, depth + 1);
                 out.push(MarkdownInlineDto::Strong { children });
                 i = end_abs + 2;
@@ -2860,6 +3115,7 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
             && let Some(end_abs) = next_strike_tilde.find_from(input, i + 2, "~~")
             && end_abs > i + 2
         {
+            let _ = state.try_consume_inline_node();
             let children = parse_inlines(&input[i + 2..end_abs], state, depth + 1);
             out.push(MarkdownInlineDto::Strikethrough { children });
             i = end_abs + 2;
@@ -2885,6 +3141,7 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
                 {
                     let inner = &input[i + 1..end_abs];
                     if !inner.starts_with(' ') && !inner.ends_with(' ') {
+                        let _ = state.try_consume_inline_node();
                         let children = parse_inlines(inner, state, depth + 1);
                         out.push(MarkdownInlineDto::Emphasis { children });
                         i = end_abs + 1;
@@ -2896,6 +3153,7 @@ fn parse_inlines(input: &str, state: &mut ParserState, depth: usize) -> Vec<Mark
 
         // 10. Hard line break `\n`
         if bytes[i] == b'\n' {
+            let _ = state.try_consume_inline_node();
             out.push(MarkdownInlineDto::LineBreak);
             i += 1;
             continue;
@@ -3017,7 +3275,7 @@ fn parse_blocks(
             if level == 1 && state.first_h1.is_none() && !plain_text.trim().is_empty() {
                 state.first_h1 = Some(plain_text.trim().to_owned());
             }
-            if level <= 4 {
+            if level <= 4 && state.toc.len() < MAX_TOC_HEADINGS {
                 state.toc.push(WikiTocEntryDto {
                     level,
                     slug: slug.clone(),
@@ -3092,37 +3350,53 @@ fn parse_blocks(
             && line.contains('|')
             && let Some(alignments) = parse_table_separator(lines[i + 1].1)
         {
-            // 6. GFM Pipe Table
+            // 6. GFM Pipe Table (bounded by cumulative MAX_TABLE_CELLS across all tables)
             let col_count = alignments.len();
-            let raw_headers = split_table_cells(line);
-            let mut headers = Vec::with_capacity(col_count);
-            for col in 0..col_count {
-                let cell = raw_headers.get(col).map_or("", String::as_str);
-                headers.push(parse_inlines(cell, state, 0));
-            }
-            i += 2;
-            let mut rows = Vec::new();
-            while i < lines.len() {
-                let row_line = lines[i].1;
-                if row_line.trim().is_empty() || !row_line.contains('|') {
-                    break;
+            if state.table_cell_count.saturating_add(col_count) > MAX_TABLE_CELLS {
+                i += 2;
+                while i < lines.len() && !lines[i].1.trim().is_empty() && lines[i].1.contains('|') {
+                    i += 1;
                 }
-                let raw_cells = split_table_cells(row_line);
-                let mut row = Vec::with_capacity(col_count);
+            } else {
+                state.table_cell_count += col_count;
+                let raw_headers = split_table_cells(line);
+                let mut headers = Vec::with_capacity(col_count);
                 for col in 0..col_count {
-                    let cell = raw_cells.get(col).map_or("", String::as_str);
-                    row.push(parse_inlines(cell, state, 0));
+                    let cell = raw_headers.get(col).map_or("", String::as_str);
+                    headers.push(parse_inlines(cell, state, 0));
                 }
-                rows.push(row);
-                i += 1;
+                i += 2;
+                let mut rows = Vec::new();
+                while i < lines.len() && rows.len() < MAX_TABLE_ROWS {
+                    let row_line = lines[i].1;
+                    if row_line.trim().is_empty() || !row_line.contains('|') {
+                        break;
+                    }
+                    if state.table_cell_count.saturating_add(col_count) > MAX_TABLE_CELLS {
+                        break;
+                    }
+                    state.table_cell_count += col_count;
+                    let raw_cells = split_table_cells(row_line);
+                    let mut row = Vec::with_capacity(col_count);
+                    for col in 0..col_count {
+                        let cell = raw_cells.get(col).map_or("", String::as_str);
+                        row.push(parse_inlines(cell, state, 0));
+                    }
+                    rows.push(row);
+                    i += 1;
+                }
+                // Skip any remaining excess table lines so they don't re-enter as separate blocks.
+                while i < lines.len() && !lines[i].1.trim().is_empty() && lines[i].1.contains('|') {
+                    i += 1;
+                }
+                state.block_count += 1;
+                blocks.push(MarkdownBlockDto::Table {
+                    headers,
+                    alignments,
+                    rows,
+                    source_line: src_line,
+                });
             }
-            state.block_count += 1;
-            blocks.push(MarkdownBlockDto::Table {
-                headers,
-                alignments,
-                rows,
-                source_line: src_line,
-            });
         } else if let Some(first_marker) = parse_list_marker(line) {
             // 7. Ordered / Unordered List + Task Checklists
             let base_indent = first_marker.indent;
@@ -3130,7 +3404,7 @@ fn parse_blocks(
             let start = first_marker.start;
             let mut items = Vec::new();
 
-            while i < lines.len() {
+            while i < lines.len() && items.len() < MAX_LIST_ITEMS {
                 let (item_line_num, item_line) = lines[i];
                 let Some(marker) = parse_list_marker(item_line) else {
                     break;
@@ -3243,6 +3517,11 @@ pub fn parse_markdown_document(
             "markdown document cannot contain NUL bytes".to_owned(),
         ));
     }
+    if exceeds_markdown_line_limit(raw, MAX_MARKDOWN_LINES) {
+        return Err(DesktopError::InvalidInput(format!(
+            "markdown document exceeds maximum line count of {MAX_MARKDOWN_LINES}"
+        )));
+    }
 
     let (frontmatter, body, body_start_line) = extract_frontmatter_and_body(raw);
     let lines: Vec<(usize, &str)> = body
@@ -3252,7 +3531,8 @@ pub fn parse_markdown_document(
         .collect();
 
     let mut state = ParserState::new();
-    // Pre-pass: collect reference link definitions `[id]: url` outside fenced code blocks.
+    // Pre-pass: collect reference link definitions `[id]: url` outside fenced code blocks,
+    // caching URL classification ONCE per definition and enforcing total ref-definition byte caps.
     let mut in_fence: Option<(char, usize)> = None;
     for (_, line) in &lines {
         if let Some((marker, count)) = in_fence {
@@ -3269,9 +3549,25 @@ pub fn parse_markdown_document(
             && let Some((key, url)) = parse_ref_link_def(line)
         {
             let key_len = key.len();
-            if let std::collections::btree_map::Entry::Vacant(entry) = state.ref_links.entry(key) {
+            let entry_bytes = key_len.saturating_add(url.len());
+            if state.total_ref_def_bytes.saturating_add(entry_bytes) <= MAX_TOTAL_REF_DEF_BYTES
+                && !state.ref_links.contains_key(&key)
+            {
+                let classified = classify_markdown_url(&url);
+                let image_block_reason = match &classified {
+                    ClassifiedUrl::Blocked(r) => *r,
+                    ClassifiedUrl::Internal { .. } => BlockedUrlReason::ExternalMediaPolicy,
+                };
                 state.max_ref_key_len = state.max_ref_key_len.max(key_len);
-                entry.insert(url);
+                state.total_ref_def_bytes += entry_bytes;
+                state.ref_links.insert(
+                    key,
+                    CachedRefLink {
+                        raw_url: url,
+                        classified,
+                        image_block_reason,
+                    },
+                );
             }
         }
     }
@@ -3484,7 +3780,7 @@ async fn read_decrypted_manifest_snapshot(
     let (manifest_bytes, _) = backend
         .get_blob(&mctx.manifest_addr)
         .await?
-        .into_bytes()
+        .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
         .await?;
     let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
     let manifest = mctx
@@ -4557,7 +4853,7 @@ pub async fn wiki_create_subpage_inner(
             let (parent_ct_bytes, parent_orig_blob_meta) = backend
                 .get_blob(&parent_blob_addr)
                 .await?
-                .into_bytes()
+                .into_bytes_bounded(crate::state::MAX_DOCUMENT_BLOB_BYTES)
                 .await?;
             let sealed_parent = SealedBlob {
                 workspace_id: crypto_ws_id.clone(),
@@ -5875,5 +6171,175 @@ Raw HTML: <script>alert(1)</script> <img src=x onerror=alert(1)> <svg/onload=ale
             &manifest,
             "/Tie/index.md"
         ));
+    }
+
+    #[test]
+    fn parse_markdown_document_bounds_inline_nodes_and_table_rows() {
+        use std::fmt::Write as _;
+
+        fn count_inlines(nodes: &[MarkdownInlineDto]) -> usize {
+            nodes
+                .iter()
+                .map(|n| {
+                    1 + match n {
+                        MarkdownInlineDto::Strong { children }
+                        | MarkdownInlineDto::Emphasis { children }
+                        | MarkdownInlineDto::Strikethrough { children }
+                        | MarkdownInlineDto::InternalLink {
+                            label: children, ..
+                        } => count_inlines(children),
+                        _ => 0,
+                    }
+                })
+                .sum()
+        }
+
+        // 100k inline emphasis spans degrade gracefully to literal text after MAX_MARKDOWN_INLINE_NODES.
+        let massive_inlines = "*a* ".repeat(MAX_MARKDOWN_INLINE_NODES + 5_000);
+        let parsed = parse_markdown_document(&massive_inlines, "Bomb").unwrap();
+        let total_non_text_inline_nodes: usize = parsed
+            .blocks
+            .iter()
+            .map(|b| match b {
+                MarkdownBlockDto::Paragraph { inlines, .. } => count_inlines(inlines),
+                _ => 0,
+            })
+            .sum();
+        assert!(total_non_text_inline_nodes <= MAX_MARKDOWN_INLINE_NODES * 3);
+
+        // Table with MAX_TABLE_ROWS + 50 rows is bounded cleanly at MAX_TABLE_ROWS.
+        let mut big_table = String::from("| H1 | H2 |\n| --- | --- |\n");
+        for r in 0..(MAX_TABLE_ROWS + 50) {
+            let _ = writeln!(big_table, "| r{r} | v{r} |");
+        }
+        let parsed_table = parse_markdown_document(&big_table, "Table").unwrap();
+        let MarkdownBlockDto::Table { rows, .. } = &parsed_table.blocks[0] else {
+            panic!("expected Table block");
+        };
+        assert_eq!(rows.len(), MAX_TABLE_ROWS);
+    }
+
+    #[test]
+    fn parse_markdown_document_rejects_line_bomb_bounds_ref_urls_tables_and_toc() {
+        use std::fmt::Write as _;
+
+        // 1. Pre-split line bomb (> MAX_MARKDOWN_LINES) rejected cleanly before splitting.
+        let line_bomb = "\n".repeat(MAX_MARKDOWN_LINES + 5);
+        assert!(parse_markdown_document(&line_bomb, "LineBomb").is_err());
+
+        // 2. Oversized ref-link destination (> MAX_REF_URL_BYTES) is ignored safely.
+        let huge_ref_doc = format!(
+            "[a]: https://example.com/{}\n\n{}",
+            "x".repeat(MAX_REF_URL_BYTES + 200),
+            "[a][a] ".repeat(100)
+        );
+        let parsed_huge_ref = parse_markdown_document(&huge_ref_doc, "HugeRef").unwrap();
+        assert_eq!(parsed_huge_ref.blocked_external_count, 0);
+
+        // 3. Repeated references to a max-size percent-encoded URL use cached classification
+        //    and respect cumulative MAX_TOTAL_INLINE_URL_BYTES.
+        let encoded_ref_doc = format!(
+            "[a]: https://example.com/{}\n\n{}",
+            "%25".repeat(600),
+            "[a][a] ".repeat(1_500)
+        );
+        let parsed_ref = parse_markdown_document(&encoded_ref_doc, "EncodedRef").unwrap();
+        assert_eq!(parsed_ref.blocked_external_count, 1_500);
+        let total_display_bytes: usize = parsed_ref
+            .blocks
+            .iter()
+            .map(|b| match b {
+                MarkdownBlockDto::Paragraph { inlines, .. } => inlines
+                    .iter()
+                    .map(|n| match n {
+                        MarkdownInlineDto::BlockedExternalLink { display_target, .. } => {
+                            display_target.len()
+                        }
+                        _ => 0,
+                    })
+                    .sum(),
+                _ => 0,
+            })
+            .sum();
+        assert!(total_display_bytes <= MAX_TOTAL_INLINE_URL_BYTES);
+
+        // 4. Multi-table GFM cell bomb is strictly capped at cumulative MAX_TABLE_CELLS.
+        let header = format!(
+            "|{}|\n|{}|\n",
+            (0..MAX_TABLE_COLUMNS)
+                .map(|c| format!("H{c}"))
+                .collect::<Vec<_>>()
+                .join("|"),
+            (0..MAX_TABLE_COLUMNS)
+                .map(|_| "---")
+                .collect::<Vec<_>>()
+                .join("|"),
+        );
+        let mut multi_table = String::new();
+        for _ in 0..10 {
+            multi_table.push_str(&header);
+            for _ in 0..400 {
+                multi_table.push_str("|x|\n");
+            }
+            multi_table.push('\n');
+        }
+        let parsed_tables = parse_markdown_document(&multi_table, "Tables").unwrap();
+        let total_cells: usize = parsed_tables
+            .blocks
+            .iter()
+            .map(|b| match b {
+                MarkdownBlockDto::Table { headers, rows, .. } => {
+                    headers.len() + rows.iter().map(Vec::len).sum::<usize>()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert!(total_cells > 0);
+        assert!(total_cells <= MAX_TABLE_CELLS);
+
+        // 5. TOC heading entries are capped at MAX_TOC_HEADINGS.
+        let mut many_headings = String::new();
+        for idx in 0..(MAX_TOC_HEADINGS + 100) {
+            let _ = writeln!(many_headings, "# Heading {idx}");
+        }
+        let parsed_toc = parse_markdown_document(&many_headings, "Toc").unwrap();
+        assert_eq!(parsed_toc.toc.len(), MAX_TOC_HEADINGS);
+    }
+
+    #[test]
+    fn build_wiki_tree_enforces_direct_node_and_path_byte_budgets() {
+        fn count_wiki_nodes(nodes: &[WikiPageNodeDto]) -> usize {
+            nodes
+                .iter()
+                .map(|n| 1 + count_wiki_nodes(&n.children))
+                .sum()
+        }
+
+        // Direct caller passing entries that expand deep folder paths must stay within budget.
+        let mut entries = Vec::new();
+        for idx in 0..1_200 {
+            let path = format!("/a{idx}/b{idx}/c{idx}/d{idx}/e{idx}/page.md");
+            entries.push(sample_entry(&path, &format!("res_{idx}")));
+        }
+        let bounded = build_wiki_tree_with_limits(
+            "ws_cap",
+            "Cap",
+            CapabilityAccessMode::Editable,
+            &entries,
+            500,
+            MAX_WIKI_TREE_PATH_BYTES,
+        );
+        assert!(count_wiki_nodes(&bounded.pages) <= 500);
+        assert!(bounded.total_pages < entries.len());
+
+        let byte_bounded = build_wiki_tree_with_limits(
+            "ws_cap_bytes",
+            "CapBytes",
+            CapabilityAccessMode::Editable,
+            &entries,
+            MAX_WIKI_TREE_NODES,
+            4_096,
+        );
+        assert!(byte_bounded.total_pages < entries.len());
     }
 }

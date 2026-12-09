@@ -942,8 +942,11 @@ pub async fn unwrap_document_dek_dual_mode(
                 let manifest_addr =
                     BlobAddress::new(storage_ws_id, BlobId::new(&manifest_blob_id)?);
 
-                let (manifest_bytes, _) =
-                    backend.get_blob(&manifest_addr).await?.into_bytes().await?;
+                let (manifest_bytes, _) = backend
+                    .get_blob(&manifest_addr)
+                    .await?
+                    .into_bytes_bounded(crate::commands::MAX_MANIFEST_BLOB_BYTES)
+                    .await?;
                 let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
 
                 let manifest_key = wkek_ref_handle.with_lock(|wkek| {

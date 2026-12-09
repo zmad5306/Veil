@@ -33,6 +33,12 @@ pub const STEP_UP_HEADER: &str = "x-veil-step-up";
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
+/// Maximum accepted JSON response body size from `veil-server` (4 MiB).
+pub const MAX_API_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum accepted error response body size from `veil-server` (64 KiB).
+pub const MAX_API_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
+
 // ---------------------------------------------------------------------------
 // Response DTOs
 // ---------------------------------------------------------------------------
@@ -1595,14 +1601,44 @@ async fn ensure_success(resp: Response) -> Result<Response, CliError> {
     Err(parse_error_response(resp).await)
 }
 
+async fn read_bounded_response_bytes(
+    mut resp: Response,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    if let Some(content_len) = resp.content_length()
+        && content_len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+    {
+        return Err(CliError::Transport(format!(
+            "server response body exceeded maximum allowed size of {max_bytes} byte(s)"
+        )));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut body = Zeroizing::new(Vec::with_capacity(initial_cap));
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| sanitize_reqwest_error("response body", &err))?
+    {
+        let remaining = max_bytes.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            return Err(CliError::Transport(format!(
+                "server response body exceeded maximum allowed size of {max_bytes} byte(s)"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok(body)
+}
+
 async fn parse_json_response<T: for<'de> Deserialize<'de>>(resp: Response) -> Result<T, CliError> {
     let resp = ensure_success(resp).await?;
-    let bytes = Zeroizing::new(
-        resp.bytes()
-            .await
-            .map_err(|err| CliError::Transport(format!("failed to read response body: {err}")))?
-            .to_vec(),
-    );
+    let bytes = read_bounded_response_bytes(resp, MAX_API_JSON_RESPONSE_BYTES).await?;
     serde_json::from_slice(bytes.as_slice()).map_err(|_| {
         CliError::Serialization("unexpected JSON structure returned by server".to_owned())
     })
@@ -1616,7 +1652,7 @@ async fn parse_error_response(resp: Response) -> CliError {
         .unwrap_or("request failed")
         .to_owned();
 
-    let Ok(bytes) = resp.bytes().await else {
+    let Ok(bytes) = read_bounded_response_bytes(resp, MAX_API_ERROR_RESPONSE_BYTES).await else {
         return CliError::Server {
             status,
             code: "HTTP_ERROR".to_owned(),
@@ -1625,7 +1661,7 @@ async fn parse_error_response(resp: Response) -> CliError {
         };
     };
 
-    if let Ok(env) = serde_json::from_slice::<ServerErrorEnvelope>(&bytes) {
+    if let Ok(env) = serde_json::from_slice::<ServerErrorEnvelope>(bytes.as_slice()) {
         return CliError::Server {
             status,
             code: env.error.code,
@@ -1810,5 +1846,119 @@ mod tests {
         let legacy_pubkey: UserDevicePublicKeyDto =
             serde_json::from_value(legacy_pubkey_json).unwrap();
         assert_eq!(legacy_pubkey.hardware_isolation_posture, "software_only");
+    }
+
+    #[tokio::test]
+    async fn bounded_response_reader_enforces_caps_on_chunked_success_and_error_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("/ok-exact ") {
+                        let body = "a".repeat(128);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/ok-oversized-content-length ") {
+                        let body = "b".repeat(256);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/ok-oversized-chunked ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let chunk = "c".repeat(64);
+                        for _ in 0..8 {
+                            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+                            if sock.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    } else if first_line.contains("/err-oversized-chunked ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let chunk = "e".repeat(8 * 1024);
+                        for _ in 0..16 {
+                            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+                            if sock.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+
+        // Exact cap succeeds.
+        let resp = http
+            .get(format!("http://{addr}/ok-exact"))
+            .send()
+            .await
+            .unwrap();
+        let bytes = read_bounded_response_bytes(resp, 128).await.unwrap();
+        assert_eq!(bytes.len(), 128);
+
+        // Oversized Content-Length rejected early.
+        let resp = http
+            .get(format!("http://{addr}/ok-oversized-content-length"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_bounded_response_bytes(resp, 128).await.unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref msg) if msg.contains("128 byte(s)")));
+
+        // Oversized chunked response (no Content-Length) rejected incrementally.
+        let resp = http
+            .get(format!("http://{addr}/ok-oversized-chunked"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.content_length().is_none());
+        let err = read_bounded_response_bytes(resp, 128).await.unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref msg) if msg.contains("128 byte(s)")));
+
+        // Oversized chunked error response (> 64 KiB) falls back cleanly to status-only CliError::Server.
+        let resp = http
+            .get(format!("http://{addr}/err-oversized-chunked"))
+            .send()
+            .await
+            .unwrap();
+        let err = parse_error_response(resp).await;
+        assert!(matches!(
+            err,
+            CliError::Server {
+                status: 500,
+                ref code,
+                ..
+            } if code == "HTTP_ERROR"
+        ));
+
+        server.abort();
     }
 }

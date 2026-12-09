@@ -573,6 +573,51 @@ pub struct DiscoveredWorkspacesDto {
 /// prevent unbounded recursion stack exhaustion in Rust or the `WebView` UI.
 pub const MAX_TREE_DEPTH: usize = 64;
 
+/// Maximum total tree nodes (folders + files) permitted in a single [`WorkspaceTreeDto`].
+pub const MAX_WORKSPACE_TREE_NODES: usize = 25_000;
+
+/// Maximum cumulative serialized path and name bytes across all nodes in a [`WorkspaceTreeDto`].
+pub const MAX_WORKSPACE_TREE_PATH_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct TreeExpansionBudget {
+    nodes: usize,
+    path_bytes: usize,
+    max_nodes: usize,
+    max_path_bytes: usize,
+}
+
+impl TreeExpansionBudget {
+    const fn new(max_nodes: usize, max_path_bytes: usize) -> Self {
+        Self {
+            nodes: 0,
+            path_bytes: 0,
+            max_nodes,
+            max_path_bytes,
+        }
+    }
+
+    fn try_charge(&mut self, add_nodes: usize, add_bytes: usize) -> Result<(), DesktopError> {
+        let next_nodes = self.nodes.saturating_add(add_nodes);
+        if next_nodes > self.max_nodes {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "workspace tree node budget exceeded ({next_nodes} > {})",
+                self.max_nodes
+            )));
+        }
+        let next_bytes = self.path_bytes.saturating_add(add_bytes);
+        if next_bytes > self.max_path_bytes {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "workspace tree path byte budget exceeded ({next_bytes} > {})",
+                self.max_path_bytes
+            )));
+        }
+        self.nodes = next_nodes;
+        self.path_bytes = next_bytes;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct FolderAccumulator {
     subfolders: BTreeMap<String, FolderAccumulator>,
@@ -580,12 +625,32 @@ struct FolderAccumulator {
 }
 
 impl FolderAccumulator {
-    fn insert_file(&mut self, folder_segments: &[String], entry: WorkspaceBrowserEntryDto) {
+    fn try_insert_file(
+        &mut self,
+        folder_segments: &[String],
+        entry: WorkspaceBrowserEntryDto,
+        budget: &mut TreeExpansionBudget,
+    ) -> Result<(), DesktopError> {
         let mut current = self;
+        let mut running_path_len = 0_usize;
         for segment in folder_segments {
-            current = current.subfolders.entry(segment.clone()).or_default();
+            running_path_len = running_path_len
+                .saturating_add(1)
+                .saturating_add(segment.len());
+            current = match current.subfolders.entry(segment.clone()) {
+                std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
+                std::collections::btree_map::Entry::Vacant(vac) => {
+                    // Account for both `Folder::name` and full materialized `Folder::path`.
+                    let folder_bytes = segment.len().saturating_add(running_path_len);
+                    budget.try_charge(1, folder_bytes)?;
+                    vac.insert(FolderAccumulator::default())
+                }
+            };
         }
+        let file_bytes = entry.name.len().saturating_add(entry.virtual_path.len());
+        budget.try_charge(1, file_bytes)?;
         current.files.push(entry);
+        Ok(())
     }
 
     fn into_nodes(self, parent_path: &str) -> (Vec<WorkspaceTreeNodeDto>, usize, usize, usize) {
@@ -679,13 +744,23 @@ fn bound_folder_segments(mut segments: Vec<String>) -> Vec<String> {
 }
 
 /// Builds a deterministic hierarchical [`WorkspaceTreeDto`] with Rust-derived
-/// effective permissions (`Edit` vs `View-Only`) from a decrypted [`WorkspaceEntriesDto`].
-#[must_use]
-pub fn build_workspace_tree(
+/// effective permissions (`Edit` vs `View-Only`) while failing closed if the expanded
+/// folder/file tree exceeds `max_nodes` or `max_path_bytes`.
+pub fn try_build_workspace_tree_with_limits(
     listing: &WorkspaceEntriesDto,
     mut sync_snapshot: WorkspaceSyncSnapshotDto,
     purged_previous_document_sessions: usize,
-) -> WorkspaceTreeDto {
+    max_nodes: usize,
+    max_path_bytes: usize,
+) -> Result<WorkspaceTreeDto, DesktopError> {
+    if listing.entries.len() > max_nodes {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "workspace listing entry count ({}) exceeds tree node budget ({max_nodes})",
+            listing.entries.len()
+        )));
+    }
+
+    let mut budget = TreeExpansionBudget::new(max_nodes, max_path_bytes);
     let mut root = FolderAccumulator::default();
     let mut enriched_entries = Vec::with_capacity(listing.entries.len());
     let mut editable_file_count = 0usize;
@@ -694,6 +769,9 @@ pub fn build_workspace_tree(
 
     for raw in &listing.entries {
         let entry = enrich_entry(raw, listing.access_mode, &mut sync_snapshot);
+        let (raw_folder_segments, _) = split_virtual_path(&entry.virtual_path);
+        let bounded_segments = bound_folder_segments(raw_folder_segments);
+        root.try_insert_file(&bounded_segments, entry.clone(), &mut budget)?;
         match entry.effective_permission {
             EffectivePermission::Edit => editable_file_count += 1,
             EffectivePermission::ViewOnly => view_only_file_count += 1,
@@ -701,9 +779,97 @@ pub fn build_workspace_tree(
         if entry.sync_status == "conflict" || !entry.conflict_blobs.is_empty() {
             conflict_file_count += 1;
         }
+        enriched_entries.push(entry);
+    }
+
+    enriched_entries.sort_by(|a, b| {
+        cmp_display_name(&a.virtual_path, &b.virtual_path)
+            .then_with(|| a.opaque_blob_id.cmp(&b.opaque_blob_id))
+    });
+
+    if conflict_file_count > 0 && sync_snapshot.state == SyncStatusKind::Synced {
+        sync_snapshot.state = SyncStatusKind::Conflict;
+    }
+
+    let (nodes, total_folders, total_files, _) = root.into_nodes("/");
+    let wiki_tree = Some(crate::markdown_wiki::build_wiki_tree(
+        &listing.workspace_id,
+        &listing.display_name,
+        listing.access_mode,
+        &enriched_entries,
+    ));
+
+    Ok(WorkspaceTreeDto {
+        workspace_id: listing.workspace_id.clone(),
+        display_name: listing.display_name.clone(),
+        manifest_revision: listing.manifest_revision,
+        manifest_blob_id: listing.manifest_blob_id.clone(),
+        access_mode: listing.access_mode,
+        total_files,
+        total_folders,
+        editable_file_count,
+        view_only_file_count,
+        conflict_file_count,
+        nodes,
+        entries: enriched_entries,
+        unindexed_blobs: listing.unindexed_blobs.clone(),
+        sync_snapshot,
+        purged_previous_document_sessions,
+        wiki_tree,
+    })
+}
+
+/// Builds a deterministic hierarchical [`WorkspaceTreeDto`] enforcing
+/// [`MAX_WORKSPACE_TREE_NODES`] and [`MAX_WORKSPACE_TREE_PATH_BYTES`] fail-closed.
+pub fn try_build_workspace_tree(
+    listing: &WorkspaceEntriesDto,
+    sync_snapshot: WorkspaceSyncSnapshotDto,
+    purged_previous_document_sessions: usize,
+) -> Result<WorkspaceTreeDto, DesktopError> {
+    try_build_workspace_tree_with_limits(
+        listing,
+        sync_snapshot,
+        purged_previous_document_sessions,
+        MAX_WORKSPACE_TREE_NODES,
+        MAX_WORKSPACE_TREE_PATH_BYTES,
+    )
+}
+
+/// Builds a deterministic hierarchical [`WorkspaceTreeDto`] with Rust-derived
+/// effective permissions (`Edit` vs `View-Only`), stopping expansion cleanly if
+/// [`MAX_WORKSPACE_TREE_NODES`] or [`MAX_WORKSPACE_TREE_PATH_BYTES`] would be exceeded.
+#[must_use]
+pub fn build_workspace_tree(
+    listing: &WorkspaceEntriesDto,
+    mut sync_snapshot: WorkspaceSyncSnapshotDto,
+    purged_previous_document_sessions: usize,
+) -> WorkspaceTreeDto {
+    let mut budget =
+        TreeExpansionBudget::new(MAX_WORKSPACE_TREE_NODES, MAX_WORKSPACE_TREE_PATH_BYTES);
+    let mut root = FolderAccumulator::default();
+    let mut enriched_entries =
+        Vec::with_capacity(listing.entries.len().min(MAX_WORKSPACE_TREE_NODES));
+    let mut editable_file_count = 0usize;
+    let mut view_only_file_count = 0usize;
+    let mut conflict_file_count = 0usize;
+
+    for raw in &listing.entries {
+        let entry = enrich_entry(raw, listing.access_mode, &mut sync_snapshot);
         let (raw_folder_segments, _) = split_virtual_path(&entry.virtual_path);
         let bounded_segments = bound_folder_segments(raw_folder_segments);
-        root.insert_file(&bounded_segments, entry.clone());
+        if root
+            .try_insert_file(&bounded_segments, entry.clone(), &mut budget)
+            .is_err()
+        {
+            break;
+        }
+        match entry.effective_permission {
+            EffectivePermission::Edit => editable_file_count += 1,
+            EffectivePermission::ViewOnly => view_only_file_count += 1,
+        }
+        if entry.sync_status == "conflict" || !entry.conflict_blobs.is_empty() {
+            conflict_file_count += 1;
+        }
         enriched_entries.push(entry);
     }
 
@@ -1314,7 +1480,13 @@ impl WorkspaceSyncManager {
             return Err(err);
         }
 
-        let mut tree = build_workspace_tree(&listing, sync_snapshot, purged_before);
+        let mut tree = match try_build_workspace_tree(&listing, sync_snapshot, purged_before) {
+            Ok(tree) => tree,
+            Err(err) => {
+                self.stop_if_generation(browse_generation);
+                return Err(err);
+            }
+        };
 
         if !app_state.is_authenticated_session_active(expected_session_id) {
             self.stop_if_generation(browse_generation);
@@ -2196,6 +2368,62 @@ mod tests {
         assert_eq!(
             tree_json["nodes"][0]["children"][0]["conflict_blobs"],
             serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn try_build_workspace_tree_rejects_aggregate_node_and_path_byte_expansion_bombs() {
+        let make_entry = |vpath: String, idx: usize| WorkspaceEntryDto {
+            virtual_path: vpath,
+            resource_id: Some(format!("res_{idx}")),
+            opaque_blob_id: format!("blob_{idx:08}"),
+            size_bytes: 128,
+            hydration: "hydrated".to_owned(),
+            sync_status: "synced".to_owned(),
+            conflict_blobs: Vec::new(),
+        };
+
+        // 5 disjoint deep files each creating 10 folders + 1 file = 55 nodes (> max_nodes 25).
+        let node_bomb_listing = WorkspaceEntriesDto {
+            workspace_id: "ws_tree_bomb".to_owned(),
+            display_name: "Bomb".to_owned(),
+            manifest_revision: 1,
+            manifest_blob_id: "blob_manifest".to_owned(),
+            access_mode: CapabilityAccessMode::Editable,
+            entries: (0..5)
+                .map(|i| {
+                    let prefix = (0..10)
+                        .map(|d| format!("dir_{i}_{d}"))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    make_entry(format!("/{prefix}/file.txt"), i)
+                })
+                .collect(),
+            unindexed_blobs: Vec::new(),
+        };
+        let err = try_build_workspace_tree_with_limits(
+            &node_bomb_listing,
+            WorkspaceSyncSnapshotDto::default(),
+            0,
+            25,
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DesktopError::SecurityPolicyViolation(ref m) if m.contains("node budget"))
+        );
+
+        // Path-byte expansion bomb: small node count (<= 100) but cumulative folder+file path bytes > 1024.
+        let err_bytes = try_build_workspace_tree_with_limits(
+            &node_bomb_listing,
+            WorkspaceSyncSnapshotDto::default(),
+            0,
+            100,
+            1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_bytes, DesktopError::SecurityPolicyViolation(ref m) if m.contains("path byte budget"))
         );
     }
 }
