@@ -243,9 +243,6 @@ fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
-    #[cfg(feature = "test-hooks")]
-    test_hooks::check_injected_lock_failure(len)?;
-
     use std::sync::Mutex;
     use windows_sys::Win32::System::Memory::{
         GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx, VirtualLock,
@@ -257,6 +254,9 @@ fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
     const MAX_AUTO_WORKING_SET_MIN: usize = 8 * 1024 * 1024;
     const WORKING_SET_MAX_HEADROOM: usize = 2 * 1024 * 1024;
     static WS_RESIZE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "test-hooks")]
+    test_hooks::check_injected_lock_failure(len)?;
 
     let addr = ptr.as_ptr().cast::<core::ffi::c_void>();
     // SAFETY: `addr` points to an exclusively owned, page-aligned allocation of `len` bytes.

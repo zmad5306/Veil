@@ -2352,7 +2352,7 @@ fn spawn_lok_transport_on_supervisor_thread(
                     let mut app_exec = AppContainerSandboxExecutor::new()
                         .with_io_timeout(plan.io_timeout)
                         .with_isolated_desktop(!is_mock);
-                    if let Some(ref lease) = host_scratch_lease {
+                    if let Some(lease) = host_scratch_lease.as_ref() {
                         app_exec = app_exec.with_writable_scratch_dir(lease.path());
                     }
                     attempt_spawn_and_open(
