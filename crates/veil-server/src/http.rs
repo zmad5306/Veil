@@ -11,7 +11,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path, Query, Request, State};
+use axum::body::Bytes;
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path, Query, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -435,6 +438,14 @@ struct LoginRequest {
 #[derive(Debug, Deserialize)]
 struct RefreshRequest {
     refresh_token: SecretString,
+}
+
+const MAX_LOGOUT_BODY_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct LogoutRequest {
+    #[serde(default)]
+    refresh_token: Option<SecretString>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1188,11 +1199,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/register", post(register_handler))
         .route("/v1/auth/login", post(login_handler))
         .route("/v1/auth/refresh", post(refresh_handler))
+        .route(
+            "/v1/auth/logout",
+            post(logout_handler).layer(DefaultBodyLimit::max(MAX_LOGOUT_BODY_BYTES)),
+        )
         .route("/v1/admin/bootstrap", post(bootstrap_admin_handler));
 
     let session_routes = Router::new()
         .route("/v1/auth/me", get(me_handler))
-        .route("/v1/auth/logout", post(logout_handler))
         .route(
             "/v1/auth/rotate-credentials",
             post(rotate_credentials_handler),
@@ -1589,9 +1603,37 @@ async fn me_handler(
 
 async fn logout_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<SessionClaims>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<StatusCode, ServerError> {
-    state.auth.logout(&claims).await?;
+    if body.len() > MAX_LOGOUT_BODY_BYTES {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_REQUEST",
+            message: "logout request payload too large".to_owned(),
+        });
+    }
+
+    let refresh_token = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        let payload: LogoutRequest =
+            serde_json::from_slice(&body).map_err(|_| ServerError::BadRequest {
+                code: "INVALID_REQUEST",
+                message: "invalid logout request payload".to_owned(),
+            })?;
+        payload.refresh_token
+    };
+
+    let raw_access = if headers.contains_key(header::AUTHORIZATION) {
+        Some(extract_bearer_token(&headers)?)
+    } else {
+        None
+    };
+
+    state
+        .auth
+        .logout_with_credentials(raw_access, refresh_token.as_ref())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

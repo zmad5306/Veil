@@ -14,6 +14,7 @@ import {
 import {
   ContextualModalController,
   createSixDigitOtpInput,
+  formatLogoutFeedback,
   isJitAuthCancelledError,
   isStepUpWindowActive,
   JitAuthCoordinator,
@@ -1742,4 +1743,58 @@ test("Fix 1 IPC refreshSession(), isSessionRefreshAuthError(), formatFriendlyAut
   }
 });
 
+test("[#161] formatLogoutFeedback distinguishes confirmed server revocation vs local-only sign-out and handleLogout stays CSP-clean", () => {
+  const confirmed = formatLogoutFeedback({
+    session_revoked: true,
+    local_session_cleared: true,
+    purged_document_sessions: 1,
+    purged_secret_targets: 4,
+  });
+  assert.equal(confirmed.toastTone, "success");
+  assert.equal(confirmed.bannerNotice, null);
+  assert.match(confirmed.toastMessage, /revoked/i);
 
+  const localOnly = formatLogoutFeedback({
+    session_revoked: false,
+    local_session_cleared: true,
+    purged_document_sessions: 0,
+    purged_secret_targets: 2,
+  });
+  assert.equal(localOnly.toastTone, "warning");
+  assert.ok(localOnly.bannerNotice && localOnly.bannerNotice.length > 0);
+  assert.match(localOnly.toastMessage, /locally/i);
+  assert.match(localOnly.bannerNotice, /server session revocation could not be confirmed/i);
+
+  const alreadySignedOut = formatLogoutFeedback({
+    session_revoked: false,
+    local_session_cleared: false,
+    purged_document_sessions: 0,
+    purged_secret_targets: 0,
+  });
+  assert.equal(alreadySignedOut.toastTone, "info");
+  assert.equal(alreadySignedOut.bannerNotice, null);
+
+  const staleLoginMsg = formatFriendlyAuthError(
+    { code: "session_locked", message: "login superseded" },
+    "login",
+  );
+  assert.match(staleLoginMsg, /interrupted|locked|signed out/i);
+
+  const memLockMsg = formatFriendlyAuthError(
+    { code: "memory_lock_failed", message: "RLIMIT_MEMLOCK" },
+    "vault",
+  );
+  assert.match(memLockMsg, /memory pinning/i);
+
+  const mainSrc = fs
+    .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
+  const start = mainSrc.indexOf("async function handleLogout(");
+  assert.notEqual(start, -1);
+  const handleLogoutSlice = mainSrc.slice(start, start + 900);
+  assert.ok(handleLogoutSlice.includes("const result = await logout()"));
+  assert.ok(handleLogoutSlice.includes("formatLogoutFeedback(result)"));
+  assert.ok(handleLogoutSlice.includes("setBanner(feedback.bannerNotice, null)"));
+  assert.ok(handleLogoutSlice.includes("showToast(feedback.toastMessage, feedback.toastTone)"));
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|style=/.test(handleLogoutSlice));
+});

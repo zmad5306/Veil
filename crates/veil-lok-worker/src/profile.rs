@@ -13,10 +13,13 @@
 //! - Deterministically overwrites every regular scratch file with zeros and
 //!   recursively unlinks (never following symlinks) on close and `Drop`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -31,6 +34,23 @@ pub const VEIL_LOK_SCRATCH_DIR_ENV: &str = "VEIL_LOK_SCRATCH_DIR";
 /// fallback when no `tmpfs`/`ramfs` mount is available. Ignored whenever
 /// `VEIL_SANDBOX_STRICT` or `VEIL_SANDBOX_MODE=strict` is active.
 pub const VEIL_LOK_ALLOW_DISK_SCRATCH_ENV: &str = "VEIL_LOK_ALLOW_DISK_SCRATCH";
+
+/// Optional environment variable configuring the per-worker ephemeral scratch
+/// storage quota in bytes (clamped to `1..=DEFAULT_WORKSPACE_SCRATCH_QUOTA_BYTES`).
+pub const VEIL_LOK_SCRATCH_QUOTA_BYTES_ENV: &str = "VEIL_LOK_SCRATCH_QUOTA_BYTES";
+
+/// Default maximum cumulative scratch bytes allowed inside a single ephemeral
+/// LOK worker workspace (128 MiB).
+pub const DEFAULT_WORKSPACE_SCRATCH_QUOTA_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Default maximum work files allocated inside a single ephemeral LOK worker workspace.
+pub const DEFAULT_WORKSPACE_SCRATCH_MAX_FILES: usize = 64;
+
+/// Maximum directory entries traversed when metering observed scratch usage.
+const MAX_QUOTA_SCAN_ENTRIES: usize = 4_096;
+
+/// Maximum directory recursion depth when metering observed scratch usage.
+const MAX_QUOTA_SCAN_DEPTH: usize = 32;
 
 /// Hardened `registrymodifications.xcu` written into every ephemeral LOK
 /// workspace (`user/registrymodifications.xcu`) disabling all 18 persistence,
@@ -70,7 +90,8 @@ static WORK_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Ephemeral, owner-only `LibreOfficeKit` profile and work directory.
 ///
 /// Automatically zero-overwrites and recursively removes its entire directory
-/// tree when dropped.
+/// tree when dropped, and enforces bounded per-workspace byte and file-count
+/// scratch storage quotas.
 #[derive(Debug)]
 pub struct EphemeralLokWorkspace {
     root: PathBuf,
@@ -81,21 +102,53 @@ pub struct EphemeralLokWorkspace {
     config_dir: PathBuf,
     data_dir: PathBuf,
     ram_backed: bool,
+    quota_bytes: u64,
+    max_work_files: usize,
+    tracked_files: Mutex<BTreeMap<PathBuf, u64>>,
+    tracked_bytes: AtomicU64,
     cleaned: bool,
 }
 
 impl EphemeralLokWorkspace {
     /// Provisions a new ephemeral workspace under the OS-appropriate base
-    /// directory (`VEIL_LOK_SCRATCH_DIR` -> `/dev/shm` on Linux -> `/tmp`
-    /// fallback; `/private/tmp` on macOS; `temp_dir()` on Windows).
+    /// directory (`VEIL_LOK_SCRATCH_DIR` -> `/dev/shm` on Linux; `/private/tmp`
+    /// on macOS; private `%LOCALAPPDATA%\Veil\lok-scratch` on Windows).
     pub fn create() -> LokResult<Self> {
         let (base_dir, ram_backed) = select_ephemeral_base_dir()?;
-        Self::create_in(&base_dir, ram_backed)
+        let quota_bytes = resolve_workspace_scratch_quota_from_env();
+        Self::create_in_with_quota(
+            &base_dir,
+            ram_backed,
+            quota_bytes,
+            DEFAULT_WORKSPACE_SCRATCH_MAX_FILES,
+        )
     }
 
     /// Provisions a new ephemeral workspace under an explicit validated base
-    /// directory (useful for tests and sandboxed `tmpfs` mounts).
+    /// directory using default per-worker scratch quotas.
     pub fn create_in(base_dir: &Path, ram_backed: bool) -> LokResult<Self> {
+        let quota_bytes = resolve_workspace_scratch_quota_from_env();
+        Self::create_in_with_quota(
+            base_dir,
+            ram_backed,
+            quota_bytes,
+            DEFAULT_WORKSPACE_SCRATCH_MAX_FILES,
+        )
+    }
+
+    /// Provisions a new ephemeral workspace under an explicit validated base
+    /// directory with explicit byte and file-count scratch quotas.
+    pub fn create_in_with_quota(
+        base_dir: &Path,
+        ram_backed: bool,
+        quota_bytes: u64,
+        max_work_files: usize,
+    ) -> LokResult<Self> {
+        if quota_bytes == 0 || max_work_files == 0 {
+            return Err(LokError::InvalidArgument(
+                "ephemeral LOK scratch quota must be greater than zero".to_owned(),
+            ));
+        }
         validate_safe_absolute_dir_path(base_dir)?;
         reject_ancestor_symlinks(base_dir)?;
         let base_meta = fs::symlink_metadata(base_dir).map_err(|err| {
@@ -144,6 +197,10 @@ impl EphemeralLokWorkspace {
                 config_dir,
                 data_dir,
                 ram_backed,
+                quota_bytes,
+                max_work_files,
+                tracked_files: Mutex::new(BTreeMap::new()),
+                tracked_bytes: AtomicU64::new(0),
                 cleaned: false,
             })
         })();
@@ -171,6 +228,18 @@ impl EphemeralLokWorkspace {
     #[must_use]
     pub const fn is_ram_backed(&self) -> bool {
         self.ram_backed
+    }
+
+    /// Configured per-workspace scratch byte quota.
+    #[must_use]
+    pub const fn quota_bytes(&self) -> u64 {
+        self.quota_bytes
+    }
+
+    /// Currently tracked bytes written via `write_work_file`.
+    #[must_use]
+    pub fn tracked_bytes(&self) -> u64 {
+        self.tracked_bytes.load(Ordering::SeqCst)
     }
 
     /// Returns the hardened environment variables isolating `LibreOfficeKit`
@@ -223,32 +292,59 @@ impl EphemeralLokWorkspace {
     }
 
     /// Writes `bytes` into a fresh `0o600` file under `<root>/work/<prefix>-<seq>.<ext>`
-    /// and returns `(path, file_uri)`.
+    /// and returns `(path, file_uri)`, enforcing the workspace byte and live file-count quotas.
     pub fn write_work_file(
         &self,
         prefix: &str,
         extension: &str,
         bytes: &[u8],
     ) -> LokResult<(PathBuf, String)> {
+        let write_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.check_scratch_quota(write_len)?;
+        let mut files = self
+            .tracked_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if files.len() >= self.max_work_files {
+            return Err(LokError::InvalidArgument(
+                "ephemeral LOK scratch file-count quota exceeded".to_owned(),
+            ));
+        }
         let path = self.allocate_work_path(prefix, extension)?;
         write_owner_only_new_file(&path, bytes)?;
+        files.insert(path.clone(), write_len);
+        self.tracked_bytes.fetch_add(write_len, Ordering::SeqCst);
+        drop(files);
         let uri = path_to_file_uri(&path)?;
         Ok((path, uri))
     }
 
     /// Allocates a fresh non-existent target path under `<root>/work/<prefix>-<seq>.<ext>`
-    /// for `saveAs` and returns `(path, file_uri)`.
+    /// for `saveAs` and returns `(path, file_uri)`, enforcing live file-count and byte headroom.
     pub fn allocate_work_target(
         &self,
         prefix: &str,
         extension: &str,
     ) -> LokResult<(PathBuf, String)> {
+        self.check_scratch_quota(1)?;
+        let mut files = self
+            .tracked_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if files.len() >= self.max_work_files {
+            return Err(LokError::InvalidArgument(
+                "ephemeral LOK scratch file-count quota exceeded".to_owned(),
+            ));
+        }
         let path = self.allocate_work_path(prefix, extension)?;
+        files.insert(path.clone(), 0);
+        drop(files);
         let uri = path_to_file_uri(&path)?;
         Ok((path, uri))
     }
 
-    /// Zero-overwrites and unlinks a single scratch file inside this workspace.
+    /// Zero-overwrites and unlinks a single scratch file inside this workspace,
+    /// reclaiming its tracked byte quota and live file-count slot.
     pub fn scrub_and_remove_file(&self, path: &Path) -> LokResult<()> {
         validate_safe_absolute_dir_path(path)?;
         if !path.starts_with(&self.root) {
@@ -256,7 +352,37 @@ impl EphemeralLokWorkspace {
                 "refusing to scrub file outside ephemeral workspace root".to_owned(),
             ));
         }
-        scrub_and_unlink_file(path)
+        let res = scrub_and_unlink_file(path);
+        let mut files = self
+            .tracked_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev_bytes) = files.remove(path)
+            && prev_bytes > 0
+        {
+            let mut cur = self.tracked_bytes.load(Ordering::SeqCst);
+            while let Err(next) = self.tracked_bytes.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(prev_bytes),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                cur = next;
+            }
+        }
+        res
+    }
+
+    fn check_scratch_quota(&self, additional_bytes: u64) -> LokResult<()> {
+        let observed = compute_bounded_dir_usage_bytes(&self.root)?;
+        let tracked = self.tracked_bytes.load(Ordering::SeqCst);
+        let effective = observed.max(tracked);
+        if effective.saturating_add(additional_bytes) > self.quota_bytes {
+            return Err(LokError::InvalidArgument(
+                "ephemeral LOK scratch storage quota exceeded".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Deterministically zero-overwrites and removes the entire workspace tree.
@@ -420,14 +546,154 @@ fn select_ephemeral_base_dir() -> LokResult<(PathBuf, bool)> {
             if is_real_writable_dir(private_tmp) {
                 return Ok((private_tmp.to_path_buf(), false));
             }
+            let fallback = std::env::temp_dir();
+            let fallback = fs::canonicalize(&fallback).unwrap_or(fallback);
+            validate_safe_absolute_dir_path(&fallback)?;
+            Ok((fallback, false))
         }
 
-        let fallback = std::env::temp_dir();
-        #[cfg(target_os = "macos")]
-        let fallback = fs::canonicalize(&fallback).unwrap_or(fallback);
-        validate_safe_absolute_dir_path(&fallback)?;
-        Ok((fallback, false))
+        #[cfg(windows)]
+        {
+            let private_parent = ensure_windows_private_scratch_base_dir()?;
+            Ok((private_parent, false))
+        }
+
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let fallback = std::env::temp_dir();
+            validate_safe_absolute_dir_path(&fallback)?;
+            Ok((fallback, false))
+        }
     }
+}
+
+fn resolve_workspace_scratch_quota_from_env() -> u64 {
+    let Some(raw) = std::env::var(VEIL_LOK_SCRATCH_QUOTA_BYTES_ENV).ok() else {
+        return DEFAULT_WORKSPACE_SCRATCH_QUOTA_BYTES;
+    };
+    let trimmed = raw.trim();
+    match trimmed.parse::<u64>() {
+        Ok(val) if val > 0 => val.min(DEFAULT_WORKSPACE_SCRATCH_QUOTA_BYTES),
+        _ => DEFAULT_WORKSPACE_SCRATCH_QUOTA_BYTES,
+    }
+}
+
+fn compute_bounded_dir_usage_bytes(root: &Path) -> LokResult<u64> {
+    let mut visited: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_QUOTA_SCAN_DEPTH {
+            return Err(LokError::InvalidArgument(
+                "ephemeral LOK scratch directory nesting limit exceeded".to_owned(),
+            ));
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(iter) => iter,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(LokError::Io(err)),
+        };
+        for entry_res in entries {
+            visited = visited.saturating_add(1);
+            if visited > MAX_QUOTA_SCAN_ENTRIES {
+                return Err(LokError::InvalidArgument(
+                    "ephemeral LOK scratch entry count limit exceeded".to_owned(),
+                ));
+            }
+            let entry = entry_res?;
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(LokError::Io(err)),
+            };
+            let ft = meta.file_type();
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt as _;
+                (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = false;
+            if ft.is_symlink() || is_reparse {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push((path, depth.saturating_add(1)));
+            } else if ft.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    Ok(total_bytes)
+}
+
+#[cfg(windows)]
+fn ensure_windows_private_scratch_base_dir() -> LokResult<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+
+    let base_root = if let Some(local_app_data) =
+        std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(local_app_data)
+    } else if let Some(user_profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        PathBuf::from(user_profile).join("AppData").join("Local")
+    } else {
+        return Err(LokError::InvalidPath(
+            "Windows private LOK scratch requires LOCALAPPDATA or USERPROFILE; refusing shared temp_dir fallback"
+                .to_owned(),
+        ));
+    };
+
+    validate_safe_absolute_dir_path(&base_root)?;
+    let base_str = base_root.to_string_lossy();
+    if normalize_windows_dos_path_for_compare(&base_str).is_none()
+        || base_str.starts_with(r"\\")
+        || base_str.starts_with("//")
+    {
+        return Err(LokError::InvalidPath(
+            "Windows private LOK scratch root must be a local drive-anchored path".to_owned(),
+        ));
+    }
+
+    let base_meta = fs::symlink_metadata(&base_root).map_err(|err| {
+        LokError::InvalidPath(format!(
+            "Windows private LOK scratch base inaccessible: {err}"
+        ))
+    })?;
+    if base_meta.file_type().is_symlink()
+        || (base_meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !base_meta.is_dir()
+    {
+        return Err(LokError::InvalidPath(
+            "Windows private LOK scratch base must be a real non-reparse directory".to_owned(),
+        ));
+    }
+    verify_windows_no_reparse_ancestors_via_canonicalize(&base_root)?;
+
+    let mut current = base_root;
+    for segment in ["Veil", "lok-scratch"] {
+        current = current.join(segment);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(LokError::Io(err)),
+        }
+        let seg_meta = fs::symlink_metadata(&current)?;
+        if seg_meta.file_type().is_symlink()
+            || (seg_meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !seg_meta.is_dir()
+        {
+            return Err(LokError::InvalidPath(
+                "Windows private LOK scratch segment must be a real non-reparse directory"
+                    .to_owned(),
+            ));
+        }
+    }
+    verify_windows_no_reparse_ancestors_via_canonicalize(&current)?;
+    Ok(current)
 }
 
 #[cfg(target_os = "linux")]
@@ -827,37 +1093,167 @@ pub fn scrub_and_unlink_file(path: &Path) -> LokResult<()> {
     }
 }
 
-/// Symlink-safe recursive zero-overwrite and removal of an ephemeral directory.
+/// Resource and wall-clock budgets bounding recursive ephemeral scratch wiping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EphemeralWipeBudget {
+    /// Maximum directory entries visited across the entire tree.
+    pub max_entries: usize,
+    /// Maximum directory nesting depth traversed from the root.
+    pub max_depth: usize,
+    /// Maximum cumulative bytes zero-overwritten before skipping remaining
+    /// overwrite passes (regular files are still unlinked!).
+    pub max_overwrite_bytes: u64,
+    /// Maximum wall-clock time spent zero-overwriting before skipping remaining
+    /// overwrite passes (regular files are still unlinked!).
+    pub max_elapsed: Duration,
+}
+
+impl Default for EphemeralWipeBudget {
+    fn default() -> Self {
+        Self {
+            max_entries: 4_096,
+            max_depth: 32,
+            max_overwrite_bytes: 64 * 1024 * 1024,
+            max_elapsed: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Summary report returned by [`wipe_and_remove_ephemeral_dir_with_budget`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct EphemeralWipeReport {
+    /// Total directory entries visited during the wipe pass.
+    pub entries_visited: usize,
+    /// Total bytes zero-overwritten across regular files.
+    pub bytes_overwritten: u64,
+    /// `true` if `max_overwrite_bytes` stopped further zero-overwrites.
+    pub overwrite_budget_exhausted: bool,
+    /// `true` if `max_entries` stopped traversing additional directory entries.
+    pub entry_budget_exhausted: bool,
+    /// `true` if `max_depth` stopped recursing into deeper subdirectories.
+    pub depth_budget_exhausted: bool,
+    /// `true` if `max_elapsed` stopped further zero-overwrites.
+    pub time_budget_exhausted: bool,
+}
+
+struct WipeState {
+    budget: EphemeralWipeBudget,
+    deadline: Option<Instant>,
+    report: EphemeralWipeReport,
+    first_err: Option<LokError>,
+}
+
+impl WipeState {
+    fn new(budget: EphemeralWipeBudget) -> Self {
+        let deadline = Instant::now().checked_add(budget.max_elapsed);
+        Self {
+            budget,
+            deadline,
+            report: EphemeralWipeReport::default(),
+            first_err: None,
+        }
+    }
+
+    fn record_err(&mut self, err: LokError) {
+        if self.first_err.is_none() {
+            self.first_err = Some(err);
+        }
+    }
+
+    fn remaining_overwrite_bytes(&mut self) -> u64 {
+        if self.budget.max_elapsed.is_zero() || self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.report.time_budget_exhausted = true;
+            return 0;
+        }
+        let remaining = self
+            .budget
+            .max_overwrite_bytes
+            .saturating_sub(self.report.bytes_overwritten);
+        if remaining == 0 {
+            self.report.overwrite_budget_exhausted = true;
+        }
+        remaining
+    }
+}
+
+/// Symlink-safe recursive zero-overwrite and removal of an ephemeral directory
+/// bounded by [`EphemeralWipeBudget`].
 ///
 /// Captures the first encountered error while continuing to scrub and unlink
-/// every remaining sibling file and subdirectory before returning.
-pub fn wipe_and_remove_ephemeral_dir(dir: &Path) -> LokResult<()> {
+/// every remaining sibling file and subdirectory within budget before returning.
+pub fn wipe_and_remove_ephemeral_dir_with_budget(
+    dir: &Path,
+    budget: EphemeralWipeBudget,
+) -> LokResult<EphemeralWipeReport> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(EphemeralWipeReport::default());
+        }
         Err(err) => return Err(LokError::Io(err)),
     };
 
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return scrub_and_unlink_file(dir);
+    #[cfg(windows)]
+    let root_is_reparse = {
+        use std::os::windows::fs::MetadataExt as _;
+        (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let root_is_reparse = false;
+    if meta.file_type().is_symlink() || root_is_reparse {
+        #[cfg(windows)]
+        let unlink_res = fs::remove_file(dir).or_else(|_| fs::remove_dir(dir));
+        #[cfg(not(windows))]
+        let unlink_res = fs::remove_file(dir);
+        if let Err(err) = unlink_res
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(LokError::Io(err));
+        }
+        return Ok(EphemeralWipeReport {
+            entries_visited: 1,
+            ..EphemeralWipeReport::default()
+        });
+    }
+    if !meta.is_dir() {
+        scrub_and_unlink_file(dir)?;
+        return Ok(EphemeralWipeReport {
+            entries_visited: 1,
+            ..EphemeralWipeReport::default()
+        });
+    }
+
+    let mut state = WipeState::new(budget);
+    wipe_dir_recursive_bounded(dir, 0, &mut state);
+
+    match state.first_err {
+        Some(err) => Err(err),
+        None => Ok(state.report),
+    }
+}
+
+fn wipe_dir_recursive_bounded(dir: &Path, depth: usize, state: &mut WipeState) {
+    if depth > state.budget.max_depth {
+        state.report.depth_budget_exhausted = true;
+        return;
     }
 
     make_owner_writable(dir, true);
 
-    let mut first_err: Option<LokError> = None;
-    let mut record_err = |err: LokError| {
-        if first_err.is_none() {
-            first_err = Some(err);
-        }
-    };
-
     match fs::read_dir(dir) {
         Ok(entries) => {
             for entry_res in entries {
+                if state.report.entries_visited >= state.budget.max_entries {
+                    state.report.entry_budget_exhausted = true;
+                    break;
+                }
+                state.report.entries_visited = state.report.entries_visited.saturating_add(1);
+
                 let entry = match entry_res {
                     Ok(entry) => entry,
                     Err(err) => {
-                        record_err(LokError::Io(err));
+                        state.record_err(LokError::Io(err));
                         continue;
                     }
                 };
@@ -866,13 +1262,20 @@ pub fn wipe_and_remove_ephemeral_dir(dir: &Path) -> LokResult<()> {
                     Ok(m) => m,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(err) => {
-                        record_err(LokError::Io(err));
+                        state.record_err(LokError::Io(err));
                         continue;
                     }
                 };
 
                 let ft = entry_meta.file_type();
-                if ft.is_symlink() {
+                #[cfg(windows)]
+                let is_reparse = {
+                    use std::os::windows::fs::MetadataExt as _;
+                    (entry_meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse = false;
+                if ft.is_symlink() || is_reparse {
                     #[cfg(windows)]
                     let unlink_res =
                         fs::remove_file(&entry_path).or_else(|_| fs::remove_dir(&entry_path));
@@ -881,48 +1284,67 @@ pub fn wipe_and_remove_ephemeral_dir(dir: &Path) -> LokResult<()> {
                     if let Err(err) = unlink_res
                         && err.kind() != std::io::ErrorKind::NotFound
                     {
-                        record_err(LokError::Io(err));
+                        state.record_err(LokError::Io(err));
                     }
                 } else if ft.is_dir() {
-                    if let Err(err) = wipe_and_remove_ephemeral_dir(&entry_path) {
-                        record_err(err);
+                    if depth >= state.budget.max_depth {
+                        state.report.depth_budget_exhausted = true;
+                        continue;
                     }
+                    wipe_dir_recursive_bounded(&entry_path, depth.saturating_add(1), state);
                 } else if ft.is_file() {
                     make_owner_writable(&entry_path, false);
-                    if let Err(err) = zero_overwrite_file(&entry_path)
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        record_err(LokError::Io(err));
+                    let byte_budget = state.remaining_overwrite_bytes();
+                    if byte_budget > 0 {
+                        match zero_overwrite_file_bounded(&entry_path, byte_budget, state.deadline)
+                        {
+                            Ok((written, hit_byte_cap, hit_time_cap)) => {
+                                state.report.bytes_overwritten =
+                                    state.report.bytes_overwritten.saturating_add(written);
+                                if hit_byte_cap {
+                                    state.report.overwrite_budget_exhausted = true;
+                                }
+                                if hit_time_cap {
+                                    state.report.time_budget_exhausted = true;
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => state.record_err(LokError::Io(err)),
+                        }
                     }
+                    // Always unlink regular files even when zero-overwrite budget/time was exhausted.
                     if let Err(err) = fs::remove_file(&entry_path)
                         && err.kind() != std::io::ErrorKind::NotFound
                     {
-                        record_err(LokError::Io(err));
+                        state.record_err(LokError::Io(err));
                     }
                 } else {
                     // Unix domain sockets (e.g. OSL_PIPE_*) or FIFOs: unlink without opening.
                     if let Err(err) = fs::remove_file(&entry_path)
                         && err.kind() != std::io::ErrorKind::NotFound
                     {
-                        record_err(LokError::Io(err));
+                        state.record_err(LokError::Io(err));
                     }
                 }
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => record_err(LokError::Io(err)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => state.record_err(LokError::Io(err)),
     }
 
     if let Err(err) = fs::remove_dir(dir)
         && err.kind() != std::io::ErrorKind::NotFound
+        && !state.report.entry_budget_exhausted
+        && !state.report.depth_budget_exhausted
     {
-        record_err(LokError::Io(err));
+        state.record_err(LokError::Io(err));
     }
+}
 
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+/// Symlink-safe recursive zero-overwrite and removal of an ephemeral directory
+/// using [`EphemeralWipeBudget::default`].
+pub fn wipe_and_remove_ephemeral_dir(dir: &Path) -> LokResult<()> {
+    wipe_and_remove_ephemeral_dir_with_budget(dir, EphemeralWipeBudget::default()).map(|_| ())
 }
 
 /// Windows `FILE_FLAG_OPEN_REPARSE_POINT`: prevents `CreateFileW` from following
@@ -945,6 +1367,15 @@ const WIN_FILE_READ_WRITE_ATTRIBUTES: u32 = 0x0080 | 0x0100;
 const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 fn zero_overwrite_file(path: &Path) -> std::io::Result<()> {
+    let _ = zero_overwrite_file_bounded(path, u64::MAX, None)?;
+    Ok(())
+}
+
+fn zero_overwrite_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    deadline: Option<Instant>,
+) -> std::io::Result<(u64, bool, bool)> {
     static ZERO_CHUNK: [u8; ZERO_OVERWRITE_CHUNK_BYTES] = [0u8; ZERO_OVERWRITE_CHUNK_BYTES];
     let mut opts = OpenOptions::new();
     opts.write(true);
@@ -974,17 +1405,33 @@ fn zero_overwrite_file(path: &Path) -> std::io::Result<()> {
             "refusing to zero-overwrite non-regular file",
         ));
     }
-    let mut remaining = meta.len();
-    if remaining == 0 {
-        return Ok(());
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Ok((0, false, false));
     }
-    while remaining > 0 {
+    let target_bytes = file_len.min(max_bytes);
+    let mut hit_byte_cap = file_len > max_bytes;
+    let mut hit_time_cap = false;
+    let mut written: u64 = 0;
+
+    while written < target_bytes {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            hit_time_cap = true;
+            break;
+        }
+        let remaining = target_bytes.saturating_sub(written);
         let chunk_len = usize::try_from(remaining.min(ZERO_OVERWRITE_CHUNK_BYTES as u64))
             .unwrap_or(ZERO_OVERWRITE_CHUNK_BYTES);
         file.write_all(&ZERO_CHUNK[..chunk_len])?;
-        remaining = remaining.saturating_sub(chunk_len as u64);
+        written = written.saturating_add(chunk_len as u64);
     }
-    file.sync_data()
+    if written >= max_bytes && file_len > written {
+        hit_byte_cap = true;
+    }
+    if written > 0 {
+        file.sync_data()?;
+    }
+    Ok((written, hit_byte_cap, hit_time_cap))
 }
 
 fn make_owner_writable(path: &Path, is_dir: bool) {
@@ -1396,6 +1843,159 @@ mod tests {
             normalize_windows_dos_path_for_compare(r"\\.\PhysicalDrive0"),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_scratch_quota_enforces_byte_and_file_caps_and_reclaims_on_scrub()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = tempfile::tempdir()?;
+        let base_dir = canonical_test_base(base.path());
+
+        // Quota sized to accommodate registrymodifications.xcu (~2.3 KiB) + ~4 KiB of work files.
+        let xcu_len = u64::try_from(HARDENED_LOK_REGISTRY_XCU.len())?;
+        let quota_bytes = xcu_len + 4096;
+        let mut ws = EphemeralLokWorkspace::create_in_with_quota(&base_dir, false, quota_bytes, 3)?;
+
+        // 1. First 2 KiB write succeeds.
+        let (p1, _uri1) = ws.write_work_file("open", "docx", &vec![0xAAu8; 2048])?;
+        assert_eq!(ws.tracked_bytes(), 2048);
+
+        // 2. Write that exceeds remaining byte quota fails closed BEFORE creating a file.
+        let err_bytes = ws.write_work_file("open", "docx", &vec![0xBBu8; 3000]);
+        assert!(matches!(err_bytes, Err(LokError::InvalidArgument(_))));
+
+        // 3. Untracked file written directly into `tmp/` is also counted against observed quota.
+        let rogue_tmp = ws.root().join("tmp").join("rogue.bin");
+        fs::write(&rogue_tmp, vec![0xCCu8; 2048])?;
+        let err_observed = ws.write_work_file("open", "docx", &[0xDDu8; 64]);
+        assert!(matches!(err_observed, Err(LokError::InvalidArgument(_))));
+        fs::remove_file(&rogue_tmp)?;
+
+        // 4. Scrubbing p1 reclaims both byte quota and its live file slot.
+        ws.scrub_and_remove_file(&p1)?;
+        assert_eq!(ws.tracked_bytes(), 0);
+        let (p2, _) = ws.write_work_file("open", "docx", &vec![0x11u8; 2048])?;
+        let (p3, _) = ws.write_work_file("open", "docx", &vec![0x22u8; 512])?;
+        let (t4, _) = ws.allocate_work_target("render", "pdf")?;
+
+        // 5. Concurrent live file-count cap (max_work_files = 3) rejects a 4th simultaneous
+        //    allocation via both write_work_file and allocate_work_target even with byte headroom.
+        let err_files_write = ws.write_work_file("open", "docx", &[0x33u8; 16]);
+        assert!(matches!(err_files_write, Err(LokError::InvalidArgument(_))));
+        let err_files_target = ws.allocate_work_target("save", "docx");
+        assert!(matches!(
+            err_files_target,
+            Err(LokError::InvalidArgument(_))
+        ));
+
+        // 6. Scrubbing a target allocated via allocate_work_target AND a written file reclaims
+        //    their live slots so repeated interactive renders / saves never permanently exhaust
+        //    the cap across long sessions.
+        ws.scrub_and_remove_file(&t4)?;
+        for _ in 0..10 {
+            let (render_target, _) = ws.allocate_work_target("render", "pdf")?;
+            fs::write(&render_target, [0x44u8; 64])?;
+            ws.scrub_and_remove_file(&render_target)?;
+        }
+
+        ws.scrub_and_remove_file(&p2)?;
+        ws.scrub_and_remove_file(&p3)?;
+        assert_eq!(ws.tracked_bytes(), 0);
+        let (p_final, _) = ws.write_work_file("open", "docx", &[0x55u8; 128])?;
+        ws.scrub_and_remove_file(&p_final)?;
+
+        ws.cleanup()?;
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_budget_enforces_depth_entries_bytes_and_time_while_preserving_symlink_safety()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let outer = tempfile::tempdir()?;
+        let outside_secret = outer.path().join("outside_secret.txt");
+        fs::write(&outside_secret, b"DO_NOT_TOUCH")?;
+
+        // 1. Overwrite byte cap stops zeroing at budget yet STILL unlinks regular files.
+        let dir_bytes = outer.path().join("cap_bytes");
+        fs::create_dir(&dir_bytes)?;
+        let large_file = dir_bytes.join("large.bin");
+        fs::write(&large_file, vec![0x5Au8; 128 * 1024])?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, dir_bytes.join("escape_link"))?;
+        let rep_bytes = wipe_and_remove_ephemeral_dir_with_budget(
+            &dir_bytes,
+            EphemeralWipeBudget {
+                max_entries: 64,
+                max_depth: 8,
+                max_overwrite_bytes: 4096,
+                max_elapsed: Duration::from_secs(5),
+            },
+        )?;
+        assert!(rep_bytes.overwrite_budget_exhausted);
+        assert!(rep_bytes.bytes_overwritten <= 4096);
+        assert!(!large_file.exists(), "regular file must still be unlinked");
+        assert!(!dir_bytes.exists(), "scratch dir must be removed");
+        assert_eq!(
+            fs::read(&outside_secret)?,
+            b"DO_NOT_TOUCH",
+            "symlink target outside scratch dir must remain untouched"
+        );
+
+        // 2. Zero elapsed budget skips zero-overwriting yet still unlinks files.
+        let dir_time = outer.path().join("cap_time");
+        fs::create_dir(&dir_time)?;
+        let time_file = dir_time.join("doc.bin");
+        fs::write(&time_file, vec![0x77u8; 8192])?;
+        let rep_time = wipe_and_remove_ephemeral_dir_with_budget(
+            &dir_time,
+            EphemeralWipeBudget {
+                max_entries: 64,
+                max_depth: 8,
+                max_overwrite_bytes: 1024 * 1024,
+                max_elapsed: Duration::ZERO,
+            },
+        )?;
+        assert!(rep_time.time_budget_exhausted);
+        assert_eq!(rep_time.bytes_overwritten, 0);
+        assert!(
+            !time_file.exists(),
+            "file must still be unlinked on time budget exhaustion"
+        );
+
+        // 3. Entry cap stops cleanly at max_entries.
+        let dir_entries = outer.path().join("cap_entries");
+        fs::create_dir(&dir_entries)?;
+        for idx in 0..10 {
+            fs::write(dir_entries.join(format!("f{idx}.txt")), b"x")?;
+        }
+        let rep_entries = wipe_and_remove_ephemeral_dir_with_budget(
+            &dir_entries,
+            EphemeralWipeBudget {
+                max_entries: 3,
+                max_depth: 8,
+                max_overwrite_bytes: 1024 * 1024,
+                max_elapsed: Duration::from_secs(5),
+            },
+        )?;
+        assert!(rep_entries.entry_budget_exhausted);
+        assert_eq!(rep_entries.entries_visited, 3);
+
+        // 4. Depth cap stops recursing beyond max_depth.
+        let dir_depth = outer.path().join("cap_depth");
+        let deep = dir_depth.join("a").join("b").join("c");
+        fs::create_dir_all(&deep)?;
+        fs::write(deep.join("leaf.txt"), b"leaf")?;
+        let rep_depth = wipe_and_remove_ephemeral_dir_with_budget(
+            &dir_depth,
+            EphemeralWipeBudget {
+                max_entries: 64,
+                max_depth: 1,
+                max_overwrite_bytes: 1024 * 1024,
+                max_elapsed: Duration::from_secs(5),
+            },
+        )?;
+        assert!(rep_depth.depth_budget_exhausted);
         Ok(())
     }
 }

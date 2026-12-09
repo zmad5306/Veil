@@ -23,13 +23,14 @@
 //!   deterministically kill and reap the worker and suppress post-close events.
 
 use core::fmt;
-use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,22 +41,22 @@ use uuid::Uuid;
 use veil_cli::{CapabilityAccessMode, SecretText};
 use veil_crypto::PurgeRegistry;
 use veil_lok_worker::{
-    DocumentMetadata, LOK_IPC_MAX_FRAME_BYTES, LokCallbackEvent, LokDiscoverySource,
-    LokDocumentFormat, LokError, LokKeyEventType, LokMouseEventType, LokRuntimeDiscovery,
-    LokTextSelectionType, LokWorkerClient, MAX_DOCUMENT_BYTES, MAX_PREVIEW_DIMENSION_PX,
-    MAX_TILE_DIMENSION_PX, MockLokEngine, MouseEventParams, RenderTileParams, TileRgba,
-    VEIL_LOK_PROGRAM_PATH_ENV, WorkerLoop, discover_libreoffice_program_path_with_env,
+    DEFAULT_WORKSPACE_SCRATCH_QUOTA_BYTES, DocumentMetadata, EphemeralWipeBudget,
+    LOK_IPC_MAX_FRAME_BYTES, LokCallbackEvent, LokDiscoverySource, LokDocumentFormat, LokError,
+    LokKeyEventType, LokMouseEventType, LokRuntimeDiscovery, LokTextSelectionType, LokWorkerClient,
+    MAX_DOCUMENT_BYTES, MAX_PREVIEW_DIMENSION_PX, MAX_TILE_DIMENSION_PX, MockLokEngine,
+    MouseEventParams, RenderTileParams, TileRgba, VEIL_LOK_PROGRAM_PATH_ENV,
+    VEIL_LOK_SCRATCH_QUOTA_BYTES_ENV, WorkerLoop, discover_libreoffice_program_path_with_env,
     lok_default_sandbox_policy, validate_cell_address, validate_tile_dimensions,
-    validate_uno_command, wipe_and_remove_ephemeral_dir,
+    validate_uno_command, wipe_and_remove_ephemeral_dir, wipe_and_remove_ephemeral_dir_with_budget,
 };
 #[cfg(target_os = "linux")]
 use veil_sandbox::linux::{LinuxNamespaceConfig, LinuxNamespaceSandboxExecutor};
 #[cfg(target_os = "windows")]
-use veil_sandbox::windows::AppContainerSandboxExecutor;
+use veil_sandbox::windows::{AppContainerSandboxExecutor, apply_protected_owner_only_dacl};
 use veil_sandbox::{
     MemoryPipeChannel, MemoryPipeConfig, MemoryPipePair, OsPipeSandboxExecutor,
-    SandboxConfinementTier, SandboxEnforcementMode, SandboxExecutor, SandboxPolicy, SandboxProcess,
-    SandboxSpawnSpec,
+    SandboxConfinementTier, SandboxExecutor, SandboxPolicy, SandboxProcess, SandboxSpawnSpec,
 };
 use zeroize::Zeroizing;
 
@@ -66,7 +67,7 @@ use crate::editor_io::{
 use crate::editor_runtime::EditableDocumentFormat;
 use crate::error::DesktopError;
 use crate::ipc::{OpenDocumentSessionDto, OpenDocumentSessionRequest};
-use crate::sandbox_posture::SandboxPostureManager;
+use crate::sandbox_posture::{SandboxPostureManager, WorkerFailurePhase};
 use crate::state::DesktopAppState;
 use crate::watermark::{GetDocumentWatermarkSpecRequest, WatermarkSpecDto};
 
@@ -85,6 +86,33 @@ pub const DEFAULT_LOK_IPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// simultaneously inside a single Veil desktop process to bound host RAM consumption.
 pub const MAX_CONCURRENT_LOK_SESSIONS: usize = 6;
 
+/// Maximum number of pending commands queued for a single worker supervisor thread.
+pub const MAX_SUPERVISOR_PENDING_COMMANDS: usize = 64;
+
+/// Maximum aggregate estimated payload bytes queued for a single worker supervisor thread.
+pub const MAX_SUPERVISOR_PENDING_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of concurrent in-flight `lok_open_document` startup attempts.
+pub const MAX_PENDING_LOK_OPENS: usize = 4;
+
+/// Maximum aggregate plaintext document bytes buffered across concurrent in-flight
+/// `lok_open_document` startups before rejecting additional opens fail-closed.
+pub const MAX_PENDING_LOK_OPEN_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum aggregate host-managed ephemeral scratch bytes reserved across all active
+/// non-mount-namespace LOK workers (512 MiB).
+pub const MAX_HOST_LOK_SCRATCH_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Per-worker host scratch quota reservation deducted from `MAX_HOST_LOK_SCRATCH_TOTAL_BYTES`.
+const HOST_SCRATCH_RESERVATION_BYTES: u64 = DEFAULT_WORKSPACE_SCRATCH_QUOTA_BYTES;
+
+/// Maximum directories buffered in the background scratch cleanup offload queue.
+const MAX_PENDING_SCRATCH_CLEANUP_DIRS: usize = 32;
+
+/// Bounded synchronous fast-pass duration for tearing down normal scratch directories
+/// before offloading pathological trees to the background cleanup worker.
+const SYNC_SCRATCH_WIPE_FAST_BUDGET: Duration = Duration::from_millis(250);
+
 fn ensure_concurrent_lok_session_capacity<T>(
     sessions: &BTreeMap<Uuid, T>,
     doc_id: Uuid,
@@ -95,6 +123,32 @@ fn ensure_concurrent_lok_session_capacity<T>(
         )));
     }
     Ok(())
+}
+
+/// Maps any [`DesktopError`] to an opaque, static reason code safe for structured logs
+/// so decrypted OOXML metadata, file paths, or native engine errors never appear in logs.
+const fn lok_error_reason_code(err: &DesktopError) -> &'static str {
+    match err {
+        DesktopError::InvalidInput(_) => "invalid_input",
+        DesktopError::Config(_) => "config_error",
+        DesktopError::NotAuthenticated(_) => "not_authenticated",
+        DesktopError::SessionLocked(_) => "session_locked",
+        DesktopError::TotpRequired(_) => "totp_required",
+        DesktopError::VaultLocked(_) => "vault_locked",
+        DesktopError::CapabilityDenied(_) => "capability_denied",
+        DesktopError::DocumentSessionNotFound(_) => "document_session_not_found",
+        DesktopError::SecurityPolicyViolation(_) => "security_policy_violation",
+        DesktopError::Server { .. } => "server_error",
+        DesktopError::Transport(_) => "transport_error",
+        DesktopError::Io(_) => "io_error",
+        DesktopError::Serialization(_) => "serialization_error",
+        DesktopError::Crypto(_) => "crypto_error",
+        DesktopError::Conflict(_) => "storage_conflict",
+        DesktopError::Storage(_) => "storage_error",
+        DesktopError::Core(_) => "validation_error",
+        DesktopError::Sandbox(_) => "sandbox_error",
+        DesktopError::Runtime(_) => "runtime_error",
+    }
 }
 
 /// Maximum bounded wait for normal graceful `CloseDocument` + `Shutdown` before escalating to
@@ -1105,6 +1159,24 @@ impl WorkerClientTransport {
         }
     }
 
+    fn force_terminate_and_reap(&mut self) {
+        match self {
+            Self::Sandboxed(c) => {
+                let _ = c.process_mut().terminate_and_reap();
+            }
+            Self::InProcessPipe {
+                client,
+                worker_join,
+            } => {
+                let _ = client.close_document();
+                let _ = client.shutdown();
+                if let Some(join) = worker_join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+
     fn shutdown_and_reap(&mut self) {
         match self {
             Self::Sandboxed(c) => {
@@ -1183,7 +1255,293 @@ enum SupervisorCmd {
         target_format: LokDocumentFormat,
         reply: oneshot::Sender<Result<Zeroizing<Vec<u8>>, DesktopError>>,
     },
-    ForceTerminate,
+}
+
+impl SupervisorCmd {
+    fn estimated_bytes(&self) -> usize {
+        let base = core::mem::size_of::<Self>();
+        let extra = match self {
+            Self::PostUnoCommand {
+                command,
+                arguments_json,
+                ..
+            } => command
+                .len()
+                .saturating_add(arguments_json.as_ref().map_or(0, |v| v.len())),
+            Self::SetCellFormula {
+                cell_address,
+                formula,
+                ..
+            } => cell_address
+                .as_ref()
+                .map_or(0, String::len)
+                .saturating_add(formula.len()),
+            Self::RenderTile { .. }
+            | Self::RenderPartPreview { .. }
+            | Self::PostKey { .. }
+            | Self::PostMouse { .. }
+            | Self::SetPart { .. }
+            | Self::SetClientZoom { .. }
+            | Self::SelectText { .. }
+            | Self::ResetSelection { .. }
+            | Self::PollEvents { .. }
+            | Self::SaveDocument { .. } => 0,
+        };
+        base.saturating_add(extra)
+    }
+}
+
+struct SupervisorCommandQueueInner {
+    queue: VecDeque<(SupervisorCmd, usize)>,
+    queued_bytes: usize,
+    force_terminate: bool,
+    closed: bool,
+}
+
+/// Bounded command queue for a single LOK worker supervisor thread with an
+/// out-of-band priority `request_force_terminate()` flag that can NEVER be
+/// starved or blocked by queued RPC backpressure.
+#[derive(Clone)]
+struct SupervisorCommandQueue {
+    inner: Arc<(Mutex<SupervisorCommandQueueInner>, Condvar)>,
+    max_commands: usize,
+    max_bytes: usize,
+}
+
+impl SupervisorCommandQueue {
+    fn new(max_commands: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(SupervisorCommandQueueInner {
+                    queue: VecDeque::new(),
+                    queued_bytes: 0,
+                    force_terminate: false,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            max_commands,
+            max_bytes,
+        }
+    }
+
+    fn try_enqueue(&self, cmd: SupervisorCmd) -> Result<(), DesktopError> {
+        let cmd_bytes = cmd.estimated_bytes();
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock_unpoisoned(lock);
+        if guard.closed || guard.force_terminate {
+            return Err(DesktopError::Runtime(
+                "LOK worker supervisor channel is closed".to_owned(),
+            ));
+        }
+        if guard.queue.len() >= self.max_commands
+            || guard.queued_bytes.saturating_add(cmd_bytes) > self.max_bytes
+        {
+            return Err(DesktopError::InvalidInput(
+                "Office worker request queue is busy; try again shortly".to_owned(),
+            ));
+        }
+        guard.queued_bytes = guard.queued_bytes.saturating_add(cmd_bytes);
+        guard.queue.push_back((cmd, cmd_bytes));
+        cvar.notify_one();
+        Ok(())
+    }
+
+    /// Out-of-band priority termination signal that immediately drops all
+    /// queued commands and wakes the supervisor thread regardless of queue depth.
+    fn request_force_terminate(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock_unpoisoned(lock);
+        guard.force_terminate = true;
+        guard.closed = true;
+        guard.queue.clear();
+        guard.queued_bytes = 0;
+        cvar.notify_all();
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock_unpoisoned(lock);
+        guard.closed = true;
+        guard.queue.clear();
+        guard.queued_bytes = 0;
+        cvar.notify_all();
+    }
+
+    fn recv_next(&self) -> Option<SupervisorCmd> {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock_unpoisoned(lock);
+        loop {
+            if guard.force_terminate {
+                return None;
+            }
+            if let Some((cmd, bytes)) = guard.queue.pop_front() {
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(bytes);
+                return Some(cmd);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Bounded background offload worker for wiping large/pathological ephemeral
+/// host scratch trees without stalling UI or shutdown threads.
+struct ScratchCleanupWorker {
+    queue: Arc<(Mutex<VecDeque<PathBuf>>, Condvar)>,
+}
+
+impl ScratchCleanupWorker {
+    fn global() -> &'static Self {
+        static WORKER: OnceLock<ScratchCleanupWorker> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let queue: Arc<(Mutex<VecDeque<PathBuf>>, Condvar)> =
+                Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+            let bg_queue = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name("veil-lok-scratch-cleanup".to_owned())
+                .spawn(move || {
+                    let (lock, cvar) = &*bg_queue;
+                    loop {
+                        let next_dir = {
+                            let mut guard = lock_unpoisoned(lock);
+                            while guard.is_empty() {
+                                guard = cvar
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            guard.pop_front()
+                        };
+                        if let Some(dir) = next_dir
+                            && wipe_and_remove_ephemeral_dir_with_budget(
+                                &dir,
+                                EphemeralWipeBudget::default(),
+                            )
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                reason_code = "scratch_wipe_error",
+                                "background ephemeral LOK scratch cleanup encountered an error"
+                            );
+                        }
+                    }
+                });
+            Self { queue }
+        })
+    }
+
+    /// Runs a bounded synchronous fast pass first so normal scratch directories
+    /// are wiped deterministically before returning; offloads any remaining
+    /// oversized tree to the bounded background cleanup worker.
+    fn wipe_or_offload(dir: &Path) -> bool {
+        let fast_budget = EphemeralWipeBudget {
+            max_elapsed: SYNC_SCRATCH_WIPE_FAST_BUDGET,
+            ..EphemeralWipeBudget::default()
+        };
+        let fast_res = wipe_and_remove_ephemeral_dir_with_budget(dir, fast_budget);
+        if !dir.exists() {
+            return fast_res.is_ok();
+        }
+        let worker = Self::global();
+        let (lock, cvar) = &*worker.queue;
+        let enqueued = {
+            let mut guard = lock_unpoisoned(lock);
+            if guard.len() < MAX_PENDING_SCRATCH_CLEANUP_DIRS {
+                guard.push_back(dir.to_path_buf());
+                cvar.notify_one();
+                true
+            } else {
+                false
+            }
+        };
+        if enqueued {
+            true
+        } else {
+            wipe_and_remove_ephemeral_dir_with_budget(dir, EphemeralWipeBudget::default()).is_ok()
+        }
+    }
+}
+
+/// RAII lease metering an allocated host ephemeral scratch directory against
+/// `MAX_HOST_LOK_SCRATCH_TOTAL_BYTES` and deterministically wiping/offloading on drop.
+struct HostScratchLease {
+    path: PathBuf,
+    reserved_bytes: u64,
+    active_total: Arc<AtomicU64>,
+    released: bool,
+}
+
+impl HostScratchLease {
+    fn acquire(active_total: Arc<AtomicU64>) -> Result<Self, DesktopError> {
+        let mut cur = active_total.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_add(HOST_SCRATCH_RESERVATION_BYTES);
+            if next > MAX_HOST_LOK_SCRATCH_TOTAL_BYTES {
+                return Err(DesktopError::InvalidInput(
+                    "Aggregate Office scratch storage quota reached. Close an open Office document before opening another."
+                        .to_owned(),
+                ));
+            }
+            match active_total.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+
+        match allocate_host_ephemeral_scratch_dir() {
+            Ok(path) => Ok(Self {
+                path,
+                reserved_bytes: HOST_SCRATCH_RESERVATION_BYTES,
+                active_total,
+                released: false,
+            }),
+            Err(err) => {
+                release_atomic_u64(&active_total, HOST_SCRATCH_RESERVATION_BYTES);
+                Err(err)
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn cleanup_now(mut self) -> bool {
+        self.cleanup_inner()
+    }
+
+    fn cleanup_inner(&mut self) -> bool {
+        if self.released {
+            return true;
+        }
+        self.released = true;
+        let ok = ScratchCleanupWorker::wipe_or_offload(&self.path);
+        release_atomic_u64(&self.active_total, self.reserved_bytes);
+        ok
+    }
+}
+
+impl Drop for HostScratchLease {
+    fn drop(&mut self) {
+        let _ = self.cleanup_inner();
+    }
+}
+
+fn release_atomic_u64(counter: &AtomicU64, amount: u64) {
+    let mut cur = counter.load(Ordering::SeqCst);
+    while let Err(next) = counter.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(amount),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        cur = next;
+    }
 }
 
 struct SpawnedSupervisorInner {
@@ -1192,9 +1550,9 @@ struct SpawnedSupervisorInner {
     actual_sandbox_tier: SandboxConfinementTier,
     worker_pid: Option<u32>,
     worker_purge_registry: PurgeRegistry,
-    host_scratch_dir: Option<PathBuf>,
+    host_scratch_lease: Option<HostScratchLease>,
     supervisor_exited: Arc<(Mutex<bool>, Condvar)>,
-    cmd_tx: mpsc::Sender<SupervisorCmd>,
+    cmd_queue: SupervisorCommandQueue,
     join_handle: JoinHandle<()>,
 }
 
@@ -1222,9 +1580,9 @@ impl SpawnedSupervisor {
             sandbox_tier: inner.actual_sandbox_tier,
             worker_pid: inner.worker_pid,
             worker_purge_registry: inner.worker_purge_registry,
-            host_scratch_dir: inner.host_scratch_dir,
+            host_scratch_lease: inner.host_scratch_lease,
             supervisor_exited: inner.supervisor_exited,
-            cmd_tx: inner.cmd_tx,
+            cmd_queue: inner.cmd_queue,
             join_handle: Some(inner.join_handle),
             active: Arc::new(AtomicBool::new(true)),
             terminated: false,
@@ -1236,11 +1594,11 @@ impl SpawnedSupervisor {
 impl Drop for SpawnedSupervisor {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            let _ = inner.cmd_tx.send(SupervisorCmd::ForceTerminate);
+            inner.cmd_queue.request_force_terminate();
             let _ = inner.worker_purge_registry.on_file_close();
             let _ = inner.join_handle.join();
-            if let Some(scratch_dir) = inner.host_scratch_dir {
-                let _ = wipe_and_remove_ephemeral_dir(&scratch_dir);
+            if let Some(lease) = inner.host_scratch_lease {
+                let _ = lease.cleanup_now();
             }
         }
     }
@@ -1254,6 +1612,65 @@ struct SupervisorSpawnPlan {
     sandbox_posture: Arc<SandboxPostureManager>,
     format: LokDocumentFormat,
     document_bytes: Zeroizing<Vec<u8>>,
+    cancel_flag: Arc<AtomicBool>,
+    active_attempt_registry: Arc<Mutex<Option<PurgeRegistry>>>,
+    active_host_scratch_bytes: Arc<AtomicU64>,
+}
+
+/// Phase-tagged startup/open error enforcing that weaker-isolation adaptive fallback
+/// is strictly limited to pre-submission OS sandbox startup failures and NEVER runs
+/// after untrusted document bytes have been transmitted to a worker or after cancellation.
+#[derive(Debug)]
+enum LokLaunchError {
+    SandboxStartup(DesktopError),
+    PostSubmission(DesktopError),
+    Cancelled(DesktopError),
+}
+
+/// Executes a primary native-sandbox launch/open attempt and permits adaptive
+/// fallback ONLY on `PreSubmissionStartup` failures when `posture` allows it.
+///
+/// Post-submission failures and cancellations ALWAYS fail closed without invoking `fallback`.
+fn execute_primary_with_adaptive_fallback<T, FPrimary, FFallback>(
+    posture: &SandboxPostureManager,
+    primary_label: &'static str,
+    primary: FPrimary,
+    fallback: FFallback,
+) -> Result<T, DesktopError>
+where
+    FPrimary: FnOnce() -> Result<T, LokLaunchError>,
+    FFallback: FnOnce() -> Result<T, DesktopError>,
+{
+    match primary() {
+        Ok(value) => Ok(value),
+        Err(LokLaunchError::Cancelled(err)) => Err(err),
+        Err(LokLaunchError::PostSubmission(desktop_err)) => {
+            let reason_code = lok_error_reason_code(&desktop_err);
+            tracing::warn!(
+                sandbox_tier = primary_label,
+                failure_phase = "post_submission_document_processing",
+                reason_code = reason_code,
+                "sandboxed LibreOfficeKit worker failed after document submission; refusing weaker-isolation fallback"
+            );
+            Err(desktop_err)
+        }
+        Err(LokLaunchError::SandboxStartup(desktop_err)) => {
+            let reason_code = lok_error_reason_code(&desktop_err);
+            if posture.allows_adaptive_fallback(WorkerFailurePhase::PreSubmissionStartup) {
+                tracing::warn!(
+                    sandbox_tier = primary_label,
+                    failure_phase = "pre_submission_startup",
+                    reason_code = reason_code,
+                    "native OS sandbox failed before document submission in PlatformAdaptive mode; falling back to OsPipeSandboxExecutor"
+                );
+                fallback()
+            } else {
+                Err(DesktopError::SecurityPolicyViolation(format!(
+                    "strict OS sandbox required for LibreOfficeKit worker and {primary_label} startup failed ({reason_code})"
+                )))
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1264,25 +1681,191 @@ fn is_real_writable_dir(path: &Path) -> bool {
     !meta.file_type().is_symlink() && meta.is_dir() && !meta.permissions().readonly()
 }
 
-fn select_host_scratch_parent_dir() -> PathBuf {
+#[cfg_attr(not(target_os = "windows"), allow(clippy::unnecessary_wraps))]
+fn select_host_scratch_parent_dir() -> Result<PathBuf, DesktopError> {
     #[cfg(target_os = "linux")]
     {
         let dev_shm = Path::new("/dev/shm");
         if is_real_writable_dir(dev_shm) {
-            return dev_shm.to_path_buf();
+            return Ok(dev_shm.to_path_buf());
         }
+        Ok(std::env::temp_dir())
     }
     #[cfg(target_os = "macos")]
     {
         let private_tmp = Path::new("/private/tmp");
         if is_real_writable_dir(private_tmp) {
-            return private_tmp.to_path_buf();
+            return Ok(private_tmp.to_path_buf());
+        }
+        let fallback = std::env::temp_dir();
+        Ok(fs::canonicalize(&fallback).unwrap_or(fallback))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ensure_windows_private_host_scratch_parent()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Ok(std::env::temp_dir())
+    }
+}
+
+/// Resolves and strictly validates the Windows per-user local app-data base directory
+/// (`%LOCALAPPDATA%` or `%USERPROFILE%\AppData\Local`) for private LOK scratch storage.
+///
+/// Rejects missing/empty env vars, non-UTF-8/control characters, UNC/device paths
+/// (`\\...`, `//...`), non-drive-anchored paths, and `..` traversal components fail-closed
+/// instead of ever falling back to shared `std::env::temp_dir()`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_windows_private_scratch_base_from_env(
+    local_app_data: Option<&OsStr>,
+    user_profile: Option<&OsStr>,
+) -> Result<PathBuf, DesktopError> {
+    let (raw_os, append_appdata_local) = if let Some(val) = local_app_data.filter(|v| !v.is_empty())
+    {
+        (val, false)
+    } else if let Some(val) = user_profile.filter(|v| !v.is_empty()) {
+        (val, true)
+    } else {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch directory requires LOCALAPPDATA or USERPROFILE; refusing shared temp_dir"
+                .to_owned(),
+        ));
+    };
+
+    let Some(raw_str) = raw_os.to_str() else {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch base path must be valid UTF-8".to_owned(),
+        ));
+    };
+    if raw_str.chars().any(char::is_control) {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch base path must not contain control characters".to_owned(),
+        ));
+    }
+    if raw_str.starts_with(r"\\") || raw_str.starts_with("//") {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch base must not be a UNC or device path".to_owned(),
+        ));
+    }
+    let bytes = raw_str.as_bytes();
+    let drive_anchored = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !drive_anchored || raw_str.split(['\\', '/']).any(|seg| seg == "..") {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch base must be a local drive-anchored path without traversal"
+                .to_owned(),
+        ));
+    }
+
+    let base = PathBuf::from(raw_str);
+    if append_appdata_local {
+        Ok(base.join("AppData").join("Local"))
+    } else {
+        Ok(base)
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn normalize_windows_dos_path_for_compare(raw: &str) -> Option<String> {
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\.\") {
+        return None;
+    }
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let normalized = stripped.replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn canonicalize_and_verify_windows_local_dir(path: &Path) -> Result<PathBuf, DesktopError> {
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        DesktopError::Runtime(format!(
+            "failed to canonicalize Windows private LOK scratch directory: {err}"
+        ))
+    })?;
+    let canon_str = canonical.to_string_lossy();
+    let Some(canon_norm) = normalize_windows_dos_path_for_compare(&canon_str) else {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch path resolved to non-local canonical target".to_owned(),
+        ));
+    };
+    let path_str = path.to_string_lossy();
+    let Some(path_norm) = normalize_windows_dos_path_for_compare(&path_str) else {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch path is not a local DOS path".to_owned(),
+        ));
+    };
+    if !canon_norm.eq_ignore_ascii_case(&path_norm) {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch path traverses a symlink, junction, or reparse point"
+                .to_owned(),
+        ));
+    }
+    Ok(PathBuf::from(canon_norm))
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_private_host_scratch_parent() -> Result<PathBuf, DesktopError> {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    let user_profile = std::env::var_os("USERPROFILE");
+    let base_root = resolve_windows_private_scratch_base_from_env(
+        local_app_data.as_deref(),
+        user_profile.as_deref(),
+    )?;
+
+    let base_meta = fs::symlink_metadata(&base_root).map_err(|err| {
+        DesktopError::Runtime(format!("Windows LOCALAPPDATA base inaccessible: {err}"))
+    })?;
+    if base_meta.file_type().is_symlink()
+        || (base_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !base_meta.is_dir()
+    {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch base must be a real non-reparse directory".to_owned(),
+        ));
+    }
+    let mut current = canonicalize_and_verify_windows_local_dir(&base_root)?;
+
+    for segment in ["Veil", "lok-scratch"] {
+        current = current.join(segment);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(DesktopError::Runtime(format!(
+                    "failed to provision Windows private LOK scratch directory: {err}"
+                )));
+            }
+        }
+        let seg_meta = fs::symlink_metadata(&current).map_err(|err| {
+            DesktopError::Runtime(format!(
+                "failed to stat Windows private LOK scratch directory: {err}"
+            ))
+        })?;
+        if seg_meta.file_type().is_symlink()
+            || (seg_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !seg_meta.is_dir()
+        {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "Windows private LOK scratch path must not traverse a symlink or reparse point"
+                    .to_owned(),
+            ));
         }
     }
-    let fallback = std::env::temp_dir();
-    #[cfg(target_os = "macos")]
-    let fallback = fs::canonicalize(&fallback).unwrap_or(fallback);
-    fallback
+
+    let verified = canonicalize_and_verify_windows_local_dir(&current)?;
+    apply_protected_owner_only_dacl(&verified)?;
+    Ok(verified)
 }
 
 fn compact_scratch_hex_12() -> String {
@@ -1304,12 +1887,13 @@ fn compact_scratch_hex_12() -> String {
     out
 }
 
-/// Allocates a unique owner-only (`0o700` on Unix) host-tracked ephemeral scratch
-/// parent directory for non-mount-namespace real `LibreOfficeKit` workers (`OsPipeOnly`,
-/// macOS, Windows) so the desktop host can deterministically zero-overwrite and remove
-/// all worker scratch files AFTER the worker PID is reaped (even after `SIGKILL`/crash).
+/// Allocates a unique owner-only (`0o700` on Unix; protected owner-only DACL under
+/// `%LOCALAPPDATA%\Veil\lok-scratch` on Windows) host-tracked ephemeral scratch parent
+/// directory for non-mount-namespace real `LibreOfficeKit` workers (`OsPipeOnly`, macOS,
+/// Windows) so the desktop host can deterministically zero-overwrite and remove all worker
+/// scratch files AFTER the worker PID is reaped (even after `SIGKILL`/crash).
 fn allocate_host_ephemeral_scratch_dir() -> Result<PathBuf, DesktopError> {
-    let base_dir = select_host_scratch_parent_dir();
+    let base_dir = select_host_scratch_parent_dir()?;
     for _ in 0..8 {
         let candidate = base_dir.join(format!("vh-{}", compact_scratch_hex_12()));
         #[cfg_attr(not(unix), allow(unused_mut))]
@@ -1327,27 +1911,33 @@ fn allocate_host_ephemeral_scratch_dir() -> Result<PathBuf, DesktopError> {
                         candidate.display()
                     ))
                 })?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                #[cfg(windows)]
+                let is_reparse = {
+                    use std::os::windows::fs::MetadataExt as _;
+                    (meta.file_attributes() & 0x0400) != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse = false;
+                if meta.file_type().is_symlink() || is_reparse || !meta.is_dir() {
                     let _ = wipe_and_remove_ephemeral_dir(&candidate);
                     return Err(DesktopError::SecurityPolicyViolation(
                         "allocated host ephemeral LOK scratch path is not a real directory"
                             .to_owned(),
                     ));
                 }
-                #[cfg(windows)]
-                let candidate = match fs::canonicalize(&candidate) {
-                    Ok(canon) => {
-                        let canon_str = canon.to_string_lossy();
-                        if canon_str.starts_with(r"\\?\UNC\") {
-                            let _ = wipe_and_remove_ephemeral_dir(&candidate);
-                            return Err(DesktopError::SecurityPolicyViolation(
-                                "allocated host ephemeral LOK scratch path resolved to UNC path"
-                                    .to_owned(),
-                            ));
-                        }
-                        PathBuf::from(canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str))
+                #[cfg(target_os = "windows")]
+                let candidate = {
+                    if let Err(err) = apply_protected_owner_only_dacl(&candidate) {
+                        let _ = wipe_and_remove_ephemeral_dir(&candidate);
+                        return Err(err.into());
                     }
-                    Err(_) => candidate,
+                    match canonicalize_and_verify_windows_local_dir(&candidate) {
+                        Ok(verified) => verified,
+                        Err(err) => {
+                            let _ = wipe_and_remove_ephemeral_dir(&candidate);
+                            return Err(err);
+                        }
+                    }
                 };
                 return Ok(candidate);
             }
@@ -1447,6 +2037,10 @@ fn build_lok_spawn_spec(
     if let Some(scratch) = scratch_dir {
         spec = spec.with_env(veil_lok_worker::VEIL_LOK_SCRATCH_DIR_ENV, scratch);
     }
+    spec = spec.with_env(
+        VEIL_LOK_SCRATCH_QUOTA_BYTES_ENV,
+        DEFAULT_WORKSPACE_SCRATCH_QUOTA_BYTES.to_string(),
+    );
     spec
 }
 
@@ -1456,14 +2050,149 @@ type SpawnedLokTransport = (
     Vec<LokCallbackEvent>,
     SandboxConfinementTier,
     PurgeRegistry,
-    Option<PathBuf>,
+    Option<HostScratchLease>,
 );
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn attempt_spawn_and_open_with_executor(
+    plan: &SupervisorSpawnPlan,
+    worker_bin: &Path,
+    is_mock: bool,
+    exec: &dyn SandboxExecutor,
+    tier: SandboxConfinementTier,
+    policy: &SandboxPolicy,
+    scratch_dir_override: Option<&str>,
+    host_scratch_lease: Option<HostScratchLease>,
+) -> Result<SpawnedLokTransport, LokLaunchError> {
+    let effective_scratch = match (&host_scratch_lease, scratch_dir_override) {
+        (Some(lease), _) => Some(lease.path().to_str().ok_or_else(|| {
+            LokLaunchError::SandboxStartup(DesktopError::Runtime(
+                "host ephemeral LOK scratch directory path is not valid UTF-8".to_owned(),
+            ))
+        })?),
+        (None, explicit) => explicit,
+    };
+
+    if plan.cancel_flag.load(Ordering::SeqCst) {
+        if let Some(lease) = host_scratch_lease {
+            let _ = lease.cleanup_now();
+        }
+        return Err(LokLaunchError::Cancelled(DesktopError::SessionLocked(
+            "LibreOfficeKit document open cancelled before sandbox spawn".to_owned(),
+        )));
+    }
+
+    // Use a fresh per-attempt PurgeRegistry so failed primary attempts never leak dead
+    // hooks into a fallback attempt's registry, and publish it on the pending open BEFORE
+    // re-checking `cancel_flag` to close any cancellation TOCTOU window.
+    let attempt_registry = PurgeRegistry::new();
+    *lock_unpoisoned(&plan.active_attempt_registry) = Some(attempt_registry.clone());
+    if plan.cancel_flag.load(Ordering::SeqCst) {
+        *lock_unpoisoned(&plan.active_attempt_registry) = None;
+        if let Some(lease) = host_scratch_lease {
+            let _ = lease.cleanup_now();
+        }
+        return Err(LokLaunchError::Cancelled(DesktopError::SessionLocked(
+            "LibreOfficeKit document open cancelled before sandbox spawn".to_owned(),
+        )));
+    }
+
+    let spec = build_lok_spawn_spec(
+        worker_bin,
+        plan.program_dir.as_deref(),
+        is_mock,
+        effective_scratch,
+    );
+    let process = match exec.spawn(spec, policy, &attempt_registry) {
+        Ok(p) => p,
+        Err(err) => {
+            *lock_unpoisoned(&plan.active_attempt_registry) = None;
+            let _ = attempt_registry.on_file_close();
+            if let Some(lease) = host_scratch_lease {
+                let _ = lease.cleanup_now();
+            }
+            if plan.cancel_flag.load(Ordering::SeqCst) {
+                return Err(LokLaunchError::Cancelled(DesktopError::SessionLocked(
+                    "LibreOfficeKit document open cancelled during sandbox spawn".to_owned(),
+                )));
+            }
+            return Err(LokLaunchError::SandboxStartup(err.into()));
+        }
+    };
+    let mut transport = WorkerClientTransport::Sandboxed(LokWorkerClient::from_process(process));
+
+    let force_teardown_attempt =
+        |transport: &mut WorkerClientTransport, host_scratch_lease: Option<HostScratchLease>| {
+            *lock_unpoisoned(&plan.active_attempt_registry) = None;
+            let _ = attempt_registry.on_file_close();
+            transport.force_terminate_and_reap();
+            if let Some(lease) = host_scratch_lease {
+                let _ = lease.cleanup_now();
+            }
+        };
+
+    if plan.cancel_flag.load(Ordering::SeqCst) {
+        force_teardown_attempt(&mut transport, host_scratch_lease);
+        return Err(LokLaunchError::Cancelled(DesktopError::SessionLocked(
+            "LibreOfficeKit document open cancelled immediately after spawn".to_owned(),
+        )));
+    }
+
+    // Pre-submission readiness probe: verify the worker booted cleanly inside its
+    // native OS sandbox BEFORE transmitting any untrusted document bytes!
+    if let Err(err) = transport.poll_events() {
+        force_teardown_attempt(&mut transport, host_scratch_lease);
+        if plan.cancel_flag.load(Ordering::SeqCst) {
+            return Err(LokLaunchError::Cancelled(DesktopError::SessionLocked(
+                "LibreOfficeKit document open cancelled during readiness check".to_owned(),
+            )));
+        }
+        return Err(LokLaunchError::SandboxStartup(err.into()));
+    }
+
+    if plan.cancel_flag.load(Ordering::SeqCst) {
+        force_teardown_attempt(&mut transport, host_scratch_lease);
+        return Err(LokLaunchError::Cancelled(DesktopError::SessionLocked(
+            "LibreOfficeKit document open cancelled before submitting document".to_owned(),
+        )));
+    }
+
+    // Post-submission document processing: ANY failure from this point onward
+    // MUST NEVER trigger weaker-isolation fallback!
+    match transport.open_document(plan.format, plan.document_bytes.to_vec()) {
+        Ok((meta, evts)) => {
+            *lock_unpoisoned(&plan.active_attempt_registry) = None;
+            Ok((
+                transport,
+                meta,
+                evts,
+                tier,
+                attempt_registry,
+                host_scratch_lease,
+            ))
+        }
+        Err(err) => {
+            force_teardown_attempt(&mut transport, host_scratch_lease);
+            if plan.cancel_flag.load(Ordering::SeqCst) {
+                return Err(LokLaunchError::Cancelled(DesktopError::SessionLocked(
+                    "LibreOfficeKit document open cancelled during document open".to_owned(),
+                )));
+            }
+            Err(LokLaunchError::PostSubmission(err.into()))
+        }
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 fn spawn_lok_transport_on_supervisor_thread(
     plan: &SupervisorSpawnPlan,
 ) -> Result<SpawnedLokTransport, DesktopError> {
     plan.sandbox_posture.ensure_sandbox_allowed()?;
+    if plan.cancel_flag.load(Ordering::SeqCst) {
+        return Err(DesktopError::SessionLocked(
+            "LibreOfficeKit document open cancelled before worker startup".to_owned(),
+        ));
+    }
 
     if plan.launch_mode == LokWorkerLaunchMode::InProcessMockPipe {
         let pipe_cfg = MemoryPipeConfig {
@@ -1490,6 +2219,12 @@ fn spawn_lok_transport_on_supervisor_thread(
             client: LokWorkerClient::new(parent),
             worker_join: Some(worker_join),
         };
+        if plan.cancel_flag.load(Ordering::SeqCst) {
+            transport.shutdown_and_reap();
+            return Err(DesktopError::SessionLocked(
+                "LibreOfficeKit document open cancelled before submitting document".to_owned(),
+            ));
+        }
         let (meta, evts) = transport.open_document(plan.format, plan.document_bytes.to_vec())?;
         return Ok((
             transport,
@@ -1505,65 +2240,56 @@ fn spawn_lok_transport_on_supervisor_thread(
         DesktopError::Runtime("veil-lok-worker binary path was not resolved".to_owned())
     })?;
     let is_mock = plan.launch_mode == LokWorkerLaunchMode::MockSandboxedBinary;
-    let adaptive_fallback_allowed =
-        plan.sandbox_posture.config().enforcement == SandboxEnforcementMode::PlatformAdaptive;
     let base_policy = lok_default_sandbox_policy();
 
     let attempt_spawn_and_open = |exec: &dyn SandboxExecutor,
                                   tier: SandboxConfinementTier,
                                   policy: &SandboxPolicy,
                                   scratch_dir_override: Option<&str>,
-                                  host_scratch_dir: Option<PathBuf>|
-     -> Result<SpawnedLokTransport, DesktopError> {
-        let effective_scratch = match (&host_scratch_dir, scratch_dir_override) {
-            (Some(dir), _) => Some(dir.to_str().ok_or_else(|| {
-                let _ = wipe_and_remove_ephemeral_dir(dir);
-                DesktopError::Runtime(
-                    "host ephemeral LOK scratch directory path is not valid UTF-8".to_owned(),
-                )
-            })?),
-            (None, explicit) => explicit,
-        };
-
-        // Use a fresh per-attempt PurgeRegistry so failed primary attempts never leak dead
-        // hooks into a fallback attempt's registry.
-        let attempt_registry = PurgeRegistry::new();
-        let spec = build_lok_spawn_spec(
+                                  host_scratch_lease: Option<HostScratchLease>|
+     -> Result<SpawnedLokTransport, LokLaunchError> {
+        attempt_spawn_and_open_with_executor(
+            plan,
             worker_bin,
-            plan.program_dir.as_deref(),
             is_mock,
-            effective_scratch,
-        );
-        let process = match exec.spawn(spec, policy, &attempt_registry) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = attempt_registry.on_file_close();
-                if let Some(dir) = host_scratch_dir {
-                    let _ = wipe_and_remove_ephemeral_dir(&dir);
-                }
-                return Err(err.into());
-            }
-        };
-        let mut transport =
-            WorkerClientTransport::Sandboxed(LokWorkerClient::from_process(process));
-        match transport.open_document(plan.format, plan.document_bytes.to_vec()) {
-            Ok((meta, evts)) => Ok((
-                transport,
-                meta,
-                evts,
-                tier,
-                attempt_registry,
-                host_scratch_dir,
-            )),
-            Err(err) => {
-                transport.shutdown_and_reap();
-                let _ = attempt_registry.on_file_close();
-                if let Some(dir) = host_scratch_dir {
-                    let _ = wipe_and_remove_ephemeral_dir(&dir);
-                }
-                Err(err.into())
-            }
+            exec,
+            tier,
+            policy,
+            scratch_dir_override,
+            host_scratch_lease,
+        )
+    };
+
+    let run_os_pipe_fallback = || -> Result<SpawnedLokTransport, DesktopError> {
+        if !plan
+            .sandbox_posture
+            .allows_adaptive_fallback(WorkerFailurePhase::PreSubmissionStartup)
+        {
+            return Err(DesktopError::SecurityPolicyViolation(
+                "strict OS sandbox enforcement prohibits falling back to OsPipeSandboxExecutor"
+                    .to_owned(),
+            ));
         }
+        let pipe_exec = OsPipeSandboxExecutor::new().with_io_timeout(plan.io_timeout);
+        let fallback_scratch_lease = if is_mock {
+            None
+        } else {
+            Some(HostScratchLease::acquire(Arc::clone(
+                &plan.active_host_scratch_bytes,
+            ))?)
+        };
+        attempt_spawn_and_open(
+            &pipe_exec,
+            SandboxConfinementTier::OsPipeOnly,
+            &base_policy,
+            None,
+            fallback_scratch_lease,
+        )
+        .map_err(|launch_err| match launch_err {
+            LokLaunchError::SandboxStartup(err)
+            | LokLaunchError::PostSubmission(err)
+            | LokLaunchError::Cancelled(err) => err,
+        })
     };
 
     #[cfg(target_os = "linux")]
@@ -1584,26 +2310,20 @@ fn spawn_lok_transport_on_supervisor_thread(
             let ns_policy =
                 build_linux_lok_policy(&base_policy, plan.program_dir.as_deref(), is_mock);
             let scratch = if is_mock { None } else { Some("/tmp") };
-            match attempt_spawn_and_open(
-                &ns_exec,
-                SandboxConfinementTier::LinuxNamespaces,
-                &ns_policy,
-                scratch,
-                None,
-            ) {
-                Ok(result) => return Ok(result),
-                Err(primary_err) if adaptive_fallback_allowed => {
-                    tracing::warn!(
-                        error = %primary_err,
-                        "Linux namespace sandbox could not execute LibreOfficeKit in PlatformAdaptive mode; falling back honestly to OsPipeSandboxExecutor"
-                    );
-                }
-                Err(primary_err) => {
-                    return Err(DesktopError::SecurityPolicyViolation(format!(
-                        "strict OS sandbox required for LibreOfficeKit worker and native Linux namespace execution failed: {primary_err}"
-                    )));
-                }
-            }
+            return execute_primary_with_adaptive_fallback(
+                plan.sandbox_posture.as_ref(),
+                "linux_namespaces",
+                || {
+                    attempt_spawn_and_open(
+                        &ns_exec,
+                        SandboxConfinementTier::LinuxNamespaces,
+                        &ns_policy,
+                        scratch,
+                        None,
+                    )
+                },
+                run_os_pipe_fallback,
+            );
         }
     }
 
@@ -1614,40 +2334,37 @@ fn spawn_lok_transport_on_supervisor_thread(
             && posture.active_tier == SandboxConfinementTier::WindowsAppContainer
         {
             let win_policy = build_windows_lok_policy(&base_policy, is_mock);
-            let win_attempt = || -> Result<SpawnedLokTransport, DesktopError> {
-                let host_scratch_dir = if is_mock {
-                    None
-                } else {
-                    Some(allocate_host_ephemeral_scratch_dir()?)
-                };
-                let mut app_exec = AppContainerSandboxExecutor::new()
-                    .with_io_timeout(plan.io_timeout)
-                    .with_isolated_desktop(!is_mock);
-                if let Some(ref dir) = host_scratch_dir {
-                    app_exec = app_exec.with_writable_scratch_dir(dir);
-                }
-                attempt_spawn_and_open(
-                    &app_exec,
-                    SandboxConfinementTier::WindowsAppContainer,
-                    &win_policy,
-                    None,
-                    host_scratch_dir,
-                )
+            // Acquire the host scratch lease BEFORE `execute_primary_with_adaptive_fallback`
+            // so transient 512 MiB host scratch quota exhaustion or Windows path-policy
+            // violations NEVER misclassify as native sandbox startup failure or fall back
+            // to weaker `OsPipeSandboxExecutor` isolation.
+            let host_scratch_lease = if is_mock {
+                None
+            } else {
+                Some(HostScratchLease::acquire(Arc::clone(
+                    &plan.active_host_scratch_bytes,
+                ))?)
             };
-            match win_attempt() {
-                Ok(result) => return Ok(result),
-                Err(primary_err) if adaptive_fallback_allowed => {
-                    tracing::warn!(
-                        error = %primary_err,
-                        "Windows AppContainer sandbox could not execute LibreOfficeKit in PlatformAdaptive mode; falling back honestly to OsPipeSandboxExecutor"
-                    );
-                }
-                Err(primary_err) => {
-                    return Err(DesktopError::SecurityPolicyViolation(format!(
-                        "strict OS sandbox required for LibreOfficeKit worker and Windows AppContainer execution failed: {primary_err}"
-                    )));
-                }
-            }
+            return execute_primary_with_adaptive_fallback(
+                plan.sandbox_posture.as_ref(),
+                "windows_appcontainer",
+                || {
+                    let mut app_exec = AppContainerSandboxExecutor::new()
+                        .with_io_timeout(plan.io_timeout)
+                        .with_isolated_desktop(!is_mock);
+                    if let Some(ref lease) = host_scratch_lease {
+                        app_exec = app_exec.with_writable_scratch_dir(lease.path());
+                    }
+                    attempt_spawn_and_open(
+                        &app_exec,
+                        SandboxConfinementTier::WindowsAppContainer,
+                        &win_policy,
+                        None,
+                        host_scratch_lease,
+                    )
+                },
+                run_os_pipe_fallback,
+            );
         }
     }
 
@@ -1656,58 +2373,34 @@ fn spawn_lok_transport_on_supervisor_thread(
         let posture = plan.sandbox_posture.posture();
         if posture.os_sandbox_available && posture.active_tier.is_os_sandboxed() {
             let primary_exec = plan.sandbox_posture.executor()?;
-            let native_attempt = || -> Result<SpawnedLokTransport, DesktopError> {
-                let host_scratch_dir = if is_mock {
-                    None
-                } else {
-                    Some(allocate_host_ephemeral_scratch_dir()?)
-                };
-                attempt_spawn_and_open(
-                    primary_exec.as_ref(),
-                    posture.active_tier,
-                    &base_policy,
-                    None,
-                    host_scratch_dir,
-                )
+            // Acquire the host scratch lease BEFORE `execute_primary_with_adaptive_fallback`
+            // so transient 512 MiB host scratch quota exhaustion never triggers weaker
+            // `OsPipeSandboxExecutor` fallback.
+            let host_scratch_lease = if is_mock {
+                None
+            } else {
+                Some(HostScratchLease::acquire(Arc::clone(
+                    &plan.active_host_scratch_bytes,
+                ))?)
             };
-            match native_attempt() {
-                Ok(result) => return Ok(result),
-                Err(primary_err) if adaptive_fallback_allowed => {
-                    tracing::warn!(
-                        primary_executor = primary_exec.name(),
-                        error = %primary_err,
-                        "native OS sandbox could not execute LibreOfficeKit in PlatformAdaptive mode; falling back honestly to OsPipeSandboxExecutor"
-                    );
-                }
-                Err(primary_err) => {
-                    return Err(DesktopError::SecurityPolicyViolation(format!(
-                        "strict OS sandbox required for LibreOfficeKit worker and native sandbox execution failed: {primary_err}"
-                    )));
-                }
-            }
+            return execute_primary_with_adaptive_fallback(
+                plan.sandbox_posture.as_ref(),
+                "native_os_sandbox",
+                || {
+                    attempt_spawn_and_open(
+                        primary_exec.as_ref(),
+                        posture.active_tier,
+                        &base_policy,
+                        None,
+                        host_scratch_lease,
+                    )
+                },
+                run_os_pipe_fallback,
+            );
         }
     }
 
-    if !adaptive_fallback_allowed {
-        return Err(DesktopError::SecurityPolicyViolation(
-            "strict OS sandbox enforcement prohibits falling back to OsPipeSandboxExecutor"
-                .to_owned(),
-        ));
-    }
-
-    let pipe_exec = OsPipeSandboxExecutor::new().with_io_timeout(plan.io_timeout);
-    let fallback_scratch_dir = if is_mock {
-        None
-    } else {
-        Some(allocate_host_ephemeral_scratch_dir()?)
-    };
-    attempt_spawn_and_open(
-        &pipe_exec,
-        SandboxConfinementTier::OsPipeOnly,
-        &base_policy,
-        None,
-        fallback_scratch_dir,
-    )
+    run_os_pipe_fallback()
 }
 
 type SupervisorInitMessage = (
@@ -1716,12 +2409,16 @@ type SupervisorInitMessage = (
     SandboxConfinementTier,
     Option<u32>,
     PurgeRegistry,
-    Option<PathBuf>,
+    Option<HostScratchLease>,
 );
 
 #[allow(clippy::too_many_lines)]
 fn spawn_supervisor_thread(plan: SupervisorSpawnPlan) -> Result<SpawnedSupervisor, DesktopError> {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<SupervisorCmd>();
+    let cmd_queue = SupervisorCommandQueue::new(
+        MAX_SUPERVISOR_PENDING_COMMANDS,
+        MAX_SUPERVISOR_PENDING_BYTES,
+    );
+    let worker_queue = cmd_queue.clone();
     let (init_tx, init_rx) = mpsc::channel::<Result<SupervisorInitMessage, DesktopError>>();
     let supervisor_exited = Arc::new((Mutex::new(false), Condvar::new()));
     let exited_signal = Arc::clone(&supervisor_exited);
@@ -1746,10 +2443,11 @@ fn spawn_supervisor_thread(plan: SupervisorSpawnPlan) -> Result<SpawnedSuperviso
                 initial_events,
                 actual_tier,
                 worker_purge_registry,
-                host_scratch_dir,
+                host_scratch_lease,
             ) = match spawn_lok_transport_on_supervisor_thread(&plan) {
                 Ok(v) => v,
                 Err(err) => {
+                    worker_queue.close();
                     let _ = init_tx.send(Err(err));
                     return;
                 }
@@ -1759,27 +2457,24 @@ fn spawn_supervisor_thread(plan: SupervisorSpawnPlan) -> Result<SpawnedSuperviso
             drop(plan);
 
             let fallback_registry = worker_purge_registry.clone();
-            let fallback_scratch = host_scratch_dir.clone();
-            if init_tx
-                .send(Ok((
-                    meta,
-                    initial_events,
-                    actual_tier,
-                    worker_pid,
-                    worker_purge_registry,
-                    host_scratch_dir,
-                )))
-                .is_err()
-            {
+            if let Err(send_err) = init_tx.send(Ok((
+                meta,
+                initial_events,
+                actual_tier,
+                worker_pid,
+                worker_purge_registry,
+                host_scratch_lease,
+            ))) {
                 transport.shutdown_and_reap();
                 let _ = fallback_registry.on_file_close();
-                if let Some(dir) = fallback_scratch {
-                    let _ = wipe_and_remove_ephemeral_dir(&dir);
+                if let Ok((_, _, _, _, _, Some(lease))) = send_err.0 {
+                    let _ = lease.cleanup_now();
                 }
+                worker_queue.close();
                 return;
             }
 
-            while let Ok(cmd) = cmd_rx.recv() {
+            while let Some(cmd) = worker_queue.recv_next() {
                 match cmd {
                     SupervisorCmd::RenderTile { params, reply } => {
                         let res = transport.render_tile(params).map_err(DesktopError::from);
@@ -1885,12 +2580,10 @@ fn spawn_supervisor_thread(plan: SupervisorSpawnPlan) -> Result<SpawnedSuperviso
                             .map_err(DesktopError::from);
                         let _ = reply.send(res);
                     }
-                    SupervisorCmd::ForceTerminate => {
-                        break;
-                    }
                 }
             }
 
+            worker_queue.close();
             transport.shutdown_and_reap();
         })
         .map_err(|err| {
@@ -1906,16 +2599,16 @@ fn spawn_supervisor_thread(plan: SupervisorSpawnPlan) -> Result<SpawnedSuperviso
             actual_sandbox_tier,
             worker_pid,
             worker_purge_registry,
-            host_scratch_dir,
+            host_scratch_lease,
         ))) => Ok(SpawnedSupervisor::new(SpawnedSupervisorInner {
             metadata,
             initial_events,
             actual_sandbox_tier,
             worker_pid,
             worker_purge_registry,
-            host_scratch_dir,
+            host_scratch_lease,
             supervisor_exited,
-            cmd_tx,
+            cmd_queue,
             join_handle,
         })),
         Ok(Err(err)) => {
@@ -1943,9 +2636,9 @@ struct ActiveLokSession {
     sandbox_tier: SandboxConfinementTier,
     worker_pid: Option<u32>,
     worker_purge_registry: PurgeRegistry,
-    host_scratch_dir: Option<PathBuf>,
+    host_scratch_lease: Option<HostScratchLease>,
     supervisor_exited: Arc<(Mutex<bool>, Condvar)>,
-    cmd_tx: mpsc::Sender<SupervisorCmd>,
+    cmd_queue: SupervisorCommandQueue,
     join_handle: Option<JoinHandle<()>>,
     active: Arc<AtomicBool>,
     terminated: bool,
@@ -1971,9 +2664,9 @@ impl ActiveLokSession {
         self.terminated = true;
         self.active.store(false, Ordering::SeqCst);
 
-        // Request supervisor exit first so normal closes can run `CloseDocument` + `Shutdown`
-        // (`RealLokEngine::shutdown()` -> `EphemeralLokWorkspace::drop()`).
-        let _ = self.cmd_tx.send(SupervisorCmd::ForceTerminate);
+        // Request supervisor exit first via out-of-band priority termination so normal
+        // closes can run `CloseDocument` + `Shutdown` without ever blocking behind queued RPCs.
+        self.cmd_queue.request_force_terminate();
 
         if allow_graceful {
             let (lock, cvar) = &*self.supervisor_exited;
@@ -2007,15 +2700,15 @@ impl ActiveLokSession {
         // deterministically zero-overwrite and remove any host-tracked ephemeral scratch dir
         // used by non-mount-namespace sandboxes (`OsPipeOnly`, macOS, Windows).
         let mut purged_targets = report.purged_targets;
-        if let Some(scratch_dir) = self.host_scratch_dir.take() {
-            if let Err(err) = wipe_and_remove_ephemeral_dir(&scratch_dir) {
+        if let Some(lease) = self.host_scratch_lease.take() {
+            if lease.cleanup_now() {
+                purged_targets = purged_targets.saturating_add(1);
+            } else {
                 tracing::warn!(
                     document_session_id = %self.document_session_id,
-                    error = %err,
+                    reason_code = "scratch_wipe_error",
                     "failed to fully wipe host ephemeral LOK scratch directory after reap"
                 );
-            } else {
-                purged_targets = purged_targets.saturating_add(1);
             }
         }
 
@@ -2067,6 +2760,75 @@ impl Drop for FreshDocSessionGuard<'_> {
     }
 }
 
+/// Tracked in-flight `lok_open_document` startup reservation so concurrent opens
+/// are bounded in count & aggregate plaintext bytes and can be cancelled/reaped
+/// immediately on lock, logout, purge, or per-document close.
+struct PendingLokOpen {
+    doc_id: Uuid,
+    reserved_doc_bytes: usize,
+    cancel_flag: Arc<AtomicBool>,
+    active_attempt_registry: Arc<Mutex<Option<PurgeRegistry>>>,
+}
+
+impl PendingLokOpen {
+    fn cancel_and_trigger_purge(&self) -> usize {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        let maybe_reg = lock_unpoisoned(&self.active_attempt_registry).clone();
+        maybe_reg.map_or(0, |reg| reg.on_file_close().purged_targets)
+    }
+}
+
+/// RAII guard releasing a [`PendingLokOpen`] reservation unconditionally on
+/// normal commit, error return, or async future drop/cancellation.
+struct PendingOpenGuard<'a> {
+    mgr: &'a LokBridgeManager,
+    open_id: u64,
+    armed: bool,
+}
+
+impl<'a> PendingOpenGuard<'a> {
+    fn new(mgr: &'a LokBridgeManager, open_id: u64) -> Self {
+        Self {
+            mgr,
+            open_id,
+            armed: true,
+        }
+    }
+
+    fn release(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let mut guard = lock_unpoisoned(&self.mgr.inner);
+            if let Some(pending) = guard.pending_opens.remove(&self.open_id) {
+                guard.pending_open_bytes = guard
+                    .pending_open_bytes
+                    .saturating_sub(pending.reserved_doc_bytes);
+            }
+        }
+    }
+}
+
+impl Drop for PendingOpenGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let removed = {
+                let mut guard = lock_unpoisoned(&self.mgr.inner);
+                let removed = guard.pending_opens.remove(&self.open_id);
+                if let Some(ref pending) = removed {
+                    guard.pending_open_bytes = guard
+                        .pending_open_bytes
+                        .saturating_sub(pending.reserved_doc_bytes);
+                }
+                removed
+            };
+            self.armed = false;
+            if let Some(pending) = removed {
+                let _ = pending.cancel_and_trigger_purge();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LokSessionOpToken {
     doc_id: Uuid,
@@ -2076,7 +2838,7 @@ struct LokSessionOpToken {
 }
 
 struct CheckedOutLokSession {
-    cmd_tx: mpsc::Sender<SupervisorCmd>,
+    cmd_queue: SupervisorCommandQueue,
     format: LokDocumentFormat,
     token: LokSessionOpToken,
 }
@@ -2084,6 +2846,9 @@ struct CheckedOutLokSession {
 #[derive(Default)]
 struct LokBridgeInner {
     sessions: BTreeMap<Uuid, ActiveLokSession>,
+    pending_opens: BTreeMap<u64, PendingLokOpen>,
+    pending_open_bytes: usize,
+    next_pending_open_id: u64,
     last_active_doc_id: Option<Uuid>,
     next_session_epoch: u64,
 }
@@ -2119,11 +2884,12 @@ pub struct LokBridgeManager {
     sandbox_posture: Arc<SandboxPostureManager>,
     inner: Mutex<LokBridgeInner>,
     teardown_epoch: AtomicU64,
+    active_host_scratch_bytes: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for LokBridgeManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (active_count, active_doc, active_docs) = {
+        let (active_count, pending_count, active_doc, active_docs) = {
             let guard = lock_unpoisoned(&self.inner);
             let active_docs: Vec<Uuid> = guard
                 .sessions
@@ -2134,10 +2900,16 @@ impl fmt::Debug for LokBridgeManager {
             let active_doc = guard
                 .resolve_last_active_session()
                 .map(|s| s.document_session_id);
-            (active_docs.len(), active_doc, active_docs)
+            (
+                active_docs.len(),
+                guard.pending_opens.len(),
+                active_doc,
+                active_docs,
+            )
         };
         f.debug_struct("LokBridgeManager")
             .field("active_session_count", &active_count)
+            .field("pending_open_count", &pending_count)
             .field("active_document_session_id", &active_doc)
             .field("active_document_session_ids", &active_docs)
             .field(
@@ -2172,7 +2944,14 @@ impl LokBridgeManager {
             sandbox_posture,
             inner: Mutex::new(LokBridgeInner::default()),
             teardown_epoch: AtomicU64::new(0),
+            active_host_scratch_bytes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns the number of currently in-flight `lok_open_document` startups.
+    #[must_use]
+    pub fn pending_open_count(&self) -> usize {
+        lock_unpoisoned(&self.inner).pending_opens.len()
     }
 
     /// Updates the bundled application resources directory discovered by Tauri `.setup(...)`.
@@ -2307,21 +3086,44 @@ impl LokBridgeManager {
         hook_id
     }
 
-    /// Immediately terminates and reaps the active LOK worker for `doc_id` without
-    /// disturbing sibling document tabs or bumping the global purge `teardown_epoch`.
-    /// Returns `(was_active, purged_targets)`.
+    /// Immediately terminates and reaps the active LOK worker (and cancels any in-flight
+    /// startup) for `doc_id` without disturbing sibling document tabs or bumping the global
+    /// purge `teardown_epoch`. Returns `(was_active_or_pending, purged_targets)`.
     pub fn force_kill_document(&self, doc_id: Uuid, reason: &str) -> (bool, usize) {
-        let removed = {
+        let (removed, cancelled_pending): (Option<ActiveLokSession>, Vec<PendingLokOpen>) = {
             let mut guard = lock_unpoisoned(&self.inner);
             let removed = guard.sessions.remove(&doc_id);
             if removed.is_some() {
                 guard.refresh_last_active_doc_id(doc_id);
             }
-            removed
+            let matching_ids: Vec<u64> = guard
+                .pending_opens
+                .iter()
+                .filter(|(_, p)| p.doc_id == doc_id)
+                .map(|(id, _)| *id)
+                .collect();
+            let mut cancelled = Vec::with_capacity(matching_ids.len());
+            for open_id in matching_ids {
+                if let Some(pending) = guard.pending_opens.remove(&open_id) {
+                    guard.pending_open_bytes = guard
+                        .pending_open_bytes
+                        .saturating_sub(pending.reserved_doc_bytes);
+                    cancelled.push(pending);
+                }
+            }
+            (removed, cancelled)
         };
+        let mut purged_total = 0usize;
+        let had_pending = !cancelled_pending.is_empty();
+        for pending in cancelled_pending {
+            purged_total = purged_total.saturating_add(pending.cancel_and_trigger_purge());
+        }
         match removed {
-            Some(session) => (true, session.terminate_and_reap(reason)),
-            None => (false, 0),
+            Some(session) => (
+                true,
+                purged_total.saturating_add(session.terminate_and_reap(reason)),
+            ),
+            None => (had_pending, purged_total),
         }
     }
 
@@ -2354,11 +3156,12 @@ impl LokBridgeManager {
         }
     }
 
-    /// Immediately terminates and reaps ALL active LOK workers across all documents and
-    /// increments the global `teardown_epoch` to abort any in-flight RPCs fail-closed.
+    /// Immediately terminates and reaps ALL active LOK workers AND cancels/reaps ALL
+    /// in-flight `lok_open_document` startups across all documents, incrementing the
+    /// global `teardown_epoch` to abort any in-flight RPCs fail-closed.
     #[must_use]
     pub fn shutdown_all_for_purge(&self, reason: &str) -> usize {
-        let drained: Vec<ActiveLokSession> = {
+        let (drained, cancelled_pending): (Vec<ActiveLokSession>, Vec<PendingLokOpen>) = {
             let mut guard = lock_unpoisoned(&self.inner);
             self.teardown_epoch.fetch_add(1, Ordering::SeqCst);
             guard.last_active_doc_id = None;
@@ -2369,9 +3172,20 @@ impl LokBridgeManager {
                     out.push(session);
                 }
             }
-            out
+            let pending_keys: Vec<u64> = guard.pending_opens.keys().copied().collect();
+            let mut cancelled = Vec::with_capacity(pending_keys.len());
+            for open_id in pending_keys {
+                if let Some(pending) = guard.pending_opens.remove(&open_id) {
+                    cancelled.push(pending);
+                }
+            }
+            guard.pending_open_bytes = 0;
+            (out, cancelled)
         };
         let mut total_purged = 0usize;
+        for pending in cancelled_pending {
+            total_purged = total_purged.saturating_add(pending.cancel_and_trigger_purge());
+        }
         for session in drained {
             total_purged = total_purged.saturating_add(session.terminate_and_reap(reason));
         }
@@ -2517,7 +3331,7 @@ impl LokBridgeManager {
 
         let checked_out = {
             let mut guard = lock_unpoisoned(&self.inner);
-            let (cmd_tx, owner_session_id, format, session_epoch) = {
+            let (cmd_queue, owner_session_id, format, session_epoch) = {
                 let session = guard
                     .sessions
                     .get(&document_session_id)
@@ -2526,7 +3340,7 @@ impl LokBridgeManager {
                     return Err(DesktopError::DocumentSessionNotFound(document_session_id));
                 }
                 (
-                    session.cmd_tx.clone(),
+                    session.cmd_queue.clone(),
                     session.owner_session_id,
                     session.format,
                     session.session_epoch,
@@ -2534,7 +3348,7 @@ impl LokBridgeManager {
             };
             guard.last_active_doc_id = Some(document_session_id);
             CheckedOutLokSession {
-                cmd_tx,
+                cmd_queue,
                 format,
                 token: LokSessionOpToken {
                     doc_id: document_session_id,
@@ -2734,7 +3548,83 @@ impl LokBridgeManager {
             true,
         )?;
 
-        // Step 3: Read decrypted bytes from swap-pinned DesktopAppState into Zeroizing<Vec<u8>>.
+        // Step 3a: Peek plaintext byte length WITHOUT copying plaintext yet so
+        // concurrent session caps, pending startup caps, and aggregate startup
+        // byte budgets fail closed BEFORE cloning plaintext or spawning a worker.
+        let (_summary_peek, _owner_peek, _doc_reg_peek, bytes_len) = state
+            .with_editable_document_plaintext(doc_id, Some(active_session_id), |_, bytes| {
+                if bytes.len() > MAX_DOCUMENT_BYTES {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "document size ({} bytes) exceeds LibreOfficeKit maximum ({MAX_DOCUMENT_BYTES} bytes)",
+                        bytes.len()
+                    )));
+                }
+                Ok(bytes.len())
+            })?;
+        let bytes_len_u64 = u64::try_from(bytes_len).unwrap_or(u64::MAX);
+
+        // Step 3b: Enforce concurrent session cap, pending startup count cap, and
+        // aggregate in-flight plaintext byte cap BEFORE copying plaintext or spawning
+        // a fresh OS worker, and register a cancellable `PendingLokOpen` so lock/purge/close
+        // can reap any live worker immediately mid-startup.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let active_attempt_registry: Arc<Mutex<Option<PurgeRegistry>>> = Arc::new(Mutex::new(None));
+        let pending_open_id = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if self.teardown_epoch.load(Ordering::SeqCst) != initial_global_teardown_epoch {
+                return Err(DesktopError::SessionLocked(
+                    "session or display protection purged before starting LibreOfficeKit worker"
+                        .to_owned(),
+                ));
+            }
+            if !request.close_previous_sessions {
+                ensure_concurrent_lok_session_capacity(&guard.sessions, doc_id)?;
+                let distinct_pending_other_docs = guard
+                    .pending_opens
+                    .values()
+                    .filter(|p| p.doc_id != doc_id && !guard.sessions.contains_key(&p.doc_id))
+                    .count();
+                if !guard.sessions.contains_key(&doc_id)
+                    && guard
+                        .sessions
+                        .len()
+                        .saturating_add(distinct_pending_other_docs)
+                        >= MAX_CONCURRENT_LOK_SESSIONS
+                {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "Maximum of {MAX_CONCURRENT_LOK_SESSIONS} open Office documents reached. Close an open document tab before opening another."
+                    )));
+                }
+            }
+            if guard.pending_opens.len() >= MAX_PENDING_LOK_OPENS {
+                return Err(DesktopError::InvalidInput(format!(
+                    "Maximum of {MAX_PENDING_LOK_OPENS} concurrent Office document opens in progress. Wait for an open to finish before opening another."
+                )));
+            }
+            if guard.pending_open_bytes.saturating_add(bytes_len) > MAX_PENDING_LOK_OPEN_BYTES {
+                return Err(DesktopError::InvalidInput(
+                    "Concurrent Office document startup memory budget exceeded. Wait for an active open to finish."
+                        .to_owned(),
+                ));
+            }
+            guard.next_pending_open_id = guard.next_pending_open_id.wrapping_add(1).max(1);
+            let open_id = guard.next_pending_open_id;
+            guard.pending_open_bytes = guard.pending_open_bytes.saturating_add(bytes_len);
+            guard.pending_opens.insert(
+                open_id,
+                PendingLokOpen {
+                    doc_id,
+                    reserved_doc_bytes: bytes_len,
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    active_attempt_registry: Arc::clone(&active_attempt_registry),
+                },
+            );
+            open_id
+        };
+        let mut pending_open_guard = PendingOpenGuard::new(self, pending_open_id);
+
+        // Step 3c: ONLY AFTER pending reservation is acquired, copy decrypted bytes
+        // from swap-pinned DesktopAppState into `Zeroizing<Vec<u8>>`.
         let (_summary_copy, owner_session_id, doc_registry, doc_bytes) = state
             .with_editable_document_plaintext(doc_id, Some(active_session_id), |_, bytes| {
                 if bytes.len() > MAX_DOCUMENT_BYTES {
@@ -2745,14 +3635,10 @@ impl LokBridgeManager {
                 }
                 Ok(Zeroizing::new(bytes.to_vec()))
             })?;
-        let bytes_len_u64 = u64::try_from(doc_bytes.len()).unwrap_or(u64::MAX);
-
-        // Step 3b: Enforce concurrent LibreOfficeKit worker session cap BEFORE spawning
-        // a fresh OS `veil-lok-worker` process so dozens of open Office tabs cannot
-        // exhaust host RAM.
-        if !request.close_previous_sessions {
-            let guard = lock_unpoisoned(&self.inner);
-            ensure_concurrent_lok_session_capacity(&guard.sessions, doc_id)?;
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(DesktopError::SessionLocked(
+                "LibreOfficeKit document open cancelled before spawning worker".to_owned(),
+            ));
         }
 
         // Step 4: Spawn persistent OS supervisor thread -> SandboxExecutor -> veil-lok-worker
@@ -2765,6 +3651,9 @@ impl LokBridgeManager {
             sandbox_posture: Arc::clone(&self.sandbox_posture),
             format: lok_format,
             document_bytes: doc_bytes,
+            cancel_flag: Arc::clone(&cancel_flag),
+            active_attempt_registry,
+            active_host_scratch_bytes: Arc::clone(&self.active_host_scratch_bytes),
         };
 
         let spawned = tokio::task::spawn_blocking(move || spawn_supervisor_thread(spawn_plan))
@@ -2782,6 +3671,14 @@ impl LokBridgeManager {
             })?;
         let actual_sandbox_tier = active_session.sandbox_tier;
 
+        if cancel_flag.load(Ordering::SeqCst) {
+            pending_open_guard.release();
+            let _ = active_session.terminate_and_reap("open_cancelled_before_commit");
+            return Err(DesktopError::SessionLocked(
+                "LibreOfficeKit document open cancelled by lock, purge, or close".to_owned(),
+            ));
+        }
+
         // Re-verify continuity, display protection, and watermark BEFORE committing active session.
         if let Err(err) = state
             .ensure_display_capture_protection_for_document_access()
@@ -2797,6 +3694,7 @@ impl LokBridgeManager {
                 )
             })
         {
+            pending_open_guard.release();
             let _ = active_session.terminate_and_reap("open_post_check_failed");
             return Err(err);
         }
@@ -2804,8 +3702,11 @@ impl LokBridgeManager {
         // Step 5: Commit into multi-session map (and optionally close previous sessions).
         let (previous_sessions, session_epoch) = {
             let mut guard = lock_unpoisoned(&self.inner);
-            if self.teardown_epoch.load(Ordering::SeqCst) != initial_global_teardown_epoch {
+            if cancel_flag.load(Ordering::SeqCst)
+                || self.teardown_epoch.load(Ordering::SeqCst) != initial_global_teardown_epoch
+            {
                 drop(guard);
+                pending_open_guard.release();
                 let _ = active_session.terminate_and_reap("open_global_purge_race");
                 return Err(DesktopError::SessionLocked(
                     "session or display protection purged while opening LibreOfficeKit document"
@@ -2816,9 +3717,16 @@ impl LokBridgeManager {
                 && let Err(err) = ensure_concurrent_lok_session_capacity(&guard.sessions, doc_id)
             {
                 drop(guard);
+                pending_open_guard.release();
                 let _ = active_session.terminate_and_reap("max_concurrent_lok_sessions_exceeded");
                 return Err(err);
             }
+            if let Some(pending) = guard.pending_opens.remove(&pending_open_id) {
+                guard.pending_open_bytes = guard
+                    .pending_open_bytes
+                    .saturating_sub(pending.reserved_doc_bytes);
+            }
+            pending_open_guard.armed = false;
             guard.next_session_epoch = guard.next_session_epoch.wrapping_add(1);
             let session_epoch = guard.next_session_epoch;
             active_session.session_epoch = session_epoch;
@@ -2975,23 +3883,18 @@ impl LokBridgeManager {
         )?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        checked
-            .cmd_tx
-            .send(SupervisorCmd::RenderTile {
-                params: RenderTileParams {
-                    part: request.part,
-                    canvas_width_px: request.canvas_width_px,
-                    canvas_height_px: request.canvas_height_px,
-                    tile_pos_x_twips: request.tile_pos_x_twips,
-                    tile_pos_y_twips: request.tile_pos_y_twips,
-                    tile_width_twips: request.tile_width_twips,
-                    tile_height_twips: request.tile_height_twips,
-                },
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
-            })?;
+        checked.cmd_queue.try_enqueue(SupervisorCmd::RenderTile {
+            params: RenderTileParams {
+                part: request.part,
+                canvas_width_px: request.canvas_width_px,
+                canvas_height_px: request.canvas_height_px,
+                tile_pos_x_twips: request.tile_pos_x_twips,
+                tile_pos_y_twips: request.tile_pos_y_twips,
+                tile_width_twips: request.tile_width_twips,
+                tile_height_twips: request.tile_height_twips,
+            },
+            reply: reply_tx,
+        })?;
 
         let tile = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated before returning rendered tile".to_owned())
@@ -3035,15 +3938,12 @@ impl LokBridgeManager {
 
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
-            .cmd_tx
-            .send(SupervisorCmd::RenderPartPreview {
+            .cmd_queue
+            .try_enqueue(SupervisorCmd::RenderPartPreview {
                 part: request.part,
                 max_width_px: request.max_width_px,
                 max_height_px: request.max_height_px,
                 reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
             })?;
 
         let tile = reply_rx.await.map_err(|_| {
@@ -3074,17 +3974,12 @@ impl LokBridgeManager {
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        checked
-            .cmd_tx
-            .send(SupervisorCmd::PostKey {
-                event_type: request.event_type,
-                char_code: request.char_code,
-                key_code: request.key_code,
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
-            })?;
+        checked.cmd_queue.try_enqueue(SupervisorCmd::PostKey {
+            event_type: request.event_type,
+            char_code: request.char_code,
+            key_code: request.key_code,
+            reply: reply_tx,
+        })?;
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during key event".to_owned())
         })??;
@@ -3110,22 +4005,17 @@ impl LokBridgeManager {
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        checked
-            .cmd_tx
-            .send(SupervisorCmd::PostMouse {
-                params: MouseEventParams {
-                    event_type: request.event_type,
-                    x_twips: request.x_twips,
-                    y_twips: request.y_twips,
-                    count: request.count,
-                    buttons: request.buttons,
-                    modifier: request.modifier,
-                },
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
-            })?;
+        checked.cmd_queue.try_enqueue(SupervisorCmd::PostMouse {
+            params: MouseEventParams {
+                event_type: request.event_type,
+                x_twips: request.x_twips,
+                y_twips: request.y_twips,
+                count: request.count,
+                buttons: request.buttons,
+                modifier: request.modifier,
+            },
+            reply: reply_tx,
+        })?;
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during mouse event".to_owned())
         })??;
@@ -3167,14 +4057,11 @@ impl LokBridgeManager {
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
-            .cmd_tx
-            .send(SupervisorCmd::PostUnoCommand {
+            .cmd_queue
+            .try_enqueue(SupervisorCmd::PostUnoCommand {
                 command: request.command,
                 arguments_json: args_zeroizing,
                 reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
             })?;
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during UNO command".to_owned())
@@ -3207,15 +4094,10 @@ impl LokBridgeManager {
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        checked
-            .cmd_tx
-            .send(SupervisorCmd::SetPart {
-                part: request.part,
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
-            })?;
+        checked.cmd_queue.try_enqueue(SupervisorCmd::SetPart {
+            part: request.part,
+            reply: reply_tx,
+        })?;
         let (metadata, events) = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during set_part".to_owned())
         })??;
@@ -3244,14 +4126,11 @@ impl LokBridgeManager {
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
-            .cmd_tx
-            .send(SupervisorCmd::SetCellFormula {
+            .cmd_queue
+            .try_enqueue(SupervisorCmd::SetCellFormula {
                 cell_address: request.cell_address,
                 formula,
                 reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
             })?;
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during set_cell_formula".to_owned())
@@ -3292,16 +4171,13 @@ impl LokBridgeManager {
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
-            .cmd_tx
-            .send(SupervisorCmd::SetClientZoom {
+            .cmd_queue
+            .try_enqueue(SupervisorCmd::SetClientZoom {
                 tile_pixel_width: request.tile_pixel_width,
                 tile_pixel_height: request.tile_pixel_height,
                 tile_twip_width: request.tile_twip_width,
                 tile_twip_height: request.tile_twip_height,
                 reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
             })?;
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during set_client_zoom".to_owned())
@@ -3328,17 +4204,12 @@ impl LokBridgeManager {
             false,
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        checked
-            .cmd_tx
-            .send(SupervisorCmd::SelectText {
-                selection_type: request.selection_type,
-                x_twips: request.x_twips,
-                y_twips: request.y_twips,
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
-            })?;
+        checked.cmd_queue.try_enqueue(SupervisorCmd::SelectText {
+            selection_type: request.selection_type,
+            x_twips: request.x_twips,
+            y_twips: request.y_twips,
+            reply: reply_tx,
+        })?;
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during select_text".to_owned())
         })??;
@@ -3365,11 +4236,8 @@ impl LokBridgeManager {
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
-            .cmd_tx
-            .send(SupervisorCmd::ResetSelection { reply: reply_tx })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
-            })?;
+            .cmd_queue
+            .try_enqueue(SupervisorCmd::ResetSelection { reply: reply_tx })?;
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during reset_selection".to_owned())
         })??;
@@ -3396,11 +4264,8 @@ impl LokBridgeManager {
         )?;
         let (reply_tx, reply_rx) = oneshot::channel();
         checked
-            .cmd_tx
-            .send(SupervisorCmd::PollEvents { reply: reply_tx })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
-            })?;
+            .cmd_queue
+            .try_enqueue(SupervisorCmd::PollEvents { reply: reply_tx })?;
         let events = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during poll_events".to_owned())
         })??;
@@ -3429,15 +4294,10 @@ impl LokBridgeManager {
             self.verify_and_checkout_session(state, doc_id, request.expected_session_id, false)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        checked
-            .cmd_tx
-            .send(SupervisorCmd::SaveDocument {
-                target_format: checked.format,
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                DesktopError::Runtime("LOK worker supervisor channel is closed".to_owned())
-            })?;
+        checked.cmd_queue.try_enqueue(SupervisorCmd::SaveDocument {
+            target_format: checked.format,
+            reply: reply_tx,
+        })?;
 
         let saved_bytes = reply_rx.await.map_err(|_| {
             DesktopError::Runtime("LOK worker terminated during save_document".to_owned())
@@ -3941,14 +4801,26 @@ mod tests {
         let canary_file = host_scratch_dir.join("plaintext.docx");
         fs::write(&canary_file, b"CONFIDENTIAL_PLAINTEXT_CANARY").expect("write canary");
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<SupervisorCmd>();
+        let active_total = Arc::new(AtomicU64::new(HOST_SCRATCH_RESERVATION_BYTES));
+        let host_scratch_lease = HostScratchLease {
+            path: host_scratch_dir.clone(),
+            reserved_bytes: HOST_SCRATCH_RESERVATION_BYTES,
+            active_total: Arc::clone(&active_total),
+            released: false,
+        };
+
+        let cmd_queue = SupervisorCommandQueue::new(
+            MAX_SUPERVISOR_PENDING_COMMANDS,
+            MAX_SUPERVISOR_PENDING_BYTES,
+        );
+        let worker_queue = cmd_queue.clone();
         let supervisor_exited = Arc::new((Mutex::new(false), Condvar::new()));
         let exited_clone = Arc::clone(&supervisor_exited);
         let saw_force_terminate = Arc::new(AtomicBool::new(false));
         let saw_force_clone = Arc::clone(&saw_force_terminate);
 
         let join_handle = std::thread::spawn(move || {
-            if let Ok(SupervisorCmd::ForceTerminate) = cmd_rx.recv() {
+            if worker_queue.recv_next().is_none() {
                 saw_force_clone.store(true, Ordering::SeqCst);
             }
             let (lock, cvar) = &*exited_clone;
@@ -3975,9 +4847,9 @@ mod tests {
             actual_sandbox_tier: SandboxConfinementTier::OsPipeOnly,
             worker_pid: None,
             worker_purge_registry,
-            host_scratch_dir: Some(host_scratch_dir.clone()),
+            host_scratch_lease: Some(host_scratch_lease),
             supervisor_exited: Arc::clone(&supervisor_exited),
-            cmd_tx,
+            cmd_queue,
             join_handle,
         });
 
@@ -3986,7 +4858,7 @@ mod tests {
 
         assert!(
             saw_force_terminate.load(Ordering::SeqCst),
-            "SpawnedSupervisor::drop MUST send ForceTerminate to supervisor thread"
+            "SpawnedSupervisor::drop MUST trigger out-of-band force terminate on supervisor queue"
         );
         assert!(
             purge_fired.load(Ordering::SeqCst),
@@ -4000,6 +4872,216 @@ mod tests {
             !host_scratch_dir.exists(),
             "SpawnedSupervisor::drop MUST deterministically wipe and remove host_scratch_dir"
         );
+        assert_eq!(
+            active_total.load(Ordering::SeqCst),
+            0,
+            "HostScratchLease drop MUST release aggregate host scratch quota"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn execute_primary_with_adaptive_fallback_forbids_post_submission_fallback() {
+        use veil_sandbox::{
+            HardwareAttestationReport, HardwareIsolationPosture, SandboxCapabilities,
+            SandboxEnforcementMode, SandboxHostPosture, SandboxPlatform,
+        };
+
+        let posture_stub = SandboxHostPosture {
+            platform: SandboxPlatform::Linux,
+            os_sandbox_available: true,
+            active_tier: SandboxConfinementTier::LinuxNamespaces,
+            active_executor_name: "linux-namespaces".to_owned(),
+            capabilities: SandboxCapabilities::default(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::LinuxKernelHardened,
+                verified: true,
+                platform: "linux".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "test".to_owned(),
+            },
+            details: "test".to_owned(),
+        };
+
+        let adaptive = SandboxPostureManager::with_posture_and_executor(
+            crate::sandbox_posture::SandboxSecurityConfig {
+                enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            },
+            posture_stub.clone(),
+            Some(Arc::new(OsPipeSandboxExecutor::new())),
+        );
+        let strict = SandboxPostureManager::with_posture_and_executor(
+            crate::sandbox_posture::SandboxSecurityConfig {
+                enforcement: SandboxEnforcementMode::StrictFailClosed,
+            },
+            posture_stub,
+            Some(Arc::new(OsPipeSandboxExecutor::new())),
+        );
+
+        // 1. PlatformAdaptive + PreSubmissionStartup -> fallback runs cleanly.
+        let fallback_ran = AtomicBool::new(false);
+        let res_pre = execute_primary_with_adaptive_fallback(
+            &adaptive,
+            "linux_namespaces",
+            || {
+                Err(LokLaunchError::SandboxStartup(DesktopError::Runtime(
+                    "unprivileged userns disabled".to_owned(),
+                )))
+            },
+            || {
+                fallback_ran.store(true, Ordering::SeqCst);
+                Ok("fallback_ok")
+            },
+        );
+        assert_eq!(
+            res_pre.expect("adaptive pre-submission fallback"),
+            "fallback_ok"
+        );
+        assert!(fallback_ran.load(Ordering::SeqCst));
+
+        // 2. PlatformAdaptive + PostSubmissionDocumentProcessing -> MUST NEVER run fallback!
+        let post_fallback_ran = AtomicBool::new(false);
+        let res_post: Result<&str, DesktopError> = execute_primary_with_adaptive_fallback(
+            &adaptive,
+            "linux_namespaces",
+            || {
+                Err(LokLaunchError::PostSubmission(DesktopError::InvalidInput(
+                    "malformed OOXML archive".to_owned(),
+                )))
+            },
+            || {
+                post_fallback_ran.store(true, Ordering::SeqCst);
+                Ok("must_never_run")
+            },
+        );
+        assert!(matches!(res_post, Err(DesktopError::InvalidInput(_))));
+        assert!(
+            !post_fallback_ran.load(Ordering::SeqCst),
+            "post-submission failure MUST NEVER retry under weaker OsPipeSandboxExecutor"
+        );
+
+        // 3. StrictFailClosed + PreSubmissionStartup -> MUST NEVER run fallback!
+        let strict_fallback_ran = AtomicBool::new(false);
+        let res_strict: Result<&str, DesktopError> = execute_primary_with_adaptive_fallback(
+            &strict,
+            "linux_namespaces",
+            || {
+                Err(LokLaunchError::SandboxStartup(DesktopError::Runtime(
+                    "userns denied".to_owned(),
+                )))
+            },
+            || {
+                strict_fallback_ran.store(true, Ordering::SeqCst);
+                Ok("must_never_run")
+            },
+        );
+        assert!(matches!(
+            res_strict,
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+        assert!(!strict_fallback_ran.load(Ordering::SeqCst));
+
+        // 4. StrictFailClosed + PostSubmissionDocumentProcessing -> MUST NEVER run fallback!
+        let strict_post_fallback_ran = AtomicBool::new(false);
+        let res_strict_post: Result<&str, DesktopError> = execute_primary_with_adaptive_fallback(
+            &strict,
+            "linux_namespaces",
+            || {
+                Err(LokLaunchError::PostSubmission(DesktopError::Runtime(
+                    "worker crashed after document submission".to_owned(),
+                )))
+            },
+            || {
+                strict_post_fallback_ran.store(true, Ordering::SeqCst);
+                Ok("must_never_run")
+            },
+        );
+        assert!(matches!(res_strict_post, Err(DesktopError::Runtime(_))));
+        assert!(!strict_post_fallback_ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn supervisor_command_queue_enforces_count_and_byte_caps_with_oob_force_terminate() {
+        // 1. Count cap rejects command #(max_commands + 1) while out-of-band force_terminate succeeds immediately.
+        let q = SupervisorCommandQueue::new(3, 1024 * 1024);
+        let mut rxs = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = oneshot::channel();
+            q.try_enqueue(SupervisorCmd::ResetSelection { reply: tx })
+                .expect("within count cap");
+            rxs.push(rx);
+        }
+        let (overflow_tx, _overflow_rx) = oneshot::channel();
+        let err = q
+            .try_enqueue(SupervisorCmd::ResetSelection { reply: overflow_tx })
+            .expect_err("must reject once full");
+        assert!(matches!(err, DesktopError::InvalidInput(_)));
+
+        // Out-of-band force terminate succeeds even when queue is 100% full, drops pending cmds,
+        // and immediately returns None to supervisor thread.
+        q.request_force_terminate();
+        assert!(q.recv_next().is_none());
+        let (post_tx, _) = oneshot::channel();
+        assert!(matches!(
+            q.try_enqueue(SupervisorCmd::ResetSelection { reply: post_tx }),
+            Err(DesktopError::Runtime(_))
+        ));
+        for mut rx in rxs {
+            assert!(
+                rx.try_recv().is_err(),
+                "dropped queued commands must close caller oneshot immediately"
+            );
+        }
+
+        // 2. Byte cap rejects oversized aggregate queued payloads even below command count cap.
+        let q_bytes = SupervisorCommandQueue::new(64, 2048);
+        let (tx1, _rx1) = oneshot::channel();
+        q_bytes
+            .try_enqueue(SupervisorCmd::SetCellFormula {
+                cell_address: Some("A1".to_owned()),
+                formula: Zeroizing::new("X".repeat(1200)),
+                reply: tx1,
+            })
+            .expect("first command within byte budget");
+        let (tx2, _rx2) = oneshot::channel();
+        let err_bytes = q_bytes
+            .try_enqueue(SupervisorCmd::SetCellFormula {
+                cell_address: Some("A2".to_owned()),
+                formula: Zeroizing::new("Y".repeat(1200)),
+                reply: tx2,
+            })
+            .expect_err("second command must exceed byte budget");
+        assert!(matches!(err_bytes, DesktopError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn host_scratch_lease_enforces_aggregate_quota_and_releases_on_cleanup() {
+        let active_total = Arc::new(AtomicU64::new(0));
+        let max_slots =
+            usize::try_from(MAX_HOST_LOK_SCRATCH_TOTAL_BYTES / HOST_SCRATCH_RESERVATION_BYTES)
+                .expect("slot count");
+        let mut leases = Vec::new();
+        for _ in 0..max_slots {
+            leases
+                .push(HostScratchLease::acquire(Arc::clone(&active_total)).expect("acquire lease"));
+        }
+        assert_eq!(
+            active_total.load(Ordering::SeqCst),
+            MAX_HOST_LOK_SCRATCH_TOTAL_BYTES
+        );
+        let err = HostScratchLease::acquire(Arc::clone(&active_total))
+            .err()
+            .expect("quota must reject overflow lease");
+        assert!(matches!(err, DesktopError::InvalidInput(_)));
+
+        // Releasing one lease frees quota for another acquisition.
+        let released = leases.pop().expect("pop lease");
+        assert!(released.cleanup_now());
+        let reacquired =
+            HostScratchLease::acquire(Arc::clone(&active_total)).expect("reacquire after release");
+        leases.push(reacquired);
+        drop(leases);
+        assert_eq!(active_total.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(target_os = "windows")]
@@ -4033,6 +5115,7 @@ mod tests {
         let random_doc = Uuid::new_v4();
 
         assert_eq!(mgr.session_count(), 0);
+        assert_eq!(mgr.pending_open_count(), 0);
         assert_eq!(mgr.active_document_session_ids(), Vec::<Uuid>::new());
         assert!(mgr.active_document_session_id().is_none());
         assert!(mgr.active_worker_pid().is_none());
@@ -4082,5 +5165,659 @@ mod tests {
         assert!(msg.contains(&MAX_CONCURRENT_LOK_SESSIONS.to_string()));
         assert!(!msg.contains("LOK"));
         assert!(!msg.contains("Rust"));
+    }
+
+    #[test]
+    fn windows_private_scratch_parent_prefers_localappdata_then_userprofile_and_rejects_unc_or_missing()
+     {
+        // 1. Prefers LOCALAPPDATA when present.
+        let from_local = resolve_windows_private_scratch_base_from_env(
+            Some(OsStr::new(r"C:\Users\Alice\AppData\Local")),
+            Some(OsStr::new(r"C:\Users\Ignored")),
+        )
+        .expect("LOCALAPPDATA should resolve");
+        assert_eq!(from_local, PathBuf::from(r"C:\Users\Alice\AppData\Local"));
+
+        // 2. Falls back to USERPROFILE\AppData\Local when LOCALAPPDATA is unset or empty.
+        let from_profile = resolve_windows_private_scratch_base_from_env(
+            Some(OsStr::new("")),
+            Some(OsStr::new(r"D:\Users\Bob")),
+        )
+        .expect("USERPROFILE should resolve");
+        assert_eq!(
+            from_profile,
+            PathBuf::from(r"D:\Users\Bob").join("AppData").join("Local")
+        );
+
+        // 3. Rejects missing/empty env vars fail-closed (never temp_dir()).
+        assert!(matches!(
+            resolve_windows_private_scratch_base_from_env(None, None),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+        assert!(matches!(
+            resolve_windows_private_scratch_base_from_env(
+                Some(OsStr::new("")),
+                Some(OsStr::new(""))
+            ),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+
+        // 4. Rejects UNC, device paths, relative paths, traversal, and control characters.
+        for bad in [
+            r"\\server\share\Local",
+            r"//server/share/Local",
+            r"\\?\UNC\server\share",
+            r"\\.\C:\Temp",
+            r"relative\path",
+            r"\Users\NoDrive",
+            r"C:\Users\Alice\..\Public",
+            "C:\\Users\\Alice\nInject",
+        ] {
+            assert!(
+                matches!(
+                    resolve_windows_private_scratch_base_from_env(Some(OsStr::new(bad)), None),
+                    Err(DesktopError::SecurityPolicyViolation(_))
+                ),
+                "path `{bad}` must be rejected fail-closed"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_warnings_redact_ooxml_part_names_and_emit_opaque_reason_codes() {
+        use std::fmt::Write as _;
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::{Context, SubscriberExt as _};
+        use veil_sandbox::{
+            HardwareAttestationReport, HardwareIsolationPosture, SandboxCapabilities,
+            SandboxEnforcementMode, SandboxHostPosture, SandboxPlatform,
+        };
+
+        struct CaptureVisitor(String);
+        impl Visit for CaptureVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                let _ = write!(&mut self.0, "{}={value:?} ", field.name());
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                let _ = write!(&mut self.0, "{}={value} ", field.name());
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct CaptureLayer(Arc<Mutex<Vec<String>>>);
+
+        impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                let mut visitor = CaptureVisitor(String::new());
+                event.record(&mut visitor);
+                lock_unpoisoned(&self.0).push(visitor.0);
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captured)));
+
+        let posture_stub = SandboxHostPosture {
+            platform: SandboxPlatform::Linux,
+            os_sandbox_available: true,
+            active_tier: SandboxConfinementTier::LinuxNamespaces,
+            active_executor_name: "linux-namespaces".to_owned(),
+            capabilities: SandboxCapabilities::default(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::LinuxKernelHardened,
+                verified: true,
+                platform: "linux".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "test".to_owned(),
+            },
+            details: "test".to_owned(),
+        };
+        let adaptive = SandboxPostureManager::with_posture_and_executor(
+            crate::sandbox_posture::SandboxSecurityConfig {
+                enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            },
+            posture_stub,
+            Some(Arc::new(OsPipeSandboxExecutor::new())),
+        );
+
+        let pre_canary = "word/customXml/SECRET_PRE_CANARY_9187.xml";
+        let native_canary = "LibreOffice native C++ raw diagnostic SECRET_CPP_9187";
+        let post_canary = "word/SECRET_POST_CANARY_9187.xml";
+
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = execute_primary_with_adaptive_fallback(
+                &adaptive,
+                "linux_namespaces",
+                || {
+                    Err(LokLaunchError::SandboxStartup(DesktopError::Sandbox(
+                        veil_sandbox::SandboxError::SpawnFailed(format!(
+                            "spawn error mentioning {pre_canary} and {native_canary}"
+                        )),
+                    )))
+                },
+                || Ok(()),
+            );
+            let _ = execute_primary_with_adaptive_fallback::<(), _, _>(
+                &adaptive,
+                "linux_namespaces",
+                || {
+                    Err(LokLaunchError::PostSubmission(DesktopError::InvalidInput(
+                        format!("OOXML validation failed on {post_canary}"),
+                    )))
+                },
+                || Ok(()),
+            );
+        });
+
+        let joined = lock_unpoisoned(&captured).join("\n");
+        assert!(
+            joined.contains("reason_code=sandbox_error"),
+            "expected opaque pre-submission reason_code in logs: {joined}"
+        );
+        assert!(
+            joined.contains("reason_code=invalid_input"),
+            "expected opaque post-submission reason_code in logs: {joined}"
+        );
+        for secret in [
+            "SECRET_PRE_CANARY_9187",
+            "SECRET_CPP_9187",
+            "SECRET_POST_CANARY_9187",
+            "customXml",
+        ] {
+            assert!(
+                !joined.contains(secret),
+                "desktop warning log leaked sensitive canary `{secret}`: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn attempt_spawn_and_open_classifies_post_submission_failure_and_never_retries_weaker_fallback()
+    {
+        use std::sync::atomic::AtomicUsize;
+        use veil_crypto::SharedSecretHandle;
+        use veil_lok_worker::{
+            ResponseEnvelope, WorkerErrorCode, WorkerMessage, WorkerRequest, WorkerResponse,
+            decode_request_frame, encode_worker_message_frame,
+        };
+        use veil_sandbox::{
+            HardwareAttestationReport, HardwareIsolationPosture, SandboxCapabilities,
+            SandboxEnforcementMode, SandboxError, SandboxExitStatus, SandboxHostPosture,
+            SandboxPlatform, SharedMemoryRegion,
+        };
+
+        #[derive(Debug)]
+        struct FakeProcess {
+            channel: MemoryPipeChannel,
+            worker_join: Option<JoinHandle<()>>,
+        }
+        impl SandboxProcess for FakeProcess {
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn channel(&mut self) -> &mut MemoryPipeChannel {
+                &mut self.channel
+            }
+            fn shared_memory(&self) -> Option<&SharedSecretHandle<SharedMemoryRegion>> {
+                None
+            }
+            fn is_alive(&mut self) -> Result<bool, SandboxError> {
+                Ok(self.worker_join.is_some())
+            }
+            fn terminate_and_reap(&mut self) -> Result<SandboxExitStatus, SandboxError> {
+                self.channel.close();
+                if let Some(j) = self.worker_join.take() {
+                    let _ = j.join();
+                }
+                Ok(SandboxExitStatus {
+                    code: Some(1),
+                    terminated_by_signal: None,
+                    forced_termination: true,
+                    reaped: true,
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct FakePostSubmissionFailExecutor;
+        impl SandboxExecutor for FakePostSubmissionFailExecutor {
+            fn name(&self) -> &'static str {
+                "fake-post-submission-fail"
+            }
+            fn platform(&self) -> SandboxPlatform {
+                SandboxPlatform::Linux
+            }
+            fn capabilities(&self) -> SandboxCapabilities {
+                SandboxCapabilities::default()
+            }
+            fn spawn(
+                &self,
+                _spec: SandboxSpawnSpec,
+                _policy: &SandboxPolicy,
+                _purge_registry: &PurgeRegistry,
+            ) -> Result<Box<dyn SandboxProcess>, SandboxError> {
+                let pair = MemoryPipePair::new_os_pair(MemoryPipeConfig {
+                    max_frame_bytes: LOK_IPC_MAX_FRAME_BYTES,
+                    io_timeout: Duration::from_secs(5),
+                    ..MemoryPipeConfig::default()
+                })?;
+                let MemoryPipePair { parent, mut child } = pair;
+                let worker_join = std::thread::spawn(move || {
+                    // 1. Answer pre-submission PollEvents readiness check with Ack.
+                    let Ok(frame1) = child.recv_frame() else {
+                        return;
+                    };
+                    let Ok(req1) = decode_request_frame(&frame1) else {
+                        return;
+                    };
+                    if !matches!(req1.request, WorkerRequest::PollEvents) {
+                        return;
+                    }
+                    let ack = WorkerMessage::Response(ResponseEnvelope {
+                        request_id: req1.request_id,
+                        response: WorkerResponse::Ack,
+                    });
+                    if let Ok(enc) = encode_worker_message_frame(&ack, LOK_IPC_MAX_FRAME_BYTES) {
+                        let _ = child.send_frame(&enc);
+                    }
+                    // 2. Receive OpenDocument (document bytes submitted!) and fail with InvalidArgument.
+                    let Ok(frame2) = child.recv_frame() else {
+                        return;
+                    };
+                    if let Ok(req2) = decode_request_frame(&frame2)
+                        && matches!(req2.request, WorkerRequest::OpenDocument { .. })
+                    {
+                        let err_msg = WorkerMessage::Response(ResponseEnvelope {
+                            request_id: req2.request_id,
+                            response: WorkerResponse::Error {
+                                code: WorkerErrorCode::InvalidArgument,
+                                message: "worker rejected invalid document or request argument"
+                                    .to_owned(),
+                            },
+                        });
+                        if let Ok(enc) =
+                            encode_worker_message_frame(&err_msg, LOK_IPC_MAX_FRAME_BYTES)
+                        {
+                            let _ = child.send_frame(&enc);
+                        }
+                    }
+                    child.close();
+                });
+                Ok(Box::new(FakeProcess {
+                    channel: parent,
+                    worker_join: Some(worker_join),
+                }))
+            }
+        }
+
+        let posture_stub = SandboxHostPosture {
+            platform: SandboxPlatform::Linux,
+            os_sandbox_available: true,
+            active_tier: SandboxConfinementTier::LinuxNamespaces,
+            active_executor_name: "linux-namespaces".to_owned(),
+            capabilities: SandboxCapabilities::default(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::LinuxKernelHardened,
+                verified: true,
+                platform: "linux".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "test".to_owned(),
+            },
+            details: "test".to_owned(),
+        };
+        let adaptive = Arc::new(SandboxPostureManager::with_posture_and_executor(
+            crate::sandbox_posture::SandboxSecurityConfig {
+                enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            },
+            posture_stub,
+            Some(Arc::new(OsPipeSandboxExecutor::new())),
+        ));
+        let plan = SupervisorSpawnPlan {
+            launch_mode: LokWorkerLaunchMode::MockSandboxedBinary,
+            worker_bin: Some(PathBuf::from("/fake/veil-lok-worker")),
+            program_dir: None,
+            io_timeout: Duration::from_secs(5),
+            sandbox_posture: Arc::clone(&adaptive),
+            format: LokDocumentFormat::Docx,
+            document_bytes: Zeroizing::new(b"UNTRUSTED_DOCX_BYTES".to_vec()),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            active_attempt_registry: Arc::new(Mutex::new(None)),
+            active_host_scratch_bytes: Arc::new(AtomicU64::new(0)),
+        };
+
+        let fallback_invocations = AtomicUsize::new(0);
+        let base_policy = lok_default_sandbox_policy();
+        let res = execute_primary_with_adaptive_fallback(
+            adaptive.as_ref(),
+            "linux_namespaces",
+            || {
+                attempt_spawn_and_open_with_executor(
+                    &plan,
+                    Path::new("/fake/veil-lok-worker"),
+                    true,
+                    &FakePostSubmissionFailExecutor,
+                    SandboxConfinementTier::LinuxNamespaces,
+                    &base_policy,
+                    None,
+                    None,
+                )
+            },
+            || {
+                fallback_invocations.fetch_add(1, Ordering::SeqCst);
+                Err(DesktopError::Runtime("fallback must not run".to_owned()))
+            },
+        );
+        assert!(
+            matches!(res, Err(DesktopError::InvalidInput(_))),
+            "expected post-submission InvalidInput error, got {}",
+            res.err()
+                .map_or_else(|| "Ok".to_owned(), |e| format!("{e:?}"))
+        );
+        assert_eq!(
+            fallback_invocations.load(Ordering::SeqCst),
+            0,
+            "post-submission error from sandboxed worker MUST NEVER invoke weaker fallback"
+        );
+
+        // Also verify Cancelled never invokes weaker fallback and preserves SessionLocked.
+        plan.cancel_flag.store(true, Ordering::SeqCst);
+        let cancel_res = execute_primary_with_adaptive_fallback(
+            adaptive.as_ref(),
+            "linux_namespaces",
+            || {
+                attempt_spawn_and_open_with_executor(
+                    &plan,
+                    Path::new("/fake/veil-lok-worker"),
+                    true,
+                    &FakePostSubmissionFailExecutor,
+                    SandboxConfinementTier::LinuxNamespaces,
+                    &base_policy,
+                    None,
+                    None,
+                )
+            },
+            || {
+                fallback_invocations.fetch_add(1, Ordering::SeqCst);
+                Err(DesktopError::Runtime("fallback must not run".to_owned()))
+            },
+        );
+        assert!(matches!(cancel_res, Err(DesktopError::SessionLocked(_))));
+        assert_eq!(fallback_invocations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn scratch_cleanup_worker_wipes_ephemeral_dir_and_handles_offload() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("vh-offload-test");
+        fs::create_dir_all(&target).expect("mkdir target");
+        fs::write(target.join("payload.bin"), vec![0xAB; 4096]).expect("write payload");
+        assert!(ScratchCleanupWorker::wipe_or_offload(&target));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while target.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !target.exists(),
+            "scratch directory must be wiped and removed by ScratchCleanupWorker"
+        );
+    }
+
+    #[test]
+    fn windows_dos_path_normalizer_strips_verbatim_prefix_and_rejects_unc_or_device() {
+        assert_eq!(
+            normalize_windows_dos_path_for_compare(r"\\?\C:\Users\Alice\AppData\Local\Veil\"),
+            Some(r"C:\Users\Alice\AppData\Local\Veil".to_owned())
+        );
+        assert_eq!(
+            normalize_windows_dos_path_for_compare("C:/Users/Alice/AppData/Local/Veil"),
+            Some(r"C:\Users\Alice\AppData\Local\Veil".to_owned())
+        );
+        assert_eq!(
+            normalize_windows_dos_path_for_compare(r"\\?\UNC\fileserver\share\Veil"),
+            None
+        );
+        assert_eq!(
+            normalize_windows_dos_path_for_compare(r"\\.\PhysicalDrive0"),
+            None
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn attempt_spawn_and_open_force_terminates_wedged_or_cancelled_worker_without_rpc_stall() {
+        use veil_crypto::SharedSecretHandle;
+        use veil_lok_worker::{
+            ResponseEnvelope, WorkerMessage, WorkerRequest, WorkerResponse, decode_request_frame,
+            encode_worker_message_frame,
+        };
+        use veil_sandbox::{
+            HardwareAttestationReport, HardwareIsolationPosture, SandboxCapabilities,
+            SandboxEnforcementMode, SandboxError, SandboxExitStatus, SandboxHostPosture,
+            SandboxPlatform, SharedMemoryRegion,
+        };
+
+        #[derive(Debug)]
+        struct WedgedFakeProcess {
+            channel: MemoryPipeChannel,
+            terminated: Arc<AtomicBool>,
+            stop_signal: Arc<AtomicBool>,
+            worker_join: Option<JoinHandle<()>>,
+        }
+        impl SandboxProcess for WedgedFakeProcess {
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn channel(&mut self) -> &mut MemoryPipeChannel {
+                &mut self.channel
+            }
+            fn shared_memory(&self) -> Option<&SharedSecretHandle<SharedMemoryRegion>> {
+                None
+            }
+            fn is_alive(&mut self) -> Result<bool, SandboxError> {
+                Ok(!self.terminated.load(Ordering::SeqCst))
+            }
+            fn terminate_and_reap(&mut self) -> Result<SandboxExitStatus, SandboxError> {
+                self.terminated.store(true, Ordering::SeqCst);
+                self.stop_signal.store(true, Ordering::SeqCst);
+                self.channel.close();
+                if let Some(j) = self.worker_join.take() {
+                    let _ = j.join();
+                }
+                Ok(SandboxExitStatus {
+                    code: Some(137),
+                    terminated_by_signal: Some(9),
+                    forced_termination: true,
+                    reaped: true,
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct WedgedExecutor {
+            io_timeout: Duration,
+            ack_poll_events: bool,
+            cancel_during_spawn: Option<Arc<AtomicBool>>,
+            terminated_flag: Arc<AtomicBool>,
+        }
+        impl SandboxExecutor for WedgedExecutor {
+            fn name(&self) -> &'static str {
+                "fake-wedged-executor"
+            }
+            fn platform(&self) -> SandboxPlatform {
+                SandboxPlatform::Linux
+            }
+            fn capabilities(&self) -> SandboxCapabilities {
+                SandboxCapabilities::default()
+            }
+            fn spawn(
+                &self,
+                _spec: SandboxSpawnSpec,
+                _policy: &SandboxPolicy,
+                _purge_registry: &PurgeRegistry,
+            ) -> Result<Box<dyn SandboxProcess>, SandboxError> {
+                let pair = MemoryPipePair::new_os_pair(MemoryPipeConfig {
+                    max_frame_bytes: LOK_IPC_MAX_FRAME_BYTES,
+                    io_timeout: self.io_timeout,
+                    ..MemoryPipeConfig::default()
+                })?;
+                let MemoryPipePair { parent, mut child } = pair;
+                let stop_signal = Arc::new(AtomicBool::new(false));
+                let child_stop = Arc::clone(&stop_signal);
+                let ack_poll = self.ack_poll_events;
+                let worker_join = std::thread::spawn(move || {
+                    if ack_poll
+                        && let Ok(frame1) = child.recv_frame()
+                        && let Ok(req1) = decode_request_frame(&frame1)
+                        && matches!(req1.request, WorkerRequest::PollEvents)
+                    {
+                        let ack = WorkerMessage::Response(ResponseEnvelope {
+                            request_id: req1.request_id,
+                            response: WorkerResponse::Ack,
+                        });
+                        if let Ok(enc) = encode_worker_message_frame(&ack, LOK_IPC_MAX_FRAME_BYTES)
+                        {
+                            let _ = child.send_frame(&enc);
+                        }
+                    }
+                    // Simulate a wedged worker that keeps the pipe open and never responds
+                    // until forcibly killed (`stop_signal` set by `terminate_and_reap`).
+                    while !child_stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    child.close();
+                });
+                if let Some(cancel) = &self.cancel_during_spawn {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(Box::new(WedgedFakeProcess {
+                    channel: parent,
+                    terminated: Arc::clone(&self.terminated_flag),
+                    stop_signal,
+                    worker_join: Some(worker_join),
+                }))
+            }
+        }
+
+        let posture_stub = SandboxHostPosture {
+            platform: SandboxPlatform::Linux,
+            os_sandbox_available: true,
+            active_tier: SandboxConfinementTier::LinuxNamespaces,
+            active_executor_name: "linux-namespaces".to_owned(),
+            capabilities: SandboxCapabilities::default(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::LinuxKernelHardened,
+                verified: true,
+                platform: "linux".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "test".to_owned(),
+            },
+            details: "test".to_owned(),
+        };
+        let adaptive = Arc::new(SandboxPostureManager::with_posture_and_executor(
+            crate::sandbox_posture::SandboxSecurityConfig {
+                enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            },
+            posture_stub,
+            Some(Arc::new(OsPipeSandboxExecutor::new())),
+        ));
+        let base_policy = lok_default_sandbox_policy();
+
+        // Case 1: Lock/cancel occurs while `spawn` is in progress against a silent/wedged worker
+        // with a 5s I/O timeout. Teardown MUST force-terminate immediately without waiting
+        // 2 * 5s = 10s for blocking CloseDocument + Shutdown RPCs!
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let terminated_cancel = Arc::new(AtomicBool::new(false));
+        let cancel_plan = SupervisorSpawnPlan {
+            launch_mode: LokWorkerLaunchMode::MockSandboxedBinary,
+            worker_bin: Some(PathBuf::from("/fake/veil-lok-worker")),
+            program_dir: None,
+            io_timeout: Duration::from_secs(5),
+            sandbox_posture: Arc::clone(&adaptive),
+            format: LokDocumentFormat::Docx,
+            document_bytes: Zeroizing::new(b"CANCEL_RACE_BYTES".to_vec()),
+            cancel_flag: Arc::clone(&cancel_flag),
+            active_attempt_registry: Arc::new(Mutex::new(None)),
+            active_host_scratch_bytes: Arc::new(AtomicU64::new(0)),
+        };
+        let cancel_exec = WedgedExecutor {
+            io_timeout: Duration::from_secs(5),
+            ack_poll_events: false,
+            cancel_during_spawn: Some(cancel_flag),
+            terminated_flag: Arc::clone(&terminated_cancel),
+        };
+        let cancel_started = Instant::now();
+        let cancel_res = attempt_spawn_and_open_with_executor(
+            &cancel_plan,
+            Path::new("/fake/veil-lok-worker"),
+            true,
+            &cancel_exec,
+            SandboxConfinementTier::LinuxNamespaces,
+            &base_policy,
+            None,
+            None,
+        );
+        let cancel_elapsed = cancel_started.elapsed();
+        assert!(matches!(
+            cancel_res,
+            Err(LokLaunchError::Cancelled(DesktopError::SessionLocked(_)))
+        ));
+        assert!(
+            terminated_cancel.load(Ordering::SeqCst),
+            "cancelled worker must be force-terminated and reaped"
+        );
+        assert!(
+            cancel_elapsed < Duration::from_secs(1),
+            "cancelled silent worker teardown stalled on blocking RPCs: {cancel_elapsed:?}"
+        );
+
+        // Case 2: Worker passes PollEvents readiness check, then wedges during `open_document`
+        // (io_timeout = 350ms). Teardown MUST force-terminate immediately without stalling an
+        // additional 2 * io_timeout (700ms+) on CloseDocument + Shutdown RPCs!
+        let terminated_timeout = Arc::new(AtomicBool::new(false));
+        let timeout_io = Duration::from_millis(350);
+        let timeout_plan = SupervisorSpawnPlan {
+            launch_mode: LokWorkerLaunchMode::MockSandboxedBinary,
+            worker_bin: Some(PathBuf::from("/fake/veil-lok-worker")),
+            program_dir: None,
+            io_timeout: timeout_io,
+            sandbox_posture: adaptive,
+            format: LokDocumentFormat::Docx,
+            document_bytes: Zeroizing::new(b"WEDGED_DOC_BYTES".to_vec()),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            active_attempt_registry: Arc::new(Mutex::new(None)),
+            active_host_scratch_bytes: Arc::new(AtomicU64::new(0)),
+        };
+        let timeout_exec = WedgedExecutor {
+            io_timeout: timeout_io,
+            ack_poll_events: true,
+            cancel_during_spawn: None,
+            terminated_flag: Arc::clone(&terminated_timeout),
+        };
+        let timeout_started = Instant::now();
+        let timeout_res = attempt_spawn_and_open_with_executor(
+            &timeout_plan,
+            Path::new("/fake/veil-lok-worker"),
+            true,
+            &timeout_exec,
+            SandboxConfinementTier::LinuxNamespaces,
+            &base_policy,
+            None,
+            None,
+        );
+        let timeout_elapsed = timeout_started.elapsed();
+        assert!(matches!(
+            timeout_res,
+            Err(LokLaunchError::PostSubmission(_))
+        ));
+        assert!(
+            terminated_timeout.load(Ordering::SeqCst),
+            "timed-out wedged worker must be force-terminated and reaped"
+        );
+        assert!(
+            timeout_elapsed < Duration::from_millis(950),
+            "wedged open_document teardown stalled beyond single io_timeout: {timeout_elapsed:?}"
+        );
     }
 }

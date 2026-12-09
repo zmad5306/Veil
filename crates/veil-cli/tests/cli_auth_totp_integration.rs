@@ -1445,3 +1445,112 @@ async fn interactive_device_enroll_and_revoke_refresh_expired_and_missing_step_u
     assert_eq!(revoke_dev.json()["device_id"], "dev_grace_01");
     assert_eq!(revoke_dev.json()["status"], "revoked");
 }
+
+#[tokio::test]
+async fn logout_revokes_via_refresh_token_after_access_expiry_and_reports_local_only_signout() {
+    let harness = TestHarness::spawn().await;
+    let email = "refresh_cli_logout@veil.test";
+    let password = "RefreshCliLogoutPass!2026";
+
+    let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &["--json", "register", "--email", email, "--password-stdin"],
+            &mut reg_in,
+        )
+        .await
+        .unwrap();
+
+    // 1. Login, snapshot refresh_token, expire access_token (> 180s) while refresh_token (< 600s) is valid.
+    let mut login_in = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &["--json", "login", "--email", email, "--password-stdin"],
+            &mut login_in,
+        )
+        .await
+        .unwrap();
+    let sess = harness.session_store().load_required().unwrap();
+    let snapshotted_refresh = sess.refresh_token.expose_secret().to_owned();
+
+    harness.clock.advance_secs(181);
+
+    let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+    let out = harness
+        .run(&["--json", "logout"], &mut empty_in)
+        .await
+        .unwrap();
+    let out_json = out.json();
+    assert_eq!(out_json["session_revoked"], true);
+    assert_eq!(out_json["local_session_cleared"], true);
+    assert!(
+        !harness.session_store().session_path().exists(),
+        "local session.json must be removed on logout"
+    );
+
+    // Direct refresh call against veil-server must now fail closed with 401 SESSION_REVOKED.
+    let api = veil_cli::VeilApiClient::new(&harness.server_url).unwrap();
+    let refresh_err = api
+        .refresh(&SecretText::new(&snapshotted_refresh))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refresh_err, CliError::Server { status: 401, ref code, .. } if code == "SESSION_REVOKED"),
+        "expected 401 SESSION_REVOKED after refresh-token logout, got {refresh_err:?}"
+    );
+
+    // 2. Login again, expire BOTH access and refresh tokens (> 600s), run human logout:
+    //    local session is STILL cleared, and output distinguishes local-only sign-out cleanly.
+    let mut login_in2 = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &["--json", "login", "--email", email, "--password-stdin"],
+            &mut login_in2,
+        )
+        .await
+        .unwrap();
+    let sess2 = harness.session_store().load_required().unwrap();
+    let tok2_access = sess2.access_token.expose_secret().to_owned();
+    let tok2_refresh = sess2.refresh_token.expose_secret().to_owned();
+
+    harness.clock.advance_secs(601);
+
+    let mut empty_in2 = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+    let human_out = harness.run(&["logout"], &mut empty_in2).await.unwrap();
+    assert!(
+        !harness.session_store().session_path().exists(),
+        "local session.json must be removed even when server revocation fails"
+    );
+    assert!(
+        human_out.stdout.contains("Signed out locally"),
+        "human stdout must distinguish local-only sign-out: {}",
+        human_out.stdout
+    );
+    assert!(
+        human_out.stderr.contains("warning:"),
+        "human stderr must warn about unconfirmed server revocation: {}",
+        human_out.stderr
+    );
+    assert!(!human_out.stdout.contains(&tok2_access));
+    assert!(!human_out.stdout.contains(&tok2_refresh));
+    assert!(!human_out.stderr.contains(&tok2_access));
+    assert!(!human_out.stderr.contains(&tok2_refresh));
+
+    // 3. Same expired-refresh scenario in --json mode reports session_revoked: false, local_session_cleared: true.
+    let mut login_in3 = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &["--json", "login", "--email", email, "--password-stdin"],
+            &mut login_in3,
+        )
+        .await
+        .unwrap();
+    harness.clock.advance_secs(601);
+    let mut empty_in3 = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+    let json_out = harness
+        .run(&["--json", "logout"], &mut empty_in3)
+        .await
+        .unwrap();
+    assert_eq!(json_out.json()["session_revoked"], false);
+    assert_eq!(json_out.json()["local_session_cleared"], true);
+}

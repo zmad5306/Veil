@@ -90,6 +90,82 @@ impl MemoryLockPolicy {
     }
 }
 
+/// Deterministic, fail-closed-only test hooks for exercising OS memory-pinning
+/// denial paths (`RLIMIT_MEMLOCK` / Windows working-set quota exhaustion) across
+/// all platforms without requiring root/OS limit manipulation.
+///
+/// Compiled strictly behind the opt-in `test-hooks` feature (never enabled in
+/// production binaries) and strictly fail-closed: it can only cause `os_lock_pages`
+/// to return `Err`, never bypass a genuine OS lock failure.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static INJECTED_LOCK_FAIL_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// RAII guard that forces OS page locking (`os_lock_pages`) to fail closed
+    /// after a configured number of successful lock calls, restoring normal
+    /// behavior unconditionally on drop.
+    #[derive(Debug)]
+    pub struct ScopedMemoryLockFailureGuard {
+        _private: (),
+    }
+
+    impl ScopedMemoryLockFailureGuard {
+        /// Forces the very next OS memory-lock attempt (and all subsequent
+        /// attempts until this guard is dropped) to fail closed.
+        #[must_use]
+        pub fn fail_immediately() -> Self {
+            Self::fail_after(0)
+        }
+
+        /// Allows `successful_locks_before_denial` real OS lock calls to
+        /// proceed, then forces every subsequent lock attempt to fail closed
+        /// until this guard is dropped.
+        #[must_use]
+        pub fn fail_after(successful_locks_before_denial: usize) -> Self {
+            // `usize::MAX` is reserved as the disabled sentinel.
+            let clamped = successful_locks_before_denial.min(usize::MAX - 1);
+            INJECTED_LOCK_FAIL_AFTER.store(clamped, Ordering::SeqCst);
+            Self { _private: () }
+        }
+    }
+
+    impl Drop for ScopedMemoryLockFailureGuard {
+        fn drop(&mut self) {
+            INJECTED_LOCK_FAIL_AFTER.store(usize::MAX, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn check_injected_lock_failure(len: usize) -> Result<(), String> {
+        let mut cur = INJECTED_LOCK_FAIL_AFTER.load(Ordering::SeqCst);
+        let denied = loop {
+            if cur == usize::MAX {
+                break false;
+            }
+            if cur == 0 {
+                break true;
+            }
+            match INJECTED_LOCK_FAIL_AFTER.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break false,
+                Err(next) => cur = next,
+            }
+        };
+        if denied {
+            Err(format!(
+                "simulated OS memory-lock denial (RLIMIT_MEMLOCK / working-set quota exceeded for {len} bytes)"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Internal outcome of OS page-pinning and core-dump exclusion calls.
 #[derive(Debug, Clone, Copy)]
 struct OsPinOutcome {
@@ -142,6 +218,9 @@ fn detect_os_page_size() -> usize {
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
+    #[cfg(feature = "test-hooks")]
+    test_hooks::check_injected_lock_failure(len)?;
+
     let addr = ptr.as_ptr().cast::<core::ffi::c_void>();
     // SAFETY: `addr` points to an exclusively owned, page-aligned allocation of `len` bytes.
     let rc = unsafe { libc::mlock(addr, len) };
@@ -164,6 +243,9 @@ fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
+    #[cfg(feature = "test-hooks")]
+    test_hooks::check_injected_lock_failure(len)?;
+
     use std::sync::Mutex;
     use windows_sys::Win32::System::Memory::{
         GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx, VirtualLock,
@@ -232,7 +314,10 @@ fn os_lock_pages(ptr: NonNull<u8>, len: usize) -> Result<(), String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn os_lock_pages(_ptr: NonNull<u8>, _len: usize) -> Result<(), String> {
+fn os_lock_pages(_ptr: NonNull<u8>, len: usize) -> Result<(), String> {
+    #[cfg(feature = "test-hooks")]
+    test_hooks::check_injected_lock_failure(len)?;
+    let _ = len;
     Err("OS page locking is unsupported on this target".to_owned())
 }
 

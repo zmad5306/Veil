@@ -11,6 +11,7 @@ use argon2::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
 use uuid::Uuid;
 use veil_core::UserId;
 
@@ -540,6 +541,114 @@ impl AuthService {
             "session logged out and revoked"
         );
         Ok(())
+    }
+
+    async fn validate_refresh_session(
+        &self,
+        raw_refresh_token: &SecretString,
+    ) -> Result<(AccountRecord, SessionRecord, DateTime<Utc>), ServerError> {
+        let raw = raw_refresh_token.expose_secret().trim();
+        if raw.is_empty() {
+            return Err(ServerError::SessionInvalid);
+        }
+
+        let token_hash = hash_token(raw);
+        let session = self
+            .store
+            .find_session_by_refresh_hash(&token_hash)
+            .await?
+            .ok_or(ServerError::SessionInvalid)?;
+
+        let account = self
+            .store
+            .find_account_by_id(&session.user_id)
+            .await?
+            .ok_or(ServerError::SessionInvalid)?;
+
+        if account.status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive {
+                status: account.status,
+            });
+        }
+        if session.revoked_at.is_some() {
+            return Err(ServerError::SessionRevoked);
+        }
+        let now = self.clock.now();
+        if now >= session.refresh_expires_at {
+            return Err(ServerError::SessionExpired);
+        }
+
+        Ok((account, session, now))
+    }
+
+    /// Immediately revokes a session and its bound step-up assertions using an
+    /// active, unrevoked refresh token (even when the short-lived access token
+    /// has already expired).
+    pub async fn logout_with_refresh_token(
+        &self,
+        raw_refresh_token: &SecretString,
+    ) -> Result<(), ServerError> {
+        let (account, session, now) = self.validate_refresh_session(raw_refresh_token).await?;
+        self.store.revoke_session(session.session_id, now).await?;
+        tracing::info!(
+            user_id = %account.user_id,
+            session_id = %session.session_id,
+            auth_method = "refresh_token",
+            "session logged out and revoked"
+        );
+        Ok(())
+    }
+
+    /// Authenticates a logout request using an optional bearer access token
+    /// and/or an optional refresh token, failing closed on any invalid, revoked,
+    /// expired, or cross-session mismatched credential combination.
+    pub async fn logout_with_credentials(
+        &self,
+        raw_access_token: Option<&str>,
+        raw_refresh_token: Option<&SecretString>,
+    ) -> Result<(), ServerError> {
+        match (raw_access_token, raw_refresh_token) {
+            (None, None) => Err(ServerError::SessionInvalid),
+            (Some(raw_access), None) => {
+                let claims = self.authenticate_access_token(raw_access).await?;
+                self.logout(&claims).await
+            }
+            (None, Some(raw_refresh)) => self.logout_with_refresh_token(raw_refresh).await,
+            (Some(raw_access), Some(raw_refresh)) => {
+                match self.authenticate_access_token(raw_access).await {
+                    Ok(claims) => {
+                        let (_account, refresh_session, _now) =
+                            self.validate_refresh_session(raw_refresh).await?;
+                        if refresh_session.session_id != claims.session_id {
+                            return Err(ServerError::SessionInvalid);
+                        }
+                        self.logout(&claims).await
+                    }
+                    Err(ServerError::SessionExpired) => {
+                        let (account, session, now) =
+                            self.validate_refresh_session(raw_refresh).await?;
+                        let presented_access_hash = hash_token(raw_access);
+                        if !bool::from(
+                            session
+                                .access_token_hash
+                                .as_slice()
+                                .ct_eq(&presented_access_hash),
+                        ) {
+                            return Err(ServerError::SessionInvalid);
+                        }
+                        self.store.revoke_session(session.session_id, now).await?;
+                        tracing::info!(
+                            user_id = %account.user_id,
+                            session_id = %session.session_id,
+                            auth_method = "refresh_token",
+                            "session logged out and revoked"
+                        );
+                        Ok(())
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+        }
     }
 
     /// Verifies the current password, rotates to a new Argon2id hash with a

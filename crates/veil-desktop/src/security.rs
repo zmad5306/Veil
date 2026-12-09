@@ -137,6 +137,12 @@ pub fn validate_tauri_security_config(raw_json: &str) -> Result<(), DesktopError
                 .to_owned(),
         ));
     }
+    if windows[0].get("incognito").and_then(Value::as_bool) != Some(true) {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "`app.windows[0].incognito` must be explicitly `true` to enforce a non-persistent WebView profile"
+                .to_owned(),
+        ));
+    }
 
     let security = app.get("security").ok_or_else(|| {
         DesktopError::SecurityPolicyViolation(
@@ -508,5 +514,33 @@ mod tests {
                 "expected `{raw}` to be denied in debug"
             );
         }
+    }
+
+    #[test]
+    fn rejects_non_incognito_webview_window_config() {
+        let with_false = TAURI_CONFIG_JSON.replace("\"incognito\": true", "\"incognito\": false");
+        assert_ne!(with_false, TAURI_CONFIG_JSON);
+        assert!(matches!(
+            validate_tauri_security_config(&with_false),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
+
+        let mut parsed: serde_json::Value = serde_json::from_str(TAURI_CONFIG_JSON).unwrap();
+        let window_obj = parsed
+            .get_mut("app")
+            .and_then(|app| app.get_mut("windows"))
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|windows| windows.first_mut())
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap();
+        assert_eq!(
+            window_obj.remove("incognito"),
+            Some(serde_json::Value::Bool(true))
+        );
+        let without_incognito = serde_json::to_string(&parsed).unwrap();
+        assert!(matches!(
+            validate_tauri_security_config(&without_incognito),
+            Err(DesktopError::SecurityPolicyViolation(_))
+        ));
     }
 }

@@ -700,6 +700,36 @@ impl LokCallbackEvent {
     const fn is_sensitive(&self) -> bool {
         matches!(self, Self::CellFormula { .. } | Self::TextSelection { .. })
     }
+
+    /// Returns a conservative estimate of decoded in-memory heap + struct bytes
+    /// retained by this asynchronous callback event, used to enforce hard byte
+    /// budgets in [`crate::LokWorkerClient`].
+    #[must_use]
+    pub fn estimated_decoded_bytes(&self) -> usize {
+        let base = core::mem::size_of::<Self>();
+        let heap = match self {
+            Self::InvalidateTiles { .. }
+            | Self::InvalidateVisibleCursor { .. }
+            | Self::DocumentSizeChanged { .. } => 0,
+            Self::TextSelection { rects_twips } => rects_twips
+                .len()
+                .saturating_mul(core::mem::size_of::<TwipRect>()),
+            Self::StateChanged { command, value } => command.len().saturating_add(value.len()),
+            Self::CellFormula { formula } => formula.len(),
+            Self::CellAddress { address } => address.len(),
+            Self::PartsChanged { parts, .. } => {
+                let mut total = parts.len().saturating_mul(core::mem::size_of::<PartInfo>());
+                for part in parts {
+                    total = total.saturating_add(part.name.len());
+                    if let Some(hash) = &part.hash {
+                        total = total.saturating_add(hash.len());
+                    }
+                }
+                total
+            }
+        };
+        base.saturating_add(heap)
+    }
 }
 
 impl fmt::Debug for LokCallbackEvent {

@@ -559,6 +559,7 @@ impl LokIntegrationHarness {
                         sync_root: None,
                     },
                     sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+                    keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
                 },
@@ -4171,4 +4172,354 @@ async fn lok_multi_tab_sandboxed_binary_isolated_pid_reap_and_global_purge() {
         temp_before, temp_after,
         "zero ephemeral scratch dirs may leak in temp_dir after multi-tab purge"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lock_session_during_in_flight_lok_open_immediately_kills_and_reaps_pending_worker() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _scratch_guard = EPHEMERAL_SCRATCH_TEST_LOCK.lock().await;
+    let h = LokIntegrationHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice_cfg = h.work_dir.path().join("alice-pending-reap-cfg");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let (user_id, totp_secret) = h
+        .provision_user(
+            &alice_cfg,
+            "pending_reap@veil.test",
+            "PendingReapPass!99",
+            "dev-pending-reap",
+            "pending-reap-ks-99",
+        )
+        .await;
+    let ws_id = h
+        .create_workspace(&mut admin, &user_id, &alice_cfg, &totp_secret, "PendingWS")
+        .await;
+
+    let (docx_res, _) = h
+        .upload_encrypted_document(
+            &alice_cfg,
+            &ws_id,
+            "pending-reap-ks-99",
+            &totp_secret,
+            "slow.docx",
+            "pending/slow.docx",
+            &build_real_docx_fixture("VEIL_PENDING_REAP_CANARY_1616"),
+        )
+        .await;
+
+    let state = Arc::new(h.desktop_state(&alice_cfg));
+    let session_id = h
+        .login_desktop(
+            &state,
+            "pending_reap@veil.test",
+            "PendingReapPass!99",
+            &totp_secret,
+        )
+        .await;
+
+    let fallback: Arc<dyn SandboxExecutor> = Arc::new(OsPipeSandboxExecutor::new());
+    let ospipe_posture = Arc::new(SandboxPostureManager::with_posture_and_executor(
+        SandboxSecurityConfig {
+            enforcement: SandboxEnforcementMode::PlatformAdaptive,
+        },
+        SandboxHostPosture {
+            platform: SandboxPlatform::current(),
+            os_sandbox_available: false,
+            active_tier: SandboxConfinementTier::OsPipeOnly,
+            active_executor_name: fallback.name().to_owned(),
+            capabilities: fallback.capabilities(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::SoftwareOnly,
+                verified: false,
+                platform: "test".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "forced OsPipeOnly for lock-during-open reap test".to_owned(),
+            },
+            details: "OsPipeOnly lock-during-open reap test".to_owned(),
+        },
+        Some(fallback),
+    ));
+
+    let fake_prog = h.work_dir.path().join("fake-lo-program-pending-reap");
+    fs::create_dir_all(&fake_prog).unwrap();
+    let (_, merged_name) = veil_lok_worker::platform_lok_library_names();
+    fs::write(fake_prog.join(merged_name), vec![0x7Fu8; 256]).unwrap();
+
+    let pid_file = h.work_dir.path().join("slow-pending-worker.pid");
+    let slow_worker = h.work_dir.path().join("slow-pending-lok-worker");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nif [ -n \"$VEIL_LOK_SCRATCH_DIR\" ]; then\n  printf 'CANARY_PENDING_REAP' > \"$VEIL_LOK_SCRATCH_DIR/canary.docx\"\nfi\nexec sleep 15\n",
+        pid_file.display()
+    );
+    fs::write(&slow_worker, script).unwrap();
+    fs::set_permissions(&slow_worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let lok_cfg = LokBridgeConfig {
+        worker_bin_override: Some(slow_worker),
+        program_dir_override: Some(fake_prog),
+        launch_mode: LokWorkerLaunchMode::RealSandboxedBinary,
+        io_timeout: std::time::Duration::from_secs(15),
+        ..LokBridgeConfig::default()
+    };
+
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+    let lok_bridge = Arc::new(LokBridgeManager::with_config(lok_cfg, ospipe_posture));
+    let _lok_hook = lok_bridge.attach_to_desktop_state(&state, &editor_io);
+
+    let primary_before = snapshot_ephemeral_lok_entries(primary_ephemeral_scratch_dir());
+    let temp_before = snapshot_ephemeral_lok_entries(&std::env::temp_dir());
+
+    let bridge_bg = Arc::clone(&lok_bridge);
+    let state_bg = Arc::clone(&state);
+    let editor_bg = Arc::clone(&editor_io);
+    let open_task = tokio::spawn(async move {
+        bridge_bg
+            .open_document(
+                &state_bg,
+                &editor_bg,
+                &NoopLokEventSink,
+                LokOpenDocumentRequest {
+                    document_session_id: None,
+                    workspace_id: Some(ws_id),
+                    resource_id: Some(docx_res),
+                    device_id: None,
+                    passphrase: Some(SecretText::new("pending-reap-ks-99")),
+                    expected_session_id: Some(session_id),
+                    close_previous_sessions: true,
+                },
+            )
+            .await
+    });
+
+    // Wait until the pending open is registered AND the slow worker process has written its PID.
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < wait_deadline {
+        if lok_bridge.pending_open_count() == 1
+            && pid_file.exists()
+            && fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        lok_bridge.pending_open_count(),
+        1,
+        "in-flight open must register as a purgeable PendingLokOpen"
+    );
+    let spawned_pid: u32 = fs::read_to_string(&pid_file)
+        .expect("read worker pid file")
+        .trim()
+        .parse()
+        .expect("parse worker pid");
+    assert!(spawned_pid > 0, "worker must report a valid positive PID");
+
+    // Lock the desktop session mid-open -> MUST immediately cancel, kill, and reap the worker!
+    let lock_started = std::time::Instant::now();
+    let _ = state.lock_session();
+
+    let open_res = tokio::time::timeout(std::time::Duration::from_secs(4), open_task)
+        .await
+        .expect("lock_session MUST abort in-flight open_document well before 15s worker timeout")
+        .expect("open_task join");
+    let elapsed = lock_started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "lock_session abort took too long: {elapsed:?}"
+    );
+    assert!(
+        matches!(open_res, Err(DesktopError::SessionLocked(_))),
+        "expected SessionLocked when locked mid-open, got {open_res:?}"
+    );
+    assert_eq!(lok_bridge.session_count(), 0);
+    assert_eq!(lok_bridge.pending_open_count(), 0);
+    #[cfg(target_os = "linux")]
+    assert_linux_pid_reaped(spawned_pid);
+
+    drop(lok_bridge);
+    let primary_after = snapshot_ephemeral_lok_entries(primary_ephemeral_scratch_dir());
+    let temp_after = snapshot_ephemeral_lok_entries(&std::env::temp_dir());
+    assert_eq!(
+        primary_before, primary_after,
+        "zero ephemeral scratch dirs may leak after lock-during-open reap"
+    );
+    assert_eq!(
+        temp_before, temp_after,
+        "zero ephemeral scratch dirs may leak in temp_dir after lock-during-open reap"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_pending_lok_opens_cap_rejects_excess_and_cancels_single_doc_cleanly() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _scratch_guard = EPHEMERAL_SCRATCH_TEST_LOCK.lock().await;
+    let h = LokIntegrationHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+    let alice_cfg = h.work_dir.path().join("alice-pending-cap-cfg");
+    fs::create_dir_all(&alice_cfg).unwrap();
+    let (user_id, totp_secret) = h
+        .provision_user(
+            &alice_cfg,
+            "pending_cap@veil.test",
+            "PendingCapPass!99",
+            "dev-pending-cap",
+            "pending-cap-ks-99",
+        )
+        .await;
+    let ws_id = h
+        .create_workspace(&mut admin, &user_id, &alice_cfg, &totp_secret, "PendCapWS")
+        .await;
+
+    let mut doc_ids = Vec::new();
+    for idx in 1..=5usize {
+        let (doc_id, _) = h
+            .upload_encrypted_document(
+                &alice_cfg,
+                &ws_id,
+                "pending-cap-ks-99",
+                &totp_secret,
+                &format!("doc_{idx}.docx"),
+                &format!("pendingcap/doc_{idx}.docx"),
+                &build_real_docx_fixture(&format!("VEIL_PENDCAP_{idx}")),
+            )
+            .await;
+        doc_ids.push(doc_id);
+    }
+
+    let state = Arc::new(h.desktop_state(&alice_cfg));
+    let session_id = h
+        .login_desktop(
+            &state,
+            "pending_cap@veil.test",
+            "PendingCapPass!99",
+            &totp_secret,
+        )
+        .await;
+
+    let fallback: Arc<dyn SandboxExecutor> = Arc::new(OsPipeSandboxExecutor::new());
+    let ospipe_posture = Arc::new(SandboxPostureManager::with_posture_and_executor(
+        SandboxSecurityConfig {
+            enforcement: SandboxEnforcementMode::PlatformAdaptive,
+        },
+        SandboxHostPosture {
+            platform: SandboxPlatform::current(),
+            os_sandbox_available: false,
+            active_tier: SandboxConfinementTier::OsPipeOnly,
+            active_executor_name: fallback.name().to_owned(),
+            capabilities: fallback.capabilities(),
+            hardware_attestation: HardwareAttestationReport {
+                posture: HardwareIsolationPosture::SoftwareOnly,
+                verified: false,
+                platform: "test".to_owned(),
+                key_algorithm: "x25519".to_owned(),
+                details: "forced OsPipeOnly for pending open cap test".to_owned(),
+            },
+            details: "OsPipeOnly pending open cap test".to_owned(),
+        },
+        Some(fallback),
+    ));
+
+    let fake_prog = h.work_dir.path().join("fake-lo-program-pending-cap");
+    fs::create_dir_all(&fake_prog).unwrap();
+    let (_, merged_name) = veil_lok_worker::platform_lok_library_names();
+    fs::write(fake_prog.join(merged_name), vec![0x7Fu8; 256]).unwrap();
+
+    let slow_worker = h.work_dir.path().join("slow-pending-cap-worker");
+    fs::write(&slow_worker, "#!/bin/sh\nexec sleep 15\n").unwrap();
+    fs::set_permissions(&slow_worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let lok_cfg = LokBridgeConfig {
+        worker_bin_override: Some(slow_worker),
+        program_dir_override: Some(fake_prog),
+        launch_mode: LokWorkerLaunchMode::RealSandboxedBinary,
+        io_timeout: std::time::Duration::from_secs(15),
+        ..LokBridgeConfig::default()
+    };
+
+    let editor_io = Arc::new(EditorIoService::new());
+    let _io_hook = editor_io.attach_to_desktop_state(&state);
+    let lok_bridge = Arc::new(LokBridgeManager::with_config(lok_cfg, ospipe_posture));
+    let _lok_hook = lok_bridge.attach_to_desktop_state(&state, &editor_io);
+
+    let spawn_open = |res_id: String| {
+        let bridge_bg = Arc::clone(&lok_bridge);
+        let state_bg = Arc::clone(&state);
+        let editor_bg = Arc::clone(&editor_io);
+        let ws = ws_id.clone();
+        tokio::spawn(async move {
+            bridge_bg
+                .open_document(
+                    &state_bg,
+                    &editor_bg,
+                    &NoopLokEventSink,
+                    LokOpenDocumentRequest {
+                        document_session_id: None,
+                        workspace_id: Some(ws),
+                        resource_id: Some(res_id),
+                        device_id: None,
+                        passphrase: Some(SecretText::new("pending-cap-ks-99")),
+                        expected_session_id: Some(session_id),
+                        close_previous_sessions: false,
+                    },
+                )
+                .await
+        })
+    };
+
+    let mut tasks = Vec::new();
+    for doc_id in doc_ids.iter().take(4).cloned() {
+        tasks.push(spawn_open(doc_id));
+    }
+
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while lok_bridge.pending_open_count() < 4 && std::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(lok_bridge.pending_open_count(), 4);
+
+    // 5th concurrent open MUST be rejected fail-closed immediately by MAX_PENDING_LOK_OPENS (4).
+    let fifth_started = std::time::Instant::now();
+    let fifth_err = lok_bridge
+        .open_document(
+            &state,
+            &editor_io,
+            &NoopLokEventSink,
+            LokOpenDocumentRequest {
+                document_session_id: None,
+                workspace_id: Some(ws_id.clone()),
+                resource_id: Some(doc_ids[4].clone()),
+                device_id: None,
+                passphrase: Some(SecretText::new("pending-cap-ks-99")),
+                expected_session_id: Some(session_id),
+                close_previous_sessions: false,
+            },
+        )
+        .await
+        .expect_err("5th concurrent LOK open must be rejected by pending startup cap");
+    assert!(
+        matches!(fifth_err, DesktopError::InvalidInput(_)),
+        "expected InvalidInput on pending cap overflow, got {fifth_err:?}"
+    );
+    assert!(fifth_started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(lok_bridge.pending_open_count(), 4);
+
+    // Lock session cleans up all 4 pending workers cleanly and promptly.
+    let _ = state.lock_session();
+    for task in tasks {
+        let res = tokio::time::timeout(std::time::Duration::from_secs(4), task)
+            .await
+            .expect("pending task aborted promptly")
+            .expect("pending task join");
+        assert!(matches!(res, Err(DesktopError::SessionLocked(_))));
+    }
+    assert_eq!(lok_bridge.pending_open_count(), 0);
+    assert_eq!(lok_bridge.session_count(), 0);
 }

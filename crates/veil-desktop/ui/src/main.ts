@@ -53,6 +53,7 @@ import {
 import { createNavIcon, createVeilLogoMark } from "./icons";
 import {
   ContextualModalController,
+  formatLogoutFeedback,
   isJitAuthCancelledError,
   JitAuthCoordinator,
   renderAuthWizardCard,
@@ -3229,9 +3230,11 @@ async function handleLogout(): Promise<void> {
     const tabPurgePromise = purgeAllTabsAndExitFocusMode("logout");
     render();
     await tabPurgePromise;
-    await logout();
+    const result = await logout();
     await refreshSnapshot();
-    showToast("Signed out", "info");
+    const feedback = formatLogoutFeedback(result);
+    setBanner(feedback.bannerNotice, null);
+    showToast(feedback.toastMessage, feedback.toastTone);
   });
 }
 

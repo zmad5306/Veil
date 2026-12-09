@@ -21,6 +21,7 @@ import {
   isTotpStepUpError,
   isVaultLockedError,
   type AppStatusDto,
+  type LogoutResponseDto,
   type SessionStateDto,
   type UnlockVaultRequest,
   type VerifyTotpRequest,
@@ -1748,5 +1749,38 @@ export function renderAuthWizardCard(props: AuthWizardProps): {
     refs: {
       clearSecretInputs,
     },
+  };
+}
+
+export interface LogoutFeedback {
+  toastMessage: string;
+  toastTone: ToastTone;
+  bannerNotice: string | null;
+}
+
+/**
+ * Formats non-secret sign-out feedback distinguishing confirmed remote server
+ * session revocation from local-only memory purge.
+ */
+export function formatLogoutFeedback(result: LogoutResponseDto): LogoutFeedback {
+  if (result.session_revoked) {
+    return {
+      toastMessage: "Signed out — server session revoked.",
+      toastTone: "success",
+      bannerNotice: null,
+    };
+  }
+  if (result.local_session_cleared) {
+    return {
+      toastMessage: "Signed out locally — server revocation unconfirmed.",
+      toastTone: "warning",
+      bannerNotice:
+        "Signed out locally and cleared device memory, but server session revocation could not be confirmed.",
+    };
+  }
+  return {
+    toastMessage: "Signed out.",
+    toastTone: "info",
+    bannerNotice: null,
   };
 }
