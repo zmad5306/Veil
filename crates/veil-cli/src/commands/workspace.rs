@@ -12,7 +12,7 @@ use veil_crypto::{
     PayloadKey, PurgeRegistry, SealedBlob, WorkspaceManifest, WrappedWorkspaceKeyLink,
     generate_symmetric_key, seal_blob_stream,
 };
-use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend as _, WriteCondition};
+use veil_storage::{BlobAddress, BlobId, BlobStream, StorageBackend, WriteCondition};
 
 use crate::capability::CapabilityAccessMode;
 use crate::client::WrappedEnvelopeInputDto;
@@ -21,7 +21,7 @@ use crate::commands::documents::{
 };
 use crate::commands::{
     CommandContext, ensure_step_up, ephemeral_retrieve_verified, load_device_keystore,
-    open_mounted_nextcloud, resolve_device_id, sync_pending_workspace_manifest_envelope,
+    open_mounted_storage, resolve_device_id, sync_pending_workspace_manifest_envelope,
     unlock_device_keypair,
 };
 use crate::envelope_codec::{
@@ -167,12 +167,11 @@ async fn create_inner(
         wrapped_envelopes.push(wrapped);
     }
 
-    // Mount ONLY this workspace in NextcloudSyncBackend and initialize the encrypted manifest.
-    let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
+    // Mount ONLY this workspace in blind storage and initialize the encrypted manifest.
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
     let storage_ws_id = core_ws_id.to_storage_id()?;
-    let workspace_dir = backend.workspace_dir(&storage_ws_id).ok_or_else(|| {
-        CliError::Config("mounted workspace directory could not be resolved".to_owned())
-    })?;
+    let workspace_dir = mounted.workspace_location(&storage_ws_id)?;
 
     let now = ctx.now();
     let manifest = WorkspaceManifest::new(crypto_ws_id.clone(), &args.name, 1, now, now)?;
@@ -273,7 +272,7 @@ async fn create_inner(
         manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
         manifest_blob_id: manifest_blob_name.as_str().to_owned(),
         cipher_suite: cipher_suite.as_str().to_owned(),
-        workspace_dir: workspace_dir.display().to_string(),
+        workspace_dir,
         key_version: 1,
         wrapped_devices,
         server_synced,
@@ -356,11 +355,9 @@ async fn mount_inner(
     args: &WorkspaceMountArgs,
     core_ws_id: &WorkspaceId,
 ) -> Result<WorkspaceMountOutput, CliError> {
-    let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
     let storage_ws_id = core_ws_id.to_storage_id()?;
-    let workspace_dir = backend.workspace_dir(&storage_ws_id).ok_or_else(|| {
-        CliError::Config("mounted workspace directory could not be resolved".to_owned())
-    })?;
+    let workspace_dir = mounted.workspace_location(&storage_ws_id)?;
 
     let ws_store = WorkspaceStateStore::from_session_store(&ctx.store);
     let existing = ws_store.load_optional(core_ws_id)?;
@@ -395,7 +392,7 @@ async fn mount_inner(
     let output = WorkspaceMountOutput {
         workspace_id: core_ws_id.as_str().to_owned(),
         manifest_resource_id: WORKSPACE_MANIFEST_RESOURCE_ID.to_owned(),
-        workspace_dir: workspace_dir.display().to_string(),
+        workspace_dir,
         pending_envelope_synced: pending_synced,
     };
 
@@ -530,7 +527,7 @@ fn is_per_document_forbidden_code(code: &str) -> bool {
 }
 
 async fn verify_blob_version_unchanged_before_rotate(
-    backend: &veil_storage::NextcloudSyncBackend,
+    backend: &dyn StorageBackend,
     storage_ws_id: &veil_storage::WorkspaceId,
     old_blob_id: &str,
     expected_old_version: &veil_storage::VersionToken,
@@ -1374,7 +1371,8 @@ async fn rotate_wkek_inner(
     let old_wkek_key_handle = ctx.registry.register_secret(old_wkek_key);
 
     // Step 4: Fetch & decrypt current WorkspaceManifest blob.
-    let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
     let storage_ws_id = core_ws_id.to_storage_id()?;
     let old_manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
     let old_manifest_addr = BlobAddress::new(storage_ws_id.clone(), old_manifest_blob_id);
@@ -1493,7 +1491,7 @@ async fn rotate_wkek_inner(
     // so any concurrent manifest update landing mid-rotation fails closed instead of silently
     // clobbering newly added/updated workspace entries.
     verify_blob_version_unchanged_before_rotate(
-        &backend,
+        backend,
         &storage_ws_id,
         &retrieved.current_blob_id,
         &old_manifest_meta.version,
@@ -1693,7 +1691,8 @@ async fn rotate_all_inner(
     let wkek_handle = ctx.registry.register_secret(wkek_key);
     let wkek_buf_handle = ctx.registry.register_secret(wkek_buf);
 
-    let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
     let storage_ws_id = core_ws_id.to_storage_id()?;
     let manifest_blob_id = BlobId::new(&manifest_retrieved.current_blob_id)?;
     let manifest_addr = BlobAddress::new(storage_ws_id.clone(), manifest_blob_id);
@@ -1794,7 +1793,7 @@ async fn rotate_all_inner(
                 &ctx.store,
                 session,
                 ctx.pinned_capability_key_fingerprint.as_deref(),
-                &backend,
+                backend,
                 &doc_registry,
                 core_ws_id,
                 &doc_res_id,
@@ -1896,7 +1895,7 @@ async fn rotate_all_inner(
             // so a concurrent same-DEK edit landing mid-rotation triggers rollback + Conflict
             // instead of silent lost-update clobber.
             verify_blob_version_unchanged_before_rotate(
-                &backend,
+                backend,
                 &storage_ws_id,
                 old_blob_name.as_str(),
                 &old_blob_meta.version,
@@ -1927,7 +1926,7 @@ async fn rotate_all_inner(
             }
 
             let new_rev = update_workspace_manifest_with_retry(
-                &backend,
+                backend,
                 &doc_registry,
                 crypto_ws_id,
                 &mctx,

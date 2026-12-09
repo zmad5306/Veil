@@ -20,6 +20,7 @@ pub mod session;
 pub mod workspace_state;
 
 use core::fmt;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,7 +32,10 @@ use veil_core::ClientEnvironmentConfig;
 use veil_crypto::{
     CipherSuite, ENVELOPE_FORMAT_VERSION, KdfParams, KeyWrapAlgorithm, PurgeRegistry,
 };
-use zeroize::Zeroize as _;
+use veil_storage::{
+    BearerToken, NEXTCLOUD_VEIL_ROOT_DIR, NextcloudWebDavAuth, NextcloudWebDavConfig, SecretString,
+};
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub use crate::capability::{
     CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_PINS_FILENAME, CAPABILITY_PINS_SCHEMA_VERSION,
@@ -71,8 +75,93 @@ pub use crate::workspace_state::{
     LocalWorkspaceState, WORKSPACE_STATE_VERSION, WORKSPACES_SUBDIR, WorkspaceStateStore,
 };
 
+/// CLI selector for the active blind storage backend (`--storage-backend` / `VEIL_STORAGE_BACKEND`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliStorageBackendKind {
+    /// Direct Nextcloud `WebDAV` HTTPS blind storage (`NextcloudWebDavBackend`).
+    #[value(name = "nextcloud")]
+    Nextcloud,
+    /// Legacy local Nextcloud desktop sync folder (`NextcloudSyncBackend`).
+    #[value(name = "nextcloud-local", alias = "nextcloud_local")]
+    NextcloudLocal,
+}
+
+impl CliStorageBackendKind {
+    /// Returns the canonical lowercase backend identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nextcloud => "nextcloud",
+            Self::NextcloudLocal => "nextcloud-local",
+        }
+    }
+}
+
+/// Resolved blind storage configuration for `veil-cli`.
+///
+/// Guarantees zero credential leakage in [`fmt::Debug`] (passwords, bearer tokens,
+/// and any embedded URL credentials are always redacted).
+#[derive(Clone)]
+pub enum CliStorageConfig {
+    /// Direct Nextcloud `WebDAV` HTTPS blind storage (`NextcloudWebDavBackend`).
+    NextcloudWebDav(Box<NextcloudWebDavConfig>),
+    /// Legacy local Nextcloud desktop sync folder (`NextcloudSyncBackend`).
+    NextcloudLocal {
+        /// Local Nextcloud sync root housing `Veil/<opaque-workspace-id>/<opaque-blob-id>`.
+        sync_root: PathBuf,
+    },
+    /// No storage backend configured (non-storage commands still succeed; storage commands fail closed).
+    Unconfigured,
+}
+
+impl CliStorageConfig {
+    /// Returns the canonical backend kind label (`"nextcloud"`, `"nextcloud-local"`, or `"unconfigured"`).
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::NextcloudWebDav(_) => "nextcloud",
+            Self::NextcloudLocal { .. } => "nextcloud-local",
+            Self::Unconfigured => "unconfigured",
+        }
+    }
+
+    /// Resolves and validates the active CLI storage configuration from parsed [`Cli`] flags
+    /// and an injectable environment-variable lookup closure (avoiding `unsafe` env mutation).
+    ///
+    /// When `cli.command` uses blind storage and direct Nextcloud `WebDAV` is selected without
+    /// `VEIL_NEXTCLOUD_APP_PASSWORD` or `VEIL_NEXTCLOUD_BEARER_TOKEN`, reads the app password
+    /// securely via `prompt_secret` (if provided).
+    pub fn from_cli_and_env_os_lookup<'p, 's, 'w, F>(
+        cli: &Cli,
+        env_lookup: F,
+        prompt_secret: Option<(&'p mut (dyn SecretInput + 's), &'p mut (dyn io::Write + 'w))>,
+    ) -> Result<Self, CliError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let env_cfg = ClientEnvironmentConfig::from_lookup(|k| {
+            env_lookup(k).and_then(|v| v.into_string().ok())
+        });
+        let plan = resolve_storage_plan(cli, &env_lookup, &env_cfg, prompt_secret)?;
+        Ok(plan.storage)
+    }
+}
+
+impl fmt::Debug for CliStorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NextcloudWebDav(cfg) => f.debug_tuple("NextcloudWebDav").field(cfg).finish(),
+            Self::NextcloudLocal { sync_root } => f
+                .debug_struct("NextcloudLocal")
+                .field("sync_root", sync_root)
+                .finish(),
+            Self::Unconfigured => f.write_str("Unconfigured"),
+        }
+    }
+}
+
 /// Top-level Veil CLI argument parser.
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "veil",
     version,
@@ -88,7 +177,36 @@ pub struct Cli {
     #[arg(long, env = "VEIL_CONFIG_DIR", global = true)]
     pub config_dir: Option<PathBuf>,
 
-    /// Local Nextcloud sync root housing `/Veil/<opaque-workspace-id>/<opaque-blob-id>`.
+    /// Active blind storage backend (`nextcloud` for direct HTTPS `WebDAV`, `nextcloud-local` for local sync folder).
+    #[arg(long, value_enum, env = "VEIL_STORAGE_BACKEND", global = true)]
+    pub storage_backend: Option<CliStorageBackendKind>,
+
+    /// Base HTTPS URL of the Nextcloud server for direct `WebDAV` blind storage (e.g. `https://cloud.example.com`; also read from `VEIL_NEXTCLOUD_URL` when Nextcloud `WebDAV` is active).
+    #[arg(long, global = true)]
+    pub nextcloud_url: Option<String>,
+
+    /// Nextcloud username for direct `WebDAV` blind storage (`/remote.php/dav/files/<user>/...`).
+    #[arg(long, env = "VEIL_NEXTCLOUD_USER", global = true)]
+    pub nextcloud_user: Option<String>,
+
+    /// Remote root folder path under the user's Nextcloud files root (defaults to `Veil`).
+    #[arg(long, env = "VEIL_NEXTCLOUD_ROOT_PATH", global = true)]
+    pub nextcloud_root: Option<String>,
+
+    /// Allow plaintext `http://` ONLY for loopback Nextcloud `WebDAV` endpoints (`127.0.0.1`, `::1`, `localhost`).
+    #[arg(
+        long,
+        env = "VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP",
+        global = true,
+        default_value_t = false
+    )]
+    pub nextcloud_allow_insecure_http: bool,
+
+    /// Read the Nextcloud app password from stdin instead of a hidden interactive prompt.
+    #[arg(long, global = true, default_value_t = false)]
+    pub nextcloud_password_stdin: bool,
+
+    /// Local Nextcloud sync root housing `/Veil/<opaque-workspace-id>/<opaque-blob-id>` (`nextcloud-local` mode).
     #[arg(long, env = "VEIL_SYNC_ROOT", global = true)]
     pub sync_root: Option<PathBuf>,
 
@@ -103,6 +221,33 @@ pub struct Cli {
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Commands,
+}
+
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sanitized_server_url = self.server_url.as_deref().map(sanitize_url_for_display);
+        let sanitized_nextcloud_url = self.nextcloud_url.as_deref().map(sanitize_url_for_display);
+        f.debug_struct("Cli")
+            .field("server_url", &sanitized_server_url)
+            .field("config_dir", &self.config_dir)
+            .field("storage_backend", &self.storage_backend)
+            .field("nextcloud_url", &sanitized_nextcloud_url)
+            .field("nextcloud_user", &self.nextcloud_user)
+            .field("nextcloud_root", &self.nextcloud_root)
+            .field(
+                "nextcloud_allow_insecure_http",
+                &self.nextcloud_allow_insecure_http,
+            )
+            .field("nextcloud_password_stdin", &self.nextcloud_password_stdin)
+            .field("sync_root", &self.sync_root)
+            .field(
+                "server_capability_key_fingerprint",
+                &self.server_capability_key_fingerprint,
+            )
+            .field("json", &self.json)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 /// Supported Veil CLI subcommands.
@@ -329,7 +474,7 @@ pub enum WorkspaceCommand {
     /// Create a new opaque workspace, wrap WKEK, initialize encrypted manifest, and mount locally.
     Create(WorkspaceCreateArgs),
 
-    /// Mount an existing authorized opaque workspace folder in `NextcloudSyncBackend`.
+    /// Mount an existing authorized opaque workspace in the configured storage backend.
     Mount(WorkspaceMountArgs),
 
     /// Onboard a teammate to a workspace with O(1) WKEK wrapping (one wrap per active device).
@@ -720,17 +865,545 @@ struct StatusJsonOutput {
     cipher_suites: [&'static str; 2],
     key_wrap_algorithms: [&'static str; 4],
     server_url: String,
+    storage_backend: String,
     nextcloud_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nextcloud_root: Option<String>,
     nextcloud_sync_dir: Option<String>,
+}
+
+/// Sanitizes an endpoint URL for display/logging by validating an `http`/`https`
+/// hierarchical URL with a host and stripping any embedded userinfo, query parameters,
+/// and fragments so secrets can never leak into stdout or diagnostics.
+#[must_use]
+pub(crate) fn sanitize_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return "<invalid URL>".to_owned();
+    }
+    let Ok(mut url) = reqwest::Url::parse(trimmed) else {
+        return "<invalid URL>".to_owned();
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || url.cannot_be_a_base()
+        || url.host().is_none()
+        || url.set_username("").is_err()
+        || url.set_password(None).is_err()
+    {
+        return "<invalid URL>".to_owned();
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    if url.path().contains('@') {
+        return "<invalid URL>".to_owned();
+    }
+    let rendered = url.to_string();
+    if url.path() == "/" && !trimmed.ends_with('/') {
+        rendered.trim_end_matches('/').to_owned()
+    } else {
+        rendered
+    }
+}
+
+fn validate_no_control_chars(label: &str, value: &str) -> Result<(), CliError> {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(CliError::Config(format!(
+            "{label} contains forbidden control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_os_path_no_control_bytes(label: &str, raw_os: &OsStr) -> Result<(), CliError> {
+    if raw_os.as_encoded_bytes().iter().any(u8::is_ascii_control) {
+        return Err(CliError::Config(format!(
+            "{label} contains forbidden control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn optional_env_no_control<F>(env_lookup: &F, key: &str) -> Result<Option<String>, CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(raw_os) = env_lookup(key) else {
+        return Ok(None);
+    };
+    let raw = raw_os
+        .into_string()
+        .map_err(|_| CliError::Config(format!("{key} must be valid UTF-8")))?;
+    validate_no_control_chars(key, &raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn optional_path_env<F>(env_lookup: &F, key: &str) -> Result<Option<PathBuf>, CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(raw_os) = env_lookup(key) else {
+        return Ok(None);
+    };
+    if raw_os.is_empty() {
+        return Ok(None);
+    }
+    validate_os_path_no_control_bytes(key, &raw_os)?;
+    if let Some(s) = raw_os.to_str()
+        && s.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(PathBuf::from(raw_os)))
+}
+
+fn optional_env_bool<F>(env_lookup: &F, key: &str) -> Result<Option<bool>, CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(raw) = optional_env_no_control(env_lookup, key)? else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(Some(true)),
+        "false" | "0" | "no" | "off" => Ok(Some(false)),
+        _ => Err(CliError::Config(format!(
+            "{key} must be a boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`)"
+        ))),
+    }
+}
+
+fn optional_secret_app_password_env<F>(
+    env_lookup: &F,
+    key: &str,
+) -> Result<Option<SecretString>, CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(raw_os) = env_lookup(key) else {
+        return Ok(None);
+    };
+    let raw = Zeroizing::new(
+        raw_os
+            .into_string()
+            .map_err(|_| CliError::Config(format!("{key} must be valid UTF-8")))?,
+    );
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(CliError::Config(format!(
+            "{key} must be non-empty and must not contain control characters"
+        )));
+    }
+    Ok(Some(SecretString::new(raw.as_str().to_owned())))
+}
+
+fn optional_bearer_token_env<F>(env_lookup: &F, key: &str) -> Result<Option<BearerToken>, CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(raw_os) = env_lookup(key) else {
+        return Ok(None);
+    };
+    let raw = Zeroizing::new(
+        raw_os
+            .into_string()
+            .map_err(|_| CliError::Config(format!("{key} must be valid UTF-8")))?,
+    );
+    let token = BearerToken::new(raw.as_str().to_owned()).map_err(|_| {
+        CliError::Config(format!(
+            "{key} must be a non-empty printable ASCII token without control or whitespace characters"
+        ))
+    })?;
+    Ok(Some(token))
+}
+
+fn parse_storage_backend_kind(raw: &str) -> Result<CliStorageBackendKind, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "nextcloud" => Ok(CliStorageBackendKind::Nextcloud),
+        "nextcloud-local" | "nextcloud_local" => Ok(CliStorageBackendKind::NextcloudLocal),
+        _ => Err(CliError::Config(
+            "unsupported VEIL_STORAGE_BACKEND; supported values: nextcloud, nextcloud-local"
+                .to_owned(),
+        )),
+    }
+}
+
+fn command_uses_storage(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Workspace(WorkspaceArgs {
+            command: WorkspaceCommand::Create(_)
+                | WorkspaceCommand::Mount(_)
+                | WorkspaceCommand::RotateWkek(_)
+                | WorkspaceCommand::RotateAll(_),
+        }) | Commands::Encrypt(_)
+            | Commands::List(_)
+            | Commands::Open(_)
+            | Commands::Update(_)
+            | Commands::Share(_)
+    )
+}
+
+struct ResolvedStoragePlan {
+    storage: CliStorageConfig,
+    status_backend: &'static str,
+    status_nextcloud_url: String,
+    status_nextcloud_root: Option<String>,
+    status_sync_root: Option<PathBuf>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_storage_plan<'p, 's, 'w, F>(
+    cli: &Cli,
+    env_lookup: &F,
+    env_cfg: &ClientEnvironmentConfig,
+    prompt_secret: Option<(&'p mut (dyn SecretInput + 's), &'p mut (dyn io::Write + 'w))>,
+) -> Result<ResolvedStoragePlan, CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let explicit_backend = match cli.storage_backend {
+        Some(kind) => Some(kind),
+        None => optional_env_no_control(env_lookup, "VEIL_STORAGE_BACKEND")?
+            .as_deref()
+            .map(parse_storage_backend_kind)
+            .transpose()?,
+    };
+
+    let nextcloud_url = match cli.nextcloud_url.as_deref() {
+        Some(raw) => {
+            validate_no_control_chars("--nextcloud-url", raw)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Config(
+                    "--nextcloud-url must not be empty".to_owned(),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => optional_env_no_control(env_lookup, "VEIL_NEXTCLOUD_URL")?,
+    };
+
+    let nextcloud_user = match cli.nextcloud_user.as_deref() {
+        Some(raw) => {
+            validate_no_control_chars("--nextcloud-user", raw)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Config(
+                    "--nextcloud-user must not be empty".to_owned(),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => optional_env_no_control(env_lookup, "VEIL_NEXTCLOUD_USER")?,
+    };
+
+    let nextcloud_root = match cli.nextcloud_root.as_deref() {
+        Some(raw) => {
+            validate_no_control_chars("--nextcloud-root", raw)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Config(
+                    "--nextcloud-root must not be empty".to_owned(),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => optional_env_no_control(env_lookup, "VEIL_NEXTCLOUD_ROOT_PATH")?,
+    };
+
+    let env_allow_insecure = optional_env_bool(env_lookup, "VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP")?;
+    let allow_insecure_http =
+        cli.nextcloud_allow_insecure_http || env_allow_insecure.unwrap_or(false);
+    let has_allow_insecure_setting =
+        cli.nextcloud_allow_insecure_http || env_allow_insecure.is_some();
+
+    let app_password = optional_secret_app_password_env(env_lookup, "VEIL_NEXTCLOUD_APP_PASSWORD")?;
+    let bearer_token = optional_bearer_token_env(env_lookup, "VEIL_NEXTCLOUD_BEARER_TOKEN")?;
+
+    let sync_root = match &cli.sync_root {
+        Some(path) => {
+            validate_os_path_no_control_bytes("--sync-root", path.as_os_str())?;
+            Some(path.clone())
+        }
+        None => match optional_path_env(env_lookup, "VEIL_SYNC_ROOT")? {
+            Some(path) => Some(path),
+            None => optional_path_env(env_lookup, "VEIL_NEXTCLOUD_SYNC_DIR")?,
+        },
+    };
+
+    if app_password.is_some() && bearer_token.is_some() {
+        return Err(CliError::Config(
+            "VEIL_NEXTCLOUD_APP_PASSWORD and VEIL_NEXTCLOUD_BEARER_TOKEN are mutually exclusive; configure only one"
+                .to_owned(),
+        ));
+    }
+    if cli.nextcloud_password_stdin && bearer_token.is_some() {
+        return Err(CliError::Config(
+            "--nextcloud-password-stdin cannot be combined with VEIL_NEXTCLOUD_BEARER_TOKEN"
+                .to_owned(),
+        ));
+    }
+    if cli.nextcloud_password_stdin && app_password.is_some() {
+        return Err(CliError::Config(
+            "--nextcloud-password-stdin cannot be combined with VEIL_NEXTCLOUD_APP_PASSWORD"
+                .to_owned(),
+        ));
+    }
+
+    // Explicit CLI WebDAV flags or WebDAV-specific env vars opt into direct WebDAV;
+    // ambient `VEIL_NEXTCLOUD_URL` alone (e.g. from `.env.dev.example`) does not
+    // conflict with `--sync-root`, `VEIL_SYNC_ROOT`, `VEIL_NEXTCLOUD_SYNC_DIR`, or
+    // `--storage-backend nextcloud-local`.
+    let has_webdav_settings = cli.nextcloud_url.is_some()
+        || cli.nextcloud_user.is_some()
+        || cli.nextcloud_root.is_some()
+        || cli.nextcloud_password_stdin
+        || cli.nextcloud_allow_insecure_http
+        || nextcloud_user.is_some()
+        || nextcloud_root.is_some()
+        || app_password.is_some()
+        || bearer_token.is_some()
+        || has_allow_insecure_setting;
+
+    let require_storage = command_uses_storage(&cli.command);
+    let default_status_url = sanitize_url_for_display(&env_cfg.nextcloud_url);
+
+    match explicit_backend {
+        Some(CliStorageBackendKind::NextcloudLocal) => {
+            if has_webdav_settings {
+                return Err(CliError::Config(
+                    "cannot combine --storage-backend nextcloud-local with direct Nextcloud WebDAV options (--nextcloud-url, --nextcloud-user, --nextcloud-root, --nextcloud-allow-insecure-http, --nextcloud-password-stdin, or VEIL_NEXTCLOUD_* credentials)"
+                        .to_owned(),
+                ));
+            }
+            match sync_root {
+                Some(path) => Ok(ResolvedStoragePlan {
+                    storage: CliStorageConfig::NextcloudLocal {
+                        sync_root: path.clone(),
+                    },
+                    status_backend: "nextcloud-local",
+                    status_nextcloud_url: default_status_url,
+                    status_nextcloud_root: None,
+                    status_sync_root: Some(path),
+                }),
+                None if require_storage => Err(CliError::Config(
+                    "storage backend `nextcloud-local` requires --sync-root <PATH> or VEIL_SYNC_ROOT / VEIL_NEXTCLOUD_SYNC_DIR"
+                        .to_owned(),
+                )),
+                None => Ok(ResolvedStoragePlan {
+                    storage: CliStorageConfig::Unconfigured,
+                    status_backend: "nextcloud-local",
+                    status_nextcloud_url: default_status_url,
+                    status_nextcloud_root: None,
+                    status_sync_root: None,
+                }),
+            }
+        }
+        Some(CliStorageBackendKind::Nextcloud) => {
+            if sync_root.is_some() {
+                return Err(CliError::Config(
+                    "cannot combine --storage-backend nextcloud with --sync-root / VEIL_SYNC_ROOT; pass --storage-backend nextcloud-local for local folder sync or omit --sync-root for direct Nextcloud WebDAV"
+                        .to_owned(),
+                ));
+            }
+            resolve_direct_webdav_plan(
+                cli,
+                nextcloud_url,
+                nextcloud_user,
+                nextcloud_root,
+                allow_insecure_http,
+                app_password,
+                bearer_token,
+                require_storage,
+                default_status_url,
+                prompt_secret,
+            )
+        }
+        None if has_webdav_settings => {
+            if sync_root.is_some() {
+                return Err(CliError::Config(
+                    "cannot combine direct Nextcloud WebDAV options with --sync-root / VEIL_SYNC_ROOT; pass --storage-backend nextcloud-local for local folder sync or omit --sync-root for direct Nextcloud WebDAV"
+                        .to_owned(),
+                ));
+            }
+            resolve_direct_webdav_plan(
+                cli,
+                nextcloud_url,
+                nextcloud_user,
+                nextcloud_root,
+                allow_insecure_http,
+                app_password,
+                bearer_token,
+                require_storage,
+                default_status_url,
+                prompt_secret,
+            )
+        }
+        None => match sync_root {
+            Some(path) => Ok(ResolvedStoragePlan {
+                storage: CliStorageConfig::NextcloudLocal {
+                    sync_root: path.clone(),
+                },
+                status_backend: "nextcloud-local",
+                status_nextcloud_url: default_status_url,
+                status_nextcloud_root: None,
+                status_sync_root: Some(path),
+            }),
+            None => Ok(ResolvedStoragePlan {
+                storage: CliStorageConfig::Unconfigured,
+                status_backend: "unconfigured",
+                status_nextcloud_url: default_status_url,
+                status_nextcloud_root: None,
+                status_sync_root: None,
+            }),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_direct_webdav_plan<'p, 's, 'w>(
+    cli: &Cli,
+    nextcloud_url: Option<String>,
+    nextcloud_user: Option<String>,
+    nextcloud_root: Option<String>,
+    allow_insecure_http: bool,
+    app_password: Option<SecretString>,
+    bearer_token: Option<BearerToken>,
+    require_storage: bool,
+    default_status_url: String,
+    prompt_secret: Option<(&'p mut (dyn SecretInput + 's), &'p mut (dyn io::Write + 'w))>,
+) -> Result<ResolvedStoragePlan, CliError> {
+    let effective_root = nextcloud_root.unwrap_or_else(|| NEXTCLOUD_VEIL_ROOT_DIR.to_owned());
+
+    if !require_storage {
+        let sanitized_url = nextcloud_url
+            .as_deref()
+            .map_or(default_status_url, sanitize_url_for_display);
+        if let (Some(url), Some(user)) = (nextcloud_url, nextcloud_user) {
+            let maybe_auth = match (app_password, bearer_token) {
+                (Some(pw), None) => Some(NextcloudWebDavAuth::app_password(pw)),
+                (None, Some(tok)) => Some(NextcloudWebDavAuth::bearer_token(tok)),
+                _ => None,
+            };
+            if let Some(auth) = maybe_auth {
+                let cfg = NextcloudWebDavConfig::new(url, user, auth)
+                    .with_root_path(effective_root.clone())
+                    .with_allow_insecure_http(allow_insecure_http);
+                cfg.validate()?;
+                return Ok(ResolvedStoragePlan {
+                    status_nextcloud_url: sanitize_url_for_display(&cfg.base_url),
+                    status_nextcloud_root: Some(cfg.root_path.clone()),
+                    storage: CliStorageConfig::NextcloudWebDav(Box::new(cfg)),
+                    status_backend: "nextcloud",
+                    status_sync_root: None,
+                });
+            }
+        }
+        return Ok(ResolvedStoragePlan {
+            storage: CliStorageConfig::Unconfigured,
+            status_backend: "nextcloud",
+            status_nextcloud_url: sanitized_url,
+            status_nextcloud_root: Some(effective_root),
+            status_sync_root: None,
+        });
+    }
+
+    let url = nextcloud_url.ok_or_else(|| {
+        CliError::Config(
+            "direct Nextcloud WebDAV requires --nextcloud-url <URL> or VEIL_NEXTCLOUD_URL"
+                .to_owned(),
+        )
+    })?;
+    let user = nextcloud_user.ok_or_else(|| {
+        CliError::Config(
+            "direct Nextcloud WebDAV requires --nextcloud-user <USER> or VEIL_NEXTCLOUD_USER"
+                .to_owned(),
+        )
+    })?;
+
+    // Validate URL transport policy (HTTPS-only / loopback-only HTTP), username, and root path
+    // BEFORE prompting for credentials so insecure endpoints fail closed without reading stdin.
+    NextcloudWebDavConfig::with_app_password(&url, &user, "validation-placeholder")
+        .with_root_path(&effective_root)
+        .with_allow_insecure_http(allow_insecure_http)
+        .validate()?;
+
+    let auth = match (app_password, bearer_token) {
+        (Some(pw), None) => NextcloudWebDavAuth::app_password(pw),
+        (None, Some(tok)) => NextcloudWebDavAuth::bearer_token(tok),
+        (None, None) => {
+            if let Some((input, stderr)) = prompt_secret {
+                let mut secret = input.read_secret(
+                    "Nextcloud app password: ",
+                    cli.nextcloud_password_stdin,
+                    stderr,
+                )?;
+                let raw = secret.expose_secret();
+                if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
+                    secret.purge();
+                    return Err(CliError::Config(
+                        "Nextcloud app password must be non-empty and must not contain control characters"
+                            .to_owned(),
+                    ));
+                }
+                let app_pw = SecretString::new(raw.to_owned());
+                secret.purge();
+                NextcloudWebDavAuth::app_password(app_pw)
+            } else {
+                return Err(CliError::Config(
+                    "direct Nextcloud WebDAV requires VEIL_NEXTCLOUD_APP_PASSWORD, VEIL_NEXTCLOUD_BEARER_TOKEN, or --nextcloud-password-stdin"
+                        .to_owned(),
+                ));
+            }
+        }
+        (Some(_), Some(_)) => {
+            return Err(CliError::Config(
+                "VEIL_NEXTCLOUD_APP_PASSWORD and VEIL_NEXTCLOUD_BEARER_TOKEN are mutually exclusive; configure only one"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    let cfg = NextcloudWebDavConfig::new(url, user, auth)
+        .with_root_path(effective_root)
+        .with_allow_insecure_http(allow_insecure_http);
+    cfg.validate()?;
+
+    Ok(ResolvedStoragePlan {
+        status_nextcloud_url: sanitize_url_for_display(&cfg.base_url),
+        status_nextcloud_root: Some(cfg.root_path.clone()),
+        storage: CliStorageConfig::NextcloudWebDav(Box::new(cfg)),
+        status_backend: "nextcloud",
+        status_sync_root: None,
+    })
 }
 
 /// Renders a human-readable status report for the current environment.
 #[must_use]
 pub fn render_status(config: &ClientEnvironmentConfig) -> String {
+    let storage_backend = if config.nextcloud_sync_dir.is_some() {
+        "nextcloud-local"
+    } else {
+        "unconfigured"
+    };
+    render_status_with_storage(config, storage_backend, None)
+}
+
+fn render_status_with_storage(
+    config: &ClientEnvironmentConfig,
+    storage_backend: &str,
+    nextcloud_root: Option<&str>,
+) -> String {
     let sync_dir = config.nextcloud_sync_dir.as_ref().map_or_else(
         || "<not configured>".to_owned(),
         |p| p.display().to_string(),
     );
+    let root_display = nextcloud_root.unwrap_or("<not configured>");
+    let sanitized_server_url = sanitize_url_for_display(&config.server_url);
+    let sanitized_nc_url = sanitize_url_for_display(&config.nextcloud_url);
 
     format!(
         "veil-cli v{}\n\
@@ -739,7 +1412,9 @@ pub fn render_status(config: &ClientEnvironmentConfig) -> String {
          cipher suites: {}, {}\n\
          key wrap algorithms: {}, {}, {}, {}\n\
          orchestration server: {}\n\
+         storage backend: {}\n\
          nextcloud endpoint: {}\n\
+         nextcloud root: {}\n\
          nextcloud sync dir: {}",
         env!("CARGO_PKG_VERSION"),
         veil_core::core_version(),
@@ -750,8 +1425,10 @@ pub fn render_status(config: &ClientEnvironmentConfig) -> String {
         KeyWrapAlgorithm::X25519MlKem768HkdfSha256ChaCha20Poly1305,
         KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
         KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305,
-        config.server_url,
-        config.nextcloud_url,
+        sanitized_server_url,
+        storage_backend,
+        sanitized_nc_url,
+        root_display,
         sync_dir,
     )
 }
@@ -786,13 +1463,18 @@ pub async fn run_cli_with_io(
 
 fn render_status_output(
     mut effective_cfg: ClientEnvironmentConfig,
-    server_url: String,
-    sync_root: Option<PathBuf>,
+    server_url: &str,
+    plan: &ResolvedStoragePlan,
     json: bool,
     stdout: &mut dyn io::Write,
 ) -> Result<(), CliError> {
-    effective_cfg.server_url = server_url;
-    effective_cfg.nextcloud_sync_dir = sync_root;
+    effective_cfg.server_url = sanitize_url_for_display(server_url);
+    effective_cfg
+        .nextcloud_url
+        .clone_from(&plan.status_nextcloud_url);
+    effective_cfg
+        .nextcloud_sync_dir
+        .clone_from(&plan.status_sync_root);
     if json {
         let status_json = StatusJsonOutput {
             cli_version: env!("CARGO_PKG_VERSION"),
@@ -809,7 +1491,9 @@ fn render_status_output(
                 KeyWrapAlgorithm::X25519HkdfSha256ChaCha20Poly1305.as_str(),
             ],
             server_url: effective_cfg.server_url,
+            storage_backend: plan.status_backend.to_owned(),
             nextcloud_url: effective_cfg.nextcloud_url,
+            nextcloud_root: plan.status_nextcloud_root.clone(),
             nextcloud_sync_dir: effective_cfg
                 .nextcloud_sync_dir
                 .map(|p| p.display().to_string()),
@@ -820,7 +1504,15 @@ fn render_status_output(
         writeln!(stdout, "{encoded}")?;
         stdout.flush()?;
     } else {
-        writeln!(stdout, "{}", render_status(&effective_cfg))?;
+        writeln!(
+            stdout,
+            "{}",
+            render_status_with_storage(
+                &effective_cfg,
+                plan.status_backend,
+                plan.status_nextcloud_root.as_deref(),
+            )
+        )?;
         stdout.flush()?;
     }
     Ok(())
@@ -828,7 +1520,6 @@ fn render_status_output(
 
 /// Executes a parsed [`Cli`] command with injectable KDF parameters, clock, secret input,
 /// stdout, and stderr for deterministic time-sensitive integration testing.
-#[allow(clippy::too_many_lines)]
 pub async fn run_cli_with_io_and_clock(
     cli: Cli,
     kdf_params: KdfParams,
@@ -837,12 +1528,44 @@ pub async fn run_cli_with_io_and_clock(
     stdout: &mut dyn io::Write,
     stderr: &mut dyn io::Write,
 ) -> Result<(), CliError> {
-    let env_cfg = ClientEnvironmentConfig::from_env();
-    let server_url = cli.server_url.unwrap_or_else(|| env_cfg.server_url.clone());
-    let sync_root = cli.sync_root.or_else(|| env_cfg.nextcloud_sync_dir.clone());
+    run_cli_with_io_clock_and_env(cli, kdf_params, clock, input, stdout, stderr, |k| {
+        std::env::var_os(k)
+    })
+    .await
+}
+
+/// Executes a parsed [`Cli`] command with injectable KDF parameters, clock, secret input,
+/// stdio writers, and an environment-variable lookup closure (enabling zero-`unsafe`
+/// secret-env injection in integration tests under Rust 2024 `#![forbid(unsafe_code)]`).
+#[allow(clippy::too_many_lines)]
+pub async fn run_cli_with_io_clock_and_env<F>(
+    cli: Cli,
+    kdf_params: KdfParams,
+    clock: CliClock,
+    input: &mut dyn SecretInput,
+    stdout: &mut dyn io::Write,
+    stderr: &mut dyn io::Write,
+    env_lookup: F,
+) -> Result<(), CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let env_cfg =
+        ClientEnvironmentConfig::from_lookup(|k| env_lookup(k).and_then(|v| v.into_string().ok()));
+    let server_url = cli
+        .server_url
+        .clone()
+        .unwrap_or_else(|| env_cfg.server_url.clone());
+
+    let prompt_for_storage = if command_uses_storage(&cli.command) {
+        Some((&mut *input, &mut *stderr))
+    } else {
+        None
+    };
+    let plan = resolve_storage_plan(&cli, &env_lookup, &env_cfg, prompt_for_storage)?;
 
     if matches!(cli.command, Commands::Status) {
-        return render_status_output(env_cfg, server_url, sync_root, cli.json, stdout);
+        return render_status_output(env_cfg, &server_url, &plan, cli.json, stdout);
     }
 
     let config_dir = match cli.config_dir {
@@ -857,7 +1580,8 @@ pub async fn run_cli_with_io_and_clock(
     let mut ctx = CommandContext {
         api,
         store,
-        sync_root,
+        sync_root: plan.status_sync_root,
+        storage: plan.storage,
         pinned_capability_key_fingerprint: cli.server_capability_key_fingerprint,
         json: cli.json,
         kdf_params,
@@ -1006,6 +1730,46 @@ mod tests {
                 "--inspect-only",
                 "--output",
                 "/tmp/out.bin"
+            ])
+            .is_err()
+        );
+        // Direct Nextcloud WebDAV secrets must NEVER be accepted as raw argv flags.
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "--nextcloud-url",
+                "https://cloud.example.com",
+                "--nextcloud-user",
+                "alice",
+                "--nextcloud-password",
+                "leak",
+                "status",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "--nextcloud-url",
+                "https://cloud.example.com",
+                "--nextcloud-user",
+                "alice",
+                "--nextcloud-app-password",
+                "leak",
+                "status",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "veil",
+                "--nextcloud-url",
+                "https://cloud.example.com",
+                "--nextcloud-user",
+                "alice",
+                "--nextcloud-bearer-token",
+                "leak",
+                "status",
             ])
             .is_err()
         );
@@ -1484,5 +2248,630 @@ mod tests {
         assert!(report.contains("x25519-hkdf-sha256-chacha20-poly1305"));
         assert!(report.contains(&cfg.server_url));
         assert!(report.contains(&cfg.nextcloud_url));
+        assert!(report.contains("storage backend:"));
+    }
+
+    #[test]
+    fn clap_parses_nextcloud_webdav_and_storage_backend_flags() {
+        let nc = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud",
+            "--nextcloud-url",
+            "https://cloud.example.com/nextcloud",
+            "--nextcloud-user",
+            "alice",
+            "--nextcloud-root",
+            "TeamVault",
+            "--nextcloud-allow-insecure-http",
+            "--nextcloud-password-stdin",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert_eq!(nc.storage_backend, Some(CliStorageBackendKind::Nextcloud));
+        assert_eq!(
+            nc.nextcloud_url.as_deref(),
+            Some("https://cloud.example.com/nextcloud")
+        );
+        assert_eq!(nc.nextcloud_user.as_deref(), Some("alice"));
+        assert_eq!(nc.nextcloud_root.as_deref(), Some("TeamVault"));
+        assert!(nc.nextcloud_allow_insecure_http);
+        assert!(nc.nextcloud_password_stdin);
+
+        let local_dash = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud-local",
+            "--sync-root",
+            "/tmp/sync",
+            "status",
+        ])
+        .unwrap();
+        assert_eq!(
+            local_dash.storage_backend,
+            Some(CliStorageBackendKind::NextcloudLocal)
+        );
+
+        let local_underscore = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud_local",
+            "--sync-root",
+            "/tmp/sync",
+            "status",
+        ])
+        .unwrap();
+        assert_eq!(
+            local_underscore.storage_backend,
+            Some(CliStorageBackendKind::NextcloudLocal)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn storage_config_resolution_precedence_conflicts_and_https_security() {
+        let no_env = |_: &str| -> Option<OsString> { None };
+
+        // 1. Legacy `--sync-root` alone resolves to `NextcloudLocal`.
+        let legacy_cli = Cli::try_parse_from([
+            "veil",
+            "--sync-root",
+            "/tmp/nc-sync",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        let resolved =
+            CliStorageConfig::from_cli_and_env_os_lookup(&legacy_cli, no_env, None).unwrap();
+        assert_eq!(resolved.kind(), "nextcloud-local");
+        assert!(matches!(
+            resolved,
+            CliStorageConfig::NextcloudLocal { ref sync_root } if sync_root == &PathBuf::from("/tmp/nc-sync")
+        ));
+
+        // 2. Unconfigured resolves to `Unconfigured` (non-storage commands succeed).
+        let uncfg_cli = Cli::try_parse_from(["veil", "status"]).unwrap();
+        let uncfg = CliStorageConfig::from_cli_and_env_os_lookup(&uncfg_cli, no_env, None).unwrap();
+        assert_eq!(uncfg.kind(), "unconfigured");
+
+        // 3. Explicit `--storage-backend nextcloud` + `--sync-root` fails closed.
+        let conflict_nc = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud",
+            "--sync-root",
+            "/tmp/nc-sync",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(matches!(
+            CliStorageConfig::from_cli_and_env_os_lookup(&conflict_nc, no_env, None),
+            Err(CliError::Config(_))
+        ));
+
+        // 4. WebDAV flag + `--sync-root` fails closed.
+        let conflict_implicit = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "https://cloud.example.com",
+            "--sync-root",
+            "/tmp/nc-sync",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(matches!(
+            CliStorageConfig::from_cli_and_env_os_lookup(&conflict_implicit, no_env, None),
+            Err(CliError::Config(_))
+        ));
+
+        // 5. Explicit `--storage-backend nextcloud-local` + `--nextcloud-url` fails closed.
+        let conflict_local = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud-local",
+            "--sync-root",
+            "/tmp/nc-sync",
+            "--nextcloud-url",
+            "https://cloud.example.com",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(matches!(
+            CliStorageConfig::from_cli_and_env_os_lookup(&conflict_local, no_env, None),
+            Err(CliError::Config(_))
+        ));
+
+        // 6. Both VEIL_NEXTCLOUD_APP_PASSWORD and VEIL_NEXTCLOUD_BEARER_TOKEN fail closed.
+        let both_creds_cli = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "https://cloud.example.com",
+            "--nextcloud-user",
+            "alice",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        let both_env = |k: &str| match k {
+            "VEIL_NEXTCLOUD_APP_PASSWORD" => Some(OsString::from("app-pw-secret-111")),
+            "VEIL_NEXTCLOUD_BEARER_TOKEN" => Some(OsString::from("bearer-tok-secret-222")),
+            _ => None,
+        };
+        let both_err =
+            CliStorageConfig::from_cli_and_env_os_lookup(&both_creds_cli, both_env, None)
+                .unwrap_err();
+        let both_msg = format!("{both_err}");
+        assert!(!both_msg.contains("app-pw-secret-111"));
+        assert!(!both_msg.contains("bearer-tok-secret-222"));
+
+        // 7. Control chars in secret env var fail closed without echoing secret.
+        let bad_pw_env = |k: &str| match k {
+            "VEIL_NEXTCLOUD_APP_PASSWORD" => Some(OsString::from("bad-secret\r\nInjected: 1")),
+            _ => None,
+        };
+        let ctrl_err =
+            CliStorageConfig::from_cli_and_env_os_lookup(&both_creds_cli, bad_pw_env, None)
+                .unwrap_err();
+        let ctrl_msg = format!("{ctrl_err}");
+        assert!(!ctrl_msg.contains("bad-secret"));
+        assert!(!ctrl_msg.contains("Injected"));
+
+        // 8. HTTPS-only enforced by default; loopback HTTP requires `--nextcloud-allow-insecure-http`;
+        //    non-loopback HTTP is rejected even when `--nextcloud-allow-insecure-http` is set.
+        let pw_env = |k: &str| match k {
+            "VEIL_NEXTCLOUD_APP_PASSWORD" => Some(OsString::from("valid-app-pass-999")),
+            _ => None,
+        };
+        let loopback_http_denied = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "http://127.0.0.1:8088",
+            "--nextcloud-user",
+            "alice",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(
+            CliStorageConfig::from_cli_and_env_os_lookup(&loopback_http_denied, pw_env, None)
+                .is_err()
+        );
+
+        let loopback_http_allowed = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "http://127.0.0.1:8088",
+            "--nextcloud-user",
+            "alice",
+            "--nextcloud-allow-insecure-http",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        let allowed_cfg =
+            CliStorageConfig::from_cli_and_env_os_lookup(&loopback_http_allowed, pw_env, None)
+                .unwrap();
+        assert_eq!(allowed_cfg.kind(), "nextcloud");
+
+        let remote_http_denied = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "http://cloud.example.com",
+            "--nextcloud-user",
+            "alice",
+            "--nextcloud-allow-insecure-http",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(
+            CliStorageConfig::from_cli_and_env_os_lookup(&remote_http_denied, pw_env, None)
+                .is_err()
+        );
+
+        // 9. Stdin password prompt works when `--nextcloud-password-stdin` is set and no env secret is present.
+        let stdin_cli = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "https://cloud.example.com",
+            "--nextcloud-user",
+            "alice",
+            "--nextcloud-password-stdin",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        let mut scripted = ScriptedSecretInput::from_stdin_lines(["stdin-app-pw-secret-777"]);
+        let mut stderr = Vec::new();
+        let stdin_cfg = CliStorageConfig::from_cli_and_env_os_lookup(
+            &stdin_cli,
+            no_env,
+            Some((&mut scripted, &mut stderr)),
+        )
+        .unwrap();
+        let dbg = format!("{stdin_cfg:?}");
+        assert!(!dbg.contains("stdin-app-pw-secret-777"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn storage_config_debug_and_url_sanitizer_redact_all_secrets() {
+        let pw_cfg =
+            CliStorageConfig::NextcloudWebDav(Box::new(NextcloudWebDavConfig::with_app_password(
+                "https://alice:url-secret-pw@cloud.example.com/dav?token=qsecret#fsecret",
+                "alice",
+                "app-password-secret-xyz",
+            )));
+        let pw_dbg = format!("{pw_cfg:?}");
+        assert!(!pw_dbg.contains("app-password-secret-xyz"));
+        assert!(!pw_dbg.contains("url-secret-pw"));
+        assert!(!pw_dbg.contains("qsecret"));
+        assert!(!pw_dbg.contains("fsecret"));
+        assert!(pw_dbg.contains("[REDACTED]"));
+
+        let tok = BearerToken::new("bearer-secret-token-abc").unwrap();
+        let bearer_cfg = CliStorageConfig::NextcloudWebDav(Box::new(NextcloudWebDavConfig::new(
+            "https://cloud.example.com",
+            "alice",
+            NextcloudWebDavAuth::bearer_token(tok),
+        )));
+        let bearer_dbg = format!("{bearer_cfg:?}");
+        assert!(!bearer_dbg.contains("bearer-secret-token-abc"));
+        assert!(bearer_dbg.contains("[REDACTED]"));
+
+        let sanitized = sanitize_url_for_display(
+            "https://alice:embedded-pw@cloud.example.com/nextcloud?auth=leak#frag",
+        );
+        assert_eq!(sanitized, "https://cloud.example.com/nextcloud");
+        assert!(!sanitized.contains("embedded-pw"));
+        assert!(!sanitized.contains("leak"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dev_env_example_nextcloud_url_and_sync_dir_resolve_to_nextcloud_local() {
+        let dev_env = |k: &str| match k {
+            "VEIL_NEXTCLOUD_URL" => Some(OsString::from("http://127.0.0.1:8088")),
+            "VEIL_NEXTCLOUD_SYNC_DIR" => Some(OsString::from("/tmp/sync")),
+            _ => None,
+        };
+
+        // 1. Unset storage backend + `.env.dev.example`-style env resolves to `NextcloudLocal`.
+        let implicit_local_cli = Cli::try_parse_from([
+            "veil",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        let implicit_cfg =
+            CliStorageConfig::from_cli_and_env_os_lookup(&implicit_local_cli, dev_env, None)
+                .unwrap();
+        assert!(matches!(
+            implicit_cfg,
+            CliStorageConfig::NextcloudLocal { ref sync_root } if sync_root == &PathBuf::from("/tmp/sync")
+        ));
+
+        // 2. Explicit `--storage-backend nextcloud-local` + `.env.dev.example`-style env resolves cleanly.
+        let explicit_local_cli = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud-local",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        let explicit_cfg =
+            CliStorageConfig::from_cli_and_env_os_lookup(&explicit_local_cli, dev_env, None)
+                .unwrap();
+        assert!(matches!(
+            explicit_cfg,
+            CliStorageConfig::NextcloudLocal { ref sync_root } if sync_root == &PathBuf::from("/tmp/sync")
+        ));
+
+        // 3. `veil status` succeeds cleanly under `.env.dev.example`-style env.
+        let status_cli = Cli::try_parse_from(["veil", "status"]).unwrap();
+        let mut input = ScriptedSecretInput::from_stdin_lines(std::iter::empty::<&str>());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        run_cli_with_io_clock_and_env(
+            status_cli,
+            KdfParams::owasp_recommended(),
+            Arc::new(Utc::now),
+            &mut input,
+            &mut stdout,
+            &mut stderr,
+            dev_env,
+        )
+        .await
+        .unwrap();
+        let status_text = String::from_utf8(stdout).unwrap();
+        assert!(status_text.contains("storage backend: nextcloud-local"));
+        assert!(status_text.contains("nextcloud endpoint: http://127.0.0.1:8088"));
+        assert!(status_text.contains("nextcloud sync dir: /tmp/sync"));
+
+        // 4. Explicit `--storage-backend nextcloud` still reads `VEIL_NEXTCLOUD_URL` from env.
+        let webdav_env = |k: &str| match k {
+            "VEIL_NEXTCLOUD_URL" => Some(OsString::from("https://cloud.example.com/nextcloud")),
+            "VEIL_NEXTCLOUD_USER" => Some(OsString::from("alice")),
+            "VEIL_NEXTCLOUD_APP_PASSWORD" => Some(OsString::from("app-secret-pw-123")),
+            _ => None,
+        };
+        let explicit_nc_cli = Cli::try_parse_from([
+            "veil",
+            "--storage-backend",
+            "nextcloud",
+            "list",
+            "--workspace-id",
+            "ws_00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        let nc_cfg =
+            CliStorageConfig::from_cli_and_env_os_lookup(&explicit_nc_cli, webdav_env, None)
+                .unwrap();
+        assert_eq!(nc_cfg.kind(), "nextcloud");
+
+        // 5. Explicit `--nextcloud-url` + `--sync-root` / `VEIL_NEXTCLOUD_SYNC_DIR` still fails closed.
+        let explicit_conflict = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "https://cloud.example.com",
+            "--sync-root",
+            "/tmp/sync",
+            "status",
+        ])
+        .unwrap();
+        assert!(matches!(
+            CliStorageConfig::from_cli_and_env_os_lookup(&explicit_conflict, |_| None, None),
+            Err(CliError::Config(_))
+        ));
+
+        let explicit_url_with_sync_dir_env = Cli::try_parse_from([
+            "veil",
+            "--nextcloud-url",
+            "https://cloud.example.com",
+            "status",
+        ])
+        .unwrap();
+        assert!(matches!(
+            CliStorageConfig::from_cli_and_env_os_lookup(
+                &explicit_url_with_sync_dir_env,
+                dev_env,
+                None
+            ),
+            Err(CliError::Config(_))
+        ));
+
+        // 6. `--storage-backend nextcloud-local` + WebDAV-specific env still fails closed.
+        let local_with_user_env = |k: &str| match k {
+            "VEIL_NEXTCLOUD_URL" => Some(OsString::from("http://127.0.0.1:8088")),
+            "VEIL_NEXTCLOUD_SYNC_DIR" => Some(OsString::from("/tmp/sync")),
+            "VEIL_NEXTCLOUD_USER" => Some(OsString::from("alice")),
+            _ => None,
+        };
+        assert!(matches!(
+            CliStorageConfig::from_cli_and_env_os_lookup(
+                &explicit_local_cli,
+                local_with_user_env,
+                None
+            ),
+            Err(CliError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn sanitize_url_for_display_rejects_non_http_malformed_and_at_in_path_without_leaking_secrets()
+    {
+        let adversarial_urls = [
+            "davs:/alice:TOPSECRET@cloud.example/nextcloud",
+            "davs:alice:TOPSECRET@cloud.example/nextcloud",
+            "alice:TOPSECRET@cloud.example/nextcloud",
+            "custom:/alice:TOPSECRET@cloud.example/nextcloud",
+            "file:///alice:TOPSECRET@cloud.example/nextcloud",
+            "https://cloud.example/alice:TOPSECRET@evil",
+            "https://cloud.example/nextcloud\r\nX-Injected: TOPSECRET",
+        ];
+        for raw in adversarial_urls {
+            let out = sanitize_url_for_display(raw);
+            assert_eq!(out, "<invalid URL>", "input `{raw}` must not echo");
+            assert!(!out.contains("TOPSECRET"), "secret leaked for `{raw}`");
+            assert!(!out.contains("alice"), "username leaked for `{raw}`");
+        }
+
+        // Valid origin URLs preserve clean formatting without unexpected trailing slashes.
+        assert_eq!(
+            sanitize_url_for_display("http://127.0.0.1:8443"),
+            "http://127.0.0.1:8443"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://127.0.0.1:8088"),
+            "http://127.0.0.1:8088"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://cloud.example.com/"),
+            "https://cloud.example.com/"
+        );
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://alice:TOPSECRET@api.example.com/?token=QSECRET999#FSECRET888"
+            ),
+            "https://api.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_output_and_cli_debug_redact_server_and_nextcloud_url_secrets() {
+        let secret_server_url =
+            "https://alice:TOPSECRET@api.example.com/?token=QSECRET999#FSECRET888";
+        let secret_nc_url =
+            "https://bob:NCSECRET111@cloud.example.com/nextcloud?auth=NCQUERY222#NCFRAG333";
+
+        // 1. Text `veil --server-url ... status` redacts all embedded secrets.
+        let text_cli =
+            Cli::try_parse_from(["veil", "--server-url", secret_server_url, "status"]).unwrap();
+        let mut input = ScriptedSecretInput::from_stdin_lines(std::iter::empty::<&str>());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        run_cli_with_io_clock_and_env(
+            text_cli,
+            KdfParams::owasp_recommended(),
+            Arc::new(Utc::now),
+            &mut input,
+            &mut stdout,
+            &mut stderr,
+            |_| None,
+        )
+        .await
+        .unwrap();
+        let text_out = String::from_utf8(stdout).unwrap();
+        assert!(text_out.contains("orchestration server: https://api.example.com"));
+        for secret in ["TOPSECRET", "QSECRET999", "FSECRET888", "alice"] {
+            assert!(
+                !text_out.contains(secret),
+                "text status leaked `{secret}`: {text_out}"
+            );
+        }
+
+        // 2. JSON `veil --json --server-url ... status` redacts all embedded secrets.
+        let json_cli = Cli::try_parse_from([
+            "veil",
+            "--json",
+            "--server-url",
+            secret_server_url,
+            "status",
+        ])
+        .unwrap();
+        let mut json_stdout = Vec::new();
+        let mut json_stderr = Vec::new();
+        run_cli_with_io_clock_and_env(
+            json_cli,
+            KdfParams::owasp_recommended(),
+            Arc::new(Utc::now),
+            &mut input,
+            &mut json_stdout,
+            &mut json_stderr,
+            |_| None,
+        )
+        .await
+        .unwrap();
+        let json_out = String::from_utf8(json_stdout).unwrap();
+        assert!(json_out.contains("\"server_url\": \"https://api.example.com\""));
+        for secret in ["TOPSECRET", "QSECRET999", "FSECRET888", "alice"] {
+            assert!(
+                !json_out.contains(secret),
+                "JSON status leaked `{secret}`: {json_out}"
+            );
+        }
+
+        // 3. `Cli::Debug` redacts both `server_url` and `nextcloud_url` (valid and malformed).
+        let debug_cli = Cli::try_parse_from([
+            "veil",
+            "--server-url",
+            secret_server_url,
+            "--nextcloud-url",
+            secret_nc_url,
+            "status",
+        ])
+        .unwrap();
+        let dbg = format!("{debug_cli:?}");
+        for secret in [
+            "TOPSECRET",
+            "QSECRET999",
+            "FSECRET888",
+            "alice",
+            "NCSECRET111",
+            "NCQUERY222",
+            "NCFRAG333",
+            "bob",
+        ] {
+            assert!(!dbg.contains(secret), "Cli::Debug leaked `{secret}`: {dbg}");
+        }
+        assert!(dbg.contains("https://api.example.com"));
+        assert!(dbg.contains("https://cloud.example.com/nextcloud"));
+
+        let malformed_debug_cli = Cli::try_parse_from([
+            "veil",
+            "--server-url",
+            "davs:/alice:TOPSECRET@api.example.com",
+            "--nextcloud-url",
+            "alice:NCSECRET111@cloud.example/nextcloud",
+            "status",
+        ])
+        .unwrap();
+        let malformed_dbg = format!("{malformed_debug_cli:?}");
+        assert!(!malformed_dbg.contains("TOPSECRET"));
+        assert!(!malformed_dbg.contains("NCSECRET111"));
+        assert!(malformed_dbg.contains("<invalid URL>"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_sync_paths_with_control_bytes_fail_closed_without_leaking() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let raw_bad = OsString::from_vec(b"SECRET_NONUTF8_999\xff\xfe\r\n".to_vec());
+        let status_cli = Cli::try_parse_from(["veil", "status"]).unwrap();
+
+        for env_key in ["VEIL_SYNC_ROOT", "VEIL_NEXTCLOUD_SYNC_DIR"] {
+            let bad_val = raw_bad.clone();
+            let err = CliStorageConfig::from_cli_and_env_os_lookup(
+                &status_cli,
+                move |k| {
+                    if k == env_key {
+                        Some(bad_val.clone())
+                    } else {
+                        None
+                    }
+                },
+                None,
+            )
+            .unwrap_err();
+            let display = format!("{err}");
+            let debug = format!("{err:?}");
+            assert!(
+                matches!(err, CliError::Config(_)),
+                "{env_key} should fail with CliError::Config"
+            );
+            for rendered in [&display, &debug] {
+                assert!(
+                    !rendered.contains("SECRET_NONUTF8_999"),
+                    "{env_key} error leaked raw prefix: {rendered}"
+                );
+                assert!(
+                    !rendered.contains('\r') && !rendered.contains('\n'),
+                    "{env_key} error leaked control bytes: {rendered}"
+                );
+            }
+        }
+
+        // Also reject control bytes in non-UTF-8 `--sync-root` CLI argument.
+        let bad_arg_cli = Cli::try_parse_from([
+            OsString::from("veil"),
+            OsString::from("--sync-root"),
+            raw_bad,
+            OsString::from("status"),
+        ])
+        .unwrap();
+        let arg_err =
+            CliStorageConfig::from_cli_and_env_os_lookup(&bad_arg_cli, |_| None, None).unwrap_err();
+        let arg_display = format!("{arg_err}");
+        assert!(matches!(arg_err, CliError::Config(_)));
+        assert!(!arg_display.contains("SECRET_NONUTF8_999"));
+        assert!(!arg_display.contains('\r') && !arg_display.contains('\n'));
     }
 }

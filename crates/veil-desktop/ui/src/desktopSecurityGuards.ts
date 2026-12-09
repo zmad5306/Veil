@@ -601,3 +601,39 @@ export function formatCryptoPostureSummary(
   return describeCryptoPosture(session, status).summary;
 }
 
+export function formatStorageStatusSummary(
+  status: Pick<
+    AppStatusDto,
+    "storage_backend" | "storage_configured" | "sync_root_configured"
+  > | null,
+): string {
+  if (!status) {
+    return "Checking…";
+  }
+  const backendKey = (status.storage_backend ?? "").trim().toLowerCase();
+  let label: string;
+  switch (backendKey) {
+    case "nextcloud":
+      label = "Nextcloud";
+      break;
+    case "nextcloud-local":
+      label = "Nextcloud (Local Folder)";
+      break;
+    case "s3":
+      label = "Amazon S3";
+      break;
+    case "onedrive":
+      label = "OneDrive";
+      break;
+    case "gdrive":
+      label = "Google Drive";
+      break;
+    default:
+      label = "Cloud Storage";
+      break;
+  }
+  const configured = status.storage_configured ?? status.sync_root_configured;
+  return `${label} — ${configured ? "Connected" : "Not configured"}`;
+}
+
+

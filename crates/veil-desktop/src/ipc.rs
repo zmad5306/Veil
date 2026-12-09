@@ -152,9 +152,12 @@ pub struct AppStatusDto {
     pub server_url: String,
     /// Configured Nextcloud storage endpoint URL.
     pub nextcloud_url: String,
-    /// Active blind storage backend identifier (`nextcloud`, `s3`, `onedrive`, or `gdrive`).
+    /// Active blind storage backend identifier (`nextcloud`, `nextcloud-local`, `s3`, `onedrive`, or `gdrive`).
     #[serde(default = "default_storage_backend_kind")]
     pub storage_backend: String,
+    /// Whether the active blind storage backend is configured and ready.
+    #[serde(default)]
+    pub storage_configured: bool,
     /// Whether a local Nextcloud sync root directory is configured.
     pub sync_root_configured: bool,
     /// Host operating system identifier (`linux`, `macos`, `windows`).

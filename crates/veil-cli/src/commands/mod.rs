@@ -8,14 +8,17 @@ pub mod workspace;
 
 use core::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use veil_core::{DeviceId, ResourceId, WorkspaceId};
 use veil_crypto::{KdfParams, PurgeRegistry, SharedSecretHandle};
-use veil_storage::{NextcloudSyncBackend, NextcloudSyncConfig, StorageBackend as _};
+use veil_storage::{
+    BlobId, BlobMetadata, NextcloudSyncBackend, NextcloudSyncConfig, NextcloudWebDavBackend,
+    StorageBackend,
+};
 
 use crate::capability::CapabilityAccessMode;
 use crate::client::{KeyEnvelopeAccessResponseDto, VeilApiClient};
@@ -25,6 +28,7 @@ use crate::keystore::{EncryptedDeviceKeystore, UnlockedDeviceKeypair};
 use crate::secret::SecretInput;
 use crate::session::{LocalSession, SessionStore};
 use crate::workspace_state::WorkspaceStateStore;
+use crate::{CliStorageConfig, sanitize_url_for_display};
 
 /// Clock callback providing the current UTC timestamp for capability expiry and step-up checks.
 pub type CliClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -38,8 +42,10 @@ pub struct CommandContext<'a> {
     pub api: VeilApiClient,
     /// Owner-only local session and keystore storage manager.
     pub store: SessionStore,
-    /// Configured Nextcloud sync root (`--sync-root` / `VEIL_SYNC_ROOT`).
+    /// Configured local Nextcloud sync root (`--sync-root` / `VEIL_SYNC_ROOT`), if local sync is active.
     pub sync_root: Option<PathBuf>,
+    /// Resolved blind storage backend configuration (direct Nextcloud `WebDAV` HTTPS or local sync).
+    pub storage: CliStorageConfig,
     /// Optional explicit SHA-256 fingerprint pin for the server's Ed25519 capability verifying key.
     pub pinned_capability_key_fingerprint: Option<String>,
     /// When `true`, emit machine-readable JSON to `stdout`.
@@ -64,6 +70,7 @@ impl fmt::Debug for CommandContext<'_> {
             .field("api", &self.api)
             .field("store", &self.store)
             .field("sync_root", &self.sync_root)
+            .field("storage", &self.storage)
             .field(
                 "pinned_capability_key_fingerprint",
                 &self.pinned_capability_key_fingerprint,
@@ -82,14 +89,29 @@ impl CommandContext<'_> {
         (self.clock)()
     }
 
-    /// Returns the configured Nextcloud sync root or fails with [`CliError::Config`].
+    /// Returns the active local Nextcloud sync root if `nextcloud-local` folder sync is configured.
+    ///
+    /// Returns `None` when direct Nextcloud `WebDAV` HTTPS storage is active so commands like
+    /// `veil open --output <PATH>` do not require a local sync folder on disk.
+    #[must_use]
+    pub fn effective_local_sync_root(&self) -> Option<&Path> {
+        match &self.storage {
+            CliStorageConfig::NextcloudLocal { sync_root } => Some(sync_root.as_path()),
+            CliStorageConfig::NextcloudWebDav(_) => None,
+            CliStorageConfig::Unconfigured => self.sync_root.as_deref(),
+        }
+    }
+
+    /// Returns the configured local Nextcloud sync root or fails with [`CliError::Config`].
     pub fn require_sync_root(&self) -> Result<PathBuf, CliError> {
-        self.sync_root.clone().ok_or_else(|| {
-            CliError::Config(
-                "Nextcloud sync root not configured; pass --sync-root <PATH> or set VEIL_SYNC_ROOT"
-                    .to_owned(),
-            )
-        })
+        self.effective_local_sync_root()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                CliError::Config(
+                    "Nextcloud sync root not configured; pass --sync-root <PATH> or set VEIL_SYNC_ROOT"
+                        .to_owned(),
+                )
+            })
     }
 
     /// Writes a non-secret serializable output struct as pretty-printed JSON to `stdout`.
@@ -219,18 +241,124 @@ pub(crate) fn unlock_device_keypair(
     Ok(ctx.registry.register_secret(keypair))
 }
 
-/// Opens a [`NextcloudSyncBackend`] rooted at `<sync-root>/Veil` and mounts ONLY
-/// the specified authorized `workspace_id`.
-pub(crate) async fn open_mounted_nextcloud(
+/// Mounted blind storage handle backed by `Arc<dyn StorageBackend>`.
+///
+/// Optionally retains a typed Nextcloud handle strictly for non-secret workspace location
+/// formatting and conflict-copy inspection (`list_conflicts`).
+pub(crate) struct MountedCliStorage {
+    backend: Arc<dyn StorageBackend>,
+    local: Option<Arc<NextcloudSyncBackend>>,
+    webdav: Option<Arc<NextcloudWebDavBackend>>,
+}
+
+impl MountedCliStorage {
+    /// Borrows the underlying object-safe [`StorageBackend`] trait object.
+    #[must_use]
+    pub(crate) fn as_dyn(&self) -> &dyn StorageBackend {
+        self.backend.as_ref()
+    }
+
+    /// Returns a non-secret human-readable location string for the mounted opaque workspace:
+    /// the local filesystem directory path for `nextcloud-local`, or the sanitized remote
+    /// `WebDAV` collection URL (containing zero credentials) for direct `nextcloud`.
+    pub(crate) fn workspace_location(
+        &self,
+        storage_ws_id: &veil_storage::WorkspaceId,
+    ) -> Result<String, CliError> {
+        if let Some(local) = &self.local {
+            let dir = local.workspace_dir(storage_ws_id).ok_or_else(|| {
+                CliError::Config("mounted workspace directory could not be resolved".to_owned())
+            })?;
+            return Ok(dir.display().to_string());
+        }
+        if let Some(webdav) = &self.webdav {
+            let cfg = webdav.config();
+            let base = sanitize_url_for_display(&cfg.base_url);
+            let base = base.trim_end_matches('/');
+            let root = cfg.root_path.trim_matches('/');
+            if root.is_empty() {
+                return Ok(format!(
+                    "{base}/remote.php/dav/files/{}/{}",
+                    cfg.username,
+                    storage_ws_id.as_str()
+                ));
+            }
+            return Ok(format!(
+                "{base}/remote.php/dav/files/{}/{root}/{}",
+                cfg.username,
+                storage_ws_id.as_str()
+            ));
+        }
+        Ok(format!("storage://{}", storage_ws_id.as_str()))
+    }
+
+    /// Lists active conflict copies in `storage_ws_id` without hydrating or decrypting blobs.
+    pub(crate) async fn list_conflicts(
+        &self,
+        storage_ws_id: &veil_storage::WorkspaceId,
+    ) -> Result<Vec<(BlobId, BlobMetadata)>, CliError> {
+        if let Some(local) = &self.local {
+            return Ok(local.list_conflicts(storage_ws_id)?);
+        }
+        if let Some(webdav) = &self.webdav {
+            return Ok(webdav.list_conflicts(storage_ws_id).await?);
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// Opens the configured blind storage backend (`NextcloudWebDavBackend` or `NextcloudSyncBackend`)
+/// and mounts ONLY the specified authorized `workspace_id`.
+pub(crate) async fn open_mounted_storage(
     ctx: &CommandContext<'_>,
     workspace_id: &WorkspaceId,
-) -> Result<NextcloudSyncBackend, CliError> {
-    let sync_root = ctx.require_sync_root()?;
-    let config = NextcloudSyncConfig::from_nextcloud_root(sync_root);
-    let backend = NextcloudSyncBackend::new(config)?;
+) -> Result<MountedCliStorage, CliError> {
     let storage_ws = workspace_id.to_storage_id()?;
-    backend.mount_workspace(&storage_ws).await?;
-    Ok(backend)
+    match &ctx.storage {
+        CliStorageConfig::NextcloudWebDav(config) => {
+            let webdav = Arc::new(NextcloudWebDavBackend::new((**config).clone())?);
+            let backend: Arc<dyn StorageBackend> = Arc::clone(&webdav) as Arc<dyn StorageBackend>;
+            backend.mount_workspace(&storage_ws).await?;
+            Ok(MountedCliStorage {
+                backend,
+                local: None,
+                webdav: Some(webdav),
+            })
+        }
+        CliStorageConfig::NextcloudLocal { sync_root } => {
+            let config = NextcloudSyncConfig::from_nextcloud_root(sync_root.clone());
+            let local = Arc::new(NextcloudSyncBackend::new(config)?);
+            let backend: Arc<dyn StorageBackend> = Arc::clone(&local) as Arc<dyn StorageBackend>;
+            backend.mount_workspace(&storage_ws).await?;
+            Ok(MountedCliStorage {
+                backend,
+                local: Some(local),
+                webdav: None,
+            })
+        }
+        CliStorageConfig::Unconfigured => {
+            if let Some(sync_root) = &ctx.sync_root {
+                let config = NextcloudSyncConfig::from_nextcloud_root(sync_root.clone());
+                let local = Arc::new(NextcloudSyncBackend::new(config)?);
+                let backend: Arc<dyn StorageBackend> =
+                    Arc::clone(&local) as Arc<dyn StorageBackend>;
+                backend.mount_workspace(&storage_ws).await?;
+                Ok(MountedCliStorage {
+                    backend,
+                    local: Some(local),
+                    webdav: None,
+                })
+            } else {
+                Err(CliError::Config(
+                    "storage backend not configured; configure direct Nextcloud HTTPS \
+                     (--nextcloud-url and --nextcloud-user with VEIL_NEXTCLOUD_APP_PASSWORD, \
+                     VEIL_NEXTCLOUD_BEARER_TOKEN, or --nextcloud-password-stdin) or pass \
+                     --sync-root <PATH> / VEIL_SYNC_ROOT for local folder sync"
+                        .to_owned(),
+                ))
+            }
+        }
+    }
 }
 
 /// Executes the full ephemeral key-retrieval handshake against `veil-server` and

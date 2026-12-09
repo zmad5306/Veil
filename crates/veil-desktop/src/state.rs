@@ -53,9 +53,11 @@ use veil_storage::{
     BearerToken, BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BoxFuture,
     GOOGLE_DRIVE_VEIL_ROOT_FOLDER, GoogleDriveConfig, GoogleDriveRoot, GoogleDriveStorageBackend,
     GoogleDriveTokenProvider, NEXTCLOUD_VEIL_ROOT_DIR, NextcloudSyncBackend, NextcloudSyncConfig,
-    OneDriveConfig, OneDriveDriveTarget, OneDriveStorageBackend, S3Credentials, S3StorageBackend,
-    S3StorageConfig, StaticBearerTokenProvider, StorageBackend, StorageError, VersionToken,
+    NextcloudWebDavAuth, NextcloudWebDavBackend, NextcloudWebDavConfig, OneDriveConfig,
+    OneDriveDriveTarget, OneDriveStorageBackend, S3Credentials, S3StorageBackend, S3StorageConfig,
+    SecretString, StaticBearerTokenProvider, StorageBackend, StorageError, VersionToken,
 };
+use zeroize::Zeroizing;
 
 use crate::display_protection::DisplayProtectionManager;
 use crate::error::DesktopError;
@@ -108,7 +110,7 @@ pub struct LocalDiscoveredWorkspace {
 }
 
 /// Environment variable selecting the active blind storage backend
-/// (`nextcloud`, `s3`, `onedrive`, or `gdrive`; defaults to `nextcloud`).
+/// (`nextcloud`, `nextcloud-local`, `s3`, `onedrive`, or `gdrive`; defaults to `nextcloud`).
 pub const ENV_STORAGE_BACKEND: &str = "VEIL_STORAGE_BACKEND";
 
 /// Zeroizing [`GoogleDriveTokenProvider`] wrapper backed by [`BearerToken`] so Google Drive
@@ -145,14 +147,21 @@ impl GoogleDriveTokenProvider for ZeroizingGoogleDriveTokenProvider {
 }
 
 /// Active blind storage backend configuration wired into [`DesktopRuntimeConfig`] and
-/// [`DesktopAppState`] (Story #91 AC5).
+/// [`DesktopAppState`] (Story #91 AC5, Issue #126).
 ///
-/// All credentials and OAuth bearer tokens are wrapped in zeroizing types (`S3Credentials`,
-/// `BearerToken`) and redacted in [`fmt::Debug`] and error messages.
+/// All credentials, Nextcloud App Passwords, and OAuth bearer tokens are wrapped in
+/// zeroizing types (`SecretString`, `S3Credentials`, `BearerToken`) and strictly redacted
+/// as `"[REDACTED]"` in [`fmt::Debug`] and error messages.
 #[derive(Clone)]
 pub enum StorageBackendConfig {
-    /// Local Nextcloud desktop sync directory driver (`VEIL_STORAGE_BACKEND=nextcloud`).
-    Nextcloud {
+    /// Direct HTTPS Nextcloud `WebDAV` blind storage driver (`VEIL_STORAGE_BACKEND=nextcloud`, default).
+    ///
+    /// `None` represents an unconfigured startup state (`storage_configured == false`),
+    /// allowing bare desktop startup to succeed while failing closed with an actionable
+    /// [`DesktopError::Config`] before any storage operation.
+    Nextcloud(Option<Box<NextcloudWebDavConfig>>),
+    /// Opt-in local Nextcloud desktop sync directory driver (`VEIL_STORAGE_BACKEND=nextcloud-local`).
+    NextcloudLocal {
         /// Optional sync root override; falls back to [`DesktopRuntimeConfig::sync_root`].
         sync_root: Option<PathBuf>,
     },
@@ -176,15 +185,19 @@ pub enum StorageBackendConfig {
 
 impl Default for StorageBackendConfig {
     fn default() -> Self {
-        Self::Nextcloud { sync_root: None }
+        Self::Nextcloud(None)
     }
 }
 
 impl fmt::Debug for StorageBackendConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Nextcloud { sync_root } => f
-                .debug_struct("StorageBackendConfig::Nextcloud")
+            Self::Nextcloud(cfg) => f
+                .debug_tuple("StorageBackendConfig::Nextcloud")
+                .field(cfg)
+                .finish(),
+            Self::NextcloudLocal { sync_root } => f
+                .debug_struct("StorageBackendConfig::NextcloudLocal")
                 .field("sync_root", sync_root)
                 .finish(),
             Self::S3(cfg) => f
@@ -206,14 +219,16 @@ impl fmt::Debug for StorageBackendConfig {
 }
 
 pub(crate) enum ConfiguredStorageBackend {
-    Nextcloud(Arc<NextcloudSyncBackend>),
+    NextcloudLocal(Arc<NextcloudSyncBackend>),
+    NextcloudWebDav(Arc<NextcloudWebDavBackend>),
     Generic(Arc<dyn StorageBackend>),
 }
 
 impl Clone for ConfiguredStorageBackend {
     fn clone(&self) -> Self {
         match self {
-            Self::Nextcloud(nc) => Self::Nextcloud(Arc::clone(nc)),
+            Self::NextcloudLocal(nc) => Self::NextcloudLocal(Arc::clone(nc)),
+            Self::NextcloudWebDav(nc) => Self::NextcloudWebDav(Arc::clone(nc)),
             Self::Generic(b) => Self::Generic(Arc::clone(b)),
         }
     }
@@ -222,7 +237,8 @@ impl Clone for ConfiguredStorageBackend {
 impl ConfiguredStorageBackend {
     fn as_dyn(&self) -> Arc<dyn StorageBackend> {
         match self {
-            Self::Nextcloud(nc) => Arc::clone(nc) as Arc<dyn StorageBackend>,
+            Self::NextcloudLocal(nc) => Arc::clone(nc) as Arc<dyn StorageBackend>,
+            Self::NextcloudWebDav(nc) => Arc::clone(nc) as Arc<dyn StorageBackend>,
             Self::Generic(b) => Arc::clone(b),
         }
     }
@@ -264,6 +280,60 @@ fn required_env_no_control<F: Fn(&str) -> Option<OsString>>(
             "missing required environment variable `{key}` for configured storage backend"
         ))
     })
+}
+
+fn optional_secret_env_no_control<F: Fn(&str) -> Option<OsString>>(
+    lookup: &F,
+    key: &str,
+) -> Result<Option<Zeroizing<String>>, DesktopError> {
+    let Some(raw_os) = lookup(key) else {
+        return Ok(None);
+    };
+    let raw = Zeroizing::new(raw_os.into_string().map_err(|_| {
+        DesktopError::Config(format!("invalid {key}: contains non-UTF-8 characters"))
+    })?);
+    if contains_ascii_control(&raw) {
+        return Err(DesktopError::Config(format!(
+            "invalid {key}: ASCII control characters are not permitted"
+        )));
+    }
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.trim().is_empty() {
+        return Err(DesktopError::Config(format!(
+            "invalid {key}: must not be whitespace-only"
+        )));
+    }
+    Ok(Some(raw))
+}
+
+fn load_custom_ca_pem_from_env<F: Fn(&str) -> Option<OsString>>(
+    lookup: &F,
+    env_key: &str,
+) -> Result<Option<Vec<u8>>, DesktopError> {
+    let Some(ca_path) = optional_env_no_control(lookup, env_key)? else {
+        return Ok(None);
+    };
+    let pem_bytes = fs::read(&ca_path).map_err(|err| {
+        DesktopError::Config(format!("failed to read {env_key} `{ca_path}`: {err}"))
+    })?;
+    let pem_str = std::str::from_utf8(&pem_bytes).map_err(|_| {
+        DesktopError::Config(format!(
+            "invalid {env_key} `{ca_path}`: custom CA bundle must be valid UTF-8 PEM"
+        ))
+    })?;
+    let begin_marker = "-----BEGIN CERTIFICATE-----";
+    let end_marker = "-----END CERTIFICATE-----";
+    let has_valid_block = pem_str
+        .find(begin_marker)
+        .is_some_and(|start| pem_str[start + begin_marker.len()..].contains(end_marker));
+    if !has_valid_block {
+        return Err(DesktopError::Config(format!(
+            "invalid {env_key} `{ca_path}`: missing PEM certificate markers (`{begin_marker}` / `{end_marker}`)"
+        )));
+    }
+    Ok(Some(pem_bytes))
 }
 
 fn validate_no_control_or_whitespace_secret(label: &str, value: &str) -> Result<(), DesktopError> {
@@ -344,6 +414,32 @@ fn is_loopback_host(host: &str) -> bool {
     ip_str
         .parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validates a direct Nextcloud `WebDAV` endpoint URL fail-closed: HTTPS-only by default,
+/// permitting `http://` ONLY for loopback hosts when `allow_insecure_http` is explicitly enabled.
+fn validate_nextcloud_webdav_url(
+    raw_url: &str,
+    allow_insecure_http: bool,
+) -> Result<(), DesktopError> {
+    validate_cloud_endpoint_url(
+        "VEIL_NEXTCLOUD_URL",
+        raw_url,
+        allow_insecure_http,
+        "VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP",
+    )?;
+    if allow_insecure_http {
+        let parsed = tauri::Url::parse(raw_url).map_err(|err| {
+            DesktopError::Config(format!("invalid VEIL_NEXTCLOUD_URL URL: {err}"))
+        })?;
+        if parsed.scheme() == "http" && !parsed.host_str().is_some_and(is_loopback_host) {
+            return Err(DesktopError::Config(
+                "invalid VEIL_NEXTCLOUD_URL URL: plaintext http:// with VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP=true is only permitted for loopback hosts (localhost, 127.0.0.1, [::1]); use https://"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validates desktop service endpoints (`VEIL_SERVER_URL`, `VEIL_NEXTCLOUD_URL`) fail-closed
@@ -463,11 +559,13 @@ fn validate_google_drive_config(config: &GoogleDriveConfig) -> Result<(), Deskto
 }
 
 impl StorageBackendConfig {
-    /// Returns the non-secret backend kind identifier (`nextcloud`, `s3`, `onedrive`, or `gdrive`).
+    /// Returns the non-secret backend kind identifier
+    /// (`nextcloud`, `nextcloud-local`, `s3`, `onedrive`, or `gdrive`).
     #[must_use]
     pub const fn kind(&self) -> &'static str {
         match self {
-            Self::Nextcloud { .. } => "nextcloud",
+            Self::Nextcloud(_) => "nextcloud",
+            Self::NextcloudLocal { .. } => "nextcloud-local",
             Self::S3(_) => "s3",
             Self::OneDrive { .. } => "onedrive",
             Self::GoogleDrive { .. } => "gdrive",
@@ -487,6 +585,59 @@ impl StorageBackendConfig {
         Self::from_env_os_lookup(|key| lookup(key).map(OsString::from), fallback_sync_root)
     }
 
+    fn parse_nextcloud_webdav_from_env<F>(lookup: &F) -> Result<Self, DesktopError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let allow_insecure_http =
+            parse_env_bool(lookup, "VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP", false)?;
+        let base_url = required_env_no_control(lookup, "VEIL_NEXTCLOUD_URL")?;
+        validate_nextcloud_webdav_url(&base_url, allow_insecure_http)?;
+
+        let username = required_env_no_control(lookup, "VEIL_NEXTCLOUD_USER")?;
+        let app_password = optional_secret_env_no_control(lookup, "VEIL_NEXTCLOUD_APP_PASSWORD")?;
+        let raw_bearer = optional_secret_env_no_control(lookup, "VEIL_NEXTCLOUD_BEARER_TOKEN")?;
+
+        let auth = match (app_password, raw_bearer) {
+            (Some(_), Some(_)) => {
+                return Err(DesktopError::Config(
+                    "cannot set both VEIL_NEXTCLOUD_APP_PASSWORD and VEIL_NEXTCLOUD_BEARER_TOKEN"
+                        .to_owned(),
+                ));
+            }
+            (None, None) => {
+                return Err(DesktopError::Config(
+                    "Nextcloud storage requires either VEIL_NEXTCLOUD_APP_PASSWORD or VEIL_NEXTCLOUD_BEARER_TOKEN"
+                        .to_owned(),
+                ));
+            }
+            (Some(password), None) => {
+                NextcloudWebDavAuth::app_password(SecretString::new(password.as_str().to_owned()))
+            }
+            (None, Some(token)) => {
+                let bearer = BearerToken::new(token.as_str().to_owned()).map_err(|_| {
+                    DesktopError::Config(
+                        "VEIL_NEXTCLOUD_BEARER_TOKEN is empty or contains invalid HTTP header characters"
+                            .to_owned(),
+                    )
+                })?;
+                NextcloudWebDavAuth::bearer_token(bearer)
+            }
+        };
+
+        let mut cfg = NextcloudWebDavConfig::new(base_url, username, auth)
+            .with_allow_insecure_http(allow_insecure_http);
+        if let Some(root_path) = optional_env_no_control(lookup, "VEIL_NEXTCLOUD_ROOT_PATH")? {
+            cfg = cfg.with_root_path(root_path);
+        }
+        if let Some(pem_bytes) =
+            load_custom_ca_pem_from_env(lookup, "VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH")?
+        {
+            cfg = cfg.with_custom_ca_pem(pem_bytes);
+        }
+        Ok(Self::Nextcloud(Some(Box::new(cfg))))
+    }
+
     /// Parses [`StorageBackendConfig`] from a caller-provided OS environment lookup closure,
     /// failing closed with [`DesktopError::Config`] if any inspected variable contains
     /// non-UTF-8 bytes or invalid configuration values.
@@ -498,14 +649,33 @@ impl StorageBackendConfig {
     where
         F: Fn(&str) -> Option<OsString>,
     {
-        let backend_kind = optional_env_no_control(&lookup, ENV_STORAGE_BACKEND)?
-            .map_or_else(|| "nextcloud".to_owned(), |v| v.to_ascii_lowercase());
+        let explicit_backend =
+            optional_env_no_control(&lookup, ENV_STORAGE_BACKEND)?.map(|v| v.to_ascii_lowercase());
 
-        let parsed = match backend_kind.as_str() {
-            "nextcloud" => Self::Nextcloud {
+        let parsed = match explicit_backend.as_deref() {
+            None => {
+                let has_webdav_env = optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_USER")?
+                    .is_some()
+                    || optional_secret_env_no_control(&lookup, "VEIL_NEXTCLOUD_APP_PASSWORD")?
+                        .is_some()
+                    || optional_secret_env_no_control(&lookup, "VEIL_NEXTCLOUD_BEARER_TOKEN")?
+                        .is_some()
+                    || optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_ROOT_PATH")?.is_some()
+                    || optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP")?
+                        .is_some()
+                    || optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH")?
+                        .is_some();
+                if has_webdav_env {
+                    Self::parse_nextcloud_webdav_from_env(&lookup)?
+                } else {
+                    Self::Nextcloud(None)
+                }
+            }
+            Some("nextcloud") => Self::parse_nextcloud_webdav_from_env(&lookup)?,
+            Some("nextcloud-local" | "nextcloud_local") => Self::NextcloudLocal {
                 sync_root: fallback_sync_root,
             },
-            "s3" => {
+            Some("s3") => {
                 let endpoint = required_env_no_control(&lookup, "VEIL_S3_ENDPOINT")?;
                 let bucket = required_env_no_control(&lookup, "VEIL_S3_BUCKET")?;
                 let region = required_env_no_control(&lookup, "VEIL_S3_REGION")?;
@@ -530,34 +700,14 @@ impl StorageBackendConfig {
                 if parse_env_bool(&lookup, "VEIL_S3_ALLOW_INSECURE_HTTP", false)? {
                     cfg = cfg.with_allow_insecure_http(true);
                 }
-                if let Some(ca_path) =
-                    optional_env_no_control(&lookup, "VEIL_S3_CUSTOM_CA_PEM_PATH")?
+                if let Some(pem_bytes) =
+                    load_custom_ca_pem_from_env(&lookup, "VEIL_S3_CUSTOM_CA_PEM_PATH")?
                 {
-                    let pem_bytes = fs::read(&ca_path).map_err(|err| {
-                        DesktopError::Config(format!(
-                            "failed to read VEIL_S3_CUSTOM_CA_PEM_PATH `{ca_path}`: {err}"
-                        ))
-                    })?;
-                    let pem_str = std::str::from_utf8(&pem_bytes).map_err(|_| {
-                        DesktopError::Config(format!(
-                            "invalid VEIL_S3_CUSTOM_CA_PEM_PATH `{ca_path}`: custom CA bundle must be valid UTF-8 PEM"
-                        ))
-                    })?;
-                    let begin_marker = "-----BEGIN CERTIFICATE-----";
-                    let end_marker = "-----END CERTIFICATE-----";
-                    let has_valid_block = pem_str.find(begin_marker).is_some_and(|start| {
-                        pem_str[start + begin_marker.len()..].contains(end_marker)
-                    });
-                    if !has_valid_block {
-                        return Err(DesktopError::Config(format!(
-                            "invalid VEIL_S3_CUSTOM_CA_PEM_PATH `{ca_path}`: missing PEM certificate markers (`{begin_marker}` / `{end_marker}`)"
-                        )));
-                    }
                     cfg = cfg.with_custom_ca_pem(pem_bytes);
                 }
                 Self::S3(cfg)
             }
-            "onedrive" => {
+            Some("onedrive") => {
                 let raw_token = required_env_no_control(&lookup, "VEIL_ONEDRIVE_BEARER_TOKEN")?;
                 let bearer_token = BearerToken::new(raw_token).map_err(|_| {
                     DesktopError::Config(
@@ -683,7 +833,7 @@ impl StorageBackendConfig {
                     bearer_token,
                 }
             }
-            "gdrive" | "google_drive" => {
+            Some("gdrive" | "google_drive") => {
                 let raw_token = required_env_no_control(&lookup, "VEIL_GDRIVE_BEARER_TOKEN")?;
                 let bearer_token = BearerToken::new(raw_token).map_err(|_| {
                     DesktopError::Config(
@@ -802,9 +952,9 @@ impl StorageBackendConfig {
                     bearer_token,
                 }
             }
-            other => {
+            Some(other) => {
                 return Err(DesktopError::Config(format!(
-                    "unsupported {ENV_STORAGE_BACKEND} value `{other}`; expected one of: nextcloud, s3, onedrive, gdrive"
+                    "unsupported {ENV_STORAGE_BACKEND} value `{other}`; expected one of: nextcloud, nextcloud-local, s3, onedrive, gdrive"
                 )));
             }
         };
@@ -816,7 +966,25 @@ impl StorageBackendConfig {
     /// Validates this storage backend configuration fail-closed without leaking secrets.
     pub fn validate(&self) -> Result<(), DesktopError> {
         match self {
-            Self::Nextcloud { .. } => Ok(()),
+            Self::Nextcloud(None) | Self::NextcloudLocal { .. } => Ok(()),
+            Self::Nextcloud(Some(cfg)) => {
+                validate_nextcloud_webdav_url(&cfg.base_url, cfg.allow_insecure_http)?;
+                if cfg.username.is_empty() || contains_ascii_control(&cfg.username) {
+                    return Err(DesktopError::Config(
+                        "invalid VEIL_NEXTCLOUD_USER: must be non-empty and free of ASCII control characters"
+                            .to_owned(),
+                    ));
+                }
+                if contains_ascii_control(&cfg.root_path) {
+                    return Err(DesktopError::Config(
+                        "invalid VEIL_NEXTCLOUD_ROOT_PATH: ASCII control characters are not permitted"
+                            .to_owned(),
+                    ));
+                }
+                cfg.validate().map_err(|err| {
+                    DesktopError::Config(format!("invalid Nextcloud storage configuration: {err}"))
+                })
+            }
             Self::S3(cfg) => {
                 validate_cloud_endpoint_url(
                     "VEIL_S3_ENDPOINT",
@@ -893,20 +1061,28 @@ impl StorageBackendConfig {
     ) -> Result<ConfiguredStorageBackend, DesktopError> {
         self.validate()?;
         match self {
-            Self::Nextcloud { sync_root } => {
+            Self::Nextcloud(None) => Err(DesktopError::Config(
+                "Nextcloud storage is not configured; set VEIL_NEXTCLOUD_URL, VEIL_NEXTCLOUD_USER, and VEIL_NEXTCLOUD_APP_PASSWORD (or VEIL_NEXTCLOUD_BEARER_TOKEN), or set VEIL_STORAGE_BACKEND=nextcloud-local with VEIL_SYNC_ROOT"
+                    .to_owned(),
+            )),
+            Self::Nextcloud(Some(cfg)) => {
+                let backend = Arc::new(NextcloudWebDavBackend::new((**cfg).clone())?);
+                Ok(ConfiguredStorageBackend::NextcloudWebDav(backend))
+            }
+            Self::NextcloudLocal { sync_root } => {
                 let effective_root = sync_root
                     .as_deref()
                     .or(fallback_sync_root)
                     .map(Path::to_path_buf)
                     .ok_or_else(|| {
                         DesktopError::Config(
-                            "Nextcloud sync root not configured; set VEIL_SYNC_ROOT or VEIL_NEXTCLOUD_SYNC_DIR"
+                            "Nextcloud local sync root not configured; set VEIL_SYNC_ROOT or VEIL_NEXTCLOUD_SYNC_DIR"
                                 .to_owned(),
                         )
                     })?;
                 let cfg = NextcloudSyncConfig::from_nextcloud_root(effective_root);
                 let backend = Arc::new(NextcloudSyncBackend::new(cfg)?);
-                Ok(ConfiguredStorageBackend::Nextcloud(backend))
+                Ok(ConfiguredStorageBackend::NextcloudLocal(backend))
             }
             Self::S3(cfg) => {
                 let backend = Arc::new(S3StorageBackend::new(cfg.clone())?);
@@ -951,7 +1127,7 @@ pub struct DesktopRuntimeConfig {
     pub config_dir: PathBuf,
     /// Optional local Nextcloud sync root housing `/Veil/<opaque-workspace-id>/<opaque-blob-id>`.
     pub sync_root: Option<PathBuf>,
-    /// Selected blind storage backend (`nextcloud`, `s3`, `onedrive`, or `gdrive`).
+    /// Selected blind storage backend (`nextcloud`, `nextcloud-local`, `s3`, `onedrive`, or `gdrive`).
     pub storage_backend: StorageBackendConfig,
     /// Sandbox enforcement policy (`platform_adaptive` or `strict_fail_closed`).
     pub sandbox_enforcement: SandboxEnforcementMode,
@@ -1343,10 +1519,29 @@ impl DesktopAppState {
             .snapshot(display_snapshot, self.csp_enforced)
     }
 
-    /// Returns the active blind storage backend kind (`nextcloud`, `s3`, `onedrive`, `gdrive`).
+    /// Returns the active blind storage backend kind
+    /// (`nextcloud`, `nextcloud-local`, `s3`, `onedrive`, `gdrive`).
     #[must_use]
     pub const fn storage_backend_kind(&self) -> &'static str {
         self.config.storage_backend.kind()
+    }
+
+    /// Returns whether the active blind storage backend is configured and ready.
+    #[must_use]
+    pub fn is_storage_configured(&self) -> bool {
+        if lock_unpoisoned(&self.custom_storage_backend).is_some() {
+            return true;
+        }
+        match &self.config.storage_backend {
+            StorageBackendConfig::Nextcloud(Some(_))
+            | StorageBackendConfig::S3(_)
+            | StorageBackendConfig::OneDrive { .. }
+            | StorageBackendConfig::GoogleDrive { .. } => true,
+            StorageBackendConfig::Nextcloud(None) => false,
+            StorageBackendConfig::NextcloudLocal { .. } => {
+                self.effective_nextcloud_sync_root().is_some()
+            }
+        }
     }
 
     /// Returns the shared authoritative [`WatermarkState`] attached to this desktop state.
@@ -1421,6 +1616,7 @@ impl DesktopAppState {
             server_url: self.api.base_url().to_owned(),
             nextcloud_url: self.config.nextcloud_url.clone(),
             storage_backend: self.config.storage_backend.kind().to_owned(),
+            storage_configured: self.is_storage_configured(),
             sync_root_configured: self.effective_nextcloud_sync_root().is_some(),
             platform: std::env::consts::OS.to_owned(),
             csp_enforced: self.csp_enforced,
@@ -3209,7 +3405,7 @@ impl DesktopAppState {
 
     fn effective_nextcloud_sync_root(&self) -> Option<&Path> {
         match &self.config.storage_backend {
-            StorageBackendConfig::Nextcloud { sync_root } => {
+            StorageBackendConfig::NextcloudLocal { sync_root } => {
                 sync_root.as_deref().or(self.config.sync_root.as_deref())
             }
             _ => None,
@@ -3840,9 +4036,14 @@ impl DesktopAppState {
         }
         let configured = self.get_or_init_configured_backend()?;
         match configured {
-            ConfiguredStorageBackend::Nextcloud(nextcloud) => {
+            ConfiguredStorageBackend::NextcloudLocal(nextcloud) => {
                 nextcloud.mount_workspace(&storage_ws).await?;
                 let conflicts = nextcloud.list_conflicts(&storage_ws)?;
+                Ok((nextcloud as Arc<dyn StorageBackend>, conflicts))
+            }
+            ConfiguredStorageBackend::NextcloudWebDav(nextcloud) => {
+                nextcloud.mount_workspace(&storage_ws).await?;
+                let conflicts = nextcloud.list_conflicts(&storage_ws).await?;
                 Ok((nextcloud as Arc<dyn StorageBackend>, conflicts))
             }
             ConfiguredStorageBackend::Generic(backend) => {
@@ -4603,7 +4804,7 @@ mod tests {
             nextcloud_url: "http://127.0.0.1:8088".to_owned(),
             config_dir: tmp.path().join("cfg"),
             sync_root: Some(tmp.path().join("sync")),
-            storage_backend: StorageBackendConfig::default(),
+            storage_backend: StorageBackendConfig::NextcloudLocal { sync_root: None },
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
@@ -4845,28 +5046,118 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_backend_config_parses_and_builds_all_four_backends_and_redacts_secrets() {
+    #[allow(clippy::too_many_lines)]
+    async fn storage_backend_config_parses_and_builds_all_five_backends_and_redacts_secrets() {
         let tmp = tempdir().unwrap();
         let sync_dir = tmp.path().join("nextcloud-sync");
         fs::create_dir_all(&sync_dir).unwrap();
         let sync_str = sync_dir.to_string_lossy().into_owned();
 
-        // 1. Default / Nextcloud
+        // 0. Bare default startup (no backend or WebDAV env vars): boots cleanly as unconfigured `nextcloud`.
+        let bare_cfg =
+            DesktopRuntimeConfig::from_env_lookup(env_lookup(&[]), tmp.path().join("cfg-bare"))
+                .unwrap();
+        assert_eq!(bare_cfg.storage_backend.kind(), "nextcloud");
+        assert!(matches!(
+            bare_cfg.storage_backend.build_storage_backend(None),
+            Err(DesktopError::Config(_))
+        ));
+        let bare_state = DesktopAppState::new(bare_cfg).unwrap();
+        let bare_status = bare_state.app_status();
+        assert_eq!(bare_status.storage_backend, "nextcloud");
+        assert!(!bare_status.storage_configured);
+        assert!(!bare_status.sync_root_configured);
+
+        // 1a. Direct Nextcloud WebDAV (Basic App Password, HTTPS default, with secret redaction check)
+        let nc_app_pass = "NC_APP_PASSWORD_SECRET_CANARY_11111";
         let nc_cfg = DesktopRuntimeConfig::from_env_lookup(
-            env_lookup(&[("VEIL_SYNC_ROOT", &sync_str)]),
-            tmp.path().join("cfg-nc"),
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com/nextcloud"),
+                ("VEIL_NEXTCLOUD_USER", "alice"),
+                ("VEIL_NEXTCLOUD_APP_PASSWORD", nc_app_pass),
+                ("VEIL_NEXTCLOUD_ROOT_PATH", "VeilVault"),
+            ]),
+            tmp.path().join("cfg-nc-basic"),
         )
         .unwrap();
         assert_eq!(nc_cfg.storage_backend.kind(), "nextcloud");
-        let nc_backend = nc_cfg
-            .storage_backend
-            .build_storage_backend(nc_cfg.sync_root.as_deref())
-            .unwrap();
+        let nc_dbg = format!("{:?}", nc_cfg.storage_backend);
+        assert!(nc_dbg.contains("[REDACTED]"));
+        assert!(!nc_dbg.contains(nc_app_pass));
+        let nc_backend = nc_cfg.storage_backend.build_storage_backend(None).unwrap();
         assert_eq!(nc_backend.mounted_workspaces().await.unwrap().len(), 0);
         let nc_state = DesktopAppState::new(nc_cfg).unwrap();
-        assert_eq!(nc_state.app_status().storage_backend, "nextcloud");
+        let nc_status = nc_state.app_status();
+        assert_eq!(nc_status.storage_backend, "nextcloud");
+        assert!(nc_status.storage_configured);
+        assert!(!nc_status.sync_root_configured);
+        assert_eq!(
+            nc_status.nextcloud_url,
+            "https://cloud.example.com/nextcloud"
+        );
+        let nc_status_json = serde_json::to_string(&nc_status).unwrap();
+        assert!(!nc_status_json.contains(nc_app_pass));
+        assert!(!format!("{nc_state:?}").contains(nc_app_pass));
 
-        // 2. S3 (with secret redaction check)
+        // 1b. Direct Nextcloud WebDAV (Bearer Token, unset VEIL_STORAGE_BACKEND auto-detected)
+        let nc_bearer = "NC_BEARER_TOKEN_SECRET_CANARY_22222";
+        let nc_bearer_cfg = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                ("VEIL_NEXTCLOUD_USER", "bob"),
+                ("VEIL_NEXTCLOUD_BEARER_TOKEN", nc_bearer),
+            ]),
+            tmp.path().join("cfg-nc-bearer"),
+        )
+        .unwrap();
+        assert_eq!(nc_bearer_cfg.storage_backend.kind(), "nextcloud");
+        let nc_bearer_dbg = format!("{:?}", nc_bearer_cfg.storage_backend);
+        assert!(nc_bearer_dbg.contains("[REDACTED]"));
+        assert!(!nc_bearer_dbg.contains(nc_bearer));
+        let nc_bearer_backend = nc_bearer_cfg
+            .storage_backend
+            .build_storage_backend(None)
+            .unwrap();
+        assert_eq!(
+            nc_bearer_backend.mounted_workspaces().await.unwrap().len(),
+            0
+        );
+        let nc_bearer_state = DesktopAppState::new(nc_bearer_cfg).unwrap();
+        let nc_bearer_status = nc_bearer_state.app_status();
+        assert_eq!(nc_bearer_status.storage_backend, "nextcloud");
+        assert!(nc_bearer_status.storage_configured);
+        assert!(!nc_bearer_status.sync_root_configured);
+        assert!(
+            !serde_json::to_string(&nc_bearer_status)
+                .unwrap()
+                .contains(nc_bearer)
+        );
+
+        // 2. Opt-in Nextcloud Local (`nextcloud-local` and `nextcloud_local` alias)
+        for local_kind in ["nextcloud-local", "nextcloud_local"] {
+            let local_cfg = DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", local_kind),
+                    ("VEIL_SYNC_ROOT", &sync_str),
+                ]),
+                tmp.path().join(format!("cfg-{local_kind}")),
+            )
+            .unwrap();
+            assert_eq!(local_cfg.storage_backend.kind(), "nextcloud-local");
+            let local_backend = local_cfg
+                .storage_backend
+                .build_storage_backend(local_cfg.sync_root.as_deref())
+                .unwrap();
+            assert_eq!(local_backend.mounted_workspaces().await.unwrap().len(), 0);
+            let local_state = DesktopAppState::new(local_cfg).unwrap();
+            let local_status = local_state.app_status();
+            assert_eq!(local_status.storage_backend, "nextcloud-local");
+            assert!(local_status.storage_configured);
+            assert!(local_status.sync_root_configured);
+        }
+
+        // 3. S3 (with secret redaction check)
         let s3_secret = "S3_SUPER_SECRET_ACCESS_KEY_99999";
         let s3_access = "AKIA_VEIL_TEST_KEY_ID_99999";
         let s3_session = "S3_SESSION_TOKEN_SECRET_99999";
@@ -4893,9 +5184,12 @@ mod tests {
         let s3_backend = s3_cfg.storage_backend.build_storage_backend(None).unwrap();
         assert_eq!(s3_backend.mounted_workspaces().await.unwrap().len(), 0);
         let s3_state = DesktopAppState::new(s3_cfg).unwrap();
-        assert_eq!(s3_state.app_status().storage_backend, "s3");
+        let s3_status = s3_state.app_status();
+        assert_eq!(s3_status.storage_backend, "s3");
+        assert!(s3_status.storage_configured);
+        assert!(!s3_status.sync_root_configured);
 
-        // 3. OneDrive (with secret redaction check)
+        // 4. OneDrive (with secret redaction check)
         let od_token = "ONEDRIVE_BEARER_SECRET_TOKEN_77777";
         let od_cfg = DesktopRuntimeConfig::from_env_lookup(
             env_lookup(&[
@@ -4914,9 +5208,12 @@ mod tests {
         let od_backend = od_cfg.storage_backend.build_storage_backend(None).unwrap();
         assert_eq!(od_backend.mounted_workspaces().await.unwrap().len(), 0);
         let od_state = DesktopAppState::new(od_cfg).unwrap();
-        assert_eq!(od_state.app_status().storage_backend, "onedrive");
+        let od_status = od_state.app_status();
+        assert_eq!(od_status.storage_backend, "onedrive");
+        assert!(od_status.storage_configured);
+        assert!(!od_status.sync_root_configured);
 
-        // 4. Google Drive (with secret redaction check + shared drive support)
+        // 5. Google Drive (with secret redaction check + shared drive support)
         let gd_token = "GDRIVE_OAUTH_SECRET_TOKEN_88888";
         let gd_cfg = DesktopRuntimeConfig::from_env_lookup(
             env_lookup(&[
@@ -4936,7 +5233,10 @@ mod tests {
         let gd_backend = gd_cfg.storage_backend.build_storage_backend(None).unwrap();
         assert_eq!(gd_backend.mounted_workspaces().await.unwrap().len(), 0);
         let gd_state = DesktopAppState::new(gd_cfg).unwrap();
-        assert_eq!(gd_state.app_status().storage_backend, "gdrive");
+        let gd_status = gd_state.app_status();
+        assert_eq!(gd_status.storage_backend, "gdrive");
+        assert!(gd_status.storage_configured);
+        assert!(!gd_status.sync_root_configured);
     }
 
     #[test]
@@ -5259,9 +5559,19 @@ mod tests {
             DesktopRuntimeConfig::from_env_lookup(
                 env_lookup(&[
                     ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                    ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                    ("VEIL_NEXTCLOUD_USER", "alice"),
+                    ("VEIL_NEXTCLOUD_APP_PASSWORD", "app-pass-12345"),
+                ]),
+                tmp.path().join("cfg-nc-webdav"),
+            )
+            .unwrap(),
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "nextcloud-local"),
                     ("VEIL_SYNC_ROOT", &sync_dir_str),
                 ]),
-                tmp.path().join("cfg-nc"),
+                tmp.path().join("cfg-nc-local"),
             )
             .unwrap(),
             DesktopRuntimeConfig::from_env_lookup(
@@ -5301,7 +5611,233 @@ mod tests {
                 state.storage_backend().is_some(),
                 "storage_backend() must lazily initialize before first mount for `{kind}`"
             );
+            assert!(
+                state.app_status().storage_configured,
+                "storage_configured must be true for `{kind}`"
+            );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn nextcloud_webdav_config_enforces_https_loopback_xor_credentials_redaction_and_no_disk_scan()
+    {
+        let tmp = tempdir().unwrap();
+
+        // 1. Explicit `VEIL_STORAGE_BACKEND=nextcloud` fails closed when URL, user, or creds are missing.
+        for incomplete in [
+            &[("VEIL_STORAGE_BACKEND", "nextcloud")][..],
+            &[
+                ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+            ][..],
+            &[
+                ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                ("VEIL_NEXTCLOUD_USER", "alice"),
+            ][..],
+            // Unset VEIL_STORAGE_BACKEND with any WebDAV env var must also fail closed.
+            &[("VEIL_NEXTCLOUD_USER", "alice")][..],
+            &[("VEIL_NEXTCLOUD_APP_PASSWORD", "orphan-pass")][..],
+            &[("VEIL_NEXTCLOUD_ROOT_PATH", "CustomVeil")][..],
+            &[("VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP", "true")][..],
+        ] {
+            let res = DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(incomplete),
+                tmp.path().join("cfg-nc-incomplete"),
+            );
+            assert!(
+                matches!(res, Err(DesktopError::Config(_))),
+                "expected incomplete WebDAV env {incomplete:?} to fail closed"
+            );
+        }
+
+        // 2. Both app password and bearer token set simultaneously must fail closed without leaking either.
+        let both_err = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                ("VEIL_NEXTCLOUD_USER", "alice"),
+                ("VEIL_NEXTCLOUD_APP_PASSWORD", "BOTH_PASS_CANARY_1"),
+                ("VEIL_NEXTCLOUD_BEARER_TOKEN", "BOTH_BEARER_CANARY_2"),
+            ]),
+            tmp.path().join("cfg-nc-both"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!both_err.contains("BOTH_PASS_CANARY_1"));
+        assert!(!both_err.contains("BOTH_BEARER_CANARY_2"));
+
+        // 3. HTTPS-only by default: even loopback http:// is rejected without VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP=true.
+        assert!(matches!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                    ("VEIL_NEXTCLOUD_URL", "http://127.0.0.1:8088"),
+                    ("VEIL_NEXTCLOUD_USER", "alice"),
+                    ("VEIL_NEXTCLOUD_APP_PASSWORD", "secret-pass"),
+                ]),
+                tmp.path().join("cfg-nc-http-denied"),
+            ),
+            Err(DesktopError::Config(_))
+        ));
+
+        // 4. Loopback http:// succeeds ONLY with explicit VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP=true.
+        for loopback_url in [
+            "http://127.0.0.1:8088",
+            "http://localhost:8088",
+            "http://[::1]:8088",
+        ] {
+            let ok = DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                    ("VEIL_NEXTCLOUD_URL", loopback_url),
+                    ("VEIL_NEXTCLOUD_USER", "alice"),
+                    ("VEIL_NEXTCLOUD_APP_PASSWORD", "secret-pass"),
+                    ("VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP", "true"),
+                ]),
+                tmp.path().join("cfg-nc-loopback-ok"),
+            );
+            assert!(
+                ok.is_ok(),
+                "expected loopback {loopback_url} with opt-in to succeed: {ok:?}"
+            );
+        }
+
+        // 5. Non-loopback http:// MUST fail closed even if VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP=true.
+        let non_loopback_cfg = DesktopRuntimeConfig {
+            server_url: "https://veil.example.com".to_owned(),
+            nextcloud_url: "https://cloud.example.com".to_owned(),
+            config_dir: tmp.path().join("cfg-nc-remote-http"),
+            sync_root: None,
+            storage_backend: StorageBackendConfig::Nextcloud(Some(Box::new(
+                NextcloudWebDavConfig::with_app_password(
+                    "http://cloud.example.com",
+                    "alice",
+                    "secret-pass",
+                )
+                .with_allow_insecure_http(true),
+            ))),
+            sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            pinned_capability_key_fingerprint: None,
+            kdf_params: KdfParams::owasp_recommended(),
+        };
+        assert!(matches!(
+            DesktopAppState::new(non_loopback_cfg),
+            Err(DesktopError::Config(_))
+        ));
+
+        // 6. Control chars, whitespace-only secrets, invalid bearer tokens, and traversal root paths fail closed & redact.
+        let bad_cases: &[(&str, &str)] = &[
+            ("VEIL_NEXTCLOUD_USER", "alice\r\nX-Inject: 1"),
+            (
+                "VEIL_NEXTCLOUD_APP_PASSWORD",
+                "NC_PASS_CANARY\r\nX-Inject: 1",
+            ),
+            ("VEIL_NEXTCLOUD_APP_PASSWORD", "    "),
+            ("VEIL_NEXTCLOUD_ROOT_PATH", "../etc/passwd"),
+            ("VEIL_NEXTCLOUD_ROOT_PATH", "Veil\r\nBad"),
+        ];
+        for &(field, bad_val) in bad_cases {
+            let mut vars = vec![
+                ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                ("VEIL_NEXTCLOUD_USER", "alice"),
+                ("VEIL_NEXTCLOUD_APP_PASSWORD", "valid-pass"),
+            ];
+            if let Some(entry) = vars.iter_mut().find(|(k, _)| *k == field) {
+                entry.1 = bad_val;
+            } else {
+                vars.push((field, bad_val));
+            }
+            let err = DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&vars),
+                tmp.path().join("cfg-nc-bad-field"),
+            )
+            .unwrap_err();
+            let rendered = format!("{err} | {err:?}");
+            assert!(matches!(err, DesktopError::Config(_)));
+            assert!(
+                !rendered.contains("NC_PASS_CANARY") && !rendered.contains("X-Inject"),
+                "error for {field} leaked secret payload: {rendered}"
+            );
+        }
+
+        let bad_bearer_err = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                ("VEIL_NEXTCLOUD_USER", "alice"),
+                ("VEIL_NEXTCLOUD_BEARER_TOKEN", "NC_BEARER_CANARY has space"),
+            ]),
+            tmp.path().join("cfg-nc-bad-bearer"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!bad_bearer_err.contains("NC_BEARER_CANARY"));
+
+        // 7. Custom CA PEM path validation for Nextcloud WebDAV.
+        let bad_pem = tmp.path().join("nc-bad.pem");
+        fs::write(&bad_pem, b"NOT A PEM").unwrap();
+        let good_pem = tmp.path().join("nc-good.pem");
+        fs::write(
+            &good_pem,
+            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let bad_pem_str = bad_pem.to_string_lossy().into_owned();
+        assert!(matches!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                    ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                    ("VEIL_NEXTCLOUD_USER", "alice"),
+                    ("VEIL_NEXTCLOUD_APP_PASSWORD", "valid-pass"),
+                    ("VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH", &bad_pem_str),
+                ]),
+                tmp.path().join("cfg-nc-bad-pem"),
+            ),
+            Err(DesktopError::Config(_))
+        ));
+        let good_pem_str = good_pem.to_string_lossy().into_owned();
+        assert!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[
+                    ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                    ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                    ("VEIL_NEXTCLOUD_USER", "alice"),
+                    ("VEIL_NEXTCLOUD_APP_PASSWORD", "valid-pass"),
+                    ("VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH", &good_pem_str),
+                ]),
+                tmp.path().join("cfg-nc-good-pem"),
+            )
+            .is_ok()
+        );
+
+        // 8. In direct Nextcloud WebDAV mode, `discover_local_workspaces()` MUST NOT scan `<sync_root>/Veil/`.
+        let fake_sync = tmp.path().join("ignored-sync-dir");
+        let sync_ws = veil_crypto::WorkspaceId::random().as_str().to_owned();
+        fs::create_dir_all(fake_sync.join(NEXTCLOUD_VEIL_ROOT_DIR).join(&sync_ws)).unwrap();
+        let fake_sync_str = fake_sync.to_string_lossy().into_owned();
+        let webdav_cfg = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                ("VEIL_NEXTCLOUD_URL", "https://cloud.example.com"),
+                ("VEIL_NEXTCLOUD_USER", "alice"),
+                ("VEIL_NEXTCLOUD_APP_PASSWORD", "valid-pass"),
+                ("VEIL_SYNC_ROOT", &fake_sync_str),
+            ]),
+            tmp.path().join("cfg-nc-nodisk"),
+        )
+        .unwrap();
+        let webdav_state = DesktopAppState::new(webdav_cfg).unwrap();
+        assert!(webdav_state.sync_root().is_none());
+        assert!(!webdav_state.app_status().sync_root_configured);
+        assert!(webdav_state.app_status().storage_configured);
+        assert!(
+            webdav_state.discover_local_workspaces().is_empty(),
+            "direct WebDAV mode must not scan local sync_root directories"
+        );
     }
 
     #[test]
@@ -5336,7 +5872,7 @@ mod tests {
                 nextcloud_url: bad.to_owned(),
                 config_dir: tmp.path().join("cfg-nc-direct"),
                 sync_root: None,
-                storage_backend: StorageBackendConfig::Nextcloud { sync_root: None },
+                storage_backend: StorageBackendConfig::Nextcloud(None),
                 sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::owasp_recommended(),
@@ -5362,7 +5898,7 @@ mod tests {
             nextcloud_url: "http://127.0.0.1:8088".to_owned(),
             config_dir: tmp.path().join("cfg-srv-direct"),
             sync_root: None,
-            storage_backend: StorageBackendConfig::Nextcloud { sync_root: None },
+            storage_backend: StorageBackendConfig::Nextcloud(None),
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::owasp_recommended(),
@@ -5563,6 +6099,30 @@ mod tests {
             tmp.path().join("cfg-gd-nonutf8"),
         );
         assert!(matches!(gd_res, Err(DesktopError::Config(_))));
+
+        for nc_key in [
+            "VEIL_NEXTCLOUD_USER",
+            "VEIL_NEXTCLOUD_APP_PASSWORD",
+            "VEIL_NEXTCLOUD_BEARER_TOKEN",
+            "VEIL_NEXTCLOUD_ROOT_PATH",
+        ] {
+            let bad_nc = bad_val(b"ncval");
+            let nc_res = DesktopRuntimeConfig::from_env_os_lookup(
+                |k| match k {
+                    "VEIL_STORAGE_BACKEND" => Some(OsString::from("nextcloud")),
+                    "VEIL_NEXTCLOUD_URL" => Some(OsString::from("https://cloud.example.com")),
+                    key if key == nc_key => Some(bad_nc.clone()),
+                    "VEIL_NEXTCLOUD_USER" => Some(OsString::from("alice")),
+                    "VEIL_NEXTCLOUD_APP_PASSWORD" => Some(OsString::from("valid-pass")),
+                    _ => None,
+                },
+                tmp.path().join("cfg-nc-nonutf8"),
+            );
+            assert!(
+                matches!(nc_res, Err(DesktopError::Config(_))),
+                "expected non-UTF-8 `{nc_key}` to fail closed"
+            );
+        }
     }
 
     #[test]
@@ -5652,7 +6212,7 @@ mod tests {
             nextcloud_url: "http://127.0.0.1:18088".to_owned(),
             config_dir: tmp.path().join("cfg"),
             sync_root: Some(tmp.path().join("sync")),
-            storage_backend: StorageBackendConfig::default(),
+            storage_backend: StorageBackendConfig::NextcloudLocal { sync_root: None },
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),

@@ -36,6 +36,7 @@ export interface AppStatusDto {
   server_url: string;
   nextcloud_url: string;
   storage_backend?: string;
+  storage_configured?: boolean;
   sync_root_configured: boolean;
   platform: string;
   csp_enforced: boolean;
