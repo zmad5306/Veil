@@ -865,7 +865,7 @@ mod tests {
     fn session_store_enforces_owner_only_permissions_redacts_debug_and_clears() {
         let tmp = tempdir().unwrap();
         let config_dir = tmp.path().join("veil-cfg");
-        let store = SessionStore::new(config_dir.clone());
+        let store = SessionStore::new(config_dir);
 
         let now = Utc::now();
         let mut session = LocalSession {
@@ -897,7 +897,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let dir_mode = fs::metadata(&config_dir).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(store.config_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             let file_mode = fs::metadata(store.session_path())
                 .unwrap()
                 .permissions()

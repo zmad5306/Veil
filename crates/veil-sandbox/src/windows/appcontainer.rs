@@ -2657,7 +2657,7 @@ mod win32_appcontainer {
         if meta.file_type().is_symlink()
             || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
         {
-            return Err(SandboxError::InvalidConfig(
+            return Err(SandboxError::InvalidSpawnSpec(
                 "refusing to apply protected owner-only DACL to symbolic link or reparse point"
                     .to_owned(),
             ));
@@ -2787,7 +2787,7 @@ mod win32_appcontainer {
         old_dacl: *const ACL,
     ) -> Result<(*mut ACL, LocalFreeGuard), SandboxError> {
         let count = u32::try_from(entries.len()).map_err(|_| {
-            SandboxError::InvalidConfig("EXPLICIT_ACCESS_W slice length overflow".to_owned())
+            SandboxError::SpawnFailed("EXPLICIT_ACCESS_W slice length overflow".to_owned())
         })?;
         let mut new_dacl: *mut ACL = ptr::null_mut();
         // SAFETY: `entries` points to `count` initialized `EXPLICIT_ACCESS_W` structs and
@@ -2854,7 +2854,7 @@ mod win32_appcontainer {
             )
         };
         let _guard = LocalFreeGuard { ptr: sd };
-        if rc != ERROR_SUCCESS || sd.is_null() {
+        if rc != ERROR_SUCCESS || sd.is_null() || dacl.is_null() {
             return Err(SandboxError::SpawnFailed(format!(
                 "GetNamedSecurityInfoW failed with Win32 error {rc}"
             )));
