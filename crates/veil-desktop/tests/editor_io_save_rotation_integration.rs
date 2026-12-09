@@ -717,7 +717,7 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_alice_s1".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -785,7 +785,7 @@ async fn scenario_1_in_memory_open_edit_save_close_writes_zero_plaintext_to_disk
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: opened.document.document_session_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s1".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1150,7 +1150,7 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_alice_s3".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1178,7 +1178,7 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s3".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1213,7 +1213,7 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s3".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1268,7 +1268,7 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s3".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1305,7 +1305,7 @@ async fn scenario_3_atomic_save_generates_unique_csprng_nonces_and_roundtrips() 
                 workspace_id: ws_id,
                 resource_id: res_id,
                 device_id: Some("dev_alice_s3".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1493,7 +1493,7 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_alice_s4".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1521,7 +1521,7 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s4".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -1557,7 +1557,7 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some("dev_alice_s4".to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -1590,7 +1590,7 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s4".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1643,7 +1643,7 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s4".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -1706,7 +1706,7 @@ async fn scenario_4_key_rotation_advances_key_version_updates_manifest_and_rolls
                 workspace_id: ws_id,
                 resource_id: res_id,
                 device_id: Some("dev_alice_s4".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1798,7 +1798,7 @@ async fn scenario_5_optimistic_concurrency_conflict_preserves_remote_ciphertext_
                 workspace_id: ws_id.clone(),
                 resource_id: res_id,
                 device_id: Some("dev_alice_s5".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1849,7 +1849,7 @@ async fn scenario_5_optimistic_concurrency_conflict_preserves_remote_ciphertext_
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s5".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1870,7 +1870,7 @@ async fn scenario_5_optimistic_concurrency_conflict_preserves_remote_ciphertext_
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s5".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -2039,7 +2039,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 workspace_id: ws_id.clone(),
                 resource_id: txt_a_res.clone(),
                 device_id: Some("dev_bob_s6".to_owned()),
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_session),
                 close_previous_editor_sessions: true,
             },
@@ -2062,7 +2062,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
             workspace_id: ws_id.clone(),
             resource_id: txt_a_res.clone(),
             device_id: Some("dev_bob_s6".to_owned()),
-            passphrase: SecretText::new(bob_pass),
+            passphrase: Some(SecretText::new(bob_pass)),
         })
         .await
         .unwrap();
@@ -2073,7 +2073,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
             &bob_editor,
             EditorSaveDocumentRequest {
                 document_session_id: bob_view_doc.document_session_id,
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 device_id: Some("dev_bob_s6".to_owned()),
                 expected_session_id: Some(bob_session),
                 rotate_key: false,
@@ -2109,7 +2109,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 workspace_id: ws_id.clone(),
                 resource_id: pdf_res.clone(),
                 device_id: Some("dev_alice_s6".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session),
                 close_previous_editor_sessions: true,
             },
@@ -2126,7 +2126,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
             workspace_id: ws_id.clone(),
             resource_id: pdf_res,
             device_id: Some("dev_alice_s6".to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -2136,7 +2136,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
             &alice_editor,
             EditorSaveDocumentRequest {
                 document_session_id: opened_pdf.document_session_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s6".to_owned()),
                 expected_session_id: Some(alice_session),
                 rotate_key: false,
@@ -2159,7 +2159,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 workspace_id: ws_id.clone(),
                 resource_id: txt_a_res.clone(),
                 device_id: Some("dev_alice_s6".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session),
                 close_previous_editor_sessions: true,
             },
@@ -2177,7 +2177,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
             &alice_editor,
             EditorSaveDocumentRequest {
                 document_session_id: open_a.document.document_session_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s6".to_owned()),
                 expected_session_id: Some(Uuid::new_v4()),
                 rotate_key: false,
@@ -2199,7 +2199,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 workspace_id: ws_id.clone(),
                 resource_id: txt_b_res.clone(),
                 device_id: Some("dev_alice_s6".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session),
                 close_previous_editor_sessions: true,
             },
@@ -2236,7 +2236,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 workspace_id: ws_id.clone(),
                 resource_id: txt_a_res.clone(),
                 device_id: Some("dev_alice_s6".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session),
                 close_previous_editor_sessions: true,
             },
@@ -2257,7 +2257,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
             &alice_editor,
             EditorSaveDocumentRequest {
                 document_session_id: open_lock.document.document_session_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s6".to_owned()),
                 expected_session_id: Some(alice_session),
                 rotate_key: false,
@@ -2287,7 +2287,7 @@ async fn scenario_6_view_only_pdf_session_race_rejection_and_lifecycle_zeroizati
                 workspace_id: ws_id,
                 resource_id: txt_a_res,
                 device_id: Some("dev_alice_s6".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_session_2),
                 close_previous_editor_sessions: true,
             },
@@ -2620,7 +2620,7 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_bob_s7".to_owned()),
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_sess),
                 close_previous_editor_sessions: true,
             },
@@ -2644,7 +2644,7 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
             &bob_editor,
             EditorSaveDocumentRequest {
                 document_session_id: bob_open_1.document.document_session_id,
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 device_id: Some("dev_bob_s7".to_owned()),
                 expected_session_id: Some(bob_sess),
                 rotate_key: true,
@@ -2670,7 +2670,7 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_alice_s7".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_sess),
                 close_previous_editor_sessions: true,
             },
@@ -2702,7 +2702,7 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
             &alice_editor,
             EditorSaveDocumentRequest {
                 document_session_id: alice_open_2.document.document_session_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s7".to_owned()),
                 expected_session_id: Some(alice_sess),
                 rotate_key: true,
@@ -2725,7 +2725,7 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_bob_s7".to_owned()),
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_sess),
                 close_previous_editor_sessions: true,
             },
@@ -2746,7 +2746,7 @@ async fn scenario_7_multi_user_key_rotation_preserves_owner_and_alternating_coll
             workspace_id: ws_id,
             resource_id: res_id,
             device_id: Some("dev_charlie_s7".to_owned()),
-            passphrase: SecretText::new(charlie_pass),
+            passphrase: Some(SecretText::new(charlie_pass)),
         })
         .await
         .unwrap();
@@ -2850,7 +2850,7 @@ async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_w
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_alice_s8".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -2907,7 +2907,7 @@ async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_w
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s8".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -2953,7 +2953,7 @@ async fn scenario_8_lock_session_mid_rotation_after_put_blob_atomic_rolls_back_w
                 workspace_id: ws_id,
                 resource_id: res_id,
                 device_id: Some("dev_alice_s8".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_2),
                 close_previous_editor_sessions: true,
             },
@@ -3044,7 +3044,7 @@ async fn scenario_9_post_rotation_manifest_update_failure_syncs_local_editor_ses
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_alice_s9".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -3091,7 +3091,7 @@ async fn scenario_9_post_rotation_manifest_update_failure_syncs_local_editor_ses
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s9".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -3137,7 +3137,7 @@ async fn scenario_9_post_rotation_manifest_update_failure_syncs_local_editor_ses
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s9".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -3246,7 +3246,7 @@ async fn scenario_10_concurrent_standard_save_mid_rotation_rolls_back_and_surfac
                 workspace_id: ws_id.clone(),
                 resource_id: res_id,
                 device_id: Some("dev_alice_s10".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -3317,7 +3317,7 @@ async fn scenario_10_concurrent_standard_save_mid_rotation_rolls_back_and_surfac
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: doc_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s10".to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -3457,7 +3457,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 workspace_id: ws_id.clone(),
                 resource_id: doc_a_res.clone(),
                 device_id: Some("dev_alice_s11".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -3486,7 +3486,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 workspace_id: ws_id.clone(),
                 resource_id: pdf_res,
                 device_id: Some("dev_alice_s11".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -3506,7 +3506,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 workspace_id: ws_id,
                 resource_id: doc_b_res,
                 device_id: Some("dev_alice_s11".to_owned()),
-                passphrase: SecretText::new("WrongPassphrase!00"),
+                passphrase: Some(SecretText::new("WrongPassphrase!00")),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -3583,7 +3583,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
                 workspace_id: opened_a.document.workspace_id,
                 resource_id: skew_res_id,
                 device_id: Some("dev_alice_s11".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(skewed_sess),
                 close_previous_editor_sessions: true,
             },
@@ -3607,7 +3607,7 @@ async fn scenario_11_failed_open_preserves_unsaved_editor_session_and_clock_skew
             &skewed_editor,
             EditorSaveDocumentRequest {
                 document_session_id: skewed_open.document.document_session_id,
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 device_id: Some("dev_alice_s11".to_owned()),
                 expected_session_id: Some(skewed_sess),
                 rotate_key: false,
@@ -3958,7 +3958,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some("dev_charlie_s12".to_owned()),
-            passphrase: SecretText::new(charlie_pass),
+            passphrase: Some(SecretText::new(charlie_pass)),
         })
         .await
         .unwrap();
@@ -3969,7 +3969,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
             workspace_id: ws_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some("dev_charlie_s12".to_owned()),
-            passphrase: SecretText::new(charlie_pass),
+            passphrase: Some(SecretText::new(charlie_pass)),
         })
         .await
         .unwrap_err();
@@ -3987,7 +3987,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_bob_s12".to_owned()),
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_sess),
                 close_previous_editor_sessions: true,
             },
@@ -4011,7 +4011,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
             &bob_editor,
             EditorSaveDocumentRequest {
                 document_session_id: bob_open.document.document_session_id,
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 device_id: Some("dev_bob_s12".to_owned()),
                 expected_session_id: Some(bob_sess),
                 rotate_key: true,
@@ -4035,7 +4035,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
             workspace_id: ws_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some("dev_charlie_s12".to_owned()),
-            passphrase: SecretText::new(charlie_pass),
+            passphrase: Some(SecretText::new(charlie_pass)),
         })
         .await
         .unwrap_err();
@@ -4053,7 +4053,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_alice_s12".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(alice_sess),
                 close_previous_editor_sessions: true,
             },
@@ -4076,7 +4076,7 @@ async fn scenario_12_resource_revoked_collaborator_is_not_resurrected_on_key_rot
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_bob_s12".to_owned()),
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_sess),
                 close_previous_editor_sessions: true,
             },
@@ -4384,7 +4384,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_dave_s13".to_owned()),
-                passphrase: SecretText::new(dave_pass),
+                passphrase: Some(SecretText::new(dave_pass)),
                 expected_session_id: Some(dave_sess),
                 close_previous_editor_sessions: true,
             },
@@ -4408,7 +4408,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
             &dave_editor,
             EditorSaveDocumentRequest {
                 document_session_id: dave_open.document.document_session_id,
-                passphrase: SecretText::new(dave_pass),
+                passphrase: Some(SecretText::new(dave_pass)),
                 device_id: Some("dev_dave_s13".to_owned()),
                 expected_session_id: Some(dave_sess),
                 rotate_key: true,
@@ -4467,7 +4467,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_bob_s13".to_owned()),
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_403_sess),
                 close_previous_editor_sessions: true,
             },
@@ -4492,7 +4492,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
             &bob_403_editor,
             EditorSaveDocumentRequest {
                 document_session_id: bob_open.document.document_session_id,
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 device_id: Some("dev_bob_s13".to_owned()),
                 expected_session_id: Some(bob_403_sess),
                 rotate_key: true,
@@ -4543,7 +4543,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
             workspace_id: ws_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some("dev_alice_s13".to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -4586,7 +4586,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some("dev_bob_s13".to_owned()),
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 expected_session_id: Some(bob_404_sess),
                 close_previous_editor_sessions: true,
             },
@@ -4611,7 +4611,7 @@ async fn scenario_13_key_rotating_save_fails_closed_on_http_403_and_prunes_only_
             &bob_404_editor,
             EditorSaveDocumentRequest {
                 document_session_id: bob_404_open.document.document_session_id,
-                passphrase: SecretText::new(bob_pass),
+                passphrase: Some(SecretText::new(bob_pass)),
                 device_id: Some("dev_bob_s13".to_owned()),
                 expected_session_id: Some(bob_404_sess),
                 rotate_key: true,
@@ -4784,7 +4784,7 @@ async fn scenario_14_editor_io_open_enforces_mandatory_watermark_before_plaintex
                 workspace_id: ws_id.clone(),
                 resource_id: res_a,
                 device_id: Some("dev_alice_s14".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(sess),
                 close_previous_editor_sessions: true,
             },
@@ -4817,7 +4817,7 @@ async fn scenario_14_editor_io_open_enforces_mandatory_watermark_before_plaintex
                 workspace_id: ws_id,
                 resource_id: res_b,
                 device_id: Some("dev_alice_s14".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 expected_session_id: Some(sess),
                 close_previous_editor_sessions: true,
             },
@@ -4886,7 +4886,7 @@ async fn scenario_14_editor_io_open_enforces_mandatory_watermark_before_plaintex
                 document_session_id: opened_a.document.document_session_id,
                 expected_session_id: Some(sess),
                 device_id: Some("dev_alice_s14".to_owned()),
-                passphrase: SecretText::new(alice_pass),
+                passphrase: Some(SecretText::new(alice_pass)),
                 rotate_key: false,
                 cipher_suite: None,
                 additional_recipient_users: Vec::new(),
@@ -5099,7 +5099,7 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
             workspace_id: ws_id.clone(),
             resource_id: res_opt.clone(),
             device_id: Some("dev_alice_s15".to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -5142,7 +5142,7 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
             workspace_id: ws_id.clone(),
             resource_id: res_opt.clone(),
             device_id: Some("dev_alice_s15".to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -5232,7 +5232,7 @@ async fn scenario_15_watermark_exact_access_expiry_and_midflight_fail_closed_fal
             workspace_id: ws_id,
             resource_id: res_opt,
             device_id: Some("dev_alice_s15".to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -5477,7 +5477,7 @@ async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
             workspace_id: ws_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some("dev_alice_s16".to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -5486,7 +5486,7 @@ async fn scenario_16_watermark_exact_claim_expiry_before_access_expiry() {
             workspace_id: ws_id,
             resource_id: res_id,
             device_id: Some("dev_alice_s16".to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();

@@ -831,7 +831,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
                     workspace_id: ws,
                     resource_id: res_id,
                     device_id: Some(alice_dev.to_owned()),
-                    passphrase: SecretText::new(alice_pass),
+                    passphrase: Some(SecretText::new(alice_pass)),
                 })
                 .await
                 .unwrap()
@@ -1180,7 +1180,7 @@ async fn end_to_end_formats_editing_zero_disk_view_only_rejection_and_teardown()
             workspace_id: workspace_id.clone(),
             resource_id: txt_res_id,
             device_id: Some(bob_dev.to_owned()),
-            passphrase: SecretText::new(bob_pass),
+            passphrase: Some(SecretText::new(bob_pass)),
         })
         .await
         .unwrap();
@@ -1485,7 +1485,7 @@ async fn open_session_toctou_lock_and_close_races_fail_closed_with_zero_stranded
             workspace_id: workspace_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -1522,7 +1522,7 @@ async fn open_session_toctou_lock_and_close_races_fail_closed_with_zero_stranded
             workspace_id,
             resource_id: res_id,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -1894,7 +1894,7 @@ async fn direct_login_account_switch_purges_and_stops_prior_user_editor_backend(
             workspace_id,
             resource_id: res_id,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -2367,7 +2367,7 @@ async fn editor_runtime_enforces_mandatory_watermark_and_fail_closed_across_open
             workspace_id: ws_id,
             resource_id: res_id,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -2547,7 +2547,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             workspace_id: ws_id.clone(),
             resource_id: res_1.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -2556,7 +2556,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             workspace_id: ws_id.clone(),
             resource_id: res_2.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -2609,7 +2609,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             workspace_id: ws_id.clone(),
             resource_id: res_2.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -2651,7 +2651,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             workspace_id: ws_id.clone(),
             resource_id: res_1.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -2705,7 +2705,7 @@ async fn expired_access_token_and_capability_claim_purge_and_fail_closed_in_edit
             workspace_id: ws_id,
             resource_id: res_1,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -2935,7 +2935,7 @@ async fn strict_sandbox_posture_fails_closed_and_deflate_docx_preserves_formatti
             workspace_id: ws_id.clone(),
             resource_id: res_docx.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap_err();
@@ -2963,7 +2963,7 @@ async fn strict_sandbox_posture_fails_closed_and_deflate_docx_preserves_formatti
             workspace_id: ws_id,
             resource_id: res_docx,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -3116,7 +3116,7 @@ async fn editor_runtime_attach_hooks_teardown_fail_closed_on_display_loss_and_wa
             workspace_id: ws_id.clone(),
             resource_id: res_1,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();
@@ -3125,7 +3125,7 @@ async fn editor_runtime_attach_hooks_teardown_fail_closed_on_display_loss_and_wa
             workspace_id: ws_id,
             resource_id: res_2,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass),
+            passphrase: Some(SecretText::new(alice_pass)),
         })
         .await
         .unwrap();

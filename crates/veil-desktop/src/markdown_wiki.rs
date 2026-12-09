@@ -3311,8 +3311,11 @@ pub struct CreateWikiPageRequest {
     /// Initial UTF-8 Markdown content wrapped in zeroizing [`SecretText`].
     #[serde(default = "default_empty_secret_text")]
     pub initial_content: SecretText,
-    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
-    pub passphrase: SecretText,
+    /// Optional local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    /// When omitted, uses the active session's RAM-only unlocked vault or fails closed with
+    /// [`DesktopError::VaultLocked`].
+    #[serde(default)]
+    pub passphrase: Option<SecretText>,
     /// Optional explicit enrolled device identifier override.
     #[serde(default)]
     pub device_id: Option<String>,
@@ -3336,7 +3339,10 @@ impl fmt::Debug for CreateWikiPageRequest {
             .field("workspace_id", &self.workspace_id)
             .field("virtual_path", &"[REDACTED]")
             .field("initial_content", &"[REDACTED]")
-            .field("passphrase", &"[REDACTED]")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("device_id", &self.device_id)
             .field("expected_session_id", &self.expected_session_id)
             .field("cipher_suite", &self.cipher_suite)
@@ -3369,8 +3375,11 @@ pub struct CreateWikiSubpageRequest {
     /// Initial UTF-8 Markdown content wrapped in zeroizing [`SecretText`].
     #[serde(default = "default_empty_secret_text")]
     pub initial_content: SecretText,
-    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
-    pub passphrase: SecretText,
+    /// Optional local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    /// When omitted, uses the active session's RAM-only unlocked vault or fails closed with
+    /// [`DesktopError::VaultLocked`].
+    #[serde(default)]
+    pub passphrase: Option<SecretText>,
     /// Optional explicit enrolled device identifier override.
     #[serde(default)]
     pub device_id: Option<String>,
@@ -3395,7 +3404,10 @@ impl fmt::Debug for CreateWikiSubpageRequest {
             .field("parent_virtual_path", &"[REDACTED]")
             .field("subpage_title", &"[REDACTED]")
             .field("initial_content", &"[REDACTED]")
-            .field("passphrase", &"[REDACTED]")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("device_id", &self.device_id)
             .field("expected_session_id", &self.expected_session_id)
             .field("cipher_suite", &self.cipher_suite)
@@ -3493,7 +3505,7 @@ pub async fn wiki_create_page_inner(
     let op_registry = PurgeRegistry::new();
     let _purge_guard = ScopedPurgeGuard::new(op_registry.clone());
 
-    let passphrase_handle = op_registry.register_secret(request.passphrase);
+    let passphrase_handle = request.passphrase.map(|pw| op_registry.register_secret(pw));
     let content_handle = op_registry.register_secret(request.initial_content);
 
     // 1. Validate inputs fail-closed before touching keys/network/storage.
@@ -3523,14 +3535,17 @@ pub async fn wiki_create_page_inner(
     let (session_handle, active_session_id, initial_switch_epoch, initial_display_purge_epoch) =
         state.clone_non_expired_authenticated_session(request.expected_session_id, &op_registry)?;
 
-    // 2. Unlock local device X25519 keypair and immediately scrub passphrase.
-    let (device_id, keypair_handle) = state.resolve_and_unlock_device_keypair(
+    // 2. Acquire unlocked local device keypair and immediately scrub passphrase.
+    let (device_id, resolved_keypair) = state.resolve_and_unlock_device_keypair(
         &session_handle,
+        active_session_id,
         request.device_id.as_deref(),
-        &passphrase_handle,
+        passphrase_handle.as_ref(),
         &op_registry,
     )?;
-    passphrase_handle.purge_now();
+    if let Some(pw_handle) = passphrase_handle {
+        pw_handle.purge_now();
+    }
 
     // 3. Enforce server-signed `Editable` capability on workspace manifest BEFORE any storage write!
     state.verify_workspace_mutation_continuity(
@@ -3539,6 +3554,11 @@ pub async fn wiki_create_page_inner(
         initial_display_purge_epoch,
         initial_display_guard.as_ref(),
     )?;
+    if resolved_keypair.handle().is_purged() {
+        return Err(DesktopError::SessionLocked(
+            "desktop session locked while creating wiki page".to_owned(),
+        ));
+    }
     let Some(mctx) = unlock_manifest_with_mode(
         state,
         &op_registry,
@@ -3546,16 +3566,17 @@ pub async fn wiki_create_page_inner(
         &core_ws_id,
         &storage_ws_id,
         &device_id,
-        &keypair_handle,
+        resolved_keypair.handle(),
         Some(CapabilityAccessMode::Editable),
     )
     .await?
     else {
+        resolved_keypair.release_if_ephemeral();
         return Err(DesktopError::Config(
             "workspace manifest not initialized on server".to_owned(),
         ));
     };
-    keypair_handle.purge_now();
+    resolved_keypair.release_if_ephemeral();
 
     state.verify_workspace_mutation_continuity(
         active_session_id,
@@ -3967,7 +3988,7 @@ pub async fn wiki_create_subpage_inner(
     let op_registry = PurgeRegistry::new();
     let _purge_guard = ScopedPurgeGuard::new(op_registry.clone());
 
-    let passphrase_handle = op_registry.register_secret(request.passphrase);
+    let passphrase_handle = request.passphrase.map(|pw| op_registry.register_secret(pw));
     let content_handle = op_registry.register_secret(request.initial_content);
 
     let normalized_parent = normalize_parent_folder_or_file(&request.parent_virtual_path)?;
@@ -3997,15 +4018,18 @@ pub async fn wiki_create_subpage_inner(
     let (session_handle, active_session_id, initial_switch_epoch, initial_display_purge_epoch) =
         state.clone_non_expired_authenticated_session(request.expected_session_id, &op_registry)?;
 
-    // Unlock device keypair (retained briefly for unwrapping parent DEK if promoting a leaf page,
-    // then immediately purged before any blob commit!).
-    let (device_id, keypair_handle) = state.resolve_and_unlock_device_keypair(
+    // Acquire unlocked device keypair (retained briefly for unwrapping parent DEK if promoting
+    // a leaf page, then immediately released if ephemeral before any blob commit!).
+    let (device_id, resolved_keypair) = state.resolve_and_unlock_device_keypair(
         &session_handle,
+        active_session_id,
         request.device_id.as_deref(),
-        &passphrase_handle,
+        passphrase_handle.as_ref(),
         &op_registry,
     )?;
-    passphrase_handle.purge_now();
+    if let Some(pw_handle) = passphrase_handle {
+        pw_handle.purge_now();
+    }
 
     state.verify_workspace_mutation_continuity(
         active_session_id,
@@ -4013,6 +4037,11 @@ pub async fn wiki_create_subpage_inner(
         initial_display_purge_epoch,
         initial_display_guard.as_ref(),
     )?;
+    if resolved_keypair.handle().is_purged() {
+        return Err(DesktopError::SessionLocked(
+            "desktop session locked while creating wiki subpage".to_owned(),
+        ));
+    }
     let Some(mctx) = unlock_manifest_with_mode(
         state,
         &op_registry,
@@ -4020,11 +4049,12 @@ pub async fn wiki_create_subpage_inner(
         &core_ws_id,
         &storage_ws_id,
         &device_id,
-        &keypair_handle,
+        resolved_keypair.handle(),
         Some(CapabilityAccessMode::Editable),
     )
     .await?
     else {
+        resolved_keypair.release_if_ephemeral();
         return Err(DesktopError::Config(
             "workspace manifest not initialized on server".to_owned(),
         ));
@@ -4151,7 +4181,7 @@ pub async fn wiki_create_subpage_inner(
 
     match plan {
         SubpagePlan::DirectInFolder { subpage_path } => {
-            keypair_handle.purge_now();
+            resolved_keypair.release_if_ephemeral();
             // Default to O(1) team-pool `WKEK -> DEK` wrapping unless `restricted: true`
             // or explicit collaborators were requested.
             let use_restricted =
@@ -4452,7 +4482,7 @@ pub async fn wiki_create_subpage_inner(
                 != CapabilityAccessMode::Editable
             {
                 mctx.purge_now();
-                keypair_handle.purge_now();
+                resolved_keypair.release_if_ephemeral();
                 return Err(DesktopError::CapabilityDenied(
                     "parent wiki page is view-only; editable capability required to promote"
                         .to_owned(),
@@ -4460,13 +4490,19 @@ pub async fn wiki_create_subpage_inner(
             }
             if parent_retrieved.current_blob_id != parent_blob_name.as_str() {
                 mctx.purge_now();
-                keypair_handle.purge_now();
+                resolved_keypair.release_if_ephemeral();
                 return Err(DesktopError::Conflict(
                     "parent wiki page was rotated concurrently; refresh workspace and retry"
                         .to_owned(),
                 ));
             }
 
+            if resolved_keypair.handle().is_purged() {
+                mctx.purge_now();
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while promoting wiki page".to_owned(),
+                ));
+            }
             let pre_unlocked = mctx.pre_unlocked_wkek();
             let parent_unwrapped = {
                 let session_snapshot = session_handle.with_lock(|s| s.clone());
@@ -4481,7 +4517,7 @@ pub async fn wiki_create_subpage_inner(
                     &parent_resource_id,
                     &device_id,
                     &parent_retrieved,
-                    &keypair_handle,
+                    resolved_keypair.handle(),
                     Some(&pre_unlocked),
                     state.now(),
                     MemoryLockPolicy::BestEffort,
@@ -4490,7 +4526,7 @@ pub async fn wiki_create_subpage_inner(
                 drop(session_snapshot);
                 res?
             };
-            keypair_handle.purge_now();
+            resolved_keypair.release_if_ephemeral();
 
             let parent_is_workspace_wrapped = parent_unwrapped.mode.is_workspace_wrapped();
             let parent_cipher = parent_unwrapped.cipher_suite;

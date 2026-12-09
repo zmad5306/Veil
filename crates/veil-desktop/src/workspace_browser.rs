@@ -497,8 +497,11 @@ pub struct BrowseWorkspaceRequest {
     /// Optional explicit enrolled device identifier override.
     #[serde(default)]
     pub device_id: Option<String>,
-    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
-    pub passphrase: SecretText,
+    /// Optional local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    /// When omitted, uses the active session's RAM-only unlocked vault or fails closed with
+    /// [`DesktopError::VaultLocked`].
+    #[serde(default)]
+    pub passphrase: Option<SecretText>,
 }
 
 impl fmt::Debug for BrowseWorkspaceRequest {
@@ -506,7 +509,10 @@ impl fmt::Debug for BrowseWorkspaceRequest {
         f.debug_struct("BrowseWorkspaceRequest")
             .field("workspace_id", &self.workspace_id)
             .field("device_id", &self.device_id)
-            .field("passphrase", &"[REDACTED]")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -1876,7 +1882,7 @@ mod tests {
         let req = BrowseWorkspaceRequest {
             workspace_id: "ws_test".to_owned(),
             device_id: Some("dev_01".to_owned()),
-            passphrase: SecretText::new("TopSecretPassphrase!123"),
+            passphrase: Some(SecretText::new("TopSecretPassphrase!123")),
         };
         let dbg = format!("{req:?}");
         assert!(!dbg.contains("TopSecretPassphrase"));

@@ -70,8 +70,8 @@ pub use crate::ipc::{
     AppStatusDto, CloseDocumentSessionRequest, CloseDocumentSessionResponseDto,
     EVENT_SESSION_LOCKED, EVENT_SESSION_PURGED, ListWorkspaceEntriesRequest,
     LockSessionResponseDto, LoginRequest, LogoutResponseDto, OpenDocumentSessionDto,
-    OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, VerifyTotpRequest,
-    WorkspaceEntriesDto, WorkspaceEntryDto,
+    OpenDocumentSessionRequest, SessionPurgeEventDto, SessionStateDto, UnlockVaultRequest,
+    VerifyTotpRequest, WorkspaceEntriesDto, WorkspaceEntryDto,
 };
 pub use crate::lok_bridge::{
     ChannelLokEventSink, DEFAULT_LOK_IPC_TIMEOUT, EVENT_LOK_CELL_ADDRESS, EVENT_LOK_CELL_FORMULA,
@@ -242,6 +242,7 @@ pub fn build_app_with_display_protection(
             ipc::session_state,
             ipc::login,
             ipc::verify_totp,
+            ipc::unlock_vault,
             ipc::logout,
             ipc::lock_session,
             ipc::list_workspace_entries,

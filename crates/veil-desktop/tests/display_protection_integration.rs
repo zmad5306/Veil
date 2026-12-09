@@ -1166,7 +1166,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
         state
             .list_workspace_entries(ListWorkspaceEntriesRequest {
                 workspace_id: workspace_id.clone(),
-                passphrase: SecretText::new(alice_passphrase.to_owned()),
+                passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 device_id: Some(alice_device.to_owned()),
             })
             .await,
@@ -1177,7 +1177,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: workspace_id.clone(),
             resource_id: pdf_resource_id.clone(),
-            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             device_id: Some(alice_device.to_owned()),
         })
         .await
@@ -1195,7 +1195,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
             EditorIoOpenRequest {
                 workspace_id: workspace_id.clone(),
                 resource_id: txt_resource_id.clone(),
-                passphrase: SecretText::new(alice_passphrase.to_owned()),
+                passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(expected_session_id),
                 close_previous_editor_sessions: false,
@@ -1227,7 +1227,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
     let entries = state
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: workspace_id.clone(),
-            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             device_id: Some(alice_device.to_owned()),
         })
         .await
@@ -1238,7 +1238,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id: workspace_id.clone(),
             resource_id: pdf_resource_id.clone(),
-            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             device_id: Some(alice_device.to_owned()),
         })
         .await
@@ -1291,7 +1291,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
             EditorIoOpenRequest {
                 workspace_id: workspace_id.clone(),
                 resource_id: txt_resource_id.clone(),
-                passphrase: SecretText::new(alice_passphrase.to_owned()),
+                passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(expected_session_id),
                 close_previous_editor_sessions: false,
@@ -1343,7 +1343,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
                 &editor,
                 EditorSaveDocumentRequest {
                     document_session_id: editable_doc_id,
-                    passphrase: SecretText::new(alice_passphrase.to_owned()),
+                    passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                     device_id: Some(alice_device.to_owned()),
                     expected_session_id: Some(expected_session_id),
                     rotate_key: false,
@@ -1371,7 +1371,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
         state
             .list_workspace_entries(ListWorkspaceEntriesRequest {
                 workspace_id: workspace_id.clone(),
-                passphrase: SecretText::new(alice_passphrase.to_owned()),
+                passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 device_id: Some(alice_device.to_owned()),
             })
             .await,
@@ -1454,7 +1454,7 @@ async fn end_to_end_verified_protection_allows_and_faults_fail_closed_across_all
         .open_document_session(OpenDocumentSessionRequest {
             workspace_id,
             resource_id: pdf_resource_id,
-            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             device_id: Some(alice_device.to_owned()),
         })
         .await
@@ -1601,7 +1601,7 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
             .open_document_session(OpenDocumentSessionRequest {
                 workspace_id: ws_a,
                 resource_id: res_a,
-                passphrase: SecretText::new(alice_passphrase.to_owned()),
+                passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 device_id: Some(alice_device.to_owned()),
             })
             .await
@@ -1645,7 +1645,7 @@ async fn open_document_session_closes_async_toctou_across_await_on_failure_and_p
             .open_document_session(OpenDocumentSessionRequest {
                 workspace_id: ws_b,
                 resource_id: res_b,
-                passphrase: SecretText::new(alice_passphrase.to_owned()),
+                passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 device_id: Some(alice_device.to_owned()),
             })
             .await
@@ -1802,7 +1802,7 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
             BrowseWorkspaceRequest {
                 workspace_id: workspace_id.clone(),
                 device_id: Some(alice_device.to_owned()),
-                passphrase: SecretText::new(alice_passphrase.to_owned()),
+                passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             },
             sink_pre as Arc<dyn WorkspaceSyncEventSink>,
         )
@@ -1829,7 +1829,7 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
                 BrowseWorkspaceRequest {
                     workspace_id: ws_a,
                     device_id: Some(alice_device.to_owned()),
-                    passphrase: SecretText::new(alice_passphrase.to_owned()),
+                    passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 },
                 sink_a as Arc<dyn WorkspaceSyncEventSink>,
             )
@@ -1874,7 +1874,7 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
                 BrowseWorkspaceRequest {
                     workspace_id: ws_b,
                     device_id: Some(alice_device.to_owned()),
-                    passphrase: SecretText::new(alice_passphrase.to_owned()),
+                    passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 },
                 sink_b as Arc<dyn WorkspaceSyncEventSink>,
             )
@@ -1925,7 +1925,7 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
                 BrowseWorkspaceRequest {
                     workspace_id: ws_c,
                     device_id: Some(alice_device.to_owned()),
-                    passphrase: SecretText::new(alice_passphrase.to_owned()),
+                    passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
                 },
                 sink_c as Arc<dyn WorkspaceSyncEventSink>,
             )
@@ -1959,7 +1959,7 @@ async fn browse_workspace_tree_closes_async_toctou_across_watch_sync_state_await
             BrowseWorkspaceRequest {
                 workspace_id,
                 device_id: Some(alice_device.to_owned()),
-                passphrase: SecretText::new(alice_passphrase.to_owned()),
+                passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
             },
             sink_ok as Arc<dyn WorkspaceSyncEventSink>,
         )

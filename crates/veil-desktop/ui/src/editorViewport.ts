@@ -28,6 +28,7 @@ import {
 import {
   editorIoCloseDocument,
   editorIoOpenDocument,
+  executeEditorSave,
   isEditorSaveBusy,
   renderEditorSaveControlsBar,
   syncSaveControlsDocument,
@@ -40,6 +41,8 @@ import {
   type EditorSaveDocumentResponseDto,
 } from "./editorSaveControls.ts";
 
+import type { JitAuthActionOptions } from "./jitAuth.ts";
+
 export interface EditorViewportSaveOptions {
   expectedSessionId?: string;
   onDocumentSaved?: (response: EditorSaveDocumentResponseDto) => void;
@@ -47,6 +50,10 @@ export interface EditorViewportSaveOptions {
     documentSessionId: string,
     response?: EditorIoCloseResponseDto,
   ) => void;
+  runWithJitAuth?: <T>(
+    options: JitAuthActionOptions,
+    actionFn: () => Promise<T>,
+  ) => Promise<T>;
   saveIpc?: Partial<EditorSaveControlsIpcDeps>;
 }
 
@@ -798,10 +805,10 @@ export async function openEditableDocumentViaMemoryPipe(
   if (
     !request.workspace_id.trim() ||
     !request.resource_id.trim() ||
-    request.passphrase.length === 0
+    (request.passphrase !== undefined && request.passphrase.length === 0)
   ) {
     editorState.error =
-      "Workspace ID, document ID, and encryption passphrase are required to open a document.";
+      "Workspace ID and document ID are required to open a document.";
     onRender();
     return null;
   }
@@ -1552,7 +1559,9 @@ export function renderEditorViewportCard(
     card.appendChild(
       renderEditorSaveControlsBar(buffer, disabled, {
         expectedSessionId: saveOptions?.expectedSessionId,
+        documentLabel: buffer.original_filename,
         onRender,
+        runWithJitAuth: saveOptions?.runWithJitAuth,
         ipc: saveOptions?.saveIpc,
         onSaved: (res) => {
           if (
@@ -1619,4 +1628,61 @@ export function renderEditorViewportCard(
 
   card.appendChild(surface);
   return card;
+}
+
+/**
+ * Triggers saving the currently active editable document (used by `Cmd/Ctrl+S`).
+ * Returns `true` if a save was initiated, `false` if no editable document is active.
+ */
+export function triggerActiveEditorSave(
+  onRender: () => void,
+  saveOptions?: EditorViewportSaveOptions,
+  rotateKey = false,
+): boolean {
+  const buffer = editorState.activeBuffer;
+  if (!buffer || editorState.busy || isEditorSaveBusy()) {
+    return false;
+  }
+  if (
+    editorState.watermarkTamperLocked ||
+    editorState.watermarkError !== null ||
+    (editorState.watermarkSpec === null && editorState.watermarkRequired)
+  ) {
+    return false;
+  }
+  void executeEditorSave(buffer.document_session_id, undefined, rotateKey, {
+    expectedSessionId: saveOptions?.expectedSessionId,
+    documentLabel: buffer.original_filename,
+    onRender,
+    runWithJitAuth: saveOptions?.runWithJitAuth,
+    ipc: saveOptions?.saveIpc,
+    onSaved: (res) => {
+      if (
+        editorState.activeBuffer &&
+        editorState.activeBuffer.document_session_id === res.document_session_id
+      ) {
+        editorState.activeBuffer = {
+          ...editorState.activeBuffer,
+          dirty: false,
+          modified_at: res.modified_at,
+          plaintext_bytes: res.plaintext_bytes,
+          plaintext_sha256: res.plaintext_sha256,
+        };
+      }
+      saveOptions?.onDocumentSaved?.(res);
+    },
+    onBeforeClose: () => {
+      wipeEditorViewportForPurge("editor_io_close");
+    },
+    onClosed: (docId, res) => {
+      if (
+        editorState.activeBuffer?.document_session_id === docId ||
+        editorState.watermarkBlockedDocId === docId
+      ) {
+        wipeEditorViewportForPurge("editor_io_close");
+      }
+      saveOptions?.onDocumentClosed?.(docId, res);
+    },
+  });
+  return true;
 }

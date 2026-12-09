@@ -1057,3 +1057,215 @@ body {
     border-bottom: 1px solid var(--border);
   }
 }
+
+/* =========================================================================
+ * Wave 2 (#149): Sign-In Wizard, 6-Digit OTP Input, JIT Auth Modals,
+ * Contextual CRUD Modals & Quiet Transient Toasts
+ * ========================================================================= */
+
+.hub-auth-subtitle {
+  margin: -8px 0 18px;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  text-align: center;
+  color: var(--muted);
+}
+
+.wizard-step-badge {
+  margin: 0 auto 8px;
+  width: fit-content;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.wizard-connection-disclosure {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-alt);
+}
+
+.wizard-conn-meta {
+  margin: 8px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wizard-conn-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 0.8rem;
+}
+
+.wizard-conn-row dt,
+.wizard-conn-row dd {
+  margin: 0;
+}
+
+.wizard-secondary-actions {
+  display: flex;
+  justify-content: center;
+  margin-top: 4px;
+}
+
+/* 6-Digit Authenticator Code Grid */
+.otp-digit-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  margin: 6px 0 4px;
+}
+
+.otp-digit-box {
+  width: 100%;
+  height: 50px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 1.35rem;
+  font-weight: 700;
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  caret-color: var(--accent);
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.otp-digit-box:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.otp-digit-box.is-filled {
+  border-color: var(--accent-border);
+  background: var(--surface-alt);
+}
+
+/* Focused JIT Auth & Contextual CRUD Modals */
+.jit-modal-backdrop {
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.jit-modal,
+.crud-modal {
+  max-width: 440px;
+}
+
+.jit-modal-subtitle {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+
+.jit-modal-caption {
+  margin: 4px 0 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.jit-inline-error {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.jit-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+/* Quiet Transient Toasts (#veil-toast-host) */
+.hub-toast-host {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.veil-toast {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 360px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-md);
+  font-size: 0.84rem;
+  font-weight: 500;
+}
+
+.veil-toast-success {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.veil-toast-warning {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.veil-toast-error {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.veil-toast-text {
+  line-height: 1.35;
+}
+
+.veil-toast-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  padding: 0;
+}
+
+.veil-toast-close:hover {
+  opacity: 1;
+}
+
+.veil-toast-close-icon {
+  width: 14px;
+  height: 14px;
+}
+

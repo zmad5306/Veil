@@ -28,6 +28,7 @@ import {
   editorIoCloseDocument,
   editorIoOpenDocument,
   editorIoSaveDocument,
+  executeEditorSave,
   renderEditorSaveControlsBar,
   wipeEditorSaveControlsState,
   type EditorIoCloseRequest,
@@ -37,6 +38,7 @@ import {
   type EditorSaveDocumentRequest,
   type EditorSaveDocumentResponseDto,
 } from "./editorSaveControls.ts";
+import { isJitAuthCancelledError, type JitAuthActionOptions } from "./jitAuth.ts";
 import {
   extractMarkdownToc,
   parseMarkdownDocument,
@@ -77,7 +79,7 @@ export interface CreateWikiPageRequest {
   workspace_id: string;
   virtual_path: string;
   initial_content: string;
-  passphrase: string;
+  passphrase?: string;
   device_id?: string;
   expected_session_id?: string;
   cipher_suite?: string;
@@ -90,7 +92,7 @@ export interface CreateWikiSubpageRequest {
   parent_virtual_path: string;
   subpage_title: string;
   initial_content: string;
-  passphrase: string;
+  passphrase?: string;
   device_id?: string;
   expected_session_id?: string;
   cipher_suite?: string;
@@ -182,12 +184,16 @@ export interface MarkdownWikiCallbacks {
     workspaceId: string,
     resourceId: string,
     virtualPath: string,
-    passphrase: string,
+    passphrase?: string,
   ) => Promise<void>;
   onPageCreated?: (
     response: CreateWikiPageResponseDto,
-    passphrase: string,
+    passphrase?: string,
   ) => Promise<void>;
+  runWithJitAuth?: <T>(
+    options: JitAuthActionOptions,
+    actionFn: () => Promise<T>,
+  ) => Promise<T>;
   getDeviceId?: () => string | undefined;
   ipc?: Partial<MarkdownWikiIpcDeps>;
 }
@@ -197,13 +203,6 @@ type InlinePromptState =
       kind: "unsaved_confirm";
       targetLabel: string;
       onProceed: () => void;
-    }
-  | {
-      kind: "passphrase_open";
-      workspaceId: string;
-      resourceId: string;
-      virtualPath: string;
-      displayTitle: string;
     }
   | {
       kind: "create_page";
@@ -1035,6 +1034,54 @@ export class MarkdownWikiController {
     );
   }
 
+  public triggerSave(rotateKey = false): boolean {
+    if (this.mode !== "editable" || !this.activeBuffer) {
+      return false;
+    }
+    void executeEditorSave(
+      this.activeBuffer.document_session_id,
+      undefined,
+      rotateKey,
+      {
+        expectedSessionId: this.expectedSessionId,
+        documentLabel: this.resolveCurrentPageTitle(),
+        onRender: () => {
+          this.renderSaveControls();
+        },
+        runWithJitAuth: this.callbacks.runWithJitAuth,
+        onSaved: (res) => {
+          this.isDirty = false;
+          this.pendingEditFlush = false;
+          if (this.activeBuffer) {
+            this.activeBuffer = {
+              ...this.activeBuffer,
+              dirty: false,
+              plaintext_bytes: res.plaintext_bytes,
+              plaintext_sha256: res.plaintext_sha256,
+              modified_at: res.modified_at,
+            };
+          }
+          this.callbacks.onDocumentSaved?.(res);
+          this.renderSaveControls();
+        },
+        onBeforeClose: () => {
+          this.purgeLocalOnly("editor_save_bar_close", false);
+        },
+        onClosed: (docId) => {
+          this.callbacks.onDocumentClosed?.(docId);
+        },
+        ipc: {
+          editorIoSaveDocument: async (req) => {
+            await this.flushPendingEdit();
+            return this.ipc.editorIoSaveDocument(req);
+          },
+          editorIoCloseDocument: (req) => this.ipc.editorIoCloseDocument(req),
+        },
+      },
+    );
+    return true;
+  }
+
   private renderSaveControls(): void {
     this.saveControlsHostEl.replaceChildren();
     if (this.mode !== "editable" || !this.activeBuffer) {
@@ -1046,9 +1093,11 @@ export class MarkdownWikiController {
     };
     const bar = renderEditorSaveControlsBar(bufferSnapshot, false, {
       expectedSessionId: this.expectedSessionId,
+      documentLabel: this.resolveCurrentPageTitle(),
       onRender: () => {
         this.renderSaveControls();
       },
+      runWithJitAuth: this.callbacks.runWithJitAuth,
       onSaved: (res) => {
         this.isDirty = false;
         this.pendingEditFlush = false;
@@ -1697,14 +1746,15 @@ export class MarkdownWikiController {
     }
     const workspaceId = this.activeWorkspaceId;
     const proceed = (): void => {
-      this.pendingPrompt = {
-        kind: "passphrase_open",
-        workspaceId,
-        resourceId,
-        virtualPath,
-        displayTitle,
-      };
+      this.pendingPrompt = null;
       this.renderPromptBar();
+      void this.callbacks
+        .onNavigateToPage?.(workspaceId, resourceId, virtualPath)
+        .catch((err) => {
+          if (!isJitAuthCancelledError(err)) {
+            this.callbacks.onError?.(formatIpcError(err));
+          }
+        });
     };
 
     if (this.mode === "editable" && this.isDirty) {
@@ -1820,64 +1870,7 @@ export class MarkdownWikiController {
       return;
     }
 
-    if (prompt.kind === "passphrase_open") {
-      const form = el("form", "wiki-prompt-box");
-      form.appendChild(
-        el(
-          "p",
-          "wiki-prompt-message",
-          `Enter your encryption passphrase to open "${prompt.displayTitle}":`,
-        ),
-      );
-      const passInput = el("input", "field-input wiki-prompt-input");
-      passInput.type = "password";
-      passInput.name = "wiki_nav_passphrase";
-      passInput.placeholder = "Encryption passphrase";
-      passInput.autocomplete = "off";
-      form.appendChild(passInput);
-
-      const actions = el("div", "wiki-prompt-actions");
-      const openBtn = el("button", "btn btn-primary btn-sm", "Open Page");
-      openBtn.type = "submit";
-      const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
-      cancelBtn.type = "button";
-      cancelBtn.addEventListener("click", () => {
-        passInput.value = "";
-        this.pendingPrompt = null;
-        this.renderPromptBar();
-      });
-      actions.appendChild(openBtn);
-      actions.appendChild(cancelBtn);
-      form.appendChild(actions);
-
-      form.addEventListener("submit", (evt) => {
-        evt.preventDefault();
-        const passphrase = passInput.value;
-        // Clear passphrase synchronously BEFORE awaiting IPC!
-        passInput.value = "";
-        if (!passphrase) {
-          this.callbacks.onError?.("Enter your encryption passphrase.");
-          return;
-        }
-        this.pendingPrompt = null;
-        this.renderPromptBar();
-        void this.callbacks
-          .onNavigateToPage?.(
-            prompt.workspaceId,
-            prompt.resourceId,
-            prompt.virtualPath,
-            passphrase,
-          )
-          .catch((err) => {
-            this.callbacks.onError?.(formatIpcError(err));
-          });
-      });
-
-      this.promptHostEl.appendChild(form);
-      return;
-    }
-
-    // `create_page` / `create_subpage`
+    // `create_page` / `create_subpage` (zero passphrase input — uses session vault via JIT Auth)
     const form = el("form", "wiki-prompt-box");
     const headingText =
       prompt.mode === "subpage"
@@ -1902,13 +1895,6 @@ export class MarkdownWikiController {
     titleInput.placeholder = "Page title (e.g. Incident Runbook)";
     titleInput.value = prompt.suggestedTitle;
     fields.appendChild(titleInput);
-
-    const passInput = el("input", "field-input wiki-prompt-input");
-    passInput.type = "password";
-    passInput.name = "wiki_create_passphrase";
-    passInput.placeholder = "Encryption passphrase";
-    passInput.autocomplete = "off";
-    fields.appendChild(passInput);
     form.appendChild(fields);
 
     const actions = el("div", "wiki-prompt-actions");
@@ -1922,7 +1908,6 @@ export class MarkdownWikiController {
     cancelBtn.type = "button";
     cancelBtn.addEventListener("click", () => {
       titleInput.value = "";
-      passInput.value = "";
       this.pendingPrompt = null;
       this.renderPromptBar();
     });
@@ -1933,14 +1918,9 @@ export class MarkdownWikiController {
     form.addEventListener("submit", (evt) => {
       evt.preventDefault();
       const rawTitle = titleInput.value.trim();
-      const passphrase = passInput.value;
-      // Clear passphrase synchronously BEFORE awaiting IPC!
-      passInput.value = "";
       titleInput.value = "";
-      if (!rawTitle || !passphrase) {
-        this.callbacks.onError?.(
-          "Enter both a page title and your encryption passphrase.",
-        );
+      if (!rawTitle) {
+        this.callbacks.onError?.("Enter a page title.");
         return;
       }
       if (!this.activeWorkspaceId || !this.wikiTreeIndex) {
@@ -1959,42 +1939,51 @@ export class MarkdownWikiController {
           if (!treeIndex) {
             return;
           }
-          let resp: CreateWikiPageResponseDto;
-          if (prompt.mode === "subpage") {
-            const plan = computeNewSubpagePlan(
-              treeIndex,
-              prompt.parentVirtualPath,
-              rawTitle,
-            );
-            resp = await this.ipc.wikiCreateSubpage({
-              workspace_id: wsId,
-              parent_virtual_path: prompt.parentVirtualPath,
-              subpage_title: plan.subpageTitle,
-              initial_content: plan.initialMarkdown,
-              passphrase,
-              device_id: deviceId,
-              expected_session_id: expectedSid,
-            });
-          } else {
+          const dispatchCreate = async (): Promise<CreateWikiPageResponseDto> => {
+            if (prompt.mode === "subpage") {
+              const plan = computeNewSubpagePlan(
+                treeIndex,
+                prompt.parentVirtualPath,
+                rawTitle,
+              );
+              return this.ipc.wikiCreateSubpage({
+                workspace_id: wsId,
+                parent_virtual_path: prompt.parentVirtualPath,
+                subpage_title: plan.subpageTitle,
+                initial_content: plan.initialMarkdown,
+                device_id: deviceId,
+                expected_session_id: expectedSid,
+              });
+            }
             const plan = computeNewPagePlan(prompt.folderPath, rawTitle);
-            resp = await this.ipc.wikiCreatePage({
+            return this.ipc.wikiCreatePage({
               workspace_id: wsId,
               virtual_path: plan.targetVirtualPath,
               initial_content: plan.initialMarkdown,
-              passphrase,
               device_id: deviceId,
               expected_session_id: expectedSid,
             });
-          }
+          };
+          const resp = this.callbacks.runWithJitAuth
+            ? await this.callbacks.runWithJitAuth(
+                {
+                  actionContext: `create ‘${rawTitle}’`,
+                  requiresVault: true,
+                },
+                dispatchCreate,
+              )
+            : await dispatchCreate();
           if (seq !== this.loadSequence) {
             return;
           }
-          await this.callbacks.onPageCreated?.(resp, passphrase);
+          await this.callbacks.onPageCreated?.(resp);
         } catch (err) {
           if (seq !== this.loadSequence) {
             return;
           }
-          this.callbacks.onError?.(formatIpcError(err));
+          if (!isJitAuthCancelledError(err)) {
+            this.callbacks.onError?.(formatIpcError(err));
+          }
         }
       })();
     });

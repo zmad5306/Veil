@@ -275,21 +275,6 @@ export function formatFriendlySyncStatus(status: string): string {
   }
 }
 
-export function formatFriendlyStorageBackend(backend?: string): string {
-  switch ((backend ?? "").trim().toLowerCase()) {
-    case "nextcloud":
-      return "Nextcloud";
-    case "s3":
-      return "Amazon S3";
-    case "onedrive":
-      return "OneDrive";
-    case "gdrive":
-      return "Google Drive";
-    default:
-      return "Encrypted cloud storage";
-  }
-}
-
 export function formatHumanDate(iso: string | undefined): string {
   if (!iso) {
     return "—";
@@ -985,7 +970,10 @@ export interface GlobalSearchShortcutContext {
   key: string;
   metaKey: boolean;
   ctrlKey: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
   settingsModalOpen: boolean;
+  jitOrContextualModalOpen?: boolean;
   lokCanvasHasFocus: boolean;
   targetTagName?: string | null;
   targetIsContentEditable?: boolean;
@@ -995,10 +983,19 @@ export interface GlobalSearchShortcutContext {
 export function shouldTriggerHubSearchShortcut(
   ctx: GlobalSearchShortcutContext,
 ): boolean {
-  if (!(ctx.metaKey || ctx.ctrlKey) || ctx.key.toLowerCase() !== "k") {
+  if (
+    !(ctx.metaKey || ctx.ctrlKey) ||
+    ctx.altKey ||
+    ctx.shiftKey ||
+    ctx.key.toLowerCase() !== "k"
+  ) {
     return false;
   }
-  if (ctx.settingsModalOpen || ctx.lokCanvasHasFocus) {
+  if (
+    ctx.settingsModalOpen ||
+    ctx.jitOrContextualModalOpen ||
+    ctx.lokCanvasHasFocus
+  ) {
     return false;
   }
   const tag = (ctx.targetTagName ?? "").toUpperCase();

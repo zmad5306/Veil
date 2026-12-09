@@ -725,7 +725,7 @@ async fn watermark_spec_server_verified_monotonic_clock_and_ip_fallback() {
             workspace_id: ws_id.clone(),
             resource_id: resource_id.clone(),
             device_id: Some(alice_device.to_owned()),
-            passphrase: SecretText::new(alice_passphrase.to_owned()),
+            passphrase: Some(SecretText::new(alice_passphrase.to_owned())),
         })
         .await
         .unwrap();
@@ -846,7 +846,7 @@ async fn watermark_spec_server_verified_monotonic_clock_and_ip_fallback() {
             workspace_id: bob_ws,
             resource_id: bob_res,
             device_id: Some(bob_dev.to_owned()),
-            passphrase: SecretText::new(bob_pass.to_owned()),
+            passphrase: Some(SecretText::new(bob_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -925,7 +925,7 @@ async fn watermark_session_purge_and_concurrent_session_swap_continuity() {
             workspace_id: ws_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -974,7 +974,7 @@ async fn watermark_session_purge_and_concurrent_session_swap_continuity() {
             workspace_id: ws_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1021,7 +1021,7 @@ async fn watermark_session_purge_and_concurrent_session_swap_continuity() {
             workspace_id: ws_id,
             resource_id: res_id,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1127,7 +1127,7 @@ async fn watermark_fail_closed_when_required_and_explicit_optional_when_not_requ
             workspace_id: ws_req,
             resource_id: res_req,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1138,7 +1138,7 @@ async fn watermark_fail_closed_when_required_and_explicit_optional_when_not_requ
             workspace_id: ws_opt,
             resource_id: res_opt,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1283,7 +1283,7 @@ async fn revocation_purges_watermark_cache_preventing_stale_cached_reuse() {
             workspace_id: ws_id,
             resource_id: res_id,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1430,7 +1430,7 @@ async fn optional_watermark_fails_closed_on_revocation_but_allows_transport_outa
             workspace_id: alice_ws,
             resource_id: alice_res,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1455,7 +1455,7 @@ async fn optional_watermark_fails_closed_on_revocation_but_allows_transport_outa
             workspace_id: bob_ws,
             resource_id: bob_res,
             device_id: Some(bob_dev.to_owned()),
-            passphrase: SecretText::new(bob_pass.to_owned()),
+            passphrase: Some(SecretText::new(bob_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1599,7 +1599,7 @@ async fn watermark_rejects_expired_capability_claim_and_evicts_expired_session_c
             workspace_id: ws_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1640,7 +1640,7 @@ async fn watermark_rejects_expired_capability_claim_and_evicts_expired_session_c
             workspace_id: ws_id.clone(),
             resource_id: res_id.clone(),
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();
@@ -1710,7 +1710,7 @@ async fn watermark_rejects_expired_capability_claim_and_evicts_expired_session_c
             workspace_id: ws_id,
             resource_id: res_id,
             device_id: Some(alice_dev.to_owned()),
-            passphrase: SecretText::new(alice_pass.to_owned()),
+            passphrase: Some(SecretText::new(alice_pass.to_owned())),
         })
         .await
         .unwrap();

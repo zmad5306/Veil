@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "pretest": "npm run build",
-    "test": "node --experimental-strip-types --test tests/viewerDlp.test.mjs tests/editorSaveControls.test.mjs tests/phase4DlpHardening.test.mjs tests/markdownWiki.test.mjs tests/lokEditor.test.mjs tests/pqCryptoPosture.test.mjs tests/desktopLayout.test.mjs tests/storageStatus.test.mjs tests/workspaceHub.test.mjs",
+    "test": "node --experimental-strip-types --test tests/viewerDlp.test.mjs tests/editorSaveControls.test.mjs tests/phase4DlpHardening.test.mjs tests/markdownWiki.test.mjs tests/lokEditor.test.mjs tests/pqCryptoPosture.test.mjs tests/desktopLayout.test.mjs tests/storageStatus.test.mjs tests/workspaceHub.test.mjs tests/jitAuth.test.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

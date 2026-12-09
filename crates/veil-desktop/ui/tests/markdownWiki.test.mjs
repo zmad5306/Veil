@@ -1557,18 +1557,21 @@ test("MarkdownWikiController handles mid-flight ViewOnly close, pageMetadataCach
       controller.getElement(),
       (n) => n.tagName === "INPUT" && n.name === "wiki_new_page_title",
     )[0];
-    const passInput = findAll(
+    const passInputs = findAll(
       controller.getElement(),
-      (n) => n.tagName === "INPUT" && n.name === "wiki_create_passphrase",
-    )[0];
+      (n) => n.tagName === "INPUT" && n.type === "password",
+    );
+    assert.equal(
+      passInputs.length,
+      0,
+      "Wave 2 wiki create form must contain ZERO passphrase inputs",
+    );
     const form = findAll(
       controller.getElement(),
       (n) => n.tagName === "FORM",
     )[0];
     titleInput.value = "Post Lock Page";
-    passInput.value = "ephemeral-pass";
     form.dispatchEvent({ type: "submit", preventDefault: () => {} });
-    assert.equal(passInput.value, "", "passphrase cleared synchronously");
     controller.purgeLocalOnly("session_locked", true);
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(createdPageReqs.length, 1);

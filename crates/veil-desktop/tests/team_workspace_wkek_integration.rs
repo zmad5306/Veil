@@ -613,7 +613,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             workspace_id: ws_id.clone(),
             virtual_path: "/Wiki/Architecture.md".to_owned(),
             initial_content: SecretText::new("# Architecture\nTeam-pool wiki leaf.\n".to_owned()),
-            passphrase: SecretText::new(user_a.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_a.passphrase.clone())),
             device_id: Some(user_a.device_id.clone()),
             expected_session_id: Some(sid_a),
             cipher_suite: None,
@@ -636,7 +636,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             parent_virtual_path: "/Wiki/Architecture.md".to_owned(),
             subpage_title: "Key Hierarchy".to_owned(),
             initial_content: SecretText::new("# Key Hierarchy\nWKEK -> DEK.\n".to_owned()),
-            passphrase: SecretText::new(user_a.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_a.passphrase.clone())),
             device_id: Some(user_a.device_id.clone()),
             expected_session_id: Some(sid_a),
             cipher_suite: None,
@@ -661,7 +661,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             workspace_id: ws_id.clone(),
             resource_id: wiki_sub.resource_id.clone(),
             device_id: Some(user_c.device_id.clone()),
-            passphrase: SecretText::new(user_c.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_c.passphrase.clone())),
         })
         .await
         .unwrap();
@@ -680,7 +680,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             workspace_id: ws_id.clone(),
             virtual_path: "/Exec/BoardNotes.md".to_owned(),
             initial_content: SecretText::new("# Board Notes\nOwner only.\n".to_owned()),
-            passphrase: SecretText::new(user_b.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_b.passphrase.clone())),
             device_id: Some(user_b.device_id.clone()),
             expected_session_id: Some(sid_b),
             cipher_suite: None,
@@ -702,7 +702,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             parent_virtual_path: "/Exec/BoardNotes.md".to_owned(),
             subpage_title: "Q4 Comp".to_owned(),
             initial_content: SecretText::new("# Q4 Comp\nStrictly restricted.\n".to_owned()),
-            passphrase: SecretText::new(user_b.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_b.passphrase.clone())),
             device_id: Some(user_b.device_id.clone()),
             expected_session_id: Some(sid_b),
             cipher_suite: None,
@@ -724,7 +724,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some(user_a.device_id.clone()),
-                passphrase: SecretText::new(user_a.passphrase.clone()),
+                passphrase: Some(SecretText::new(user_a.passphrase.clone())),
             })
             .await
             .unwrap_err();
@@ -740,7 +740,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             workspace_id: ws_id.clone(),
             resource_id: team_txt_res.clone(),
             device_id: Some(user_d.device_id.clone()),
-            passphrase: SecretText::new(user_d.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_d.passphrase.clone())),
         })
         .await
         .unwrap();
@@ -757,7 +757,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
                 workspace_id: ws_id.clone(),
                 resource_id: team_txt_res.clone(),
                 device_id: Some(user_d.device_id.clone()),
-                passphrase: SecretText::new(user_d.passphrase.clone()),
+                passphrase: Some(SecretText::new(user_d.passphrase.clone())),
                 expected_session_id: Some(sid_d),
                 close_previous_editor_sessions: false,
             },
@@ -799,7 +799,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some(user_a.device_id.clone()),
-            passphrase: SecretText::new(user_a.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_a.passphrase.clone())),
         })
         .await
         .unwrap_err();
@@ -826,7 +826,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
                 workspace_id: ws_id.clone(),
                 resource_id: team_txt_res.clone(),
                 device_id: Some(user_c.device_id.clone()),
-                passphrase: SecretText::new(user_c.passphrase.clone()),
+                passphrase: Some(SecretText::new(user_c.passphrase.clone())),
                 expected_session_id: Some(sid_c),
                 close_previous_editor_sessions: false,
             },
@@ -861,7 +861,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             &editor_c,
             EditorSaveDocumentRequest {
                 document_session_id: open_c.document.document_session_id,
-                passphrase: SecretText::new(user_c.passphrase.clone()),
+                passphrase: Some(SecretText::new(user_c.passphrase.clone())),
                 device_id: Some(user_c.device_id.clone()),
                 expected_session_id: Some(sid_c),
                 rotate_key: false,
@@ -911,7 +911,7 @@ async fn multi_user_team_pool_desktop_open_edit_wiki_restricted_isolation_and_la
             workspace_id: ws_id.clone(),
             resource_id: team_txt_res.clone(),
             device_id: Some(user_b.device_id.clone()),
-            passphrase: SecretText::new(user_b.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_b.passphrase.clone())),
         })
         .await
         .unwrap();
@@ -1005,7 +1005,7 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some(owner.device_id.clone()),
-                passphrase: SecretText::new(owner.passphrase.clone()),
+                passphrase: Some(SecretText::new(owner.passphrase.clone())),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
             },
@@ -1041,7 +1041,7 @@ async fn m4_signoff_cleanups_session_state_expiry_and_editor_io_watermark_fail_c
                 workspace_id: ws_id.clone(),
                 resource_id: res_id.clone(),
                 device_id: Some(owner.device_id.clone()),
-                passphrase: SecretText::new(owner.passphrase.clone()),
+                passphrase: Some(SecretText::new(owner.passphrase.clone())),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
             },
@@ -1246,7 +1246,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
                 workspace_id: ws_id.clone(),
                 resource_id: restr_res_id.clone(),
                 device_id: Some(owner_b.device_id.clone()),
-                passphrase: SecretText::new(owner_b.passphrase.clone()),
+                passphrase: Some(SecretText::new(owner_b.passphrase.clone())),
                 expected_session_id: Some(sid_b),
                 close_previous_editor_sessions: false,
             },
@@ -1279,7 +1279,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
             &editor_b,
             EditorSaveDocumentRequest {
                 document_session_id: doc_b_id,
-                passphrase: SecretText::new(owner_b.passphrase.clone()),
+                passphrase: Some(SecretText::new(owner_b.passphrase.clone())),
                 device_id: Some(owner_b.device_id.clone()),
                 expected_session_id: Some(sid_b),
                 rotate_key: false,
@@ -1312,7 +1312,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
             &editor_b,
             EditorSaveDocumentRequest {
                 document_session_id: doc_b_id,
-                passphrase: SecretText::new(owner_b.passphrase.clone()),
+                passphrase: Some(SecretText::new(owner_b.passphrase.clone())),
                 device_id: Some(owner_b.device_id.clone()),
                 expected_session_id: Some(sid_b),
                 rotate_key: true,
@@ -1334,7 +1334,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
             workspace_id: ws_id.clone(),
             resource_id: restr_res_id.clone(),
             device_id: Some(editor_c.device_id.clone()),
-            passphrase: SecretText::new(editor_c.passphrase.clone()),
+            passphrase: Some(SecretText::new(editor_c.passphrase.clone())),
         })
         .await
         .unwrap();
@@ -1357,7 +1357,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
             workspace_id: ws_id.clone(),
             resource_id: restr_res_id.clone(),
             device_id: Some(editor_a.device_id.clone()),
-            passphrase: SecretText::new(editor_a.passphrase.clone()),
+            passphrase: Some(SecretText::new(editor_a.passphrase.clone())),
         })
         .await
         .unwrap_err();
@@ -1377,7 +1377,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
             workspace_id: ws_id.clone(),
             virtual_path: "/ExecWiki/BoardPlan.md".to_owned(),
             initial_content: SecretText::new("# Restricted Board Plan\n".to_owned()),
-            passphrase: SecretText::new(owner_b.passphrase.clone()),
+            passphrase: Some(SecretText::new(owner_b.passphrase.clone())),
             device_id: Some(owner_b.device_id.clone()),
             expected_session_id: Some(sid_b),
             cipher_suite: None,
@@ -1400,7 +1400,7 @@ async fn restricted_save_preserves_device_key_wrapped_and_editor_cannot_promote_
             parent_virtual_path: restr_wiki.virtual_path.clone(),
             subpage_title: "SubNote".to_owned(),
             initial_content: SecretText::new("# SubNote\n".to_owned()),
-            passphrase: SecretText::new(editor_c.passphrase.clone()),
+            passphrase: Some(SecretText::new(editor_c.passphrase.clone())),
             device_id: Some(editor_c.device_id.clone()),
             expected_session_id: Some(sid_c),
             cipher_suite: None,

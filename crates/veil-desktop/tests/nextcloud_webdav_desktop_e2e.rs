@@ -1066,7 +1066,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some(alice_device.to_owned()),
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap();
@@ -1083,7 +1083,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             workspace_id: ws_id.clone(),
             resource_id: docx_resource_id.clone(),
             device_id: Some(alice_device.to_owned()),
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap();
@@ -1110,7 +1110,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             workspace_id: ws_id.clone(),
             virtual_path: "/Architecture.md".to_owned(),
             initial_content: SecretText::new("# Architecture\nInitial WebDAV wiki content.\n"),
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
             device_id: Some(alice_device.to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1129,7 +1129,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             parent_virtual_path: "/Architecture.md".to_owned(),
             subpage_title: "Sync Design".to_owned(),
             initial_content: SecretText::new("# Sync Design\nDirect encrypted transport.\n"),
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
             device_id: Some(alice_device.to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1153,7 +1153,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
                 workspace_id: ws_id.clone(),
                 resource_id: wiki_page.resource_id.clone(),
                 device_id: Some(alice_device.to_owned()),
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1187,7 +1187,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: wiki_doc_id,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1228,7 +1228,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
                 workspace_id: ws_id.clone(),
                 resource_id: docx_resource_id.clone(),
                 device_id: Some(alice_device.to_owned()),
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1258,7 +1258,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: docx_doc_id,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1295,7 +1295,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: docx_doc_id,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -1338,7 +1338,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
                 workspace_id: ws_id.clone(),
                 resource_id: docx_resource_id.clone(),
                 device_id: Some(alice_device.to_owned()),
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
                 expected_session_id: Some(session_id),
                 close_previous_editor_sessions: true,
             },
@@ -1389,7 +1389,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: reopened_doc_id,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: false,
@@ -1417,7 +1417,7 @@ async fn desktop_direct_webdav_basic_auth_workspace_wiki_ooxml_and_412_conflict_
             &editor,
             EditorSaveDocumentRequest {
                 document_session_id: reopened_doc_id,
-                passphrase: SecretText::new(alice_passphrase),
+                passphrase: Some(SecretText::new(alice_passphrase)),
                 device_id: Some(alice_device.to_owned()),
                 expected_session_id: Some(session_id),
                 rotate_key: true,
@@ -1631,7 +1631,7 @@ async fn desktop_direct_webdav_bearer_token_auth_and_zero_secret_leakage() {
             workspace_id: ws_id.clone(),
             virtual_path: "/BearerNotes.md".to_owned(),
             initial_content: SecretText::new("# Bearer Notes\nAuthenticated via OAuth2 Bearer.\n"),
-            passphrase: SecretText::new(bob_passphrase),
+            passphrase: Some(SecretText::new(bob_passphrase)),
             device_id: Some(bob_device.to_owned()),
             expected_session_id: Some(session_id),
             cipher_suite: None,
@@ -1646,7 +1646,7 @@ async fn desktop_direct_webdav_bearer_token_auth_and_zero_secret_leakage() {
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some(bob_device.to_owned()),
-            passphrase: SecretText::new(bob_passphrase),
+            passphrase: Some(SecretText::new(bob_passphrase)),
         })
         .await
         .unwrap();
@@ -1663,7 +1663,7 @@ async fn desktop_direct_webdav_bearer_token_auth_and_zero_secret_leakage() {
             workspace_id: ws_id,
             resource_id: created.resource_id,
             device_id: Some(bob_device.to_owned()),
-            passphrase: SecretText::new(bob_passphrase),
+            passphrase: Some(SecretText::new(bob_passphrase)),
         })
         .await
         .unwrap();
@@ -1803,7 +1803,7 @@ async fn desktop_nextcloud_local_regression_works_with_sync_root() {
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some(carol_device.to_owned()),
-            passphrase: SecretText::new(carol_passphrase),
+            passphrase: Some(SecretText::new(carol_passphrase)),
         })
         .await
         .unwrap();
@@ -1815,7 +1815,7 @@ async fn desktop_nextcloud_local_regression_works_with_sync_root() {
             workspace_id: ws_id,
             resource_id,
             device_id: Some(carol_device.to_owned()),
-            passphrase: SecretText::new(carol_passphrase),
+            passphrase: Some(SecretText::new(carol_passphrase)),
         })
         .await
         .unwrap();

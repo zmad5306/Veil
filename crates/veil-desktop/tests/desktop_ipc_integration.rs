@@ -41,9 +41,10 @@ use veil_cli::{
 };
 use veil_crypto::KdfParams;
 use veil_desktop::{
-    DesktopAppState, DesktopError, DesktopRuntimeConfig, ListWorkspaceEntriesRequest, LoginRequest,
-    OpenDocumentSessionRequest, SessionLifecycleStatus, VerifyTotpRequest,
-    validate_embedded_security_configs,
+    CreateWikiPageRequest, DesktopAppState, DesktopError, DesktopRuntimeConfig,
+    ListWorkspaceEntriesRequest, LoginRequest, OpenDocumentSessionRequest, SessionLifecycleStatus,
+    UnlockVaultRequest, VerifyTotpRequest, validate_embedded_security_configs,
+    wiki_create_page_inner,
 };
 use veil_server::{
     AppState, Argon2Config, BOOTSTRAP_TOKEN_HEADER, Clock as _, InMemoryAuditStore,
@@ -582,7 +583,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: workspace_id.clone(),
             device_id: None,
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap_err();
@@ -632,7 +633,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: workspace_id.clone(),
             device_id: None,
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap();
@@ -653,7 +654,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
             workspace_id: workspace_id.clone(),
             resource_id: resource_id.clone(),
             device_id: None,
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap();
@@ -695,7 +696,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
             workspace_id: workspace_id.clone(),
             resource_id: resource_id.clone(),
             device_id: None,
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap();
@@ -713,7 +714,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
             workspace_id: workspace_id.clone(),
             resource_id: resource_id.clone(),
             device_id: None,
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap_err();
@@ -738,7 +739,7 @@ async fn full_desktop_ipc_lifecycle_zero_knowledge_and_teardown_zeroization() {
             workspace_id,
             resource_id,
             device_id: None,
-            passphrase: SecretText::new(alice_passphrase),
+            passphrase: Some(SecretText::new(alice_passphrase)),
         })
         .await
         .unwrap();
@@ -871,7 +872,7 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
             workspace_id: workspace_id.clone(),
             resource_id: resource_id.clone(),
             device_id: None,
-            passphrase: SecretText::new("Bob2Passphrase!2026"),
+            passphrase: Some(SecretText::new("Bob2Passphrase!2026")),
         })
         .await
         .unwrap_err();
@@ -897,7 +898,7 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
             workspace_id: workspace_id.clone(),
             resource_id: resource_id.clone(),
             device_id: None,
-            passphrase: SecretText::new("Bob2Passphrase!2026"),
+            passphrase: Some(SecretText::new("Bob2Passphrase!2026")),
         })
         .await
         .unwrap_err();
@@ -922,7 +923,7 @@ async fn view_only_capability_and_pinned_ed25519_verification_fail_closed() {
             workspace_id,
             resource_id,
             device_id: None,
-            passphrase: SecretText::new("Bob2Passphrase!2026"),
+            passphrase: Some(SecretText::new("Bob2Passphrase!2026")),
         })
         .await
         .unwrap();
@@ -1079,7 +1080,7 @@ async fn concurrent_session_switch_and_lock_races_fail_closed() {
                 workspace_id: ws_b,
                 resource_id: res_b,
                 device_id: Some("dev_race_alice".to_owned()),
-                passphrase: SecretText::new("RaceAliceKey!2026"),
+                passphrase: Some(SecretText::new("RaceAliceKey!2026")),
             })
             .await
     });
@@ -1126,7 +1127,7 @@ async fn concurrent_session_switch_and_lock_races_fail_closed() {
             .list_workspace_entries(ListWorkspaceEntriesRequest {
                 workspace_id: ws_c,
                 device_id: Some("dev_race_alice".to_owned()),
-                passphrase: SecretText::new("RaceAliceKey!2026"),
+                passphrase: Some(SecretText::new("RaceAliceKey!2026")),
             })
             .await
     });
@@ -1137,4 +1138,310 @@ async fn concurrent_session_switch_and_lock_races_fail_closed() {
     let list_err = list_task.await.unwrap().unwrap_err();
     assert!(matches!(list_err, DesktopError::SessionLocked(_)));
     assert!(!shared_desktop_cfg.join("session.json").exists());
+}
+
+#[tokio::test]
+async fn wave2_unlock_vault_once_preserves_across_step_up_and_purges_on_teardown() {
+    let h = DesktopTestHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let cli_cfg = h.work_dir.path().join("cli_vault_alice");
+    let desktop_cfg = h.work_dir.path().join("desktop_vault_alice");
+    fs::create_dir_all(desktop_cfg.join("devices")).unwrap();
+
+    let (user_id, totp_secret) = h
+        .provision_user(
+            &cli_cfg,
+            "vault_alice@veil.test",
+            "VaultAlicePass!2026",
+            "dev_vault_alice",
+            "VaultKeyPass!2026",
+        )
+        .await;
+    fs::copy(
+        cli_cfg.join("devices/dev_vault_alice.keystore.json"),
+        desktop_cfg.join("devices/dev_vault_alice.keystore.json"),
+    )
+    .unwrap();
+
+    h.advance_totp_window();
+    let mut ws_in = ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&totp_secret)]);
+    let ws_out = h
+        .run_cli(
+            &cli_cfg,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Vault Room",
+                "--totp-stdin",
+            ],
+            &mut ws_in,
+        )
+        .await;
+    let workspace_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+    h.assign_role(&mut admin, &workspace_id, &user_id, "owner")
+        .await;
+
+    let input_file = h.work_dir.path().join("vault_doc.md");
+    fs::write(&input_file, PLAINTEXT_SENTINEL).unwrap();
+    h.advance_totp_window();
+    let mut enc_in = ScriptedSecretInput::from_stdin_lines([
+        "VaultKeyPass!2026".to_owned(),
+        h.generate_totp_code(&totp_secret),
+    ]);
+    let enc_out = h
+        .run_cli(
+            &cli_cfg,
+            &[
+                "encrypt",
+                "--workspace-id",
+                &workspace_id,
+                "--input",
+                &input_file.display().to_string(),
+                "--virtual-path",
+                "/Docs/VaultDoc.md",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut enc_in,
+        )
+        .await;
+    let resource_id = enc_out["resource_id"].as_str().unwrap().to_owned();
+
+    let secrets = [
+        "VaultAlicePass!2026",
+        "VaultKeyPass!2026",
+        "WrongVaultPass!0000",
+        "TOP_SECRET_BOARD_MERGER_DOCUMENT_PLAINTEXT_SENTINEL_2026_DO_NOT_LEAK",
+    ];
+    let desktop = h.desktop_state(&desktop_cfg, None, None);
+
+    // 1. Login + TOTP -> authenticated, vault_unlocked == false.
+    let pending = desktop
+        .login(LoginRequest {
+            email: "vault_alice@veil.test".to_owned(),
+            password: SecretText::new("VaultAlicePass!2026"),
+            totp_code: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending.status, SessionLifecycleStatus::PendingTotp);
+    assert!(!pending.vault_unlocked);
+
+    h.advance_totp_window();
+    let authed = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(h.generate_totp_code(&totp_secret)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(authed.status, SessionLifecycleStatus::Authenticated);
+    assert!(authed.step_up_valid);
+    assert!(!authed.vault_unlocked);
+    assert_ipc_payload_contains_no_secrets("verify_totp_authed", &authed, &secrets);
+
+    // 2. Calling keystore commands with passphrase: None while vault is locked -> VaultLocked!
+    let list_locked_err = desktop
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: workspace_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(list_locked_err, DesktopError::VaultLocked(_)));
+    assert_eq!(list_locked_err.ipc_code(), "vault_locked");
+
+    let open_locked_err = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(open_locked_err, DesktopError::VaultLocked(_)));
+    assert_eq!(open_locked_err.ipc_code(), "vault_locked");
+
+    // 3. unlock_vault with wrong passphrase -> Crypto ("crypto_error"), vault stays locked.
+    let wrong_pw_err = desktop
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new("WrongVaultPass!0000"),
+            device_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(wrong_pw_err, DesktopError::Crypto(_)));
+    assert_eq!(wrong_pw_err.ipc_code(), "crypto_error");
+    assert!(!desktop.session_state().vault_unlocked);
+
+    // 4. unlock_vault with right passphrase -> vault_unlocked == true, zero secrets serialized.
+    let unlocked = desktop
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new("VaultKeyPass!2026"),
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(unlocked.vault_unlocked);
+    assert_eq!(
+        unlocked.active_device_id.as_deref(),
+        Some("dev_vault_alice")
+    );
+    assert_ipc_payload_contains_no_secrets("unlock_vault_response", &unlocked, &secrets);
+
+    // 5. Multiple consecutive keystore commands succeed with passphrase: None!
+    let listed1 = desktop
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: workspace_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed1.entries.len(), 1);
+
+    let opened1 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(opened1.virtual_path, "/Docs/VaultDoc.md");
+
+    let opened2 = desktop
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert_ne!(opened2.document_session_id, opened1.document_session_id);
+
+    // Create a wiki page with passphrase: None using the session's unlocked vault.
+    let created_wiki = wiki_create_page_inner(
+        &desktop,
+        CreateWikiPageRequest {
+            workspace_id: workspace_id.clone(),
+            virtual_path: "/Docs/CreatedWithoutPrompt.md".to_owned(),
+            initial_content: SecretText::new("# Hello from unlocked vault"),
+            passphrase: None,
+            device_id: None,
+            expected_session_id: unlocked.session_id,
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created_wiki.virtual_path, "/Docs/CreatedWithoutPrompt.md");
+
+    // 6. CRITICAL: verify_totp step-up refresh MUST preserve vault_unlocked == true!
+    h.advance_totp_window();
+    let refreshed = desktop
+        .verify_totp(VerifyTotpRequest {
+            code: SecretText::new(h.generate_totp_code(&totp_secret)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status, SessionLifecycleStatus::Authenticated);
+    assert!(refreshed.step_up_valid);
+    assert!(
+        refreshed.vault_unlocked,
+        "verify_totp step-up refresh must preserve unlocked_vault"
+    );
+
+    // Subsequent passphrase: None command still succeeds after step-up refresh!
+    let listed2 = desktop
+        .list_workspace_entries(ListWorkspaceEntriesRequest {
+            workspace_id: workspace_id.clone(),
+            device_id: None,
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed2.entries.len(), 2);
+
+    // 7. lock_session resets vault_unlocked == false and purges session RAM.
+    let lock_resp = desktop.lock_session();
+    assert_eq!(lock_resp.status, SessionLifecycleStatus::Locked);
+    assert!(!desktop.session_state().vault_unlocked);
+
+    // 8. Re-authenticate, unlock vault, verify logout resets vault_unlocked == false.
+    h.advance_totp_window();
+    let _ = desktop
+        .login(LoginRequest {
+            email: "vault_alice@veil.test".to_owned(),
+            password: SecretText::new("VaultAlicePass!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&totp_secret))),
+        })
+        .await
+        .unwrap();
+    let unlocked2 = desktop
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new("VaultKeyPass!2026"),
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(unlocked2.vault_unlocked);
+    let _ = desktop.logout().await.unwrap();
+    assert!(!desktop.session_state().vault_unlocked);
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Unauthenticated
+    );
+
+    // 9. Re-authenticate, unlock vault, verify window-close and app-exit reset vault_unlocked == false.
+    h.advance_totp_window();
+    let _ = desktop
+        .login(LoginRequest {
+            email: "vault_alice@veil.test".to_owned(),
+            password: SecretText::new("VaultAlicePass!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&totp_secret))),
+        })
+        .await
+        .unwrap();
+    assert!(
+        desktop
+            .unlock_vault(UnlockVaultRequest {
+                passphrase: SecretText::new("VaultKeyPass!2026"),
+                device_id: None,
+            })
+            .await
+            .unwrap()
+            .vault_unlocked
+    );
+    let _ = desktop.purge_all_for_window_close();
+    assert!(!desktop.session_state().vault_unlocked);
+
+    h.advance_totp_window();
+    let _ = desktop
+        .login(LoginRequest {
+            email: "vault_alice@veil.test".to_owned(),
+            password: SecretText::new("VaultAlicePass!2026"),
+            totp_code: Some(SecretText::new(h.generate_totp_code(&totp_secret))),
+        })
+        .await
+        .unwrap();
+    assert!(
+        desktop
+            .unlock_vault(UnlockVaultRequest {
+                passphrase: SecretText::new("VaultKeyPass!2026"),
+                device_id: None,
+            })
+            .await
+            .unwrap()
+            .vault_unlocked
+    );
+    let _ = desktop.purge_all_for_app_exit();
+    assert!(!desktop.session_state().vault_unlocked);
 }

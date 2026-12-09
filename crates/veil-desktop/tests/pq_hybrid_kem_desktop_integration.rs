@@ -668,7 +668,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some(user_a.device_id.clone()),
-            passphrase: SecretText::new(user_a.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_a.passphrase.clone())),
         })
         .await
         .unwrap();
@@ -687,7 +687,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
                 workspace_id: ws_id.clone(),
                 resource_id: restricted_res_id.clone(),
                 device_id: Some(user_a.device_id.clone()),
-                passphrase: SecretText::new(user_a.passphrase.clone()),
+                passphrase: Some(SecretText::new(user_a.passphrase.clone())),
                 expected_session_id: Some(sid_a),
                 close_previous_editor_sessions: false,
             },
@@ -713,7 +713,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
             &editor_a,
             EditorSaveDocumentRequest {
                 document_session_id: opened_a.document.document_session_id,
-                passphrase: SecretText::new(user_a.passphrase.clone()),
+                passphrase: Some(SecretText::new(user_a.passphrase.clone())),
                 device_id: Some(user_a.device_id.clone()),
                 expected_session_id: Some(sid_a),
                 rotate_key: true,
@@ -762,7 +762,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
             workspace_id: ws_id.clone(),
             virtual_path: "/PqWiki/Design.md".to_owned(),
             initial_content: SecretText::new("# PQ Wiki\nRestricted PQ page.\n".to_owned()),
-            passphrase: SecretText::new(user_a.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_a.passphrase.clone())),
             device_id: Some(user_a.device_id.clone()),
             expected_session_id: Some(sid_a),
             cipher_suite: None,
@@ -779,7 +779,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
             parent_virtual_path: "/PqWiki/Design.md".to_owned(),
             subpage_title: "Combiner".to_owned(),
             initial_content: SecretText::new("# Combiner\nX25519 + ML-KEM-768.\n".to_owned()),
-            passphrase: SecretText::new(user_a.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_a.passphrase.clone())),
             device_id: Some(user_a.device_id.clone()),
             expected_session_id: Some(sid_a),
             cipher_suite: None,
@@ -819,7 +819,7 @@ async fn desktop_pq_hybrid_v2_and_v1_posture_open_edit_save_wiki_and_tamper_reje
             workspace_id: ws_id.clone(),
             resource_id: team_res_id.clone(),
             device_id: Some(user_c_legacy.device_id.clone()),
-            passphrase: SecretText::new(user_c_legacy.passphrase.clone()),
+            passphrase: Some(SecretText::new(user_c_legacy.passphrase.clone())),
         })
         .await
         .unwrap();
@@ -1125,7 +1125,7 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
         .list_workspace_entries(ListWorkspaceEntriesRequest {
             workspace_id: ws_id.clone(),
             device_id: Some("dev_desk_multi_v2".to_owned()),
-            passphrase: SecretText::new(user.passphrase.clone()),
+            passphrase: Some(SecretText::new(user.passphrase.clone())),
         })
         .await
         .unwrap();
@@ -1152,7 +1152,7 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
             workspace_id: ws_id.clone(),
             virtual_path: "/Pinned/Legit.md".to_owned(),
             initial_content: SecretText::new("# Legit\nInitial restricted page.\n".to_owned()),
-            passphrase: SecretText::new(user.passphrase.clone()),
+            passphrase: Some(SecretText::new(user.passphrase.clone())),
             device_id: Some("dev_desk_multi_v2".to_owned()),
             expected_session_id: Some(sid),
             cipher_suite: None,
@@ -1175,7 +1175,7 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
                 workspace_id: ws_id.clone(),
                 resource_id: legit_page.resource_id.clone(),
                 device_id: Some("dev_desk_multi_v2".to_owned()),
-                passphrase: SecretText::new(user.passphrase.clone()),
+                passphrase: Some(SecretText::new(user.passphrase.clone())),
                 expected_session_id: Some(sid),
                 close_previous_editor_sessions: false,
             },
@@ -1213,7 +1213,7 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
                 workspace_id: ws_id.clone(),
                 virtual_path: format!("/Pinned/Blocked_{mode}.md"),
                 initial_content: SecretText::new("# Blocked\nShould never wrap.\n".to_owned()),
-                passphrase: SecretText::new(user.passphrase.clone()),
+                passphrase: Some(SecretText::new(user.passphrase.clone())),
                 device_id: Some("dev_desk_multi_v2".to_owned()),
                 expected_session_id: Some(sid),
                 cipher_suite: None,
@@ -1238,7 +1238,7 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
                 &editor,
                 EditorSaveDocumentRequest {
                     document_session_id: opened.document.document_session_id,
-                    passphrase: SecretText::new(user.passphrase.clone()),
+                    passphrase: Some(SecretText::new(user.passphrase.clone())),
                     device_id: Some("dev_desk_multi_v2".to_owned()),
                     expected_session_id: Some(sid),
                     rotate_key: true,

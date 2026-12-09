@@ -13,6 +13,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { formatIpcError, type IpcErrorDto, type OpenDocumentSessionDto } from "./ipc.ts";
+import { isJitAuthCancelledError, type JitAuthActionOptions } from "./jitAuth.ts";
 import type { EditorBufferDto } from "./editorIpc.ts";
 import type { WatermarkSpecDto } from "./watermarkIpc.ts";
 
@@ -30,7 +31,7 @@ export interface EditorIoOpenRequest {
   workspace_id: string;
   resource_id: string;
   device_id?: string;
-  passphrase: string;
+  passphrase?: string;
   expected_session_id?: string;
   close_previous_editor_sessions?: boolean;
 }
@@ -48,7 +49,7 @@ export interface EditorIoOpenResponseDto {
 
 export interface EditorSaveDocumentRequest {
   document_session_id: string;
-  passphrase: string;
+  passphrase?: string;
   device_id?: string;
   expected_session_id?: string;
   rotate_key?: boolean;
@@ -135,10 +136,15 @@ const DEFAULT_SAVE_IPC: EditorSaveControlsIpcDeps = {
 
 export interface EditorSaveControlsCallbacks {
   expectedSessionId?: string;
+  documentLabel?: string;
   onRender: () => void;
   onSaved?: (response: EditorSaveDocumentResponseDto) => void;
   onBeforeClose?: (documentSessionId: string) => void;
   onClosed?: (documentSessionId: string, response?: EditorIoCloseResponseDto) => void;
+  runWithJitAuth?: <T>(
+    options: JitAuthActionOptions,
+    actionFn: () => Promise<T>,
+  ) => Promise<T>;
   ipc?: Partial<EditorSaveControlsIpcDeps>;
 }
 
@@ -162,7 +168,6 @@ const saveState: SaveControlsState = {
   error: null,
 };
 
-let activePassphraseInput: HTMLInputElement | null = null;
 let saveGeneration = 0;
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
@@ -188,21 +193,12 @@ export function isStorageConflictError(err: unknown): boolean {
   return false;
 }
 
-function scrubPassphraseInput(): void {
-  if (activePassphraseInput) {
-    activePassphraseInput.value = "";
-    activePassphraseInput.disabled = true;
-    activePassphraseInput = null;
-  }
-}
-
 /**
- * Immediately wipes all save/rotation status, conflict banners, and passphrase DOM
- * inputs on close, document switch, lock, logout, tamper-lock, or purge.
+ * Immediately wipes all save/rotation status and conflict banners
+ * on close, document switch, lock, logout, tamper-lock, or purge.
  */
 export function wipeEditorSaveControlsState(): void {
   saveGeneration += 1;
-  scrubPassphraseInput();
   saveState.activeDocumentId = null;
   saveState.closingDocumentId = null;
   saveState.busy = false;
@@ -229,7 +225,6 @@ export function syncSaveControlsDocument(documentSessionId: string | null): void
   }
   if (saveState.activeDocumentId !== documentSessionId) {
     saveGeneration += 1;
-    scrubPassphraseInput();
     saveState.activeDocumentId = documentSessionId;
     saveState.closingDocumentId = null;
     saveState.busy = false;
@@ -256,10 +251,12 @@ export function isEditorSaveBusy(): boolean {
 
 /**
  * Executes an atomic in-memory save (standard fresh-nonce or key-rotating) via Rust IPC.
+ * When `passphrase` is omitted, Rust uses the active session's RAM-only unlocked vault
+ * and `runWithJitAuth` handles `vault_locked` or `TOTP_STEP_UP_*` seamlessly.
  */
 export async function executeEditorSave(
   documentSessionId: string,
-  passphrase: string,
+  passphrase: string | undefined,
   rotateKey: boolean,
   callbacks: EditorSaveControlsCallbacks,
 ): Promise<EditorSaveDocumentResponseDto | null> {
@@ -267,9 +264,8 @@ export async function executeEditorSave(
     return null;
   }
   syncSaveControlsDocument(documentSessionId);
-  const trimmedPassphrase = passphrase;
-  if (!trimmedPassphrase) {
-    saveState.error = "Enter your passphrase to encrypt and save changes.";
+  if (passphrase !== undefined && passphrase.length === 0) {
+    saveState.error = "Vault passphrase must not be empty.";
     saveState.conflict = null;
     saveState.notice = null;
     callbacks.onRender();
@@ -289,14 +285,32 @@ export async function executeEditorSave(
     : "Encrypting and saving…";
   callbacks.onRender();
 
+  const label = callbacks.documentLabel
+    ? `‘${callbacks.documentLabel}’`
+    : "this document";
+  const actionContext = rotateKey
+    ? `save and rotate the encryption key for ${label}`
+    : `save ${label}`;
+
   try {
-    const response = await ipc.editorIoSaveDocument({
-      document_session_id: documentSessionId,
-      passphrase: trimmedPassphrase,
-      expected_session_id: callbacks.expectedSessionId,
-      rotate_key: rotateKey,
-      close_after_save: false,
-    });
+    const dispatchSave = () =>
+      ipc.editorIoSaveDocument({
+        document_session_id: documentSessionId,
+        ...(passphrase !== undefined ? { passphrase } : {}),
+        expected_session_id: callbacks.expectedSessionId,
+        rotate_key: rotateKey,
+        close_after_save: false,
+      });
+    const response = callbacks.runWithJitAuth
+      ? await callbacks.runWithJitAuth(
+          {
+            actionContext,
+            requiresVault: passphrase === undefined,
+            requiresStepUp: rotateKey,
+          },
+          dispatchSave,
+        )
+      : await dispatchSave();
     if (
       generation !== saveGeneration ||
       saveState.activeDocumentId !== documentSessionId
@@ -319,6 +333,11 @@ export async function executeEditorSave(
       return null;
     }
     saveState.notice = null;
+    if (isJitAuthCancelledError(err)) {
+      saveState.conflict = null;
+      saveState.error = null;
+      return null;
+    }
     if (isStorageConflictError(err)) {
       saveState.conflict = `Sync conflict: this document was updated elsewhere (${formatIpcError(err)}). Your local changes have been preserved.`;
       saveState.error = null;
@@ -399,7 +418,6 @@ export function renderEditorSaveControlsBar(
   callbacks: EditorSaveControlsCallbacks,
 ): HTMLElement {
   syncSaveControlsDocument(buffer.document_session_id);
-  scrubPassphraseInput();
 
   const disabled = parentDisabled || saveState.busy;
   const wrapper = createEl("div", "editor-save-controls");
@@ -417,32 +435,24 @@ export function renderEditorSaveControlsBar(
   dirtyPill.setAttribute("data-editor-dirty-state", buffer.dirty ? "dirty" : "clean");
   row.appendChild(dirtyPill);
 
-  const passGroup = createEl("label", "editor-save-passphrase-group");
-  passGroup.appendChild(
-    createEl("span", "editor-save-passphrase-label", "Passphrase"),
-  );
-  const passInput = createEl("input", "editor-save-passphrase-input");
-  passInput.type = "password";
-  passInput.name = "editor_save_passphrase";
-  passInput.autocomplete = "off";
-  passInput.placeholder = "Enter passphrase to save";
-  passInput.disabled = disabled;
-  passInput.setAttribute("aria-label", "Passphrase to save document");
-  activePassphraseInput = passInput;
-  passGroup.appendChild(passInput);
-  row.appendChild(passGroup);
-
   const actions = createEl("div", "editor-save-actions");
+
+  const effectiveCallbacks: EditorSaveControlsCallbacks = {
+    ...callbacks,
+    documentLabel: callbacks.documentLabel ?? buffer.original_filename,
+  };
 
   const saveBtn = createEl("button", "btn btn-primary btn-sm", "Save");
   saveBtn.type = "button";
   saveBtn.disabled = disabled;
   saveBtn.setAttribute("data-editor-action", "save");
   saveBtn.addEventListener("click", () => {
-    const pass = passInput.value;
-    // Synchronously clear secret passphrase DOM value BEFORE awaiting IPC.
-    passInput.value = "";
-    void executeEditorSave(buffer.document_session_id, pass, false, callbacks);
+    void executeEditorSave(
+      buffer.document_session_id,
+      undefined,
+      false,
+      effectiveCallbacks,
+    );
   });
   actions.appendChild(saveBtn);
 
@@ -455,10 +465,12 @@ export function renderEditorSaveControlsBar(
   rotateBtn.disabled = disabled;
   rotateBtn.setAttribute("data-editor-action", "save-rotate");
   rotateBtn.addEventListener("click", () => {
-    const pass = passInput.value;
-    // Synchronously clear secret passphrase DOM value BEFORE awaiting IPC.
-    passInput.value = "";
-    void executeEditorSave(buffer.document_session_id, pass, true, callbacks);
+    void executeEditorSave(
+      buffer.document_session_id,
+      undefined,
+      true,
+      effectiveCallbacks,
+    );
   });
   actions.appendChild(rotateBtn);
 
@@ -467,8 +479,7 @@ export function renderEditorSaveControlsBar(
   closeBtn.disabled = disabled;
   closeBtn.setAttribute("data-editor-action", "close");
   closeBtn.addEventListener("click", () => {
-    passInput.value = "";
-    void executeEditorIoClose(buffer.document_session_id, callbacks);
+    void executeEditorIoClose(buffer.document_session_id, effectiveCallbacks);
   });
   actions.appendChild(closeBtn);
 

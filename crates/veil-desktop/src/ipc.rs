@@ -72,6 +72,25 @@ impl fmt::Debug for VerifyTotpRequest {
     }
 }
 
+/// Local device keystore passphrase submitted to unlock the session vault in RAM.
+#[derive(Deserialize)]
+pub struct UnlockVaultRequest {
+    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    pub passphrase: SecretText,
+    /// Optional explicit device identifier override (defaults to active enrolled device).
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+impl fmt::Debug for UnlockVaultRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockVaultRequest")
+            .field("device_id", &self.device_id)
+            .field("passphrase", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Parameters for VFS-safe encrypted workspace manifest listing.
 #[derive(Deserialize)]
 pub struct ListWorkspaceEntriesRequest {
@@ -80,8 +99,11 @@ pub struct ListWorkspaceEntriesRequest {
     /// Optional explicit device identifier override (defaults to active enrolled device).
     #[serde(default)]
     pub device_id: Option<String>,
-    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
-    pub passphrase: SecretText,
+    /// Optional local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    /// When omitted, uses the active session's RAM-only unlocked vault or fails closed with
+    /// [`DesktopError::VaultLocked`].
+    #[serde(default)]
+    pub passphrase: Option<SecretText>,
 }
 
 impl fmt::Debug for ListWorkspaceEntriesRequest {
@@ -89,7 +111,10 @@ impl fmt::Debug for ListWorkspaceEntriesRequest {
         f.debug_struct("ListWorkspaceEntriesRequest")
             .field("workspace_id", &self.workspace_id)
             .field("device_id", &self.device_id)
-            .field("passphrase", &"[REDACTED]")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -104,8 +129,11 @@ pub struct OpenDocumentSessionRequest {
     /// Optional explicit device identifier override (defaults to active enrolled device).
     #[serde(default)]
     pub device_id: Option<String>,
-    /// Local device keystore passphrase wrapped in zeroizing [`SecretText`].
-    pub passphrase: SecretText,
+    /// Optional local device keystore passphrase wrapped in zeroizing [`SecretText`].
+    /// When omitted, uses the active session's RAM-only unlocked vault or fails closed with
+    /// [`DesktopError::VaultLocked`].
+    #[serde(default)]
+    pub passphrase: Option<SecretText>,
 }
 
 impl fmt::Debug for OpenDocumentSessionRequest {
@@ -114,7 +142,10 @@ impl fmt::Debug for OpenDocumentSessionRequest {
             .field("workspace_id", &self.workspace_id)
             .field("resource_id", &self.resource_id)
             .field("device_id", &self.device_id)
-            .field("passphrase", &"[REDACTED]")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -222,8 +253,10 @@ pub struct OpenDocumentSessionDto {
     pub wk_version: Option<u32>,
 }
 
-/// Non-secret session lifecycle snapshot returned by `session_state`, `login`, and `verify_totp`.
+/// Non-secret session lifecycle snapshot returned by `session_state`, `login`, `verify_totp`,
+/// and `unlock_vault`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SessionStateDto {
     /// Current session lifecycle state (`unauthenticated`, `pending_totp`, `authenticated`, `locked`).
     pub status: SessionLifecycleStatus,
@@ -247,6 +280,9 @@ pub struct SessionStateDto {
     pub totp_verified: bool,
     /// Whether a non-expired TOTP step-up assertion is currently held in Rust memory.
     pub step_up_valid: bool,
+    /// Whether the local device keystore has been unlocked into RAM for this session.
+    #[serde(default)]
+    pub vault_unlocked: bool,
     /// Access token expiration timestamp, if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_expires_at: Option<DateTime<Utc>>,
@@ -396,6 +432,17 @@ pub async fn verify_totp(
     state.verify_totp(request).await
 }
 
+/// Unlocks the enrolled local device keystore into RAM-only session memory (`PurgeRegistry`)
+/// for the lifetime of the active authenticated session.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn unlock_vault(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: UnlockVaultRequest,
+) -> Result<SessionStateDto, DesktopError> {
+    state.unlock_vault(request).await
+}
+
 /// Purges all open document sessions, revokes the remote session, and wipes local tokens.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
@@ -489,10 +536,18 @@ mod tests {
         assert!(!totp_dbg.contains("987654"));
         assert!(totp_dbg.contains("[REDACTED]"));
 
+        let unlock_req = UnlockVaultRequest {
+            passphrase: SecretText::new("VaultUnlockSecret!777"),
+            device_id: Some("dev_01".to_owned()),
+        };
+        let unlock_dbg = format!("{unlock_req:?}");
+        assert!(!unlock_dbg.contains("VaultUnlockSecret"));
+        assert!(unlock_dbg.contains("[REDACTED]"));
+
         let list_req = ListWorkspaceEntriesRequest {
             workspace_id: "ws_test".to_owned(),
             device_id: Some("dev_01".to_owned()),
-            passphrase: SecretText::new("KeystorePassphrase!Secret"),
+            passphrase: Some(SecretText::new("KeystorePassphrase!Secret")),
         };
         let list_dbg = format!("{list_req:?}");
         assert!(!list_dbg.contains("KeystorePassphrase"));
@@ -502,10 +557,42 @@ mod tests {
             workspace_id: "ws_test".to_owned(),
             resource_id: "res_01".to_owned(),
             device_id: None,
-            passphrase: SecretText::new("AnotherSecretPassphrase!42"),
+            passphrase: Some(SecretText::new("AnotherSecretPassphrase!42")),
         };
         let open_dbg = format!("{open_req:?}");
         assert!(!open_dbg.contains("AnotherSecretPassphrase"));
         assert!(open_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn optional_passphrase_deserializes_omitted_null_and_some() {
+        let omitted: ListWorkspaceEntriesRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_test"}"#).expect("omitted passphrase");
+        assert!(omitted.passphrase.is_none());
+
+        let null_val: OpenDocumentSessionRequest = serde_json::from_str(
+            r#"{"workspace_id":"ws_test","resource_id":"res_01","passphrase":null}"#,
+        )
+        .expect("null passphrase");
+        assert!(null_val.passphrase.is_none());
+
+        let present: OpenDocumentSessionRequest = serde_json::from_str(
+            r#"{"workspace_id":"ws_test","resource_id":"res_01","passphrase":"secret"}"#,
+        )
+        .expect("present passphrase");
+        assert_eq!(
+            present.passphrase.as_ref().map(SecretText::expose_secret),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn vault_locked_error_serializes_stable_ipc_code() {
+        let err = DesktopError::VaultLocked("unlock Veil to continue".to_owned());
+        assert_eq!(err.ipc_code(), "vault_locked");
+        let dto = err.to_ipc_dto();
+        assert_eq!(dto.code, "vault_locked");
+        assert!(dto.message.contains("unlock Veil to continue"));
+        assert!(dto.status.is_none());
     }
 }

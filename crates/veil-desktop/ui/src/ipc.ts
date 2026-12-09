@@ -122,6 +122,7 @@ export interface SessionStateDto {
   totp_enrolled: boolean;
   totp_verified: boolean;
   step_up_valid: boolean;
+  vault_unlocked?: boolean;
   access_expires_at?: string;
   step_up_expires_at?: string;
   active_device_id?: string;
@@ -140,6 +141,11 @@ export interface VerifyTotpRequest {
   code: string;
 }
 
+export interface UnlockVaultRequest {
+  passphrase: string;
+  device_id?: string;
+}
+
 export interface LogoutResponseDto {
   session_revoked: boolean;
   local_session_cleared: boolean;
@@ -156,7 +162,7 @@ export interface LockSessionResponseDto {
 export interface ListWorkspaceEntriesRequest {
   workspace_id: string;
   device_id?: string;
-  passphrase: string;
+  passphrase?: string;
 }
 
 export interface WorkspaceEntryDto {
@@ -183,7 +189,7 @@ export interface OpenDocumentSessionRequest {
   workspace_id: string;
   resource_id: string;
   device_id?: string;
-  passphrase: string;
+  passphrase?: string;
 }
 
 export interface CloseDocumentSessionRequest {
@@ -262,6 +268,10 @@ export function verifyTotp(request: VerifyTotpRequest): Promise<SessionStateDto>
   return invoke<SessionStateDto>("verify_totp", { request });
 }
 
+export function unlockVault(request: UnlockVaultRequest): Promise<SessionStateDto> {
+  return invoke<SessionStateDto>("unlock_vault", { request });
+}
+
 export function logout(): Promise<LogoutResponseDto> {
   return invoke<LogoutResponseDto>("logout");
 }
@@ -329,6 +339,117 @@ export function onDisplayProtectionStatus(
   );
 }
 
+const TOTP_STEP_UP_ERROR_CODES = new Set([
+  "TOTP_STEP_UP_REQUIRED",
+  "TOTP_STEP_UP_EXPIRED",
+  "TOTP_STEP_UP_INVALID",
+  "totp_required",
+]);
+
+const INVALID_TOTP_ERROR_CODES = new Set([
+  "TOTP_INVALID_CODE",
+  "TOTP_REPLAY_DETECTED",
+  "TOTP_STEP_UP_INVALID",
+]);
+
+export function parseIpcError(err: unknown): IpcErrorDto | null {
+  if (typeof err !== "object" || err === null) {
+    return null;
+  }
+  const candidate = err as Partial<IpcErrorDto>;
+  if (typeof candidate.code !== "string" && typeof candidate.message !== "string") {
+    return null;
+  }
+  return {
+    code: typeof candidate.code === "string" ? candidate.code : "unknown_error",
+    message:
+      typeof candidate.message === "string"
+        ? candidate.message
+        : "An unexpected error occurred.",
+    status: typeof candidate.status === "number" ? candidate.status : undefined,
+    retry_after_seconds:
+      typeof candidate.retry_after_seconds === "number"
+        ? candidate.retry_after_seconds
+        : undefined,
+  };
+}
+
+export function isTotpStepUpError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return false;
+  }
+  return TOTP_STEP_UP_ERROR_CODES.has(parsed.code);
+}
+
+export function isVaultLockedError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "vault_locked";
+}
+
+export function isWrongPassphraseError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed?.code === "crypto_error";
+}
+
+export function isInvalidTotpCodeError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return parsed !== null && INVALID_TOTP_ERROR_CODES.has(parsed.code);
+}
+
+export function formatFriendlyAuthError(
+  err: unknown,
+  context: "login" | "totp" | "vault",
+): string {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return err instanceof Error ? err.message : "Unable to complete request. Please try again.";
+  }
+  if (parsed.code === "TOTP_RATE_LIMITED" || parsed.status === 429) {
+    const wait = parsed.retry_after_seconds;
+    return wait
+      ? `Too many attempts. Please wait ${wait} seconds and try again.`
+      : "Too many attempts. Please wait a moment and try again.";
+  }
+  if (context === "vault") {
+    if (parsed.code === "crypto_error") {
+      return "Incorrect vault passphrase. Please try again.";
+    }
+    if (parsed.code === "invalid_input") {
+      return "Enter your vault passphrase to continue.";
+    }
+    if (parsed.code === "config_error") {
+      return "No enrolled device encryption key was found on this computer.";
+    }
+    if (parsed.code === "session_locked" || parsed.code === "not_authenticated") {
+      return "Your session is locked. Please sign in again to unlock Veil.";
+    }
+  }
+  if (context === "totp") {
+    if (INVALID_TOTP_ERROR_CODES.has(parsed.code)) {
+      return "Invalid code. Check your authenticator app and try again.";
+    }
+    if (parsed.code === "invalid_input") {
+      return "Enter the 6-digit code from your authenticator app.";
+    }
+    if (parsed.code === "session_locked" || parsed.code === "not_authenticated") {
+      return "Your session has ended. Please sign in again.";
+    }
+  }
+  if (context === "login") {
+    if (parsed.status === 401 || parsed.code === "INVALID_CREDENTIALS") {
+      return "Incorrect email or password. Please try again.";
+    }
+    if (parsed.code === "transport_error") {
+      return "Unable to reach the Veil server. Check your connection settings and try again.";
+    }
+    if (parsed.code === "invalid_input") {
+      return "Enter both your email and password to sign in.";
+    }
+  }
+  return formatIpcError(err);
+}
+
 export function formatIpcError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const dto = err as Partial<IpcErrorDto>;
@@ -338,6 +459,15 @@ export function formatIpcError(err: unknown): string {
     }
     if (rawCode === "storage_error") {
       return "Unable to reach your cloud storage right now. Check your connection and try again.";
+    }
+    if (rawCode === "vault_locked") {
+      return "Your vault is locked. Unlock Veil to continue.";
+    }
+    if (rawCode === "crypto_error") {
+      return "Incorrect vault passphrase. Please try again.";
+    }
+    if (TOTP_STEP_UP_ERROR_CODES.has(rawCode)) {
+      return "Two-factor verification is required to complete this action.";
     }
     const code = rawCode ? `[${rawCode}] ` : "";
     return `${code}${String(dto.message)}`;
