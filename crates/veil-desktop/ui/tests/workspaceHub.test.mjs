@@ -1789,10 +1789,18 @@ test("PR #155 review Fix 2: global Cmd/Ctrl+K search shortcut does not hijack LO
     );
 
     // 3. Verify main.ts wires lokController.hasCanvasFocus() guard before focusSearchInput()
-    const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+    const mainSrc = fs
+      .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
     const listenerStart = mainSrc.indexOf("function attachGlobalHubListeners(");
     assert.notEqual(listenerStart, -1);
-    const listenerBody = mainSrc.slice(listenerStart, listenerStart + 1600);
+    const nextTopLevelFnMatch = /\n(?:async\s+)?function\s+/.exec(
+      mainSrc.slice(listenerStart + 1),
+    );
+    const listenerEnd = nextTopLevelFnMatch
+      ? listenerStart + 1 + nextTopLevelFnMatch.index
+      : mainSrc.length;
+    const listenerBody = mainSrc.slice(listenerStart, listenerEnd);
     const lokGuardIdx = listenerBody.indexOf("lokController.hasCanvasFocus()");
     const focusSearchIdx = listenerBody.indexOf(
       "workspaceBrowser.focusSearchInput()",
@@ -1801,6 +1809,11 @@ test("PR #155 review Fix 2: global Cmd/Ctrl+K search shortcut does not hijack LO
       lokGuardIdx,
       -1,
       "attachGlobalHubListeners must guard Cmd/Ctrl+K with lokController.hasCanvasFocus()",
+    );
+    assert.notEqual(
+      focusSearchIdx,
+      -1,
+      "attachGlobalHubListeners must invoke workspaceBrowser.focusSearchInput()",
     );
     assert.ok(
       lokGuardIdx < focusSearchIdx,
@@ -2134,10 +2147,19 @@ test("PR #155 review Fix 5: switching Settings modal tabs clears auth secret inp
   ]);
 
   // Verify main.ts wires clearAuthSecretInputs into Settings modal tab click handler
-  const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+  const mainSrc = fs
+    .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
   const tabAttrIdx = mainSrc.indexOf('setAttribute("data-settings-tab"');
   assert.notEqual(tabAttrIdx, -1);
-  const tabHandlerSlice = mainSrc.slice(tabAttrIdx, tabAttrIdx + 420);
+  const tabBarEndIdx = mainSrc.indexOf(
+    "dialog.appendChild(tabBar)",
+    tabAttrIdx,
+  );
+  const tabHandlerSlice = mainSrc.slice(
+    tabAttrIdx,
+    tabBarEndIdx !== -1 ? tabBarEndIdx : tabAttrIdx + 600,
+  );
   assert.ok(
     tabHandlerSlice.includes("switchSettingsModalTab(") &&
       tabHandlerSlice.includes("clearAuthSecretInputs"),

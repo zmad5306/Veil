@@ -830,29 +830,41 @@ test("[#149] Static Wave 2 security & zero-persistent-passphrase audit across UI
 
   // Verify main.ts auth handlers have single-flight guards, Lock Screen status preservation,
   // and full session flag reset in clearLocalActiveSessionState
-  const mainSrc = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+  const mainSrc = fs
+    .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
+  const sliceTopLevelFunction = (src, fnSig) => {
+    const start = src.indexOf(fnSig);
+    assert.notEqual(start, -1, `expected ${fnSig} in main.ts`);
+    const nextFnMatch = /\n(?:async\s+)?function\s+/.exec(
+      src.slice(start + 1),
+    );
+    const end = nextFnMatch ? start + 1 + nextFnMatch.index : src.length;
+    return src.slice(start, end);
+  };
   for (const fnSig of [
     "async function handleLogin(",
     "async function handleVerifyTotp(",
     "async function handleUnlockVault(",
   ]) {
-    const idx = mainSrc.indexOf(fnSig);
-    assert.notEqual(idx, -1, `expected ${fnSig} in main.ts`);
-    const bodyHead = mainSrc.slice(idx, idx + 220);
+    const bodyHead = sliceTopLevelFunction(mainSrc, fnSig).slice(0, 400);
     assert.ok(
       bodyHead.includes("if (state.busy)"),
       `${fnSig} must guard re-entrancy with if (state.busy)`,
     );
   }
-  const loginIdx = mainSrc.indexOf("async function handleLogin(");
-  const loginSlice = mainSrc.slice(loginIdx, loginIdx + 550);
+  const loginSlice = sliceTopLevelFunction(
+    mainSrc,
+    "async function handleLogin(",
+  );
   assert.ok(
     loginSlice.includes("resolvePostClearAuthStatus(state.session?.status)"),
     "handleLogin must preserve locked status via resolvePostClearAuthStatus",
   );
-  const clearIdx = mainSrc.indexOf("function clearLocalActiveSessionState(");
-  assert.notEqual(clearIdx, -1);
-  const clearSlice = mainSrc.slice(clearIdx, clearIdx + 420);
+  const clearSlice = sliceTopLevelFunction(
+    mainSrc,
+    "function clearLocalActiveSessionState(",
+  );
   for (const fieldReset of [
     "totp_verified: false",
     "step_up_valid: false",

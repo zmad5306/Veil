@@ -1585,7 +1585,9 @@ test("MarkdownWikiController handles mid-flight ViewOnly close, pageMetadataCach
 });
 
 test("main.ts wires ViewOnly->ViewOnly session close, watermark ordering, and Editable mode preservation", () => {
-  const mainRaw = fs.readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8");
+  const mainRaw = fs
+    .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
   assert.ok(
     mainRaw.includes("closePreviousWikiSessionIfDifferent"),
     "main.ts must close previous ViewOnly/Editable wiki sessions on navigation",
@@ -1623,7 +1625,12 @@ test("main.ts wires ViewOnly->ViewOnly session close, watermark ordering, and Ed
   const mountFnStart = mainRaw.indexOf(
     "function mountWikiWatermarkForDocument(",
   );
-  const mountFnHead = mainRaw.slice(mountFnStart, mountFnStart + 450);
+  assert.notEqual(
+    mountFnStart,
+    -1,
+    "main.ts must define mountWikiWatermarkForDocument",
+  );
+  const mountFnHead = mainRaw.slice(mountFnStart, mountFnStart + 650);
   assert.ok(
     mountFnHead.includes("isDisplayProtectionBlocked()") &&
       mountFnHead.includes('wikiController.purgeLocalOnly("session_inactive", true)'),
