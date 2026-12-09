@@ -20,6 +20,7 @@ use veil_storage::{
     StorageBackend,
 };
 
+use crate::CliStorageConfig;
 use crate::capability::CapabilityAccessMode;
 use crate::client::{KeyEnvelopeAccessResponseDto, VeilApiClient};
 use crate::envelope_codec::WORKSPACE_MANIFEST_RESOURCE_ID;
@@ -28,7 +29,6 @@ use crate::keystore::{EncryptedDeviceKeystore, UnlockedDeviceKeypair};
 use crate::secret::SecretInput;
 use crate::session::{LocalSession, SessionStore};
 use crate::workspace_state::WorkspaceStateStore;
-use crate::{CliStorageConfig, sanitize_url_for_display};
 
 /// Clock callback providing the current UTC timestamp for capability expiry and step-up checks.
 pub type CliClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -272,22 +272,7 @@ impl MountedCliStorage {
             return Ok(dir.display().to_string());
         }
         if let Some(webdav) = &self.webdav {
-            let cfg = webdav.config();
-            let base = sanitize_url_for_display(&cfg.base_url);
-            let base = base.trim_end_matches('/');
-            let root = cfg.root_path.trim_matches('/');
-            if root.is_empty() {
-                return Ok(format!(
-                    "{base}/remote.php/dav/files/{}/{}",
-                    cfg.username,
-                    storage_ws_id.as_str()
-                ));
-            }
-            return Ok(format!(
-                "{base}/remote.php/dav/files/{}/{root}/{}",
-                cfg.username,
-                storage_ws_id.as_str()
-            ));
+            return Ok(webdav.workspace_collection_url(storage_ws_id));
         }
         Ok(format!("storage://{}", storage_ws_id.as_str()))
     }
@@ -336,28 +321,14 @@ pub(crate) async fn open_mounted_storage(
                 webdav: None,
             })
         }
-        CliStorageConfig::Unconfigured => {
-            if let Some(sync_root) = &ctx.sync_root {
-                let config = NextcloudSyncConfig::from_nextcloud_root(sync_root.clone());
-                let local = Arc::new(NextcloudSyncBackend::new(config)?);
-                let backend: Arc<dyn StorageBackend> =
-                    Arc::clone(&local) as Arc<dyn StorageBackend>;
-                backend.mount_workspace(&storage_ws).await?;
-                Ok(MountedCliStorage {
-                    backend,
-                    local: Some(local),
-                    webdav: None,
-                })
-            } else {
-                Err(CliError::Config(
-                    "storage backend not configured; configure direct Nextcloud HTTPS \
-                     (--nextcloud-url and --nextcloud-user with VEIL_NEXTCLOUD_APP_PASSWORD, \
-                     VEIL_NEXTCLOUD_BEARER_TOKEN, or --nextcloud-password-stdin) or pass \
-                     --sync-root <PATH> / VEIL_SYNC_ROOT for local folder sync"
-                        .to_owned(),
-                ))
-            }
-        }
+        CliStorageConfig::Unconfigured => Err(CliError::Config(
+            "storage backend not configured; configure direct Nextcloud HTTPS \
+             (--nextcloud-url and --nextcloud-user with VEIL_NEXTCLOUD_APP_PASSWORD, \
+             VEIL_NEXTCLOUD_BEARER_TOKEN, or --nextcloud-password-stdin) or pass \
+             --storage-backend nextcloud-local with --sync-root <PATH> / VEIL_SYNC_ROOT \
+             for local folder sync"
+                .to_owned(),
+        )),
     }
 }
 

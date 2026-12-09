@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use quick_xml::NsReader;
 use quick_xml::events::{BytesStart, Event};
@@ -41,6 +41,7 @@ use reqwest::header::{
 };
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use tokio::sync::{Notify, RwLock as AsyncRwLock, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -98,11 +99,12 @@ pub const DEFAULT_NEXTCLOUD_INITIAL_BACKOFF: Duration = Duration::from_millis(25
 pub const DEFAULT_NEXTCLOUD_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 const BLIND_USER_AGENT: &str = "veil-storage/0.1";
-const DAV_NAMESPACE: &[u8] = b"DAV:";
+const DAV_NAMESPACE: &str = "DAV:";
 const LEGACY_CONFLICT_MARKER: &str = "conflicted copy";
 const MAX_PROPFIND_XML_DEPTH: usize = 64;
 const MAX_PROPFIND_XML_EVENTS: usize = 500_000;
 const MIN_MAX_PROPFIND_BYTES: usize = 256;
+const MAX_CONCURRENT_WATCH_POLLS: usize = 8;
 
 const PROPFIND_XML_BODY: &str = concat!(
     r#"<?xml version="1.0" encoding="utf-8"?>"#,
@@ -118,6 +120,7 @@ const PROPFIND_XML_BODY: &str = concat!(
 
 const HEADER_DEPTH: HeaderName = HeaderName::from_static("depth");
 const HEADER_DESTINATION: HeaderName = HeaderName::from_static("destination");
+const HEADER_IF: HeaderName = HeaderName::from_static("if");
 const HEADER_OVERWRITE: HeaderName = HeaderName::from_static("overwrite");
 const HEADER_OC_ETAG: HeaderName = HeaderName::from_static("oc-etag");
 const HEADER_OC_TOTAL_LENGTH: HeaderName = HeaderName::from_static("oc-total-length");
@@ -785,6 +788,15 @@ impl NextcloudWebDavBackend {
         &self.inner.config
     }
 
+    /// Returns the non-secret, percent-encoded remote `WebDAV` collection URL for
+    /// `workspace_id` (`<origin><base-path>/remote.php/dav/files/<pct-user>/<pct-root>/<workspace-id>`).
+    ///
+    /// Never contains embedded credentials, query parameters, or fragments.
+    #[must_use]
+    pub fn workspace_collection_url(&self, workspace_id: &WorkspaceId) -> String {
+        self.inner.parts.workspace_collection_url(workspace_id)
+    }
+
     /// Performs a metadata-only `PROPFIND Depth: 0` lookup for an opaque blob without
     /// downloading ciphertext.
     ///
@@ -1066,7 +1078,7 @@ impl NextcloudWebDavInner {
         operation: &str,
     ) -> Result<(), StorageError> {
         let resp = self
-            .send_dav_request(mkcol.clone(), url, true, None, &[])
+            .send_dav_request(mkcol.clone(), url, true, None, &[], RetryPolicy::Idempotent)
             .await?;
         let status = resp.status();
         if matches!(
@@ -1101,6 +1113,7 @@ impl NextcloudWebDavInner {
                 true,
                 Some(Bytes::from_static(PROPFIND_XML_BODY.as_bytes())),
                 &headers,
+                RetryPolicy::Idempotent,
             )
             .await?;
 
@@ -1145,6 +1158,7 @@ impl NextcloudWebDavInner {
                 true,
                 Some(Bytes::from_static(PROPFIND_XML_BODY.as_bytes())),
                 &headers,
+                RetryPolicy::Idempotent,
             )
             .await?;
 
@@ -1222,7 +1236,14 @@ impl NextcloudWebDavInner {
     async fn get_blob_remote(&self, address: &BlobAddress) -> Result<BlobObject, StorageError> {
         let blob_url = self.parts.blob_url(address);
         let resp = self
-            .send_dav_request(Method::GET, &blob_url, false, None, &[])
+            .send_dav_request(
+                Method::GET,
+                &blob_url,
+                false,
+                None,
+                &[],
+                RetryPolicy::Idempotent,
+            )
             .await?;
 
         let status = resp.status();
@@ -1281,8 +1302,12 @@ impl NextcloudWebDavInner {
         mut stream: BlobStream,
         condition: WriteCondition,
     ) -> Result<BlobMetadata, StorageError> {
+        // Validate any optimistic-concurrency ETag token up front before polling `stream`
+        // or allocating/staging chunks on the Nextcloud server.
+        validate_write_condition(&condition)?;
+
         let threshold = self.config.chunk_threshold_bytes;
-        let mut initial_buf = Vec::new();
+        let mut initial_buf = BytesMut::new();
         let mut exceeds_threshold = false;
 
         while let Some(chunk_res) = stream.next_chunk().await {
@@ -1307,7 +1332,7 @@ impl NextcloudWebDavInner {
             self.put_chunked_v2(mounted, address, initial_buf, stream, &condition)
                 .await
         } else {
-            self.put_simple(mounted, address, initial_buf, &condition)
+            self.put_simple(mounted, address, initial_buf.freeze(), &condition)
                 .await
         }
     }
@@ -1316,21 +1341,22 @@ impl NextcloudWebDavInner {
         &self,
         mounted: &Arc<MountedWorkspace>,
         address: &BlobAddress,
-        payload: Vec<u8>,
+        payload: Bytes,
         condition: &WriteCondition,
     ) -> Result<BlobMetadata, StorageError> {
         let size_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         let blob_url = self.parts.blob_url(address);
         let mut headers = vec![(CONTENT_TYPE, HeaderValue::from_static(BLOB_CONTENT_TYPE))];
-        append_condition_headers(&mut headers, condition)?;
+        append_put_condition_headers(&mut headers, condition)?;
 
         let resp = self
             .send_dav_request(
                 Method::PUT,
                 &blob_url,
                 true,
-                Some(Bytes::from(payload)),
+                Some(payload),
                 &headers,
+                RetryPolicy::Mutating,
             )
             .await?;
 
@@ -1354,14 +1380,30 @@ impl NextcloudWebDavInner {
         Ok(metadata)
     }
 
+    /// Uploads a large blob using Nextcloud Chunked Upload v2 (`/remote.php/dav/uploads/<user>/<transfer-id>`).
+    ///
+    /// # RFC 4918 & `SabreDAV` Precondition Semantics
+    /// Per RFC 4918 §9.9 & §10.4, `If-Match` / `If-None-Match` on `MOVE /.file` apply to the
+    /// Request-URI (`/.file`), NOT `Destination`, which breaks assembly on Nextcloud/`SabreDAV`.
+    /// Instead:
+    /// - `WriteCondition::IfNotExists` sends `Overwrite: F` only on `MOVE /.file` (no `If-None-Match`).
+    /// - `WriteCondition::IfMatch(token)` performs a fail-fast preflight `PROPFIND Depth: 0` `ETag`
+    ///   check before creating staging directories or transferring chunks, and then sends the
+    ///   RFC 4918 §10.4.2 destination tagged-list header `If: <destination_url> (["<etag>"])`
+    ///   with `Overwrite: T` on `MOVE /.file` (no `If-Match`).
     async fn put_chunked_v2(
         self: &Arc<Self>,
         mounted: &Arc<MountedWorkspace>,
         address: &BlobAddress,
-        pending: Vec<u8>,
+        pending: BytesMut,
         stream: BlobStream,
         condition: &WriteCondition,
     ) -> Result<BlobMetadata, StorageError> {
+        if let WriteCondition::IfMatch(expected) = condition {
+            self.preflight_verify_etag(mounted, address, expected)
+                .await?;
+        }
+
         let transfer_id = format!("veil-{}", Uuid::new_v4());
         let upload_dir_url = self.parts.upload_dir_url(&transfer_id);
         let destination_url = self.parts.blob_url(address);
@@ -1370,7 +1412,14 @@ impl NextcloudWebDavInner {
         let mkcol = dav_method(b"MKCOL")?;
         let mkcol_headers = vec![(HEADER_DESTINATION, dest_header.clone())];
         let mkcol_resp = self
-            .send_dav_request(mkcol, &upload_dir_url, true, None, &mkcol_headers)
+            .send_dav_request(
+                mkcol,
+                &upload_dir_url,
+                true,
+                None,
+                &mkcol_headers,
+                RetryPolicy::Idempotent,
+            )
             .await?;
         if !matches!(
             mkcol_resp.status(),
@@ -1415,6 +1464,7 @@ impl NextcloudWebDavInner {
                 mounted,
                 address,
                 &transfer_id,
+                &destination_url,
                 dest_header,
                 total_bytes,
                 condition,
@@ -1433,13 +1483,48 @@ impl NextcloudWebDavInner {
         }
     }
 
+    async fn preflight_verify_etag(
+        &self,
+        mounted: &Arc<MountedWorkspace>,
+        address: &BlobAddress,
+        expected: &VersionToken,
+    ) -> Result<(), StorageError> {
+        match self.head_blob_remote(address).await {
+            Ok(meta) if meta.version == *expected => Ok(()),
+            Ok(meta) => {
+                publish_conflict_event(
+                    mounted,
+                    &address.blob_id,
+                    Some(expected.clone()),
+                    Some(meta.version.clone()),
+                );
+                Err(StorageError::Conflict {
+                    workspace_id: address.workspace_id.as_str().to_owned(),
+                    blob_id: address.blob_id.as_str().to_owned(),
+                    expected: Some(expected.as_str().to_owned()),
+                    actual: Some(meta.version.as_str().to_owned()),
+                })
+            }
+            Err(StorageError::NotFound { .. }) => {
+                publish_conflict_event(mounted, &address.blob_id, Some(expected.clone()), None);
+                Err(StorageError::Conflict {
+                    workspace_id: address.workspace_id.as_str().to_owned(),
+                    blob_id: address.blob_id.as_str().to_owned(),
+                    expected: Some(expected.as_str().to_owned()),
+                    actual: None,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn upload_chunked_parts(
         &self,
         mounted: &Arc<MountedWorkspace>,
         address: &BlobAddress,
         transfer_id: &str,
         dest_header: &HeaderValue,
-        mut pending: Vec<u8>,
+        mut pending: BytesMut,
         mut stream: BlobStream,
     ) -> Result<u64, StorageError> {
         let chunk_size = self.config.chunk_size_bytes;
@@ -1464,12 +1549,7 @@ impl NextcloudWebDavInner {
             }
 
             let take = pending.len().min(chunk_size);
-            let chunk_bytes = if take == pending.len() {
-                std::mem::take(&mut pending)
-            } else {
-                let tail = pending.split_off(take);
-                std::mem::replace(&mut pending, tail)
-            };
+            let chunk_bytes = pending.split_to(take).freeze();
 
             chunk_index = chunk_index.saturating_add(1);
             if chunk_index > MAX_NEXTCLOUD_UPLOAD_CHUNKS {
@@ -1499,8 +1579,9 @@ impl NextcloudWebDavInner {
                     Method::PUT,
                     &chunk_url,
                     true,
-                    Some(Bytes::from(chunk_bytes)),
+                    Some(chunk_bytes),
                     &chunk_headers,
+                    RetryPolicy::Idempotent,
                 )
                 .await?;
 
@@ -1519,11 +1600,13 @@ impl NextcloudWebDavInner {
         Ok(total_bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_chunked_upload(
         &self,
         mounted: &Arc<MountedWorkspace>,
         address: &BlobAddress,
         transfer_id: &str,
+        destination_url: &str,
         dest_header: HeaderValue,
         total_bytes: u64,
         condition: &WriteCondition,
@@ -1543,11 +1626,26 @@ impl NextcloudWebDavInner {
             (HEADER_OVERWRITE, overwrite),
             (HEADER_OC_TOTAL_LENGTH, total_len_header),
         ];
-        append_condition_headers(&mut move_headers, condition)?;
+        // Per RFC 4918 §9.9 & §10.4, NEVER send `If-Match` or `If-None-Match` on `MOVE /.file`
+        // because those apply to the staging Request-URI (`/.file`), not `Destination`.
+        // `IfNotExists` relies on `Overwrite: F`; `IfMatch` uses a destination tagged-list `If`.
+        if let WriteCondition::IfMatch(token) = condition {
+            move_headers.push((
+                HEADER_IF,
+                format_if_destination_etag_header(destination_url, token)?,
+            ));
+        }
 
         let assembly_url = self.parts.upload_assembly_url(transfer_id);
         let move_resp = self
-            .send_dav_request(move_method, &assembly_url, true, None, &move_headers)
+            .send_dav_request(
+                move_method,
+                &assembly_url,
+                true,
+                None,
+                &move_headers,
+                RetryPolicy::Mutating,
+            )
             .await?;
 
         let status = move_resp.status();
@@ -1637,7 +1735,14 @@ impl NextcloudWebDavInner {
         }
 
         let resp = self
-            .send_dav_request(Method::DELETE, &blob_url, true, None, &headers)
+            .send_dav_request(
+                Method::DELETE,
+                &blob_url,
+                true,
+                None,
+                &headers,
+                RetryPolicy::Mutating,
+            )
             .await?;
 
         let status = resp.status();
@@ -1672,7 +1777,14 @@ impl NextcloudWebDavInner {
 
     async fn delete_staging_dir_best_effort(&self, upload_dir_url: &str) {
         match self
-            .send_dav_request(Method::DELETE, upload_dir_url, true, None, &[])
+            .send_dav_request(
+                Method::DELETE,
+                upload_dir_url,
+                true,
+                None,
+                &[],
+                RetryPolicy::NoRetry,
+            )
             .await
         {
             Ok(resp)
@@ -1744,6 +1856,7 @@ impl NextcloudWebDavInner {
         apply_total_timeout: bool,
         body: Option<Bytes>,
         extra_headers: &[(HeaderName, HeaderValue)],
+        retry_policy: RetryPolicy,
     ) -> Result<Response, StorageError> {
         let parsed = Url::parse(url).map_err(|_| {
             StorageError::BackendUnavailable("failed to construct Nextcloud WebDAV URL".to_owned())
@@ -1757,6 +1870,10 @@ impl NextcloudWebDavInner {
         let (mut auth_header, mut bearer_gen) = self.current_auth_header().await?;
         let mut refreshed_once = false;
         let mut retry_attempt: u32 = 0;
+        let max_retries = match retry_policy {
+            RetryPolicy::NoRetry => 0,
+            RetryPolicy::Idempotent | RetryPolicy::Mutating => self.config.max_retries,
+        };
 
         loop {
             let mut req = self
@@ -1799,7 +1916,7 @@ impl NextcloudWebDavInner {
                 ));
             }
 
-            if is_retryable_status(status) && retry_attempt < self.config.max_retries {
+            if is_retryable_status(status, retry_policy) && retry_attempt < max_retries {
                 let delay = compute_retry_delay(
                     resp.headers(),
                     retry_attempt,
@@ -1814,6 +1931,20 @@ impl NextcloudWebDavInner {
             return Ok(resp);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    /// Safe to retry on `429`, `500`, `502`, `503`, `504` up to `config.max_retries`
+    /// (`GET`, `PROPFIND`, `MKCOL`, and chunk staging `PUT`s under a unique `transfer_id`).
+    Idempotent,
+    /// State-mutating target operation (`PUT` target blob, `MOVE /.file`, `DELETE` target blob):
+    /// NEVER retry on ambiguous `500`/`502`/`504` where the server may have already committed
+    /// the mutation; only retry explicit throttling/pre-execution overload (`429`, `503`).
+    Mutating,
+    /// Best-effort cleanup (`DELETE` staging directory): zero retries so error/cancellation
+    /// paths never stall waiting on backoff.
+    NoRetry,
 }
 
 // ============================================================================
@@ -1841,10 +1972,12 @@ impl ChunkedUploadCleanupGuard {
 
     async fn cleanup_now(&mut self) {
         if self.armed {
-            self.armed = false;
+            // Disarm ONLY after the cleanup HTTP request completes so that if this future
+            // is cancelled mid-await, `Drop` still falls back to spawning cleanup.
             self.inner
                 .delete_staging_dir_best_effort(&self.upload_dir_url)
                 .await;
+            self.armed = false;
         }
     }
 }
@@ -1973,6 +2106,70 @@ fn compute_watch_backoff(base_interval: Duration, consecutive_errors: u32) -> Du
     base_interval.saturating_mul(factor).min(cap)
 }
 
+fn record_poll_completion(
+    next_poll_at: &mut BTreeMap<u64, Instant>,
+    in_flight: &mut BTreeSet<u64>,
+    mount_id: u64,
+    status: ReconcileStatus,
+    finished: Instant,
+    interval: Duration,
+) {
+    in_flight.remove(&mount_id);
+    match status {
+        ReconcileStatus::Ok => {
+            next_poll_at.insert(mount_id, finished + interval);
+        }
+        ReconcileStatus::Error { consecutive_errors } => {
+            let backoff = compute_watch_backoff(interval, consecutive_errors);
+            next_poll_at.insert(mount_id, finished + backoff);
+        }
+        ReconcileStatus::StaleEpoch => {
+            let retry_delay = interval.min(Duration::from_millis(10));
+            next_poll_at.insert(mount_id, finished + retry_delay);
+        }
+        ReconcileStatus::Unmounted => {
+            next_poll_at.remove(&mount_id);
+        }
+    }
+}
+
+fn spawn_due_workspace_polls(
+    inner: &Arc<NextcloudWebDavInner>,
+    subscribed_workspaces: &[Arc<MountedWorkspace>],
+    interval: Duration,
+    shutdown_rx: &watch::Receiver<bool>,
+    next_poll_at: &mut BTreeMap<u64, Instant>,
+    in_flight: &mut BTreeSet<u64>,
+    join_set: &mut JoinSet<(u64, ReconcileStatus, Instant)>,
+) {
+    let now = Instant::now();
+    for mounted in subscribed_workspaces {
+        let due = *next_poll_at
+            .entry(mounted.mount_id)
+            .or_insert_with(|| now + interval);
+        if now >= due
+            && !in_flight.contains(&mounted.mount_id)
+            && in_flight.len() < MAX_CONCURRENT_WATCH_POLLS
+        {
+            let mount_id = mounted.mount_id;
+            in_flight.insert(mount_id);
+            let task_inner = Arc::clone(inner);
+            let task_mounted = Arc::clone(mounted);
+            let mut task_shutdown = shutdown_rx.clone();
+            join_set.spawn(async move {
+                let mut unmount_rx = task_mounted.subscribe_unmount();
+                let status = tokio::select! {
+                    biased;
+                    () = wait_for_cancel(&mut task_shutdown) => ReconcileStatus::Unmounted,
+                    () = wait_for_cancel(&mut unmount_rx) => ReconcileStatus::Unmounted,
+                    (_, status) = reconcile_mounted_workspace(&task_inner, &task_mounted) => status,
+                };
+                (mount_id, status, Instant::now())
+            });
+        }
+    }
+}
+
 async fn run_watch_loop(
     weak_inner: Weak<NextcloudWebDavInner>,
     interval: Duration,
@@ -1980,12 +2177,16 @@ async fn run_watch_loop(
     nudge_notify: Arc<Notify>,
 ) {
     let mut next_poll_at: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut in_flight: BTreeSet<u64> = BTreeSet::new();
+    let mut join_set: JoinSet<(u64, ReconcileStatus, Instant)> = JoinSet::new();
 
     loop {
         if *shutdown_rx.borrow_and_update() {
+            join_set.abort_all();
             return;
         }
         let Some(inner) = weak_inner.upgrade() else {
+            join_set.abort_all();
             return;
         };
 
@@ -2004,81 +2205,76 @@ async fn run_watch_loop(
                 .any(|ws| ws.mount_id == *mount_id)
         });
 
-        if subscribed_workspaces.is_empty() {
-            drop(inner);
+        spawn_due_workspace_polls(
+            &inner,
+            &subscribed_workspaces,
+            interval,
+            &shutdown_rx,
+            &mut next_poll_at,
+            &mut in_flight,
+            &mut join_set,
+        );
+        drop(inner);
+
+        if *shutdown_rx.borrow_and_update() {
+            join_set.abort_all();
+            return;
+        }
+
+        let earliest_due = next_poll_at
+            .iter()
+            .filter(|(mount_id, _)| !in_flight.contains(mount_id))
+            .map(|(_, due)| *due)
+            .min();
+
+        let has_in_flight = !join_set.is_empty();
+        if let Some(deadline) = earliest_due {
             tokio::select! {
+                biased;
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
+                        join_set.abort_all();
                         return;
+                    }
+                }
+                Some(join_res) = join_set.join_next(), if has_in_flight => {
+                    if let Ok((mount_id, status, finished)) = join_res {
+                        record_poll_completion(
+                            &mut next_poll_at,
+                            &mut in_flight,
+                            mount_id,
+                            status,
+                            finished,
+                            interval,
+                        );
+                    }
+                }
+                () = nudge_notify.notified() => {}
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        } else {
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        join_set.abort_all();
+                        return;
+                    }
+                }
+                Some(join_res) = join_set.join_next(), if has_in_flight => {
+                    if let Ok((mount_id, status, finished)) = join_res {
+                        record_poll_completion(
+                            &mut next_poll_at,
+                            &mut in_flight,
+                            mount_id,
+                            status,
+                            finished,
+                            interval,
+                        );
                     }
                 }
                 () = nudge_notify.notified() => {}
             }
-            continue;
-        }
-
-        let now = Instant::now();
-        let mut due_workspaces = Vec::new();
-        for mounted in &subscribed_workspaces {
-            let due = *next_poll_at
-                .entry(mounted.mount_id)
-                .or_insert_with(|| now + interval);
-            if now >= due {
-                due_workspaces.push(Arc::clone(mounted));
-            }
-        }
-
-        for mounted in due_workspaces {
-            if *shutdown_rx.borrow_and_update() {
-                return;
-            }
-            let mut unmount_rx = mounted.subscribe_unmount();
-            let status = tokio::select! {
-                biased;
-                () = wait_for_cancel(&mut shutdown_rx) => {
-                    return;
-                }
-                () = wait_for_cancel(&mut unmount_rx) => {
-                    ReconcileStatus::Unmounted
-                }
-                (_, status) = reconcile_mounted_workspace(&inner, &mounted) => status,
-            };
-            let finished = Instant::now();
-            match status {
-                ReconcileStatus::Ok => {
-                    next_poll_at.insert(mounted.mount_id, finished + interval);
-                }
-                ReconcileStatus::Error { consecutive_errors } => {
-                    let backoff = compute_watch_backoff(interval, consecutive_errors);
-                    next_poll_at.insert(mounted.mount_id, finished + backoff);
-                }
-                ReconcileStatus::StaleEpoch => {
-                    let retry_delay = interval.min(Duration::from_millis(10));
-                    next_poll_at.insert(mounted.mount_id, finished + retry_delay);
-                }
-                ReconcileStatus::Unmounted => {
-                    next_poll_at.remove(&mounted.mount_id);
-                }
-            }
-        }
-        drop(inner);
-
-        if *shutdown_rx.borrow_and_update() {
-            return;
-        }
-
-        let Some(earliest_due) = next_poll_at.values().copied().min() else {
-            continue;
-        };
-
-        tokio::select! {
-            res = shutdown_rx.changed() => {
-                if res.is_err() || *shutdown_rx.borrow() {
-                    return;
-                }
-            }
-            () = nudge_notify.notified() => {}
-            () = tokio::time::sleep_until(earliest_due) => {}
         }
     }
 }
@@ -2486,7 +2682,7 @@ fn publish_conflict_event(
 }
 
 // ============================================================================
-// Hardened PROPFIND XML Parser (quick-xml 0.38)
+// Hardened PROPFIND XML Parser (quick-xml 0.42)
 // ============================================================================
 
 #[derive(Debug, Default)]
@@ -2675,18 +2871,18 @@ fn process_propfind_event(
             state.depth = next_depth;
         }
         Event::Text(t) => {
-            let raw_text = t.as_ref();
-            if state.depth == 0 && raw_text.iter().any(|b| !b.is_ascii_whitespace()) {
+            let raw_text: &str = t.as_ref();
+            if state.depth == 0 && raw_text.bytes().any(|b| !b.is_ascii_whitespace()) {
                 return Err(StorageError::BackendUnavailable(
                     "Nextcloud PROPFIND XML contains unexpected text outside root".to_owned(),
                 ));
             }
-            if raw_text.contains(&b'<') {
+            if raw_text.contains('<') {
                 return Err(StorageError::BackendUnavailable(
                     "Nextcloud PROPFIND XML contains malformed text node".to_owned(),
                 ));
             }
-            append_xml_text_bytes(state, raw_text)?;
+            append_xml_text(state, raw_text);
         }
         Event::CData(c) => {
             if state.depth == 0 {
@@ -2694,7 +2890,7 @@ fn process_propfind_event(
                     "Nextcloud PROPFIND XML contains CDATA outside root".to_owned(),
                 ));
             }
-            append_xml_text_bytes(state, c.as_ref())?;
+            append_xml_text(state, c.as_ref());
         }
         Event::GeneralRef(entity) => {
             if state.depth == 0 {
@@ -2724,29 +2920,23 @@ fn process_propfind_event(
     Ok(())
 }
 
-fn append_xml_text_bytes(state: &mut PropfindParseState, raw: &[u8]) -> Result<(), StorageError> {
+fn append_xml_text(state: &mut PropfindParseState, text: &str) {
     if state.active_text_field.is_some() {
-        let piece = std::str::from_utf8(raw).map_err(|_| {
-            StorageError::BackendUnavailable(
-                "Nextcloud PROPFIND XML text is not valid UTF-8".to_owned(),
-            )
-        })?;
-        state.text_buf.push_str(piece);
+        state.text_buf.push_str(text);
     }
-    Ok(())
 }
 
 fn validate_multistatus_root(
     root_count: usize,
     is_dav: bool,
-    local_name: &[u8],
+    local_name: &str,
 ) -> Result<(), StorageError> {
     if root_count >= 1 {
         return Err(StorageError::BackendUnavailable(
             "Nextcloud PROPFIND XML contains multiple root elements".to_owned(),
         ));
     }
-    if !is_dav || local_name != b"multistatus" {
+    if !is_dav || local_name != "multistatus" {
         return Err(StorageError::BackendUnavailable(
             "Nextcloud PROPFIND XML root element is not DAV:multistatus".to_owned(),
         ));
@@ -2770,17 +2960,17 @@ fn validate_xml_attributes(elem: &BytesStart<'_>) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn decode_safe_xml_entity(entity_name: &[u8]) -> Result<char, StorageError> {
+fn decode_safe_xml_entity(entity_name: &str) -> Result<char, StorageError> {
     match entity_name {
-        b"amp" => Ok('&'),
-        b"lt" => Ok('<'),
-        b"gt" => Ok('>'),
-        b"quot" => Ok('"'),
-        b"apos" => Ok('\''),
+        "amp" => Ok('&'),
+        "lt" => Ok('<'),
+        "gt" => Ok('>'),
+        "quot" => Ok('"'),
+        "apos" => Ok('\''),
         other => {
-            if let Some(hex_digits) = other.strip_prefix(b"#x") {
+            if let Some(hex_digits) = other.strip_prefix("#x") {
                 decode_numeric_char_ref(hex_digits, 16)
-            } else if let Some(dec_digits) = other.strip_prefix(b"#") {
+            } else if let Some(dec_digits) = other.strip_prefix('#') {
                 decode_numeric_char_ref(dec_digits, 10)
             } else {
                 Err(StorageError::BackendUnavailable(
@@ -2791,10 +2981,10 @@ fn decode_safe_xml_entity(entity_name: &[u8]) -> Result<char, StorageError> {
     }
 }
 
-fn decode_numeric_char_ref(digits: &[u8], radix: u32) -> Result<char, StorageError> {
+fn decode_numeric_char_ref(digits: &str, radix: u32) -> Result<char, StorageError> {
     let valid_digits = match radix {
-        10 => digits.iter().all(u8::is_ascii_digit),
-        16 => digits.iter().all(u8::is_ascii_hexdigit),
+        10 => digits.bytes().all(|b| b.is_ascii_digit()),
+        16 => digits.bytes().all(|b| b.is_ascii_hexdigit()),
         _ => false,
     };
     if digits.is_empty() || digits.len() > 7 || !valid_digits {
@@ -2802,12 +2992,7 @@ fn decode_numeric_char_ref(digits: &[u8], radix: u32) -> Result<char, StorageErr
             "Nextcloud PROPFIND XML contains invalid numeric character reference".to_owned(),
         ));
     }
-    let text = std::str::from_utf8(digits).map_err(|_| {
-        StorageError::BackendUnavailable(
-            "Nextcloud PROPFIND XML contains non-UTF-8 character reference".to_owned(),
-        )
-    })?;
-    let codepoint = u32::from_str_radix(text, radix).map_err(|_| {
+    let codepoint = u32::from_str_radix(digits, radix).map_err(|_| {
         StorageError::BackendUnavailable(
             "Nextcloud PROPFIND XML contains unparseable numeric character reference".to_owned(),
         )
@@ -2833,57 +3018,57 @@ const fn is_valid_xml_char(ch: char) -> bool {
     )
 }
 
-fn handle_dav_start(state: &mut PropfindParseState, is_dav: bool, local: &[u8]) {
+fn handle_dav_start(state: &mut PropfindParseState, is_dav: bool, local: &str) {
     if !is_dav {
         return;
     }
     match (state.depth, state.scope, local) {
-        (2, DavParseScope::Root, b"response") => {
+        (2, DavParseScope::Root, "response") => {
             state.scope = DavParseScope::Response;
             state.current_response = DavResponseEntry::default();
         }
-        (3, DavParseScope::Response, b"href") => {
+        (3, DavParseScope::Response, "href") => {
             state.active_text_field = Some(TextFieldTarget::Href);
             state.text_buf.clear();
         }
-        (3, DavParseScope::Response, b"propstat") => {
+        (3, DavParseScope::Response, "propstat") => {
             state.scope = DavParseScope::Propstat;
             state.current_propstat = PropstatBuilder::default();
         }
-        (4, DavParseScope::Propstat, b"status") => {
+        (4, DavParseScope::Propstat, "status") => {
             state.active_text_field = Some(TextFieldTarget::Status);
             state.text_buf.clear();
         }
-        (4, DavParseScope::Propstat, b"prop") => {
+        (4, DavParseScope::Propstat, "prop") => {
             state.scope = DavParseScope::Prop;
         }
-        (5, DavParseScope::Prop, b"getetag") => {
+        (5, DavParseScope::Prop, "getetag") => {
             state.active_text_field = Some(TextFieldTarget::GetEtag);
             state.text_buf.clear();
         }
-        (5, DavParseScope::Prop, b"getcontentlength") => {
+        (5, DavParseScope::Prop, "getcontentlength") => {
             state.active_text_field = Some(TextFieldTarget::GetContentLength);
             state.text_buf.clear();
         }
-        (5, DavParseScope::Prop, b"getlastmodified") => {
+        (5, DavParseScope::Prop, "getlastmodified") => {
             state.active_text_field = Some(TextFieldTarget::GetLastModified);
             state.text_buf.clear();
         }
-        (5, DavParseScope::Prop, b"resourcetype") => {
+        (5, DavParseScope::Prop, "resourcetype") => {
             state.scope = DavParseScope::ResourceType;
         }
-        (6, DavParseScope::ResourceType, b"collection") => {
+        (6, DavParseScope::ResourceType, "collection") => {
             state.current_propstat.is_collection = true;
         }
         _ => {}
     }
 }
 
-fn handle_dav_empty(state: &mut PropfindParseState, is_dav: bool, local: &[u8]) {
+fn handle_dav_empty(state: &mut PropfindParseState, is_dav: bool, local: &str) {
     if is_dav
         && state.depth == 5
         && state.scope == DavParseScope::ResourceType
-        && local == b"collection"
+        && local == "collection"
     {
         state.current_propstat.is_collection = true;
     }
@@ -2892,18 +3077,18 @@ fn handle_dav_empty(state: &mut PropfindParseState, is_dav: bool, local: &[u8]) 
 fn handle_dav_end(
     state: &mut PropfindParseState,
     is_dav: bool,
-    local: &[u8],
+    local: &str,
 ) -> Result<(), StorageError> {
     if !is_dav {
         return Ok(());
     }
     match (state.depth, state.scope, local) {
-        (2, DavParseScope::Response, b"response") => {
+        (2, DavParseScope::Response, "response") => {
             state.scope = DavParseScope::Root;
             let completed = std::mem::take(&mut state.current_response);
             state.entries.push(completed);
         }
-        (3, DavParseScope::Response, b"href")
+        (3, DavParseScope::Response, "href")
             if state.active_text_field == Some(TextFieldTarget::Href) =>
         {
             state.active_text_field = None;
@@ -2913,7 +3098,7 @@ fn handle_dav_end(
                 .clone_into(&mut state.current_response.href);
             state.text_buf.clear();
         }
-        (3, DavParseScope::Propstat, b"propstat") => {
+        (3, DavParseScope::Propstat, "propstat") => {
             state.scope = DavParseScope::Response;
             let propstat = std::mem::take(&mut state.current_propstat);
             if propstat_is_ok(&propstat.status) {
@@ -2931,16 +3116,16 @@ fn handle_dav_end(
                 }
             }
         }
-        (4, DavParseScope::Propstat, b"status")
+        (4, DavParseScope::Propstat, "status")
             if state.active_text_field == Some(TextFieldTarget::Status) =>
         {
             state.active_text_field = None;
             state.current_propstat.status = std::mem::take(&mut state.text_buf);
         }
-        (4, DavParseScope::Prop, b"prop") => {
+        (4, DavParseScope::Prop, "prop") => {
             state.scope = DavParseScope::Propstat;
         }
-        (5, DavParseScope::Prop, b"getetag")
+        (5, DavParseScope::Prop, "getetag")
             if state.active_text_field == Some(TextFieldTarget::GetEtag) =>
         {
             state.active_text_field = None;
@@ -2949,7 +3134,7 @@ fn handle_dav_end(
                 state.current_propstat.etag = Some(raw);
             }
         }
-        (5, DavParseScope::Prop, b"getcontentlength")
+        (5, DavParseScope::Prop, "getcontentlength")
             if state.active_text_field == Some(TextFieldTarget::GetContentLength) =>
         {
             state.active_text_field = None;
@@ -2965,7 +3150,7 @@ fn handle_dav_end(
                 state.current_propstat.content_length = Some(len);
             }
         }
-        (5, DavParseScope::Prop, b"getlastmodified")
+        (5, DavParseScope::Prop, "getlastmodified")
             if state.active_text_field == Some(TextFieldTarget::GetLastModified) =>
         {
             state.active_text_field = None;
@@ -2975,7 +3160,7 @@ fn handle_dav_end(
                 state.current_propstat.last_modified = Some(trimmed.to_owned());
             }
         }
-        (5, DavParseScope::ResourceType, b"resourcetype") => {
+        (5, DavParseScope::ResourceType, "resourcetype") => {
             state.scope = DavParseScope::Prop;
         }
         _ => {}
@@ -3011,6 +3196,7 @@ fn classify_workspace_propfind_entries(
 ) -> Result<ScannedRemoteWorkspace, StorageError> {
     let mut blobs: BTreeMap<BlobId, TrackedBlob> = BTreeMap::new();
     let mut non_opaque_conflicts: BTreeMap<BlobId, BTreeSet<String>> = BTreeMap::new();
+    let mut saw_workspace_root = false;
     let prefix = format!("{expected_ws_path}/");
 
     for entry in entries {
@@ -3021,7 +3207,16 @@ fn classify_workspace_propfind_entries(
             continue;
         };
 
-        if decoded_path == expected_ws_path || entry.is_collection {
+        if decoded_path == expected_ws_path {
+            if !entry.is_collection {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Nextcloud workspace path `{workspace_id}` exists as a non-collection resource"
+                )));
+            }
+            saw_workspace_root = true;
+            continue;
+        }
+        if entry.is_collection {
             continue;
         }
 
@@ -3073,6 +3268,12 @@ fn classify_workspace_propfind_entries(
         );
     }
 
+    if !saw_workspace_root {
+        return Err(StorageError::BackendUnavailable(format!(
+            "Nextcloud PROPFIND response for workspace `{workspace_id}` omitted the workspace collection entry"
+        )));
+    }
+
     Ok(ScannedRemoteWorkspace {
         blobs,
         non_opaque_conflicts,
@@ -3116,7 +3317,14 @@ fn record_non_opaque_conflict_if_applicable(
 }
 
 fn resolve_entry_decoded_path(base_url: &Url, href: &str) -> Result<String, StorageError> {
-    let raw_path = if href.contains("://") {
+    let raw_path = if href.starts_with('/') {
+        if href.starts_with("//") {
+            return Err(StorageError::BackendUnavailable(
+                "PROPFIND href must not use protocol-relative URL".to_owned(),
+            ));
+        }
+        href.split(['?', '#']).next().unwrap_or(href).to_owned()
+    } else if href.contains("://") {
         let parsed = Url::parse(href).map_err(|_| {
             StorageError::BackendUnavailable("malformed absolute URL in PROPFIND href".to_owned())
         })?;
@@ -3126,16 +3334,36 @@ fn resolve_entry_decoded_path(base_url: &Url, href: &str) -> Result<String, Stor
             ));
         }
         parsed.path().to_owned()
-    } else if href.starts_with('/') {
-        href.split(['?', '#']).next().unwrap_or(href).to_owned()
     } else {
         return Err(StorageError::BackendUnavailable(
             "PROPFIND href must be an absolute path or same-origin URL".to_owned(),
         ));
     };
 
-    let decoded = percent_decode_path(&raw_path)?;
-    Ok(decoded.trim_end_matches('/').to_owned())
+    // Strip literal trailing slashes BEFORE decoding segments so a percent-encoded `%2F`
+    // inside a segment cannot collapse into a trailing slash or traverse path boundaries.
+    let trimmed = raw_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return Err(StorageError::BackendUnavailable(
+            "PROPFIND href path must start with '/'".to_owned(),
+        ));
+    };
+    let mut decoded = String::with_capacity(trimmed.len());
+    for seg in rest.split('/') {
+        let decoded_seg = percent_decode_path(seg)?;
+        if decoded_seg.contains('/') {
+            return Err(StorageError::BackendUnavailable(
+                "PROPFIND href segment contains forbidden percent-encoded path separator"
+                    .to_owned(),
+            ));
+        }
+        decoded.push('/');
+        decoded.push_str(&decoded_seg);
+    }
+    Ok(decoded)
 }
 
 // ============================================================================
@@ -3427,13 +3655,22 @@ fn decode_hex_nibble(byte: u8) -> Result<u8, StorageError> {
     }
 }
 
-/// Encodes `username:app_password` as RFC 4648 Basic Auth directly inside `Zeroizing<String>`
-/// and marks the resulting `HeaderValue` as sensitive.
+/// Encodes `username:app_password` as RFC 4648 Basic Auth directly inside a pre-allocated
+/// `Zeroizing<String>` and marks the resulting `HeaderValue` as sensitive.
 fn build_basic_auth_header(
     username: &str,
     app_password: &SecretString,
 ) -> Result<HeaderValue, StorageError> {
-    let raw_creds = Zeroizing::new(format!("{username}:{}", app_password.expose_secret()));
+    let password = app_password.expose_secret();
+    let mut raw_creds = Zeroizing::new(String::with_capacity(
+        username
+            .len()
+            .saturating_add(1)
+            .saturating_add(password.len()),
+    ));
+    raw_creds.push_str(username);
+    raw_creds.push(':');
+    raw_creds.push_str(password);
     let encoded = encode_base64_zeroizing(raw_creds.as_bytes(), "Basic ");
     let mut header = HeaderValue::from_str(&encoded).map_err(|_| {
         StorageError::BackendUnavailable(
@@ -3445,7 +3682,12 @@ fn build_basic_auth_header(
 }
 
 fn build_bearer_header(token: &BearerToken) -> Result<HeaderValue, StorageError> {
-    let formatted = Zeroizing::new(format!("Bearer {}", token.expose_secret()));
+    let raw = token.expose_secret();
+    let mut formatted = Zeroizing::new(String::with_capacity(
+        "Bearer ".len().saturating_add(raw.len()),
+    ));
+    formatted.push_str("Bearer ");
+    formatted.push_str(raw);
     let mut header = HeaderValue::from_str(&formatted).map_err(|_| {
         StorageError::BackendUnavailable(
             "failed to encode Nextcloud Bearer Authorization header".to_owned(),
@@ -3496,8 +3738,8 @@ fn encode_base64_zeroizing(input: &[u8], prefix: &str) -> Zeroizing<String> {
 /// Normalizes a raw HTTP or `PROPFIND` `ETag` into a validated [`VersionToken`].
 ///
 /// Rejects CR, LF, NUL, or any ASCII control byte BEFORE trimming ASCII spaces, strips
-/// optional `W/` weak prefix and matching outer quotes `"..."`, and rejects mismatched
-/// or embedded quotes/backslashes.
+/// optional `W/` weak prefix (requiring RFC 9110 double quotes `"..."` after `W/`) and
+/// matching outer quotes `"..."`, and rejects mismatched or embedded quotes/backslashes.
 fn normalize_etag(raw: &str) -> Result<VersionToken, StorageError> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
         return Err(StorageError::InvalidVersionToken(
@@ -3506,7 +3748,20 @@ fn normalize_etag(raw: &str) -> Result<VersionToken, StorageError> {
     }
 
     let trimmed = raw.trim_matches(' ');
-    let without_weak = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+    let (is_weak, without_weak) = match trimmed.strip_prefix("W/") {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+
+    if is_weak
+        && !(without_weak.len() >= 2
+            && without_weak.starts_with('"')
+            && without_weak.ends_with('"'))
+    {
+        return Err(StorageError::InvalidVersionToken(
+            "Nextcloud weak ETag must enclose opaque tag in double quotes".to_owned(),
+        ));
+    }
 
     let stripped = if without_weak.starts_with('"') || without_weak.ends_with('"') {
         if without_weak.len() < 2 || !without_weak.starts_with('"') || !without_weak.ends_with('"')
@@ -3529,7 +3784,7 @@ fn normalize_etag(raw: &str) -> Result<VersionToken, StorageError> {
     VersionToken::new(stripped)
 }
 
-fn format_etag_header(token: &VersionToken) -> Result<HeaderValue, StorageError> {
+fn validate_etag_for_header(token: &VersionToken) -> Result<&str, StorageError> {
     let raw = token.as_str();
     if raw
         .bytes()
@@ -3540,6 +3795,11 @@ fn format_etag_header(token: &VersionToken) -> Result<HeaderValue, StorageError>
                 .to_owned(),
         ));
     }
+    Ok(raw)
+}
+
+fn format_etag_header(token: &VersionToken) -> Result<HeaderValue, StorageError> {
+    let raw = validate_etag_for_header(token)?;
     HeaderValue::from_str(&format!("\"{raw}\"")).map_err(|_| {
         StorageError::InvalidVersionToken(
             "optimistic concurrency version token cannot be formatted as HTTP header".to_owned(),
@@ -3547,25 +3807,60 @@ fn format_etag_header(token: &VersionToken) -> Result<HeaderValue, StorageError>
     })
 }
 
-fn extract_etag_from_headers(headers: &HeaderMap) -> Result<Option<VersionToken>, StorageError> {
-    let candidate = headers.get(ETAG).or_else(|| headers.get(HEADER_OC_ETAG));
-    let Some(val) = candidate else {
-        return Ok(None);
-    };
-    if val.as_bytes().iter().any(u8::is_ascii_control) {
-        return Err(StorageError::InvalidVersionToken(
-            "Nextcloud HTTP ETag header contains forbidden control bytes".to_owned(),
+/// Formats an RFC 4918 §10.4.2 destination tagged-list `If` header (`<destination_url> (["<etag>"])`)
+/// so `MOVE /.file` binds its `ETag` precondition to `Destination` rather than the staging URI.
+fn format_if_destination_etag_header(
+    destination_url: &str,
+    token: &VersionToken,
+) -> Result<HeaderValue, StorageError> {
+    let raw_etag = validate_etag_for_header(token)?;
+    if destination_url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'<' || b == b'>')
+    {
+        return Err(StorageError::BackendUnavailable(
+            "Nextcloud WebDAV Destination URL contains invalid RFC 4918 If-header bytes".to_owned(),
         ));
     }
-    let raw = val.to_str().map_err(|_| {
+    HeaderValue::from_str(&format!("<{destination_url}> ([\"{raw_etag}\"])")).map_err(|_| {
         StorageError::InvalidVersionToken(
-            "Nextcloud HTTP ETag header is not valid ASCII".to_owned(),
+            "optimistic concurrency destination precondition cannot be formatted as HTTP header"
+                .to_owned(),
         )
-    })?;
-    normalize_etag(raw).map(Some)
+    })
 }
 
-fn append_condition_headers(
+fn validate_write_condition(condition: &WriteCondition) -> Result<(), StorageError> {
+    if let WriteCondition::IfMatch(token) = condition {
+        let _ = format_etag_header(token)?;
+    }
+    Ok(())
+}
+
+fn extract_etag_from_headers(headers: &HeaderMap) -> Result<Option<VersionToken>, StorageError> {
+    for val in [headers.get(ETAG), headers.get(HEADER_OC_ETAG)]
+        .into_iter()
+        .flatten()
+    {
+        if val.as_bytes().iter().any(u8::is_ascii_control) {
+            return Err(StorageError::InvalidVersionToken(
+                "Nextcloud HTTP ETag header contains forbidden control bytes".to_owned(),
+            ));
+        }
+        let raw = val.to_str().map_err(|_| {
+            StorageError::InvalidVersionToken(
+                "Nextcloud HTTP ETag header is not valid ASCII".to_owned(),
+            )
+        })?;
+        if raw.trim_matches(' ').is_empty() {
+            continue;
+        }
+        return normalize_etag(raw).map(Some);
+    }
+    Ok(None)
+}
+
+fn append_put_condition_headers(
     headers: &mut Vec<(HeaderName, HeaderValue)>,
     condition: &WriteCondition,
 ) -> Result<(), StorageError> {
@@ -3625,15 +3920,22 @@ fn is_same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-fn is_retryable_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT
-    )
+const fn is_retryable_status(status: StatusCode, policy: RetryPolicy) -> bool {
+    match policy {
+        RetryPolicy::Idempotent => matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::INTERNAL_SERVER_ERROR
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        ),
+        RetryPolicy::Mutating => matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        RetryPolicy::NoRetry => false,
+    }
 }
 
 fn parse_retry_after_header(headers: &HeaderMap, max_backoff: Duration) -> Option<Duration> {
@@ -4465,5 +4767,123 @@ mod tests {
                 "Debug leaked app password for `{raw}`: {cfg_dbg}"
             );
         }
+    }
+
+    #[test]
+    fn loopback_lookalike_urls_are_rejected_even_with_allow_insecure_http() {
+        for lookalike in [
+            "http://localhost.evil.com",
+            "http://localhost.evil.com:8088",
+            "http://0.0.0.0:8088",
+            "http://[::]:8088",
+            "http://[::ffff:127.0.0.1]:8088",
+        ] {
+            let cfg = NextcloudWebDavConfig::with_app_password(lookalike, "alice", "pw")
+                .with_allow_insecure_http(true);
+            assert!(
+                cfg.validate().is_err(),
+                "expected loopback-lookalike URL `{lookalike}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn etag_edge_cases_require_quotes_after_weak_and_skip_empty_etag_to_oc_etag() {
+        // Weak ETags MUST enclose opaque tag in double quotes per RFC 9110 §8.8.3.
+        for bad_weak in ["W/", "W/abc", "W/\"unclosed", "W/unopened\"", "W/\"\""] {
+            assert!(
+                matches!(
+                    normalize_etag(bad_weak),
+                    Err(StorageError::InvalidVersionToken(_))
+                ),
+                "expected InvalidVersionToken for `{bad_weak}`"
+            );
+        }
+        assert_eq!(normalize_etag("W/\"ok-1\"").unwrap().as_str(), "ok-1");
+
+        // Empty or space-only ETag: header falls back to OC-ETag:.
+        let mut headers = HeaderMap::new();
+        headers.insert(ETAG, HeaderValue::from_static(""));
+        headers.insert(
+            HEADER_OC_ETAG,
+            HeaderValue::from_static("\"oc-fallback-1\""),
+        );
+        assert_eq!(
+            extract_etag_from_headers(&headers)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "oc-fallback-1"
+        );
+
+        let mut spaces = HeaderMap::new();
+        spaces.insert(ETAG, HeaderValue::from_static("   "));
+        spaces.insert(
+            HEADER_OC_ETAG,
+            HeaderValue::from_static("\"oc-fallback-2\""),
+        );
+        assert_eq!(
+            extract_etag_from_headers(&spaces)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "oc-fallback-2"
+        );
+
+        // Both empty returns Ok(None) so PROPFIND Depth: 0 fallback can run.
+        let mut both_empty = HeaderMap::new();
+        both_empty.insert(ETAG, HeaderValue::from_static(""));
+        both_empty.insert(HEADER_OC_ETAG, HeaderValue::from_static("  "));
+        assert!(extract_etag_from_headers(&both_empty).unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_entry_decoded_path_handles_leading_slash_with_colon_and_rejects_encoded_slash() {
+        let base = Url::parse("https://cloud.example.com").unwrap();
+
+        // Leading '/' takes precedence over internal "://" in a path segment.
+        assert_eq!(
+            resolve_entry_decoded_path(&base, "/remote.php/dav/files/alice/Veil/ws_01/foo://bar")
+                .unwrap(),
+            "/remote.php/dav/files/alice/Veil/ws_01/foo://bar"
+        );
+
+        // Protocol-relative "//" href is rejected.
+        assert!(resolve_entry_decoded_path(&base, "//evil.example.com/remote.php/dav").is_err());
+
+        // Percent-encoded %2F must NOT collapse into a trailing slash matching the workspace root!
+        assert!(
+            resolve_entry_decoded_path(&base, "/remote.php/dav/files/alice/Veil/ws_01%2F").is_err()
+        );
+        assert!(
+            resolve_entry_decoded_path(&base, "/remote.php/dav/files/alice/Veil/ws_01/a%2Fb")
+                .is_err()
+        );
+
+        // Normal trailing literal slash still trims cleanly.
+        assert_eq!(
+            resolve_entry_decoded_path(
+                &base,
+                "/remote.php/dav/files/alice%40example.com/Veil/ws_01/"
+            )
+            .unwrap(),
+            "/remote.php/dav/files/alice@example.com/Veil/ws_01"
+        );
+    }
+
+    #[test]
+    fn backend_workspace_collection_url_percent_encodes_user_and_root_segments() {
+        let cfg = NextcloudWebDavConfig::with_app_password(
+            "https://cloud.example.com/nextcloud/",
+            "alice@example.com",
+            "secret-pw",
+        )
+        .with_root_path("Team Veil/Sub Dir");
+        let backend = NextcloudWebDavBackend::new(cfg).unwrap();
+        let ws = WorkspaceId::new("ws_01").unwrap();
+        assert_eq!(
+            backend.workspace_collection_url(&ws),
+            "https://cloud.example.com/nextcloud/remote.php/dav/files/alice%40example.com/Team%20Veil/Sub%20Dir/ws_01"
+        );
     }
 }

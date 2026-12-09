@@ -127,7 +127,7 @@ Veil stores **only** opaque workspace directories (`ws_<uuid>`) and AEAD-encrypt
   - `VEIL_NEXTCLOUD_APP_PASSWORD` **or** `VEIL_NEXTCLOUD_BEARER_TOKEN` — mutually exclusive revocable Nextcloud App Password (HTTP Basic) or OAuth 2.0 Bearer token (never echoed in logs or crossed over Tauri IPC).
   - `VEIL_NEXTCLOUD_ROOT_PATH` — optional remote root folder under the user's Nextcloud files (defaults to `Veil`).
   - `VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH` — optional PEM-encoded CA bundle for enterprise self-signed Nextcloud TLS.
-  - In `veil-cli`, pass `--nextcloud-url`, `--nextcloud-user`, optional `--nextcloud-root`, and either `VEIL_NEXTCLOUD_APP_PASSWORD` / `VEIL_NEXTCLOUD_BEARER_TOKEN` or `--nextcloud-password-stdin` (passwords are never accepted on argv).
+  - In `veil-cli`, pass `--nextcloud-url`, `--nextcloud-user`, optional `--nextcloud-root` / `--nextcloud-custom-ca-pem-path`, and either `VEIL_NEXTCLOUD_APP_PASSWORD` / `VEIL_NEXTCLOUD_BEARER_TOKEN` or `--nextcloud-password-stdin` (passwords are never accepted on argv).
 - **Local Nextcloud Sync Folder (opt-in — `VEIL_STORAGE_BACKEND=nextcloud-local`):**
   - Set `VEIL_STORAGE_BACKEND=nextcloud-local` and `VEIL_SYNC_ROOT=/path/to/nextcloud-sync` (or `VEIL_NEXTCLOUD_SYNC_DIR`, or `--sync-root` in `veil-cli`) to read/write encrypted blobs via a locally synced Nextcloud desktop folder.
 
