@@ -897,9 +897,6 @@ fn resolve_lexical_link_target(parent: &Path, link_target: &Path) -> Option<Path
     }
 }
 
-#[cfg(windows)]
-const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
 fn reject_ancestor_symlinks(path: &Path) -> LokResult<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
