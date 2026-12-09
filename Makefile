@@ -35,8 +35,8 @@ audit-unsafe: ## Verify unsafe code only exists in explicitly audited FFI/memory
 	bash scripts/audit-unsafe.sh
 
 audit-deps: ## Run Rust (cargo-deny, cargo-audit) and desktop UI (npm audit) supply-chain checks
-	cargo deny check
-	cargo audit
+	cargo deny --locked check
+	cargo audit --deny warnings
 	npm --prefix crates/veil-desktop/ui audit --audit-level=high
 
 verify-memory: ## Run automated Valgrind memcheck and Linux /proc/self/mem sentinel scrubbing suite

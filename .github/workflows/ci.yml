@@ -14,6 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   supply-chain-audit:
@@ -23,9 +24,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.1"
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version --verbose
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-deny@0.22.3,cargo-audit@0.23.0
@@ -35,9 +39,9 @@ jobs:
           cache: "npm"
           cache-dependency-path: crates/veil-desktop/ui/package-lock.json
       - name: Run cargo-deny policy check (advisories, bans, licenses, sources)
-        run: cargo deny check
+        run: cargo deny --locked check
       - name: Run cargo-audit RustSec check
-        run: cargo audit
+        run: cargo audit --deny warnings
       - name: Install desktop UI dependencies without lifecycle scripts
         run: npm --prefix crates/veil-desktop/ui ci --ignore-scripts
       - name: Audit desktop UI npm dependencies
@@ -67,10 +71,12 @@ jobs:
           cache-dependency-path: crates/veil-desktop/ui/package-lock.json
       - name: Build and test desktop UI frontend
         run: npm --prefix crates/veil-desktop/ui ci --ignore-scripts && npm --prefix crates/veil-desktop/ui run build && npm --prefix crates/veil-desktop/ui test
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.1"
-          components: rustfmt, clippy
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version --verbose
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -108,10 +114,12 @@ jobs:
           cache-dependency-path: crates/veil-desktop/ui/package-lock.json
       - name: Build and test desktop UI frontend
         run: npm --prefix crates/veil-desktop/ui ci --ignore-scripts && npm --prefix crates/veil-desktop/ui run build && npm --prefix crates/veil-desktop/ui test
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.1"
-          components: clippy
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version --verbose
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Verify cross-platform veil-core check (no OS UI deps)
         run: cargo check --locked -p veil-core
@@ -151,9 +159,12 @@ jobs:
           cache-dependency-path: crates/veil-desktop/ui/package-lock.json
       - name: Build desktop UI frontend for custom-protocol integration tests
         run: npm --prefix crates/veil-desktop/ui ci --ignore-scripts && npm --prefix crates/veil-desktop/ui run build
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.1"
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version --verbose
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run real LibreOfficeKit integration tests (worker + desktop bridge)
         env:
@@ -171,9 +182,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.1"
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version --verbose
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Valgrind
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
