@@ -1,4 +1,5 @@
 import {
+  approveWindowClose,
   appStatus,
   closeDocumentSession,
   formatFriendlyAuthError,
@@ -11,6 +12,7 @@ import {
   onDisplayProtectionStatus,
   onSessionLocked,
   onSessionPurged,
+  onWindowCloseRequested,
   openDocumentSession,
   sessionState,
   setWindowFullscreen,
@@ -308,9 +310,52 @@ const tabWorkspace = new TabWorkspaceManager({
   },
   onToast: showToast,
   onWindowCloseApproved: () => {
-    void handleLock();
+    void finalizeApprovedWindowClose();
   },
 });
+
+let windowCloseApproved = false;
+
+async function finalizeApprovedWindowClose(): Promise<void> {
+  windowCloseApproved = true;
+  clearAuthSecretInputs();
+  jitAuth.cancelActivePrompt("window_close");
+  contextualModal.close();
+  await purgeAllTabsAndExitFocusMode("window_close");
+  try {
+    await approveWindowClose();
+  } catch {
+    // Best-effort fallback outside native Tauri runtime.
+  }
+}
+
+function hasAnyLokCanvasFocus(): boolean {
+  if (lokController.hasCanvasFocus()) {
+    return true;
+  }
+  for (const entry of openTabEntries.values()) {
+    if (entry.kind === "lok" && entry.controller.hasCanvasFocus()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createPerTabEditorControllerOptions() {
+  return {
+    printDlpCoordinator,
+    onPrintBlocked: (blockedDocId: string | null) => {
+      showToast("Printing is disabled for protected documents.", "warning");
+      if (blockedDocId) {
+        cleanupClosedTabLocally(blockedDocId);
+        void closeDocumentSession({
+          document_session_id: blockedDocId,
+        }).catch(() => {});
+        void refreshSnapshot();
+      }
+    },
+  };
+}
 
 function refreshTabHeaderAndStatus(docId: string): void {
   const entry = openTabEntries.get(docId);
@@ -361,6 +406,9 @@ function renderEditorTabWrapper(entry: Extract<OpenDocumentTabEntry, { kind: "ed
       cleanupClosedTabLocally(docId);
       showToast("Document closed", "info");
       void refreshSnapshot();
+    },
+    onRequestCloseTab: (targetDocId) => {
+      void tabWorkspace.requestCloseTab(targetDocId);
     },
   });
   entry.wrapperEl.replaceChildren(card);
@@ -530,6 +578,9 @@ function createPerTabWikiController(docId: string): MarkdownWikiController {
       cleanupClosedTabLocally(closedDocId);
       void refreshSnapshot();
     },
+    onRequestCloseTab: (targetDocId) => {
+      void tabWorkspace.requestCloseTab(targetDocId);
+    },
     onViewportOpen: (documentSessionId) => {
       mountWikiWatermarkForDocument(documentSessionId, ctrl);
     },
@@ -603,6 +654,9 @@ function createPerTabLokController(docId: string): LokEditorController {
     onDocumentClosed: (closedDocId) => {
       cleanupClosedTabLocally(closedDocId);
       void refreshSnapshot();
+    },
+    onRequestCloseTab: (targetDocId) => {
+      void tabWorkspace.requestCloseTab(targetDocId);
     },
     onViewportOpen: (documentSessionId) => {
       mountLokWatermarkForDocument(documentSessionId, ctrl);
@@ -2471,7 +2525,7 @@ async function openDocumentInEditor(
     }
     return;
   }
-  const ctrl = new EditorViewportController();
+  const ctrl = new EditorViewportController(createPerTabEditorControllerOptions());
   const wrapperEl = el("div", "editor-tab-wrapper");
   const entry: Extract<OpenDocumentTabEntry, { kind: "editor" }> = {
     kind: "editor",
@@ -3192,7 +3246,7 @@ async function handleOpenDocument(
       hint?.effectivePermission === "edit" &&
       isEditableDocumentFilename(hint.filename)
     ) {
-      const tabEditor = new EditorViewportController();
+      const tabEditor = new EditorViewportController(createPerTabEditorControllerOptions());
       const wrapperEl = el("div", "editor-tab-wrapper");
       const placeholderEntry: Extract<OpenDocumentTabEntry, { kind: "editor" }> = {
         kind: "editor",
@@ -3965,162 +4019,178 @@ function attachGlobalHubListeners(): void {
 
   if (typeof window !== "undefined") {
     window.addEventListener("beforeunload", (event) => {
-      if (tabWorkspace.hasDirtyTabs()) {
+      if (!windowCloseApproved && tabWorkspace.hasDirtyTabs()) {
         event.preventDefault();
         event.returnValue = "";
       }
     });
   }
 
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      if (handleGlobalEscapeKey()) {
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key === "Escape") {
+        if (handleGlobalEscapeKey()) {
+          event.preventDefault();
+          event.stopImmediatePropagation?.();
+        }
+        return;
+      }
+
+      if (!isWorkspaceUnlocked()) {
+        return;
+      }
+
+      const modalOpen =
+        state.settingsModalOpen ||
+        jitAuth.isPromptOpen() ||
+        contextualModal.isOpen() ||
+        tabWorkspace.hasPendingDirtyClosePrompt();
+
+      const target = event.target as HTMLElement | null;
+      const lokCanvasFocused =
+        lokController.hasCanvasFocus() || hasAnyLokCanvasFocus();
+      const tabShortcut = classifyTabWorkspaceShortcut({
+        key: event.key,
+        code: event.code,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        workspaceUnlocked: true,
+        modalOpen,
+        activeTabId: tabWorkspace.getActiveTabId(),
+        focusMode: tabWorkspace.isFocusMode(),
+        lokCanvasHasFocus: lokCanvasFocused,
+        targetTagName: target?.tagName,
+        targetIsContentEditable: Boolean(
+          target !== null && target.isContentEditable,
+        ),
+      });
+
+      if (tabShortcut === "toggle_focus_mode") {
         event.preventDefault();
-      }
-      return;
-    }
-
-    if (!isWorkspaceUnlocked()) {
-      return;
-    }
-
-    const modalOpen =
-      state.settingsModalOpen ||
-      jitAuth.isPromptOpen() ||
-      contextualModal.isOpen() ||
-      tabWorkspace.hasPendingDirtyClosePrompt();
-
-    const target = event.target as HTMLElement | null;
-    const tabShortcut = classifyTabWorkspaceShortcut({
-      key: event.key,
-      code: event.code,
-      ctrlKey: event.ctrlKey,
-      metaKey: event.metaKey,
-      shiftKey: event.shiftKey,
-      altKey: event.altKey,
-      workspaceUnlocked: true,
-      modalOpen,
-      activeTabId: tabWorkspace.getActiveTabId(),
-      focusMode: tabWorkspace.isFocusMode(),
-      lokCanvasHasFocus: lokController.hasCanvasFocus(),
-      targetTagName: target?.tagName,
-      targetIsContentEditable: Boolean(
-        target !== null && target.isContentEditable,
-      ),
-    });
-
-    if (tabShortcut === "toggle_focus_mode") {
-      event.preventDefault();
-      tabWorkspace.toggleFocusMode();
-      return;
-    }
-    if (tabShortcut === "close_active_tab") {
-      event.preventDefault();
-      void tabWorkspace.requestCloseTab(tabWorkspace.getFocusedPaneTabId());
-      return;
-    }
-    if (tabShortcut === "next_tab") {
-      event.preventDefault();
-      tabWorkspace.cycleTab(1);
-      return;
-    }
-    if (tabShortcut === "prev_tab") {
-      event.preventDefault();
-      tabWorkspace.cycleTab(-1);
-      return;
-    }
-    if (tabShortcut === "jump_files_tab") {
-      event.preventDefault();
-      tabWorkspace.activateTab(FILES_TAB_ID);
-      return;
-    }
-
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-      if (modalOpen) {
+        event.stopImmediatePropagation?.();
+        tabWorkspace.toggleFocusMode();
         return;
       }
-      if (lokController.hasCanvasFocus()) {
+      if (tabShortcut === "close_active_tab") {
+        event.preventDefault();
+        event.stopImmediatePropagation?.();
+        void tabWorkspace.requestCloseTab(tabWorkspace.getFocusedPaneTabId());
         return;
       }
-      if (
-        !shouldTriggerHubSearchShortcut({
-          key: event.key,
-          metaKey: event.metaKey,
-          ctrlKey: event.ctrlKey,
-          altKey: event.altKey,
-          shiftKey: event.shiftKey,
-          settingsModalOpen: state.settingsModalOpen,
-          jitOrContextualModalOpen:
-            jitAuth.isPromptOpen() || contextualModal.isOpen(),
-          lokCanvasHasFocus: lokController.hasCanvasFocus(),
-          targetTagName: target?.tagName,
-          targetIsContentEditable: Boolean(
-            target !== null && target.isContentEditable,
-          ),
-          targetIsHubSearchInput: Boolean(
-            target !== null &&
-              target.classList?.contains("hub-search-input"),
-          ),
-        })
-      ) {
+      if (tabShortcut === "next_tab") {
+        event.preventDefault();
+        event.stopImmediatePropagation?.();
+        tabWorkspace.cycleTab(1);
         return;
       }
-      if (!tabWorkspace.isFilesTabActive()) {
+      if (tabShortcut === "prev_tab") {
+        event.preventDefault();
+        event.stopImmediatePropagation?.();
+        tabWorkspace.cycleTab(-1);
+        return;
+      }
+      if (tabShortcut === "jump_files_tab") {
+        event.preventDefault();
+        event.stopImmediatePropagation?.();
         tabWorkspace.activateTab(FILES_TAB_ID);
+        return;
       }
-      if (workspaceBrowser.focusSearchInput()) {
-        event.preventDefault();
-      }
-      return;
-    }
 
-    if (
-      (event.metaKey || event.ctrlKey) &&
-      !event.altKey &&
-      !event.shiftKey &&
-      event.key.toLowerCase() === "s"
-    ) {
-      if (modalOpen || isDisplayProtectionBlocked()) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        if (modalOpen) {
+          return;
+        }
+        if (lokController.hasCanvasFocus() || hasAnyLokCanvasFocus()) {
+          return;
+        }
+        if (
+          !shouldTriggerHubSearchShortcut({
+            key: event.key,
+            metaKey: event.metaKey,
+            ctrlKey: event.ctrlKey,
+            altKey: event.altKey,
+            shiftKey: event.shiftKey,
+            settingsModalOpen: state.settingsModalOpen,
+            jitOrContextualModalOpen:
+              jitAuth.isPromptOpen() || contextualModal.isOpen(),
+            lokCanvasHasFocus: lokCanvasFocused,
+            targetTagName: target?.tagName,
+            targetIsContentEditable: Boolean(
+              target !== null && target.isContentEditable,
+            ),
+            targetIsHubSearchInput: Boolean(
+              target !== null &&
+                target.classList?.contains("hub-search-input"),
+            ),
+          })
+        ) {
+          return;
+        }
+        if (!tabWorkspace.isFilesTabActive()) {
+          tabWorkspace.activateTab(FILES_TAB_ID);
+        }
+        if (workspaceBrowser.focusSearchInput()) {
+          event.preventDefault();
+        }
         return;
       }
-      const focusedTabId = tabWorkspace.getFocusedPaneTabId();
-      const focusedEntry = openTabEntries.get(focusedTabId);
-      if (focusedEntry?.kind === "lok") {
-        event.preventDefault();
-        focusedEntry.controller.triggerSave(false);
-        return;
-      }
+
       if (
-        focusedEntry?.kind === "wiki" &&
-        focusedEntry.controller.getMode() === "editable"
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "s"
       ) {
-        event.preventDefault();
-        focusedEntry.controller.triggerSave(false);
-        return;
+        if (modalOpen || isDisplayProtectionBlocked()) {
+          return;
+        }
+        const focusedTabId = tabWorkspace.getFocusedPaneTabId();
+        const focusedEntry = openTabEntries.get(focusedTabId);
+        if (focusedEntry?.kind === "lok") {
+          event.preventDefault();
+          event.stopImmediatePropagation?.();
+          focusedEntry.controller.triggerSave(false);
+          return;
+        }
+        if (
+          focusedEntry?.kind === "wiki" &&
+          focusedEntry.controller.getMode() === "editable"
+        ) {
+          event.preventDefault();
+          event.stopImmediatePropagation?.();
+          focusedEntry.controller.triggerSave(false);
+          return;
+        }
+        if (focusedEntry?.kind === "editor") {
+          event.preventDefault();
+          event.stopImmediatePropagation?.();
+          void saveTabById(focusedTabId);
+          return;
+        }
+        if (getActiveEditorDocumentId()) {
+          event.preventDefault();
+          event.stopImmediatePropagation?.();
+          triggerActiveEditorSave(render, {
+            expectedSessionId: state.session?.session_id,
+            runWithJitAuth,
+            onDocumentSaved: (res) => {
+              showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
+              void refreshSnapshot();
+            },
+            onDocumentClosed: (docId) => {
+              destroyWatermarkForDocument(docId);
+              showToast("Document closed", "info");
+              void refreshSnapshot();
+            },
+          });
+        }
       }
-      if (focusedEntry?.kind === "editor") {
-        event.preventDefault();
-        void saveTabById(focusedTabId);
-        return;
-      }
-      if (getActiveEditorDocumentId()) {
-        event.preventDefault();
-        triggerActiveEditorSave(render, {
-          expectedSessionId: state.session?.session_id,
-          runWithJitAuth,
-          onDocumentSaved: (res) => {
-            showToast(res.rotated ? "Saved & key rotated" : "Saved", "success");
-            void refreshSnapshot();
-          },
-          onDocumentClosed: (docId) => {
-            destroyWatermarkForDocument(docId);
-            showToast("Document closed", "info");
-            void refreshSnapshot();
-          },
-        });
-      }
-    }
-  });
+    },
+    true,
+  );
 
   document.addEventListener("click", (event) => {
     const target = event.target as HTMLElement | null;
@@ -4151,6 +4221,11 @@ async function bootstrap(): Promise<void> {
     // so no startup degradation event can be missed.
     await onDisplayProtectionStatus((snapshot) => {
       applyDisplayProtectionSnapshot(snapshot, true);
+    });
+    await onWindowCloseRequested(() => {
+      if (tabWorkspace.requestWindowClose()) {
+        void finalizeApprovedWindowClose();
+      }
     });
     await onSessionLocked((evt) => {
       clearAuthSecretInputs();

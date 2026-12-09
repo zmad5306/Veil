@@ -902,12 +902,15 @@ export function attachWatermarkOverlay(
     if (!enforceSpecValidityOrFailClosed()) {
       return;
     }
-    if (!checkIntegrityInternal()) {
+    if (!checkDomStyleAndGeometryIntact()) {
       handleTamper("periodic_integrity_check");
       return;
     }
-    if (!drawWatermark() && !failClosed) {
-      handleTamper("periodic_redraw_failed");
+    const drewOk = drawWatermark();
+    if (!failClosed && (!drewOk || !checkIntegrityInternal())) {
+      handleTamper(
+        drewOk ? "periodic_integrity_check" : "periodic_redraw_failed",
+      );
     }
   }, TICK_INTERVAL_MS);
 

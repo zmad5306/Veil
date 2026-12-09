@@ -141,6 +141,7 @@ export interface EditorSaveControlsCallbacks {
   onSaved?: (response: EditorSaveDocumentResponseDto) => void;
   onBeforeClose?: (documentSessionId: string) => void;
   onClosed?: (documentSessionId: string, response?: EditorIoCloseResponseDto) => void;
+  onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   runWithJitAuth?: <T>(
     options: JitAuthActionOptions,
     actionFn: () => Promise<T>,
@@ -459,6 +460,10 @@ export class EditorSaveControlsController {
     closeBtn.disabled = disabled;
     closeBtn.setAttribute("data-editor-action", "close");
     closeBtn.addEventListener("click", () => {
+      if (effectiveCallbacks.onRequestCloseTab) {
+        void effectiveCallbacks.onRequestCloseTab(buffer.document_session_id);
+        return;
+      }
       void this.executeClose(buffer.document_session_id, effectiveCallbacks);
     });
     actions.appendChild(closeBtn);

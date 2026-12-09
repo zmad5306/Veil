@@ -206,6 +206,40 @@ export function splitRatioClassFor(percent: SplitRatioPercent): SplitRatioClass 
   return `split-ratio-${percent}`;
 }
 
+export function isReservedTabWorkspaceShortcutKey(evt: {
+  key?: string | null;
+  code?: string | null;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+}): boolean {
+  const key = (evt.key ?? "").toLowerCase();
+  const code = evt.code ?? "";
+  const ctrl = Boolean(evt.ctrlKey);
+  const meta = Boolean(evt.metaKey);
+  const shift = Boolean(evt.shiftKey);
+  const alt = Boolean(evt.altKey);
+  const primaryMod = ctrl || meta;
+
+  if (!ctrl && !meta && !alt && !shift && (key === "f11" || code === "F11")) {
+    return true;
+  }
+  if (primaryMod && shift && !alt && (key === "f" || code === "KeyF")) {
+    return true;
+  }
+  if (primaryMod && !alt && !shift && (key === "w" || code === "KeyW")) {
+    return true;
+  }
+  if (primaryMod && !alt && (key === "tab" || code === "Tab")) {
+    return true;
+  }
+  if (primaryMod && !alt && !shift && (key === "1" || code === "Digit1")) {
+    return true;
+  }
+  return false;
+}
+
 export function classifyTabWorkspaceShortcut(
   ctx: TabShortcutContext,
 ): TabShortcutAction | null {

@@ -3802,8 +3802,17 @@ async fn lok_multi_tab_concurrent_sessions_isolated_close_and_global_purge() {
     assert_eq!(dp_purge.purged_document_sessions, 2);
     assert_eq!(lok_bridge.session_count(), 0);
     assert_eq!(editor_io.active_channel_count(), 0);
+    assert!(!state.session_state().vault_unlocked);
 
-    // Re-open 2 tabs and verify logout() purges all concurrent workers & sessions.
+    // Re-unlock the vault (purged by display-protection loss), re-open 2 tabs,
+    // and verify logout() purges all concurrent workers & sessions.
+    let _ = state
+        .unlock_vault(UnlockVaultRequest {
+            passphrase: SecretText::new("multitab-ks-99"),
+            device_id: None,
+        })
+        .await
+        .unwrap();
     for res_id in [&docx_res, &pptx_res] {
         let _ = lok_bridge
             .open_document(

@@ -3199,6 +3199,136 @@ test("[Wave 3 HIGH-3] concurrent multi-tab PDF viewers isolate fake-worker Array
   }
 });
 
+test("[#150 M4] watermark setInterval heartbeat redraws widened Split View pane before coverage check without false tamper lockout", () => {
+  const env = installMockDomEnvironment();
+  const capturedIntervals = [];
+  const origSetInterval = window.setInterval;
+  window.setInterval = (fn, ms) => {
+    capturedIntervals.push(fn);
+    return origSetInterval(fn, ms);
+  };
+  try {
+    const viewport = document.createElement("div");
+    let currentWidth = 360;
+    let currentHeight = 280;
+    Object.defineProperty(viewport, "clientWidth", {
+      get: () => currentWidth,
+      configurable: true,
+    });
+    Object.defineProperty(viewport, "clientHeight", {
+      get: () => currentHeight,
+      configurable: true,
+    });
+    Object.defineProperty(viewport, "clientLeft", { value: 0, configurable: true });
+    Object.defineProperty(viewport, "clientTop", { value: 0, configurable: true });
+    viewport.getBoundingClientRect = () => ({
+      width: currentWidth,
+      height: currentHeight,
+      top: 0,
+      left: 0,
+      right: currentWidth,
+      bottom: currentHeight,
+    });
+
+    const spec = makeEditableWatermarkSpec({ document_session_id: "doc-interval-resize" });
+    const reasons = [];
+    const wm = attachWatermarkOverlay(viewport, spec, {
+      onFailClosed: (reason) => reasons.push(reason),
+    });
+    assert.equal(capturedIntervals.length, 1);
+
+    const layer = viewport.lastElementChild;
+    const canvas = layer.firstElementChild;
+    const syncRect = () => ({
+      width: currentWidth,
+      height: currentHeight,
+      top: 0,
+      left: 0,
+      right: currentWidth,
+      bottom: currentHeight,
+    });
+    layer.getBoundingClientRect = syncRect;
+    canvas.getBoundingClientRect = syncRect;
+
+    // Widen pane >2x without calling refresh() and fire the 1s interval heartbeat 5 times.
+    for (const nextWidth of [640, 960, 1280, 1440, 1600]) {
+      currentWidth = nextWidth;
+      currentHeight = Math.round(nextWidth * 0.6);
+      capturedIntervals[0]();
+      assert.equal(
+        wm.isFailClosed(),
+        false,
+        `setInterval heartbeat during Split View widen to ${nextWidth}px must NOT false-positive fail-close`,
+      );
+      assert.ok(canvas.width >= currentWidth);
+    }
+    assert.equal(reasons.length, 0);
+
+    // Real DOM tamper MUST still trigger fail-closed via the 1s heartbeat.
+    for (let i = 0; i < 4 && !wm.isFailClosed(); i += 1) {
+      layer.setAttribute("hidden", "");
+      capturedIntervals[0]();
+    }
+    assert.equal(wm.isFailClosed(), true);
+    assert.ok(reasons.length > 0);
+    wm.destroy();
+  } finally {
+    window.setInterval = origSetInterval;
+    env.restore();
+  }
+});
+
+test("[#150 L3] live dual-watermark Split View runtime isolates tamper on Pane A while Pane B remains intact", () => {
+  const env = installMockDomEnvironment();
+  try {
+    const createPane = (docId) => {
+      const viewport = document.createElement("div");
+      Object.defineProperty(viewport, "clientWidth", { value: 500, configurable: true });
+      Object.defineProperty(viewport, "clientHeight", { value: 400, configurable: true });
+      Object.defineProperty(viewport, "clientLeft", { value: 0, configurable: true });
+      Object.defineProperty(viewport, "clientTop", { value: 0, configurable: true });
+      const rect = () => ({ width: 500, height: 400, top: 0, left: 0, right: 500, bottom: 400 });
+      viewport.getBoundingClientRect = rect;
+      const spec = makeEditableWatermarkSpec({ document_session_id: docId });
+      const failReasons = [];
+      const wm = attachWatermarkOverlay(viewport, spec, {
+        onFailClosed: (reason) => failReasons.push(reason),
+      });
+      const layer = viewport.lastElementChild;
+      const canvas = layer.firstElementChild;
+      layer.getBoundingClientRect = rect;
+      canvas.getBoundingClientRect = rect;
+      return { viewport, layer, canvas, wm, failReasons };
+    };
+
+    const paneA = createPane("split-doc-a");
+    const paneB = createPane("split-doc-b");
+    assert.equal(paneA.wm.isFailClosed(), false);
+    assert.equal(paneB.wm.isFailClosed(), false);
+
+    // Tamper ONLY with Pane A's watermark layer until Pane A fail-closes.
+    for (let i = 0; i < 4 && !paneA.wm.isFailClosed(); i += 1) {
+      paneA.layer.setAttribute("hidden", "");
+      paneA.wm.refresh();
+    }
+
+    assert.equal(paneA.wm.isFailClosed(), true, "tampered Pane A must fail-close");
+    assert.ok(paneA.failReasons.length > 0);
+    assert.equal(
+      paneB.wm.isFailClosed(),
+      false,
+      "untouched sibling Split View Pane B must remain open and intact",
+    );
+    assert.equal(paneB.failReasons.length, 0);
+    assert.equal(paneB.wm.verifyIntegrity(), true);
+
+    paneA.wm.destroy();
+    paneB.wm.destroy();
+  } finally {
+    env.restore();
+  }
+});
+
 
 
 

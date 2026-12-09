@@ -199,6 +199,7 @@ export interface MarkdownWikiCallbacks {
   isActivePane?: () => boolean;
   onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
   onViewStateChanged?: () => void;
+  onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   ipc?: Partial<MarkdownWikiIpcDeps>;
 }
 
@@ -339,6 +340,14 @@ export class MarkdownWikiController {
     this.closeBtn = el("button", "btn btn-danger btn-sm", "Close");
     this.closeBtn.type = "button";
     this.closeBtn.addEventListener("click", () => {
+      const activeDocId =
+        this.activeBuffer?.document_session_id ??
+        this.activeViewOnlyDescriptor?.document_session_id ??
+        null;
+      if (this.callbacks.onRequestCloseTab && activeDocId) {
+        void this.callbacks.onRequestCloseTab(activeDocId);
+        return;
+      }
       void this.closeActiveDocument({ notifyRust: true, reason: "user_close" });
     });
     headerActions.appendChild(this.closeBtn);
@@ -1234,6 +1243,7 @@ export class MarkdownWikiController {
       onClosed: (docId) => {
         this.callbacks.onDocumentClosed?.(docId);
       },
+      onRequestCloseTab: this.callbacks.onRequestCloseTab,
       ipc: {
         editorIoSaveDocument: async (req) => {
           await this.flushPendingEdit();
@@ -1783,13 +1793,32 @@ export class MarkdownWikiController {
     this.handleEditorInput(next);
   }
 
+  private findDescendantById(
+    root: HTMLElement,
+    targetId: string,
+  ): HTMLElement | null {
+    const queue: HTMLElement[] = [root];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.id === targetId) {
+        return current;
+      }
+      const children = current.children;
+      if (children) {
+        for (let i = 0; i < children.length; i += 1) {
+          const child = children[i] as HTMLElement | undefined;
+          if (child) {
+            queue.push(child);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   private scrollToHeading(headingId: string): void {
     const targetId = `wiki-heading-${headingId}`;
-    const target =
-      typeof document !== "undefined" &&
-      typeof document.getElementById === "function"
-        ? document.getElementById(targetId)
-        : null;
+    const target = this.findDescendantById(this.previewArticleEl, targetId);
     if (target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
     }

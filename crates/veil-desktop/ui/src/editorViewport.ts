@@ -39,6 +39,13 @@ import {
 } from "./editorSaveControls.ts";
 
 import type { JitAuthActionOptions } from "./jitAuth.ts";
+import type { PrintAndDlpCoordinator, DlpLeaseHandle } from "./viewerDlp.ts";
+
+export interface EditorViewportControllerOptions {
+  saveControls?: EditorSaveControlsController;
+  printDlpCoordinator?: PrintAndDlpCoordinator | null;
+  onPrintBlocked?: (documentSessionId: string | null) => void;
+}
 
 export interface EditorViewportSaveOptions {
   expectedSessionId?: string;
@@ -48,6 +55,7 @@ export interface EditorViewportSaveOptions {
     response?: EditorIoCloseResponseDto,
   ) => void;
   onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
+  onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   runWithJitAuth?: <T>(
     options: JitAuthActionOptions,
     actionFn: () => Promise<T>,
@@ -199,6 +207,9 @@ function formatHealthLabel(health: EditorHealthDto["health"]): string {
  */
 export class EditorViewportController {
   private readonly saveControls: EditorSaveControlsController;
+  private readonly printDlpCoordinator: PrintAndDlpCoordinator | null;
+  private readonly onPrintBlocked: ((documentSessionId: string | null) => void) | null;
+  private printDlpLease: DlpLeaseHandle | null = null;
   private readonly state: EditorUiState = {
     activeBuffer: null,
     pendingOpenDocumentId: null,
@@ -227,8 +238,50 @@ export class EditorViewportController {
   private openRequestSequence = 0;
   private lastSearchQuery = "";
 
-  constructor(saveControls?: EditorSaveControlsController) {
-    this.saveControls = saveControls ?? new EditorSaveControlsController();
+  constructor(
+    optionsOrSaveControls?:
+      | EditorSaveControlsController
+      | EditorViewportControllerOptions,
+  ) {
+    if (optionsOrSaveControls instanceof EditorSaveControlsController) {
+      this.saveControls = optionsOrSaveControls;
+      this.printDlpCoordinator = null;
+      this.onPrintBlocked = null;
+    } else {
+      this.saveControls =
+        optionsOrSaveControls?.saveControls ??
+        new EditorSaveControlsController();
+      this.printDlpCoordinator =
+        optionsOrSaveControls?.printDlpCoordinator ?? null;
+      this.onPrintBlocked = optionsOrSaveControls?.onPrintBlocked ?? null;
+    }
+  }
+
+  private acquirePrintGuardLease(onRender?: () => void): void {
+    this.releasePrintGuardLease();
+    if (!this.printDlpCoordinator) {
+      return;
+    }
+    this.printDlpLease = this.printDlpCoordinator.acquirePrintGuard({
+      onBeforePrint: () => {
+        const activeDocId =
+          this.state.activeBuffer?.document_session_id ??
+          this.state.pendingOpenDocumentId ??
+          this.state.watermarkBlockedDocId;
+        this.wipeForPurge("print_blocked");
+        this.onPrintBlocked?.(activeDocId);
+        onRender?.();
+      },
+    });
+  }
+
+  private releasePrintGuardLease(): void {
+    this.printDlpLease?.release();
+    this.printDlpLease = null;
+  }
+
+  hasActivePrintLease(): boolean {
+    return this.printDlpLease !== null;
   }
 
   getSaveControls(): EditorSaveControlsController {
@@ -361,6 +414,7 @@ export class EditorViewportController {
     ) {
       this.destroyWatermark(false);
     }
+    this.releasePrintGuardLease();
     this.saveControls.wipe();
     this.scrubEditorSurfacePreservingFailClosedBanner();
     this.state.onDirtyChanged?.(documentSessionId, false);
@@ -411,6 +465,7 @@ export class EditorViewportController {
       this.state.watermarkBlockedDocId;
     this.purgeGeneration += 1;
     this.openRequestSequence += 1;
+    this.releasePrintGuardLease();
     this.saveControls.wipe();
     this.destroyWatermark(true);
     this.wipeTrackedDomControls();
@@ -784,6 +839,7 @@ export class EditorViewportController {
       this.state.watermarkBlockedDocId = null;
       this.state.hasOpenRustEditorSession = true;
       this.state.activeBuffer = buffer;
+      this.acquirePrintGuardLease(onRender);
       this.saveControls.syncDocument(buffer.document_session_id);
       this.state.health = buffer.runtime;
       this.state.activeSheetIndex = 0;
@@ -973,6 +1029,7 @@ export class EditorViewportController {
       this.state.watermarkError = null;
       this.state.watermarkBlockedDocId = null;
       this.state.activeBuffer = opened.buffer;
+      this.acquirePrintGuardLease(onRender);
       this.saveControls.syncDocument(opened.buffer.document_session_id);
       this.state.health = opened.buffer.runtime;
       this.state.activeSheetIndex = 0;
@@ -1670,6 +1727,7 @@ export class EditorViewportController {
             }
             saveOptions?.onDocumentClosed?.(docId, res);
           },
+          onRequestCloseTab: saveOptions?.onRequestCloseTab,
         }),
       );
     }

@@ -782,7 +782,7 @@ test("[MEDIUM-1] main.ts handleOpenDocument does not blindly destroy watermarks 
     "handleOpenDocument must pass close_previous_editor_sessions: false to preserve sibling tabs",
   );
   assert.ok(
-    editableBranchBody.includes("new EditorViewportController()"),
+    editableBranchBody.includes("new EditorViewportController("),
     "handleOpenDocument must instantiate an isolated per-tab EditorViewportController",
   );
   assert.ok(

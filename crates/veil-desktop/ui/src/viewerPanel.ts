@@ -596,12 +596,12 @@ export class SecureViewerController {
       this.detachDlp();
       this.callbacks.onViewportPurged?.();
     };
-    window.addEventListener("beforeunload", this.onUnloadBound);
     window.addEventListener("pagehide", this.onUnloadBound);
+    window.addEventListener("unload", this.onUnloadBound);
   }
 
   /**
-   * Releases global window listeners (`beforeunload`/`pagehide`) and scrubs local
+   * Releases global window listeners (`pagehide`/`unload`) and scrubs local
    * buffers when permanently tearing down a closed tab's `SecureViewerController`.
    */
   dispose(): void {
@@ -609,8 +609,8 @@ export class SecureViewerController {
       return;
     }
     this.disposed = true;
-    window.removeEventListener("beforeunload", this.onUnloadBound);
     window.removeEventListener("pagehide", this.onUnloadBound);
+    window.removeEventListener("unload", this.onUnloadBound);
     void this.purgeLocalOnly("dispose");
   }
 

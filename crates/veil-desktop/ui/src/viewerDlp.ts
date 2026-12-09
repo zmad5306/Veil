@@ -1065,11 +1065,48 @@ export class PrintAndDlpCoordinator {
     return null;
   }
 
-  private isEditableControlTarget(target: unknown): boolean {
+  private resolveElementTarget(
+    target: unknown,
+  ): {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+    closest?: (selector: string) => unknown;
+  } | null {
     if (!target || typeof target !== "object") {
+      return null;
+    }
+    const candidate = target as {
+      tagName?: unknown;
+      isContentEditable?: unknown;
+      closest?: (selector: string) => unknown;
+      parentElement?: unknown;
+      parentNode?: unknown;
+    };
+    if (typeof Element !== "undefined" && target instanceof Element) {
+      return candidate;
+    }
+    if (
+      typeof candidate.closest === "function" ||
+      typeof candidate.tagName === "string"
+    ) {
+      return candidate;
+    }
+    const parent = candidate.parentElement ?? candidate.parentNode;
+    if (parent && typeof parent === "object") {
+      return parent as {
+        tagName?: unknown;
+        isContentEditable?: unknown;
+        closest?: (selector: string) => unknown;
+      };
+    }
+    return null;
+  }
+
+  private isEditableControlTarget(target: unknown): boolean {
+    const maybeNode = this.resolveElementTarget(target);
+    if (!maybeNode) {
       return false;
     }
-    const maybeNode = target as { tagName?: unknown; isContentEditable?: unknown };
     const tag =
       typeof maybeNode.tagName === "string"
         ? maybeNode.tagName.toUpperCase()
@@ -1082,13 +1119,8 @@ export class PrintAndDlpCoordinator {
   }
 
   private isInsideSiblingEditablePane(target: unknown): boolean {
-    if (!target || typeof target !== "object") {
-      return false;
-    }
-    const maybeEl = target as {
-      closest?: (selector: string) => unknown;
-    };
-    if (typeof maybeEl.closest !== "function") {
+    const maybeEl = this.resolveElementTarget(target);
+    if (!maybeEl || typeof maybeEl.closest !== "function") {
       return false;
     }
     try {
@@ -1099,13 +1131,8 @@ export class PrintAndDlpCoordinator {
   }
 
   private isInsideTabBar(target: unknown): boolean {
-    if (!target || typeof target !== "object") {
-      return false;
-    }
-    const maybeEl = target as {
-      closest?: (selector: string) => unknown;
-    };
-    if (typeof maybeEl.closest !== "function") {
+    const maybeEl = this.resolveElementTarget(target);
+    if (!maybeEl || typeof maybeEl.closest !== "function") {
       return false;
     }
     try {

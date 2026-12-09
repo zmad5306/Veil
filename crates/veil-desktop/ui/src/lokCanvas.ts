@@ -47,6 +47,7 @@ import {
   type EffectiveCanvasMetrics,
   type TileDescriptor,
 } from "./lokCoords.ts";
+import { isReservedTabWorkspaceShortcutKey } from "./tabWorkspace.ts";
 import {
   defaultLokIpcDeps,
   EVENT_LOK_CELL_ADDRESS,
@@ -110,6 +111,7 @@ export interface LokEditorControllerOptions {
   isActivePane?: () => boolean;
   onDirtyChanged?: (documentSessionId: string, dirty: boolean) => void;
   onViewStateChanged?: () => void;
+  onRequestCloseTab?: (documentSessionId: string) => void | Promise<void>;
   tileCacheMaxEntries?: number;
   tileCacheMaxBytes?: number;
   previewCacheMaxEntries?: number;
@@ -299,6 +301,13 @@ export class LokEditorController {
     this.closeBtn.type = "button";
     this.closeBtn.setAttribute("data-lok-close-btn", "true");
     this.closeBtn.addEventListener("click", () => {
+      const activeDocId =
+        this.activeDocument?.document_session_id ??
+        this.loadingDocumentSessionId;
+      if (this.opts.onRequestCloseTab && activeDocId) {
+        void this.opts.onRequestCloseTab(activeDocId);
+        return;
+      }
       void this.closeActiveDocument({
         notifyRust: true,
         reason: "user_close_button",
@@ -1662,6 +1671,11 @@ export class LokEditorController {
         return;
       }
 
+      if (isReservedTabWorkspaceShortcutKey(evt)) {
+        evt.preventDefault?.();
+        return;
+      }
+
       if (this.isComposing || evt.isComposing) {
         return;
       }
@@ -1678,9 +1692,12 @@ export class LokEditorController {
       if (this.isComposing || evt.isComposing || !this.isWatermarkGatePassing()) {
         return;
       }
-      // Never forward key_up for blocked DLP shortcuts (F12, Ctrl+S, Ctrl+P, Ctrl+C/X, etc.)
-      // or paste shortcuts intercepted on keydown.
-      if (classifyBlockedShortcut(evt, this.cardEl, true) !== null) {
+      // Never forward key_up for blocked DLP shortcuts (F12, Ctrl+S, Ctrl+P, Ctrl+C/X, etc.),
+      // reserved workspace tab/focus shortcuts, or paste shortcuts intercepted on keydown.
+      if (
+        classifyBlockedShortcut(evt, this.cardEl, true) !== null ||
+        isReservedTabWorkspaceShortcutKey(evt)
+      ) {
         evt.preventDefault?.();
         return;
       }
@@ -2457,15 +2474,15 @@ export class LokEditorController {
     };
 
     window.addEventListener("keydown", onWindowKeyDown, true);
-    window.addEventListener("beforeunload", onUnload);
     window.addEventListener("pagehide", onUnload);
+    window.addEventListener("unload", onUnload);
 
     this.windowDlpKeyCleanup = () => {
       window.removeEventListener("keydown", onWindowKeyDown, true);
     };
     this.unloadCleanup = () => {
-      window.removeEventListener("beforeunload", onUnload);
       window.removeEventListener("pagehide", onUnload);
+      window.removeEventListener("unload", onUnload);
     };
 
     if (this.opts.printDlpCoordinator) {

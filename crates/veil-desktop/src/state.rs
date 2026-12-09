@@ -1469,6 +1469,7 @@ pub struct DesktopAppState {
     watermark_state: Mutex<Arc<WatermarkState>>,
     document_close_hooks: Mutex<Vec<DocumentCloseHook>>,
     document_loss_hooks: Mutex<Vec<DocumentLossHook>>,
+    window_close_approved: std::sync::atomic::AtomicBool,
 }
 
 impl fmt::Debug for DesktopAppState {
@@ -1526,7 +1527,22 @@ impl DesktopAppState {
             watermark_state: Mutex::new(watermark_state),
             document_close_hooks: Mutex::new(Vec::new()),
             document_loss_hooks: Mutex::new(Vec::new()),
+            window_close_approved: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Marks the main window close as approved by the user (after dirty-tab confirmation)
+    /// so `WindowEvent::CloseRequested` proceeds with purge and teardown without re-prompting.
+    pub fn approve_window_close(&self) {
+        self.window_close_approved
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Returns `true` if the user has already approved closing the main window.
+    #[must_use]
+    pub fn is_window_close_approved(&self) -> bool {
+        self.window_close_approved
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Returns the active [`SandboxPostureManager`] governing OS sandbox enforcement.

@@ -81,6 +81,22 @@ pub const VEIL_LOK_WORKER_BIN_ENV: &str = "VEIL_LOK_WORKER_BIN";
 /// Default IPC I/O timeout for real `LibreOfficeKit` cold-start, rendering, and save operations.
 pub const DEFAULT_LOK_IPC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Maximum number of concurrent sandboxed `veil-lok-worker` Office sessions permitted
+/// simultaneously inside a single Veil desktop process to bound host RAM consumption.
+pub const MAX_CONCURRENT_LOK_SESSIONS: usize = 6;
+
+fn ensure_concurrent_lok_session_capacity<T>(
+    sessions: &BTreeMap<Uuid, T>,
+    doc_id: Uuid,
+) -> Result<(), DesktopError> {
+    if !sessions.contains_key(&doc_id) && sessions.len() >= MAX_CONCURRENT_LOK_SESSIONS {
+        return Err(DesktopError::InvalidInput(format!(
+            "Maximum of {MAX_CONCURRENT_LOK_SESSIONS} open Office documents reached. Close an open document tab before opening another."
+        )));
+    }
+    Ok(())
+}
+
 /// Maximum bounded wait for normal graceful `CloseDocument` + `Shutdown` before escalating to
 /// immediate forced process-tree termination (`SIGKILL` / `TerminateJobObject`).
 const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_millis(1500);
@@ -2731,6 +2747,14 @@ impl LokBridgeManager {
             })?;
         let bytes_len_u64 = u64::try_from(doc_bytes.len()).unwrap_or(u64::MAX);
 
+        // Step 3b: Enforce concurrent LibreOfficeKit worker session cap BEFORE spawning
+        // a fresh OS `veil-lok-worker` process so dozens of open Office tabs cannot
+        // exhaust host RAM.
+        if !request.close_previous_sessions {
+            let guard = lock_unpoisoned(&self.inner);
+            ensure_concurrent_lok_session_capacity(&guard.sessions, doc_id)?;
+        }
+
         // Step 4: Spawn persistent OS supervisor thread -> SandboxExecutor -> veil-lok-worker
         // and stream plaintext bytes strictly over MemoryPipeChannel.
         let spawn_plan = SupervisorSpawnPlan {
@@ -2787,6 +2811,13 @@ impl LokBridgeManager {
                     "session or display protection purged while opening LibreOfficeKit document"
                         .to_owned(),
                 ));
+            }
+            if !request.close_previous_sessions
+                && let Err(err) = ensure_concurrent_lok_session_capacity(&guard.sessions, doc_id)
+            {
+                drop(guard);
+                let _ = active_session.terminate_and_reap("max_concurrent_lok_sessions_exceeded");
+                return Err(err);
             }
             guard.next_session_epoch = guard.next_session_epoch.wrapping_add(1);
             let session_epoch = guard.next_session_epoch;
@@ -4024,5 +4055,32 @@ mod tests {
             !multi_tab_req.close_previous_sessions,
             "multi-tab requests must preserve close_previous_sessions=false"
         );
+    }
+
+    #[test]
+    fn concurrent_lok_session_cap_enforces_bound_while_allowing_reopen() {
+        let mut sessions: BTreeMap<Uuid, u8> = BTreeMap::new();
+        let mut existing_ids = Vec::new();
+        for _ in 0..MAX_CONCURRENT_LOK_SESSIONS {
+            let id = Uuid::new_v4();
+            assert!(ensure_concurrent_lok_session_capacity(&sessions, id).is_ok());
+            sessions.insert(id, 1);
+            existing_ids.push(id);
+        }
+
+        // Re-opening an already-open document does not consume a new slot.
+        assert!(
+            ensure_concurrent_lok_session_capacity(&sessions, existing_ids[0]).is_ok(),
+            "re-opening an existing doc_id must remain allowed at cap"
+        );
+
+        // Opening a (MAX_CONCURRENT_LOK_SESSIONS + 1)-th distinct document fails closed cleanly.
+        let overflow_id = Uuid::new_v4();
+        let err = ensure_concurrent_lok_session_capacity(&sessions, overflow_id).unwrap_err();
+        assert!(matches!(err, DesktopError::InvalidInput(_)));
+        let msg = err.to_string();
+        assert!(msg.contains(&MAX_CONCURRENT_LOK_SESSIONS.to_string()));
+        assert!(!msg.contains("LOK"));
+        assert!(!msg.contains("Rust"));
     }
 }

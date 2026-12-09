@@ -9,6 +9,7 @@ import {
   computeSplitRatioFromPointer,
   deriveTabIconKind,
   FILES_TAB_ID,
+  isReservedTabWorkspaceShortcutKey,
   snapSplitRatioPercent,
   SPLIT_RATIO_STEPS,
   splitRatioClassFor,
@@ -17,6 +18,8 @@ import {
 import { PrintAndDlpCoordinator } from "../src/viewerDlp.ts";
 import { EditorSaveControlsController } from "../src/editorSaveControls.ts";
 import { EditorViewportController } from "../src/editorViewport.ts";
+import { LokEditorController } from "../src/lokCanvas.ts";
+import { MarkdownWikiController } from "../src/markdownWiki.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_ROOT = path.resolve(__dirname, "..");
@@ -1358,6 +1361,405 @@ test("[Wave 3 R3 HIGH-1 & MEDIUM-1] main.ts enforces globalTeardownGeneration, p
     3,
     "viewer, wiki, and lok per-tab factories must guard onViewportPurged against clobbering a live tab watermark",
   );
+});
+
+// ---------------------------------------------------------------------------
+// 11. PR #157 Review Hardening Regression Tests (H1, H2, H3, M2, M3, L2)
+// ---------------------------------------------------------------------------
+
+test("[#150 H1] Integrated LokEditorController + capture-phase workspace shortcuts never leak Ctrl+1, Ctrl+W, Ctrl+Tab, Ctrl+Shift+F, or F11 into lok_post_key", async () => {
+  const dom = installFakeDom();
+  try {
+    const postedKeys = [];
+    const lokCtrl = new LokEditorController({
+      ipc: {
+        lokPostKey: async (req) => {
+          postedKeys.push(req);
+          return { ok: true, dirty: false };
+        },
+      },
+    });
+
+    // Seed active watermarked LOK document state so keydown/keyup would normally post to LOK.
+    lokCtrl["activeDocument"] = {
+      document_session_id: "doc-lok-h1",
+      original_filename: "Memo.docx",
+      virtual_path: "/Memo.docx",
+      format: "docx",
+      watermark_required: true,
+    };
+    lokCtrl["activeWatermarkSpec"] = {
+      document_session_id: "doc-lok-h1",
+      workspace_id: "ws-1",
+      resource_id: "res-1",
+      claim_id: "claim-1",
+      access_mode: "editable",
+      watermark_required: true,
+      watermark_label: "CONFIDENTIAL",
+      user_id: "usr-1",
+      username: "alice@veil.test",
+      session_id: "sess-1",
+      client_ip: "127.0.0.1",
+      server_time_utc: "2026-12-09T00:00:00Z",
+      server_time_utc_ms: 1_796_774_400_000,
+      opened_at: "2026-12-09T00:00:00Z",
+      claim_expires_at: "2099-01-01T00:00:00Z",
+      server_verified: true,
+    };
+    lokCtrl["watermarkTamperLocked"] = false;
+    lokCtrl["watermarkError"] = null;
+    assert.equal(lokCtrl.isWatermarkGatePassing(), true);
+
+    const canvasViewport = lokCtrl["canvasViewportEl"];
+    assert.ok(canvasViewport, "LokEditorController must expose canvasViewportEl");
+
+    // Verify helper directly + dispatch both keydown and keyup on canvasViewportEl.
+    const workspaceCombos = [
+      { key: "1", code: "Digit1", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false },
+      { key: "w", code: "KeyW", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false },
+      { key: "Tab", code: "Tab", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false },
+      { key: "Tab", code: "Tab", ctrlKey: true, metaKey: false, shiftKey: true, altKey: false },
+      { key: "F", code: "KeyF", ctrlKey: true, metaKey: false, shiftKey: true, altKey: false },
+      { key: "F11", code: "F11", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false },
+    ];
+
+    for (const combo of workspaceCombos) {
+      assert.equal(isReservedTabWorkspaceShortcutKey(combo), true);
+      let kdPrevented = false;
+      canvasViewport.dispatchEvent({
+        type: "keydown",
+        ...combo,
+        preventDefault() {
+          kdPrevented = true;
+        },
+        stopImmediatePropagation() {},
+      });
+      canvasViewport.dispatchEvent({
+        type: "keyup",
+        ...combo,
+        preventDefault() {},
+        stopImmediatePropagation() {},
+      });
+      assert.equal(kdPrevented, true);
+    }
+
+    assert.equal(
+      postedKeys.length,
+      0,
+      "reserved tab-workspace shortcuts MUST NEVER post key_input or key_up into LibreOfficeKit",
+    );
+
+    // Normal typing inside LOK canvas still posts key_input & key_up.
+    canvasViewport.dispatchEvent({
+      type: "keydown",
+      key: "a",
+      code: "KeyA",
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      preventDefault() {},
+      stopImmediatePropagation() {},
+    });
+    assert.equal(postedKeys.length, 1);
+
+    // Static check: main.ts attaches global keydown in capture phase (`true`) and calls stopImmediatePropagation()
+    const mainSrc = fs
+      .readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
+    assert.ok(
+      /document\.addEventListener\(\s*"keydown",\s*\(event\)\s*=>\s*\{[\s\S]*?event\.stopImmediatePropagation\?\.\(\);[\s\S]*?\},\s*true,\s*\);/.test(
+        mainSrc,
+      ),
+      "main.ts must intercept tab-workspace shortcuts in capture phase with stopImmediatePropagation()",
+    );
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[#150 H2] Wired window-close dirty confirmation preserves open tabs on Cancel, triggers onWindowCloseApproved on Discard/Save, and removes destructive beforeunload wipes", async () => {
+  const dom = installFakeDom();
+  try {
+    let windowCloseApprovedCount = 0;
+    const savedIds = [];
+    const mgr = new TabWorkspaceManager({
+      onStateChanged: () => {},
+      onSaveTab: async (tabId) => {
+        savedIds.push(tabId);
+        return true;
+      },
+      onCloseTabConfirmed: () => {},
+      onWindowCloseApproved: () => {
+        windowCloseApprovedCount += 1;
+      },
+    });
+
+    const d1 = makeTabDesc("doc-winclose-1", "Board.docx", { dirty: true });
+    mgr.openOrFocusTab(d1, mgr.createDocumentTabPane(d1, document.createElement("div")).paneEl);
+
+    // 1. Native CloseRequested -> requestWindowClose() prompts instead of closing immediately.
+    assert.equal(mgr.requestWindowClose(), false);
+    assert.equal(mgr.getDirtyClosePrompt()?.kind, "window_close");
+    assert.equal(windowCloseApprovedCount, 0);
+
+    // 2. Clicking Cancel keeps the tab open and does NOT approve close.
+    assert.equal(await mgr.resolveDirtyClosePrompt("cancel"), false);
+    assert.equal(mgr.getDirtyClosePrompt(), null);
+    assert.equal(mgr.getTabs().length, 1);
+    assert.equal(windowCloseApprovedCount, 0);
+
+    // 3. Re-requesting close and choosing Save All saves dirty tabs and invokes onWindowCloseApproved.
+    assert.equal(mgr.requestWindowClose(), false);
+    assert.equal(await mgr.resolveDirtyClosePrompt("save"), true);
+    assert.deepEqual(savedIds, ["doc-winclose-1"]);
+    assert.equal(windowCloseApprovedCount, 1);
+
+    // 4. Static verification: lokCanvas.ts and viewerPanel.ts moved off cancellable beforeunload onto pagehide/unload,
+    //    and main.ts wires onWindowCloseRequested -> requestWindowClose -> approveWindowClose.
+    const lokSrc = fs.readFileSync(path.join(UI_ROOT, "src", "lokCanvas.ts"), "utf8");
+    const viewerSrc = fs.readFileSync(path.join(UI_ROOT, "src", "viewerPanel.ts"), "utf8");
+    const mainSrc = fs.readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8");
+    assert.equal(lokSrc.includes('"beforeunload"'), false, "lokCanvas.ts must not wipe on cancellable beforeunload");
+    assert.equal(viewerSrc.includes('"beforeunload"'), false, "viewerPanel.ts must not wipe on cancellable beforeunload");
+    assert.ok(lokSrc.includes('"pagehide"') && lokSrc.includes('"unload"'));
+    assert.ok(viewerSrc.includes('"pagehide"') && viewerSrc.includes('"unload"'));
+    assert.ok(mainSrc.includes("onWindowCloseRequested("));
+    assert.ok(mainSrc.includes("approveWindowClose("));
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[#150 H3] Inner Close buttons in LOK, Markdown Wiki, and EditorSaveControls route through onRequestCloseTab without silently discarding dirty edits", () => {
+  const dom = installFakeDom();
+  try {
+    const requestedCloseIds = [];
+
+    // 1. LokEditorController inner close button
+    const lokCtrl = new LokEditorController({
+      onRequestCloseTab: (id) => {
+        requestedCloseIds.push(`lok:${id}`);
+      },
+    });
+    lokCtrl["activeDocument"] = {
+      document_session_id: "doc-lok-close",
+      original_filename: "Deck.pptx",
+      virtual_path: "/Deck.pptx",
+      format: "pptx",
+    };
+    const lokCloseBtn = lokCtrl.getElement().querySelector('[data-lok-close-btn="true"]');
+    assert.ok(lokCloseBtn);
+    lokCloseBtn.dispatchEvent({ type: "click" });
+    assert.deepEqual(requestedCloseIds, ["lok:doc-lok-close"]);
+
+    // 2. MarkdownWikiController inner close button
+    const wikiCtrl = new MarkdownWikiController({
+      onRequestCloseTab: (id) => {
+        requestedCloseIds.push(`wiki:${id}`);
+      },
+    });
+    wikiCtrl["activeBuffer"] = {
+      document_session_id: "doc-wiki-close",
+      original_filename: "Notes.md",
+      virtual_path: "/Notes.md",
+      dirty: true,
+    };
+    const wikiCloseBtn = wikiCtrl["closeBtn"];
+    assert.ok(wikiCloseBtn);
+    wikiCloseBtn.dispatchEvent({ type: "click" });
+    assert.deepEqual(requestedCloseIds, ["lok:doc-lok-close", "wiki:doc-wiki-close"]);
+
+    // 3. EditorSaveControlsController inner close button
+    const saveCtrl = new EditorSaveControlsController();
+    const bar = saveCtrl.renderBar(
+      {
+        document_session_id: "doc-ed-close",
+        original_filename: "Plain.txt",
+        virtual_path: "/Plain.txt",
+        dirty: true,
+        revision: 2,
+        plaintext_bytes: 12,
+        plaintext_sha256: "abc",
+        modified_at: "2026-01-01T00:00:00Z",
+        content: { format: "txt", text: "unsaved text" },
+      },
+      false,
+      {
+        onRender: () => {},
+        onRequestCloseTab: (id) => {
+          requestedCloseIds.push(`editor:${id}`);
+        },
+      },
+    );
+    const edCloseBtn = bar.querySelector('[data-editor-action="close"]');
+    assert.ok(edCloseBtn);
+    edCloseBtn.dispatchEvent({ type: "click" });
+    assert.deepEqual(requestedCloseIds, [
+      "lok:doc-lok-close",
+      "wiki:doc-wiki-close",
+      "editor:doc-ed-close",
+    ]);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[#150 M2] EditorViewportController acquires a PrintAndDlpCoordinator print lease on open and wipes state on print attempt", async () => {
+  const dom = installFakeDom();
+  try {
+    const coord = new PrintAndDlpCoordinator(dom.fakeDocument, dom.fakeWindow);
+    const blockedDocs = [];
+    const ctrl = new EditorViewportController({
+      printDlpCoordinator: coord,
+      onPrintBlocked: (docId) => blockedDocs.push(docId),
+    });
+
+    assert.equal(ctrl.hasActivePrintLease(), false);
+    assert.equal(coord.getPrintLeaseCount(), 0);
+
+    await ctrl.openInEmbeddedEditor("doc-basic-print", "sess-1", () => {}, {
+      watermarkRequired: true,
+      ipc: {
+        getDocumentWatermarkSpec: async () => ({
+          document_session_id: "doc-basic-print",
+          workspace_id: "ws-1",
+          resource_id: "res-1",
+          claim_id: "claim-1",
+          access_mode: "editable",
+          watermark_required: true,
+          watermark_label: "CONFIDENTIAL",
+          user_id: "usr-1",
+          username: "alice@veil.test",
+          session_id: "sess-1",
+          client_ip: "127.0.0.1",
+          server_time_utc: "2026-12-09T00:00:00Z",
+          server_time_utc_ms: 1_796_774_400_000,
+          opened_at: "2026-12-09T00:00:00Z",
+          claim_expires_at: "2099-01-01T00:00:00Z",
+          server_verified: true,
+        }),
+        editorOpenSession: async () => ({
+          document_session_id: "doc-basic-print",
+          original_filename: "Draft.txt",
+          virtual_path: "/Draft.txt",
+          dirty: true,
+          revision: 1,
+          plaintext_bytes: 16,
+          plaintext_sha256: "deadbeef",
+          modified_at: "2026-01-01T00:00:00Z",
+          content: { format: "txt", text: "sensitive draft" },
+          runtime: {
+            health: "ready",
+            active_editor_sessions: 1,
+          },
+        }),
+      },
+    });
+
+    assert.equal(ctrl.hasActivePrintLease(), true);
+    assert.equal(coord.getPrintLeaseCount(), 1);
+    assert.equal(ctrl.getActiveDocumentId(), "doc-basic-print");
+
+    // Triggering window.print() must wipe local buffer, fire onPrintBlocked, and release lease.
+    dom.fakeWindow.print();
+    assert.equal(ctrl.getActiveDocumentId(), null);
+    assert.equal(ctrl.hasActivePrintLease(), false);
+    assert.equal(coord.getPrintLeaseCount(), 0);
+    assert.deepEqual(blockedDocs, ["doc-basic-print"]);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[#150 M3] PrintAndDlpCoordinator normalizes WebKit Text-node targets so Split View sibling editable copy/cut/contextmenu is never falsely blocked", () => {
+  const dom = installFakeDom();
+  try {
+    const coord = new PrintAndDlpCoordinator(dom.fakeDocument, dom.fakeWindow);
+    const viewOnlyRoot = document.createElement("div");
+    const blockedActions = [];
+    const lease = coord.acquireViewOnlyDlpGuard({
+      viewerRoot: viewOnlyRoot,
+      devtoolsDisabled: true,
+      isActivePane: () => true,
+      onBlockedAction: (action) => blockedActions.push(action),
+    });
+
+    // Build an editable Split View sibling pane containing a paragraph and a synthetic WebKit Text node.
+    const editablePane = document.createElement("div");
+    editablePane.setAttribute("data-tab-access-mode", "editable");
+    const paragraph = document.createElement("p");
+    editablePane.appendChild(paragraph);
+    const syntheticTextNode = { nodeType: 3, parentElement: paragraph };
+
+    for (const evtType of ["copy", "cut", "contextmenu"]) {
+      const evt = {
+        type: evtType,
+        target: syntheticTextNode,
+        prevented: false,
+        preventDefault() {
+          this.prevented = true;
+        },
+        stopImmediatePropagation() {},
+      };
+      dom.fakeDocument.dispatchEvent(evt);
+      assert.equal(
+        evt.prevented,
+        false,
+        `${evtType} on WebKit Text node inside editable Split View sibling must NOT be blocked`,
+      );
+    }
+    assert.deepEqual(blockedActions, []);
+
+    // Events inside the View-Only pane itself MUST still be blocked.
+    const voChild = document.createElement("span");
+    viewOnlyRoot.appendChild(voChild);
+    const voTextNode = { nodeType: 3, parentElement: voChild };
+    const voCopy = {
+      type: "copy",
+      target: voTextNode,
+      prevented: false,
+      preventDefault() {
+        this.prevented = true;
+      },
+      stopImmediatePropagation() {},
+    };
+    dom.fakeDocument.dispatchEvent(voCopy);
+    assert.equal(voCopy.prevented, true);
+    assert.deepEqual(blockedActions, ["clipboard_copy"]);
+
+    lease.release();
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[#150 L2] MarkdownWikiController scopes TOC heading anchor lookup to its own previewArticleEl in Split View", () => {
+  const dom = installFakeDom();
+  try {
+    const wikiA = new MarkdownWikiController({});
+    const wikiB = new MarkdownWikiController({});
+
+    const scrolled = [];
+    const headingA = document.createElement("h1");
+    headingA.id = "wiki-heading-overview";
+    headingA.scrollIntoView = () => scrolled.push("paneA");
+    wikiA["previewArticleEl"].appendChild(headingA);
+
+    const headingB = document.createElement("h1");
+    headingB.id = "wiki-heading-overview";
+    headingB.scrollIntoView = () => scrolled.push("paneB");
+    wikiB["previewArticleEl"].appendChild(headingB);
+
+    // Even if global document.getElementById would return headingA, Pane B must scroll headingB.
+    dom.fakeDocument.getElementById = () => headingA;
+    wikiB["scrollToHeading"]("overview");
+    wikiA["scrollToHeading"]("overview");
+
+    assert.deepEqual(scrolled, ["paneB", "paneA"]);
+  } finally {
+    dom.restore();
+  }
 });
 
 
