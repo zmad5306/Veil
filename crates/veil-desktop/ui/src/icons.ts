@@ -79,7 +79,8 @@ function createBaseSvg(
 
 /**
  * Crisp minimalist geometric V emblem for Veil.
- * Faceted two-plane V with clean geometric proportions, styled via CSS classes.
+ * Standalone faceted V combining a solid left arm with two crisp outlined
+ * geometric layers on a shared triangular grid, styled strictly via CSS classes.
  */
 export function createVeilLogoMark(sizeClass = "veil-logo-md"): SVGSVGElement {
   const svg = createBaseSvg(
@@ -88,31 +89,31 @@ export function createVeilLogoMark(sizeClass = "veil-logo-md"): SVGSVGElement {
     "Veil",
   );
 
-  // Rounded geometric badge frame
-  svg.appendChild(
-    svgEl("rect", {
-      x: "1.5",
-      y: "1.5",
-      width: "29",
-      height: "29",
-      rx: "8",
-      class: "veil-logo-bg",
-    }),
-  );
-
-  // Left structural facet of the geometric V
+  // Solid left arm forming the primary diagonal and crisp bottom apex
   svg.appendChild(
     svgEl("polygon", {
-      points: "7.5,8.5 12.2,8.5 16,19.4 13.7,24.5",
+      points: "1.8,4.2 9.2,4.2 17.4,20.4 13.8,27.6",
       class: "veil-logo-facet-primary",
     }),
   );
 
-  // Right structural facet of the geometric V
+  // Upper-center outlined inverted triangle facet
   svg.appendChild(
     svgEl("polygon", {
-      points: "24.5,8.5 19.8,8.5 13.7,24.5 18.3,24.5",
-      class: "veil-logo-facet-accent",
+      points: "13.1,5.15 19.7,5.15 16.4,11.7",
+      class: "veil-logo-facet-outline",
+      "stroke-linejoin": "miter",
+      "stroke-miterlimit": "4",
+    }),
+  );
+
+  // Right outlined faceted wing completing the geometric V silhouette
+  svg.appendChild(
+    svgEl("polygon", {
+      points: "23.0,5.15 29.2,5.15 21.1,21.15 17.9,14.95",
+      class: "veil-logo-facet-outline",
+      "stroke-linejoin": "miter",
+      "stroke-miterlimit": "4",
     }),
   );
 

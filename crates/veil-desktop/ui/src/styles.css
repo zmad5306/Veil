@@ -198,18 +198,14 @@ body {
   height: 40px;
 }
 
-.veil-logo-bg {
-  fill: var(--accent-soft);
-  stroke: var(--accent-border);
-  stroke-width: 1.5;
-}
-
 .veil-logo-facet-primary {
-  fill: var(--accent-strong);
+  fill: var(--text);
 }
 
-.veil-logo-facet-accent {
-  fill: var(--accent);
+.veil-logo-facet-outline {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.9;
 }
 
 .veil-nav-icon,
