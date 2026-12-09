@@ -57,13 +57,14 @@ use crate::keys::{
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
     IpCidr, PolicyAction, PolicyDecision, PolicyPrincipal, PolicyScope, WorkspaceRole,
-    WorkspaceRoleAssignment, evaluate_policy,
+    WorkspaceRoleAssignment, evaluate_editor_team_pool_rotation_policy, evaluate_policy,
 };
 use crate::secret::{SecretString, constant_time_str_eq, generate_opaque_token};
 use crate::store::{
-    AuditStore, Clock, DEFAULT_DEVICE_LIST_LIMIT, IdentityStore, InMemoryAuditStore,
-    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore, MAX_DEVICE_LIST_LIMIT, PolicyStore,
-    PostgresAuditStore, PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore, Clock,
+    DEFAULT_DEVICE_LIST_LIMIT, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
+    InMemoryPolicyStore, KeyVaultStore, MAX_DEVICE_LIST_LIMIT, PolicyStore, PostgresAuditStore,
+    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
     PostgresPolicyStore, StatusTransitionResult,
 };
 use crate::totp::{StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload, TotpService};
@@ -562,6 +563,9 @@ fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
 /// 5. Only when no `X-Forwarded-For` header is present, a single valid `X-Real-IP` header from a
 ///    trusted proxy peer is accepted; duplicate, empty, non-UTF-8, or unparseable `X-Real-IP`
 ///    headers fail closed to `None`.
+/// 6. When `behind_tls_proxy` is `true` and `peer_ip` matches `trusted_proxy_cidrs`, omitting both
+///    `X-Forwarded-For` and `X-Real-IP` fails closed to `None` (unknown client IP) so IP-gated
+///    ABAC policies never attribute the trusted reverse proxy's own socket IP to the client.
 fn extract_client_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
@@ -619,7 +623,7 @@ fn extract_client_ip(
         return val.parse::<IpAddr>().ok().map(canonicalize_ip);
     }
 
-    Some(peer)
+    None
 }
 
 /// Observed direct peer and authoritative client IP extractor.
@@ -2385,8 +2389,10 @@ async fn list_devices_handler(
 async fn revoke_device_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    observed_ip: ObservedClientIp,
     Path(raw_device_id): Path<String>,
 ) -> Result<Json<DeviceRevokeResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let device_id = DeviceId::new(raw_device_id)?;
     let existing = state
         .key_vault
@@ -2394,13 +2400,29 @@ async fn revoke_device_handler(
         .await?
         .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
 
+    let now = state.clock.now();
     if existing.user_id != claims.user_id && claims.role != AccountRole::Admin {
-        return Err(ServerError::Forbidden(
-            "caller is not permitted to revoke another user's device".to_owned(),
-        ));
+        append_denied_audit_event(
+            &state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "device_revoke",
+                "deny",
+                "DEVICE_OWNERSHIP_MISMATCH",
+                json!({
+                    "target_user_id": existing.user_id.as_str(),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(device_id)),
+        )
+        .await?;
+        // Return a uniform 404 identical to a nonexistent device_id so non-admin
+        // callers cannot probe whether a foreign device exists in another account.
+        return Err(ServerError::NotFound("device key not found".to_owned()));
     }
 
-    let now = state.clock.now();
     let result = state.key_vault.revoke_device_key(&device_id, now).await?;
 
     state
@@ -2574,62 +2596,6 @@ async fn authorize_workspace_role_manager(
     }
 }
 
-async fn enforce_workspace_owner_guard(
-    state: &AppState,
-    privilege: WorkspaceRoleManagerPrivilege,
-    workspace_id: &WorkspaceId,
-    target_user_id: &UserId,
-    new_role: Option<WorkspaceRole>,
-) -> Result<(), ServerError> {
-    if privilege == WorkspaceRoleManagerPrivilege::GlobalAdmin {
-        return Ok(());
-    }
-    let active_roles = state
-        .policy_store
-        .list_role_assignments(workspace_id, false)
-        .await?;
-    let target_is_owner = active_roles.iter().any(|r| {
-        r.resource_id.is_none()
-            && r.revoked_at.is_none()
-            && r.user_id == *target_user_id
-            && r.role == WorkspaceRole::Owner
-    });
-    if !target_is_owner {
-        return Ok(());
-    }
-    if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin {
-        let message = if new_role.is_some() {
-            "only workspace owners or global administrators may modify a workspace owner's role"
-        } else {
-            "only workspace owners or global administrators may revoke a workspace owner"
-        };
-        return Err(ServerError::PolicyDenied {
-            code: "INSUFFICIENT_ROLE_PRIVILEGE",
-            message: message.to_owned(),
-        });
-    }
-    if new_role != Some(WorkspaceRole::Owner) {
-        let active_owner_count = active_roles
-            .iter()
-            .filter(|r| {
-                r.resource_id.is_none() && r.revoked_at.is_none() && r.role == WorkspaceRole::Owner
-            })
-            .count();
-        if active_owner_count <= 1 {
-            let message = if new_role.is_some() {
-                "cannot demote the last active owner of a workspace"
-            } else {
-                "cannot revoke the last active owner of a workspace"
-            };
-            return Err(ServerError::Conflict {
-                code: "LAST_WORKSPACE_OWNER",
-                message: message.to_owned(),
-            });
-        }
-    }
-    Ok(())
-}
-
 async fn assign_workspace_role_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
@@ -2667,16 +2633,6 @@ async fn assign_workspace_role_handler(
                 .to_owned(),
         });
     }
-    if resource_id.is_none() {
-        enforce_workspace_owner_guard(
-            &state,
-            privilege,
-            &workspace_id,
-            &target_user_id,
-            Some(payload.role),
-        )
-        .await?;
-    }
 
     if state
         .store
@@ -2699,7 +2655,13 @@ async fn assign_workspace_role_handler(
         revoked_at: None,
     };
 
-    let persisted = state.policy_store.upsert_role_assignment(binding).await?;
+    let persisted = state
+        .policy_store
+        .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+            actor_is_global_admin: privilege == WorkspaceRoleManagerPrivilege::GlobalAdmin,
+            assignment: binding,
+        })
+        .await?;
     state
         .audit_store
         .append_audit_event(
@@ -2833,6 +2795,7 @@ async fn revoke_workspace_role_post_handler(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_role_revocation(
     state: &AppState,
     actor: &SessionClaims,
@@ -2858,34 +2821,85 @@ async fn execute_role_revocation(
         });
     }
 
-    if resource_id.is_none() {
-        enforce_workspace_owner_guard(state, privilege, &workspace_id, &target_user_id, None)
-            .await?;
+    if resource_id
+        .as_ref()
+        .is_some_and(|res_id| is_workspace_manifest_resource_id(res_id.as_str()))
+    {
+        return Err(ServerError::BadRequest {
+            code: "RESERVED_MANIFEST_RESOURCE_ID",
+            message: "resource-scoped roles cannot target the workspace manifest; revoke the workspace-level role instead".to_owned(),
+        });
     }
 
-    let (revoked, revoked_envelopes) = if workspace_only {
-        let revoked = state
-            .policy_store
-            .revoke_workspace_level_role_only(&workspace_id, &target_user_id, now)
-            .await?;
-        let revoked_envelopes =
-            revoke_manifest_envelopes_for_user(state, &target_user_id, &workspace_id, now).await?;
-        (revoked, revoked_envelopes)
-    } else {
-        let revoked = state
-            .policy_store
-            .revoke_role_assignment(&workspace_id, resource_id.as_ref(), &target_user_id, now)
-            .await?;
-        let revoked_envelopes = state
-            .key_vault
-            .revoke_user_envelopes_in_scope(
-                &target_user_id,
-                &workspace_id,
-                resource_id.as_ref(),
-                now,
+    // Enforce scoped `KeyRevoke` authorization BEFORE mutating roles so role and envelope
+    // revocation never diverge when an ABAC policy denies key revocation.
+    if privilege != WorkspaceRoleManagerPrivilege::GlobalAdmin {
+        let (revoke_scope, resource_tags) = if let Some(ref res_id) = resource_id {
+            let tags = state
+                .key_vault
+                .find_opaque_resource(&workspace_id, res_id)
+                .await?
+                .map_or_else(Vec::new, |r| r.classification_tags);
+            (
+                PolicyScope::Resource {
+                    workspace_id: workspace_id.clone(),
+                    resource_id: res_id.clone(),
+                },
+                tags,
             )
-            .await?;
-        (revoked, revoked_envelopes)
+        } else {
+            (
+                PolicyScope::Workspace {
+                    workspace_id: workspace_id.clone(),
+                },
+                Vec::new(),
+            )
+        };
+        let _ = enforce_policy_allow(
+            state,
+            actor,
+            step_up,
+            client_ip,
+            None,
+            PolicyAction::KeyRevoke,
+            &revoke_scope,
+            resource_tags,
+            now,
+        )
+        .await?;
+    }
+
+    let revoked = state
+        .policy_store
+        .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+            actor_user_id: actor.user_id.clone(),
+            actor_is_global_admin: privilege == WorkspaceRoleManagerPrivilege::GlobalAdmin,
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            target_user_id: target_user_id.clone(),
+            workspace_only,
+            now,
+        })
+        .await?;
+
+    // Condition envelope revocation strictly on an actual role mutation (`revoked == true`)
+    // so no-op role revocations never revoke unrelated wrapped envelopes.
+    let revoked_envelopes = if revoked {
+        if workspace_only {
+            revoke_manifest_envelopes_for_user(state, &target_user_id, &workspace_id, now).await?
+        } else {
+            state
+                .key_vault
+                .revoke_user_envelopes_in_scope(
+                    &target_user_id,
+                    &workspace_id,
+                    resource_id.as_ref(),
+                    now,
+                )
+                .await?
+        }
+    } else {
+        0
     };
 
     state
@@ -3340,18 +3354,24 @@ async fn verify_caller_active_device(
     Ok(device)
 }
 
+struct LoadedPolicyInputs {
+    principal: PolicyPrincipal,
+    context: EvaluationContext,
+    role_assignments: Vec<WorkspaceRoleAssignment>,
+    abac_rules: Vec<AbacRule>,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn evaluate_request_policy(
+async fn load_request_policy_inputs(
     state: &AppState,
     claims: &SessionClaims,
     step_up: &StepUpClaims,
     client_ip: Option<IpAddr>,
     device: Option<&DevicePublicKeyRecord>,
-    action: PolicyAction,
     scope: &PolicyScope,
     resource_tags: Vec<String>,
     now: DateTime<Utc>,
-) -> Result<PolicyDecision, ServerError> {
+) -> Result<LoadedPolicyInputs, ServerError> {
     let account = state
         .store
         .find_account_by_id(&claims.user_id)
@@ -3383,13 +3403,45 @@ async fn evaluate_request_policy(
         .list_abac_rules(scope.workspace_id(), false)
         .await?;
 
+    Ok(LoadedPolicyInputs {
+        principal,
+        context,
+        role_assignments,
+        abac_rules,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_request_policy(
+    state: &AppState,
+    claims: &SessionClaims,
+    step_up: &StepUpClaims,
+    client_ip: Option<IpAddr>,
+    device: Option<&DevicePublicKeyRecord>,
+    action: PolicyAction,
+    scope: &PolicyScope,
+    resource_tags: Vec<String>,
+    now: DateTime<Utc>,
+) -> Result<PolicyDecision, ServerError> {
+    let inputs = load_request_policy_inputs(
+        state,
+        claims,
+        step_up,
+        client_ip,
+        device,
+        scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
     Ok(evaluate_policy(
-        &principal,
-        &context,
+        &inputs.principal,
+        &inputs.context,
         action,
         scope,
-        &role_assignments,
-        &abac_rules,
+        &inputs.role_assignments,
+        &inputs.abac_rules,
     ))
 }
 
@@ -3510,7 +3562,7 @@ async fn execute_envelope_retrieval(
     )
     .await?;
 
-    let (capabilities, matched_rule_ids) = match decision {
+    let (mut capabilities, matched_rule_ids) = match decision {
         PolicyDecision::Deny {
             reason,
             matched_rule_ids,
@@ -3534,6 +3586,14 @@ async fn execute_envelope_retrieval(
             matched_rule_ids,
         } => (capabilities, matched_rule_ids),
     };
+
+    // Option A (#160.1): Read-authorized opens (`access_mode` omitted or `view_only`) MUST
+    // never yield an `editable` capability claim, audit record, or rotation recipient list
+    // unless `access_mode = editable` was explicitly requested AND passed `KeyUnwrapEdit`
+    // under the exact same policy context.
+    if params.requested_access_mode != Some(AccessMode::Editable) {
+        capabilities.access_mode = AccessMode::ViewOnly;
+    }
 
     // Validate & atomically consume ephemeral retrieval session if supplied (anti-replay).
     let (exchange_session_id_for_audit, retrieval_nonce) = if let Some((
@@ -3614,18 +3674,19 @@ async fn execute_envelope_retrieval(
     let claim_id = Uuid::new_v4();
 
     // Step 7 (part A, strictly AFTER PolicyDecision::Allow): Fetch recipient's active per-device
-    // wrapped envelopes, optional team-pool `workspace_wrapped_dek`, and workspace `current_wk_version`.
+    // wrapped envelopes strictly for the current key epoch, optional team-pool
+    // `workspace_wrapped_dek`, and workspace `current_wk_version`.
     let envelopes: Vec<WrappedKeyEnvelopeResponse> = state
         .key_vault
-        .list_wrapped_envelopes(
+        .list_active_envelopes_for_device_version(
             &params.workspace_id,
             &params.resource_id,
-            Some(&claims.user_id),
-            true,
+            &claims.user_id,
+            &params.device_id,
+            resource.current_key_version,
         )
         .await?
         .iter()
-        .filter(|env| env.recipient_device_id == params.device_id)
         .map(WrappedKeyEnvelopeResponse::from)
         .collect();
 
@@ -3719,79 +3780,61 @@ async fn execute_envelope_retrieval(
     // non-secret `all_active_envelopes_pq_hybrid` posture flag: `true` iff at least one active
     // PQ-hybrid WKEK envelope exists and zero active or revoked classical envelopes exist at
     // `current_key_version` (preventing HNDL-tainted WKEKs from appearing PQ-clean).
-    let is_manifest = is_workspace_manifest_resource_id(params.resource_id.as_str());
-    let (active_recipient_user_ids, all_active_envelopes_pq_hybrid) = if workspace_wrapped_dek
-        .is_none()
-    {
-        let can_rotate = if capabilities.access_mode == AccessMode::Editable {
-            matches!(
-                evaluate_request_policy(
-                    state,
-                    claims,
-                    step_up,
-                    client_ip,
-                    Some(&device),
-                    PolicyAction::KeyRotate,
-                    &scope,
-                    resource.classification_tags.clone(),
-                    now,
+    let (active_recipient_user_ids, all_active_envelopes_pq_hybrid) =
+        if workspace_wrapped_dek.is_none() {
+            let can_rotate = if capabilities.access_mode == AccessMode::Editable {
+                matches!(
+                    evaluate_request_policy(
+                        state,
+                        claims,
+                        step_up,
+                        client_ip,
+                        Some(&device),
+                        PolicyAction::KeyRotate,
+                        &scope,
+                        resource.classification_tags.clone(),
+                        now,
+                    )
+                    .await?,
+                    PolicyDecision::Allow { .. }
                 )
-                .await?,
-                PolicyDecision::Allow { .. }
-            )
-        } else {
-            false
-        };
-        if is_manifest {
-            // Include revoked envelopes so HNDL-tainted classical wraps at `current_key_version`
-            // are still detected until WKEK is rotated to a fresh `wk_version + 1`.
-            let all_manifest_envelopes = state
-                .key_vault
-                .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, false)
-                .await?;
-            let mut distinct_users = std::collections::BTreeSet::new();
-            let mut has_active_pq_hybrid = false;
-            let mut has_any_classical = false;
-            for env in &all_manifest_envelopes {
-                if env.key_version != resource.current_key_version {
-                    continue;
-                }
-                if !env.wrap_algorithm.is_hybrid() {
-                    has_any_classical = true;
-                } else if env.status == WrappedEnvelopeStatus::Active && env.revoked_at.is_none() {
-                    has_active_pq_hybrid = true;
-                }
-                if can_rotate
-                    && env.status == WrappedEnvelopeStatus::Active
-                    && env.revoked_at.is_none()
-                {
-                    distinct_users.insert(env.recipient_user_id.as_str().to_owned());
-                }
-            }
-            let users = if can_rotate {
-                distinct_users.into_iter().collect()
+            } else {
+                false
+            };
+            let all_active_envelopes_pq_hybrid = if is_manifest {
+                Some(
+                    state
+                        .key_vault
+                        .summarize_envelope_epoch_posture(
+                            &params.workspace_id,
+                            &params.resource_id,
+                            resource.current_key_version,
+                        )
+                        .await?
+                        .all_active_envelopes_pq_hybrid(),
+                )
+            } else {
+                None
+            };
+            let active_recipient_user_ids = if can_rotate {
+                state
+                    .key_vault
+                    .list_active_epoch_recipient_user_ids(
+                        &params.workspace_id,
+                        &params.resource_id,
+                        resource.current_key_version,
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|uid| uid.as_str().to_owned())
+                    .collect()
             } else {
                 Vec::new()
             };
-            (users, Some(has_active_pq_hybrid && !has_any_classical))
-        } else if can_rotate {
-            let all_active = state
-                .key_vault
-                .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, true)
-                .await?;
-            let mut distinct_users = std::collections::BTreeSet::new();
-            for env in &all_active {
-                if env.key_version == resource.current_key_version {
-                    distinct_users.insert(env.recipient_user_id.as_str().to_owned());
-                }
-            }
-            (distinct_users.into_iter().collect(), None)
+            (active_recipient_user_ids, all_active_envelopes_pq_hybrid)
         } else {
             (Vec::new(), None)
-        }
-    } else {
-        (Vec::new(), None)
-    };
+        };
 
     let capability_claim = state.capability_signer.issue_signed_claim(
         CapabilityClaimInput {
@@ -4204,10 +4247,15 @@ async fn create_resource_envelopes_handler(
                 .to_owned(),
         });
     }
-    if is_manifest && payload.key_version != 1 {
+    if payload.key_version != 1 {
+        let message = if is_manifest {
+            "initial workspace manifest key_version must be 1".to_owned()
+        } else {
+            "initial resource key_version must be 1".to_owned()
+        };
         return Err(ServerError::BadRequest {
             code: "INVALID_KEY_VERSION",
-            message: "initial workspace manifest key_version must be 1".to_owned(),
+            message,
         });
     }
 
@@ -4585,18 +4633,26 @@ async fn rotate_keys_handler(
         .as_ref()
         .map_or_else(Vec::new, |r| r.classification_tags.clone());
 
-    let rotate_decision = evaluate_request_policy(
+    let policy_inputs = load_request_policy_inputs(
         &state,
         &claims,
         &step_up,
         client_ip,
         Some(&caller_device),
-        PolicyAction::KeyRotate,
         &scope,
-        resource_tags.clone(),
+        resource_tags,
         now,
     )
     .await?;
+
+    let rotate_decision = evaluate_policy(
+        &policy_inputs.principal,
+        &policy_inputs.context,
+        PolicyAction::KeyRotate,
+        &scope,
+        &policy_inputs.role_assignments,
+        &policy_inputs.abac_rules,
+    );
 
     let (matched_rule_ids, require_existing_team_pool) = match rotate_decision {
         PolicyDecision::Allow {
@@ -4606,28 +4662,46 @@ async fn rotate_keys_handler(
             reason,
             matched_rule_ids,
         } => {
-            // Editor lazy DEK rotation fallback: strictly when KeyRotate denied SOLELY due to
-            // `ROLE_INSUFFICIENT` (never ABAC deny) on a non-manifest `workspace_wrapped_dek`
-            // request. Evaluate `KeyUnwrapEdit` FIRST — strictly before touching
-            // `workspace_wrapped_deks` or the manifest `wk_version` — and then enforce
-            // `require_existing_team_pool = true` atomically inside the KeyVaultStore transaction.
+            // Editor lazy DEK rotation fallback (#160.2): strictly when KeyRotate denied
+            // SOLELY due to `ROLE_INSUFFICIENT` (never ABAC deny) on a non-manifest
+            // `workspace_wrapped_dek` request. Evaluate BOTH `KeyUnwrapEdit` AND the complete
+            // `KeyRotate` ABAC policy (including `Allow` allowlists and `Deny` rules) against
+            // the exact same policy snapshot — strictly before touching `workspace_wrapped_deks`
+            // or the manifest `wk_version` — and enforce `require_existing_team_pool = true`
+            // atomically inside the KeyVaultStore transaction.
             if reason == "ROLE_INSUFFICIENT"
                 && !is_manifest
                 && payload.workspace_wrapped_dek.is_some()
             {
-                let (_, edit_rule_ids) = enforce_policy_allow(
-                    &state,
-                    &claims,
-                    &step_up,
-                    client_ip,
-                    Some(&caller_device),
-                    PolicyAction::KeyUnwrapEdit,
+                match evaluate_editor_team_pool_rotation_policy(
+                    &policy_inputs.principal,
+                    &policy_inputs.context,
                     &scope,
-                    resource_tags,
-                    now,
-                )
-                .await?;
-                (edit_rule_ids, true)
+                    &policy_inputs.role_assignments,
+                    &policy_inputs.abac_rules,
+                ) {
+                    PolicyDecision::Allow {
+                        matched_rule_ids: fallback_rule_ids,
+                        ..
+                    } => (fallback_rule_ids, true),
+                    PolicyDecision::Deny {
+                        reason: fallback_reason,
+                        matched_rule_ids: fallback_rule_ids,
+                    } => {
+                        return Err(audit_policy_denial(
+                            &state,
+                            &claims,
+                            Some(&caller_device),
+                            &scope,
+                            PolicyAction::KeyRotate,
+                            fallback_reason,
+                            &fallback_rule_ids,
+                            client_ip,
+                            now,
+                        )
+                        .await?);
+                    }
+                }
             } else {
                 return Err(audit_policy_denial(
                     &state,
@@ -5298,7 +5372,18 @@ mod tests {
                 true,
                 &loopback_only
             ),
-            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            None
+        );
+        let mapped_untrusted_peer =
+            Some(IpAddr::V6(Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped()));
+        assert_eq!(
+            extract_client_ip(
+                &HeaderMap::new(),
+                mapped_untrusted_peer,
+                true,
+                &loopback_only
+            ),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
         );
         assert_eq!(
             extract_client_ip(
@@ -5385,6 +5470,54 @@ mod tests {
             extract_client_ip(&bad_mid_hop, loopback_peer, true, &multi_hop_proxies),
             None
         );
+    }
+
+    #[test]
+    fn extract_client_ip_returns_none_when_trusted_proxy_omits_forwarding_headers_and_preserves_rate_limit_peer()
+     {
+        let loopback_peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let loopback_only = vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()];
+        let internal_proxy_peer = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
+        let internal_cidr = vec!["10.0.0.0/8".parse::<IpCidr>().unwrap()];
+
+        // 1. Trusted proxy omitting forwarding headers MUST fail closed to `None`.
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), loopback_peer, true, &loopback_only),
+            None
+        );
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), internal_proxy_peer, true, &internal_cidr),
+            None
+        );
+
+        // 2. Unsupported RFC 7239 `Forwarded` header alone still fails closed to `None`.
+        let mut forwarded_only = HeaderMap::new();
+        forwarded_only.insert("forwarded", HeaderValue::from_static("for=10.0.0.42"));
+        assert_eq!(
+            extract_client_ip(&forwarded_only, loopback_peer, true, &loopback_only),
+            None
+        );
+
+        // 3. Direct-client mode (`behind_tls_proxy == false`) preserves `Some(peer)`.
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), loopback_peer, false, &loopback_only),
+            loopback_peer
+        );
+
+        // 4. Untrusted direct peer in proxy mode preserves `Some(peer)`.
+        let untrusted_peer = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), untrusted_peer, true, &loopback_only),
+            untrusted_peer
+        );
+
+        // 5. ObservedClientIp separation keeps ABAC client_ip = None while rate limiting uses peer_ip.
+        let observed = ObservedClientIp {
+            peer_ip: loopback_peer,
+            client_ip: None,
+        };
+        assert_eq!(observed.abac_client_ip(), None);
+        assert_eq!(observed.rate_limit_source_ip(), loopback_peer);
     }
 
     #[test]

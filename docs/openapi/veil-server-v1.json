@@ -79,7 +79,7 @@
           "expires_at": { "type": "string", "format": "date-time" },
           "observed_client_ip": {
             "type": "string",
-            "description": "Authoritative client IP observed by veil-server via peer socket or trusted reverse-proxy headers."
+            "description": "Authoritative client IP observed by veil-server via peer socket or trusted reverse-proxy headers (omitted when unknown, e.g. when a trusted reverse proxy omits forwarding headers)."
           },
           "server_time_utc": {
             "type": "string",
@@ -398,7 +398,11 @@
           "device_id": { "type": "string" },
           "exchange_session_id": { "type": "string", "format": "uuid" },
           "retrieval_nonce": { "type": "string" },
-          "access_mode": { "type": "string", "enum": ["view_only", "editable"] }
+          "access_mode": {
+            "type": "string",
+            "enum": ["view_only", "editable"],
+            "description": "Requested capability mode. Omitting access_mode or passing view_only authorizes KeyUnwrapRead and caps the signed capability claim at view_only; editable requires explicit KeyUnwrapEdit authorization."
+          }
         }
       },
       "KeyEnvelopeAccessResponse": {
@@ -937,8 +941,8 @@
         ],
         "responses": {
           "200": { "description": "Device and active envelopes revoked" },
-          "403": { "description": "Forbidden or missing step-up" },
-          "404": { "description": "Device not found" }
+          "403": { "description": "Missing or expired TOTP step-up" },
+          "404": { "description": "Device not found (returned uniformly to non-admin callers for foreign device IDs)" }
         }
       }
     },
@@ -1046,6 +1050,7 @@
             "name": "access_mode",
             "in": "query",
             "required": false,
+            "description": "Requested capability mode. Omitting access_mode or passing view_only authorizes KeyUnwrapRead and caps the signed capability claim at view_only; editable requires explicit KeyUnwrapEdit authorization.",
             "schema": { "type": "string", "enum": ["view_only", "editable"] }
           }
         ],
@@ -1343,7 +1348,10 @@
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "200": { "description": "Workspace ABAC rules replaced" } }
+        "responses": {
+          "200": { "description": "Workspace ABAC rules replaced" },
+          "400": { "description": "Invalid ABAC rule condition/constraints or reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID)" }
+        }
       }
     },
     "/v1/policies/{workspace_id}/roles": {
@@ -1400,7 +1408,10 @@
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "201": { "description": "ABAC rule created" } }
+        "responses": {
+          "201": { "description": "ABAC rule created" },
+          "400": { "description": "Invalid ABAC rule condition/constraints or reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID)" }
+        }
       }
     },
     "/v1/policies/{workspace_id}/rules/{rule_id}": {
@@ -1411,7 +1422,10 @@
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "rule_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
         ],
-        "responses": { "200": { "description": "ABAC rule updated" } }
+        "responses": {
+          "200": { "description": "ABAC rule updated" },
+          "400": { "description": "Invalid ABAC rule condition/constraints or reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID)" }
+        }
       },
       "delete": {
         "summary": "Admin: delete an ABAC rule",

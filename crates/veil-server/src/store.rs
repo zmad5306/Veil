@@ -9,11 +9,12 @@
 //!   semantics for deterministic CI tests without external services.
 
 use core::fmt;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row as _};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::RwLock;
@@ -37,12 +38,13 @@ use crate::config::DEFAULT_MAX_DEVICES_PER_USER;
 use crate::error::ServerError;
 use crate::keys::{
     DeviceKeyStatus, DevicePublicKeyAlgorithm, DevicePublicKeyRecord, DeviceRevocationResult,
-    DeviceTrustPosture, HardwareIsolationPosture, KeyRotationResult, MLKEM768_CIPHERTEXT_LEN,
-    MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord, UserKeyRevocationResult,
-    WorkspaceWrappedDekRecord, WrappedEnvelopeStatus, WrappedKeyEnvelopeRecord, parse_cipher_suite,
-    parse_symmetric_wrap_algorithm, parse_wrap_algorithm, validate_classification_tags,
-    validate_device_record, validate_envelope_device_algorithm_compatibility,
-    validate_workspace_wrapped_dek, validate_wrapped_envelope,
+    DeviceTrustPosture, EpochWrapPosture, HardwareIsolationPosture, KeyRotationResult,
+    MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_KEY_LEN, OpaqueResourceRecord,
+    UserKeyRevocationResult, WorkspaceWrappedDekRecord, WrappedEnvelopeStatus,
+    WrappedKeyEnvelopeRecord, parse_cipher_suite, parse_symmetric_wrap_algorithm,
+    parse_wrap_algorithm, validate_classification_tags, validate_device_record,
+    validate_envelope_device_algorithm_compatibility, validate_workspace_wrapped_dek,
+    validate_wrapped_envelope,
 };
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, CapabilityConstraints, WorkspaceRole,
@@ -1230,6 +1232,66 @@ const AUDIT_LOG_ADVISORY_LOCK_KEY: i64 = 7_423_891_003;
 /// Fixed PostgreSQL advisory transaction lock key serializing bounded
 /// ephemeral key-exchange session admission across concurrent replicas.
 const EXCHANGE_SESSION_ADVISORY_LOCK_KEY: i64 = 7_423_891_004;
+
+/// PostgreSQL 2-argument advisory transaction lock namespace (`objsubid = 2`,
+/// disjoint from 1-argument `bigint` advisory locks) serializing workspace role
+/// mutations per `workspace_id`.
+const WORKSPACE_ROLE_ADVISORY_LOCK_NAMESPACE: i32 = 0x5645_4952; // "VEIR"
+
+/// Deterministically maps a `workspace_id` to an `i32` lock key using SHA-256
+/// (stable across Rust versions, processes, and replicas; never `DefaultHasher`).
+fn workspace_role_lock_id(workspace_id: &WorkspaceId) -> i32 {
+    let digest = Sha256::digest(workspace_id.as_str().as_bytes());
+    i32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+/// Validates under a held store/row lock that `new_key_version` is strictly the
+/// exact checked successor (`current_ver + 1`) representable in PostgreSQL `INTEGER`
+/// (`<= i32::MAX`) so neither manifests nor documents can jump or overflow versions.
+fn validate_exact_next_key_version(
+    current_ver: u32,
+    new_key_version: u32,
+    is_manifest: bool,
+) -> Result<(), ServerError> {
+    if new_key_version <= current_ver {
+        return Err(ServerError::Conflict {
+            code: "KEY_VERSION_ROLLBACK",
+            message: format!(
+                "rotation target key_version {new_key_version} must be strictly greater than current version {current_ver}"
+            ),
+        });
+    }
+    let Some(expected_next) = current_ver
+        .checked_add(1)
+        .filter(|&v| i32::try_from(v).is_ok())
+    else {
+        return Err(ServerError::Conflict {
+            code: "KEY_VERSION_EXHAUSTED",
+            message: format!(
+                "key_version counter exhausted at current version {current_ver}; cannot advance further"
+            ),
+        });
+    };
+    if new_key_version != expected_next {
+        return Err(ServerError::Conflict {
+            code: if is_manifest {
+                "INVALID_WK_VERSION_STEP"
+            } else {
+                "INVALID_KEY_VERSION_STEP"
+            },
+            message: if is_manifest {
+                format!(
+                    "workspace manifest WKEK rotation must increment strictly by 1 (expected {expected_next}, got {new_key_version})"
+                )
+            } else {
+                format!(
+                    "resource key rotation must increment strictly by 1 (expected {expected_next}, got {new_key_version})"
+                )
+            },
+        });
+    }
+    Ok(())
+}
 
 /// Production PostgreSQL [`IdentityStore`] backed by `sqlx::PgPool`.
 #[derive(Debug, Clone)]
@@ -2472,12 +2534,48 @@ impl IdentityStore for PostgresIdentityStore {
 // ---------------------------------------------------------------------------
 
 /// Persistence interface for workspace/resource RBAC role bindings and ABAC rules.
+/// Request payload for an atomically authorized workspace/resource role assignment.
+#[derive(Debug, Clone)]
+pub struct AtomicRoleAssignmentRequest {
+    /// Whether the authenticated caller holds global `AccountRole::Admin` privilege.
+    pub actor_is_global_admin: bool,
+    /// Role binding to persist (`assignment.granted_by` is the authenticated actor).
+    pub assignment: WorkspaceRoleAssignment,
+}
+
+/// Request payload for an atomically authorized workspace/resource role revocation.
+#[derive(Debug, Clone)]
+pub struct AtomicRoleRevocationRequest {
+    /// Authenticated actor requesting revocation.
+    pub actor_user_id: UserId,
+    /// Whether the authenticated caller holds global `AccountRole::Admin` privilege.
+    pub actor_is_global_admin: bool,
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Optional target resource identifier (`None` for workspace-wide or `workspace_only`).
+    pub resource_id: Option<ResourceId>,
+    /// Target user whose role binding(s) are being revoked.
+    pub target_user_id: UserId,
+    /// When `true`, revokes ONLY the workspace-level (`resource_id = None`) binding.
+    pub workspace_only: bool,
+    /// Timestamp written to `revoked_at`.
+    pub now: DateTime<Utc>,
+}
+
 #[async_trait]
 pub trait PolicyStore: Send + Sync + fmt::Debug {
     /// Assigns or updates an RBAC role binding (clearing any prior `revoked_at`).
     async fn upsert_role_assignment(
         &self,
         assignment: WorkspaceRoleAssignment,
+    ) -> Result<WorkspaceRoleAssignment, ServerError>;
+
+    /// Atomically verifies grantor authority, target-owner modification privilege,
+    /// reserved manifest resource rejection, and the `>= 1` active workspace owner
+    /// invariant inside a workspace-serialized transaction before persisting the role.
+    async fn assign_role_assignment_atomic(
+        &self,
+        req: AtomicRoleAssignmentRequest,
     ) -> Result<WorkspaceRoleAssignment, ServerError>;
 
     /// Lists RBAC role assignments for a workspace (sorted deterministically).
@@ -2514,6 +2612,15 @@ pub trait PolicyStore: Send + Sync + fmt::Debug {
         workspace_id: &WorkspaceId,
         user_id: &UserId,
         now: DateTime<Utc>,
+    ) -> Result<bool, ServerError>;
+
+    /// Atomically verifies grantor authority, target-owner revocation privilege,
+    /// reserved manifest resource rejection, and the `>= 1` active workspace owner
+    /// invariant inside a workspace-serialized transaction before revoking role(s).
+    /// Returns `true` iff at least one active binding was mutated.
+    async fn revoke_role_assignment_atomic(
+        &self,
+        req: AtomicRoleRevocationRequest,
     ) -> Result<bool, ServerError>;
 
     /// Creates a new validated ABAC rule. Fails with `RULE_ALREADY_EXISTS` on duplicate `rule_id`.
@@ -2665,6 +2772,37 @@ pub trait KeyVaultStore: Send + Sync + fmt::Debug {
         recipient_user_id: Option<&UserId>,
         active_only: bool,
     ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError>;
+
+    /// Lists active wrapped key envelopes scoped strictly to a single recipient
+    /// `(workspace_id, resource_id, recipient_user_id, recipient_device_id, key_version)`.
+    async fn list_active_envelopes_for_device_version(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: &UserId,
+        recipient_device_id: &DeviceId,
+        key_version: u32,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError>;
+
+    /// Summarizes the PQ-hybrid vs classical wrap posture strictly for a single
+    /// `(workspace_id, resource_id, key_version)` epoch without loading historical
+    /// epochs, recipient identities, or key ciphertext.
+    async fn summarize_envelope_epoch_posture(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: u32,
+    ) -> Result<EpochWrapPosture, ServerError>;
+
+    /// Lists distinct active recipient `UserId`s strictly for a single
+    /// `(workspace_id, resource_id, key_version)` epoch without loading key ciphertext
+    /// or historical epochs.
+    async fn list_active_epoch_recipient_user_ids(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: u32,
+    ) -> Result<Vec<UserId>, ServerError>;
 
     /// Atomically creates a new opaque resource and persists its initial batch
     /// of client-wrapped key envelopes for active recipient devices.
@@ -2845,6 +2983,7 @@ fn sort_roles_deterministically(roles: &mut [WorkspaceRoleAssignment]) {
     });
 }
 
+#[allow(clippy::too_many_lines)]
 #[async_trait]
 impl PolicyStore for InMemoryPolicyStore {
     async fn upsert_role_assignment(
@@ -2859,6 +2998,111 @@ impl PolicyStore for InMemoryPolicyStore {
         );
         guard.roles.insert(key, assignment.clone());
         Ok(assignment)
+    }
+
+    async fn assign_role_assignment_atomic(
+        &self,
+        req: AtomicRoleAssignmentRequest,
+    ) -> Result<WorkspaceRoleAssignment, ServerError> {
+        if req
+            .assignment
+            .resource_id
+            .as_ref()
+            .is_some_and(|res_id| is_workspace_manifest_resource_id(res_id.as_str()))
+        {
+            return Err(ServerError::BadRequest {
+                code: "RESERVED_MANIFEST_RESOURCE_ID",
+                message: "resource-scoped roles cannot be assigned to the workspace manifest; assign a workspace-level role instead".to_owned(),
+            });
+        }
+
+        let mut guard = self.state.write().await;
+        if !req.actor_is_global_admin {
+            let grantor_key = (
+                req.assignment.workspace_id.as_str().to_owned(),
+                role_scope_sentinel(None),
+                req.assignment.granted_by.as_str().to_owned(),
+            );
+            let grantor_is_owner = match guard
+                .roles
+                .get(&grantor_key)
+                .filter(|r| r.revoked_at.is_none())
+                .map(|r| r.role)
+            {
+                Some(WorkspaceRole::Owner) => true,
+                Some(WorkspaceRole::Admin) => false,
+                _ => return Err(ServerError::AdminRequired),
+            };
+
+            if !grantor_is_owner && req.assignment.role == WorkspaceRole::Owner {
+                return Err(ServerError::PolicyDenied {
+                    code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                    message:
+                        "only workspace owners or global administrators may grant the owner role"
+                            .to_owned(),
+                });
+            }
+
+            let target_ws_key = (
+                req.assignment.workspace_id.as_str().to_owned(),
+                role_scope_sentinel(None),
+                req.assignment.user_id.as_str().to_owned(),
+            );
+            let target_is_ws_owner = guard
+                .roles
+                .get(&target_ws_key)
+                .is_some_and(|r| r.revoked_at.is_none() && r.role == WorkspaceRole::Owner);
+            let target_is_scope_owner = if req.assignment.resource_id.is_some() {
+                let target_key = (
+                    req.assignment.workspace_id.as_str().to_owned(),
+                    role_scope_sentinel(req.assignment.resource_id.as_ref()),
+                    req.assignment.user_id.as_str().to_owned(),
+                );
+                guard
+                    .roles
+                    .get(&target_key)
+                    .is_some_and(|r| r.revoked_at.is_none() && r.role == WorkspaceRole::Owner)
+            } else {
+                target_is_ws_owner
+            };
+
+            if !grantor_is_owner && (target_is_ws_owner || target_is_scope_owner) {
+                return Err(ServerError::PolicyDenied {
+                    code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                    message: "only workspace owners or global administrators may modify a workspace owner's role".to_owned(),
+                });
+            }
+
+            if target_is_ws_owner
+                && req.assignment.resource_id.is_none()
+                && req.assignment.role != WorkspaceRole::Owner
+            {
+                let active_owner_count = guard
+                    .roles
+                    .values()
+                    .filter(|r| {
+                        r.workspace_id == req.assignment.workspace_id
+                            && r.resource_id.is_none()
+                            && r.role == WorkspaceRole::Owner
+                            && r.revoked_at.is_none()
+                    })
+                    .count();
+                if active_owner_count <= 1 {
+                    return Err(ServerError::Conflict {
+                        code: "LAST_WORKSPACE_OWNER",
+                        message: "cannot demote the last active owner of a workspace".to_owned(),
+                    });
+                }
+            }
+        }
+
+        let key = (
+            req.assignment.workspace_id.as_str().to_owned(),
+            role_scope_sentinel(req.assignment.resource_id.as_ref()),
+            req.assignment.user_id.as_str().to_owned(),
+        );
+        guard.roles.insert(key, req.assignment.clone());
+        Ok(req.assignment)
     }
 
     async fn list_role_assignments(
@@ -2948,6 +3192,165 @@ impl PolicyStore for InMemoryPolicyStore {
             && binding.revoked_at.is_none()
         {
             binding.revoked_at = Some(now);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn revoke_role_assignment_atomic(
+        &self,
+        req: AtomicRoleRevocationRequest,
+    ) -> Result<bool, ServerError> {
+        if req.workspace_only && req.resource_id.is_some() {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_REVOKE_SCOPE",
+                message: "workspace_only revocation cannot be combined with resource_id".to_owned(),
+            });
+        }
+        if req
+            .resource_id
+            .as_ref()
+            .is_some_and(|res_id| is_workspace_manifest_resource_id(res_id.as_str()))
+        {
+            return Err(ServerError::BadRequest {
+                code: "RESERVED_MANIFEST_RESOURCE_ID",
+                message: "resource-scoped roles cannot target the workspace manifest; revoke the workspace-level role instead".to_owned(),
+            });
+        }
+
+        let mut guard = self.state.write().await;
+        if !req.actor_is_global_admin {
+            let grantor_key = (
+                req.workspace_id.as_str().to_owned(),
+                role_scope_sentinel(None),
+                req.actor_user_id.as_str().to_owned(),
+            );
+            let grantor_is_owner = match guard
+                .roles
+                .get(&grantor_key)
+                .filter(|r| r.revoked_at.is_none())
+                .map(|r| r.role)
+            {
+                Some(WorkspaceRole::Owner) => true,
+                Some(WorkspaceRole::Admin) => false,
+                _ => return Err(ServerError::AdminRequired),
+            };
+
+            if req.resource_id.is_none() {
+                let target_ws_key = (
+                    req.workspace_id.as_str().to_owned(),
+                    role_scope_sentinel(None),
+                    req.target_user_id.as_str().to_owned(),
+                );
+                let target_is_ws_owner = guard
+                    .roles
+                    .get(&target_ws_key)
+                    .is_some_and(|r| r.revoked_at.is_none() && r.role == WorkspaceRole::Owner);
+                if target_is_ws_owner {
+                    if !grantor_is_owner {
+                        return Err(ServerError::PolicyDenied {
+                            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                            message: "only workspace owners or global administrators may revoke a workspace owner".to_owned(),
+                        });
+                    }
+                    let active_owner_count = guard
+                        .roles
+                        .values()
+                        .filter(|r| {
+                            r.workspace_id == req.workspace_id
+                                && r.resource_id.is_none()
+                                && r.role == WorkspaceRole::Owner
+                                && r.revoked_at.is_none()
+                        })
+                        .count();
+                    if active_owner_count <= 1 {
+                        return Err(ServerError::Conflict {
+                            code: "LAST_WORKSPACE_OWNER",
+                            message: "cannot revoke the last active owner of a workspace"
+                                .to_owned(),
+                        });
+                    }
+                }
+                if !grantor_is_owner && !req.workspace_only {
+                    let target_has_any_owner_binding = guard.roles.values().any(|r| {
+                        r.workspace_id == req.workspace_id
+                            && r.user_id == req.target_user_id
+                            && r.role == WorkspaceRole::Owner
+                            && r.revoked_at.is_none()
+                    });
+                    if target_has_any_owner_binding {
+                        return Err(ServerError::PolicyDenied {
+                            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                            message: "only workspace owners or global administrators may revoke a workspace owner".to_owned(),
+                        });
+                    }
+                }
+            } else if !grantor_is_owner {
+                let target_ws_key = (
+                    req.workspace_id.as_str().to_owned(),
+                    role_scope_sentinel(None),
+                    req.target_user_id.as_str().to_owned(),
+                );
+                let target_res_key = (
+                    req.workspace_id.as_str().to_owned(),
+                    role_scope_sentinel(req.resource_id.as_ref()),
+                    req.target_user_id.as_str().to_owned(),
+                );
+                let target_is_owner_in_ws_or_scope = guard
+                    .roles
+                    .get(&target_ws_key)
+                    .is_some_and(|r| r.revoked_at.is_none() && r.role == WorkspaceRole::Owner)
+                    || guard
+                        .roles
+                        .get(&target_res_key)
+                        .is_some_and(|r| r.revoked_at.is_none() && r.role == WorkspaceRole::Owner);
+                if target_is_owner_in_ws_or_scope {
+                    return Err(ServerError::PolicyDenied {
+                        code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                        message: "only workspace owners or global administrators may revoke a workspace owner".to_owned(),
+                    });
+                }
+            }
+        }
+
+        if req.workspace_only {
+            let key = (
+                req.workspace_id.as_str().to_owned(),
+                role_scope_sentinel(None),
+                req.target_user_id.as_str().to_owned(),
+            );
+            if let Some(binding) = guard.roles.get_mut(&key)
+                && binding.revoked_at.is_none()
+            {
+                binding.revoked_at = Some(req.now);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        if req.resource_id.is_none() {
+            let mut revoked_any = false;
+            for binding in guard.roles.values_mut() {
+                if binding.workspace_id == req.workspace_id
+                    && binding.user_id == req.target_user_id
+                    && binding.revoked_at.is_none()
+                {
+                    binding.revoked_at = Some(req.now);
+                    revoked_any = true;
+                }
+            }
+            return Ok(revoked_any);
+        }
+
+        let key = (
+            req.workspace_id.as_str().to_owned(),
+            role_scope_sentinel(req.resource_id.as_ref()),
+            req.target_user_id.as_str().to_owned(),
+        );
+        if let Some(binding) = guard.roles.get_mut(&key)
+            && binding.revoked_at.is_none()
+        {
+            binding.revoked_at = Some(req.now);
             return Ok(true);
         }
         Ok(false)
@@ -3544,6 +3947,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 message: "current_key_version must be >= 1".to_owned(),
             });
         }
+        let _ = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
         validate_classification_tags(&resource.classification_tags)?;
         let mut guard = self.state.write().await;
         let key = (
@@ -3590,6 +3994,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 message: "current_key_version must be >= 1".to_owned(),
             });
         }
+        let _ = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
         validate_classification_tags(&resource.classification_tags)?;
         let mut guard = self.state.write().await;
         let key = (
@@ -3688,23 +4093,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             });
         }
 
-        if new_key_version <= existing_version {
-            return Err(ServerError::Conflict {
-                code: "KEY_VERSION_ROLLBACK",
-                message: format!(
-                    "rotation target key_version {new_key_version} must be strictly greater than current version {existing_version}"
-                ),
-            });
-        }
-        if is_manifest && new_key_version != existing_version.saturating_add(1) {
-            return Err(ServerError::Conflict {
-                code: "INVALID_WK_VERSION_STEP",
-                message: format!(
-                    "workspace manifest WKEK rotation must increment strictly by 1 (expected {}, got {new_key_version})",
-                    existing_version.saturating_add(1)
-                ),
-            });
-        }
+        validate_exact_next_key_version(existing_version, new_key_version, is_manifest)?;
 
         // Validate every incoming envelope before mutating state (all-or-nothing atomicity).
         let mut seen_devices = std::collections::HashSet::new();
@@ -3811,6 +4200,84 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         Ok(out)
     }
 
+    async fn list_active_envelopes_for_device_version(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: &UserId,
+        recipient_device_id: &DeviceId,
+        key_version: u32,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        let _ = u32_to_pg_i32(key_version, "key_version")?;
+        let guard = self.state.read().await;
+        let mut out: Vec<WrappedKeyEnvelopeRecord> = guard
+            .envelopes
+            .values()
+            .filter(|e| {
+                e.workspace_id == *workspace_id
+                    && e.resource_id == *resource_id
+                    && e.recipient_user_id == *recipient_user_id
+                    && e.recipient_device_id == *recipient_device_id
+                    && e.key_version == key_version
+                    && e.status == WrappedEnvelopeStatus::Active
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|e| e.envelope_id);
+        Ok(out)
+    }
+
+    async fn summarize_envelope_epoch_posture(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: u32,
+    ) -> Result<EpochWrapPosture, ServerError> {
+        let _ = u32_to_pg_i32(key_version, "key_version")?;
+        let guard = self.state.read().await;
+        let mut posture = EpochWrapPosture::default();
+        for env in guard.envelopes.values() {
+            if env.workspace_id != *workspace_id
+                || env.resource_id != *resource_id
+                || env.key_version != key_version
+            {
+                continue;
+            }
+            if !env.wrap_algorithm.is_hybrid() {
+                posture.has_any_classical = true;
+            } else if env.status == WrappedEnvelopeStatus::Active && env.revoked_at.is_none() {
+                posture.has_active_pq_hybrid = true;
+            }
+        }
+        Ok(posture)
+    }
+
+    async fn list_active_epoch_recipient_user_ids(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: u32,
+    ) -> Result<Vec<UserId>, ServerError> {
+        let _ = u32_to_pg_i32(key_version, "key_version")?;
+        let guard = self.state.read().await;
+        let recipients: BTreeSet<String> = guard
+            .envelopes
+            .values()
+            .filter(|e| {
+                e.workspace_id == *workspace_id
+                    && e.resource_id == *resource_id
+                    && e.key_version == key_version
+                    && e.status == WrappedEnvelopeStatus::Active
+                    && e.revoked_at.is_none()
+            })
+            .map(|e| e.recipient_user_id.as_str().to_owned())
+            .collect();
+        recipients
+            .into_iter()
+            .map(|uid| UserId::new(uid).map_err(ServerError::from))
+            .collect()
+    }
+
     async fn create_resource_with_envelopes(
         &self,
         resource: OpaqueResourceRecord,
@@ -3822,6 +4289,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 message: "current_key_version must be >= 1".to_owned(),
             });
         }
+        let _ = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
         if envelopes.is_empty() {
             return Err(ServerError::BadRequest {
                 code: "INVALID_WRAPPED_ENVELOPE",
@@ -4064,6 +4532,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
                 message: "current_key_version must be >= 1".to_owned(),
             });
         }
+        let _ = u32_to_pg_i32(resource.current_key_version, "current_key_version")?;
         validate_classification_tags(&resource.classification_tags)?;
         validate_workspace_wrapped_dek(&wrapped_dek)?;
         ensure_active_workspace_wrapped_dek_status(&wrapped_dek)?;
@@ -4210,14 +4679,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             ensure_memory_wkek_pq_hybrid_only(&guard, workspace_id, new_wrapped_dek.wk_version)?;
         }
 
-        if new_key_version <= existing_version {
-            return Err(ServerError::Conflict {
-                code: "KEY_VERSION_ROLLBACK",
-                message: format!(
-                    "rotation target key_version {new_key_version} must be strictly greater than current version {existing_version}"
-                ),
-            });
-        }
+        validate_exact_next_key_version(existing_version, new_key_version, false)?;
         if guard
             .workspace_wrapped_deks
             .contains_key(&new_wrapped_dek.wrapped_dek_id)
@@ -4891,6 +5353,7 @@ fn serialize_abac_rule_json(rule: &AbacRule) -> Result<(String, Option<String>),
     Ok((cond_json, caps_json))
 }
 
+#[allow(clippy::too_many_lines)]
 #[async_trait]
 impl PolicyStore for PostgresPolicyStore {
     async fn upsert_role_assignment(
@@ -4920,6 +5383,160 @@ impl PolicyStore for PostgresPolicyStore {
         .await
         .map_err(|e| map_sqlx_err("upsert_role_assignment", &e))?;
 
+        parse_workspace_role_row(&row)
+    }
+
+    async fn assign_role_assignment_atomic(
+        &self,
+        req: AtomicRoleAssignmentRequest,
+    ) -> Result<WorkspaceRoleAssignment, ServerError> {
+        if req
+            .assignment
+            .resource_id
+            .as_ref()
+            .is_some_and(|res_id| is_workspace_manifest_resource_id(res_id.as_str()))
+        {
+            return Err(ServerError::BadRequest {
+                code: "RESERVED_MANIFEST_RESOURCE_ID",
+                message: "resource-scoped roles cannot be assigned to the workspace manifest; assign a workspace-level role instead".to_owned(),
+            });
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin assign_role_assignment_atomic tx", &e))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind(WORKSPACE_ROLE_ADVISORY_LOCK_NAMESPACE)
+            .bind(workspace_role_lock_id(&req.assignment.workspace_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("acquire workspace role advisory lock", &e))?;
+
+        let resource_sentinel = role_scope_sentinel(req.assignment.resource_id.as_ref());
+
+        if !req.actor_is_global_admin {
+            let grantor_row = sqlx::query(
+                "SELECT role FROM workspace_roles \
+                 WHERE workspace_id = $1 AND resource_id = '' AND user_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(req.assignment.workspace_id.as_str())
+            .bind(req.assignment.granted_by.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check grantor workspace role", &e))?;
+
+            let grantor_role = match grantor_row {
+                Some(row) => {
+                    let raw_role: String = row
+                        .try_get("role")
+                        .map_err(|e| map_sqlx_err("read grantor workspace_roles.role", &e))?;
+                    Some(WorkspaceRole::from_db_str(&raw_role)?)
+                }
+                None => None,
+            };
+
+            let grantor_is_owner = match grantor_role {
+                Some(WorkspaceRole::Owner) => true,
+                Some(WorkspaceRole::Admin) => false,
+                _ => return Err(ServerError::AdminRequired),
+            };
+
+            if !grantor_is_owner && req.assignment.role == WorkspaceRole::Owner {
+                return Err(ServerError::PolicyDenied {
+                    code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                    message:
+                        "only workspace owners or global administrators may grant the owner role"
+                            .to_owned(),
+                });
+            }
+
+            if !grantor_is_owner {
+                let target_is_owner_in_ws_or_scope: bool = sqlx::query_scalar(
+                    "SELECT EXISTS ( \
+                       SELECT 1 FROM workspace_roles \
+                       WHERE workspace_id = $1 AND user_id = $2 \
+                         AND (resource_id = '' OR resource_id = $3) \
+                         AND role = 'owner' AND revoked_at IS NULL \
+                     )",
+                )
+                .bind(req.assignment.workspace_id.as_str())
+                .bind(req.assignment.user_id.as_str())
+                .bind(&resource_sentinel)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check target owner role", &e))?;
+
+                if target_is_owner_in_ws_or_scope {
+                    return Err(ServerError::PolicyDenied {
+                        code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                        message: "only workspace owners or global administrators may modify a workspace owner's role".to_owned(),
+                    });
+                }
+            } else if req.assignment.resource_id.is_none()
+                && req.assignment.role != WorkspaceRole::Owner
+            {
+                let target_is_ws_owner: bool = sqlx::query_scalar(
+                    "SELECT EXISTS ( \
+                       SELECT 1 FROM workspace_roles \
+                       WHERE workspace_id = $1 AND resource_id = '' AND user_id = $2 \
+                         AND role = 'owner' AND revoked_at IS NULL \
+                     )",
+                )
+                .bind(req.assignment.workspace_id.as_str())
+                .bind(req.assignment.user_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check target workspace owner role", &e))?;
+
+                if target_is_ws_owner {
+                    let active_owner_count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM workspace_roles \
+                         WHERE workspace_id = $1 AND resource_id = '' AND role = 'owner' AND revoked_at IS NULL",
+                    )
+                    .bind(req.assignment.workspace_id.as_str())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_sqlx_err("count active workspace owners", &e))?;
+
+                    if active_owner_count <= 1 {
+                        return Err(ServerError::Conflict {
+                            code: "LAST_WORKSPACE_OWNER",
+                            message: "cannot demote the last active owner of a workspace"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let row = sqlx::query(
+            "INSERT INTO workspace_roles \
+             (workspace_id, resource_id, user_id, role, granted_by, granted_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (workspace_id, resource_id, user_id) DO UPDATE SET \
+               role = EXCLUDED.role, \
+               granted_by = EXCLUDED.granted_by, \
+               granted_at = EXCLUDED.granted_at, \
+               revoked_at = EXCLUDED.revoked_at \
+             RETURNING workspace_id, resource_id, user_id, role, granted_by, granted_at, revoked_at",
+        )
+        .bind(req.assignment.workspace_id.as_str())
+        .bind(&resource_sentinel)
+        .bind(req.assignment.user_id.as_str())
+        .bind(req.assignment.role.as_db_str())
+        .bind(req.assignment.granted_by.as_str())
+        .bind(req.assignment.granted_at)
+        .bind(req.assignment.revoked_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_err("assign_role_assignment_atomic upsert", &e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit assign_role_assignment_atomic tx", &e))?;
         parse_workspace_role_row(&row)
     }
 
@@ -5021,6 +5638,201 @@ impl PolicyStore for PostgresPolicyStore {
         .map_err(|e| map_sqlx_err("revoke_workspace_level_role_only", &e))?
         .rows_affected();
 
+        Ok(affected > 0)
+    }
+
+    async fn revoke_role_assignment_atomic(
+        &self,
+        req: AtomicRoleRevocationRequest,
+    ) -> Result<bool, ServerError> {
+        if req.workspace_only && req.resource_id.is_some() {
+            return Err(ServerError::BadRequest {
+                code: "INVALID_REVOKE_SCOPE",
+                message: "workspace_only revocation cannot be combined with resource_id".to_owned(),
+            });
+        }
+        if req
+            .resource_id
+            .as_ref()
+            .is_some_and(|res_id| is_workspace_manifest_resource_id(res_id.as_str()))
+        {
+            return Err(ServerError::BadRequest {
+                code: "RESERVED_MANIFEST_RESOURCE_ID",
+                message: "resource-scoped roles cannot target the workspace manifest; revoke the workspace-level role instead".to_owned(),
+            });
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_err("begin revoke_role_assignment_atomic tx", &e))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind(WORKSPACE_ROLE_ADVISORY_LOCK_NAMESPACE)
+            .bind(workspace_role_lock_id(&req.workspace_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("acquire workspace role advisory lock", &e))?;
+
+        if !req.actor_is_global_admin {
+            let grantor_row = sqlx::query(
+                "SELECT role FROM workspace_roles \
+                 WHERE workspace_id = $1 AND resource_id = '' AND user_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(req.actor_user_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("check grantor workspace role", &e))?;
+
+            let grantor_role = match grantor_row {
+                Some(row) => {
+                    let raw_role: String = row
+                        .try_get("role")
+                        .map_err(|e| map_sqlx_err("read grantor workspace_roles.role", &e))?;
+                    Some(WorkspaceRole::from_db_str(&raw_role)?)
+                }
+                None => None,
+            };
+
+            let grantor_is_owner = match grantor_role {
+                Some(WorkspaceRole::Owner) => true,
+                Some(WorkspaceRole::Admin) => false,
+                _ => return Err(ServerError::AdminRequired),
+            };
+
+            if req.resource_id.is_none() {
+                let target_ws_is_owner: bool = sqlx::query_scalar(
+                    "SELECT EXISTS ( \
+                       SELECT 1 FROM workspace_roles \
+                       WHERE workspace_id = $1 AND resource_id = '' AND user_id = $2 \
+                         AND role = 'owner' AND revoked_at IS NULL \
+                     )",
+                )
+                .bind(req.workspace_id.as_str())
+                .bind(req.target_user_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check target workspace owner role", &e))?;
+
+                if target_ws_is_owner {
+                    if !grantor_is_owner {
+                        return Err(ServerError::PolicyDenied {
+                            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                            message: "only workspace owners or global administrators may revoke a workspace owner".to_owned(),
+                        });
+                    }
+                    let active_owner_count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM workspace_roles \
+                         WHERE workspace_id = $1 AND resource_id = '' AND role = 'owner' AND revoked_at IS NULL",
+                    )
+                    .bind(req.workspace_id.as_str())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_sqlx_err("count active workspace owners", &e))?;
+
+                    if active_owner_count <= 1 {
+                        return Err(ServerError::Conflict {
+                            code: "LAST_WORKSPACE_OWNER",
+                            message: "cannot revoke the last active owner of a workspace"
+                                .to_owned(),
+                        });
+                    }
+                }
+
+                if !grantor_is_owner && !req.workspace_only {
+                    let target_has_any_owner_binding: bool = sqlx::query_scalar(
+                        "SELECT EXISTS ( \
+                           SELECT 1 FROM workspace_roles \
+                           WHERE workspace_id = $1 AND user_id = $2 \
+                             AND role = 'owner' AND revoked_at IS NULL \
+                         )",
+                    )
+                    .bind(req.workspace_id.as_str())
+                    .bind(req.target_user_id.as_str())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_sqlx_err("check target owner bindings", &e))?;
+
+                    if target_has_any_owner_binding {
+                        return Err(ServerError::PolicyDenied {
+                            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                            message: "only workspace owners or global administrators may revoke a workspace owner".to_owned(),
+                        });
+                    }
+                }
+            } else if !grantor_is_owner {
+                let resource_sentinel = role_scope_sentinel(req.resource_id.as_ref());
+                let target_is_owner_in_ws_or_scope: bool = sqlx::query_scalar(
+                    "SELECT EXISTS ( \
+                       SELECT 1 FROM workspace_roles \
+                       WHERE workspace_id = $1 AND user_id = $2 \
+                         AND (resource_id = '' OR resource_id = $3) \
+                         AND role = 'owner' AND revoked_at IS NULL \
+                     )",
+                )
+                .bind(req.workspace_id.as_str())
+                .bind(req.target_user_id.as_str())
+                .bind(&resource_sentinel)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_sqlx_err("check target owner role", &e))?;
+
+                if target_is_owner_in_ws_or_scope {
+                    return Err(ServerError::PolicyDenied {
+                        code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                        message: "only workspace owners or global administrators may revoke a workspace owner".to_owned(),
+                    });
+                }
+            }
+        }
+
+        let affected = if req.workspace_only {
+            let resource_sentinel = role_scope_sentinel(None);
+            sqlx::query(
+                "UPDATE workspace_roles SET revoked_at = $4 \
+                 WHERE workspace_id = $1 AND resource_id = $2 AND user_id = $3 AND revoked_at IS NULL",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(&resource_sentinel)
+            .bind(req.target_user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke_role_assignment_atomic workspace_only", &e))?
+            .rows_affected()
+        } else if req.resource_id.is_none() {
+            sqlx::query(
+                "UPDATE workspace_roles SET revoked_at = $3 \
+                 WHERE workspace_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(req.target_user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke_role_assignment_atomic cascade", &e))?
+            .rows_affected()
+        } else {
+            let resource_sentinel = role_scope_sentinel(req.resource_id.as_ref());
+            sqlx::query(
+                "UPDATE workspace_roles SET revoked_at = $4 \
+                 WHERE workspace_id = $1 AND resource_id = $2 AND user_id = $3 AND revoked_at IS NULL",
+            )
+            .bind(req.workspace_id.as_str())
+            .bind(&resource_sentinel)
+            .bind(req.target_user_id.as_str())
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_sqlx_err("revoke_role_assignment_atomic resource", &e))?
+            .rows_affected()
+        };
+
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_err("commit revoke_role_assignment_atomic tx", &e))?;
         Ok(affected > 0)
     }
 
@@ -6187,7 +6999,6 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         new_envelopes: Vec<WrappedKeyEnvelopeRecord>,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
-        let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
         let mut seen_devices = std::collections::HashSet::new();
         for env in &new_envelopes {
             if env.workspace_id != *workspace_id
@@ -6248,23 +7059,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 ),
             });
         }
-        if new_key_version <= current_ver {
-            return Err(ServerError::Conflict {
-                code: "KEY_VERSION_ROLLBACK",
-                message: format!(
-                    "rotation target key_version {new_key_version} must be strictly greater than current version {current_ver}"
-                ),
-            });
-        }
-        if is_manifest && new_key_version != current_ver.saturating_add(1) {
-            return Err(ServerError::Conflict {
-                code: "INVALID_WK_VERSION_STEP",
-                message: format!(
-                    "workspace manifest WKEK rotation must increment strictly by 1 (expected {}, got {new_key_version})",
-                    current_ver.saturating_add(1)
-                ),
-            });
-        }
+        validate_exact_next_key_version(current_ver, new_key_version, is_manifest)?;
+        let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
 
         let revoked_previous_envelopes = sqlx::query(
             "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $4 \
@@ -6360,6 +7156,114 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .map_err(|e| map_sqlx_err("list_wrapped_envelopes", &e))?;
 
         rows.iter().map(parse_wrapped_envelope_row).collect()
+    }
+
+    async fn list_active_envelopes_for_device_version(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        recipient_user_id: &UserId,
+        recipient_device_id: &DeviceId,
+        key_version: u32,
+    ) -> Result<Vec<WrappedKeyEnvelopeRecord>, ServerError> {
+        let ver_i32 = u32_to_pg_i32(key_version, "key_version")?;
+        let rows = sqlx::query(
+            "SELECT envelope_id, workspace_id, resource_id, recipient_user_id, recipient_device_id, \
+                    key_version, wrap_algorithm, payload_cipher_suite, ephemeral_public_key, kem_ciphertext, \
+                    nonce, wrapped_key_ciphertext, integrity_tag, aad_context, status, created_at, revoked_at \
+             FROM wrapped_key_envelopes \
+             WHERE workspace_id = $1 \
+               AND resource_id = $2 \
+               AND recipient_user_id = $3 \
+               AND recipient_device_id = $4 \
+               AND key_version = $5 \
+               AND status = 'active' \
+             ORDER BY envelope_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(recipient_user_id.as_str())
+        .bind(recipient_device_id.as_str())
+        .bind(ver_i32)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_active_envelopes_for_device_version", &e))?;
+
+        rows.iter().map(parse_wrapped_envelope_row).collect()
+    }
+
+    async fn summarize_envelope_epoch_posture(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: u32,
+    ) -> Result<EpochWrapPosture, ServerError> {
+        let ver_i32 = u32_to_pg_i32(key_version, "key_version")?;
+        let rows = sqlx::query(
+            "SELECT DISTINCT status, wrap_algorithm \
+             FROM wrapped_key_envelopes \
+             WHERE workspace_id = $1 \
+               AND resource_id = $2 \
+               AND key_version = $3",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("summarize_envelope_epoch_posture", &e))?;
+
+        let mut posture = EpochWrapPosture::default();
+        for row in &rows {
+            let raw_status: String = row
+                .try_get("status")
+                .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.status", &e))?;
+            let raw_algo: String = row
+                .try_get("wrap_algorithm")
+                .map_err(|e| map_sqlx_err("read wrapped_key_envelopes.wrap_algorithm", &e))?;
+            let status = WrappedEnvelopeStatus::from_db_str(&raw_status)?;
+            let wrap_algorithm = parse_wrap_algorithm(&raw_algo)?;
+            if !wrap_algorithm.is_hybrid() {
+                posture.has_any_classical = true;
+            } else if status == WrappedEnvelopeStatus::Active {
+                posture.has_active_pq_hybrid = true;
+            }
+        }
+        Ok(posture)
+    }
+
+    async fn list_active_epoch_recipient_user_ids(
+        &self,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        key_version: u32,
+    ) -> Result<Vec<UserId>, ServerError> {
+        let ver_i32 = u32_to_pg_i32(key_version, "key_version")?;
+        let rows = sqlx::query(
+            "SELECT DISTINCT recipient_user_id \
+             FROM wrapped_key_envelopes \
+             WHERE workspace_id = $1 \
+               AND resource_id = $2 \
+               AND key_version = $3 \
+               AND status = 'active' \
+               AND revoked_at IS NULL \
+             ORDER BY recipient_user_id ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(ver_i32)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_err("list_active_epoch_recipient_user_ids", &e))?;
+
+        rows.iter()
+            .map(|row| {
+                let raw_uid: String = row.try_get("recipient_user_id").map_err(|e| {
+                    map_sqlx_err("read wrapped_key_envelopes.recipient_user_id", &e)
+                })?;
+                UserId::new(raw_uid).map_err(ServerError::from)
+            })
+            .collect()
     }
 
     async fn create_resource_with_envelopes(
@@ -6842,7 +7746,6 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         new_wrapped_dek: WorkspaceWrappedDekRecord,
         now: DateTime<Utc>,
     ) -> Result<KeyRotationResult, ServerError> {
-        let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
         validate_workspace_wrapped_dek(&new_wrapped_dek)?;
         ensure_active_workspace_wrapped_dek_status(&new_wrapped_dek)?;
         if new_wrapped_dek.workspace_id != *workspace_id
@@ -6927,14 +7830,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
                 .await?;
         }
 
-        if new_key_version <= current_ver {
-            return Err(ServerError::Conflict {
-                code: "KEY_VERSION_ROLLBACK",
-                message: format!(
-                    "rotation target key_version {new_key_version} must be strictly greater than current version {current_ver}"
-                ),
-            });
-        }
+        validate_exact_next_key_version(current_ver, new_key_version, false)?;
+        let ver_i32 = u32_to_pg_i32(new_key_version, "new_key_version")?;
 
         let revoked_previous_envelopes = sqlx::query(
             "UPDATE wrapped_key_envelopes SET status = 'revoked', revoked_at = $4 \
@@ -8618,5 +9515,95 @@ mod tests {
                 .iter()
                 .all(|d| d.device_id.as_str() != "dev_quota_01")
         );
+    }
+
+    #[tokio::test]
+    async fn in_memory_policy_store_rejects_manifest_targeted_abac_rules() {
+        let store = InMemoryPolicyStore::new();
+        let ws = WorkspaceId::new("ws_manifest_abac_store").unwrap();
+        let admin = UserId::new("user_admin_store").unwrap();
+        let now = Utc::now();
+
+        let valid_rule = AbacRule {
+            rule_id: Uuid::new_v4(),
+            workspace_id: ws.clone(),
+            resource_id: None,
+            effect: AbacEffect::Allow,
+            priority: 10,
+            condition: AbacCondition::Always,
+            capabilities: None,
+            enabled: true,
+            created_by: admin.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_abac_rule(valid_rule.clone()).await.unwrap();
+
+        for manifest_id in [
+            WORKSPACE_MANIFEST_RESOURCE_ID,
+            LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+        ] {
+            let bad_create = AbacRule {
+                rule_id: Uuid::new_v4(),
+                workspace_id: ws.clone(),
+                resource_id: Some(ResourceId::new(manifest_id).unwrap()),
+                effect: AbacEffect::Deny,
+                priority: 50,
+                condition: AbacCondition::Always,
+                capabilities: None,
+                enabled: true,
+                created_by: admin.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            assert!(matches!(
+                store.create_abac_rule(bad_create.clone()).await,
+                Err(ServerError::BadRequest {
+                    code: "RESERVED_MANIFEST_RESOURCE_ID",
+                    ..
+                })
+            ));
+
+            // Attempting to retarget existing valid rule onto a manifest ID fails closed.
+            let mut bad_update = valid_rule.clone();
+            bad_update.resource_id = Some(ResourceId::new(manifest_id).unwrap());
+            assert!(matches!(
+                store.update_abac_rule(bad_update).await,
+                Err(ServerError::BadRequest {
+                    code: "RESERVED_MANIFEST_RESOURCE_ID",
+                    ..
+                })
+            ));
+
+            // Replacing workspace rules with a batch containing a manifest rule fails atomically.
+            let replacement_valid = AbacRule {
+                rule_id: Uuid::new_v4(),
+                workspace_id: ws.clone(),
+                resource_id: None,
+                effect: AbacEffect::Allow,
+                priority: 5,
+                condition: AbacCondition::Always,
+                capabilities: None,
+                enabled: true,
+                created_by: admin.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            assert!(matches!(
+                store
+                    .replace_workspace_abac_rules(&ws, vec![replacement_valid, bad_create])
+                    .await,
+                Err(ServerError::BadRequest {
+                    code: "RESERVED_MANIFEST_RESOURCE_ID",
+                    ..
+                })
+            ));
+
+            // Original valid rule remains untouched.
+            let current = store.list_abac_rules(&ws, true).await.unwrap();
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].rule_id, valid_rule.rule_id);
+            assert_eq!(current[0].resource_id, None);
+        }
     }
 }

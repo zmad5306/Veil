@@ -20,7 +20,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Datelike as _, Timelike as _, Utc, Weekday};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
-use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, is_workspace_manifest_resource_id};
 
 use crate::auth::{AccountRole, AccountStatus};
 use crate::error::ServerError;
@@ -902,8 +902,18 @@ pub struct AbacRule {
 }
 
 impl AbacRule {
-    /// Validates the rule's condition tree and optional capability constraints.
+    /// Validates the rule's scope target, condition tree, and optional capability constraints.
     pub fn validate(&self) -> Result<(), ServerError> {
+        if self
+            .resource_id
+            .as_ref()
+            .is_some_and(|res_id| is_workspace_manifest_resource_id(res_id.as_str()))
+        {
+            return Err(ServerError::BadRequest {
+                code: "RESERVED_MANIFEST_RESOURCE_ID",
+                message: "resource-scoped ABAC rules cannot target the workspace manifest; omit resource_id to create a workspace-scoped rule instead".to_owned(),
+            });
+        }
         self.condition.validate()?;
         if let Some(caps) = &self.capabilities {
             caps.validate()?;
@@ -999,9 +1009,12 @@ pub type PolicyEvaluationResult = PolicyDecision;
 ///      `ABAC_POLICY_NOT_SATISFIED` (explicit deny-by-default).
 ///    - Otherwise compute effective capabilities by monotonically narrowing
 ///      `effective_role.default_capabilities()` across every matched `Allow` rule.
-/// 7. If `action == PolicyAction::KeyUnwrapEdit` and effective `access_mode`
+/// 7. If `action == PolicyAction::KeyUnwrapRead`, cap `capabilities.access_mode`
+///    at `AccessMode::ViewOnly` while preserving ABAC-narrowed `watermark_required`,
+///    `watermark_label`, and `max_session_ttl_secs`.
+/// 8. If `action == PolicyAction::KeyUnwrapEdit` and effective `access_mode`
 ///    was narrowed to `AccessMode::ViewOnly` -> `VIEW_ONLY_CONSTRAINT`.
-/// 8. Return `Allow { capabilities, matched_rule_ids }`.
+/// 9. Return `Allow { capabilities, matched_rule_ids }`.
 #[must_use]
 pub fn evaluate_policy(
     principal: &PolicyPrincipal,
@@ -1089,7 +1102,141 @@ pub fn evaluate_policy(
         }
     }
 
+    if action == PolicyAction::KeyUnwrapRead {
+        capabilities.access_mode = AccessMode::ViewOnly;
+    }
+
     if action == PolicyAction::KeyUnwrapEdit && capabilities.access_mode == AccessMode::ViewOnly {
+        return PolicyDecision::Deny {
+            reason: "VIEW_ONLY_CONSTRAINT",
+            matched_rule_ids: matched_allow_ids,
+        };
+    }
+
+    PolicyDecision::Allow {
+        capabilities,
+        matched_rule_ids: matched_allow_ids,
+    }
+}
+
+/// Pure, deterministic RBAC + ABAC policy evaluation for Editor lazy team-pool
+/// (`workspace_wrapped_dek`) rotation when baseline `PolicyAction::KeyRotate` was
+/// denied solely due to `ROLE_INSUFFICIENT` (Story #160.2).
+///
+/// Enforces BOTH `PolicyAction::KeyUnwrapEdit` authorization (Editor+ role, explicit
+/// `Deny` rules, `Allow` allowlists, and `VIEW_ONLY_CONSTRAINT`) AND the complete
+/// `PolicyAction::KeyRotate` ABAC policy (explicit `Deny` rules AND `Allow` allowlists)
+/// under the exact same `principal`, `context`, `scope`, `role_assignments`, and `rules`.
+#[must_use]
+pub fn evaluate_editor_team_pool_rotation_policy(
+    principal: &PolicyPrincipal,
+    context: &EvaluationContext,
+    scope: &PolicyScope,
+    role_assignments: &[WorkspaceRoleAssignment],
+    rules: &[AbacRule],
+) -> PolicyDecision {
+    if principal.account_status != AccountStatus::Active {
+        return PolicyDecision::Deny {
+            reason: "ACCOUNT_INACTIVE",
+            matched_rule_ids: Vec::new(),
+        };
+    }
+
+    let mut applicable_rules: Vec<&AbacRule> = rules
+        .iter()
+        .filter(|rule| rule.applies_to_scope(scope))
+        .collect();
+    applicable_rules.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+
+    // Explicit ABAC Deny matching EITHER KeyRotate OR KeyUnwrapEdit ALWAYS overrides.
+    let matched_denies: Vec<Uuid> = applicable_rules
+        .iter()
+        .filter(|rule| rule.effect == AbacEffect::Deny)
+        .filter(|rule| {
+            rule.condition
+                .matches(context, PolicyAction::KeyRotate, scope)
+                || rule
+                    .condition
+                    .matches(context, PolicyAction::KeyUnwrapEdit, scope)
+        })
+        .map(|rule| rule.rule_id)
+        .collect();
+    if !matched_denies.is_empty() {
+        return PolicyDecision::Deny {
+            reason: "EXPLICIT_ABAC_DENY",
+            matched_rule_ids: matched_denies,
+        };
+    }
+
+    if context.device_status == Some(DeviceKeyStatus::Revoked) {
+        return PolicyDecision::Deny {
+            reason: "DEVICE_REVOKED",
+            matched_rule_ids: Vec::new(),
+        };
+    }
+
+    let effective_role = resolve_effective_role(&principal.user_id, scope, role_assignments);
+    let Some(role) = effective_role else {
+        return PolicyDecision::Deny {
+            reason: "NO_ROLE_ASSIGNMENT",
+            matched_rule_ids: Vec::new(),
+        };
+    };
+
+    if !role.allows_action(PolicyAction::KeyUnwrapEdit) {
+        return PolicyDecision::Deny {
+            reason: "ROLE_INSUFFICIENT",
+            matched_rule_ids: Vec::new(),
+        };
+    }
+
+    let allow_rules: Vec<&AbacRule> = applicable_rules
+        .into_iter()
+        .filter(|rule| rule.effect == AbacEffect::Allow)
+        .collect();
+
+    let mut capabilities = role.default_capabilities();
+    let mut matched_allow_ids = Vec::new();
+
+    if !allow_rules.is_empty() {
+        let mut matched_edit = false;
+        let mut matched_rotate = false;
+
+        for rule in &allow_rules {
+            let is_edit_match = rule
+                .condition
+                .matches(context, PolicyAction::KeyUnwrapEdit, scope);
+            let is_rotate_match = rule
+                .condition
+                .matches(context, PolicyAction::KeyRotate, scope);
+
+            if is_edit_match {
+                matched_edit = true;
+            }
+            if is_rotate_match {
+                matched_rotate = true;
+            }
+            if is_edit_match || is_rotate_match {
+                matched_allow_ids.push(rule.rule_id);
+                if let Some(rule_caps) = &rule.capabilities {
+                    capabilities = capabilities.narrow(rule_caps);
+                }
+            }
+        }
+
+        if !matched_edit || !matched_rotate {
+            return PolicyDecision::Deny {
+                reason: "ABAC_POLICY_NOT_SATISFIED",
+                matched_rule_ids: Vec::new(),
+            };
+        }
+    }
+
+    if capabilities.access_mode == AccessMode::ViewOnly {
         return PolicyDecision::Deny {
             reason: "VIEW_ONLY_CONSTRAINT",
             matched_rule_ids: matched_allow_ids,
@@ -2046,6 +2193,440 @@ mod tests {
                 ..
             } if matched_rule_ids == &[rule_id]
         ));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn key_unwrap_read_always_caps_access_mode_at_view_only_for_editor_and_owner()
+    -> Result<(), ServerError> {
+        let now = ts(2026, 6, 3, 14, 0);
+        let ctx = base_context(now);
+        let scope = PolicyScope::Resource {
+            workspace_id: WorkspaceId::new("ws_read_cap")?,
+            resource_id: ResourceId::new("res_doc_cap")?,
+        };
+
+        for role in [
+            WorkspaceRole::Editor,
+            WorkspaceRole::Admin,
+            WorkspaceRole::Owner,
+        ] {
+            let p = principal("user_priv", AccountStatus::Active);
+            let bindings = vec![role_binding("ws_read_cap", None, "user_priv", role)];
+
+            // 1. RBAC-only workspace (no ABAC rules): KeyUnwrapRead caps access_mode at ViewOnly.
+            let decision = evaluate_policy(
+                &p,
+                &ctx,
+                PolicyAction::KeyUnwrapRead,
+                &scope,
+                &bindings,
+                &[],
+            );
+            assert_eq!(
+                decision,
+                PolicyDecision::Allow {
+                    capabilities: CapabilityConstraints {
+                        access_mode: AccessMode::ViewOnly,
+                        watermark_required: false,
+                        watermark_label: None,
+                        max_session_ttl_secs: None,
+                    },
+                    matched_rule_ids: Vec::new(),
+                }
+            );
+
+            // 2. Allow(ActionIn([KeyUnwrapRead])) with explicit Editable + watermark + TTL:
+            //    access_mode is capped at ViewOnly while watermark & TTL are preserved.
+            let allow_read = make_rule(
+                "ws_read_cap",
+                None,
+                AbacEffect::Allow,
+                10,
+                AbacCondition::ActionIn {
+                    actions: vec![PolicyAction::KeyUnwrapRead],
+                },
+                Some(CapabilityConstraints {
+                    access_mode: AccessMode::Editable,
+                    watermark_required: true,
+                    watermark_label: Some("CONFIDENTIAL".to_owned()),
+                    max_session_ttl_secs: Some(900),
+                }),
+            );
+            let allow_read_id = allow_read.rule_id;
+            let read_decision = evaluate_policy(
+                &p,
+                &ctx,
+                PolicyAction::KeyUnwrapRead,
+                &scope,
+                &bindings,
+                std::slice::from_ref(&allow_read),
+            );
+            assert_eq!(
+                read_decision,
+                PolicyDecision::Allow {
+                    capabilities: CapabilityConstraints {
+                        access_mode: AccessMode::ViewOnly,
+                        watermark_required: true,
+                        watermark_label: Some("CONFIDENTIAL".to_owned()),
+                        max_session_ttl_secs: Some(900),
+                    },
+                    matched_rule_ids: vec![allow_read_id],
+                }
+            );
+
+            // 3. KeyUnwrapEdit against read-only allowlist fails closed.
+            let edit_denied = evaluate_policy(
+                &p,
+                &ctx,
+                PolicyAction::KeyUnwrapEdit,
+                &scope,
+                &bindings,
+                &[allow_read],
+            );
+            assert_eq!(
+                edit_denied,
+                PolicyDecision::Deny {
+                    reason: "ABAC_POLICY_NOT_SATISFIED",
+                    matched_rule_ids: Vec::new(),
+                }
+            );
+
+            // 4. KeyUnwrapEdit when allowed still returns Editable.
+            let edit_allowed = evaluate_policy(
+                &p,
+                &ctx,
+                PolicyAction::KeyUnwrapEdit,
+                &scope,
+                &bindings,
+                &[],
+            );
+            assert!(matches!(
+                edit_allowed,
+                PolicyDecision::Allow { capabilities, .. }
+                    if capabilities.access_mode == AccessMode::Editable
+            ));
+        }
+
+        // 5. Explicit Deny(ActionIn([KeyUnwrapEdit])) still allows KeyUnwrapRead as ViewOnly
+        //    and denies KeyUnwrapEdit with EXPLICIT_ABAC_DENY.
+        let p = principal("user_editor", AccountStatus::Active);
+        let bindings = vec![role_binding(
+            "ws_read_cap",
+            None,
+            "user_editor",
+            WorkspaceRole::Editor,
+        )];
+        let deny_edit = make_rule(
+            "ws_read_cap",
+            None,
+            AbacEffect::Deny,
+            100,
+            AbacCondition::ActionIn {
+                actions: vec![PolicyAction::KeyUnwrapEdit],
+            },
+            None,
+        );
+        let deny_id = deny_edit.rule_id;
+        assert!(matches!(
+            evaluate_policy(
+                &p,
+                &ctx,
+                PolicyAction::KeyUnwrapRead,
+                &scope,
+                &bindings,
+                std::slice::from_ref(&deny_edit),
+            ),
+            PolicyDecision::Allow { capabilities, .. }
+                if capabilities.access_mode == AccessMode::ViewOnly
+        ));
+        assert_eq!(
+            evaluate_policy(
+                &p,
+                &ctx,
+                PolicyAction::KeyUnwrapEdit,
+                &scope,
+                &bindings,
+                &[deny_edit],
+            ),
+            PolicyDecision::Deny {
+                reason: "EXPLICIT_ABAC_DENY",
+                matched_rule_ids: vec![deny_id],
+            }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn editor_team_pool_rotation_policy_enforces_key_rotate_abac_allowlists_and_preserves_rbac_only()
+    -> Result<(), ServerError> {
+        let now = ts(2026, 6, 3, 14, 0);
+        let scope = PolicyScope::Resource {
+            workspace_id: WorkspaceId::new("ws_team_rot")?,
+            resource_id: ResourceId::new("res_team_doc")?,
+        };
+        let editor = principal("user_editor", AccountStatus::Active);
+        let viewer = principal("user_viewer", AccountStatus::Active);
+        let bindings = vec![
+            role_binding("ws_team_rot", None, "user_editor", WorkspaceRole::Editor),
+            role_binding("ws_team_rot", None, "user_viewer", WorkspaceRole::Viewer),
+        ];
+
+        let mut unmanaged_ctx = base_context(now);
+        unmanaged_ctx.device_posture = Some(DeviceTrustPosture::Untrusted);
+        let mut managed_ctx = base_context(now);
+        managed_ctx.device_posture = Some(DeviceTrustPosture::Managed);
+
+        // 1. RBAC-only workspace (no ABAC rules): Editor allowed, Viewer denied ROLE_INSUFFICIENT.
+        assert!(matches!(
+            evaluate_editor_team_pool_rotation_policy(&editor, &unmanaged_ctx, &scope, &bindings, &[]),
+            PolicyDecision::Allow {
+                ref matched_rule_ids,
+                ..
+            } if matched_rule_ids.is_empty()
+        ));
+        assert_eq!(
+            evaluate_editor_team_pool_rotation_policy(
+                &viewer,
+                &managed_ctx,
+                &scope,
+                &bindings,
+                &[],
+            ),
+            PolicyDecision::Deny {
+                reason: "ROLE_INSUFFICIENT",
+                matched_rule_ids: Vec::new(),
+            }
+        );
+
+        // 2. Allow(ActionIn([KeyUnwrapRead, KeyUnwrapEdit])) ONLY -> denied ABAC_POLICY_NOT_SATISFIED.
+        let allow_read_edit = make_rule(
+            "ws_team_rot",
+            None,
+            AbacEffect::Allow,
+            10,
+            AbacCondition::ActionIn {
+                actions: vec![PolicyAction::KeyUnwrapRead, PolicyAction::KeyUnwrapEdit],
+            },
+            None,
+        );
+        assert_eq!(
+            evaluate_editor_team_pool_rotation_policy(
+                &editor,
+                &managed_ctx,
+                &scope,
+                &bindings,
+                std::slice::from_ref(&allow_read_edit),
+            ),
+            PolicyDecision::Deny {
+                reason: "ABAC_POLICY_NOT_SATISFIED",
+                matched_rule_ids: Vec::new(),
+            }
+        );
+
+        // 3. Add Allow(All([ActionIn([KeyRotate]), MinDevicePosture(Managed)])):
+        //    Unmanaged device denied, Managed device allowed with deterministic rule ordering.
+        let allow_rotate_managed = make_rule(
+            "ws_team_rot",
+            None,
+            AbacEffect::Allow,
+            20,
+            AbacCondition::All {
+                conditions: vec![
+                    AbacCondition::ActionIn {
+                        actions: vec![PolicyAction::KeyRotate],
+                    },
+                    AbacCondition::MinDevicePosture {
+                        min_posture: DeviceTrustPosture::Managed,
+                    },
+                ],
+            },
+            None,
+        );
+        let both_rules = vec![allow_read_edit.clone(), allow_rotate_managed.clone()];
+        assert_eq!(
+            evaluate_editor_team_pool_rotation_policy(
+                &editor,
+                &unmanaged_ctx,
+                &scope,
+                &bindings,
+                &both_rules,
+            ),
+            PolicyDecision::Deny {
+                reason: "ABAC_POLICY_NOT_SATISFIED",
+                matched_rule_ids: Vec::new(),
+            }
+        );
+        assert_eq!(
+            evaluate_editor_team_pool_rotation_policy(
+                &editor,
+                &managed_ctx,
+                &scope,
+                &bindings,
+                &both_rules,
+            ),
+            PolicyDecision::Allow {
+                capabilities: WorkspaceRole::Editor.default_capabilities(),
+                matched_rule_ids: vec![allow_rotate_managed.rule_id, allow_read_edit.rule_id],
+            }
+        );
+
+        // 4. Allow(ActionIn([KeyRotate])) ONLY (without KeyUnwrapEdit) -> denied.
+        assert_eq!(
+            evaluate_editor_team_pool_rotation_policy(
+                &editor,
+                &managed_ctx,
+                &scope,
+                &bindings,
+                std::slice::from_ref(&allow_rotate_managed),
+            ),
+            PolicyDecision::Deny {
+                reason: "ABAC_POLICY_NOT_SATISFIED",
+                matched_rule_ids: Vec::new(),
+            }
+        );
+
+        // 5. Explicit Deny(ActionIn([KeyRotate])) -> EXPLICIT_ABAC_DENY.
+        let deny_rotate = make_rule(
+            "ws_team_rot",
+            None,
+            AbacEffect::Deny,
+            50,
+            AbacCondition::ActionIn {
+                actions: vec![PolicyAction::KeyRotate],
+            },
+            None,
+        );
+        let mut rules_with_deny_rotate = both_rules.clone();
+        rules_with_deny_rotate.push(deny_rotate.clone());
+        assert_eq!(
+            evaluate_editor_team_pool_rotation_policy(
+                &editor,
+                &managed_ctx,
+                &scope,
+                &bindings,
+                &rules_with_deny_rotate,
+            ),
+            PolicyDecision::Deny {
+                reason: "EXPLICIT_ABAC_DENY",
+                matched_rule_ids: vec![deny_rotate.rule_id],
+            }
+        );
+
+        // 6. Explicit Deny(ActionIn([KeyUnwrapEdit])) -> EXPLICIT_ABAC_DENY.
+        let deny_edit = make_rule(
+            "ws_team_rot",
+            None,
+            AbacEffect::Deny,
+            50,
+            AbacCondition::ActionIn {
+                actions: vec![PolicyAction::KeyUnwrapEdit],
+            },
+            None,
+        );
+        let mut rules_with_deny_edit = both_rules;
+        rules_with_deny_edit.push(deny_edit.clone());
+        assert_eq!(
+            evaluate_editor_team_pool_rotation_policy(
+                &editor,
+                &managed_ctx,
+                &scope,
+                &bindings,
+                &rules_with_deny_edit,
+            ),
+            PolicyDecision::Deny {
+                reason: "EXPLICIT_ABAC_DENY",
+                matched_rule_ids: vec![deny_edit.rule_id],
+            }
+        );
+
+        // 7. Allow(Always) with ViewOnly capability -> VIEW_ONLY_CONSTRAINT.
+        let allow_view_only = make_rule(
+            "ws_team_rot",
+            None,
+            AbacEffect::Allow,
+            5,
+            AbacCondition::Always,
+            Some(CapabilityConstraints {
+                access_mode: AccessMode::ViewOnly,
+                watermark_required: false,
+                watermark_label: None,
+                max_session_ttl_secs: None,
+            }),
+        );
+        assert_eq!(
+            evaluate_editor_team_pool_rotation_policy(
+                &editor,
+                &managed_ctx,
+                &scope,
+                &bindings,
+                std::slice::from_ref(&allow_view_only),
+            ),
+            PolicyDecision::Deny {
+                reason: "VIEW_ONLY_CONSTRAINT",
+                matched_rule_ids: vec![allow_view_only.rule_id],
+            }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn abac_rule_validate_rejects_reserved_manifest_resource_ids() -> Result<(), ServerError> {
+        for manifest_id in [
+            veil_core::WORKSPACE_MANIFEST_RESOURCE_ID,
+            veil_core::LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+        ] {
+            for effect in [AbacEffect::Allow, AbacEffect::Deny] {
+                for enabled in [true, false] {
+                    let mut rule = make_rule(
+                        "ws_manifest_abac",
+                        Some(manifest_id),
+                        effect,
+                        10,
+                        AbacCondition::Always,
+                        None,
+                    );
+                    rule.enabled = enabled;
+                    let err = rule.validate().unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            ServerError::BadRequest {
+                                code: "RESERVED_MANIFEST_RESOURCE_ID",
+                                ref message,
+                            } if message.contains("omit resource_id")
+                                && message.contains("workspace-scoped")
+                        ),
+                        "expected RESERVED_MANIFEST_RESOURCE_ID for {manifest_id} ({effect:?}, enabled={enabled}), got {err:?}"
+                    );
+                }
+            }
+        }
+
+        // Workspace-scoped (resource_id = None) and normal resource-scoped rules remain valid.
+        let ws_rule = make_rule(
+            "ws_manifest_abac",
+            None,
+            AbacEffect::Allow,
+            10,
+            AbacCondition::Always,
+            None,
+        );
+        ws_rule.validate()?;
+
+        let doc_rule = make_rule(
+            "ws_manifest_abac",
+            Some("res_normal_doc_01"),
+            AbacEffect::Deny,
+            10,
+            AbacCondition::Always,
+            None,
+        );
+        doc_rule.validate()?;
         Ok(())
     }
 }

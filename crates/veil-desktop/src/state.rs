@@ -2657,7 +2657,7 @@ impl DesktopAppState {
         let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
         let retrieved = {
             let session_snapshot = session_handle.with_lock(|v| v.clone());
-            let res = ephemeral_retrieve_verified(
+            let res = veil_cli::ephemeral_retrieve_best_available(
                 &self.api,
                 &self.store,
                 &session_snapshot,
@@ -2665,7 +2665,6 @@ impl DesktopAppState {
                 &core_ws_id,
                 &manifest_res_id,
                 &device_id,
-                None,
                 self.now(),
             )
             .await;
@@ -2881,18 +2880,35 @@ impl DesktopAppState {
 
         let retrieved = {
             let session_snapshot = session_handle.with_lock(|v| v.clone());
-            let res = ephemeral_retrieve_verified(
-                &self.api,
-                &self.store,
-                &session_snapshot,
-                self.config.pinned_capability_key_fingerprint.as_deref(),
-                &core_ws_id,
-                &resource_id,
-                &device_id,
-                requested_mode,
-                self.now(),
-            )
-            .await;
+            let res = match requested_mode {
+                Some(mode) => {
+                    ephemeral_retrieve_verified(
+                        &self.api,
+                        &self.store,
+                        &session_snapshot,
+                        self.config.pinned_capability_key_fingerprint.as_deref(),
+                        &core_ws_id,
+                        &resource_id,
+                        &device_id,
+                        Some(mode),
+                        self.now(),
+                    )
+                    .await
+                }
+                None => {
+                    veil_cli::ephemeral_retrieve_best_available(
+                        &self.api,
+                        &self.store,
+                        &session_snapshot,
+                        self.config.pinned_capability_key_fingerprint.as_deref(),
+                        &core_ws_id,
+                        &resource_id,
+                        &device_id,
+                        self.now(),
+                    )
+                    .await
+                }
+            };
             drop(session_snapshot);
             res?
         };
