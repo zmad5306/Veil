@@ -606,7 +606,9 @@ impl ViewerTestHarness {
                 nextcloud_url: "http://127.0.0.1:8088".to_owned(),
                 config_dir: desktop_cfg.to_path_buf(),
                 sync_root: Some(self.sync_root.path().to_path_buf()),
-                storage_backend: veil_desktop::StorageBackendConfig::default(),
+                storage_backend: veil_desktop::StorageBackendConfig::NextcloudLocal {
+                    sync_root: None,
+                },
                 sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),

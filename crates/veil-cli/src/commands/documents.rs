@@ -28,14 +28,14 @@ use veil_crypto::{
     WorkspaceManifest, decrypt_sealed_blob_metadata, generate_symmetric_key, seal_blob_stream,
 };
 use veil_storage::{
-    BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BlobStream, NextcloudSyncBackend,
-    StorageBackend as _, WriteCondition,
+    BlobAddress, BlobHydrationState, BlobId, BlobMetadata, BlobStream, StorageBackend,
+    WriteCondition,
 };
 
 use crate::capability::CapabilityAccessMode;
 use crate::client::WrappedEnvelopeInputDto;
 use crate::commands::{
-    CommandContext, ensure_step_up, ephemeral_retrieve_verified, open_mounted_nextcloud,
+    CommandContext, ensure_step_up, ephemeral_retrieve_verified, open_mounted_storage,
     resolve_device_id, sync_pending_workspace_manifest_envelope, unlock_device_keypair,
 };
 use crate::envelope_codec::{
@@ -332,7 +332,8 @@ async fn encrypt_inner(
     let keypair_handle = unlock_device_keypair(ctx, session, &device_id, args.passphrase_stdin)?;
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
-    let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
     let storage_ws_id = core_ws_id.to_storage_id()?;
 
     // If this workspace was initialized before an admin assigned a role, publish its pending
@@ -525,7 +526,7 @@ async fn encrypt_inner(
     let manifest_revision = if let Some(mctx) = manifest_ctx {
         let now = ctx.now();
         let rev = update_workspace_manifest_with_retry(
-            &backend,
+            backend,
             &ctx.registry,
             crypto_ws_id,
             &mctx,
@@ -668,10 +669,11 @@ async fn list_inner(
     let wkek_handle = ctx.registry.register_secret(wkek_key);
 
     // Mount ONLY this authorized workspace and perform VFS-safe listing (never hydrating placeholders).
-    let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
     let storage_ws_id = core_ws_id.to_storage_id()?;
     let blobs = backend.list_blobs(&storage_ws_id).await?;
-    let conflicts = backend.list_conflicts(&storage_ws_id)?;
+    let conflicts = mounted.list_conflicts(&storage_ws_id).await?;
 
     let blob_map: BTreeMap<String, BlobMetadata> = blobs
         .into_iter()
@@ -816,9 +818,10 @@ pub async fn open(ctx: &mut CommandContext<'_>, args: &OpenArgs) -> Result<OpenO
     let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
     let resource_id = ResourceId::new(&args.resource_id)?;
 
-    if let Some(output_path) = &args.output {
-        let sync_root = ctx.require_sync_root()?;
-        ensure_path_outside_sync_root(output_path, &sync_root)?;
+    if let Some(output_path) = &args.output
+        && let Some(sync_root) = ctx.effective_local_sync_root()
+    {
+        ensure_path_outside_sync_root(output_path, sync_root)?;
     }
 
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
@@ -863,13 +866,14 @@ async fn open_inner(
         ));
     }
 
-    let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
     let unwrapped = unwrap_document_dek_dual_mode(
         &ctx.api,
         &ctx.store,
         session,
         ctx.pinned_capability_key_fingerprint.as_deref(),
-        &backend,
+        backend,
         &ctx.registry,
         core_ws_id,
         resource_id,
@@ -1117,7 +1121,8 @@ async fn update_inner(
         ));
     }
 
-    let backend = open_mounted_nextcloud(ctx, core_ws_id).await?;
+    let mounted = open_mounted_storage(ctx, core_ws_id).await?;
+    let backend = mounted.as_dyn();
     let storage_ws_id = core_ws_id.to_storage_id()?;
     let old_blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
     let old_blob_id = BlobId::new(old_blob_name.as_str())?;
@@ -1152,7 +1157,7 @@ async fn update_inner(
         &ctx.store,
         session,
         ctx.pinned_capability_key_fingerprint.as_deref(),
-        &backend,
+        backend,
         &ctx.registry,
         core_ws_id,
         resource_id,
@@ -1204,7 +1209,7 @@ async fn update_inner(
                 .collect()
         } else if let Some(mctx) = &manifest_ctx {
             read_tracked_collaborators(
-                &backend,
+                backend,
                 &ctx.registry,
                 crypto_ws_id,
                 mctx,
@@ -1373,7 +1378,7 @@ async fn update_inner(
     if let Some(mctx) = manifest_ctx {
         let now = ctx.now();
         let _ = update_workspace_manifest_with_retry(
-            &backend,
+            backend,
             &ctx.registry,
             crypto_ws_id,
             &mctx,
@@ -1859,10 +1864,10 @@ async fn share_and_record_in_manifest_best_effort(
     };
 
     // Record recipient_user_id under `shares:<resource_id>` inside the encrypted WorkspaceManifest
-    // (when sync_root is configured) so future `veil update` rotations automatically preserve access.
+    // (when a storage backend is configured) so future `veil update` rotations automatically preserve access.
     if let (Some(manifest_key_handle), Some(wkek_buf)) = (wkek_for_manifest, wkek_buf_clone) {
         let wkek_buf_handle = ctx.registry.register_secret(wkek_buf);
-        if let Ok(backend) = open_mounted_nextcloud(ctx, core_ws_id).await
+        if let Ok(mounted) = open_mounted_storage(ctx, core_ws_id).await
             && let Ok(storage_ws_id) = core_ws_id.to_storage_id()
             && let Ok(manifest_blob_id) = BlobId::new(&retrieved.current_blob_id)
         {
@@ -1874,7 +1879,7 @@ async fn share_and_record_in_manifest_best_effort(
                 manifest_cipher: cipher_suite,
             };
             let _ = update_workspace_manifest_with_retry(
-                &backend,
+                mounted.as_dyn(),
                 &ctx.registry,
                 crypto_ws_id,
                 &mctx,
@@ -2124,7 +2129,7 @@ async fn unlock_manifest_for_mutation(
 }
 
 async fn read_tracked_collaborators(
-    backend: &NextcloudSyncBackend,
+    backend: &dyn StorageBackend,
     registry: &veil_crypto::PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     mctx: &UnlockedManifestContext,
@@ -2151,7 +2156,7 @@ async fn read_tracked_collaborators(
 /// so concurrent `veil encrypt` / `veil update` / `veil share` / `veil workspace rotate-all`
 /// commands never leave blobs orphaned.
 pub(crate) async fn update_workspace_manifest_with_retry<F>(
-    backend: &NextcloudSyncBackend,
+    backend: &dyn StorageBackend,
     registry: &veil_crypto::PurgeRegistry,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     mctx: &UnlockedManifestContext,
@@ -2433,7 +2438,7 @@ fn guess_mime_hint(virtual_path: &str, input_path: &Path) -> String {
 mod tests {
     use tempfile::tempdir;
     use veil_crypto::PurgeRegistry;
-    use veil_storage::NextcloudSyncConfig;
+    use veil_storage::{NextcloudSyncBackend, NextcloudSyncConfig};
 
     use super::*;
     use crate::client::WrappedKeyEnvelopeDto;

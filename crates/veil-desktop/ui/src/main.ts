@@ -31,6 +31,7 @@ import {
   DesktopWatermarkCoordinator,
   formatDisplayProtectionSummary,
   formatSecurityPostureSummary,
+  formatStorageStatusSummary,
   handleSessionPurgedPolicyEvent,
   type DisplayProtectionUiDeps,
 } from "./desktopSecurityGuards";
@@ -1109,10 +1110,7 @@ function renderStatusCard(): HTMLElement {
         ["Platform", state.status.platform],
         ["Server", state.status.server_url],
         ["Encryption", state.status.cipher_suites.join(", ")],
-        [
-          "Storage Sync",
-          state.status.sync_root_configured ? "Connected" : "Not configured",
-        ],
+        ["Storage", formatStorageStatusSummary(state.status)],
         [
           "Open Documents",
           String(state.status.open_document_sessions),

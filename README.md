@@ -9,7 +9,7 @@ Veil uses a multi-crate Cargo workspace that enforces zero-knowledge and memory-
 | Crate | Purpose | Unsafe Policy |
 | :--- | :--- | :--- |
 | `crates/veil-crypto` | AEAD cipher suites (AES-256-GCM / ChaCha20-Poly1305), KDF, key envelopes, zero-knowledge metadata, and audited memory hygiene (`LockedBuffer`/`SecretBuffer` with `mlock`/`VirtualLock` & `PurgeRegistry`) | `deny(unsafe_code)` by default; only `src/memory.rs` is an audited FFI boundary |
-| `crates/veil-storage` | Pluggable blind storage abstractions (`BlobId`, `SyncState`, `InMemoryBlobStore`, upcoming Nextcloud driver) — intentionally zero dependency on `veil-crypto` | `#![forbid(unsafe_code)]` |
+| `crates/veil-storage` | Pluggable blind storage abstractions (`BlobId`, `SyncState`, `InMemoryBlobStore`, direct HTTPS `NextcloudWebDavBackend`, local-sync `NextcloudSyncBackend`, S3, OneDrive, and Google Drive drivers) — intentionally zero dependency on `veil-crypto` | `#![forbid(unsafe_code)]` |
 | `crates/veil-core` | Unified cross-platform Rust core (`ClientEnvironmentConfig`, opaque domain IDs, wrapped-key descriptors) — compiles cleanly on Windows, macOS, and Linux with no UI dependencies | `#![forbid(unsafe_code)]` |
 | `crates/veil-server` | Standalone Orchestration & Key Management Server (identity, TOTP MFA, RBAC/ABAC, wrapped-key vault backed by PostgreSQL) | `#![forbid(unsafe_code)]` |
 | `crates/veil-cli` | Phase 1 standalone Rust CLI for authentication, encryption, and blind storage sync | `#![forbid(unsafe_code)]` |
@@ -116,6 +116,20 @@ npm --prefix crates/veil-desktop/ui ci
 npm --prefix crates/veil-desktop/ui run build
 cargo run -p veil-desktop
 ```
+
+### Blind Storage Configuration (Nextcloud Direct HTTPS vs. Local Sync)
+
+Veil stores **only** opaque workspace directories (`ws_<uuid>`) and AEAD-encrypted blobs (`blob_<uuid>`) in blind storage. Select the active driver via `VEIL_STORAGE_BACKEND` (`nextcloud` [default], `nextcloud-local`, `s3`, `onedrive`, or `gdrive`):
+
+- **Direct Nextcloud HTTPS (default — `VEIL_STORAGE_BACKEND=nextcloud`, zero local sync folder required):**
+  - `VEIL_NEXTCLOUD_URL` — Nextcloud server base URL (strict `https://` by default; loopback `http://127.0.0.1:8088` is permitted **only** when `VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP=true` is explicitly set for local development/testing).
+  - `VEIL_NEXTCLOUD_USER` — Nextcloud account username.
+  - `VEIL_NEXTCLOUD_APP_PASSWORD` **or** `VEIL_NEXTCLOUD_BEARER_TOKEN` — mutually exclusive revocable Nextcloud App Password (HTTP Basic) or OAuth 2.0 Bearer token (never echoed in logs or crossed over Tauri IPC).
+  - `VEIL_NEXTCLOUD_ROOT_PATH` — optional remote root folder under the user's Nextcloud files (defaults to `Veil`).
+  - `VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH` — optional PEM-encoded CA bundle for enterprise self-signed Nextcloud TLS.
+  - In `veil-cli`, pass `--nextcloud-url`, `--nextcloud-user`, optional `--nextcloud-root`, and either `VEIL_NEXTCLOUD_APP_PASSWORD` / `VEIL_NEXTCLOUD_BEARER_TOKEN` or `--nextcloud-password-stdin` (passwords are never accepted on argv).
+- **Local Nextcloud Sync Folder (opt-in — `VEIL_STORAGE_BACKEND=nextcloud-local`):**
+  - Set `VEIL_STORAGE_BACKEND=nextcloud-local` and `VEIL_SYNC_ROOT=/path/to/nextcloud-sync` (or `VEIL_NEXTCLOUD_SYNC_DIR`, or `--sync-root` in `veil-cli`) to read/write encrypted blobs via a locally synced Nextcloud desktop folder.
 
 See the [Linux Feature Showcase](docs/linux-showcase.md), [macOS Feature Showcase](docs/macos-showcase.md), and [Windows Feature Showcase](docs/windows-showcase.md) for visual walkthroughs of Veil running locally on Linux, macOS, and Windows (authentication, mandatory TOTP MFA, Post-Quantum Hybrid KEM, encrypted workspace browser, sandboxed LibreOfficeKit / in-memory editing with DEK rotation, Collectives Markdown Wiki, view-only DLP canvas rendering, dynamic watermarks, memory purge, and native OS isolation).
 
