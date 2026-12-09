@@ -1458,18 +1458,18 @@ export class WorkspaceBrowserController {
       nameBtn.addEventListener("click", (event) => {
         event.stopPropagation();
         this.selectedItemKey = item.key;
-        if (item.kind === "folder") {
-          this.navigateToFolder(item.virtualPath);
+        const hadContextMenu = this.openContextMenuKey !== null;
+        if (hadContextMenu) {
+          this.openContextMenuKey = null;
+          this.updateFilesPaneDom();
         } else {
-          const hadContextMenu = this.openContextMenuKey !== null;
-          if (hadContextMenu) {
-            this.openContextMenuKey = null;
-            this.updateFilesPaneDom();
-          } else {
-            this.syncSelectedItemClasses();
-          }
-          this.updateDetailsDrawerDom();
+          this.syncSelectedItemClasses();
         }
+        this.updateDetailsDrawerDom();
+        this.triggerPrimaryItemAction(item, tree);
+      });
+      nameBtn.addEventListener("dblclick", (event) => {
+        event.stopPropagation();
       });
       nameTextWrap.appendChild(nameBtn);
       if (this.searchQuery.trim().length > 0 || this.navSection !== "my_files") {
@@ -1637,8 +1637,25 @@ export class WorkspaceBrowserController {
       topRow.appendChild(menuAnchor);
       card.appendChild(topRow);
 
-      const titleEl = el("div", "hub-grid-card-name", item.name);
+      const titleEl = el("button", "hub-grid-card-name", item.name);
+      titleEl.type = "button";
       titleEl.title = item.virtualPath;
+      titleEl.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.selectedItemKey = item.key;
+        const hadContextMenu = this.openContextMenuKey !== null;
+        if (hadContextMenu) {
+          this.openContextMenuKey = null;
+          this.updateFilesPaneDom();
+        } else {
+          this.syncSelectedItemClasses();
+        }
+        this.updateDetailsDrawerDom();
+        this.triggerPrimaryItemAction(item, tree);
+      });
+      titleEl.addEventListener("dblclick", (event) => {
+        event.stopPropagation();
+      });
       card.appendChild(titleEl);
 
       const metaRow = el("div", "hub-grid-card-meta");

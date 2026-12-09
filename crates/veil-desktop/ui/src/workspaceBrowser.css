@@ -528,12 +528,24 @@
 }
 
 .hub-grid-card-name {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
   font-size: 0.88rem;
   font-weight: 600;
+  font-family: inherit;
+  text-align: left;
   color: var(--text);
+  cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.hub-grid-card-name:hover {
+  color: var(--accent);
+  text-decoration: underline;
 }
 
 .hub-grid-card-meta {
