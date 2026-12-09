@@ -1762,4 +1762,112 @@ test("[#150 L2] MarkdownWikiController scopes TOC heading anchor lookup to its o
   }
 });
 
+test("[#150 H3] EditorViewportController.renderCard Close Document routes through onRequestCloseTab / dirty-close confirmation instead of silently wiping unsaved edits", async () => {
+  const dom = installFakeDom();
+  try {
+    const docId = "doc-basic-dirty-close";
+    const ctrl = new EditorViewportController();
+    const closedSessions = [];
+
+    await ctrl.openInEmbeddedEditor(docId, "sess-1", () => {}, {
+      watermarkRequired: true,
+      ipc: {
+        getDocumentWatermarkSpec: async () => ({
+          document_session_id: docId,
+          workspace_id: "ws-1",
+          resource_id: "res-1",
+          claim_id: "claim-1",
+          access_mode: "editable",
+          watermark_required: true,
+          watermark_label: "CONFIDENTIAL",
+          user_id: "usr-1",
+          username: "alice@veil.test",
+          session_id: "sess-1",
+          client_ip: "127.0.0.1",
+          server_time_utc: "2026-12-09T00:00:00Z",
+          server_time_utc_ms: 1_796_774_400_000,
+          opened_at: "2026-12-09T00:00:00Z",
+          claim_expires_at: "2099-01-01T00:00:00Z",
+          server_verified: true,
+        }),
+        editorOpenSession: async () => ({
+          document_session_id: docId,
+          original_filename: "Notes.txt",
+          virtual_path: "/Notes.txt",
+          format: "txt",
+          dirty: true,
+          revision: 1,
+          plaintext_bytes: 19,
+          plaintext_sha256: "cafebabe",
+          modified_at: "2026-01-01T00:00:00Z",
+          content: { format: "txt", text: "unsaved basic edits" },
+          runtime: {
+            health: "ready",
+            active_editor_sessions: 1,
+          },
+        }),
+      },
+    });
+
+    assert.equal(ctrl.getActiveDocumentId(), docId);
+
+    const workspace = new TabWorkspaceManager({
+      onStateChanged: () => {},
+      onSaveTab: async () => true,
+      onCloseTabConfirmed: async (id) => {
+        closedSessions.push(id);
+      },
+    });
+    const desc = makeTabDesc(docId, "Notes.txt", { dirty: true });
+    workspace.openOrFocusTab(
+      desc,
+      workspace.createDocumentTabPane(desc, document.createElement("div")).paneEl,
+    );
+
+    const requestedCloseIds = [];
+    const card = ctrl.renderCard(false, () => {}, {
+      onRequestCloseTab: (id) => {
+        requestedCloseIds.push(id);
+        workspace.requestCloseTab(id);
+      },
+      onDocumentClosed: (id) => {
+        closedSessions.push(`direct:${id}`);
+      },
+    });
+
+    const toolbar = card.querySelector(".editor-toolbar-actions");
+    assert.ok(toolbar, "renderCard must render .editor-toolbar-actions");
+    const closeBtn = toolbar
+      .querySelectorAll("button")
+      .find((b) => b.textContent.trim() === "Close Document");
+    assert.ok(closeBtn, "renderCard toolbar must include Close Document button");
+
+    closeBtn.click();
+    await new Promise((r) => setImmediate(r));
+
+    assert.deepEqual(
+      requestedCloseIds,
+      [docId],
+      "clicking Close Document inside renderCard must route through saveOptions.onRequestCloseTab",
+    );
+    assert.equal(
+      closedSessions.length,
+      0,
+      "clicking Close Document on a dirty Basic Editor tab MUST NOT immediately close/wipe the session",
+    );
+    assert.equal(
+      ctrl.getActiveDocumentId(),
+      docId,
+      "dirty Basic Editor buffer must remain intact while dirty-close modal is pending",
+    );
+    assert.ok(
+      workspace.renderDirtyCloseModal(),
+      "dirty-close confirmation modal must open when clicking Close Document on a dirty Basic Editor tab",
+    );
+  } finally {
+    dom.restore();
+  }
+});
+
+
 

@@ -1637,6 +1637,10 @@ export class EditorViewportController {
       closeBtn.type = "button";
       closeBtn.disabled = disabled;
       closeBtn.addEventListener("click", () => {
+        if (saveOptions?.onRequestCloseTab) {
+          void saveOptions.onRequestCloseTab(activeOrBlockedDocId);
+          return;
+        }
         void this.handleCloseEditorSession(
           activeOrBlockedDocId,
           onRender,
