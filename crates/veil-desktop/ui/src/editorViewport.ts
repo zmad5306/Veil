@@ -272,7 +272,7 @@ export class EditorViewportController {
     }
   }
 
-  findInDocument(query: string): number {
+  findInDocument(query: string, focusMatch = false): number {
     this.lastSearchQuery = query.trim();
     if (!this.lastSearchQuery) {
       return 0;
@@ -289,7 +289,7 @@ export class EditorViewportController {
         }
       }
     }
-    if (firstMatch && typeof firstMatch.focus === "function") {
+    if (focusMatch && firstMatch && typeof firstMatch.focus === "function") {
       firstMatch.focus();
     }
     return matches;

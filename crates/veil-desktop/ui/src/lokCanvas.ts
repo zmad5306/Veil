@@ -2415,8 +2415,34 @@ export class LokEditorController {
       });
     };
 
+    const isExternalEditableInput = (target: EventTarget | null): boolean => {
+      if (
+        !target ||
+        typeof target !== "object" ||
+        this.isNodeInsideCard(target)
+      ) {
+        return false;
+      }
+      const node = target as { tagName?: unknown; isContentEditable?: unknown };
+      const tag =
+        typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        node.isContentEditable === true
+      );
+    };
+
     const onWindowKeyDown = (evt: KeyboardEvent): void => {
       if (!this.activeDocument && !this.loadingDocumentSessionId) {
+        return;
+      }
+      const key = (evt.key ?? "").toLowerCase();
+      const isPrintShortcut =
+        Boolean(evt.ctrlKey || evt.metaKey) &&
+        !evt.altKey &&
+        (key === "p" || evt.code === "KeyP");
+      if (!isPrintShortcut && isExternalEditableInput(evt.target)) {
         return;
       }
       const isActive = this.opts.isActivePane ? this.opts.isActivePane() : true;

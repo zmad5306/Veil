@@ -744,6 +744,7 @@ test("[LOW-2] Double-save and double-close re-entrancy guards drop concurrent in
 test("[MEDIUM-1] main.ts handleOpenDocument does not blindly destroy watermarks of non-editor view-only sessions", () => {
   const mainSrc = fs
     .readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\/\/.*$/gm, "");
 

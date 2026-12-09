@@ -104,6 +104,31 @@ interface FakeWorkerPortLike {
 
 type PdfWorkerBufferObserver = (buffer: ArrayBuffer) => void;
 const pdfWorkerBufferObservers = new Set<PdfWorkerBufferObserver>();
+const pdfWorkerPortObservers = new WeakMap<
+  FakeWorkerPortLike,
+  Set<PdfWorkerBufferObserver>
+>();
+
+function registerPdfWorkerPortBufferObserver(
+  port: FakeWorkerPortLike,
+  observer: PdfWorkerBufferObserver,
+): () => void {
+  let observers = pdfWorkerPortObservers.get(port);
+  if (!observers) {
+    observers = new Set<PdfWorkerBufferObserver>();
+    pdfWorkerPortObservers.set(port, observers);
+  }
+  observers.add(observer);
+  return () => {
+    const current = pdfWorkerPortObservers.get(port);
+    if (current) {
+      current.delete(observer);
+      if (current.size === 0) {
+        pdfWorkerPortObservers.delete(port);
+      }
+    }
+  };
+}
 
 /**
  * Reference-counted tracker for transferred PDF.js fake-worker `ArrayBuffer`s.
@@ -200,6 +225,12 @@ const WRAPPED_PDFJS_WORKER = {
         port.addEventListener("message", (event) => {
           const visited = new WeakSet<object>();
           collectBinaryBuffers(event?.data, seenBuffers, visited, (buf) => {
+            const portObservers = pdfWorkerPortObservers.get(port);
+            if (portObservers) {
+              for (const observer of portObservers) {
+                observer(buf);
+              }
+            }
             for (const observer of pdfWorkerBufferObservers) {
               observer(buf);
             }
@@ -399,6 +430,8 @@ export class SecureViewerController {
   private dlpLease: DlpLeaseHandle | null = null;
   private pdfDoc: PDFDocumentProxy | null = null;
   private activeLoadingTask: PDFDocumentLoadingTask | null = null;
+  private activePdfWorker: InstanceType<typeof pdfjsLib.PDFWorker> | null =
+    null;
   private activeRenderTask: RenderTask | null = null;
   private imagePipeline: ActiveImagePipeline | null = null;
   private unregisterPdfWorkerObserver: (() => void) | null = null;
@@ -559,6 +592,7 @@ export class SecureViewerController {
       this.releaseAllOwnedWorkerBuffers();
       this.unregisterPdfWorkerObserver?.();
       this.unregisterPdfWorkerObserver = null;
+      this.destroyActivePdfWorker();
       this.detachDlp();
       this.callbacks.onViewportPurged?.();
     };
@@ -585,6 +619,18 @@ export class SecureViewerController {
     this.dlpGuard = null;
     this.dlpLease?.release();
     this.dlpLease = null;
+  }
+
+  private destroyActivePdfWorker(): void {
+    const worker = this.activePdfWorker;
+    this.activePdfWorker = null;
+    if (worker) {
+      try {
+        worker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+    }
   }
 
   private releaseAllOwnedWorkerBuffers(): number {
@@ -681,6 +727,7 @@ export class SecureViewerController {
       this.activeDescriptor !== null ||
       this.pdfDoc !== null ||
       this.activeLoadingTask !== null ||
+      this.activePdfWorker !== null ||
       this.imagePipeline !== null ||
       this.dlpGuard !== null ||
       this.dlpLease !== null ||
@@ -843,6 +890,8 @@ export class SecureViewerController {
     this.loadingDocumentSessionId = null;
     this.pdfDoc = null;
     this.activeLoadingTask = null;
+    const workerToDestroy = this.activePdfWorker;
+    this.activePdfWorker = null;
     this.activeRenderTask = null;
     this.imagePipeline = null;
 
@@ -890,6 +939,13 @@ export class SecureViewerController {
       }
       return mergedReport;
     } finally {
+      if (workerToDestroy) {
+        try {
+          workerToDestroy.destroy();
+        } catch {
+          // Ignore already-destroyed PDFWorker.
+        }
+      }
       this.pendingPurgeScrubbers.delete(previousScrubber);
     }
   }
@@ -951,6 +1007,7 @@ export class SecureViewerController {
       this.releaseAllOwnedWorkerBuffers();
       this.unregisterPdfWorkerObserver?.();
       this.unregisterPdfWorkerObserver = null;
+      this.destroyActivePdfWorker();
       this.detachDlp();
       this.replaceImageCanvasElement();
       this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
@@ -1047,8 +1104,46 @@ export class SecureViewerController {
     sessionScrubber.trackBuffer(workerCopy);
     sessionScrubber.zeroizeAndUntrackBuffer(rawBytes);
 
+    // Allocate a dedicated PDFWorker per viewer load so each open PDF tab owns
+    // its own LoopbackPort and worker-side ArrayBuffers strictly in isolation:
+    // closing Tab B immediately zeroes 100% of Tab B's buffers while Tab A stays intact.
+    const pdfWorker = new pdfjsLib.PDFWorker();
+    this.destroyActivePdfWorker();
+    this.activePdfWorker = pdfWorker;
+    try {
+      await pdfWorker.promise;
+    } catch (err) {
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+      sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
+      if (seq !== this.loadSequence) {
+        return;
+      }
+      throw err;
+    }
+
+    if (seq !== this.loadSequence) {
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+      sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
+      return;
+    }
+
+    const workerPort = (pdfWorker.port ?? null) as FakeWorkerPortLike | null;
     const loadWorkerBuffers = new Set<ArrayBuffer>();
-    const unregisterObserver = registerPdfWorkerBufferObserver((buf) => {
+    const onWorkerBuffer: PdfWorkerBufferObserver = (buf) => {
       if (loadWorkerBuffers.has(buf)) {
         return;
       }
@@ -1058,15 +1153,23 @@ export class SecureViewerController {
           this.ownedWorkerBuffers.add(buf);
           acquireSharedPdfWorkerBuffer(buf);
         }
-      } else {
-        releaseSharedPdfWorkerBuffer(buf);
+      } else if (
+        !this.ownedWorkerBuffers.has(buf) &&
+        !sharedPdfWorkerBufferRefCounts.has(buf)
+      ) {
+        // Stale observer: never decrement or zeroize a live sibling tab's buffer.
+        zeroizeBuffer(buf);
       }
-    });
+    };
+    const unregisterObserver = workerPort
+      ? registerPdfWorkerPortBufferObserver(workerPort, onWorkerBuffer)
+      : registerPdfWorkerBufferObserver(onWorkerBuffer);
     this.unregisterPdfWorkerObserver?.();
     this.unregisterPdfWorkerObserver = unregisterObserver;
 
     const loadingTask = pdfjsLib.getDocument({
       data: workerCopy,
+      worker: pdfWorker,
       isEvalSupported: false,
       useSystemFonts: false,
       disableFontFace: true,
@@ -1082,13 +1185,24 @@ export class SecureViewerController {
       doc = await loadingTask.promise;
     } catch (err) {
       sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
-      if (seq !== this.loadSequence) {
-        unregisterObserver();
-        for (const buf of loadWorkerBuffers) {
-          if (this.ownedWorkerBuffers.delete(buf)) {
-            releaseSharedPdfWorkerBuffer(buf);
-          }
+      unregisterObserver();
+      if (this.unregisterPdfWorkerObserver === unregisterObserver) {
+        this.unregisterPdfWorkerObserver = null;
+      }
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+      for (const buf of loadWorkerBuffers) {
+        if (this.ownedWorkerBuffers.delete(buf)) {
+          releaseSharedPdfWorkerBuffer(buf);
         }
+      }
+      if (seq !== this.loadSequence) {
         return;
       }
       throw err;
@@ -1097,14 +1211,34 @@ export class SecureViewerController {
       if (this.activeLoadingTask === loadingTask) {
         this.activeLoadingTask = null;
       }
+      if (!workerPort) {
+        // Fallback path without a dedicated port: never leave a global observer
+        // registered after loadingTask settles so idle PDF tabs never claim a
+        // sibling PDF tab's buffers.
+        unregisterObserver();
+        if (this.unregisterPdfWorkerObserver === unregisterObserver) {
+          this.unregisterPdfWorkerObserver = null;
+        }
+      }
     }
 
     if (seq !== this.loadSequence) {
       unregisterObserver();
+      if (this.unregisterPdfWorkerObserver === unregisterObserver) {
+        this.unregisterPdfWorkerObserver = null;
+      }
       try {
         await doc.destroy();
       } catch {
         // Ignore already-destroyed PDFDocumentProxy.
+      }
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
       }
       sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
       for (const buf of loadWorkerBuffers) {

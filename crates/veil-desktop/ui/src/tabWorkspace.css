@@ -16,6 +16,11 @@
 }
 
 /* Top Tab Bar */
+.veil-tab-bar-host {
+  flex: 0 0 auto;
+  width: 100%;
+}
+
 .veil-tab-bar {
   display: flex;
   align-items: stretch;
@@ -612,6 +617,7 @@
 }
 
 /* Full-Screen Focus Mode (.veil-focus-mode) */
+.tabbed-shell.veil-focus-mode .veil-tab-bar-host,
 .tabbed-shell.veil-focus-mode .veil-tab-bar,
 .tabbed-shell.veil-focus-mode .veil-files-hub-pane {
   display: none;

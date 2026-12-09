@@ -231,7 +231,19 @@ type OpenDocumentTabEntry =
 
 const openTabEntries = new Map<string, OpenDocumentTabEntry>();
 const perTabWatermarks = new Map<string, MountedViewerWatermarkEntry>();
+const inFlightDocumentOpens = new Map<string, Promise<boolean>>();
 
+interface PersistentWorkspaceShellRefs {
+  shellEl: HTMLElement;
+  tabBarHostEl: HTMLElement;
+  stageEl: HTMLElement;
+  filesPaneEl: HTMLElement;
+  docStageEl: HTMLElement;
+  modalHostEl: HTMLElement;
+  toastHostEl: HTMLElement;
+}
+
+let persistentWorkspaceShell: PersistentWorkspaceShellRefs | null = null;
 let persistentDocStageEl: HTMLElement | null = null;
 let lastFullscreenRequested = false;
 
@@ -249,10 +261,7 @@ function isTabPaneCurrentlyActive(docId: string): boolean {
   if (tabWorkspace.isFilesTabActive()) {
     return false;
   }
-  return (
-    tabWorkspace.getFocusedPaneTabId() === docId ||
-    tabWorkspace.getVisibleDocumentTabIds().includes(docId)
-  );
+  return tabWorkspace.getFocusedPaneTabId() === docId;
 }
 
 const tabWorkspace = new TabWorkspaceManager({
@@ -290,8 +299,8 @@ const tabWorkspace = new TabWorkspaceManager({
   onShareTab: (tab) => {
     void handleShareDocumentTab(tab);
   },
-  onInDocSearch: (tabId, query) => {
-    handleInDocSearch(tabId, query);
+  onInDocSearch: (tabId, query, focusMatch) => {
+    handleInDocSearch(tabId, query, focusMatch);
   },
   onZoomChange: (tabId, zoom) => {
     handleTabZoomChange(tabId, zoom);
@@ -419,13 +428,17 @@ async function handleShareDocumentTab(tab: DocumentTabDescriptor): Promise<void>
   }
 }
 
-function handleInDocSearch(tabId: string, query: string): void {
+function handleInDocSearch(
+  tabId: string,
+  query: string,
+  focusMatch = false,
+): void {
   const entry = openTabEntries.get(tabId);
   if (!entry) {
     return;
   }
   if (entry.kind === "wiki") {
-    const matches = entry.controller.findInDocument(query);
+    const matches = entry.controller.findInDocument(query, focusMatch);
     if (query.trim()) {
       tabWorkspace.updateTabMeta(tabId, {
         statusSummary: `${matches} match${matches === 1 ? "" : "es"} · ${entry.controller.getStatusSummary()}`,
@@ -434,7 +447,7 @@ function handleInDocSearch(tabId: string, query: string): void {
       refreshTabHeaderAndStatus(tabId);
     }
   } else if (entry.kind === "editor") {
-    const matches = entry.controller.findInDocument(query);
+    const matches = entry.controller.findInDocument(query, focusMatch);
     if (query.trim()) {
       tabWorkspace.updateTabMeta(tabId, {
         statusSummary: `${matches} match${matches === 1 ? "" : "es"} · ${entry.controller.getStatusSummary()}`,
@@ -618,11 +631,66 @@ function createPerTabLokController(docId: string): LokEditorController {
   return ctrl;
 }
 
+function disposeDuplicateTabEntryAndRustSession(
+  entry: OpenDocumentTabEntry,
+): void {
+  const docId = entry.docId;
+  destroyPerTabWatermark(docId, true);
+  if (entry.kind === "lok") {
+    entry.controller.purgeLocalOnly("duplicate_tab_open");
+    void lokCloseDocument({
+      document_session_id: docId,
+      close_document_session: true,
+    })
+      .catch(() => closeDocumentSession({ document_session_id: docId }))
+      .catch(() => {});
+  } else if (entry.kind === "wiki") {
+    entry.controller.purgeLocalOnly("duplicate_tab_open", false);
+    void editorIoCloseDocument({
+      document_session_id: docId,
+      close_document_session: true,
+    })
+      .catch(() =>
+        closeViewOnlyDocument({
+          document_session_id: docId,
+          expected_session_id: state.session?.session_id,
+        }),
+      )
+      .catch(() => closeDocumentSession({ document_session_id: docId }))
+      .catch(() => {});
+  } else if (entry.kind === "viewer") {
+    entry.controller.dispose();
+    void closeViewOnlyDocument({
+      document_session_id: docId,
+      expected_session_id: state.session?.session_id,
+    })
+      .catch(() => closeDocumentSession({ document_session_id: docId }))
+      .catch(() => {});
+  } else if (entry.kind === "editor") {
+    entry.controller.wipeForPurge("duplicate_tab_open");
+    entry.wrapperEl.replaceChildren();
+    void editorIoCloseDocument({
+      document_session_id: docId,
+      close_document_session: true,
+    })
+      .catch(() => closeDocumentSession({ document_session_id: docId }))
+      .catch(() => {});
+  }
+}
+
 function registerDocumentTab(
   doc: OpenDocumentSessionDto,
   entry: OpenDocumentTabEntry,
   options?: { openToSide?: boolean },
-): void {
+): boolean {
+  if (openTabEntries.has(doc.document_session_id)) {
+    if (options?.openToSide) {
+      tabWorkspace.openTabToSide(doc.document_session_id);
+    } else {
+      tabWorkspace.activateTab(doc.document_session_id);
+    }
+    return false;
+  }
   const initialStatus =
     entry.kind === "lok"
       ? entry.controller.getStatusSummary()
@@ -657,7 +725,13 @@ function registerDocumentTab(
   const refs = tabWorkspace.createDocumentTabPane(desc, bodyEl);
   entry.paneEl = refs.paneEl;
   openTabEntries.set(doc.document_session_id, entry);
-  tabWorkspace.openOrFocusTab(desc, refs.paneEl, options);
+  const { created } = tabWorkspace.openOrFocusTab(desc, refs.paneEl, options);
+  if (!created) {
+    openTabEntries.delete(doc.document_session_id);
+    disposeDuplicateTabEntryAndRustSession(entry);
+    return false;
+  }
+  return true;
 }
 
 function getFocusedOrActiveLokController(): LokEditorController | null {
@@ -1037,6 +1111,7 @@ function getDisplayProtectionBlockedMessage(): string {
 }
 
 async function purgeAllTabsAndExitFocusMode(reason: string): Promise<void> {
+  inFlightDocumentOpens.clear();
   tabWorkspace.purgeAllForGlobalTeardown();
   syncNativeFullscreenBestEffort(false);
 
@@ -1259,6 +1334,18 @@ function isWikiDocumentStillEligibleForDisplay(
     return false;
   }
   return true;
+}
+
+function handleIneligibleWikiDocument(docId: string): void {
+  if (
+    state.session?.status !== "authenticated" ||
+    isDisplayProtectionBlocked()
+  ) {
+    wikiController.purgeLocalOnly("session_inactive", false);
+    return;
+  }
+  wikiController.purgeDocumentLocalOnly(docId, "session_inactive", false);
+  cleanupClosedTabLocally(docId);
 }
 
 function mountWikiWatermarkForDocument(
@@ -2346,7 +2433,9 @@ async function openDocumentInEditor(
       tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
     },
   });
-  registerDocumentTab(doc, entry, options);
+  if (!registerDocumentTab(doc, entry, options)) {
+    return;
+  }
   renderEditorTabWrapper(entry);
 }
 
@@ -2386,6 +2475,35 @@ function isWorkspaceUnlocked(): boolean {
   return resolveAuthWizardView(state.session) === null;
 }
 
+function populateModalHost(modalHost: HTMLElement): void {
+  modalHost.replaceChildren();
+  const workspaceUnlocked = isWorkspaceUnlocked();
+  const showWorkspaceShell = shouldRenderWorkspaceShell(
+    state.session,
+    jitAuth.getActivePromptKind(),
+  );
+  const jitModal = showWorkspaceShell ? jitAuth.renderActiveModal() : null;
+  if (jitModal) {
+    modalHost.appendChild(jitModal);
+    return;
+  }
+  const dirtyModal = workspaceUnlocked
+    ? tabWorkspace.renderDirtyCloseModal()
+    : null;
+  if (dirtyModal) {
+    modalHost.appendChild(dirtyModal);
+    return;
+  }
+  const crudModal = workspaceUnlocked ? contextualModal.renderModal() : null;
+  if (crudModal) {
+    modalHost.appendChild(crudModal);
+    return;
+  }
+  if (state.settingsModalOpen) {
+    modalHost.appendChild(renderSettingsModal());
+  }
+}
+
 function render(): void {
   const root = document.getElementById("app");
   if (!root) {
@@ -2396,126 +2514,153 @@ function render(): void {
   isRendering = true;
   try {
     applyThemeToDocument(state.theme);
-    root.replaceChildren();
-    activeAuthWizardRefs = null;
-    activeAlertHostEl = null;
-    activeProtectedPillEl = null;
 
     const health = computeProtectionHealth();
-    const workspaceUnlocked = isWorkspaceUnlocked();
     const showWorkspaceShell = shouldRenderWorkspaceShell(
       state.session,
       jitAuth.getActivePromptKind(),
     );
 
     if (!showWorkspaceShell) {
+      persistentWorkspaceShell = null;
+      root.replaceChildren();
+      activeAuthWizardRefs = null;
+      activeAlertHostEl = null;
+      activeProtectedPillEl = null;
       destroyAllWatermarks(false);
       root.appendChild(renderAuthShell(health));
-    } else {
-      const shellClasses = ["hub-shell", "tabbed-shell"];
-      if (tabWorkspace.isFocusMode()) {
-        shellClasses.push("veil-focus-mode");
-      }
-      const shell = el("div", shellClasses.join(" "));
+
+      const modalHost = el("div", "hub-modal-host");
+      modalHost.id = "veil-modal-host";
+      populateModalHost(modalHost);
+      root.appendChild(modalHost);
+
+      const toastHost = el("div", "hub-toast-host");
+      toastHost.id = "veil-toast-host";
+      root.appendChild(toastHost);
+      toastManager.attachHost(toastHost);
+      return;
+    }
+
+    activeAuthWizardRefs = null;
+
+    // Mount the persistent authenticated shell skeleton ONCE per unlocked session
+    // so routine renders and tab switches NEVER detach `#veil-doc-workspace-pane`.
+    if (
+      !persistentWorkspaceShell ||
+      persistentWorkspaceShell.shellEl.parentElement !== root
+    ) {
+      root.replaceChildren();
+      const shell = el("div", "hub-shell tabbed-shell");
       shell.id = "veil-app-shell";
 
-      // 1. Single-window Top Tab Bar (Pinned Files + Open Document Tabs)
-      shell.appendChild(tabWorkspace.renderTabBar());
+      const tabBarHost = el("div", "veil-tab-bar-host");
+      tabBarHost.id = "veil-tab-bar-host";
+      shell.appendChild(tabBarHost);
 
-      // 2. Main Workspace Stage switching cleanly between Files Hub & Document Workspace
       const stage = el("div", "veil-workspace-stage");
-      const filesActive = tabWorkspace.isFilesTabActive();
-
-      // 2A. Files Hub Pane (preserves sidebar, folder path, view mode across tab switches)
-      const filesPane = el(
-        "div",
-        filesActive
-          ? "veil-files-hub-pane"
-          : "veil-files-hub-pane tab-view-hidden",
-      );
+      const filesPane = el("div", "veil-files-hub-pane");
       filesPane.id = "veil-files-hub-pane";
-      filesPane.appendChild(renderSidebar(health));
+      stage.appendChild(filesPane);
 
+      if (!persistentDocStageEl) {
+        persistentDocStageEl = el("div", "veil-doc-workspace-pane");
+        persistentDocStageEl.id = "veil-doc-workspace-pane";
+      }
+      stage.appendChild(persistentDocStageEl);
+      shell.appendChild(stage);
+
+      const modalHost = el("div", "hub-modal-host");
+      modalHost.id = "veil-modal-host";
+      const toastHost = el("div", "hub-toast-host");
+      toastHost.id = "veil-toast-host";
+
+      root.appendChild(shell);
+      root.appendChild(modalHost);
+      root.appendChild(toastHost);
+      toastManager.attachHost(toastHost);
+
+      persistentWorkspaceShell = {
+        shellEl: shell,
+        tabBarHostEl: tabBarHost,
+        stageEl: stage,
+        filesPaneEl: filesPane,
+        docStageEl: persistentDocStageEl,
+        modalHostEl: modalHost,
+        toastHostEl: toastHost,
+      };
+    }
+
+    // Update unlocked sub-slots in place without detaching `#veil-doc-workspace-pane`.
+    persistentWorkspaceShell.shellEl.classList.toggle(
+      "veil-focus-mode",
+      tabWorkspace.isFocusMode(),
+    );
+    persistentWorkspaceShell.tabBarHostEl.replaceChildren(
+      tabWorkspace.renderTabBar(),
+    );
+
+    const filesActive = tabWorkspace.isFilesTabActive();
+    persistentWorkspaceShell.filesPaneEl.classList.toggle(
+      "tab-view-hidden",
+      !filesActive,
+    );
+    if (
+      filesActive ||
+      persistentWorkspaceShell.filesPaneEl.childElementCount === 0
+    ) {
       const main = el("main", "hub-main");
       const alertHost = el("div", "hub-alert-host");
       activeAlertHostEl = alertHost;
       populateAlertHost(alertHost, health);
       main.appendChild(alertHost);
       main.appendChild(workspaceBrowser.renderHubWorkspace());
-      filesPane.appendChild(main);
-      stage.appendChild(filesPane);
-
-      // 2B. Persistent Document Tab Stage (single pane or side-by-side Split View)
-      if (!persistentDocStageEl) {
-        persistentDocStageEl = el("div", "veil-doc-workspace-pane");
-        persistentDocStageEl.id = "veil-doc-workspace-pane";
-      }
-      persistentDocStageEl.className = filesActive
-        ? "veil-doc-workspace-pane tab-view-hidden"
-        : "veil-doc-workspace-pane";
-      tabWorkspace.syncDocumentStageDom(persistentDocStageEl);
-      stage.appendChild(persistentDocStageEl);
-
-      shell.appendChild(stage);
-      root.appendChild(shell);
-    }
-
-    const modalHost = el("div", "hub-modal-host");
-    modalHost.id = "veil-modal-host";
-    const jitModal = showWorkspaceShell ? jitAuth.renderActiveModal() : null;
-    if (jitModal) {
-      modalHost.appendChild(jitModal);
+      persistentWorkspaceShell.filesPaneEl.replaceChildren(
+        renderSidebar(health),
+        main,
+      );
     } else {
-      const dirtyModal = workspaceUnlocked
-        ? tabWorkspace.renderDirtyCloseModal()
-        : null;
-      if (dirtyModal) {
-        modalHost.appendChild(dirtyModal);
-      } else {
-        const crudModal = workspaceUnlocked ? contextualModal.renderModal() : null;
-        if (crudModal) {
-          modalHost.appendChild(crudModal);
-        } else if (state.settingsModalOpen) {
-          modalHost.appendChild(renderSettingsModal());
-        }
+      updateAmbientHealthDom();
+    }
+
+    persistentWorkspaceShell.docStageEl.classList.toggle(
+      "tab-view-hidden",
+      filesActive,
+    );
+    tabWorkspace.syncDocumentStageDom(persistentWorkspaceShell.docStageEl);
+
+    populateModalHost(persistentWorkspaceShell.modalHostEl);
+
+    // Refresh watermarks on all currently visible document tab panes without
+    // tearing down live overlays or destroying sibling tabs.
+    for (const visibleId of tabWorkspace.getVisibleDocumentTabIds()) {
+      const entry = openTabEntries.get(visibleId);
+      if (!entry) {
+        continue;
+      }
+      const existingWm = perTabWatermarks.get(visibleId);
+      if (existingWm) {
+        existingWm.controller.refresh();
+      } else if (entry.kind === "viewer") {
+        mountPerTabWatermarkForHost(
+          visibleId,
+          entry.controller.getWatermarkHostElement(),
+        );
+      } else if (entry.kind === "wiki") {
+        mountWikiWatermarkForDocument(visibleId, entry.controller);
+      } else if (entry.kind === "lok") {
+        mountLokWatermarkForDocument(visibleId, entry.controller);
+      } else if (entry.kind === "editor") {
+        entry.controller.refreshWatermark();
       }
     }
-    root.appendChild(modalHost);
-
-    const toastHost = el("div", "hub-toast-host");
-    toastHost.id = "veil-toast-host";
-    root.appendChild(toastHost);
-    toastManager.attachHost(toastHost);
-
-    if (workspaceUnlocked) {
-      // Refresh watermarks on all currently visible document tab panes without
-      // tearing down live overlays or destroying sibling tabs.
-      for (const visibleId of tabWorkspace.getVisibleDocumentTabIds()) {
-        const entry = openTabEntries.get(visibleId);
-        if (!entry) {
-          continue;
-        }
-        const existingWm = perTabWatermarks.get(visibleId);
-        if (existingWm) {
-          existingWm.controller.refresh();
-        } else if (entry.kind === "viewer") {
-          mountPerTabWatermarkForHost(
-            visibleId,
-            entry.controller.getWatermarkHostElement(),
-          );
-        } else if (entry.kind === "wiki") {
-          mountWikiWatermarkForDocument(visibleId, entry.controller);
-        } else if (entry.kind === "lok") {
-          mountLokWatermarkForDocument(visibleId, entry.controller);
-        } else if (entry.kind === "editor") {
-          entry.controller.refreshWatermark();
-        }
-      }
-      if (hadLokCanvasFocus) {
-        lokController.focusCanvas();
-      }
-      mountEditorViewportWatermark();
+    if (
+      hadLokCanvasFocus &&
+      persistentWorkspaceShell.modalHostEl.childElementCount === 0
+    ) {
+      lokController.focusCanvas();
     }
+    mountEditorViewportWatermark();
   } finally {
     isRendering = prevRendering;
   }
@@ -2733,7 +2878,7 @@ async function openExistingEditableMarkdownInWiki(
     document_session_id: docId,
   });
   if (!isWikiDocumentStillEligibleForDisplay(doc)) {
-    wikiController.purgeLocalOnly("session_inactive", false);
+    handleIneligibleWikiDocument(docId);
     return false;
   }
   const ctrl = createPerTabWikiController(docId);
@@ -2743,7 +2888,9 @@ async function openExistingEditableMarkdownInWiki(
     controller: ctrl,
     paneEl: ctrl.getElement(),
   };
-  registerDocumentTab(doc, entry, options);
+  if (!registerDocumentTab(doc, entry, options)) {
+    return true;
+  }
   ctrl.openEditableBuffer(
     {
       document: doc,
@@ -2779,7 +2926,27 @@ async function handleOpenDocument(
     return true;
   }
 
+  // In-flight deduplication: prevent rapid double-click / double-open races from
+  // spawning duplicate Rust document sessions or sandboxed LOK worker processes.
+  const inFlightKey = `${workspaceId}\0${resourceId}`;
+  const existingInFlight = inFlightDocumentOpens.get(inFlightKey);
+  if (existingInFlight) {
+    const ok = await existingInFlight;
+    if (ok) {
+      const openedTab = tabWorkspace.findTabByResource(workspaceId, resourceId);
+      if (openedTab) {
+        if (hint?.openToSide) {
+          tabWorkspace.openTabToSide(openedTab.tabId);
+        } else {
+          tabWorkspace.activateTab(openedTab.tabId);
+        }
+      }
+    }
+    return ok;
+  }
+
   let openedSuccessfully = false;
+  const openPromise = (async (): Promise<boolean> => {
   const openContext = hint?.filename
     ? `open ‘${hint.filename}’`
     : "open this document";
@@ -2833,7 +3000,7 @@ async function handleOpenDocument(
         return;
       }
       if (!isWikiDocumentStillEligibleForDisplay(doc)) {
-        wikiController.purgeLocalOnly("session_inactive", false);
+        handleIneligibleWikiDocument(docId);
         return;
       }
       const ctrl = createPerTabWikiController(docId);
@@ -2843,7 +3010,10 @@ async function handleOpenDocument(
         controller: ctrl,
         paneEl: ctrl.getElement(),
       };
-      registerDocumentTab(doc, entry, { openToSide: hint.openToSide });
+      if (!registerDocumentTab(doc, entry, { openToSide: hint.openToSide })) {
+        openedSuccessfully = true;
+        return;
+      }
       ctrl.openEditableBuffer(
         opened,
         workspaceBrowser.getActiveTree(),
@@ -2874,7 +3044,7 @@ async function handleOpenDocument(
       }
       if (lokStatus) {
         showToast(
-          "LibreOfficeKit runtime is unavailable — opening in the built-in structured editor.",
+          "Full document editor is unavailable — opening in the basic editor.",
           "info",
         );
       }
@@ -2945,9 +3115,14 @@ async function handleOpenDocument(
       placeholderEntry.docId = docId;
       await refreshSnapshot(new Set([docId]));
       if (tabEditor.getActiveDocumentId() === docId) {
-        registerDocumentTab(doc, placeholderEntry, {
-          openToSide: hint.openToSide,
-        });
+        if (
+          !registerDocumentTab(doc, placeholderEntry, {
+            openToSide: hint.openToSide,
+          })
+        ) {
+          openedSuccessfully = true;
+          return;
+        }
         renderEditorTabWrapper(placeholderEntry);
         openedSuccessfully = true;
       } else if (tabEditor.getBlockedDocumentId() === docId) {
@@ -3002,7 +3177,7 @@ async function handleOpenDocument(
         return;
       }
       if (!isWikiDocumentStillEligibleForDisplay(doc)) {
-        wikiController.purgeLocalOnly("session_inactive", false);
+        handleIneligibleWikiDocument(docId);
         return;
       }
       if (doc.access_mode === "editable") {
@@ -3020,15 +3195,17 @@ async function handleOpenDocument(
           controller: ctrl,
           paneEl: ctrl.getElement(),
         };
-        registerDocumentTab(doc, entry, { openToSide: hint?.openToSide });
+        if (!registerDocumentTab(doc, entry, { openToSide: hint?.openToSide })) {
+          openedSuccessfully = true;
+          return;
+        }
         const descriptor = await ctrl.openViewOnlyDocument(
           docId,
           state.session?.session_id,
           workspaceBrowser.getActiveTree(),
         );
         if (descriptor && !isWikiDocumentStillEligibleForDisplay(doc)) {
-          cleanupClosedTabLocally(docId);
-          wikiController.purgeLocalOnly("session_inactive", false);
+          handleIneligibleWikiDocument(docId);
           return;
         }
         if (descriptor) {
@@ -3081,7 +3258,10 @@ async function handleOpenDocument(
         controller: ctrl,
         paneEl: ctrl.getElement(),
       };
-      registerDocumentTab(doc, entry, { openToSide: hint?.openToSide });
+      if (!registerDocumentTab(doc, entry, { openToSide: hint?.openToSide })) {
+        openedSuccessfully = true;
+        return;
+      }
       const descriptor = await ctrl.openDocument(
         docId,
         state.session?.session_id,
@@ -3098,6 +3278,16 @@ async function handleOpenDocument(
     openedSuccessfully = true;
   });
   return openedSuccessfully;
+  })();
+
+  inFlightDocumentOpens.set(inFlightKey, openPromise);
+  try {
+    return await openPromise;
+  } finally {
+    if (inFlightDocumentOpens.get(inFlightKey) === openPromise) {
+      inFlightDocumentOpens.delete(inFlightKey);
+    }
+  }
 }
 
 async function handleOpenInMarkdownWiki(
@@ -3135,7 +3325,7 @@ async function handleOpenInMarkdownWiki(
       return;
     }
     if (!isWikiDocumentStillEligibleForDisplay(doc)) {
-      wikiController.purgeLocalOnly("session_inactive", false);
+      handleIneligibleWikiDocument(docId);
       return;
     }
     if (doc.access_mode === "editable") {
@@ -3148,15 +3338,16 @@ async function handleOpenInMarkdownWiki(
         controller: ctrl,
         paneEl: ctrl.getElement(),
       };
-      registerDocumentTab(doc, entry);
+      if (!registerDocumentTab(doc, entry)) {
+        return;
+      }
       const descriptor = await ctrl.openViewOnlyDocument(
         docId,
         state.session?.session_id,
         workspaceBrowser.getActiveTree(),
       );
       if (descriptor && !isWikiDocumentStillEligibleForDisplay(doc)) {
-        cleanupClosedTabLocally(docId);
-        wikiController.purgeLocalOnly("session_inactive", false);
+        handleIneligibleWikiDocument(docId);
         return;
       }
       if (!descriptor) {
@@ -3202,7 +3393,9 @@ async function handleOpenInSecureViewer(
       controller: ctrl,
       paneEl: ctrl.getElement(),
     };
-    registerDocumentTab(doc, entry);
+    if (!registerDocumentTab(doc, entry)) {
+      return;
+    }
     const descriptor = await ctrl.openDocument(
       documentSessionId,
       state.session?.session_id,
@@ -3298,7 +3491,9 @@ async function openOfficeDocumentInLok(
       controller: ctrl,
       paneEl: ctrl.getElement(),
     };
-    registerDocumentTab(doc, entry, options);
+    if (!registerDocumentTab(doc, entry, options)) {
+      return true;
+    }
     const openedInUi = await ctrl.openOpenedDocument(
       opened,
       state.session?.session_id,
@@ -3349,7 +3544,9 @@ async function handleOpenExistingInLok(
         controller: ctrl,
         paneEl: ctrl.getElement(),
       };
-      registerDocumentTab(doc, entry);
+      if (!registerDocumentTab(doc, entry)) {
+        return;
+      }
       const openedInUi = await ctrl.openOpenedDocument(
         opened,
         state.session?.session_id,

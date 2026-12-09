@@ -767,12 +767,18 @@ test("Multiple EditorViewportController instances maintain isolated save control
 // ---------------------------------------------------------------------------
 
 test("Static CSP, semantic CSS token, main.ts multi-tab wiring, and frozen security config audit", () => {
-  const tabTsRaw = fs.readFileSync(path.join(UI_ROOT, "src", "tabWorkspace.ts"), "utf8");
+  const tabTsRaw = fs
+    .readFileSync(path.join(UI_ROOT, "src", "tabWorkspace.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
   const tabTs = tabTsRaw
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\/\/.*$/gm, "");
-  const tabCss = fs.readFileSync(path.join(UI_ROOT, "src", "tabWorkspace.css"), "utf8");
-  const mainTs = fs.readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8");
+  const tabCss = fs
+    .readFileSync(path.join(UI_ROOT, "src", "tabWorkspace.css"), "utf8")
+    .replace(/\r\n/g, "\n");
+  const mainTs = fs
+    .readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n");
 
   // tabWorkspace.ts must be 100% CSP-safe and zero-.css-import
   const forbiddenInTabTs = [
@@ -826,7 +832,7 @@ test("Static CSP, semantic CSS token, main.ts multi-tab wiring, and frozen secur
     "tabWorkspace.css must suppress document tabs under @media print",
   );
 
-  // main.ts Wave 3 wiring checks
+  // main.ts Wave 3 wiring checks (including persistent shell & in-flight open dedup)
   assert.ok(mainTs.includes('import "./tabWorkspace.css";'));
   assert.ok(mainTs.includes("setWindowFullscreen"));
   assert.ok(mainTs.includes("new TabWorkspaceManager("));
@@ -834,20 +840,345 @@ test("Static CSP, semantic CSS token, main.ts multi-tab wiring, and frozen secur
   assert.ok(mainTs.includes("close_previous_editor_sessions: false"));
   assert.ok(mainTs.includes("getSharedPrintAndDlpCoordinator"));
   assert.ok(mainTs.includes("requiresStepUp: true"));
+  assert.ok(
+    mainTs.includes("persistentWorkspaceShell"),
+    "main.ts must mount a persistent authenticated shell without detaching #veil-doc-workspace-pane on routine renders",
+  );
+  assert.ok(
+    mainTs.includes("inFlightDocumentOpens"),
+    "main.ts must deduplicate concurrent in-flight document opens",
+  );
   assert.equal(
     /Veil Office Suite/.test(mainTs),
     false,
     "main.ts must not reintroduce technical Veil Office Suite branding",
   );
+  assert.equal(
+    /LibreOfficeKit runtime is unavailable/.test(mainTs),
+    false,
+    "main.ts must not expose LibreOfficeKit engineering jargon in user-facing toasts",
+  );
 
   // Frozen desktop capability must NOT grant core:window:* permissions
-  const capJson = fs.readFileSync(
-    path.join(DESKTOP_ROOT, "capabilities", "desktop-core.json"),
-    "utf8",
-  );
+  const capJson = fs
+    .readFileSync(
+      path.join(DESKTOP_ROOT, "capabilities", "desktop-core.json"),
+      "utf8",
+    )
+    .replace(/\r\n/g, "\n");
   assert.equal(
     /core:window:/.test(capJson),
     false,
     "capabilities/desktop-core.json must remain frozen with zero core:window:* permissions",
   );
 });
+
+// ---------------------------------------------------------------------------
+// 9. Iteration 2 Regression Tests (HIGH-1, HIGH-5, HIGH-6, MEDIUM-1, MEDIUM-3, MEDIUM-4)
+// ---------------------------------------------------------------------------
+
+test("[Wave 3 HIGH-1 & HIGH-6] updateTabMeta avoids unnecessary tab-bar churn on status updates and Find-in-Document only focuses match on Enter", () => {
+  const dom = installFakeDom();
+  try {
+    let stateChanges = 0;
+    const searchCalls = [];
+    const mgr = new TabWorkspaceManager({
+      onStateChanged: () => {
+        stateChanges += 1;
+      },
+      onCloseTabConfirmed: () => {},
+      onInDocSearch: (tabId, query, focusMatch) => {
+        searchCalls.push({ tabId, query, focusMatch });
+      },
+    });
+
+    const desc = makeTabDesc("doc-wiki-1", "Notes.md", {
+      kind: "wiki",
+      accessMode: "editable",
+      watermarkVerified: false,
+    });
+    const refs = mgr.createDocumentTabPane(desc, document.createElement("div"));
+    mgr.openOrFocusTab(desc, refs.paneEl);
+
+    const beforeUpdates = stateChanges;
+    // Updating statusSummary / zoom / watermarkVerified updates header in place WITHOUT firing onStateChanged
+    assert.equal(
+      mgr.updateTabMeta("doc-wiki-1", { statusSummary: "42 words · Markdown" }),
+      true,
+    );
+    assert.equal(mgr.updateTabMeta("doc-wiki-1", { zoom: 1.25 }), true);
+    assert.equal(
+      mgr.updateTabMeta("doc-wiki-1", { watermarkVerified: true }),
+      true,
+    );
+    assert.equal(
+      stateChanges,
+      beforeUpdates,
+      "non-tab-bar metadata updates must NOT churn full tab-bar re-renders",
+    );
+    assert.equal(refs.statusTextEl.textContent, "42 words · Markdown");
+
+    // Updating dirty or filename DOES notify onStateChanged so the tab strip updates
+    assert.equal(mgr.updateTabMeta("doc-wiki-1", { dirty: true }), true);
+    assert.equal(stateChanges, beforeUpdates + 1);
+    assert.equal(mgr.updateTabMeta("doc-wiki-1", { filename: "Renamed.md" }), true);
+    assert.equal(stateChanges, beforeUpdates + 2);
+
+    // Find-in-Document: typing ("input") passes focusMatch=false; pressing Enter passes focusMatch=true
+    refs.searchInputEl.value = "hello";
+    refs.searchInputEl.dispatchEvent({ type: "input" });
+    refs.searchInputEl.dispatchEvent({ type: "keydown", key: "Enter" });
+    assert.deepEqual(searchCalls, [
+      { tabId: "doc-wiki-1", query: "hello", focusMatch: false },
+      { tabId: "doc-wiki-1", query: "hello", focusMatch: true },
+    ]);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[Wave 3 HIGH-5 & MEDIUM-1] Split View Ctrl+S is not blocked by unfocused sibling View-Only pane, and View-Only DLP allows right-click contextmenu on .veil-tab-bar", () => {
+  const dom = installFakeDom();
+  try {
+    const mgr = new TabWorkspaceManager({
+      onStateChanged: () => {},
+      onCloseTabConfirmed: () => {},
+    });
+
+    const editDesc = makeTabDesc("doc-edit", "Report.md", {
+      kind: "wiki",
+      accessMode: "editable",
+    });
+    const pdfDesc = makeTabDesc("doc-pdf", "Board.pdf", {
+      kind: "viewer",
+      accessMode: "view_only",
+    });
+    const editRefs = mgr.createDocumentTabPane(editDesc, document.createElement("div"));
+    const pdfViewerRoot = document.createElement("div");
+    const pdfRefs = mgr.createDocumentTabPane(pdfDesc, pdfViewerRoot);
+
+    mgr.openOrFocusTab(editDesc, editRefs.paneEl);
+    mgr.openOrFocusTab(pdfDesc, pdfRefs.paneEl, { openToSide: true });
+
+    // Focus the editable pane (primary) in Split View
+    editRefs.paneEl.dispatchEvent({ type: "pointerdown" });
+    assert.equal(mgr.getFocusedPaneTabId(), "doc-edit");
+
+    const coord = new PrintAndDlpCoordinator(dom.fakeDocument, dom.fakeWindow);
+    const blockedActions = [];
+    const pdfLease = coord.acquireViewOnlyDlpGuard({
+      viewerRoot: pdfViewerRoot,
+      devtoolsDisabled: true,
+      // Strict focus check matching main.ts:isTabPaneCurrentlyActive
+      isActivePane: () =>
+        !mgr.isFilesTabActive() && mgr.getFocusedPaneTabId() === "doc-pdf",
+      onBlockedAction: (action) => blockedActions.push(action),
+      onBeforePrint: () => {},
+    });
+
+    // 1. Body-level Ctrl+S while Editable pane is focused must NOT be blocked by unfocused PDF sibling
+    const bodyTarget = document.createElement("div");
+    let savePrevented = false;
+    dom.fakeWindow.dispatchEvent({
+      type: "keydown",
+      key: "s",
+      code: "KeyS",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      target: bodyTarget,
+      preventDefault() {
+        savePrevented = true;
+      },
+      stopImmediatePropagation() {},
+    });
+    assert.equal(
+      savePrevented,
+      false,
+      "Ctrl+S meant for the focused Editable pane must NOT be blocked by unfocused View-Only sibling",
+    );
+    assert.deepEqual(blockedActions, []);
+
+    // 2. Direct interaction inside the unfocused visible PDF pane IS still blocked
+    let pdfCopyPrevented = false;
+    dom.fakeWindow.dispatchEvent({
+      type: "keydown",
+      key: "c",
+      code: "KeyC",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      target: pdfViewerRoot,
+      preventDefault() {
+        pdfCopyPrevented = true;
+      },
+      stopImmediatePropagation() {},
+    });
+    assert.equal(pdfCopyPrevented, true);
+    assert.deepEqual(blockedActions, ["clipboard_copy"]);
+
+    // 3. Switch focus to PDF tab: right-clicking a tab inside .veil-tab-bar MUST be allowed,
+    //    while right-clicking inside pdfViewerRoot MUST remain blocked!
+    pdfRefs.paneEl.dispatchEvent({ type: "pointerdown" });
+    assert.equal(mgr.getFocusedPaneTabId(), "doc-pdf");
+
+    const tabBar = mgr.renderTabBar();
+    const tabBtn = tabBar.querySelector('[data-tab-id="doc-pdf"]');
+    assert.ok(tabBtn, "tab bar must render tab button");
+
+    let tabBarCtxPrevented = false;
+    dom.fakeDocument.dispatchEvent({
+      type: "contextmenu",
+      target: tabBtn,
+      preventDefault() {
+        tabBarCtxPrevented = true;
+      },
+      stopImmediatePropagation() {},
+    });
+    assert.equal(
+      tabBarCtxPrevented,
+      false,
+      "right-click contextmenu on .veil-tab-bar must NOT be swallowed by view-only DLP",
+    );
+
+    let viewerCtxPrevented = false;
+    dom.fakeDocument.dispatchEvent({
+      type: "contextmenu",
+      target: pdfViewerRoot,
+      preventDefault() {
+        viewerCtxPrevented = true;
+      },
+      stopImmediatePropagation() {},
+    });
+    assert.equal(
+      viewerCtxPrevented,
+      true,
+      "right-click contextmenu inside view-only viewerRoot must remain strictly blocked",
+    );
+
+    pdfLease.release();
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[Wave 3 MEDIUM-3] dirty-close modal recovers cleanly without deadlocking when onSaveTab rejects", async () => {
+  const dom = installFakeDom();
+  try {
+    const closedIds = [];
+    let shouldThrow = true;
+    const mgr = new TabWorkspaceManager({
+      onStateChanged: () => {},
+      onSaveTab: async () => {
+        if (shouldThrow) {
+          throw new Error("simulated transport rejection");
+        }
+        return true;
+      },
+      onCloseTabConfirmed: (id) => {
+        closedIds.push(id);
+      },
+    });
+
+    const d1 = makeTabDesc("doc-throw-1", "Budget.xlsx", { dirty: true });
+    mgr.openOrFocusTab(d1, mgr.createDocumentTabPane(d1, document.createElement("div")).paneEl);
+
+    // 1. single_tab rejection must reset busy=false, show safe error, and allow Cancel/Discard/Retry
+    assert.equal(await mgr.requestCloseTab("doc-throw-1"), "prompted");
+    const saved1 = await mgr.resolveDirtyClosePrompt("save");
+    assert.equal(saved1, false);
+    const promptAfterSingleErr = mgr.getDirtyClosePrompt();
+    assert.ok(promptAfterSingleErr, "prompt must remain open after save rejection");
+    assert.equal(promptAfterSingleErr.busy, false, "prompt.busy MUST reset to false");
+    assert.ok(promptAfterSingleErr.error, "safe error banner must be populated");
+
+    // Cancel must still work (proving modal is NOT deadlocked)
+    assert.equal(await mgr.resolveDirtyClosePrompt("cancel"), false);
+    assert.equal(mgr.getDirtyClosePrompt(), null);
+    assert.equal(mgr.getTabs().length, 1);
+
+    // 2. window_close rejection must also reset busy=false and allow Cancel
+    assert.equal(mgr.requestWindowClose(), false);
+    const savedWin = await mgr.resolveDirtyClosePrompt("save");
+    assert.equal(savedWin, false);
+    const promptAfterWinErr = mgr.getDirtyClosePrompt();
+    assert.ok(promptAfterWinErr);
+    assert.equal(promptAfterWinErr.busy, false, "window_close prompt.busy MUST reset to false");
+    assert.ok(promptAfterWinErr.error);
+
+    // Retry succeeds cleanly once transport recovers
+    shouldThrow = false;
+    assert.equal(await mgr.resolveDirtyClosePrompt("save"), true);
+    assert.equal(mgr.getDirtyClosePrompt(), null);
+    assert.deepEqual(closedIds, []);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[Wave 3 MEDIUM-4] Split View divider drag listeners and .is-dragging state are cleaned up on teardown, collapse, and Files switch", () => {
+  const dom = installFakeDom();
+  try {
+    let stateChanges = 0;
+    const mgr = new TabWorkspaceManager({
+      onStateChanged: () => {
+        stateChanges += 1;
+      },
+      onCloseTabConfirmed: () => {},
+    });
+
+    const d1 = makeTabDesc("doc-drag-1", "A.docx");
+    const d2 = makeTabDesc("doc-drag-2", "B.xlsx");
+    mgr.openOrFocusTab(d1, mgr.createDocumentTabPane(d1, document.createElement("div")).paneEl);
+    mgr.openOrFocusTab(d2, mgr.createDocumentTabPane(d2, document.createElement("div")).paneEl, {
+      openToSide: true,
+    });
+
+    const stage = document.createElement("div");
+    mgr.syncDocumentStageDom(stage);
+    const divider = stage.querySelector('[data-split-divider="true"]');
+    assert.ok(divider, "Split View divider must be mounted");
+
+    // Start dragging the divider
+    divider.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 1 });
+    assert.equal(divider.classList.contains("is-dragging"), true);
+
+    // Global teardown mid-drag MUST clear .is-dragging and detach window pointer listeners
+    mgr.purgeAllForGlobalTeardown();
+    assert.equal(divider.classList.contains("is-dragging"), false);
+
+    const stateChangesAfterPurge = stateChanges;
+    const ratioAfterPurge = mgr.getSplitRatioPercent();
+    dom.fakeWindow.dispatchEvent({ type: "pointermove", clientX: 350 });
+    assert.equal(
+      mgr.getSplitRatioPercent(),
+      ratioAfterPurge,
+      "stray pointermove after global teardown must not mutate split ratio",
+    );
+    assert.equal(
+      stateChanges,
+      stateChangesAfterPurge,
+      "stray pointermove after global teardown must not fire onStateChanged",
+    );
+
+    // Reopen 2 tabs, start dragging, and switch to Files -> must also clean up drag listeners
+    mgr.openOrFocusTab(d1, mgr.createDocumentTabPane(d1, document.createElement("div")).paneEl);
+    mgr.openOrFocusTab(d2, mgr.createDocumentTabPane(d2, document.createElement("div")).paneEl, {
+      openToSide: true,
+    });
+    mgr.syncDocumentStageDom(stage);
+    divider.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 2 });
+    assert.equal(divider.classList.contains("is-dragging"), true);
+    mgr.activateTab(FILES_TAB_ID);
+    assert.equal(divider.classList.contains("is-dragging"), false);
+
+    const stateChangesAfterFiles = stateChanges;
+    dom.fakeWindow.dispatchEvent({ type: "pointermove", clientX: 650 });
+    assert.equal(stateChanges, stateChangesAfterFiles);
+  } finally {
+    dom.restore();
+  }
+});
+

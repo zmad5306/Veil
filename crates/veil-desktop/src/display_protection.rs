@@ -1389,6 +1389,7 @@ pub async fn verify_display_protection(
             .ensure_sensitive_document_access_allowed()
             .is_err()
         {
+            crate::ipc::exit_main_window_fullscreen_best_effort(window.app_handle());
             let _summary = handle_display_protection_loss(
                 &state,
                 &display_protection,

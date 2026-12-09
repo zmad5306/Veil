@@ -1097,7 +1097,7 @@ export class MarkdownWikiController {
     return `${words} words · ${modeLabel}`;
   }
 
-  public findInDocument(query: string): number {
+  public findInDocument(query: string, focusMatch = false): number {
     const q = query.trim().toLowerCase();
     if (!q) {
       return 0;
@@ -1113,7 +1113,7 @@ export class MarkdownWikiController {
       count += 1;
       pos = idx + q.length;
     }
-    if (count > 0 && this.mode === "editable") {
+    if (focusMatch && count > 0 && this.mode === "editable") {
       const firstIdx = text.indexOf(q);
       if (
         typeof this.editorTextareaEl.focus === "function" &&

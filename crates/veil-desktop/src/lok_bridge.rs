@@ -2878,12 +2878,14 @@ impl LokBridgeManager {
         if let Err(err) =
             self.verify_post_op_and_emit_events(state, sink, open_token, initial_events)
         {
-            let _ = self.force_kill_document_if_epoch(
+            let (removed_our_epoch, _) = self.force_kill_document_if_epoch(
                 doc_id,
                 session_epoch,
                 "open_final_toctou_failed",
             );
-            let _ = editor_io.close_channel(doc_id);
+            if removed_our_epoch || !self.is_document_active(doc_id) {
+                let _ = editor_io.close_channel(doc_id);
+            }
             return Err(err);
         }
 

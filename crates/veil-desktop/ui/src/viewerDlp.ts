@@ -976,6 +976,12 @@ export class PrintAndDlpCoordinator {
   };
 
   private readonly onViewOnlyContextMenu = (event: DlpEventLike): void => {
+    if (
+      !this.findLeaseForTarget(event.target) &&
+      this.isInsideTabBar(event.target)
+    ) {
+      return;
+    }
     const lease = this.resolveScopedViewOnlyLease(event.target);
     if (!lease) {
       return;
@@ -1087,6 +1093,23 @@ export class PrintAndDlpCoordinator {
     }
     try {
       return Boolean(maybeEl.closest('[data-tab-access-mode="editable"]'));
+    } catch {
+      return false;
+    }
+  }
+
+  private isInsideTabBar(target: unknown): boolean {
+    if (!target || typeof target !== "object") {
+      return false;
+    }
+    const maybeEl = target as {
+      closest?: (selector: string) => unknown;
+    };
+    if (typeof maybeEl.closest !== "function") {
+      return false;
+    }
+    try {
+      return Boolean(maybeEl.closest(".veil-tab-bar"));
     } catch {
       return false;
     }

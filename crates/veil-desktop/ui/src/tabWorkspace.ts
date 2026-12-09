@@ -117,7 +117,7 @@ export interface TabWorkspaceCallbacks {
   onFocusModeChanged?: (focusMode: boolean) => void;
   onOpenSecuritySettings?: () => void;
   onShareTab?: (tab: DocumentTabDescriptor) => void;
-  onInDocSearch?: (tabId: string, query: string) => void;
+  onInDocSearch?: (tabId: string, query: string, focusMatch: boolean) => void;
   onZoomChange?: (tabId: string, zoom: number) => void;
   onToast?: (message: string, tone?: ToastTone) => void;
   onWindowCloseApproved?: () => void;
@@ -302,6 +302,7 @@ export class TabWorkspaceManager {
   private secondarySlotEl: HTMLElement | null = null;
   private hiddenPoolEl: HTMLElement | null = null;
   private isDraggingSplit = false;
+  private activeSplitDragCleanup: (() => void) | null = null;
 
   constructor(callbacks: TabWorkspaceCallbacks) {
     this.callbacks = callbacks;
@@ -456,11 +457,11 @@ export class TabWorkspaceManager {
     searchInputEl.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
-        this.callbacks.onInDocSearch?.(desc.tabId, searchInputEl.value);
+        this.callbacks.onInDocSearch?.(desc.tabId, searchInputEl.value, true);
       }
     });
     searchInputEl.addEventListener("input", () => {
-      this.callbacks.onInDocSearch?.(desc.tabId, searchInputEl.value);
+      this.callbacks.onInDocSearch?.(desc.tabId, searchInputEl.value, false);
     });
     searchWrap.appendChild(searchInputEl);
     centerGroup.appendChild(searchWrap);
@@ -748,9 +749,11 @@ export class TabWorkspaceManager {
       return false;
     }
     let changed = false;
+    let tabBarChanged = false;
     if (patch.dirty !== undefined && tab.dirty !== patch.dirty) {
       tab.dirty = patch.dirty;
       changed = true;
+      tabBarChanged = true;
     }
     if (patch.zoom !== undefined && tab.zoom !== patch.zoom) {
       tab.zoom = patch.zoom;
@@ -780,6 +783,7 @@ export class TabWorkspaceManager {
     if (patch.filename !== undefined && tab.filename !== patch.filename) {
       tab.filename = patch.filename;
       changed = true;
+      tabBarChanged = true;
     }
 
     if (!changed) {
@@ -789,7 +793,9 @@ export class TabWorkspaceManager {
     if (refs) {
       this.syncHeaderChromeForTab(tab, refs);
     }
-    this.callbacks.onStateChanged();
+    if (tabBarChanged) {
+      this.callbacks.onStateChanged();
+    }
     return true;
   }
 
@@ -798,6 +804,7 @@ export class TabWorkspaceManager {
     this.tabContextMenuTabId = null;
 
     if (tabId === FILES_TAB_ID) {
+      this.activeSplitDragCleanup?.();
       const wasFocus = this.focusMode;
       this.activeTabId = FILES_TAB_ID;
       this.focusedPaneTabId = FILES_TAB_ID;
@@ -883,6 +890,7 @@ export class TabWorkspaceManager {
     }
 
     if (this.isSplitViewActive()) {
+      this.activeSplitDragCleanup?.();
       this.splitSecondaryTabId = null;
       this.focusedPaneTabId = this.activeTabId;
       this.syncAllPaneHeaders();
@@ -1051,9 +1059,14 @@ export class TabWorkspaceManager {
     this.callbacks.onStateChanged();
 
     if (prompt.kind === "single_tab") {
-      const ok = this.callbacks.onSaveTab
-        ? await this.callbacks.onSaveTab(prompt.tabId)
-        : false;
+      let ok = false;
+      if (this.callbacks.onSaveTab) {
+        try {
+          ok = await this.callbacks.onSaveTab(prompt.tabId);
+        } catch {
+          ok = false;
+        }
+      }
       if (this.dirtyClosePrompt !== prompt) {
         return false;
       }
@@ -1076,9 +1089,14 @@ export class TabWorkspaceManager {
       if (!tab || !tab.dirty) {
         continue;
       }
-      const ok = this.callbacks.onSaveTab
-        ? await this.callbacks.onSaveTab(dirtyId)
-        : false;
+      let ok = false;
+      if (this.callbacks.onSaveTab) {
+        try {
+          ok = await this.callbacks.onSaveTab(dirtyId);
+        } catch {
+          ok = false;
+        }
+      }
       if (this.dirtyClosePrompt !== prompt) {
         return false;
       }
@@ -1170,6 +1188,9 @@ export class TabWorkspaceManager {
       this.focusMode = false;
       this.callbacks.onFocusModeChanged?.(false);
     }
+    if (!this.isSplitViewActive()) {
+      this.activeSplitDragCleanup?.();
+    }
 
     this.syncAllPaneHeaders();
     this.callbacks.onTabActivated?.(this.activeTabId);
@@ -1182,6 +1203,7 @@ export class TabWorkspaceManager {
    * removes all document tabs, and returns active tab to `Files` for lock/logout/purge.
    */
   purgeAllForGlobalTeardown(): void {
+    this.activeSplitDragCleanup?.();
     const wasFocus = this.focusMode;
     this.focusMode = false;
     this.splitSecondaryTabId = null;
@@ -1495,6 +1517,9 @@ export class TabWorkspaceManager {
     }
 
     const splitActive = this.isSplitViewActive();
+    if (!splitActive) {
+      this.activeSplitDragCleanup?.();
+    }
     const primaryId =
       this.activeTabId !== FILES_TAB_ID ? this.activeTabId : null;
     const secondaryId = splitActive ? this.splitSecondaryTabId : null;
@@ -1560,22 +1585,35 @@ export class TabWorkspaceManager {
       this.setSplitRatioPercent(next);
     };
 
-    const stopDragging = (event: PointerEvent): void => {
-      if (!this.isDraggingSplit) {
-        return;
-      }
+    const cleanupActiveDrag = (pointerId?: number): void => {
       this.isDraggingSplit = false;
       divider.classList.remove("is-dragging");
-      try {
-        divider.releasePointerCapture?.(event.pointerId);
-      } catch {
-        // Ignore if pointer was not captured.
+      if (pointerId !== undefined) {
+        try {
+          divider.releasePointerCapture?.(pointerId);
+        } catch {
+          // Ignore if pointer was not captured.
+        }
       }
       if (typeof window !== "undefined") {
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("pointerup", stopDragging);
         window.removeEventListener("pointercancel", stopDragging);
       }
+      if (this.activeSplitDragCleanup === abortDrag) {
+        this.activeSplitDragCleanup = null;
+      }
+    };
+
+    const abortDrag = (): void => {
+      cleanupActiveDrag();
+    };
+
+    const stopDragging = (event: PointerEvent): void => {
+      if (!this.isDraggingSplit) {
+        return;
+      }
+      cleanupActiveDrag(event.pointerId);
     };
 
     divider.addEventListener("pointerdown", (event) => {
@@ -1583,8 +1621,10 @@ export class TabWorkspaceManager {
         return;
       }
       event.preventDefault();
+      this.activeSplitDragCleanup?.();
       this.isDraggingSplit = true;
       divider.classList.add("is-dragging");
+      this.activeSplitDragCleanup = abortDrag;
       try {
         divider.setPointerCapture?.(event.pointerId);
       } catch {

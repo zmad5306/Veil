@@ -949,11 +949,14 @@ export function attachWatermarkOverlay(
       if (!enforceSpecValidityOrFailClosed()) {
         return;
       }
-      if (!checkIntegrityInternal()) {
+      if (!checkDomStyleAndGeometryIntact()) {
         handleTamper("manual_refresh_integrity_check");
         return;
       }
-      drawWatermark();
+      const drewOk = drawWatermark();
+      if (!failClosed && (!drewOk || !checkIntegrityInternal())) {
+        handleTamper("manual_refresh_integrity_check");
+      }
     },
 
     verifyIntegrity(): boolean {
