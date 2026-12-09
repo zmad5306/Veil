@@ -57,6 +57,8 @@ use crate::{EncryptArgs, ListArgs, OpenArgs, ShareArgs, UpdateArgs};
 #[cfg(windows)]
 const WIN_GENERIC_WRITE: u32 = 0x4000_0000;
 #[cfg(windows)]
+const WIN_READ_CONTROL: u32 = 0x0002_0000;
+#[cfg(windows)]
 const WIN_WRITE_DAC: u32 = 0x0004_0000;
 #[cfg(windows)]
 const WIN_FILE_READ_ATTRIBUTES: u32 = 0x0080;
@@ -2691,8 +2693,10 @@ fn write_plaintext_export_anchored(
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt as _;
-            opts.access_mode(WIN_GENERIC_WRITE | WIN_WRITE_DAC | WIN_FILE_READ_ATTRIBUTES)
-                .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+            opts.access_mode(
+                WIN_GENERIC_WRITE | WIN_READ_CONTROL | WIN_WRITE_DAC | WIN_FILE_READ_ATTRIBUTES,
+            )
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
         }
 
         let mut tmp_file = opts.open(&tmp_path)?;

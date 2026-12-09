@@ -394,6 +394,10 @@ const MAX_SESSION_FILE_BYTES: usize = 1024 * 1024;
 #[cfg(windows)]
 const WIN_GENERIC_WRITE: u32 = 0x4000_0000;
 #[cfg(windows)]
+const WIN_FILE_GENERIC_READ: u32 = 0x0012_0089;
+#[cfg(windows)]
+const WIN_READ_CONTROL: u32 = 0x0002_0000;
+#[cfg(windows)]
 const WIN_WRITE_DAC: u32 = 0x0004_0000;
 #[cfg(windows)]
 const WIN_FILE_READ_ATTRIBUTES: u32 = 0x0080;
@@ -593,26 +597,41 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), CliError> {
         Err(err) => return Err(CliError::Io(err)),
     }
 
-    let dir_handle = open_dir_nofollow(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        let dir_handle = open_dir_nofollow(dir)?;
         // Handle-based fchmod avoids symlink TOCTOU and rejects non-owner directories with EPERM.
         dir_handle.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = dir_handle;
-        veil_sandbox::windows::apply_owner_only_protected_dacl(dir).map_err(|err| {
-            CliError::Config(format!(
-                "failed to apply owner-only Windows ACL to secure directory `{}`: {err}",
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Open the directory handle once without following reparse points and apply the
+        // inheritance-protected owner-only DACL directly on the verified handle.
+        let dir_handle = OpenOptions::new()
+            .access_mode(WIN_FILE_GENERIC_READ | WIN_READ_CONTROL | WIN_WRITE_DAC)
+            .custom_flags(WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)?;
+        let handle_meta = dir_handle.metadata()?;
+        if is_symlink_or_reparse(&handle_meta) || !handle_meta.is_dir() {
+            return Err(CliError::Config(format!(
+                "secure directory `{}` must be a real non-symlinked directory",
                 dir.display()
-            ))
-        })?;
+            )));
+        }
+        veil_sandbox::windows::apply_owner_only_protected_dacl_handle(&dir_handle, true).map_err(
+            |err| {
+                CliError::Config(format!(
+                    "failed to apply owner-only Windows ACL to secure directory `{}`: {err}",
+                    dir.display()
+                ))
+            },
+        )?;
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
-        let _ = dir_handle;
+        let _dir_handle = open_dir_nofollow(dir)?;
     }
 
     Ok(())
@@ -665,8 +684,10 @@ pub fn write_secure_file_atomic(target: &Path, contents: &[u8]) -> Result<(), Cl
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt as _;
-            opts.access_mode(WIN_GENERIC_WRITE | WIN_WRITE_DAC | WIN_FILE_READ_ATTRIBUTES)
-                .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+            opts.access_mode(
+                WIN_GENERIC_WRITE | WIN_READ_CONTROL | WIN_WRITE_DAC | WIN_FILE_READ_ATTRIBUTES,
+            )
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
         }
 
         let mut file = opts.open(&tmp_path)?;

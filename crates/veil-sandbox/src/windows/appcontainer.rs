@@ -686,8 +686,9 @@ pub fn apply_owner_only_protected_dacl(_path: &Path) -> Result<(), SandboxError>
 }
 
 /// Applies the same minimal inheritance-protected owner-only DACL directly to an already-open
-/// Windows [`std::fs::File`] handle (opened with `WRITE_DAC` permission), eliminating any
-/// TOCTOU window between file creation and secret writes.
+/// Windows [`std::fs::File`] handle (opened with `READ_CONTROL | WRITE_DAC` permission, plus
+/// `FILE_GENERIC_READ` when `is_dir` is `true` so `SetSecurityInfo` can propagate inheritable
+/// ACEs), eliminating any TOCTOU window between file creation and secret writes.
 #[cfg(target_os = "windows")]
 pub fn apply_owner_only_protected_dacl_handle(
     file: &std::fs::File,
@@ -2638,10 +2639,13 @@ mod win32_appcontainer {
 
     pub(super) fn apply_owner_only_protected_dacl_impl(path: &Path) -> Result<(), SandboxError> {
         use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, WRITE_DAC};
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 
+        // `SetSecurityInfo(SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION)`
+        // queries the current DACL (`READ_CONTROL`) and, on directories with inheritable ACEs,
+        // enumerates children (`FILE_LIST_DIRECTORY | SYNCHRONIZE`, included in `FILE_GENERIC_READ`).
         let file = fs::OpenOptions::new()
-            .access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+            .access_mode(FILE_GENERIC_READ | READ_CONTROL | WRITE_DAC)
             .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .map_err(|err| {
@@ -2811,8 +2815,9 @@ mod win32_appcontainer {
     ) -> Result<(), SandboxError> {
         use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
 
-        // SAFETY: `handle` is an open Win32 file/directory handle with `WRITE_DAC` and `new_dacl`
-        // is a valid ACL returned by `SetEntriesInAclW`.
+        // SAFETY: `handle` is an open Win32 file/directory handle with `READ_CONTROL | WRITE_DAC`
+        // (plus `FILE_GENERIC_READ` on directories) and `new_dacl` is a valid ACL returned by
+        // `SetEntriesInAclW`.
         let rc = unsafe {
             SetSecurityInfo(
                 handle,
@@ -2986,6 +2991,13 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn apply_owner_only_protected_dacl_sets_protected_flag_on_dir_and_file() {
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
+        };
+
         let unique = format!(
             "veil-owner-dacl-test-{}",
             std::time::SystemTime::now()
@@ -3001,6 +3013,20 @@ mod tests {
         apply_owner_only_protected_dacl(&dir).expect("apply protected DACL on dir");
         apply_owner_only_protected_dacl(&file_path).expect("apply protected DACL on file");
 
+        let handle_file_path = dir.join("handle-created.json");
+        let mut handle_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+            .open(&handle_file_path)
+            .expect("create file handle for handle-based protected DACL");
+        apply_owner_only_protected_dacl_handle(&handle_file, false)
+            .expect("apply protected DACL on open file handle");
+        handle_file
+            .write_all(b"{\"ok\":true}")
+            .expect("write handle-hardened file");
+        drop(handle_file);
+
         assert!(
             win32_appcontainer::query_path_dacl_is_protected(&dir).expect("query dir DACL control")
         );
@@ -3008,11 +3034,20 @@ mod tests {
             win32_appcontainer::query_path_dacl_is_protected(&file_path)
                 .expect("query file DACL control")
         );
-        // Owner can still read and remove the hardened file and directory.
+        assert!(
+            win32_appcontainer::query_path_dacl_is_protected(&handle_file_path)
+                .expect("query handle-hardened file DACL control")
+        );
+        // Owner can still read and remove the hardened files and directory.
         assert_eq!(
             std::fs::read(&file_path).expect("read hardened file"),
             b"{}"
         );
+        assert_eq!(
+            std::fs::read(&handle_file_path).expect("read handle-hardened file"),
+            b"{\"ok\":true}"
+        );
+        let _ = std::fs::remove_file(&handle_file_path);
         let _ = std::fs::remove_file(&file_path);
         let _ = std::fs::remove_dir(&dir);
     }
