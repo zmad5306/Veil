@@ -1173,7 +1173,7 @@ async fn cli_direct_nextcloud_webdav_full_lifecycle_basic_auth_zero_local_sync_r
         "/Board/Merger_Secret_2026.txt"
     );
     assert_eq!(inspect_json["plaintext_sha256"], expected_v1_sha256);
-    assert!(inspect_json["output_path"].is_null());
+    assert!(inspect_json["written_output_path"].is_null());
 
     // 6. `veil open --output <tmp>` -> works with ZERO local sync_root configured!
     let export_v1 = h.work_dir.path().join("exported_v1.txt");

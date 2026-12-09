@@ -654,6 +654,8 @@ impl StorageBackendConfig {
 
         let parsed = match explicit_backend.as_deref() {
             None => {
+                let allow_insecure_http =
+                    parse_env_bool(&lookup, "VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP", false)?;
                 let has_webdav_env = optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_USER")?
                     .is_some()
                     || optional_secret_env_no_control(&lookup, "VEIL_NEXTCLOUD_APP_PASSWORD")?
@@ -661,8 +663,7 @@ impl StorageBackendConfig {
                     || optional_secret_env_no_control(&lookup, "VEIL_NEXTCLOUD_BEARER_TOKEN")?
                         .is_some()
                     || optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_ROOT_PATH")?.is_some()
-                    || optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP")?
-                        .is_some()
+                    || allow_insecure_http
                     || optional_env_no_control(&lookup, "VEIL_NEXTCLOUD_CUSTOM_CA_PEM_PATH")?
                         .is_some();
                 if has_webdav_env {
@@ -1061,10 +1062,17 @@ impl StorageBackendConfig {
     ) -> Result<ConfiguredStorageBackend, DesktopError> {
         self.validate()?;
         match self {
-            Self::Nextcloud(None) => Err(DesktopError::Config(
-                "Nextcloud storage is not configured; set VEIL_NEXTCLOUD_URL, VEIL_NEXTCLOUD_USER, and VEIL_NEXTCLOUD_APP_PASSWORD (or VEIL_NEXTCLOUD_BEARER_TOKEN), or set VEIL_STORAGE_BACKEND=nextcloud-local with VEIL_SYNC_ROOT"
-                    .to_owned(),
-            )),
+            Self::Nextcloud(None) => {
+                tracing::warn!(
+                    "Nextcloud storage is not configured; set VEIL_NEXTCLOUD_URL, VEIL_NEXTCLOUD_USER, \
+                     and VEIL_NEXTCLOUD_APP_PASSWORD (or VEIL_NEXTCLOUD_BEARER_TOKEN), or set \
+                     VEIL_STORAGE_BACKEND=nextcloud-local with VEIL_SYNC_ROOT"
+                );
+                Err(DesktopError::Config(
+                    "Cloud storage is not configured yet. Connect Nextcloud or your cloud storage provider before opening encrypted workspaces."
+                        .to_owned(),
+                ))
+            }
             Self::Nextcloud(Some(cfg)) => {
                 let backend = Arc::new(NextcloudWebDavBackend::new((**cfg).clone())?);
                 Ok(ConfiguredStorageBackend::NextcloudWebDav(backend))
@@ -1075,8 +1083,11 @@ impl StorageBackendConfig {
                     .or(fallback_sync_root)
                     .map(Path::to_path_buf)
                     .ok_or_else(|| {
+                        tracing::warn!(
+                            "Nextcloud local sync folder is not configured; set VEIL_SYNC_ROOT or VEIL_NEXTCLOUD_SYNC_DIR"
+                        );
                         DesktopError::Config(
-                            "Nextcloud local sync root not configured; set VEIL_SYNC_ROOT or VEIL_NEXTCLOUD_SYNC_DIR"
+                            "Local Nextcloud folder is not configured yet. Select a synced folder before opening encrypted workspaces."
                                 .to_owned(),
                         )
                     })?;
@@ -1614,7 +1625,10 @@ impl DesktopAppState {
                     .to_owned(),
             ],
             server_url: self.api.base_url().to_owned(),
-            nextcloud_url: self.config.nextcloud_url.clone(),
+            nextcloud_url: match &self.config.storage_backend {
+                StorageBackendConfig::Nextcloud(Some(cfg)) => cfg.base_url.clone(),
+                _ => self.config.nextcloud_url.clone(),
+            },
             storage_backend: self.config.storage_backend.kind().to_owned(),
             storage_configured: self.is_storage_configured(),
             sync_root_configured: self.effective_nextcloud_sync_root().is_some(),
@@ -5837,6 +5851,75 @@ mod tests {
         assert!(
             webdav_state.discover_local_workspaces().is_empty(),
             "direct WebDAV mode must not scan local sync_root directories"
+        );
+
+        // 9. M8: VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP=false does NOT falsely activate WebDAV mode,
+        //    while malformed boolean strings fail closed.
+        let allow_false_cfg = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[("VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP", "false")]),
+            tmp.path().join("cfg-nc-allow-false"),
+        )
+        .unwrap();
+        assert!(matches!(
+            allow_false_cfg.storage_backend,
+            StorageBackendConfig::Nextcloud(None)
+        ));
+        assert!(matches!(
+            DesktopRuntimeConfig::from_env_lookup(
+                env_lookup(&[("VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP", "maybe")]),
+                tmp.path().join("cfg-nc-allow-bad"),
+            ),
+            Err(DesktopError::Config(_))
+        ));
+
+        // 10. Loopback-lookalike URLs are rejected even with VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP=true.
+        for lookalike in [
+            "http://localhost.evil.com",
+            "http://0.0.0.0:8088",
+            "http://[::]:8088",
+            "http://[::ffff:127.0.0.1]:8088",
+        ] {
+            assert!(
+                matches!(
+                    DesktopRuntimeConfig::from_env_lookup(
+                        env_lookup(&[
+                            ("VEIL_STORAGE_BACKEND", "nextcloud"),
+                            ("VEIL_NEXTCLOUD_URL", lookalike),
+                            ("VEIL_NEXTCLOUD_USER", "alice"),
+                            ("VEIL_NEXTCLOUD_APP_PASSWORD", "valid-pass"),
+                            ("VEIL_NEXTCLOUD_ALLOW_INSECURE_HTTP", "true"),
+                        ]),
+                        tmp.path().join("cfg-nc-lookalike"),
+                    ),
+                    Err(DesktopError::Config(_))
+                ),
+                "expected loopback-lookalike URL `{lookalike}` to be rejected"
+            );
+        }
+
+        // 11. app_status().nextcloud_url derives from active StorageBackendConfig::Nextcloud(Some(cfg)).
+        let mut derived_cfg = DesktopRuntimeConfig::from_env_lookup(
+            env_lookup(&[
+                ("VEIL_SERVER_URL", "https://api.example.com"),
+                (
+                    "VEIL_NEXTCLOUD_URL",
+                    "https://stale-placeholder.example.com",
+                ),
+            ]),
+            tmp.path().join("cfg-nc-derived-url"),
+        )
+        .unwrap();
+        derived_cfg.storage_backend = StorageBackendConfig::Nextcloud(Some(Box::new(
+            NextcloudWebDavConfig::with_app_password(
+                "https://active-cloud.example.com/nc",
+                "alice",
+                "valid-pass",
+            ),
+        )));
+        let derived_state = DesktopAppState::new(derived_cfg).unwrap();
+        assert_eq!(
+            derived_state.app_status().nextcloud_url,
+            "https://active-cloud.example.com/nc"
         );
     }
 

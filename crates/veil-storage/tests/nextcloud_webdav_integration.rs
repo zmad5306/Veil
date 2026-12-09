@@ -81,6 +81,12 @@ enum InjectedFault {
         status: StatusCode,
         retry_after: Option<String>,
     },
+    FailMethod {
+        method: String,
+        path_contains: Option<String>,
+        status: StatusCode,
+        retry_after: Option<String>,
+    },
     Redirect {
         status: StatusCode,
         location: String,
@@ -90,6 +96,7 @@ enum InjectedFault {
         status: StatusCode,
     },
     RawPropfindBody(Vec<u8>),
+    StreamingChunkedPropfindBody(Vec<Vec<u8>>),
     Force412OnMove,
 }
 
@@ -354,6 +361,21 @@ async fn handle_webdav_request(
                 }
                 return build_response(status, hdrs, Vec::new());
             }
+            InjectedFault::FailMethod {
+                method: ref target_method,
+                path_contains: ref target_sub,
+                status,
+                retry_after,
+            } if method == *target_method
+                && target_sub.as_deref().is_none_or(|sub| path.contains(sub)) =>
+            {
+                guard.faults.pop_front();
+                let mut hdrs = Vec::new();
+                if let Some(ra) = retry_after {
+                    hdrs.push((RETRY_AFTER.as_str(), ra));
+                }
+                return build_response(status, hdrs, Vec::new());
+            }
             InjectedFault::Redirect { status, location } => {
                 guard.faults.pop_front();
                 return build_response(status, vec![(LOCATION.as_str(), location)], Vec::new());
@@ -375,6 +397,18 @@ async fn handle_webdav_request(
                     raw,
                 );
             }
+            InjectedFault::StreamingChunkedPropfindBody(chunks) if method == "PROPFIND" => {
+                guard.faults.pop_front();
+                let stream =
+                    futures_util::stream::iter(chunks.into_iter().map(Ok::<Vec<u8>, io::Error>));
+                let mut resp = Response::new(Body::from_stream(stream));
+                *resp.status_mut() = StatusCode::MULTI_STATUS;
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/xml; charset=utf-8"),
+                );
+                return resp;
+            }
             InjectedFault::Force412OnMove if method == "MOVE" => {
                 guard.faults.pop_front();
                 return build_response(StatusCode::PRECONDITION_FAILED, vec![], Vec::new());
@@ -391,7 +425,7 @@ async fn handle_webdav_request(
                 guard.uploads.entry(path).or_default();
                 return build_response(StatusCode::CREATED, vec![], Vec::new());
             }
-            if guard.collections.contains(&path) {
+            if guard.collections.contains(&path) || guard.blobs.contains_key(&path) {
                 return build_response(StatusCode::METHOD_NOT_ALLOWED, vec![], Vec::new());
             }
             let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
@@ -456,20 +490,32 @@ async fn handle_webdav_request(
             let Some(dest_raw) = header_str(&headers, "destination") else {
                 return build_response(StatusCode::BAD_REQUEST, vec![], Vec::new());
             };
+            // RFC 4918 §9.9 & §10.4: `If-Match` / `If-None-Match` on `MOVE /.file` apply to the
+            // staging Request-URI (`/.file`), NOT `Destination`. Reject them strictly like SabreDAV.
+            if header_str(&headers, IF_MATCH.as_str()).is_some()
+                || header_str(&headers, IF_NONE_MATCH.as_str()).is_some()
+            {
+                return build_response(StatusCode::BAD_REQUEST, vec![], Vec::new());
+            }
             let dest_path = extract_destination_path(&dest_raw)
                 .trim_end_matches('/')
                 .to_owned();
 
             let existing = guard.blobs.get(&dest_path).cloned();
             let overwrite_f = header_str(&headers, "overwrite").as_deref() == Some("F");
-            let if_none_match =
-                header_str(&headers, IF_NONE_MATCH.as_str()).as_deref() == Some("*");
-            if (overwrite_f || if_none_match) && existing.is_some() {
+            if overwrite_f && existing.is_some() {
                 return build_response(StatusCode::PRECONDITION_FAILED, vec![], Vec::new());
             }
-            if let Some(if_match) = header_str(&headers, IF_MATCH.as_str()) {
-                let want = strip_etag_quotes(&if_match);
-                if existing.as_ref().is_none_or(|b| b.etag != want) {
+            if let Some(if_hdr) = header_str(&headers, "if") {
+                let Some((tagged_url, want_etag)) = parse_rfc4918_destination_if_header(&if_hdr)
+                else {
+                    return build_response(StatusCode::BAD_REQUEST, vec![], Vec::new());
+                };
+                let tagged_path = extract_destination_path(tagged_url)
+                    .trim_end_matches('/')
+                    .to_owned();
+                if tagged_path != dest_path || existing.as_ref().is_none_or(|b| b.etag != want_etag)
+                {
                     return build_response(StatusCode::PRECONDITION_FAILED, vec![], Vec::new());
                 }
             }
@@ -591,6 +637,24 @@ async fn handle_webdav_request(
                 return build_response(StatusCode::NOT_FOUND, vec![], Vec::new());
             }
 
+            if let Some(blob) = guard.blobs.get(&path) {
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{}</d:href><d:propstat><d:prop><d:getetag>&quot;{}&quot;</d:getetag><d:getcontentlength>{}</d:getcontentlength><d:getlastmodified>{}</d:getlastmodified><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                    xml_escape(&path),
+                    xml_escape(&blob.etag),
+                    blob.bytes.len(),
+                    xml_escape(&blob.last_modified),
+                );
+                return build_response(
+                    StatusCode::MULTI_STATUS,
+                    vec![(
+                        CONTENT_TYPE.as_str(),
+                        "application/xml; charset=utf-8".to_owned(),
+                    )],
+                    xml.into_bytes(),
+                );
+            }
+
             if !guard.collections.contains(&path) {
                 return build_response(StatusCode::NOT_FOUND, vec![], Vec::new());
             }
@@ -607,6 +671,18 @@ async fn handle_webdav_request(
         }
         _ => build_response(StatusCode::METHOD_NOT_ALLOWED, vec![], Vec::new()),
     }
+}
+
+fn parse_rfc4918_destination_if_header(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix('<')?;
+    let (url, after_url) = rest.split_once('>')?;
+    let cond = after_url.trim().strip_prefix("([")?.strip_suffix("])")?;
+    let etag = cond.strip_prefix('"')?.strip_suffix('"')?;
+    if url.is_empty() || etag.is_empty() {
+        return None;
+    }
+    Some((url, etag))
 }
 
 fn render_propfind_depth_1(state: &MockDavState, collection_path: &str) -> String {
@@ -1136,9 +1212,13 @@ fn assert_chunked_upload_v2_requests(server: &MockDavServer) {
         header_str(&upload_reqs[5].headers, "overwrite").as_deref(),
         Some("F")
     );
-    assert_eq!(
-        header_str(&upload_reqs[5].headers, IF_NONE_MATCH.as_str()).as_deref(),
-        Some("*")
+    assert!(
+        header_str(&upload_reqs[5].headers, IF_NONE_MATCH.as_str()).is_none(),
+        "RFC 4918: MOVE /.file must NOT send If-None-Match"
+    );
+    assert!(
+        header_str(&upload_reqs[5].headers, IF_MATCH.as_str()).is_none(),
+        "RFC 4918: MOVE /.file must NOT send If-Match"
     );
 }
 
@@ -1208,7 +1288,7 @@ async fn chunked_upload_v2_assembles_atomically_and_cleans_up_staging_on_all_err
     assert_eq!(server.lock().cleaned_upload_dirs.len(), 2);
     assert_eq!(server.lock().uploads.len(), 0);
 
-    // (c) 412 Precondition Failed on final MOVE triggers DELETE cleanup & preserves v1 bytes
+    // (c1) Stale ETag fails fast at preflight BEFORE creating staging dirs or uploading chunks
     let err = backend
         .put_blob_atomic(
             &addr,
@@ -1218,10 +1298,27 @@ async fn chunked_upload_v2_assembles_atomically_and_cleans_up_staging_on_all_err
         .await
         .unwrap_err();
     assert!(err.is_conflict());
+    assert_eq!(
+        server.lock().cleaned_upload_dirs.len(),
+        2,
+        "fail-fast preflight conflict must not allocate or leak a staging directory"
+    );
+    assert_eq!(server.lock().uploads.len(), 0);
+
+    // (c2) 412 Precondition Failed on final MOVE (Overwrite: F against existing blob) triggers DELETE cleanup
+    let err = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(vec![4_u8; 25]),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is_conflict());
     assert_eq!(server.lock().cleaned_upload_dirs.len(), 3);
     assert_eq!(server.lock().uploads.len(), 0);
 
-    // Verify original v1 blob remained completely untouched on all 3 failures
+    // Verify original v1 blob remained completely untouched on all failures
     let still_v1 = backend.get_blob(&addr).await.unwrap();
     assert_eq!(still_v1.metadata.version, meta_v1.version);
     assert_eq!(still_v1.stream.collect_all().await.unwrap(), payload);
@@ -2081,4 +2178,681 @@ async fn chunked_upload_v2_future_drop_cancellation_cleans_up_staging_and_preser
     let still_orig = backend.get_blob(&addr).await.unwrap();
     assert_eq!(still_orig.metadata.version, orig_meta.version);
     assert_eq!(still_orig.stream.collect_all().await.unwrap(), orig_bytes);
+}
+
+// ============================================================================
+// Scenario 14: RFC 4918 MOVE Preconditions, Concurrent ETag Race & Up-Front Validation
+// ============================================================================
+
+struct CountingPullStream {
+    pulls: Arc<AtomicUsize>,
+    payload: Option<Vec<u8>>,
+}
+
+impl AsyncByteStream for CountingPullStream {
+    fn poll_next_chunk(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Vec<u8>, StorageError>>> {
+        self.pulls.fetch_add(1, Ordering::SeqCst);
+        Poll::Ready(self.payload.take().map(Ok))
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn chunked_upload_v2_rfc4918_move_preconditions_concurrent_race_and_upfront_validation() {
+    let auth = basic_auth_value("alice", "pw-rfc4918");
+    let server = MockDavServer::start("", "alice", &auth).await.unwrap();
+
+    let cfg = NextcloudWebDavConfig::with_app_password(&server.base_url, "alice", "pw-rfc4918")
+        .with_allow_insecure_http(true)
+        .with_chunk_threshold_bytes(16)
+        .with_chunk_size_bytes(10)
+        .with_max_retries(0);
+    let backend = NextcloudWebDavBackend::new(cfg).unwrap();
+    let ws = WorkspaceId::new("ws_rfc4918_01").unwrap();
+    backend.mount_workspace(&ws).await.unwrap();
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_occ").unwrap());
+
+    // M2: Invalid WriteCondition::IfMatch token fails immediately BEFORE polling BlobStream!
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let invalid_tok = VersionToken::new("bad\"etag").unwrap();
+    let err = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_stream(CountingPullStream {
+                pulls: Arc::clone(&pulls),
+                payload: Some(vec![0x11_u8; 32]),
+            }),
+            WriteCondition::IfMatch(invalid_tok),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::InvalidVersionToken(_)));
+    assert_eq!(
+        pulls.load(Ordering::SeqCst),
+        0,
+        "invalid WriteCondition::IfMatch must fail before polling BlobStream"
+    );
+
+    // 1. IfNotExists -> Overwrite: F only (no If-None-Match, no If-Match, no If)
+    let v1_bytes = vec![0xA1_u8; 24];
+    let v1 = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(v1_bytes.clone()),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+    {
+        let s = server.lock();
+        let mv = s
+            .recorded
+            .iter()
+            .rev()
+            .find(|r| r.method == "MOVE")
+            .unwrap();
+        assert_eq!(header_str(&mv.headers, "overwrite").as_deref(), Some("F"));
+        assert!(header_str(&mv.headers, IF_NONE_MATCH.as_str()).is_none());
+        assert!(header_str(&mv.headers, IF_MATCH.as_str()).is_none());
+        assert!(header_str(&mv.headers, "if").is_none());
+    }
+
+    // 2. IfMatch(v1) -> Overwrite: T + RFC 4918 destination tagged-list `If: <dest> (["<etag>"])`
+    let v2_bytes = vec![0xB2_u8; 28];
+    let v2 = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(v2_bytes.clone()),
+            WriteCondition::IfMatch(v1.version.clone()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(v2.version, v1.version);
+    {
+        let s = server.lock();
+        let mv = s
+            .recorded
+            .iter()
+            .rev()
+            .find(|r| r.method == "MOVE")
+            .unwrap();
+        assert_eq!(header_str(&mv.headers, "overwrite").as_deref(), Some("T"));
+        assert!(header_str(&mv.headers, IF_MATCH.as_str()).is_none());
+        assert!(header_str(&mv.headers, IF_NONE_MATCH.as_str()).is_none());
+        let expected_dest = format!(
+            "{}/remote.php/dav/files/alice/Veil/{}/{}",
+            server.base_url,
+            ws.as_str(),
+            addr.blob_id.as_str()
+        );
+        let expected_if = format!("<{expected_dest}> ([\"{}\"])", v1.version.as_str());
+        assert_eq!(
+            header_str(&mv.headers, "if").as_deref(),
+            Some(expected_if.as_str())
+        );
+    }
+
+    // 3. Any -> Overwrite: T with NO If/If-Match/If-None-Match
+    let v3_bytes = vec![0xC3_u8; 22];
+    let v3 = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(v3_bytes.clone()),
+            WriteCondition::Any,
+        )
+        .await
+        .unwrap();
+    {
+        let s = server.lock();
+        let mv = s
+            .recorded
+            .iter()
+            .rev()
+            .find(|r| r.method == "MOVE")
+            .unwrap();
+        assert_eq!(header_str(&mv.headers, "overwrite").as_deref(), Some("T"));
+        assert!(header_str(&mv.headers, IF_MATCH.as_str()).is_none());
+        assert!(header_str(&mv.headers, IF_NONE_MATCH.as_str()).is_none());
+        assert!(header_str(&mv.headers, "if").is_none());
+    }
+
+    // 4. Concurrent ETag race between preflight check and MOVE /.file:
+    //    Gate chunk 00001 PUT, mutate target blob on server while upload is in flight,
+    //    then release gate -> MOVE /.file fails with 412 via `If` header and triggers DELETE cleanup.
+    let (arrived_tx, arrived_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    server.lock().gate = Some(RequestGate {
+        method: "PUT".to_owned(),
+        path_suffix: "/00001".to_owned(),
+        arrived_tx: Some(arrived_tx),
+        release_rx,
+        cancelled_flag: None,
+        cancelled_notify: None,
+    });
+
+    let backend_race = backend.clone();
+    let addr_race = addr.clone();
+    let expected_v3 = v3.version.clone();
+    let race_handle = tokio::spawn(async move {
+        backend_race
+            .put_blob_atomic(
+                &addr_race,
+                BlobStream::from_bytes(vec![0xD4_u8; 30]),
+                WriteCondition::IfMatch(expected_v3),
+            )
+            .await
+    });
+
+    timeout(Duration::from_secs(2), arrived_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Concurrent writer updates the target blob on the server after preflight passed!
+    let concurrent_bytes = vec![0xEE_u8; 12];
+    let blob_path = format!(
+        "/remote.php/dav/files/alice/Veil/{}/{}",
+        ws.as_str(),
+        addr.blob_id.as_str()
+    );
+    {
+        let mut s = server.lock();
+        s.blobs.insert(
+            blob_path,
+            StoredBlob {
+                bytes: concurrent_bytes.clone(),
+                etag: "concurrent-winner-etag".to_owned(),
+                last_modified: "Mon, 08 Dec 2026 12:05:00 GMT".to_owned(),
+            },
+        );
+    }
+    let _ = release_tx.send(());
+
+    let race_err = race_handle.await.unwrap().unwrap_err();
+    assert!(
+        race_err.is_conflict(),
+        "expected Conflict, got {race_err:?}"
+    );
+    assert_eq!(server.lock().uploads.len(), 0);
+    assert_eq!(server.lock().cleaned_upload_dirs.len(), 1);
+
+    let winner = backend.get_blob(&addr).await.unwrap();
+    assert_eq!(winner.metadata.version.as_str(), "concurrent-winner-etag");
+    assert_eq!(winner.stream.collect_all().await.unwrap(), concurrent_bytes);
+}
+
+// ============================================================================
+// Scenario 15: RetryPolicy — Never Retry Mutating Ops on Ambiguous 500/502/504
+// ============================================================================
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn retry_policy_never_retries_mutating_ops_on_ambiguous_5xx_and_zero_retry_cleanup() {
+    let auth = basic_auth_value("alice", "pw-retry-policy");
+    let server = MockDavServer::start("", "alice", &auth).await.unwrap();
+
+    let cfg =
+        NextcloudWebDavConfig::with_app_password(&server.base_url, "alice", "pw-retry-policy")
+            .with_allow_insecure_http(true)
+            .with_chunk_threshold_bytes(16)
+            .with_chunk_size_bytes(10)
+            .with_max_retries(3)
+            .with_backoff(Duration::from_millis(5), Duration::from_millis(15));
+    let backend = NextcloudWebDavBackend::new(cfg).unwrap();
+    let ws = WorkspaceId::new("ws_retry_policy").unwrap();
+    backend.mount_workspace(&ws).await.unwrap();
+    let addr = BlobAddress::new(ws.clone(), BlobId::new("blob_retry").unwrap());
+
+    // 1. Target simple PUT must NOT retry on 500, 502, or 504 (exactly 1 attempt each).
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        let before = count_method(&server, "PUT");
+        server.lock().faults.push_back(InjectedFault::FailMethod {
+            method: "PUT".to_owned(),
+            path_contains: Some(addr.blob_id.as_str().to_owned()),
+            status,
+            retry_after: None,
+        });
+        let err = backend
+            .put_blob_atomic(
+                &addr,
+                BlobStream::from_bytes(b"small".to_vec()),
+                WriteCondition::Any,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StorageError::Offline(_) | StorageError::BackendUnavailable(_)
+            ),
+            "unexpected error for PUT {status}: {err:?}"
+        );
+        assert_eq!(
+            count_method(&server, "PUT") - before,
+            1,
+            "target PUT must NEVER retry on ambiguous {status}"
+        );
+    }
+
+    // 2. Target simple PUT DOES retry on 429 and 503.
+    server.lock().faults.push_back(InjectedFault::FailMethod {
+        method: "PUT".to_owned(),
+        path_contains: Some(addr.blob_id.as_str().to_owned()),
+        status: StatusCode::TOO_MANY_REQUESTS,
+        retry_after: Some("0".to_owned()),
+    });
+    server.lock().faults.push_back(InjectedFault::FailMethod {
+        method: "PUT".to_owned(),
+        path_contains: Some(addr.blob_id.as_str().to_owned()),
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        retry_after: None,
+    });
+    let meta = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(b"small-ok".to_vec()),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+
+    // 3. Target MOVE /.file must NOT retry on 502 or 504 (exactly 1 MOVE attempt), AND
+    //    best-effort staging DELETE cleanup must make at most 1 attempt even if server returns 503!
+    for status in [StatusCode::BAD_GATEWAY, StatusCode::GATEWAY_TIMEOUT] {
+        let move_before = count_method(&server, "MOVE");
+        let del_before = count_method(&server, "DELETE");
+        {
+            let mut s = server.lock();
+            s.faults.push_back(InjectedFault::FailMethod {
+                method: "MOVE".to_owned(),
+                path_contains: Some("/.file".to_owned()),
+                status,
+                retry_after: None,
+            });
+            s.faults.push_back(InjectedFault::FailMethod {
+                method: "DELETE".to_owned(),
+                path_contains: Some("/remote.php/dav/uploads/".to_owned()),
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                retry_after: None,
+            });
+        }
+        let err = backend
+            .put_blob_atomic(
+                &addr,
+                BlobStream::from_bytes(vec![0x55_u8; 24]),
+                WriteCondition::Any,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::Offline(_)));
+        assert_eq!(
+            count_method(&server, "MOVE") - move_before,
+            1,
+            "MOVE /.file must NEVER retry on ambiguous {status}"
+        );
+        assert_eq!(
+            count_method(&server, "DELETE") - del_before,
+            1,
+            "best-effort staging DELETE cleanup must run with zero retries (M1)"
+        );
+    }
+
+    // 4. Target DELETE must NOT retry on 502 or 504 (exactly 1 attempt each).
+    for status in [StatusCode::BAD_GATEWAY, StatusCode::GATEWAY_TIMEOUT] {
+        let before = count_method(&server, "DELETE");
+        server.lock().faults.push_back(InjectedFault::FailMethod {
+            method: "DELETE".to_owned(),
+            path_contains: Some(addr.blob_id.as_str().to_owned()),
+            status,
+            retry_after: None,
+        });
+        let err = backend
+            .delete_blob(&addr, Some(&meta.version))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::Offline(_)));
+        assert_eq!(
+            count_method(&server, "DELETE") - before,
+            1,
+            "target DELETE must NEVER retry on ambiguous {status}"
+        );
+    }
+
+    // 5. Idempotent GET, PROPFIND, and chunk staging PUT DO retry on 502 and 504!
+    server.lock().faults.push_back(InjectedFault::FailMethod {
+        method: "GET".to_owned(),
+        path_contains: None,
+        status: StatusCode::BAD_GATEWAY,
+        retry_after: None,
+    });
+    let obj = backend.get_blob(&addr).await.unwrap();
+    assert_eq!(obj.stream.collect_all().await.unwrap(), b"small-ok");
+
+    server.lock().faults.push_back(InjectedFault::FailMethod {
+        method: "PROPFIND".to_owned(),
+        path_contains: None,
+        status: StatusCode::GATEWAY_TIMEOUT,
+        retry_after: None,
+    });
+    assert_eq!(backend.list_blobs(&ws).await.unwrap().len(), 1);
+
+    server.lock().faults.push_back(InjectedFault::FailChunkPut {
+        chunk_name: "00001".to_owned(),
+        status: StatusCode::BAD_GATEWAY,
+    });
+    let chunked_ok = backend
+        .put_blob_atomic(
+            &addr,
+            BlobStream::from_bytes(vec![0x77_u8; 24]),
+            WriteCondition::Any,
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunked_ok.size_bytes, 24);
+}
+
+// ============================================================================
+// Scenario 16: Streaming Chunked-Transfer PROPFIND Byte Cap (No Content-Length)
+// ============================================================================
+
+#[tokio::test]
+async fn streaming_chunked_propfind_enforces_byte_cap_without_content_length() {
+    let auth = basic_auth_value("alice", "pw-stream-cap");
+    let server = MockDavServer::start("", "alice", &auth).await.unwrap();
+
+    let cfg = NextcloudWebDavConfig::with_app_password(&server.base_url, "alice", "pw-stream-cap")
+        .with_allow_insecure_http(true)
+        .with_max_propfind_response_bytes(512)
+        .with_max_retries(0);
+    let backend = NextcloudWebDavBackend::new(cfg).unwrap();
+    let ws = WorkspaceId::new("ws_stream_cap").unwrap();
+    backend.mount_workspace(&ws).await.unwrap();
+
+    // Send 4 streaming chunks (200 bytes each = 800 bytes > 512 cap) with NO Content-Length header.
+    let chunks = vec![
+        b"<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">".to_vec(),
+        vec![b' '; 200],
+        vec![b' '; 200],
+        vec![b' '; 200],
+        b"</d:multistatus>".to_vec(),
+    ];
+    server
+        .lock()
+        .faults
+        .push_back(InjectedFault::StreamingChunkedPropfindBody(chunks));
+
+    let err = backend.list_blobs(&ws).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::BackendUnavailable(ref msg) if msg.contains("maximum allowed size")),
+        "expected streaming PROPFIND cap error, got {err:?}"
+    );
+}
+
+// ============================================================================
+// Scenario 17: Exact Chunk Threshold & Chunk Size Boundaries
+// ============================================================================
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn chunk_threshold_and_chunk_size_exact_boundaries() {
+    let auth = basic_auth_value("alice", "pw-bounds");
+    let server = MockDavServer::start("", "alice", &auth).await.unwrap();
+
+    let cfg = NextcloudWebDavConfig::with_app_password(&server.base_url, "alice", "pw-bounds")
+        .with_allow_insecure_http(true)
+        .with_chunk_threshold_bytes(16)
+        .with_chunk_size_bytes(8)
+        .with_max_retries(0);
+    let backend = NextcloudWebDavBackend::new(cfg).unwrap();
+    let ws = WorkspaceId::new("ws_bounds_01").unwrap();
+    backend.mount_workspace(&ws).await.unwrap();
+
+    // 1. len == threshold (16) -> simple PUT (0 upload staging requests)
+    let exact_thresh: Vec<u8> = (0_u8..16).collect();
+    let addr_eq = BlobAddress::new(ws.clone(), BlobId::new("blob_eq_thresh").unwrap());
+    let move_before = count_method(&server, "MOVE");
+    let meta_eq = backend
+        .put_blob_atomic(
+            &addr_eq,
+            BlobStream::from_bytes_chunked(&exact_thresh, 5),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_eq.size_bytes, 16);
+    assert_eq!(
+        count_method(&server, "MOVE"),
+        move_before,
+        "len == threshold must use simple PUT, not Chunked Upload v2"
+    );
+    assert_eq!(
+        backend
+            .get_blob(&addr_eq)
+            .await
+            .unwrap()
+            .stream
+            .collect_all()
+            .await
+            .unwrap(),
+        exact_thresh
+    );
+
+    // 2. len == threshold + 1 (17) -> Chunked Upload v2 with 3 chunks (8 + 8 + 1)
+    let plus_one: Vec<u8> = (0_u8..17).collect();
+    let addr_p1 = BlobAddress::new(ws.clone(), BlobId::new("blob_plus_one").unwrap());
+    let rec_before = server.lock().recorded.len();
+    let meta_p1 = backend
+        .put_blob_atomic(
+            &addr_p1,
+            BlobStream::from_bytes_chunked(&plus_one, 4),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_p1.size_bytes, 17);
+    {
+        let s = server.lock();
+        let chunk_puts = s.recorded[rec_before..]
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.contains("/remote.php/dav/uploads/"))
+            .count();
+        assert_eq!(chunk_puts, 3, "17 bytes / 8-byte chunks must send 3 chunks");
+    }
+    assert_eq!(
+        backend
+            .get_blob(&addr_p1)
+            .await
+            .unwrap()
+            .stream
+            .collect_all()
+            .await
+            .unwrap(),
+        plus_one
+    );
+
+    // 3. len == 2 * chunk_size (32 bytes with chunk_size=16, threshold=16) -> exactly 2 chunks (16 + 16)
+    let cfg_exact_2x =
+        NextcloudWebDavConfig::with_app_password(&server.base_url, "alice", "pw-bounds")
+            .with_allow_insecure_http(true)
+            .with_chunk_threshold_bytes(16)
+            .with_chunk_size_bytes(16)
+            .with_max_retries(0);
+    let backend_2x = NextcloudWebDavBackend::new(cfg_exact_2x).unwrap();
+    backend_2x.mount_workspace(&ws).await.unwrap();
+
+    let exact_2x: Vec<u8> = (0_u8..32).collect();
+    let addr_2x = BlobAddress::new(ws.clone(), BlobId::new("blob_2x_chunk").unwrap());
+    let rec_before_2x = server.lock().recorded.len();
+    let meta_2x = backend_2x
+        .put_blob_atomic(
+            &addr_2x,
+            BlobStream::from_bytes_chunked(&exact_2x, 7),
+            WriteCondition::IfNotExists,
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_2x.size_bytes, 32);
+    {
+        let s = server.lock();
+        let chunk_puts = s.recorded[rec_before_2x..]
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.contains("/remote.php/dav/uploads/"))
+            .count();
+        assert_eq!(
+            chunk_puts, 2,
+            "32 bytes / 16-byte chunks (len == 2 * chunk_size) must send exactly 2 chunks"
+        );
+    }
+    assert_eq!(
+        backend_2x
+            .get_blob(&addr_2x)
+            .await
+            .unwrap()
+            .stream
+            .collect_all()
+            .await
+            .unwrap(),
+        exact_2x
+    );
+}
+
+// ============================================================================
+// Scenario 18: Reject Non-Collection Workspace Root & Omitted Workspace Entry (M3)
+// ============================================================================
+
+#[tokio::test]
+async fn mount_workspace_rejects_non_collection_and_omitted_workspace_root() {
+    let auth = basic_auth_value("alice", "pw-noncol");
+    let server = MockDavServer::start("", "alice", &auth).await.unwrap();
+
+    let cfg = NextcloudWebDavConfig::with_app_password(&server.base_url, "alice", "pw-noncol")
+        .with_allow_insecure_http(true)
+        .with_max_retries(0);
+    let backend = NextcloudWebDavBackend::new(cfg).unwrap();
+
+    // 1. Regular file already occupies workspace path -> MKCOL returns 405, PROPFIND Depth: 1
+    //    returns non-collection entry -> mount_workspace MUST fail closed!
+    let ws_file = WorkspaceId::new("ws_is_a_file").unwrap();
+    {
+        let mut s = server.lock();
+        s.collections
+            .insert("/remote.php/dav/files/alice/Veil".to_owned());
+        s.blobs.insert(
+            "/remote.php/dav/files/alice/Veil/ws_is_a_file".to_owned(),
+            StoredBlob {
+                bytes: b"not-a-directory".to_vec(),
+                etag: "file-etag".to_owned(),
+                last_modified: "Mon, 08 Dec 2026 12:00:00 GMT".to_owned(),
+            },
+        );
+    }
+    let err = backend.mount_workspace(&ws_file).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::BackendUnavailable(ref msg) if msg.contains("non-collection")),
+        "expected non-collection error, got {err:?}"
+    );
+    assert!(!backend.is_workspace_mounted(&ws_file).await.unwrap());
+
+    // 2. PROPFIND Depth: 1 omits the expected workspace root entry -> mount_workspace fails closed!
+    let ws_missing_root = WorkspaceId::new("ws_missing_root").unwrap();
+    let bogus_propfind = br#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Veil/other_ws/</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+    server
+        .lock()
+        .faults
+        .push_back(InjectedFault::RawPropfindBody(bogus_propfind.to_vec()));
+    let err = backend.mount_workspace(&ws_missing_root).await.unwrap_err();
+    assert!(
+        matches!(err, StorageError::BackendUnavailable(ref msg) if msg.contains("omitted")),
+        "expected omitted workspace collection error, got {err:?}"
+    );
+    assert!(
+        !backend
+            .is_workspace_mounted(&ws_missing_root)
+            .await
+            .unwrap()
+    );
+}
+
+// ============================================================================
+// Scenario 19: Concurrent Workspace Polling Without Starvation (M4)
+// ============================================================================
+
+#[tokio::test]
+async fn watch_sync_state_polls_workspaces_concurrently_without_starvation() {
+    let auth = basic_auth_value("alice", "pw-concurrent-watch");
+    let server = MockDavServer::start("", "alice", &auth).await.unwrap();
+
+    let cfg =
+        NextcloudWebDavConfig::with_app_password(&server.base_url, "alice", "pw-concurrent-watch")
+            .with_allow_insecure_http(true)
+            .with_watch_interval(Duration::from_millis(30))
+            .with_max_retries(0);
+    let backend = NextcloudWebDavBackend::new(cfg).unwrap();
+
+    let ws_stalled = WorkspaceId::new("ws_watch_stalled").unwrap();
+    let ws_healthy = WorkspaceId::new("ws_watch_healthy").unwrap();
+    backend.mount_workspace(&ws_stalled).await.unwrap();
+    backend.mount_workspace(&ws_healthy).await.unwrap();
+
+    // Gate PROPFIND on ws_stalled so it hangs indefinitely.
+    let (stalled_arrived_tx, stalled_arrived_rx) = oneshot::channel();
+    let (stalled_release_tx, stalled_release_rx) = oneshot::channel();
+    server.lock().gate = Some(RequestGate {
+        method: "PROPFIND".to_owned(),
+        path_suffix: "/ws_watch_stalled".to_owned(),
+        arrived_tx: Some(stalled_arrived_tx),
+        release_rx: stalled_release_rx,
+        cancelled_flag: None,
+        cancelled_notify: None,
+    });
+
+    let _watch_stalled = backend.watch_sync_state(&ws_stalled).await.unwrap();
+    let mut watch_healthy = backend.watch_sync_state(&ws_healthy).await.unwrap();
+
+    // Wait until ws_stalled's poll is actively stuck on the server gate.
+    timeout(Duration::from_secs(2), stalled_arrived_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // While ws_stalled is completely hung, insert a remote blob into ws_healthy.
+    let healthy_blob_path = "/remote.php/dav/files/alice/Veil/ws_watch_healthy/blob_live_01";
+    server.lock().blobs.insert(
+        healthy_blob_path.to_owned(),
+        StoredBlob {
+            bytes: b"live-event-while-sibling-stalled".to_vec(),
+            etag: "live-etag-1".to_owned(),
+            last_modified: "Mon, 08 Dec 2026 12:10:00 GMT".to_owned(),
+        },
+    );
+
+    // ws_healthy MUST receive the SyncEvent promptly while ws_stalled is STILL blocked!
+    let evt = recv_matching_event(&mut watch_healthy, |e| {
+        e.blob_id.as_ref().map(BlobId::as_str) == Some("blob_live_01")
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        evt.version.as_ref().map(VersionToken::as_str),
+        Some("live-etag-1")
+    );
+
+    // Release gate and drop cleanly.
+    let _ = stalled_release_tx.send(());
 }

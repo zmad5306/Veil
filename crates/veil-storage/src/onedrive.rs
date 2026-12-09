@@ -143,13 +143,15 @@ impl BearerToken {
     /// outside printable non-whitespace ASCII (`0x21..=0x7E`) to prevent HTTP
     /// header injection.
     pub fn new(raw: impl Into<String>) -> Result<Self, StorageError> {
-        let secret = raw.into();
+        let mut secret = Zeroizing::new(raw.into());
         if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(StorageError::BackendUnavailable(
                 "OAuth bearer token is empty or contains invalid HTTP header characters".to_owned(),
             ));
         }
-        Ok(Self { secret })
+        Ok(Self {
+            secret: std::mem::take(&mut *secret),
+        })
     }
 
     /// Exposes the raw token string strictly for constructing an outbound

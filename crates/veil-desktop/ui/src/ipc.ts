@@ -332,7 +332,14 @@ export function onDisplayProtectionStatus(
 export function formatIpcError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const dto = err as Partial<IpcErrorDto>;
-    const code = typeof dto.code === "string" ? `[${dto.code}] ` : "";
+    const rawCode = typeof dto.code === "string" ? dto.code : "";
+    if (rawCode === "config_error") {
+      return "Cloud storage settings need attention. Check your storage connection details and try again.";
+    }
+    if (rawCode === "storage_error") {
+      return "Unable to reach your cloud storage right now. Check your connection and try again.";
+    }
+    const code = rawCode ? `[${rawCode}] ` : "";
     return `${code}${String(dto.message)}`;
   }
   return err instanceof Error ? err.message : String(err);
