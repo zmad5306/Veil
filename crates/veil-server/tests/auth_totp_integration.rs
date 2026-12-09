@@ -49,12 +49,22 @@ impl TestServer {
     }
 
     async fn spawn_with_tls_proxy(behind_tls_proxy: bool) -> Self {
+        Self::spawn_with_config(move |config| {
+            config.behind_tls_proxy = behind_tls_proxy;
+        })
+        .await
+    }
+
+    async fn spawn_with_config(customize: impl FnOnce(&mut ServerConfig)) -> Self {
         let initial_time = Utc.timestamp_opt(1_700_000_010, 0).single().unwrap();
         let clock = Arc::new(TestClock::new(initial_time));
         let store = Arc::new(InMemoryIdentityStore::new());
         let bootstrap_token = "veil_test_bootstrap_admin_secret_999".to_owned();
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5a".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x5a; 32]);
         config.using_dev_totp_key = false;
@@ -64,7 +74,7 @@ impl TestServer {
         config.totp_max_attempts = 3;
         config.totp_rate_limit_window_secs = 180;
         config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
-        config.behind_tls_proxy = behind_tls_proxy;
+        customize(&mut config);
 
         let state = AppState::new(
             Arc::new(config),
@@ -79,7 +89,11 @@ impl TestServer {
             .unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         Self {
@@ -330,6 +344,7 @@ async fn totp_enrollment_step_up_middleware_replay_rejection_and_rate_limiting()
         .client
         .post(srv.url("/v1/auth/totp/enroll"))
         .bearer_auth(&access_token)
+        .json(&json!({ "current_password": "BobSuperStrongPass!99" }))
         .send()
         .await
         .unwrap();
@@ -618,6 +633,7 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
         .client
         .post(srv.url("/v1/auth/totp/enroll"))
         .bearer_auth(&admin_token)
+        .json(&json!({ "current_password": "AdminSuperSecretPass!1" }))
         .send()
         .await
         .unwrap()
@@ -656,6 +672,7 @@ async fn account_suspension_and_revocation_immediately_invalidate_sessions_and_k
         .client
         .post(srv.url("/v1/auth/totp/enroll"))
         .bearer_auth(&victim_access)
+        .json(&json!({ "current_password": "CharlieStrongPass!42" }))
         .send()
         .await
         .unwrap()
@@ -821,6 +838,7 @@ async fn atomic_totp_commit_rejects_when_locked_out() {
         .client
         .post(srv.url("/v1/auth/totp/enroll"))
         .bearer_auth(access)
+        .json(&json!({ "current_password": "LockRaceStrongPass!1" }))
         .send()
         .await
         .unwrap()
@@ -839,12 +857,19 @@ async fn atomic_totp_commit_rejects_when_locked_out() {
         .unwrap();
     assert_eq!(confirm.status(), StatusCode::OK);
 
-    // Lock the account via 3 failed attempts.
+    // Lock the account via 3 failed attempts bound to the confirmed enrollment generation.
+    let enrollment_gen = srv
+        .store
+        .find_totp_enrollment(&user_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .enrollment_generation;
     let now = srv.clock.now();
     for _ in 0..3 {
         let _ = srv
             .store
-            .record_totp_failure(&user_id, now, 3, 180)
+            .record_totp_failure(&user_id, enrollment_gen, now, 3, 180)
             .await
             .unwrap();
     }
@@ -853,7 +878,7 @@ async fn atomic_totp_commit_rejects_when_locked_out() {
     let future_step = (now.timestamp() / 30) + 5;
     let outcome = srv
         .store
-        .record_totp_success(&user_id, future_step, false, now)
+        .record_totp_success(&user_id, enrollment_gen, None, future_step, false, now)
         .await
         .unwrap();
     assert!(matches!(outcome, TotpCommitOutcome::RateLimited { .. }));
@@ -937,6 +962,7 @@ async fn no_passwords_totp_seeds_or_session_secrets_are_ever_logged() {
         .client
         .post(srv.url("/v1/auth/totp/enroll"))
         .bearer_auth(&access)
+        .json(&json!({ "current_password": pw1 }))
         .send()
         .await
         .unwrap()
@@ -960,14 +986,16 @@ async fn no_passwords_totp_seeds_or_session_secrets_are_ever_logged() {
         .unwrap();
     let step_up = confirm["step_up_token"].as_str().unwrap().to_owned();
 
-    let _ = srv
+    let rotate_resp = srv
         .client
         .post(srv.url("/v1/auth/rotate-credentials"))
         .bearer_auth(&access)
+        .header(STEP_UP_HEADER, &step_up)
         .json(&json!({ "current_password": pw1, "new_password": pw2 }))
         .send()
         .await
         .unwrap();
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
 
     let _ = srv
         .client
@@ -996,5 +1024,938 @@ async fn no_passwords_totp_seeds_or_session_secrets_are_ever_logged() {
             !all_logs.contains(forbidden),
             "secret leaked into server logs: {forbidden}"
         );
+    }
+}
+
+#[tokio::test]
+async fn auth_endpoints_enforce_per_source_rate_limit_with_429_and_window_reset() {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        cfg.auth_rate_limit_max_requests = 2;
+        cfg.auth_rate_limit_window_secs = 60;
+    })
+    .await;
+
+    // 1st request: register (201)
+    srv.register_user("rl_user@veil.test", "RateLimitStrongPass!1")
+        .await;
+    // 2nd request: login (200)
+    let (status, _) = srv
+        .login("rl_user@veil.test", "RateLimitStrongPass!1")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3rd request within window: login -> 429 AUTH_RATE_LIMITED with Retry-After header.
+    let resp = srv
+        .client
+        .post(srv.url("/v1/auth/login"))
+        .json(&json!({
+            "username": "rl_user@veil.test",
+            "password": "RateLimitStrongPass!1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key("retry-after"));
+    let err: Value = resp.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "AUTH_RATE_LIMITED");
+
+    // Register is also rate-limited from the same source IP before Argon2id runs.
+    let reg_limited = srv
+        .client
+        .post(srv.url("/v1/auth/register"))
+        .json(&json!({
+            "username": "rl_user_2@veil.test",
+            "password": "RateLimitStrongPass!2"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Unrelated route (/v1/health) stays completely responsive.
+    let health = srv.client.get(srv.url("/v1/health")).send().await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // Advance clock past window -> admitted again (both valid and unknown-user constant-work login).
+    srv.clock.advance_secs(61);
+    let (after_status, _) = srv
+        .login("rl_user@veil.test", "RateLimitStrongPass!1")
+        .await;
+    assert_eq!(after_status, StatusCode::OK);
+    let (unknown_status, unknown_body) = srv
+        .login("does_not_exist@veil.test", "RateLimitStrongPass!1")
+        .await;
+    assert_eq!(unknown_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown_body["error"]["code"], "INVALID_CREDENTIALS");
+}
+
+#[tokio::test]
+async fn argon2_concurrency_saturation_returns_429_auth_busy_while_health_stays_responsive() {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        // Use real OWASP 19 MiB Argon2id cost so concurrent requests overlap reliably on the single permit.
+        cfg.argon2 = Argon2Config::default();
+        cfg.argon2_max_concurrency = 1;
+        cfg.argon2_max_queue_waiters = 0;
+        cfg.argon2_queue_wait_ms = 0;
+        cfg.auth_rate_limit_max_requests = 100;
+    })
+    .await;
+
+    let mut tasks = Vec::new();
+    for idx in 0..8usize {
+        let client = srv.client.clone();
+        let url = srv.url("/v1/auth/login");
+        tasks.push(tokio::spawn(async move {
+            let resp = client
+                .post(url)
+                .json(&json!({
+                    "username": format!("unknown_flood_{idx}@veil.test"),
+                    "password": "FloodStrongPassword!99"
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let has_retry_after = resp.headers().contains_key("retry-after");
+            let body: Value = resp.json().await.unwrap();
+            (status, has_retry_after, body)
+        }));
+    }
+
+    let health = srv.client.get(srv.url("/v1/health")).send().await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let mut saw_401 = 0usize;
+    let mut saw_429 = 0usize;
+    for task in tasks {
+        let (status, has_retry_after, body) = task.await.unwrap();
+        match status {
+            StatusCode::UNAUTHORIZED => {
+                assert_eq!(body["error"]["code"], "INVALID_CREDENTIALS");
+                saw_401 += 1;
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
+                assert!(has_retry_after);
+                assert_eq!(body["error"]["code"], "AUTH_BUSY");
+                saw_429 += 1;
+            }
+            other => panic!("unexpected status under Argon2 saturation: {other} ({body})"),
+        }
+    }
+    assert!(saw_401 >= 1, "at least one admitted request must complete");
+    assert!(
+        saw_429 >= 1,
+        "at least one saturated concurrent request must fail fast with 429 AUTH_BUSY"
+    );
+}
+
+#[tokio::test]
+async fn totp_first_enrollment_requires_current_password_and_binds_session_ttl_and_generation() {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        cfg.totp_pending_enrollment_ttl_secs = 120;
+    })
+    .await;
+
+    let pw = "TotpEnrollStrongPass!1";
+    let reg = srv.register_user("totp_bind@veil.test", pw).await;
+    let user_id = UserId::new(reg["user_id"].as_str().unwrap()).unwrap();
+
+    let (_, s1) = srv.login("totp_bind@veil.test", pw).await;
+    let access_1 = s1["access_token"].as_str().unwrap().to_owned();
+    let (_, s2) = srv.login("totp_bind@veil.test", pw).await;
+    let access_2 = s2["access_token"].as_str().unwrap().to_owned();
+
+    // 1. Stolen bearer token without current_password body fails (400/415/422).
+    let no_body = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access_1)
+        .send()
+        .await
+        .unwrap();
+    assert!(no_body.status().is_client_error());
+
+    // 2. Wrong current_password fails with 401 INVALID_CREDENTIALS and creates NO pending record.
+    let wrong_pw = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access_1)
+        .json(&json!({ "current_password": "WrongPassword!999" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_pw.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        srv.store
+            .find_totp_enrollment(&user_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Valid current_password from session 1 initiates pending gen 1.
+    let enroll_1: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access_1)
+        .json(&json!({ "current_password": pw }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_1 = enroll_1["secret_base32"].as_str().unwrap().to_owned();
+    let code_1 = srv.generate_totp_code(&secret_1);
+    assert_eq!(
+        srv.store
+            .find_totp_enrollment(&user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .enrollment_generation,
+        1
+    );
+
+    // 4. Another session (session 2) CANNOT confirm session 1's pending enrollment (403).
+    let cross_session = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(&access_2)
+        .json(&json!({ "code": code_1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_session.status(), StatusCode::FORBIDDEN);
+    let cross_err: Value = cross_session.json().await.unwrap();
+    assert_eq!(
+        cross_err["error"]["code"],
+        "TOTP_ENROLLMENT_SESSION_MISMATCH"
+    );
+
+    // 5. Advancing clock past pending TTL rejects confirmation with 400 TOTP_ENROLLMENT_EXPIRED.
+    srv.clock.advance_secs(121);
+    let expired_code = srv.generate_totp_code(&secret_1);
+    // Access TTL is 120s -> refresh session 1 (preserves session_id) then verify pending expiry.
+    let refreshed: Value = srv
+        .client
+        .post(srv.url("/v1/auth/refresh"))
+        .json(&json!({ "refresh_token": s1["refresh_token"].as_str().unwrap() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let access_1_refreshed = refreshed["access_token"].as_str().unwrap().to_owned();
+
+    let expired_after_refresh = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(&access_1_refreshed)
+        .json(&json!({ "code": expired_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_after_refresh.status(), StatusCode::BAD_REQUEST);
+    let exp_err: Value = expired_after_refresh.json().await.unwrap();
+    assert_eq!(exp_err["error"]["code"], "TOTP_ENROLLMENT_EXPIRED");
+
+    // 6. Re-enrolling from refreshed session 1 increments enrollment_generation (1 -> 2) and succeeds!
+    let enroll_2: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access_1_refreshed)
+        .json(&json!({ "current_password": pw }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_2 = enroll_2["secret_base32"].as_str().unwrap().to_owned();
+    assert_eq!(
+        srv.store
+            .find_totp_enrollment(&user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .enrollment_generation,
+        2
+    );
+
+    let code_2 = srv.generate_totp_code(&secret_2);
+    let confirm_2 = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(&access_1_refreshed)
+        .json(&json!({ "code": code_2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm_2.status(), StatusCode::OK);
+    let confirm_body: Value = confirm_2.json().await.unwrap();
+    assert_eq!(confirm_body["totp_confirmed"], true);
+
+    // 7. Re-enrolling after confirmation fails closed with 409 TOTP_ALREADY_ENROLLED.
+    let re_enroll = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access_1_refreshed)
+        .json(&json!({ "current_password": pw }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(re_enroll.status(), StatusCode::CONFLICT);
+    let re_err: Value = re_enroll.json().await.unwrap();
+    assert_eq!(re_err["error"]["code"], "TOTP_ALREADY_ENROLLED");
+}
+
+#[tokio::test]
+async fn password_rotation_requires_fresh_totp_step_up_when_mfa_enrolled_and_allows_unenrolled() {
+    let srv = TestServer::spawn().await;
+    let pw1 = "RotMfaPass_One!11";
+    let pw2 = "RotMfaPass_Two!22";
+    let pw3 = "RotMfaPass_Three!33";
+
+    srv.register_user("rot_mfa@veil.test", pw1).await;
+    let (_, login_1) = srv.login("rot_mfa@veil.test", pw1).await;
+    let access_1 = login_1["access_token"].as_str().unwrap().to_owned();
+
+    // 1. Unenrolled account rotates with current_password only (no X-Veil-Step-Up).
+    let unenrolled_rot = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access_1)
+        .json(&json!({ "current_password": pw1, "new_password": pw2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unenrolled_rot.status(), StatusCode::OK);
+
+    // Log in a second session to verify other sessions remain untouched when step-up fails.
+    let (_, login_2) = srv.login("rot_mfa@veil.test", pw2).await;
+    let access_2 = login_2["access_token"].as_str().unwrap().to_owned();
+
+    // 2. Enroll and confirm TOTP MFA on session 1.
+    let enroll: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access_1)
+        .json(&json!({ "current_password": pw2 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = enroll["secret_base32"].as_str().unwrap().to_owned();
+    let code = srv.generate_totp_code(&secret);
+    let confirm: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(&access_1)
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let step_up_1 = confirm["step_up_token"].as_str().unwrap().to_owned();
+
+    // 3. MFA-enrolled rotation WITHOUT X-Veil-Step-Up fails with 403 TOTP_STEP_UP_REQUIRED.
+    let no_step_up = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access_1)
+        .json(&json!({ "current_password": pw2, "new_password": pw3 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_step_up.status(), StatusCode::FORBIDDEN);
+    let err_body: Value = no_step_up.json().await.unwrap();
+    assert_eq!(err_body["error"]["code"], "TOTP_STEP_UP_REQUIRED");
+
+    // Password unchanged and session 2 still active!
+    let me_2 = srv
+        .client
+        .get(srv.url("/v1/auth/me"))
+        .bearer_auth(&access_2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_2.status(), StatusCode::OK);
+
+    // 4. Step-up token from session 1 CANNOT authorize session 2's rotation (403 TOTP_STEP_UP_INVALID).
+    let wrong_session_step_up = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access_2)
+        .header(STEP_UP_HEADER, &step_up_1)
+        .json(&json!({ "current_password": pw2, "new_password": pw3 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_session_step_up.status(), StatusCode::FORBIDDEN);
+    let wrong_body: Value = wrong_session_step_up.json().await.unwrap();
+    assert_eq!(wrong_body["error"]["code"], "TOTP_STEP_UP_INVALID");
+
+    // 5. Expired step-up fails with 403 TOTP_STEP_UP_EXPIRED.
+    srv.clock.advance_secs(91);
+    let expired_step_up = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access_1)
+        .header(STEP_UP_HEADER, &step_up_1)
+        .json(&json!({ "current_password": pw2, "new_password": pw3 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_step_up.status(), StatusCode::FORBIDDEN);
+    let exp_body: Value = expired_step_up.json().await.unwrap();
+    assert_eq!(exp_body["error"]["code"], "TOTP_STEP_UP_EXPIRED");
+
+    // 6. Fresh TOTP verify + rotation with fresh X-Veil-Step-Up succeeds (200 OK) and revokes session 2.
+    let fresh_code = srv.generate_totp_code(&secret);
+    let verify: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/verify"))
+        .bearer_auth(&access_1)
+        .json(&json!({ "code": fresh_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fresh_step_up = verify["step_up_token"].as_str().unwrap();
+
+    let ok_rot = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access_1)
+        .header(STEP_UP_HEADER, fresh_step_up)
+        .json(&json!({ "current_password": pw2, "new_password": pw3 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_rot.status(), StatusCode::OK);
+    let rot_body: Value = ok_rot.json().await.unwrap();
+    assert_eq!(rot_body["credentials_version"], 3);
+    assert_eq!(rot_body["revoked_other_sessions"], 1);
+
+    // Session 2 is now revoked, and pw3 logs in cleanly.
+    let me_2_revoked = srv
+        .client
+        .get(srv.url("/v1/auth/me"))
+        .bearer_auth(&access_2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_2_revoked.status(), StatusCode::UNAUTHORIZED);
+    let (new_login_status, _) = srv.login("rot_mfa@veil.test", pw3).await;
+    assert_eq!(new_login_status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn per_user_active_and_retained_session_caps_evict_oldest_sessions_on_login() {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        cfg.max_active_sessions_per_user = 2;
+        cfg.max_retained_sessions_per_user = 3;
+    })
+    .await;
+
+    let pw = "SessionCapStrongPass!1";
+    srv.register_user("sess_cap_http@veil.test", pw).await;
+
+    let mut tokens = Vec::new();
+    for _ in 0..4 {
+        srv.clock.advance_secs(5);
+        let (status, body) = srv.login("sess_cap_http@veil.test", pw).await;
+        assert_eq!(status, StatusCode::OK);
+        tokens.push(body["access_token"].as_str().unwrap().to_owned());
+    }
+
+    // Session 0 was deleted (exceeded retained cap 3) -> 401 SESSION_INVALID.
+    let r0 = srv
+        .client
+        .get(srv.url("/v1/auth/me"))
+        .bearer_auth(&tokens[0])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), StatusCode::UNAUTHORIZED);
+    let b0: Value = r0.json().await.unwrap();
+    assert_eq!(b0["error"]["code"], "SESSION_INVALID");
+
+    // Session 1 was retained as revoked (exceeded active cap 2) -> 401 SESSION_REVOKED.
+    let r1 = srv
+        .client
+        .get(srv.url("/v1/auth/me"))
+        .bearer_auth(&tokens[1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(b1["error"]["code"], "SESSION_REVOKED");
+
+    // Sessions 2 and 3 remain active -> 200 OK.
+    for token in [&tokens[2], &tokens[3]] {
+        let r = srv
+            .client
+            .get(srv.url("/v1/auth/me"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_credential_rotation_and_login_enforce_atomic_credentials_version_guard() {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        // Real 19 MiB Argon2id ensures concurrent requests genuinely overlap while holding
+        // the same credentials_version snapshot before committing.
+        cfg.argon2 = Argon2Config::default();
+        cfg.argon2_max_concurrency = 4;
+        cfg.auth_rate_limit_max_requests = 100;
+    })
+    .await;
+
+    let pw1 = "RaceOriginStrongPass!1";
+    let pw2 = "RaceWinnerAlphaPass!2";
+    let pw3 = "RaceWinnerBetaPass!3";
+    let pw4 = "RaceFinalStrongPass!4";
+
+    srv.register_user("cred_race_http@veil.test", pw1).await;
+    let (s1_status, s1_body) = srv.login("cred_race_http@veil.test", pw1).await;
+    assert_eq!(s1_status, StatusCode::OK);
+    let access_1 = s1_body["access_token"].as_str().unwrap().to_owned();
+
+    let (s2_status, s2_body) = srv.login("cred_race_http@veil.test", pw1).await;
+    assert_eq!(s2_status, StatusCode::OK);
+    let access_2 = s2_body["access_token"].as_str().unwrap().to_owned();
+
+    // 1. Fire two concurrent password rotations from separate sessions using pw1.
+    let rot_a = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access_1)
+        .json(&json!({ "current_password": pw1, "new_password": pw2 }))
+        .send();
+    let rot_b = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access_2)
+        .json(&json!({ "current_password": pw1, "new_password": pw3 }))
+        .send();
+
+    let (resp_a, resp_b) = tokio::join!(rot_a, rot_b);
+    let resp_a = resp_a.unwrap();
+    let resp_b = resp_b.unwrap();
+    let status_a = resp_a.status();
+    let status_b = resp_b.status();
+    let body_a: Value = resp_a.json().await.unwrap();
+    let body_b: Value = resp_b.json().await.unwrap();
+
+    // Exactly ONE rotation may succeed; the other MUST fail closed (never double-rotate).
+    let (
+        winning_access,
+        losing_access,
+        winning_pw,
+        losing_pw,
+        winning_body,
+        losing_status,
+        losing_body,
+    ) = match (status_a, status_b) {
+        (StatusCode::OK, other) => (
+            access_1.as_str(),
+            access_2.as_str(),
+            pw2,
+            pw3,
+            body_a,
+            other,
+            body_b,
+        ),
+        (other, StatusCode::OK) => (
+            access_2.as_str(),
+            access_1.as_str(),
+            pw3,
+            pw2,
+            body_b,
+            other,
+            body_a,
+        ),
+        _ => panic!(
+            "expected exactly one rotation to succeed: A={status_a} ({body_a}), B={status_b} ({body_b})"
+        ),
+    };
+
+    assert_eq!(winning_body["credentials_version"], 2);
+    assert_eq!(winning_body["revoked_other_sessions"], 1);
+    assert!(
+        matches!(
+            losing_status,
+            StatusCode::CONFLICT | StatusCode::UNAUTHORIZED
+        ),
+        "losing concurrent rotation must fail closed with 409/401, got {losing_status} ({losing_body})"
+    );
+    if losing_status == StatusCode::CONFLICT {
+        assert_eq!(losing_body["error"]["code"], "CREDENTIALS_CONFLICT");
+    }
+
+    // Losing session is revoked and losing password is invalid; winning password works.
+    let losing_me = srv
+        .client
+        .get(srv.url("/v1/auth/me"))
+        .bearer_auth(losing_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(losing_me.status(), StatusCode::UNAUTHORIZED);
+
+    let (losing_login_status, _) = srv.login("cred_race_http@veil.test", losing_pw).await;
+    assert_eq!(losing_login_status, StatusCode::UNAUTHORIZED);
+
+    // 2. Race a login using `winning_pw` against a password rotation to `pw4`.
+    let race_login = srv
+        .client
+        .post(srv.url("/v1/auth/login"))
+        .json(&json!({ "username": "cred_race_http@veil.test", "password": winning_pw }))
+        .send();
+    let race_rotate = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(winning_access)
+        .json(&json!({ "current_password": winning_pw, "new_password": pw4 }))
+        .send();
+
+    let (login_resp, rotate_resp) = tokio::join!(race_login, race_rotate);
+    let login_resp = login_resp.unwrap();
+    let rotate_resp = rotate_resp.unwrap();
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
+
+    match login_resp.status() {
+        StatusCode::UNAUTHORIZED => {
+            // Rejected atomically by credentials_version guard after rotation committed.
+            let body: Value = login_resp.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "INVALID_CREDENTIALS");
+        }
+        StatusCode::OK => {
+            // Committed strictly BEFORE rotation -> rotation MUST have revoked it!
+            let body: Value = login_resp.json().await.unwrap();
+            let raced_token = body["access_token"].as_str().unwrap();
+            let check_me = srv
+                .client
+                .get(srv.url("/v1/auth/me"))
+                .bearer_auth(raced_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                check_me.status(),
+                StatusCode::UNAUTHORIZED,
+                "pre-rotation session must never survive credential rotation"
+            );
+        }
+        other => panic!("unexpected login status during rotation race: {other}"),
+    }
+
+    // Only pw4 logs in after the race completes.
+    let (old_status, _) = srv.login("cred_race_http@veil.test", winning_pw).await;
+    assert_eq!(old_status, StatusCode::UNAUTHORIZED);
+    let (final_status, _) = srv.login("cred_race_http@veil.test", pw4).await;
+    assert_eq!(final_status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn totp_enrollment_generation_race_never_overwrites_confirmed_factor_or_accepts_stale_seed() {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        cfg.argon2 = Argon2Config::default();
+        cfg.argon2_max_concurrency = 4;
+        cfg.auth_rate_limit_max_requests = 100;
+    })
+    .await;
+
+    let pw = "TotpGenRaceStrongPass!1";
+    let reg = srv.register_user("totp_race@veil.test", pw).await;
+    let user_id = UserId::new(reg["user_id"].as_str().unwrap()).unwrap();
+    let (login_status, login_body) = srv.login("totp_race@veil.test", pw).await;
+    assert_eq!(login_status, StatusCode::OK);
+    let access = login_body["access_token"].as_str().unwrap().to_owned();
+
+    // 1. Initiate gen 1, then re-initiate gen 2 -> gen 1's code MUST NOT confirm gen 2.
+    let e1: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_1 = e1["secret_base32"].as_str().unwrap().to_owned();
+    let code_1 = srv.generate_totp_code(&secret_1);
+
+    let e2: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_2 = e2["secret_base32"].as_str().unwrap().to_owned();
+    assert_ne!(secret_1, secret_2);
+
+    let stale_confirm = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(&access)
+        .json(&json!({ "code": code_1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_confirm.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        !srv.store
+            .find_totp_enrollment(&user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .confirmed
+    );
+
+    // 2. Race confirming gen 2 against a concurrent re-enrollment (gen 3).
+    // If confirm wins, re-enroll MUST fail with 409 TOTP_ALREADY_ENROLLED and confirmed seed stays intact.
+    // If re-enroll wins, confirm MUST fail closed and account remains unconfirmed at gen 3.
+    let code_2 = srv.generate_totp_code(&secret_2);
+    let confirm_fut = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(&access)
+        .json(&json!({ "code": code_2 }))
+        .send();
+    let reenroll_fut = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw }))
+        .send();
+
+    let (confirm_resp, reenroll_resp) = tokio::join!(confirm_fut, reenroll_fut);
+    let confirm_resp = confirm_resp.unwrap();
+    let reenroll_resp = reenroll_resp.unwrap();
+    let confirm_status = confirm_resp.status();
+    let reenroll_status = reenroll_resp.status();
+    let confirm_body: Value = confirm_resp.json().await.unwrap();
+    let reenroll_body: Value = reenroll_resp.json().await.unwrap();
+
+    match (confirm_status, reenroll_status) {
+        (StatusCode::OK, StatusCode::CONFLICT) => {
+            assert_eq!(confirm_body["totp_confirmed"], true);
+            assert_eq!(reenroll_body["error"]["code"], "TOTP_ALREADY_ENROLLED");
+            let rec = srv
+                .store
+                .find_totp_enrollment(&user_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(rec.confirmed);
+            assert_eq!(rec.enrollment_generation, 2);
+        }
+        (StatusCode::UNAUTHORIZED | StatusCode::CONFLICT, StatusCode::OK) => {
+            let rec = srv
+                .store
+                .find_totp_enrollment(&user_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!rec.confirmed);
+            assert_eq!(rec.enrollment_generation, 3);
+        }
+        _ => panic!(
+            "atomic TOTP confirm/enroll race invariant violated: confirm={confirm_status} ({confirm_body}), enroll={reenroll_status} ({reenroll_body})"
+        ),
+    }
+}
+
+#[tokio::test]
+async fn totp_enroll_and_rotate_credentials_enforce_per_source_rate_limit_with_429() {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        cfg.auth_rate_limit_max_requests = 3;
+        cfg.auth_rate_limit_window_secs = 60;
+    })
+    .await;
+
+    let pw1 = "AuthRlStrongPass!11";
+    let pw2 = "AuthRlStrongPass!22";
+    // Consumes 2 of 3 permits in the window: register + login.
+    srv.register_user("auth_rl_mfa@veil.test", pw1).await;
+    let (login_status, login_body) = srv.login("auth_rl_mfa@veil.test", pw1).await;
+    assert_eq!(login_status, StatusCode::OK);
+    let access = login_body["access_token"].as_str().unwrap().to_owned();
+
+    // 3rd request in window: POST /v1/auth/totp/enroll succeeds (200 OK).
+    let enroll_ok = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enroll_ok.status(), StatusCode::OK);
+
+    // 4th request in window: POST /v1/auth/totp/enroll -> 429 AUTH_RATE_LIMITED with Retry-After.
+    let enroll_limited = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enroll_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(enroll_limited.headers().contains_key("retry-after"));
+    let enroll_err: Value = enroll_limited.json().await.unwrap();
+    assert_eq!(enroll_err["error"]["code"], "AUTH_RATE_LIMITED");
+
+    // Same source IP on POST /v1/auth/rotate-credentials -> 429 AUTH_RATE_LIMITED with Retry-After.
+    let rot_limited = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw1, "new_password": pw2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(rot_limited.headers().contains_key("retry-after"));
+    let rot_err: Value = rot_limited.json().await.unwrap();
+    assert_eq!(rot_err["error"]["code"], "AUTH_RATE_LIMITED");
+
+    // Advance past window -> rotate-credentials is admitted again, and exhausts the fresh window of 3.
+    srv.clock.advance_secs(61);
+    let rot_ok = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw1, "new_password": pw2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_ok.status(), StatusCode::OK);
+
+    for _ in 0..2 {
+        let wrong = srv
+            .client
+            .post(srv.url("/v1/auth/rotate-credentials"))
+            .bearer_auth(&access)
+            .json(&json!({ "current_password": "WrongPassword!999", "new_password": pw1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let rot_limited_2 = srv
+        .client
+        .post(srv.url("/v1/auth/rotate-credentials"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw2, "new_password": pw1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_limited_2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(rot_limited_2.headers().contains_key("retry-after"));
+    let rot_err_2: Value = rot_limited_2.json().await.unwrap();
+    assert_eq!(rot_err_2["error"]["code"], "AUTH_RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn totp_enroll_already_confirmed_returns_409_even_with_wrong_password_and_rotate_rejects_invalid_current_password_len()
+ {
+    let srv = TestServer::spawn_with_config(|cfg| {
+        cfg.auth_rate_limit_max_requests = 100;
+    })
+    .await;
+
+    let pw = "NoOracleStrongPass!11";
+    let new_pw = "NoOracleStrongPass!22";
+    srv.register_user("no_oracle@veil.test", pw).await;
+    let (login_status, login_body) = srv.login("no_oracle@veil.test", pw).await;
+    assert_eq!(login_status, StatusCode::OK);
+    let access = login_body["access_token"].as_str().unwrap().to_owned();
+
+    // 1. Rotate-credentials rejects empty and oversized (> 256 bytes) current_password with 401.
+    for bad_current in [String::new(), "A".repeat(257)] {
+        let resp = srv
+            .client
+            .post(srv.url("/v1/auth/rotate-credentials"))
+            .bearer_auth(&access)
+            .json(&json!({
+                "current_password": bad_current,
+                "new_password": new_pw,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_CREDENTIALS");
+    }
+
+    // 2. Enroll and confirm TOTP MFA.
+    let enroll: Value = srv
+        .client
+        .post(srv.url("/v1/auth/totp/enroll"))
+        .bearer_auth(&access)
+        .json(&json!({ "current_password": pw }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = enroll["secret_base32"].as_str().unwrap().to_owned();
+    let code = srv.generate_totp_code(&secret);
+    let confirm = srv
+        .client
+        .post(srv.url("/v1/auth/totp/confirm"))
+        .bearer_auth(&access)
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm.status(), StatusCode::OK);
+
+    // 3. Re-enrolling on an already-confirmed TOTP account returns 409 TOTP_ALREADY_ENROLLED
+    //    even with a wrong, empty, or oversized current_password (eliminating the 401 vs 409 oracle).
+    for probe_pw in [
+        "WrongPassword!999".to_owned(),
+        String::new(),
+        "B".repeat(257),
+    ] {
+        let resp = srv
+            .client
+            .post(srv.url("/v1/auth/totp/enroll"))
+            .bearer_auth(&access)
+            .json(&json!({ "current_password": probe_pw }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "TOTP_ALREADY_ENROLLED");
     }
 }

@@ -84,7 +84,10 @@ impl M5CliHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5a".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x5a; 32]);
         config.using_dev_totp_key = false;
@@ -224,6 +227,7 @@ impl M5CliHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": "AdminStrongPassword!2026" }))
             .send()
             .await
             .unwrap()
@@ -324,9 +328,13 @@ impl M5CliHarness {
             .await
             .unwrap();
 
-        let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+        let mut enroll_in = ScriptedSecretInput::from_stdin_lines([password]);
         let enroll_out = self
-            .run_cli(&config_dir, &["--json", "totp", "enroll"], &mut empty_in)
+            .run_cli(
+                &config_dir,
+                &["--json", "totp", "enroll", "--password-stdin"],
+                &mut enroll_in,
+            )
             .await
             .unwrap();
         let totp_secret = enroll_out.json()["secret_base32"]
@@ -1394,7 +1402,10 @@ impl M5CliHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5b".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x5b; 32]);
         config.using_dev_totp_key = false;

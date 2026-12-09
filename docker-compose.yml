@@ -94,6 +94,7 @@ services:
     environment:
       VEIL_SERVER_BIND: 0.0.0.0:8443
       VEIL_SERVER_URL: http://127.0.0.1:8443
+      VEIL_ALLOW_INSECURE_DEV_DEFAULTS: ${VEIL_ALLOW_INSECURE_DEV_DEFAULTS:-true}
       DATABASE_URL: postgres://${VEIL_DB_USER:-veil}:${VEIL_DB_PASSWORD:-veil_dev_db_pass}@postgres:5432/${VEIL_DB_NAME:-veil}
       VEIL_TEST_DATABASE_URL: postgres://${VEIL_DB_USER:-veil}:${VEIL_DB_PASSWORD:-veil_dev_db_pass}@postgres:5432/${VEIL_TEST_DB_NAME:-veil_test}
       VEIL_NEXTCLOUD_URL: http://nextcloud

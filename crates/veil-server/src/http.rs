@@ -6,9 +6,11 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use core::fmt;
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path, Query, Request, State};
@@ -20,7 +22,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::trace::TraceLayer;
@@ -59,9 +61,9 @@ use crate::policy::{
 };
 use crate::secret::{SecretString, constant_time_str_eq, generate_opaque_token};
 use crate::store::{
-    AuditStore, Clock, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
-    InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore,
-    PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    AuditStore, Clock, DEFAULT_DEVICE_LIST_LIMIT, IdentityStore, InMemoryAuditStore,
+    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore, MAX_DEVICE_LIST_LIMIT, PolicyStore,
+    PostgresAuditStore, PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
     PostgresPolicyStore, StatusTransitionResult,
 };
 use crate::totp::{StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload, TotpService};
@@ -133,6 +135,103 @@ pub const API_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/v1/policies/{workspace_id}/rules/{rule_id}"),
 ];
 
+/// Hard bucket cap for per-source public auth rate limiting to prevent IP-rotation OOM.
+const MAX_AUTH_RATE_LIMIT_BUCKETS: usize = 16_384;
+
+/// Hard bucket cap for per-principal denied-request audit throttling.
+const MAX_AUDIT_DENIAL_THROTTLE_BUCKETS: usize = 8_192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AuthRateLimitKey {
+    Ip(IpAddr),
+    UnknownSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AuditDenialThrottleKey {
+    actor_user_id: String,
+    action: String,
+    reason_code: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WindowCounter {
+    window_started_at: DateTime<Utc>,
+    count: u32,
+}
+
+#[derive(Debug)]
+struct BoundedWindowLimiter<K> {
+    max_per_window: u32,
+    window_secs: i64,
+    max_buckets: usize,
+    buckets: Mutex<HashMap<K, WindowCounter>>,
+}
+
+impl<K> BoundedWindowLimiter<K>
+where
+    K: Eq + Hash + Clone,
+{
+    fn new(max_per_window: u32, window_secs: i64, max_buckets: usize) -> Self {
+        Self {
+            max_per_window: max_per_window.max(1),
+            window_secs: window_secs.max(1),
+            max_buckets: max_buckets.max(1),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check_and_record(&self, key: K, now: DateTime<Utc>) -> Result<(), u64> {
+        let mut map = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = TimeDelta::seconds(self.window_secs);
+
+        if let Some(entry) = map.get_mut(&key) {
+            if now >= entry.window_started_at + window || now < entry.window_started_at {
+                entry.window_started_at = now;
+                entry.count = 1;
+                return Ok(());
+            }
+            if entry.count >= self.max_per_window {
+                let remaining = (entry.window_started_at + window - now)
+                    .num_seconds()
+                    .max(1);
+                return Err(u64::try_from(remaining).unwrap_or(1));
+            }
+            entry.count = entry.count.saturating_add(1);
+            return Ok(());
+        }
+
+        if map.len() >= self.max_buckets {
+            map.retain(|_, v| now < v.window_started_at + window && now >= v.window_started_at);
+            if map.len() >= self.max_buckets
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.window_started_at)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+
+        map.insert(
+            key,
+            WindowCounter {
+                window_started_at: now,
+                count: 1,
+            },
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn bucket_count(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
 /// Shared application state injected into Axum handlers and middleware.
 #[derive(Clone)]
 pub struct AppState {
@@ -156,6 +255,10 @@ pub struct AppState {
     pub capability_signer: Arc<CapabilitySigner>,
     /// Short-lived single-use ephemeral key-exchange session store.
     pub exchange_sessions: Arc<dyn ExchangeSessionStore>,
+    /// Bounded per-source fixed-window rate limiter protecting public auth endpoints.
+    auth_rate_limiter: Arc<BoundedWindowLimiter<AuthRateLimitKey>>,
+    /// Bounded per-principal fixed-window throttler protecting `audit_log` from denial floods.
+    audit_denial_throttler: Arc<BoundedWindowLimiter<AuditDenialThrottleKey>>,
 }
 
 impl fmt::Debug for AppState {
@@ -171,6 +274,8 @@ impl fmt::Debug for AppState {
             .field("totp", &self.totp)
             .field("capability_signer", &self.capability_signer)
             .field("exchange_sessions", &self.exchange_sessions)
+            .field("auth_rate_limiter", &self.auth_rate_limiter)
+            .field("audit_denial_throttler", &self.audit_denial_throttler)
             .finish()
     }
 }
@@ -184,11 +289,14 @@ impl AppState {
         store: Arc<dyn IdentityStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
+        let max_devices_per_user = config.max_devices_per_user;
         Self::with_stores(
             config,
             store,
             Arc::new(InMemoryPolicyStore::new()),
-            Arc::new(InMemoryKeyVaultStore::new()),
+            Arc::new(InMemoryKeyVaultStore::with_max_devices_per_user(
+                max_devices_per_user,
+            )),
             Arc::new(InMemoryAuditStore::new()),
             clock,
         )
@@ -204,13 +312,16 @@ impl AppState {
         audit_store: Arc<dyn AuditStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
+        let max_exchange_sessions = config.max_exchange_sessions;
         Self::with_all_stores(
             config,
             store,
             policy_store,
             key_vault,
             audit_store,
-            Arc::new(ExchangeSessionManager::new()),
+            Arc::new(ExchangeSessionManager::with_max_sessions(
+                max_exchange_sessions,
+            )),
             clock,
         )
     }
@@ -238,6 +349,16 @@ impl AppState {
             Arc::clone(&clock),
         )?);
         let capability_signer = Arc::new(CapabilitySigner::from_config(&config)?);
+        let auth_rate_limiter = Arc::new(BoundedWindowLimiter::new(
+            config.auth_rate_limit_max_requests,
+            config.auth_rate_limit_window_secs,
+            MAX_AUTH_RATE_LIMIT_BUCKETS,
+        ));
+        let audit_denial_throttler = Arc::new(BoundedWindowLimiter::new(
+            config.audit_denial_burst,
+            config.audit_denial_window_secs,
+            MAX_AUDIT_DENIAL_THROTTLE_BUCKETS,
+        ));
         Ok(Self {
             config,
             store,
@@ -249,6 +370,8 @@ impl AppState {
             totp,
             capability_signer,
             exchange_sessions,
+            auth_rate_limiter,
+            audit_denial_throttler,
         })
     }
 
@@ -262,10 +385,15 @@ impl AppState {
     ) -> Result<Self, ServerError> {
         let pool = identity_store.pool().clone();
         let policy_store: Arc<dyn PolicyStore> = Arc::new(PostgresPolicyStore::new(pool.clone()));
-        let key_vault: Arc<dyn KeyVaultStore> = Arc::new(PostgresKeyVaultStore::new(pool.clone()));
+        let key_vault: Arc<dyn KeyVaultStore> =
+            Arc::new(PostgresKeyVaultStore::with_max_devices_per_user(
+                pool.clone(),
+                config.max_devices_per_user,
+            ));
         let audit_store: Arc<dyn AuditStore> = Arc::new(PostgresAuditStore::new(pool.clone()));
-        let exchange_sessions: Arc<dyn ExchangeSessionStore> =
-            Arc::new(PostgresExchangeSessionStore::new(pool));
+        let exchange_sessions: Arc<dyn ExchangeSessionStore> = Arc::new(
+            PostgresExchangeSessionStore::with_max_sessions(pool, config.max_exchange_sessions),
+        );
         Self::with_all_stores(
             config,
             identity_store,
@@ -389,11 +517,30 @@ fn extract_client_ip(
     Some(peer)
 }
 
-/// Optional observed client IP extractor supporting direct `ConnectInfo<SocketAddr>` and
-/// trusted reverse-proxy `X-Forwarded-For` / `X-Real-IP` extraction when `config.behind_tls_proxy`
-/// is enabled and the immediate peer matches `config.trusted_proxy_cidrs`.
-#[derive(Debug, Clone, Copy)]
-struct ObservedClientIp(Option<IpAddr>);
+/// Observed direct peer and authoritative client IP extractor.
+///
+/// Separates canonicalized socket `peer_ip` from forwarded `client_ip` so
+/// ABAC and `/v1/auth/me` strictly inspect `abac_client_ip()`, while
+/// admission rate limiting can fall back to `peer_ip` when forwarding
+/// headers are absent in trusted-proxy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservedClientIp {
+    peer_ip: Option<IpAddr>,
+    client_ip: Option<IpAddr>,
+}
+
+impl ObservedClientIp {
+    const fn abac_client_ip(self) -> Option<IpAddr> {
+        self.client_ip
+    }
+
+    const fn rate_limit_source_ip(self) -> Option<IpAddr> {
+        match self.client_ip {
+            Some(ip) => Some(ip),
+            None => self.peer_ip,
+        }
+    }
+}
 
 impl FromRequestParts<AppState> for ObservedClientIp {
     type Rejection = Infallible;
@@ -402,17 +549,18 @@ impl FromRequestParts<AppState> for ObservedClientIp {
         parts: &mut Parts,
         state: &AppState,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let peer_ip = parts
+        let raw_peer_ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip());
-        let observed = extract_client_ip(
+        let peer_ip = raw_peer_ip.map(canonicalize_ip);
+        let client_ip = extract_client_ip(
             &parts.headers,
-            peer_ip,
+            raw_peer_ip,
             state.config.behind_tls_proxy,
             &state.config.trusted_proxy_cidrs,
         );
-        std::future::ready(Ok(Self(observed)))
+        std::future::ready(Ok(Self { peer_ip, client_ip }))
     }
 }
 
@@ -441,6 +589,11 @@ struct RefreshRequest {
 struct RotateCredentialsRequest {
     current_password: SecretString,
     new_password: SecretString,
+}
+
+#[derive(Debug, Deserialize)]
+struct TotpEnrollRequest {
+    current_password: SecretString,
 }
 
 #[derive(Debug, Deserialize)]
@@ -515,9 +668,21 @@ impl From<&DevicePublicKeyRecord> for DeviceKeyResponse {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct DeviceListQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 struct DeviceListResponse {
     devices: Vec<DeviceKeyResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -917,6 +1082,10 @@ struct UserDeviceKeysQuery {
     #[serde(default)]
     resource_id: Option<String>,
     device_id: String,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -953,6 +1122,10 @@ impl From<&DevicePublicKeyRecord> for UserDevicePublicKeyItem {
 struct UserDevicePublicKeysResponse {
     user_id: String,
     devices: Vec<UserDevicePublicKeyItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1504,10 +1677,78 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthStatus> {
     ))
 }
 
+fn enforce_auth_rate_limit(
+    state: &AppState,
+    observed_ip: ObservedClientIp,
+) -> Result<(), ServerError> {
+    let key = observed_ip
+        .rate_limit_source_ip()
+        .map_or(AuthRateLimitKey::UnknownSource, AuthRateLimitKey::Ip);
+    state
+        .auth_rate_limiter
+        .check_and_record(key, state.clock.now())
+        .map_err(|retry_after_secs| ServerError::TooManyRequests {
+            code: "AUTH_RATE_LIMITED",
+            message: "too many authentication requests from this source; retry later".to_owned(),
+            retry_after_secs,
+        })
+}
+
+fn parse_device_pagination(
+    limit: Option<u32>,
+    offset: Option<u64>,
+) -> Result<(u32, u64), ServerError> {
+    if limit == Some(0) {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_PAGINATION",
+            message: "limit must be a positive integer".to_owned(),
+        });
+    }
+    let effective_limit = limit
+        .unwrap_or(DEFAULT_DEVICE_LIST_LIMIT)
+        .min(MAX_DEVICE_LIST_LIMIT);
+    let effective_offset = offset.unwrap_or(0);
+    if i64::try_from(effective_offset).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_PAGINATION",
+            message: "offset out of range".to_owned(),
+        });
+    }
+    Ok((effective_limit, effective_offset))
+}
+
+async fn append_denied_audit_event(
+    state: &AppState,
+    event: NewAuditEvent,
+) -> Result<bool, ServerError> {
+    let key = AuditDenialThrottleKey {
+        actor_user_id: event.actor_user_id.as_str().to_owned(),
+        action: event.action.clone(),
+        reason_code: event.reason_code.clone(),
+    };
+    if let Err(retry_after_secs) = state
+        .audit_denial_throttler
+        .check_and_record(key, event.occurred_at)
+    {
+        tracing::warn!(
+            actor_user_id = %event.actor_user_id,
+            action = %event.action,
+            reason_code = %event.reason_code,
+            retry_after_secs,
+            "throttled repeated denied-request audit event"
+        );
+        return Ok(false);
+    }
+    state.audit_store.append_audit_event(event).await?;
+    Ok(true)
+}
+
 async fn register_handler(
     State(state): State<AppState>,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
     let summary = state
         .auth
         .register(&payload.username, &payload.password, AccountRole::User)
@@ -1517,9 +1758,11 @@ async fn register_handler(
 
 async fn bootstrap_admin_handler(
     State(state): State<AppState>,
+    observed_ip: ObservedClientIp,
     headers: axum::http::HeaderMap,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
     let Some(expected) = state.config.admin_bootstrap_token.as_ref() else {
         return Err(ServerError::Forbidden(
             "admin bootstrap is disabled".to_owned(),
@@ -1546,8 +1789,10 @@ async fn bootstrap_admin_handler(
 
 async fn login_handler(
     State(state): State<AppState>,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<IssuedSession>, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
     let session = state
         .auth
         .login(&payload.username, &payload.password)
@@ -1566,8 +1811,9 @@ async fn refresh_handler(
 async fn me_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
-    ObservedClientIp(observed_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
 ) -> Result<Json<SessionProfileResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let totp_enrolled = state
         .store
         .find_totp_enrollment(&claims.user_id)
@@ -1582,7 +1828,7 @@ async fn me_handler(
         totp_enrolled,
         totp_verified: claims.totp_verified,
         expires_at: claims.expires_at,
-        observed_client_ip: observed_ip.map(|ip| ip.to_string()),
+        observed_client_ip: client_ip.map(|ip| ip.to_string()),
         server_time_utc: Some(state.clock.now()),
     }))
 }
@@ -1598,11 +1844,41 @@ async fn logout_handler(
 async fn rotate_credentials_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    observed_ip: ObservedClientIp,
+    headers: HeaderMap,
     Json(payload): Json<RotateCredentialsRequest>,
 ) -> Result<Json<CredentialRotationResult>, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
+
+    let totp_enrolled = state
+        .store
+        .find_totp_enrollment(&claims.user_id)
+        .await?
+        .is_some_and(|rec| rec.confirmed);
+
+    let totp_step_up_verified = if totp_enrolled {
+        let header_name = HeaderName::from_static(STEP_UP_HEADER);
+        let raw_step_up = headers
+            .get(&header_name)
+            .and_then(|val| val.to_str().ok())
+            .map(str::trim);
+        let _step_up = state
+            .totp
+            .validate_step_up_token(&claims.user_id, claims.session_id, raw_step_up)
+            .await?;
+        true
+    } else {
+        false
+    };
+
     let result = state
         .auth
-        .rotate_credentials(&claims, &payload.current_password, &payload.new_password)
+        .rotate_credentials(
+            &claims,
+            &payload.current_password,
+            &payload.new_password,
+            totp_step_up_verified,
+        )
         .await?;
     Ok(Json(result))
 }
@@ -1614,10 +1890,30 @@ async fn rotate_credentials_handler(
 async fn totp_enroll_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    observed_ip: ObservedClientIp,
+    Json(payload): Json<TotpEnrollRequest>,
 ) -> Result<Json<TotpEnrollmentPayload>, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
+
+    if state
+        .store
+        .find_totp_enrollment(&claims.user_id)
+        .await?
+        .is_some_and(|rec| rec.confirmed)
+    {
+        return Err(ServerError::Conflict {
+            code: "TOTP_ALREADY_ENROLLED",
+            message: "TOTP MFA is already enrolled and confirmed for this account".to_owned(),
+        });
+    }
+
+    state
+        .auth
+        .verify_current_password(&claims.user_id, &payload.current_password)
+        .await?;
     let payload = state
         .totp
-        .begin_enrollment(&claims.user_id, &claims.username)
+        .begin_enrollment(&claims.user_id, &claims.username, claims.session_id)
         .await?;
     Ok(Json(payload))
 }
@@ -1961,10 +2257,17 @@ async fn enroll_device_handler(
 async fn list_devices_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    Query(query): Query<DeviceListQuery>,
 ) -> Result<Json<DeviceListResponse>, ServerError> {
-    let devices = state.key_vault.list_user_devices(&claims.user_id).await?;
+    let (limit, offset) = parse_device_pagination(query.limit, query.offset)?;
+    let page = state
+        .key_vault
+        .list_user_devices_paginated(&claims.user_id, false, limit, offset)
+        .await?;
     Ok(Json(DeviceListResponse {
-        devices: devices.iter().map(DeviceKeyResponse::from).collect(),
+        devices: page.devices.iter().map(DeviceKeyResponse::from).collect(),
+        next_offset: page.next_offset,
+        truncated: page.has_more.then_some(true),
     }))
 }
 
@@ -2220,10 +2523,11 @@ async fn assign_workspace_role_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<AssignRoleRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
@@ -2314,10 +2618,11 @@ async fn list_workspace_roles_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Query(query): Query<IncludeAllQuery>,
 ) -> Result<Json<WorkspaceRolesListResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let now = state.clock.now();
     let _ =
@@ -2367,10 +2672,11 @@ async fn revoke_workspace_role_delete_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_user_id)): Path<(String, String)>,
     Query(query): Query<RoleScopeQuery>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(raw_user_id)?;
     let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
@@ -2393,10 +2699,11 @@ async fn revoke_workspace_role_post_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<RevokeRoleRequest>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
@@ -2846,24 +3153,23 @@ async fn verify_caller_active_device(
     now: DateTime<Utc>,
 ) -> Result<DevicePublicKeyRecord, ServerError> {
     let Some(device) = state.key_vault.find_device_key(device_id).await? else {
-        state
-            .audit_store
-            .append_audit_event(
-                NewAuditEvent::new(
-                    now,
-                    claims.user_id.clone(),
-                    action_name,
-                    "deny",
-                    "DEVICE_NOT_REGISTERED",
-                    json!({
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
-                )
-                .with_device(Some(device_id.clone()))
-                .with_workspace(workspace_id.cloned())
-                .with_resource(resource_id.cloned()),
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "DEVICE_NOT_REGISTERED",
+                json!({
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
             )
-            .await?;
+            .with_device(Some(device_id.clone()))
+            .with_workspace(workspace_id.cloned())
+            .with_resource(resource_id.cloned()),
+        )
+        .await?;
         return Err(ServerError::PolicyDenied {
             code: "DEVICE_NOT_REGISTERED",
             message: "target device is not registered".to_owned(),
@@ -2871,24 +3177,23 @@ async fn verify_caller_active_device(
     };
 
     if device.user_id != claims.user_id {
-        state
-            .audit_store
-            .append_audit_event(
-                NewAuditEvent::new(
-                    now,
-                    claims.user_id.clone(),
-                    action_name,
-                    "deny",
-                    "DEVICE_OWNERSHIP_MISMATCH",
-                    json!({
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
-                )
-                .with_device(Some(device_id.clone()))
-                .with_workspace(workspace_id.cloned())
-                .with_resource(resource_id.cloned()),
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "DEVICE_OWNERSHIP_MISMATCH",
+                json!({
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
             )
-            .await?;
+            .with_device(Some(device_id.clone()))
+            .with_workspace(workspace_id.cloned())
+            .with_resource(resource_id.cloned()),
+        )
+        .await?;
         return Err(ServerError::PolicyDenied {
             code: "DEVICE_OWNERSHIP_MISMATCH",
             message: "target device does not belong to the authenticated user".to_owned(),
@@ -2896,26 +3201,25 @@ async fn verify_caller_active_device(
     }
 
     if device.status != DeviceKeyStatus::Active {
-        state
-            .audit_store
-            .append_audit_event(
-                NewAuditEvent::new(
-                    now,
-                    claims.user_id.clone(),
-                    action_name,
-                    "deny",
-                    "DEVICE_REVOKED",
-                    json!({
-                        "device_posture": device.trust_posture.as_db_str(),
-                        "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
-                )
-                .with_device(Some(device_id.clone()))
-                .with_workspace(workspace_id.cloned())
-                .with_resource(resource_id.cloned()),
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "DEVICE_REVOKED",
+                json!({
+                    "device_posture": device.trust_posture.as_db_str(),
+                    "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
             )
-            .await?;
+            .with_device(Some(device_id.clone()))
+            .with_workspace(workspace_id.cloned())
+            .with_resource(resource_id.cloned()),
+        )
+        .await?;
         return Err(ServerError::PolicyDenied {
             code: "DEVICE_REVOKED",
             message: "target device key has been revoked".to_owned(),
@@ -2991,27 +3295,26 @@ async fn audit_policy_denial(
     now: DateTime<Utc>,
 ) -> Result<ServerError, ServerError> {
     let action_name = policy_action_name(action);
-    state
-        .audit_store
-        .append_audit_event(
-            NewAuditEvent::new(
-                now,
-                claims.user_id.clone(),
-                action_name,
-                "deny",
-                reason,
-                json!({
-                    "matched_rule_ids": matched_rule_ids,
-                    "device_posture": device.map(|d| d.trust_posture.as_db_str()),
-                    "device_hardware_isolation": device.map(|d| d.hardware_isolation_posture.as_db_str()),
-                    "client_ip": client_ip.map(|ip| ip.to_string()),
-                }),
-            )
-            .with_device(device.map(|d| d.device_id.clone()))
-            .with_workspace(Some(scope.workspace_id().clone()))
-            .with_resource(scope.resource_id().cloned()),
+    append_denied_audit_event(
+        state,
+        NewAuditEvent::new(
+            now,
+            claims.user_id.clone(),
+            action_name,
+            "deny",
+            reason,
+            json!({
+                "matched_rule_ids": matched_rule_ids,
+                "device_posture": device.map(|d| d.trust_posture.as_db_str()),
+                "device_hardware_isolation": device.map(|d| d.hardware_isolation_posture.as_db_str()),
+                "client_ip": client_ip.map(|ip| ip.to_string()),
+            }),
         )
-        .await?;
+        .with_device(device.map(|d| d.device_id.clone()))
+        .with_workspace(Some(scope.workspace_id().clone()))
+        .with_resource(scope.resource_id().cloned()),
+    )
+    .await?;
 
     Ok(ServerError::PolicyDenied {
         code: reason,
@@ -3143,27 +3446,26 @@ async fn execute_envelope_retrieval(
         {
             Ok(nonce) => (Some(exchange_session_id), nonce),
             Err(code) => {
-                state
-                        .audit_store
-                        .append_audit_event(
-                            NewAuditEvent::new(
-                                now,
-                                claims.user_id.clone(),
-                                action_name,
-                                "deny",
-                                code,
-                                json!({
-                                    "exchange_session_id": exchange_session_id,
-                                    "device_posture": device.trust_posture.as_db_str(),
-                                    "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
-                                    "client_ip": client_ip.map(|ip| ip.to_string()),
-                                }),
-                            )
-                            .with_device(Some(params.device_id.clone()))
-                            .with_workspace(Some(params.workspace_id.clone()))
-                            .with_resource(Some(params.resource_id.clone())),
-                        )
-                        .await?;
+                append_denied_audit_event(
+                    state,
+                    NewAuditEvent::new(
+                        now,
+                        claims.user_id.clone(),
+                        action_name,
+                        "deny",
+                        code,
+                        json!({
+                            "exchange_session_id": exchange_session_id,
+                            "device_posture": device.trust_posture.as_db_str(),
+                            "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
+                            "client_ip": client_ip.map(|ip| ip.to_string()),
+                        }),
+                    )
+                    .with_device(Some(params.device_id.clone()))
+                    .with_workspace(Some(params.workspace_id.clone()))
+                    .with_resource(Some(params.resource_id.clone())),
+                )
+                .await?;
                 return Err(ServerError::PolicyDenied {
                     code,
                     message: format!("ephemeral key exchange session rejected: {code}"),
@@ -3175,25 +3477,24 @@ async fn execute_envelope_retrieval(
     };
 
     let Some(resource) = maybe_resource else {
-        state
-            .audit_store
-            .append_audit_event(
-                NewAuditEvent::new(
-                    now,
-                    claims.user_id.clone(),
-                    action_name,
-                    "deny",
-                    "RESOURCE_NOT_FOUND",
-                    json!({
-                        "matched_rule_ids": matched_rule_ids,
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
-                )
-                .with_device(Some(params.device_id.clone()))
-                .with_workspace(Some(params.workspace_id.clone()))
-                .with_resource(Some(params.resource_id.clone())),
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "RESOURCE_NOT_FOUND",
+                json!({
+                    "matched_rule_ids": matched_rule_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
             )
-            .await?;
+            .with_device(Some(params.device_id.clone()))
+            .with_workspace(Some(params.workspace_id.clone()))
+            .with_resource(Some(params.resource_id.clone())),
+        )
+        .await?;
         return Err(ServerError::NotFound(
             "opaque resource not found".to_owned(),
         ));
@@ -3490,9 +3791,10 @@ async fn create_exchange_session_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<CreateExchangeSessionRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let device_id = DeviceId::new(payload.device_id)?;
@@ -3595,10 +3897,11 @@ async fn get_key_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_resource_id): Path<String>,
     Query(query): Query<RetrieveEnvelopesQuery>,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let resource_id = ResourceId::new(raw_resource_id)?;
     let workspace_id = WorkspaceId::new(query.workspace_id)?;
     let device_id = DeviceId::new(query.device_id)?;
@@ -3623,9 +3926,10 @@ async fn retrieve_key_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<RetrieveEnvelopesRequest>,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let device_id = DeviceId::new(payload.device_id)?;
@@ -3761,10 +4065,11 @@ async fn create_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<CreateResourceEnvelopesRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let current_blob_id = parse_blob_id(payload.current_blob_id, "current_blob_id")?;
@@ -4008,10 +4313,11 @@ async fn share_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<ShareResourceEnvelopesRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
@@ -4116,9 +4422,10 @@ async fn rotate_keys_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<KeyRotateRequest>,
 ) -> Result<Json<KeyRotateResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let new_blob_id = parse_blob_id(payload.new_blob_id, "new_blob_id")?;
@@ -4384,10 +4691,11 @@ async fn revoke_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<RevokeResourceEnvelopesRequest>,
 ) -> Result<Json<RevokeResourceEnvelopesResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let recipient_user_id = payload.recipient_user_id.map(UserId::new).transpose()?;
@@ -4520,25 +4828,24 @@ async fn ensure_target_in_workspace(
         return Ok(());
     }
 
-    state
-        .audit_store
-        .append_audit_event(
-            NewAuditEvent::new(
-                now,
-                claims.user_id.clone(),
-                "key_share",
-                "deny",
-                "TARGET_NOT_IN_WORKSPACE",
-                json!({
-                    "target_user_id": target_user_id.as_str(),
-                    "client_ip": client_ip.map(|ip| ip.to_string()),
-                }),
-            )
-            .with_device(Some(caller_device.device_id.clone()))
-            .with_workspace(Some(workspace_id.clone()))
-            .with_resource(resource_id.cloned()),
+    append_denied_audit_event(
+        state,
+        NewAuditEvent::new(
+            now,
+            claims.user_id.clone(),
+            "key_share",
+            "deny",
+            "TARGET_NOT_IN_WORKSPACE",
+            json!({
+                "target_user_id": target_user_id.as_str(),
+                "client_ip": client_ip.map(|ip| ip.to_string()),
+            }),
         )
-        .await?;
+        .with_device(Some(caller_device.device_id.clone()))
+        .with_workspace(Some(workspace_id.clone()))
+        .with_resource(resource_id.cloned()),
+    )
+    .await?;
     // Return a uniform 404 for nonexistent, inactive, or out-of-workspace
     // users to prevent cross-workspace user/device enumeration.
     Err(ServerError::NotFound(
@@ -4550,10 +4857,12 @@ async fn get_user_device_public_keys_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_user_id): Path<String>,
     Query(query): Query<UserDeviceKeysQuery>,
 ) -> Result<Json<UserDevicePublicKeysResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
+    let (limit, offset) = parse_device_pagination(query.limit, query.offset)?;
     let target_user_id = UserId::new(raw_user_id)?;
     let workspace_id = query.workspace_id.map(WorkspaceId::new).transpose()?;
     let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
@@ -4635,21 +4944,26 @@ async fn get_user_device_public_keys_handler(
         return Ok(Json(UserDevicePublicKeysResponse {
             user_id: target_user_id.as_str().to_owned(),
             devices: Vec::new(),
+            next_offset: None,
+            truncated: None,
         }));
     }
 
-    let active_devices: Vec<UserDevicePublicKeyItem> = state
+    let page = state
         .key_vault
-        .list_user_devices(&target_user_id)
-        .await?
+        .list_user_devices_paginated(&target_user_id, true, limit, offset)
+        .await?;
+    let active_devices: Vec<UserDevicePublicKeyItem> = page
+        .devices
         .iter()
-        .filter(|d| d.status == DeviceKeyStatus::Active)
         .map(UserDevicePublicKeyItem::from)
         .collect();
 
     Ok(Json(UserDevicePublicKeysResponse {
         user_id: target_user_id.as_str().to_owned(),
         devices: active_devices,
+        next_offset: page.next_offset,
+        truncated: page.has_more.then_some(true),
     }))
 }
 
@@ -4960,5 +5274,132 @@ mod tests {
             extract_client_ip(&bad_mid_hop, loopback_peer, true, &multi_hop_proxies),
             None
         );
+    }
+
+    #[test]
+    fn bounded_window_limiter_enforces_burst_window_reset_and_max_bucket_cap() {
+        let limiter = BoundedWindowLimiter::new(2, 60, 4);
+        let t0 = Utc::now();
+
+        assert_eq!(limiter.check_and_record("alice".to_owned(), t0), Ok(()));
+        assert_eq!(
+            limiter.check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(5)),
+            Ok(())
+        );
+        let retry = limiter
+            .check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(10))
+            .unwrap_err();
+        assert!((49..=50).contains(&retry));
+
+        // Window expiry resets the counter.
+        assert_eq!(
+            limiter.check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(61)),
+            Ok(())
+        );
+
+        // Hard bucket cap prevents attacker key-rotation OOM.
+        for idx in 0..50u32 {
+            assert_eq!(
+                limiter.check_and_record(format!("attacker_{idx}"), t0 + TimeDelta::seconds(62)),
+                Ok(())
+            );
+            assert!(
+                limiter.bucket_count() <= 4,
+                "bucket count must never exceed max_buckets"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn totp_enroll_handler_rejects_already_confirmed_before_argon2_even_when_saturated() {
+        use crate::config::Argon2Config;
+        use crate::store::{InMemoryIdentityStore, TestClock, TotpEnrollmentRecord};
+
+        let mut cfg = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5a".repeat(32))
+        })
+        .unwrap();
+        cfg.argon2 = Argon2Config::fast_for_tests();
+        cfg.argon2_max_concurrency = 1;
+        cfg.argon2_max_queue_waiters = 0;
+        cfg.argon2_queue_wait_ms = 0;
+
+        let store = Arc::new(InMemoryIdentityStore::new());
+        let clock = Arc::new(TestClock::new(Utc::now()));
+        let state = AppState::new(
+            Arc::new(cfg),
+            Arc::clone(&store) as Arc<dyn IdentityStore>,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+
+        let pw = SecretString::new("AlreadyEnrolledPass!1");
+        let summary = state
+            .auth
+            .register("confirmed_totp@veil.test", &pw, AccountRole::User)
+            .await
+            .unwrap();
+        let issued = state
+            .auth
+            .login("confirmed_totp@veil.test", &pw)
+            .await
+            .unwrap();
+        let claims = state
+            .auth
+            .authenticate_access_token(&issued.access_token)
+            .await
+            .unwrap();
+        let user_id = UserId::new(summary.user_id).unwrap();
+        let now = clock.now();
+
+        let gen1 = store
+            .upsert_totp_enrollment(TotpEnrollmentRecord {
+                user_id: user_id.clone(),
+                encrypted_seed: vec![0xAA; 36],
+                seed_nonce: [0xBB; 12],
+                key_version: 1,
+                enrollment_generation: 1,
+                confirmed: false,
+                last_used_time_step: None,
+                failed_attempts: 0,
+                window_started_at: None,
+                locked_until: None,
+                created_at: now,
+                updated_at: now,
+                confirmed_at: None,
+                enrolled_by_session_id: Some(claims.session_id),
+                pending_expires_at: Some(now + TimeDelta::seconds(300)),
+            })
+            .await
+            .unwrap();
+        let commit = store
+            .record_totp_success(&user_id, gen1, Some(claims.session_id), 100, true, now)
+            .await
+            .unwrap();
+        assert_eq!(commit, crate::store::TotpCommitOutcome::Accepted);
+
+        // Hold the sole Argon2id permit so any Argon2id attempt would fail with 429 AUTH_BUSY.
+        let _held_permit = state.auth.argon2_semaphore().try_acquire_owned().unwrap();
+
+        let err = totp_enroll_handler(
+            State(state),
+            Extension(claims),
+            ObservedClientIp {
+                peer_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            },
+            Json(TotpEnrollRequest {
+                current_password: SecretString::new("WrongPassword!999"),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ServerError::Conflict {
+                code: "TOTP_ALREADY_ENROLLED",
+                ..
+            }
+        ));
     }
 }

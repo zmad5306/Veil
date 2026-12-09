@@ -57,15 +57,21 @@ struct PolicyVaultTestServer {
 
 impl PolicyVaultTestServer {
     async fn spawn() -> Self {
+        Self::spawn_with_config(|_| {}).await
+    }
+
+    async fn spawn_with_config(customize: impl FnOnce(&mut ServerConfig)) -> Self {
         let initial_time = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).single().unwrap();
         let clock = Arc::new(TestClock::new(initial_time));
         let identity_store = Arc::new(InMemoryIdentityStore::new());
         let policy_store = Arc::new(InMemoryPolicyStore::new());
-        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
         let bootstrap_token = "veil_policy_vault_bootstrap_secret_99".to_owned();
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "3c".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x3c; 32]);
         config.using_dev_totp_key = false;
@@ -73,6 +79,11 @@ impl PolicyVaultTestServer {
         config.refresh_token_ttl_secs = 900;
         config.step_up_ttl_secs = 300;
         config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
+        customize(&mut config);
+
+        let key_vault = Arc::new(InMemoryKeyVaultStore::with_max_devices_per_user(
+            config.max_devices_per_user,
+        ));
 
         let state = AppState::with_stores(
             Arc::new(config),
@@ -90,7 +101,11 @@ impl PolicyVaultTestServer {
             .unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         Self {
@@ -176,6 +191,7 @@ impl PolicyVaultTestServer {
             .client
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access)
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
@@ -2824,6 +2840,355 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 .contains("chk_wrapped_key_envelopes_kem_ciphertext_consistency"),
             "expected chk_wrapped_key_envelopes_kem_ciphertext_consistency violation, got: {bad_env_consistency_err}"
         );
+
+        // --- Story #159 Migration 0008 + Postgres Store Parity ---
+        {
+            use sha2::{Digest as _, Sha256};
+            use veil_server::{
+                ExchangeSessionBinding, ExchangeSessionStore as _, IdentityStore as _,
+                PasswordRotation, PostgresExchangeSessionStore, PostgresIdentityStore,
+                SessionCreationLimits, TotpCommitOutcome,
+                store::{SessionRecord, StepUpRecord, TotpEnrollmentRecord, TotpRateLimitState},
+            };
+
+            let identity_store = PostgresIdentityStore::new(pool.clone());
+            let pg_user_id = UserId::new(format!("usr_pg159_{suffix}")).unwrap();
+            let pg_user_name = format!("pg159_{suffix}@veil.test");
+            identity_store
+                .create_account(veil_server::store::AccountRecord {
+                    user_id: pg_user_id.clone(),
+                    username: pg_user_name,
+                    password_hash: "$argon2id$v1".to_owned(),
+                    role: AccountRole::User,
+                    status: AccountStatus::Active,
+                    credentials_version: 1,
+                    created_at: now,
+                    updated_at: now,
+                    status_changed_at: None,
+                })
+                .await
+                .unwrap();
+
+            let derive_token_hash = |label: &str, idx: u8| -> [u8; 32] {
+                let mut hasher = Sha256::new();
+                hasher.update(suffix.as_bytes());
+                hasher.update(b":");
+                hasher.update(label.as_bytes());
+                hasher.update([idx]);
+                hasher.finalize().into()
+            };
+
+            let limits = SessionCreationLimits {
+                max_active_per_user: 2,
+                max_retained_per_user: 3,
+            };
+            let mk_sess = |sid: Uuid, idx: u8, ts: chrono::DateTime<Utc>| SessionRecord {
+                session_id: sid,
+                user_id: pg_user_id.clone(),
+                access_token_hash: derive_token_hash("access", idx),
+                refresh_token_hash: derive_token_hash("refresh", idx),
+                access_expires_at: ts + chrono::TimeDelta::seconds(900),
+                refresh_expires_at: ts + chrono::TimeDelta::seconds(3600),
+                revoked_at: None,
+                created_at: ts,
+                last_refreshed_at: None,
+            };
+
+            // 159.4: Stale credentials_version rejected atomically in create_session.
+            assert!(matches!(
+                identity_store
+                    .create_session(mk_sess(Uuid::new_v4(), 99, now), 99, limits)
+                    .await,
+                Err(ServerError::InvalidCredentials)
+            ));
+
+            // 159.7b: Create 4 sessions -> oldest deleted, 2nd revoked, newest 2 active.
+            let mut pg_sids = Vec::new();
+            for idx in 0..4u8 {
+                let sid = Uuid::new_v4();
+                let ts = now + chrono::TimeDelta::seconds(i64::from(idx) * 10);
+                identity_store
+                    .create_session(mk_sess(sid, idx, ts), 1, limits)
+                    .await
+                    .unwrap();
+                identity_store
+                    .create_step_up_assertion(StepUpRecord {
+                        assertion_id: Uuid::new_v4(),
+                        session_id: sid,
+                        user_id: pg_user_id.clone(),
+                        token_hash: derive_token_hash("step_up", idx),
+                        verified_time_step: i64::from(idx) + 1,
+                        issued_at: ts,
+                        expires_at: ts + chrono::TimeDelta::seconds(300),
+                        revoked_at: None,
+                    })
+                    .await
+                    .unwrap();
+                pg_sids.push(sid);
+            }
+            assert!(
+                identity_store
+                    .find_session_by_access_hash(&derive_token_hash("access", 0))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                identity_store
+                    .find_step_up_by_token_hash(&derive_token_hash("step_up", 0))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                identity_store
+                    .find_session_by_access_hash(&derive_token_hash("access", 1))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .revoked_at
+                    .is_some()
+            );
+            let active_sid = pg_sids[3];
+
+            // 159.5 + 159.2: Conditional upsert_totp_enrollment + generation-guarded success/failure.
+            let mk_pg_totp = |sid: Uuid| TotpEnrollmentRecord {
+                user_id: pg_user_id.clone(),
+                encrypted_seed: vec![0xAAu8; 36],
+                seed_nonce: [0xBBu8; 12],
+                key_version: 1,
+                enrollment_generation: 1,
+                confirmed: false,
+                last_used_time_step: None,
+                failed_attempts: 0,
+                window_started_at: None,
+                locked_until: None,
+                created_at: now,
+                updated_at: now,
+                confirmed_at: None,
+                enrolled_by_session_id: Some(sid),
+                pending_expires_at: Some(now + chrono::TimeDelta::seconds(300)),
+            };
+            let g1 = identity_store
+                .upsert_totp_enrollment(mk_pg_totp(pg_sids[2]))
+                .await
+                .unwrap();
+            assert_eq!(g1, 1);
+            let g2 = identity_store
+                .upsert_totp_enrollment(mk_pg_totp(active_sid))
+                .await
+                .unwrap();
+            assert_eq!(g2, 2);
+            assert_eq!(
+                identity_store
+                    .record_totp_failure(&pg_user_id, g1, now, 3, 300)
+                    .await
+                    .unwrap(),
+                TotpRateLimitState::EnrollmentChanged
+            );
+            assert_eq!(
+                identity_store
+                    .record_totp_success(&pg_user_id, g1, Some(pg_sids[2]), 500, true, now)
+                    .await
+                    .unwrap(),
+                TotpCommitOutcome::EnrollmentChanged
+            );
+            assert_eq!(
+                identity_store
+                    .record_totp_success(&pg_user_id, g2, Some(pg_sids[2]), 500, true, now)
+                    .await
+                    .unwrap(),
+                TotpCommitOutcome::PendingSessionMismatch
+            );
+            assert_eq!(
+                identity_store
+                    .record_totp_success(&pg_user_id, g2, Some(active_sid), 500, true, now)
+                    .await
+                    .unwrap(),
+                TotpCommitOutcome::Accepted
+            );
+            assert!(matches!(
+                identity_store
+                    .upsert_totp_enrollment(mk_pg_totp(active_sid))
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "TOTP_ALREADY_ENROLLED",
+                    ..
+                })
+            ));
+
+            // 159.4 + 159.3: rotate_password_hash guards credentials_version & confirmed-TOTP step-up.
+            assert!(matches!(
+                identity_store
+                    .rotate_password_hash(PasswordRotation {
+                        user_id: pg_user_id.clone(),
+                        expected_credentials_version: 99,
+                        new_password_hash: "$argon2id$v2".to_owned(),
+                        keep_session_id: active_sid,
+                        totp_step_up_verified: true,
+                        now,
+                    })
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "CREDENTIALS_CONFLICT",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                identity_store
+                    .rotate_password_hash(PasswordRotation {
+                        user_id: pg_user_id.clone(),
+                        expected_credentials_version: 1,
+                        new_password_hash: "$argon2id$v2".to_owned(),
+                        keep_session_id: active_sid,
+                        totp_step_up_verified: false,
+                        now,
+                    })
+                    .await,
+                Err(ServerError::TotpStepUpRequired)
+            ));
+            let (rotated_ver, _) = identity_store
+                .rotate_password_hash(PasswordRotation {
+                    user_id: pg_user_id.clone(),
+                    expected_credentials_version: 1,
+                    new_password_hash: "$argon2id$v2".to_owned(),
+                    keep_session_id: active_sid,
+                    totp_step_up_verified: true,
+                    now,
+                })
+                .await
+                .unwrap();
+            assert_eq!(rotated_ver, 2);
+
+            // 159.7c: PostgresKeyVaultStore pagination + per-user device quota.
+            let pg_kv_capped = PostgresKeyVaultStore::with_max_devices_per_user(pool.clone(), 2);
+            let d1 = DeviceId::new(format!("dev_pg159_1_{suffix}")).unwrap();
+            let d2 = DeviceId::new(format!("dev_pg159_2_{suffix}")).unwrap();
+            let d3 = DeviceId::new(format!("dev_pg159_3_{suffix}")).unwrap();
+            for (idx, did) in [&d1, &d2].iter().enumerate() {
+                pg_kv_capped
+                    .register_device_key(veil_server::DevicePublicKeyRecord {
+                        device_id: (*did).clone(),
+                        user_id: pg_user_id.clone(),
+                        public_key_x25519: [0x41 + u8::try_from(idx).unwrap(); 32],
+                        public_key_mlkem768: None,
+                        algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
+                        trust_posture: DeviceTrustPosture::Trusted,
+                        hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                        label: None,
+                        status: DeviceKeyStatus::Active,
+                        enrolled_at: now + chrono::TimeDelta::seconds(i64::try_from(idx).unwrap()),
+                        revoked_at: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                pg_kv_capped
+                    .register_device_key(veil_server::DevicePublicKeyRecord {
+                        device_id: d3,
+                        user_id: pg_user_id.clone(),
+                        public_key_x25519: [0x45; 32],
+                        public_key_mlkem768: None,
+                        algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
+                        trust_posture: DeviceTrustPosture::Trusted,
+                        hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                        label: None,
+                        status: DeviceKeyStatus::Active,
+                        enrolled_at: now + chrono::TimeDelta::seconds(5),
+                        revoked_at: None,
+                    })
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "DEVICE_QUOTA_EXCEEDED",
+                    ..
+                })
+            ));
+            let pg_page = pg_kv_capped
+                .list_user_devices_paginated(&pg_user_id, true, 1, 0)
+                .await
+                .unwrap();
+            assert_eq!(pg_page.devices.len(), 1);
+            assert!(pg_page.has_more);
+            assert_eq!(pg_page.next_offset, Some(1));
+
+            // 159.7a: PostgresExchangeSessionStore capacity cap + consumed/expired reclamation.
+            sqlx::query("DELETE FROM ephemeral_exchange_sessions")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let pg_ex = PostgresExchangeSessionStore::with_max_sessions(pool.clone(), 2);
+            let ex1 = pg_ex
+                .create_session(
+                    pg_user_id.clone(),
+                    active_sid,
+                    d1.clone(),
+                    ws_id.clone(),
+                    pq_res_id.clone(),
+                    now,
+                    60,
+                )
+                .await
+                .unwrap();
+            let _ex2 = pg_ex
+                .create_session(
+                    pg_user_id.clone(),
+                    active_sid,
+                    d1.clone(),
+                    ws_id.clone(),
+                    pq_res_id.clone(),
+                    now,
+                    60,
+                )
+                .await
+                .unwrap();
+            let ex3_err = pg_ex
+                .create_session(
+                    pg_user_id.clone(),
+                    active_sid,
+                    d1.clone(),
+                    ws_id.clone(),
+                    pq_res_id.clone(),
+                    now,
+                    60,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                ex3_err,
+                ServerError::TooManyRequests {
+                    code: "EXCHANGE_SESSION_CAPACITY_EXCEEDED",
+                    ..
+                }
+            ));
+            // Consuming ex1 frees capacity via consumed-row reclamation when at cap.
+            let consumed = pg_ex
+                .consume_session(&ExchangeSessionBinding {
+                    exchange_session_id: ex1.exchange_session_id,
+                    expected_nonce: &ex1.retrieval_nonce,
+                    user_id: &pg_user_id,
+                    session_id: active_sid,
+                    device_id: &d1,
+                    workspace_id: &ws_id,
+                    resource_id: &pq_res_id,
+                    now,
+                })
+                .await
+                .unwrap();
+            assert!(consumed.is_ok());
+            let _ex3_ok = pg_ex
+                .create_session(
+                    pg_user_id.clone(),
+                    active_sid,
+                    d1.clone(),
+                    ws_id.clone(),
+                    pq_res_id.clone(),
+                    now,
+                    60,
+                )
+                .await
+                .unwrap();
+        }
     }
 }
 
@@ -3007,4 +3372,299 @@ async fn in_memory_key_vault_envelope_id_uniqueness_revoked_slot_and_role_cascad
             .len(),
         0
     );
+}
+
+#[tokio::test]
+async fn device_inventory_listing_is_bounded_paginated_and_enforces_per_user_quota() {
+    let srv = PolicyVaultTestServer::spawn_with_config(|cfg| {
+        cfg.max_devices_per_user = 5;
+    })
+    .await;
+
+    let (alice_id, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("dev_page_alice@veil.test", "DevPageStrongPass!1", false)
+        .await;
+
+    // Enroll 5 devices (hits configured quota of 5).
+    for idx in 0..5u8 {
+        let secret = StaticSecret::from([0x20 + idx; 32]);
+        let public_b64 = BASE64_STANDARD.encode(DalekPublicKey::from(&secret).as_bytes());
+        let resp = srv
+            .client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(&alice_access)
+            .header(STEP_UP_HEADER, &alice_step_up)
+            .json(&json!({
+                "device_id": format!("dev_pg_{idx:02}"),
+                "public_key_b64": public_b64,
+                "label": format!("Device {idx}")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        srv.clock.advance_secs(1);
+    }
+
+    // 6th distinct device is rejected with 409 DEVICE_QUOTA_EXCEEDED.
+    let extra_secret = StaticSecret::from([0x77; 32]);
+    let extra_b64 = BASE64_STANDARD.encode(DalekPublicKey::from(&extra_secret).as_bytes());
+    let quota_resp = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "device_id": "dev_pg_05",
+            "public_key_b64": extra_b64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(quota_resp.status(), StatusCode::CONFLICT);
+    let quota_err: Value = quota_resp.json().await.unwrap();
+    assert_eq!(quota_err["error"]["code"], "DEVICE_QUOTA_EXCEEDED");
+
+    // limit=0 fails closed with 400 INVALID_PAGINATION.
+    let bad_limit = srv
+        .client
+        .get(srv.url("/v1/devices?limit=0"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_limit.status(), StatusCode::BAD_REQUEST);
+    let bad_err: Value = bad_limit.json().await.unwrap();
+    assert_eq!(bad_err["error"]["code"], "INVALID_PAGINATION");
+
+    // Paginate through all 5 devices in pages of 2.
+    let p1: Value = srv
+        .client
+        .get(srv.url("/v1/devices?limit=2&offset=0"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p1["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["next_offset"], 2);
+    assert_eq!(p1["truncated"], true);
+
+    let p2: Value = srv
+        .client
+        .get(srv.url("/v1/devices?limit=2&offset=2"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p2["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(p2["next_offset"], 4);
+    assert_eq!(p2["truncated"], true);
+
+    let p3: Value = srv
+        .client
+        .get(srv.url("/v1/devices?limit=2&offset=4"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p3["devices"].as_array().unwrap().len(), 1);
+    assert!(p3.get("next_offset").is_none());
+    assert!(p3.get("truncated").is_none());
+
+    // Over-ceiling limit=9999 is clamped cleanly by the server without error.
+    let clamped: Value = srv
+        .client
+        .get(srv.url("/v1/devices?limit=9999"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clamped["devices"].as_array().unwrap().len(), 5);
+
+    // Revoke dev_pg_01 and verify /v1/users/{id}/devices/public-keys paginates active devices only.
+    let rev = srv
+        .client
+        .post(srv.url("/v1/devices/dev_pg_01/revoke"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), StatusCode::OK);
+
+    let pub_p1: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{alice_id}/devices/public-keys?device_id=dev_pg_00&limit=2&offset=0"
+        )))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pub_p1["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(pub_p1["next_offset"], 2);
+    assert_eq!(pub_p1["truncated"], true);
+    assert!(
+        pub_p1["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["device_id"] != "dev_pg_01")
+    );
+}
+
+#[tokio::test]
+async fn denied_request_audit_throttle_caps_repeated_denials_per_principal_and_resets_after_window()
+{
+    let srv = PolicyVaultTestServer::spawn_with_config(|cfg| {
+        cfg.audit_denial_burst = 3;
+        cfg.audit_denial_window_secs = 60;
+    })
+    .await;
+
+    let (alice_id, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("audit_spam_a@veil.test", "AuditSpamStrongPass!1", false)
+        .await;
+    let (bob_id, bob_access, bob_step_up) = srv
+        .provision_actor_with_step_up("audit_spam_b@veil.test", "AuditSpamStrongPass!2", false)
+        .await;
+
+    // Enroll one active device each so requests reach policy denial (NO_ROLE_ASSIGNMENT).
+    for (access, step_up, dev_id, seed) in [
+        (&alice_access, &alice_step_up, "dev_spam_a", 0x51u8),
+        (&bob_access, &bob_step_up, "dev_spam_b", 0x52u8),
+    ] {
+        let pk = BASE64_STANDARD
+            .encode(DalekPublicKey::from(&StaticSecret::from([seed; 32])).as_bytes());
+        let resp = srv
+            .client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(access)
+            .header(STEP_UP_HEADER, step_up)
+            .json(&json!({ "device_id": dev_id, "public_key_b64": pk }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Alice triggers 10 NO_ROLE_ASSIGNMENT denials across 10 DIFFERENT attacker-chosen workspace_ids
+    // (proving workspace_id rotation cannot bypass per-principal throttling!).
+    for idx in 0..10usize {
+        let resp = srv
+            .client
+            .get(srv.url(&format!(
+                "/v1/keys/envelopes/res_spam_{idx}?workspace_id=ws_random_{idx}&device_id=dev_spam_a"
+            )))
+            .bearer_auth(&alice_access)
+            .header(STEP_UP_HEADER, &alice_step_up)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "NO_ROLE_ASSIGNMENT");
+    }
+
+    // Bob's denial MUST still be audited (throttling is strictly per-principal!).
+    let bob_resp = srv
+        .client
+        .get(srv.url("/v1/keys/envelopes/res_spam_bob?workspace_id=ws_bob&device_id=dev_spam_b"))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), StatusCode::FORBIDDEN);
+
+    // Alice triggers a DIFFERENT reason_code (DEVICE_NOT_REGISTERED) -> still audited immediately.
+    let diff_reason = srv
+        .client
+        .get(srv.url(
+            "/v1/keys/envelopes/res_spam_0?workspace_id=ws_random_0&device_id=dev_missing_999",
+        ))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_reason.status(), StatusCode::FORBIDDEN);
+
+    let entries = srv.audit_store.list_audit_entries(None).await.unwrap();
+    verify_audit_chain(&entries).unwrap();
+    let alice_no_role = entries
+        .iter()
+        .filter(|e| {
+            e.actor_user_id.as_str() == alice_id
+                && e.decision == "deny"
+                && e.reason_code == "NO_ROLE_ASSIGNMENT"
+        })
+        .count();
+    let alice_dev_missing = entries
+        .iter()
+        .filter(|e| {
+            e.actor_user_id.as_str() == alice_id
+                && e.decision == "deny"
+                && e.reason_code == "DEVICE_NOT_REGISTERED"
+        })
+        .count();
+    let bob_no_role = entries
+        .iter()
+        .filter(|e| {
+            e.actor_user_id.as_str() == bob_id
+                && e.decision == "deny"
+                && e.reason_code == "NO_ROLE_ASSIGNMENT"
+        })
+        .count();
+    assert_eq!(alice_no_role, 3, "Alice's burst must be capped at 3");
+    assert_eq!(
+        alice_dev_missing, 1,
+        "distinct reason_code must still be audited"
+    );
+    assert_eq!(
+        bob_no_role, 1,
+        "other principal's denial must still be audited"
+    );
+
+    // Advance clock past window -> Alice's next NO_ROLE_ASSIGNMENT denial is audited again (4th row).
+    srv.clock.advance_secs(61);
+    let after_win = srv
+        .client
+        .get(
+            srv.url("/v1/keys/envelopes/res_spam_after?workspace_id=ws_after&device_id=dev_spam_a"),
+        )
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_win.status(), StatusCode::FORBIDDEN);
+
+    let entries_after = srv.audit_store.list_audit_entries(None).await.unwrap();
+    verify_audit_chain(&entries_after).unwrap();
+    let alice_no_role_after = entries_after
+        .iter()
+        .filter(|e| {
+            e.actor_user_id.as_str() == alice_id
+                && e.decision == "deny"
+                && e.reason_code == "NO_ROLE_ASSIGNMENT"
+        })
+        .count();
+    assert_eq!(alice_no_role_after, 4);
 }

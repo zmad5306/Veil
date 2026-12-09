@@ -83,7 +83,10 @@ impl EditorTestHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "3c".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x3c; 32]);
         config.using_dev_totp_key = false;
@@ -218,6 +221,7 @@ impl EditorTestHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
@@ -317,6 +321,7 @@ impl EditorTestHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(sess.access_token.expose_secret())
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()

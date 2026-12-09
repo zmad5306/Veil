@@ -48,7 +48,7 @@ pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 
 /// Maximum cached ephemeral exchange sessions before pruning stale entries.
-const MAX_CACHED_EXCHANGE_SESSIONS: usize = 8_192;
+pub const MAX_CACHED_EXCHANGE_SESSIONS: usize = 8_192;
 
 /// Validated 32-byte RFC 8032 Ed25519 verifying key for offline claim verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

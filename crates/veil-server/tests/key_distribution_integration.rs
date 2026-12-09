@@ -111,6 +111,18 @@ impl KeyVaultStore for SpyKeyVaultStore {
         self.inner.list_user_devices(user_id).await
     }
 
+    async fn list_user_devices_paginated(
+        &self,
+        user_id: &UserId,
+        active_only: bool,
+        limit: u32,
+        offset: u64,
+    ) -> Result<veil_server::DeviceListPage, ServerError> {
+        self.inner
+            .list_user_devices_paginated(user_id, active_only, limit, offset)
+            .await
+    }
+
     async fn update_device_trust_posture(
         &self,
         device_id: &DeviceId,
@@ -407,7 +419,10 @@ impl KeyDistTestServer {
         };
         let bootstrap_token = "veil_key_dist_bootstrap_secret_2026".to_owned();
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "2d".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x2d; 32]);
         config.using_dev_totp_key = false;
@@ -526,6 +541,7 @@ impl KeyDistTestServer {
             .client
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
