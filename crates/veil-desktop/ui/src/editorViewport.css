@@ -67,8 +67,9 @@
 }
 
 .editor-format-badge {
-  border-color: #6366f1;
-  color: #a5b4fc;
+  border-color: var(--purple-border);
+  color: var(--purple-text);
+  background: var(--purple-soft);
 }
 
 .editor-dirty-badge {
@@ -103,15 +104,15 @@
 }
 
 .editor-banner-notice {
-  background: #0f293a;
-  border-color: var(--accent-strong);
-  color: #e0f2fe;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
 }
 
 .editor-banner-error {
-  background: #3b1116;
-  border-color: var(--danger);
-  color: #fee2e2;
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
 }
 
 /* Dedicated surface container ready for #44 dynamic watermark overlay attachment */
@@ -170,7 +171,7 @@
   padding: 10px;
   border-radius: 8px;
   background: var(--surface);
-  border: 1px solid #1f2937;
+  border: 1px solid var(--border-subtle);
 }
 
 .editor-docx-row-head {
@@ -224,8 +225,8 @@
 
 .editor-tab-btn-active {
   border-color: var(--accent);
-  color: var(--accent);
-  background: #0f293a;
+  color: var(--accent-text);
+  background: var(--accent-soft);
 }
 
 .editor-xlsx-scroll {
@@ -240,7 +241,7 @@
 
 .editor-xlsx-table th,
 .editor-xlsx-table td {
-  border: 1px solid #1f2937;
+  border: 1px solid var(--border-subtle);
   padding: 4px;
 }
 
@@ -307,8 +308,8 @@
 
 .editor-pptx-slide-btn-active {
   border-color: var(--accent);
-  background: #0f293a;
-  color: #e0f2fe;
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .editor-pptx-stage {
@@ -318,7 +319,7 @@
   padding: 12px;
   border-radius: 8px;
   background: var(--surface);
-  border: 1px solid #1f2937;
+  border: 1px solid var(--border-subtle);
 }
 
 .editor-pptx-input {

@@ -38,28 +38,28 @@
 }
 
 .lok-format-pill {
-  background: rgba(56, 189, 248, 0.16);
-  color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .lok-sandbox-pill {
-  background: rgba(34, 197, 94, 0.16);
-  color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok-text);
 }
 
 .lok-watermark-pill {
-  background: rgba(168, 85, 247, 0.16);
-  color: #c084fc;
+  background: var(--purple-soft);
+  color: var(--purple-text);
 }
 
 .lok-dirty-pill {
-  background: rgba(148, 163, 184, 0.14);
+  background: var(--surface-alt);
   color: var(--muted);
 }
 
 .lok-dirty-pill-unsaved {
-  background: rgba(245, 158, 11, 0.2);
-  color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn-text);
 }
 
 .lok-save-controls-host {
@@ -103,8 +103,9 @@
   gap: 0.75rem;
   padding: 0.75rem 0.9rem;
   border-radius: 0.5rem;
-  border: 1px solid var(--warn);
-  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
 }
 
 .lok-fallback-text {
@@ -146,8 +147,8 @@
 }
 
 .lok-ribbon-btn-active {
-  background: var(--accent);
-  color: #0b1120;
+  background: var(--accent-strong);
+  color: var(--text-on-accent);
   border-color: var(--accent-strong);
   font-weight: 700;
 }
@@ -196,8 +197,8 @@
 .lok-inline-prompt-host {
   padding: 0.55rem 0.75rem;
   border-radius: 0.45rem;
-  border: 1px solid var(--accent);
-  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
 }
 
 .lok-inline-prompt-row {
@@ -233,9 +234,9 @@
 .lok-dlp-alert {
   padding: 0.45rem 0.75rem;
   border-radius: 0.4rem;
-  border: 1px solid var(--warn);
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--text);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
   font-size: 0.82rem;
 }
 
@@ -245,7 +246,7 @@
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 0.55rem;
-  background: #0f172a;
+  background: var(--doc-stage-bg);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -345,7 +346,7 @@
 
 .lok-slide-thumb-active {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 .lok-slide-thumb-label {
@@ -360,7 +361,7 @@
   width: 100%;
   height: auto;
   display: block;
-  background: #ffffff;
+  background: var(--doc-paper-bg);
   border-radius: 0.25rem;
 }
 
@@ -371,7 +372,7 @@
   grid-template-columns: 1fr 18px;
   grid-template-rows: 1fr 18px;
   min-height: 480px;
-  background: #1e293b;
+  background: var(--doc-stage-bg);
 }
 
 .lok-canvas-viewport {
@@ -449,8 +450,8 @@
 }
 
 .lok-sheet-tab-active {
-  background: var(--accent);
-  color: #0b1120;
+  background: var(--accent-strong);
+  color: var(--text-on-accent);
   border-color: var(--accent-strong);
   font-weight: 700;
 }

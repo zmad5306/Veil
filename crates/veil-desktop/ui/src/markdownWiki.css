@@ -154,8 +154,8 @@
 }
 
 .wiki-mode-btn-active {
-  background: var(--accent);
-  color: var(--bg);
+  background: var(--accent-strong);
+  color: var(--text-on-accent);
   font-weight: 600;
 }
 
