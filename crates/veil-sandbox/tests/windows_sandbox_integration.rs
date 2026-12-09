@@ -2236,13 +2236,13 @@ mod windows_live_tests {
     fn windows_appcontainer_scratch_dacl_is_protected_and_excludes_broad_principals() {
         use std::collections::BTreeSet;
         use veil_sandbox::windows::{
-            apply_protected_owner_only_dacl, current_process_user_sid_string, inspect_path_dacl,
+            apply_owner_only_protected_dacl, current_process_user_sid_string, inspect_path_dacl,
         };
 
         let host_user_sid =
             current_process_user_sid_string().expect("query current process user SID");
         let owner_dir = tempfile::tempdir().expect("temp owner-only dir");
-        apply_protected_owner_only_dacl(owner_dir.path()).expect("apply protected owner-only DACL");
+        apply_owner_only_protected_dacl(owner_dir.path()).expect("apply protected owner-only DACL");
         let owner_dacl = inspect_path_dacl(owner_dir.path()).expect("inspect owner-only DACL");
         assert!(
             owner_dacl.dacl_protected,

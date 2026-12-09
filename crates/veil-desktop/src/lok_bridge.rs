@@ -53,7 +53,7 @@ use veil_lok_worker::{
 #[cfg(target_os = "linux")]
 use veil_sandbox::linux::{LinuxNamespaceConfig, LinuxNamespaceSandboxExecutor};
 #[cfg(target_os = "windows")]
-use veil_sandbox::windows::{AppContainerSandboxExecutor, apply_protected_owner_only_dacl};
+use veil_sandbox::windows::{AppContainerSandboxExecutor, apply_owner_only_protected_dacl};
 use veil_sandbox::{
     MemoryPipeChannel, MemoryPipeConfig, MemoryPipePair, OsPipeSandboxExecutor,
     SandboxConfinementTier, SandboxExecutor, SandboxPolicy, SandboxProcess, SandboxSpawnSpec,
@@ -1782,8 +1782,119 @@ fn normalize_windows_dos_path_for_compare(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_windows_83_short_component(segment: &str) -> bool {
+    if segment.is_empty() || segment.len() > 12 || !segment.is_ascii() {
+        return false;
+    }
+    let Some((prefix, rest)) = segment.rsplit_once('~') else {
+        return false;
+    };
+    if prefix.is_empty()
+        || prefix.len() > 6
+        || prefix.contains('~')
+        || prefix.contains('.')
+        || !prefix
+            .chars()
+            .all(|c| !c.is_control() && c != '\\' && c != '/')
+    {
+        return false;
+    }
+    let (digits, ext) = match rest.split_once('.') {
+        Some((d, e)) => (d, Some(e)),
+        None => (rest, None),
+    };
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(ext) = ext
+        && (ext.is_empty() || ext.len() > 3 || ext.contains('.'))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_dos_paths_equivalent_allowing_83_short(raw: &str, canonical: &str) -> bool {
+    let (Some(raw_norm), Some(canon_norm)) = (
+        normalize_windows_dos_path_for_compare(raw),
+        normalize_windows_dos_path_for_compare(canonical),
+    ) else {
+        return false;
+    };
+    let raw_parts: Vec<&str> = raw_norm.split('\\').filter(|s| !s.is_empty()).collect();
+    let canon_parts: Vec<&str> = canon_norm.split('\\').filter(|s| !s.is_empty()).collect();
+    if raw_parts.is_empty() || raw_parts.len() != canon_parts.len() {
+        return false;
+    }
+    let drive_raw = raw_parts[0];
+    let drive_canon = canon_parts[0];
+    if drive_raw.len() != 2
+        || !drive_raw.as_bytes()[0].is_ascii_alphabetic()
+        || drive_raw.as_bytes()[1] != b':'
+        || !drive_raw.eq_ignore_ascii_case(drive_canon)
+    {
+        return false;
+    }
+    raw_parts[1..]
+        .iter()
+        .zip(canon_parts[1..].iter())
+        .all(|(r, c)| r.eq_ignore_ascii_case(c) || is_windows_83_short_component(r))
+}
+
+#[cfg(target_os = "windows")]
+fn reject_windows_reparse_components(path: &Path) -> Result<(), DesktopError> {
+    use std::os::windows::fs::MetadataExt as _;
+    use std::path::Component;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(DesktopError::SecurityPolicyViolation(
+                    "Windows private LOK scratch path must not contain parent traversal (`..`)"
+                        .to_owned(),
+                ));
+            }
+            Component::Normal(_) => {
+                let meta = fs::symlink_metadata(&current).map_err(|err| {
+                    DesktopError::Runtime(format!(
+                        "Windows private LOK scratch ancestor inaccessible ({}): {err}",
+                        current.display()
+                    ))
+                })?;
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(DesktopError::SecurityPolicyViolation(
+                        "Windows private LOK scratch path traverses a symlink, junction, or reparse point"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn canonicalize_and_verify_windows_local_dir(path: &Path) -> Result<PathBuf, DesktopError> {
+    let path_str = path.to_string_lossy();
+    let Some(path_norm) = normalize_windows_dos_path_for_compare(&path_str) else {
+        return Err(DesktopError::SecurityPolicyViolation(
+            "Windows private LOK scratch path is not a local DOS path".to_owned(),
+        ));
+    };
+    // Inspect per-component reparse attributes directly before canonicalization so valid
+    // Windows 8.3 short aliases (e.g. `C:\Users\RUNNER~1\...`) are accepted while symlinks,
+    // junctions, and volume mount points are rejected fail-closed even if named like 8.3 aliases.
+    reject_windows_reparse_components(path)?;
+
     let canonical = fs::canonicalize(path).map_err(|err| {
         DesktopError::Runtime(format!(
             "failed to canonicalize Windows private LOK scratch directory: {err}"
@@ -1795,19 +1906,15 @@ fn canonicalize_and_verify_windows_local_dir(path: &Path) -> Result<PathBuf, Des
             "Windows private LOK scratch path resolved to non-local canonical target".to_owned(),
         ));
     };
-    let path_str = path.to_string_lossy();
-    let Some(path_norm) = normalize_windows_dos_path_for_compare(&path_str) else {
-        return Err(DesktopError::SecurityPolicyViolation(
-            "Windows private LOK scratch path is not a local DOS path".to_owned(),
-        ));
-    };
-    if !canon_norm.eq_ignore_ascii_case(&path_norm) {
+    if !windows_dos_paths_equivalent_allowing_83_short(&path_norm, &canon_norm) {
         return Err(DesktopError::SecurityPolicyViolation(
             "Windows private LOK scratch path traverses a symlink, junction, or reparse point"
                 .to_owned(),
         ));
     }
-    Ok(PathBuf::from(canon_norm))
+    let canon_path = PathBuf::from(&canon_norm);
+    reject_windows_reparse_components(&canon_path)?;
+    Ok(canon_path)
 }
 
 #[cfg(target_os = "windows")]
@@ -1864,7 +1971,7 @@ fn ensure_windows_private_host_scratch_parent() -> Result<PathBuf, DesktopError>
     }
 
     let verified = canonicalize_and_verify_windows_local_dir(&current)?;
-    apply_protected_owner_only_dacl(&verified)?;
+    apply_owner_only_protected_dacl(&verified)?;
     Ok(verified)
 }
 
@@ -1927,7 +2034,7 @@ fn allocate_host_ephemeral_scratch_dir() -> Result<PathBuf, DesktopError> {
                 }
                 #[cfg(target_os = "windows")]
                 let candidate = {
-                    if let Err(err) = apply_protected_owner_only_dacl(&candidate) {
+                    if let Err(err) = apply_owner_only_protected_dacl(&candidate) {
                         let _ = wipe_and_remove_ephemeral_dir(&candidate);
                         return Err(err.into());
                     }
@@ -5819,5 +5926,29 @@ mod tests {
             timeout_elapsed < Duration::from_millis(950),
             "wedged open_document teardown stalled beyond single io_timeout: {timeout_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn windows_83_short_path_equivalence_accepts_short_aliases_and_rejects_redirections() {
+        assert!(windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\RUNNER~1\AppData\Local\Veil\lok-scratch",
+            r"\\?\C:\Users\runneradmin\AppData\Local\Veil\lok-scratch",
+        ));
+        assert!(windows_dos_paths_equivalent_allowing_83_short(
+            r"c:\PROGRA~1\Veil\lok-scratch",
+            r"C:\Program Files\Veil\lok-scratch",
+        ));
+        assert!(!windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\RUNNER~1\AppData\Local",
+            r"D:\Users\runneradmin\AppData\Local",
+        ));
+        assert!(!windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\alice\link",
+            r"C:\Users\alice\target",
+        ));
+        assert!(!windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\RUNNER~1\AppData\Local",
+            r"\\?\UNC\server\share\Local",
+        ));
     }
 }

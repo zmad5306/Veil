@@ -677,23 +677,38 @@ pub struct WindowsDaclSnapshot {
     pub ace_sids: Vec<String>,
 }
 
-/// Applies a protected owner-only DACL (`DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION`)
-/// built from scratch (`old_dacl = null`) granting access exclusively to the current host user SID,
-/// `LOCAL SYSTEM` (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`).
+/// Opens `path` without following symlinks or NTFS reparse points (`FILE_FLAG_OPEN_REPARSE_POINT`),
+/// validates the opened handle is not a symlink or reparse point, and replaces its DACL with an
+/// inheritance-protected owner-only ACL (`DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION`)
+/// granting full control strictly to the current process user SID, `LOCAL SYSTEM` (`S-1-5-18`),
+/// and `BUILTIN\Administrators` (`S-1-5-32-544`).
 ///
-/// Rejects symlinks and NTFS reparse points / junctions fail-closed. Fails closed with
-/// [`SandboxError::UnsupportedPlatform`] on non-Windows targets.
+/// Fails closed with [`SandboxError::UnsupportedPlatform`] on non-Windows targets.
 #[cfg(target_os = "windows")]
-pub fn apply_protected_owner_only_dacl(path: &Path) -> Result<(), SandboxError> {
-    win32_appcontainer::apply_protected_owner_only_dacl_impl(path)
+pub fn apply_owner_only_protected_dacl(path: &Path) -> Result<(), SandboxError> {
+    win32_appcontainer::apply_owner_only_protected_dacl_impl(path)
 }
 
 /// Non-Windows fallback returning [`SandboxError::UnsupportedPlatform`].
 #[cfg(not(target_os = "windows"))]
-pub fn apply_protected_owner_only_dacl(_path: &Path) -> Result<(), SandboxError> {
+pub fn apply_owner_only_protected_dacl(_path: &Path) -> Result<(), SandboxError> {
     Err(SandboxError::UnsupportedPlatform(
-        "apply_protected_owner_only_dacl requires target_os = \"windows\"".to_owned(),
+        "apply_owner_only_protected_dacl requires target_os = \"windows\"".to_owned(),
     ))
+}
+
+/// Applies the same inheritance-protected owner-only DACL directly to an already-open Windows
+/// `std::fs::File` handle via `SetSecurityInfo`, eliminating path-based TOCTOU races.
+///
+/// The handle must have been opened with `READ_CONTROL | WRITE_DAC` access (plus
+/// `FILE_GENERIC_READ` when `is_dir` is `true` so `SetSecurityInfo` can propagate inheritable
+/// ACEs to existing children).
+#[cfg(target_os = "windows")]
+pub fn apply_owner_only_protected_dacl_handle(
+    file: &std::fs::File,
+    is_dir: bool,
+) -> Result<(), SandboxError> {
+    win32_appcontainer::apply_owner_only_protected_dacl_handle_impl(file, is_dir)
 }
 
 /// Inspects a Windows filesystem path's DACL protection state and allowed SID list.
@@ -741,7 +756,7 @@ mod win32_appcontainer {
     use std::fs;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -765,16 +780,16 @@ mod win32_appcontainer {
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetAce, GetAclInformation,
         GetSecurityDescriptorControl, GetTokenInformation, INHERITED_ACE, NO_INHERITANCE,
-        OBJECT_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS,
-        TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer,
-        TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinBuiltinAnyPackageSid,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
+        TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer, TokenUser,
+        WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinBuiltinAnyPackageSid,
         WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
@@ -1739,10 +1754,29 @@ mod win32_appcontainer {
         Ok(job_handle)
     }
 
-    fn validate_non_reparse_target(path: &Path, require_dir: bool) -> Result<bool, SandboxError> {
-        let meta = fs::symlink_metadata(path).map_err(|err| {
+    const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    fn open_non_reparse_handle_for_dacl(
+        path: &Path,
+        require_dir: bool,
+    ) -> Result<(fs::File, bool), SandboxError> {
+        // `SetSecurityInfo(SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION)`
+        // queries the current DACL (`READ_CONTROL`) and, on directories with inheritable ACEs,
+        // enumerates children (`FILE_LIST_DIRECTORY | SYNCHRONIZE`, included in `FILE_GENERIC_READ`).
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | READ_CONTROL | WRITE_DAC)
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .map_err(|err| {
+                SandboxError::SpawnFailed(format!(
+                    "failed opening Windows ACL target path ({}): {err}",
+                    path.display()
+                ))
+            })?;
+        let meta = file.metadata().map_err(|err| {
             SandboxError::SpawnFailed(format!(
-                "Windows ACL target path inaccessible ({}): {err}",
+                "failed inspecting open handle metadata for Windows ACL target ({}): {err}",
                 path.display()
             ))
         })?;
@@ -1759,7 +1793,7 @@ mod win32_appcontainer {
                 path.display()
             )));
         }
-        Ok(meta.is_dir())
+        Ok((file, meta.is_dir()))
     }
 
     fn build_sid_explicit_access(
@@ -1785,7 +1819,7 @@ mod win32_appcontainer {
         path: &Path,
         appcontainer_sid: PSID,
     ) -> Result<(), SandboxError> {
-        let _is_dir = validate_non_reparse_target(path, true)?;
+        let (file, _is_dir) = open_non_reparse_handle_for_dacl(path, true)?;
 
         let token = os_open_current_process_token()?;
         let user_buf = os_query_token_variable(token.as_raw_handle().cast(), TokenUser)?;
@@ -1819,20 +1853,24 @@ mod win32_appcontainer {
             ),
         ];
 
-        // Build a brand-new DACL from scratch (`old_dacl = null`) and mark it protected
-        // so broader inherited parent ACEs (`Users`, `Everyone`, `Authenticated Users`)
-        // are stripped and blocked.
+        // Build a brand-new DACL from scratch (`old_dacl = null`) and apply it directly to the
+        // validated no-follow handle via `SetSecurityInfo` with `PROTECTED_DACL_SECURITY_INFORMATION`
+        // so broader inherited parent ACEs (`Users`, `Everyone`, `Authenticated Users`) are
+        // stripped and blocked without path-based TOCTOU.
         let (new_dacl, _new_dacl_guard) = os_set_entries_in_acl_slice(&entries, ptr::null())?;
-        let path_wide = encode_os_str_wide_nul(path.as_os_str());
-        os_set_named_dacl_with_flags(
-            &path_wide,
-            new_dacl,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        )
+        let handle: HANDLE = file.as_raw_handle().cast();
+        os_set_file_handle_protected_dacl(handle, new_dacl)
     }
 
-    pub(super) fn apply_protected_owner_only_dacl_impl(path: &Path) -> Result<(), SandboxError> {
-        let is_dir = validate_non_reparse_target(path, false)?;
+    pub(super) fn apply_owner_only_protected_dacl_impl(path: &Path) -> Result<(), SandboxError> {
+        let (file, is_dir) = open_non_reparse_handle_for_dacl(path, false)?;
+        apply_owner_only_protected_dacl_handle_impl(&file, is_dir)
+    }
+
+    pub(super) fn apply_owner_only_protected_dacl_handle_impl(
+        file: &fs::File,
+        is_dir: bool,
+    ) -> Result<(), SandboxError> {
         let inheritance = if is_dir {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT
         } else {
@@ -1863,12 +1901,8 @@ mod win32_appcontainer {
         ];
 
         let (new_dacl, _new_dacl_guard) = os_set_entries_in_acl_slice(&entries, ptr::null())?;
-        let path_wide = encode_os_str_wide_nul(path.as_os_str());
-        os_set_named_dacl_with_flags(
-            &path_wide,
-            new_dacl,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        )
+        let handle: HANDLE = file.as_raw_handle().cast();
+        os_set_file_handle_protected_dacl(handle, new_dacl)
     }
 
     pub(super) fn inspect_path_dacl_impl(path: &Path) -> Result<WindowsDaclSnapshot, SandboxError> {
@@ -2384,7 +2418,7 @@ mod win32_appcontainer {
             )
         };
         let guard = LocalFreeGuard { ptr: sd };
-        if rc != ERROR_SUCCESS {
+        if rc != ERROR_SUCCESS || sd.is_null() {
             return Err(SandboxError::SpawnFailed(format!(
                 "GetNamedSecurityInfoW failed with Win32 error {rc}"
             )));
@@ -2698,17 +2732,40 @@ mod win32_appcontainer {
     }
 
     #[allow(unsafe_code)]
-    fn os_set_named_dacl_with_flags(
-        path_wide: &[u16],
+    fn os_set_file_handle_protected_dacl(
+        handle: HANDLE,
         new_dacl: *const ACL,
-        security_info: OBJECT_SECURITY_INFORMATION,
     ) -> Result<(), SandboxError> {
+        // SAFETY: `handle` is an open Win32 file/directory handle with `READ_CONTROL | WRITE_DAC`
+        // (plus `FILE_GENERIC_READ` on directories) and `new_dacl` is a valid ACL returned by
+        // `SetEntriesInAclW`.
+        let rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                new_dacl,
+                ptr::null(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(SandboxError::SpawnFailed(format!(
+                "SetSecurityInfo(SE_FILE_OBJECT, PROTECTED_DACL) failed with Win32 error {rc}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn os_set_named_dacl(path_wide: &[u16], new_dacl: *const ACL) -> Result<(), SandboxError> {
         // SAFETY: `path_wide` is NUL-terminated and `new_dacl` is a valid ACL returned by `SetEntriesInAclW`.
         let rc = unsafe {
             SetNamedSecurityInfoW(
                 path_wide.as_ptr(),
                 SE_FILE_OBJECT,
-                security_info,
+                DACL_SECURITY_INFORMATION,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 new_dacl,
@@ -2721,10 +2778,6 @@ mod win32_appcontainer {
             )));
         }
         Ok(())
-    }
-
-    fn os_set_named_dacl(path_wide: &[u16], new_dacl: *const ACL) -> Result<(), SandboxError> {
-        os_set_named_dacl_with_flags(path_wide, new_dacl, DACL_SECURITY_INFORMATION)
     }
 
     #[allow(unsafe_code)]

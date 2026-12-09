@@ -1180,6 +1180,12 @@ struct RevokeSessionTokens {
     access_expires_at: DateTime<Utc>,
 }
 
+enum CommitRefreshOutcome {
+    Committed,
+    Rejected(DesktopError),
+    LoggedOutOrphan(RevokeSessionTokens),
+}
+
 impl fmt::Debug for RevokeSessionTokens {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RevokeSessionTokens")
@@ -2748,13 +2754,30 @@ impl DesktopAppState {
             }
         };
 
-        if let Err(err) =
-            self.commit_refreshed_session(expected_session_id, &expected_user_id, issued)
-        {
-            drop(refresh_guard);
-            return Err(err);
-        }
+        let outcome = self.commit_refreshed_session(expected_session_id, &expected_user_id, issued);
         drop(refresh_guard);
+        match outcome {
+            CommitRefreshOutcome::Committed => {}
+            CommitRefreshOutcome::Rejected(err) => return Err(err),
+            CommitRefreshOutcome::LoggedOutOrphan(orphan_tokens) => {
+                let tok_handle = op_registry.register_secret(orphan_tokens);
+                let tokens = tok_handle.with_lock(|v| RevokeSessionTokens {
+                    access_token: v.access_token.clone(),
+                    refresh_token: v.refresh_token.clone(),
+                    access_expires_at: v.access_expires_at,
+                });
+                let _ = self.revoke_tokens_remote(&tokens).await;
+                drop(tokens);
+                tok_handle.purge_now();
+                tracing::warn!(
+                    session_id = %expected_session_id,
+                    "revoked rotated session tokens after concurrent logout raced in-flight refresh"
+                );
+                return Err(DesktopError::SessionLocked(
+                    "session logged out while refreshing; please authenticate again".to_owned(),
+                ));
+            }
+        }
 
         tracing::info!(
             user_id = %expected_user_id,
@@ -2909,12 +2932,12 @@ impl DesktopAppState {
         expected_session_id: Uuid,
         expected_user_id: &str,
         mut issued: veil_cli::IssuedSessionDto,
-    ) -> Result<(), DesktopError> {
+    ) -> CommitRefreshOutcome {
         if issued.session_id != expected_session_id || issued.user_id != expected_user_id {
             issued.access_token.purge();
             issued.refresh_token.purge();
             self.purge_session_if_matching(expected_session_id, true);
-            return Err(DesktopError::SecurityPolicyViolation(
+            return CommitRefreshOutcome::Rejected(DesktopError::SecurityPolicyViolation(
                 "server returned refreshed tokens for a different session or user".to_owned(),
             ));
         }
@@ -2922,7 +2945,7 @@ impl DesktopAppState {
             issued.access_token.purge();
             issued.refresh_token.purge();
             self.purge_session_if_matching(expected_session_id, true);
-            return Err(DesktopError::SecurityPolicyViolation(
+            return CommitRefreshOutcome::Rejected(DesktopError::SecurityPolicyViolation(
                 "server returned empty session tokens on refresh".to_owned(),
             ));
         }
@@ -2931,7 +2954,7 @@ impl DesktopAppState {
             issued.access_token.purge();
             issued.refresh_token.purge();
             self.purge_session_if_matching(expected_session_id, true);
-            return Err(DesktopError::SessionLocked(
+            return CommitRefreshOutcome::Rejected(DesktopError::SessionLocked(
                 "server returned already-expired session tokens; please authenticate again"
                     .to_owned(),
             ));
@@ -2974,7 +2997,7 @@ impl DesktopAppState {
                         drop(slot);
                         self.finalize_expired_session_purge(drained);
                     }
-                    return Err(DesktopError::SessionLocked(
+                    return CommitRefreshOutcome::Rejected(DesktopError::SessionLocked(
                         "session state changed while refreshing; please authenticate again"
                             .to_owned(),
                     ));
@@ -2984,12 +3007,19 @@ impl DesktopAppState {
                 *role = issued.role;
                 *totp_enrolled = issued.totp_enrolled;
                 *refresh_epoch = refresh_epoch.saturating_add(1);
-                Ok(())
+                CommitRefreshOutcome::Committed
+            }
+            SessionSlot::Unauthenticated => {
+                CommitRefreshOutcome::LoggedOutOrphan(RevokeSessionTokens {
+                    access_token: issued.access_token,
+                    refresh_token: issued.refresh_token,
+                    access_expires_at: issued.access_expires_at,
+                })
             }
             _ => {
                 issued.access_token.purge();
                 issued.refresh_token.purge();
-                Err(DesktopError::SessionLocked(
+                CommitRefreshOutcome::Rejected(DesktopError::SessionLocked(
                     "session state changed while refreshing; please authenticate again".to_owned(),
                 ))
             }
@@ -8430,6 +8460,7 @@ mod tests {
         clock_unix: Arc<std::sync::atomic::AtomicI64>,
         request_count: Arc<std::sync::atomic::AtomicUsize>,
         seen_tokens: Arc<Mutex<Vec<String>>>,
+        seen_logout_auths: Arc<Mutex<Vec<String>>>,
         override_user_id: Arc<Mutex<Option<String>>>,
         override_session_id: Arc<Mutex<Option<Uuid>>>,
         override_access_token: Arc<Mutex<Option<String>>>,
@@ -8456,6 +8487,7 @@ mod tests {
 
         let refresh_cfg = Arc::clone(&cfg);
         let totp_cfg = Arc::clone(&cfg);
+        let logout_cfg = Arc::clone(&cfg);
         let app = axum::Router::new()
             .route(
                 "/v1/auth/refresh",
@@ -8551,8 +8583,22 @@ mod tests {
             )
             .route(
                 "/v1/auth/logout",
-                axum::routing::post(|| async {
-                    axum::Json(serde_json::json!({ "revoked": true }))
+                axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                    let cfg = Arc::clone(&logout_cfg);
+                    async move {
+                        let auth_hdr = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let entry = if auth_hdr.is_empty() {
+                            format!("body:{body}")
+                        } else {
+                            auth_hdr
+                        };
+                        lock_unpoisoned(&cfg.seen_logout_auths).push(entry);
+                        axum::Json(serde_json::json!({ "revoked": true }))
+                    }
                 }),
             );
 
@@ -8599,6 +8645,7 @@ mod tests {
             clock_unix: Arc::clone(&clock_unix),
             request_count: Arc::new(AtomicUsize::new(0)),
             seen_tokens: Arc::new(Mutex::new(Vec::new())),
+            seen_logout_auths: Arc::new(Mutex::new(Vec::new())),
             override_user_id: Arc::new(Mutex::new(None)),
             override_session_id: Arc::new(Mutex::new(None)),
             override_access_token: Arc::new(Mutex::new(None)),
@@ -9809,5 +9856,52 @@ mod tests {
             "Phase-1 stale abort must send intact non-empty token, got: {}",
             reqs[1]
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_session_revokes_orphaned_rotated_tokens_when_concurrent_logout_wins() {
+        let base = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let harness = build_refresh_harness(base, 300, 3600).await;
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *lock_unpoisoned(&harness.mock_cfg.pause_gate) =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let state_clone = Arc::clone(&harness.state);
+        let refresh_task = tokio::spawn(async move { state_clone.refresh_session().await });
+        entered.notified().await;
+
+        // Explicit logout transitions slot to Unauthenticated while refresh is in flight.
+        let logout_res = harness.state.logout().await.unwrap();
+        assert!(logout_res.local_session_cleared);
+        assert_eq!(
+            harness.state.session_state().status,
+            SessionLifecycleStatus::Unauthenticated
+        );
+
+        // Release the in-flight refresh response carrying newly rotated server tokens.
+        release.notify_one();
+
+        let err = refresh_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DesktopError::SessionLocked(_)));
+        assert_eq!(
+            harness.state.session_state().status,
+            SessionLifecycleStatus::Unauthenticated
+        );
+        assert!(harness.session_handle.is_purged());
+        assert!(harness.vault_handle.is_purged());
+        assert!(harness.pt_handle.is_purged());
+
+        let logouts = lock_unpoisoned(&harness.mock_cfg.seen_logout_auths).clone();
+        assert!(
+            logouts.iter().any(|h| h == "Bearer initial-access-token"),
+            "explicit logout must revoke initial token; got: {logouts:?}"
+        );
+        assert!(
+            logouts.iter().any(|h| h == "Bearer rotated-access-token-1"),
+            "in-flight refresh observing Unauthenticated must best-effort revoke newly rotated token; got: {logouts:?}"
+        );
+        harness.server_handle.abort();
     }
 }

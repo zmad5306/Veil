@@ -404,6 +404,8 @@ pub async fn logout(ctx: &mut CommandContext<'_>) -> Result<LogoutOutput, CliErr
             if ctx.json {
                 ctx.write_json(&output)?;
             } else {
+                let err_text = err.to_string();
+                let safe_err = sanitize_terminal_warning(&err_text);
                 writeln!(
                     ctx.stdout,
                     "Signed out locally (local session cleared), but server session revocation could not be confirmed."
@@ -411,13 +413,47 @@ pub async fn logout(ctx: &mut CommandContext<'_>) -> Result<LogoutOutput, CliErr
                 ctx.stdout.flush()?;
                 writeln!(
                     ctx.stderr,
-                    "warning: server session revocation failed ({err}); local session was cleared."
+                    "warning: server session revocation failed ({safe_err}); local session was cleared."
                 )?;
                 ctx.stderr.flush()?;
             }
             Ok(output)
         }
     }
+}
+
+fn is_unsafe_terminal_warning_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp <= 0x1F
+        || cp == 0x7F
+        || (0x80..=0x9F).contains(&cp)
+        || matches!(
+            cp,
+            0x200E
+                | 0x200F
+                | 0x202A..=0x202E
+                | 0x2066..=0x2069
+                | 0x061C
+                | 0x2028
+                | 0x2029
+        )
+}
+
+fn sanitize_terminal_warning(raw: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+
+    if !raw.chars().any(is_unsafe_terminal_warning_char) {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_unsafe_terminal_warning_char(ch) {
+            let _ = write!(escaped, "\\u{{{:04X}}}", ch as u32);
+        } else {
+            escaped.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(escaped)
 }
 
 /// Executes `veil whoami`.
@@ -542,5 +578,21 @@ mod tests {
         .unwrap();
         ks2.save(&store.device_keystore_path(&dev2)).unwrap();
         assert_eq!(discover_unique_local_device_id(&store, "usr_alice"), None);
+    }
+
+    #[test]
+    fn sanitize_terminal_warning_escapes_ansi_control_and_bidi_sequences() {
+        assert_eq!(
+            sanitize_terminal_warning("connection refused (timeout)"),
+            "connection refused (timeout)"
+        );
+        let hostile = "server error \x1b]0;pwn\x07 \x1b[31mred\x1b[0m \u{202E}rtl\nfake";
+        let sanitized = sanitize_terminal_warning(hostile);
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\u{202E}'));
+        assert!(sanitized.contains("\\u{001B}"));
+        assert!(sanitized.contains("\\u{202E}"));
     }
 }

@@ -5,8 +5,6 @@ pub mod appcontainer;
 pub mod vbs_enclave;
 pub mod wsb;
 
-#[cfg(target_os = "windows")]
-pub use appcontainer::AppContainerProcess;
 pub use appcontainer::{
     AppContainerIpcBinding, AppContainerSandboxExecutor, AppContainerTokenInfo,
     MAX_APPCONTAINER_PROFILE_NAME_LEN, MAX_WINDOWS_COMMAND_LINE_UTF16,
@@ -15,11 +13,13 @@ pub use appcontainer::{
     MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON, MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON,
     MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON, MITIGATION_STRICT_HANDLE_CHECKS_ALWAYS_ON,
     MITIGATION_WIN32K_SYSCALL_DISABLE_ALWAYS_ON, WindowsDaclSnapshot,
-    apply_protected_owner_only_dacl, build_unicode_environment_block, build_windows_command_line,
+    apply_owner_only_protected_dacl, build_unicode_environment_block, build_windows_command_line,
     compute_mitigation_flags, current_process_user_sid_string, generate_appcontainer_profile_name,
     grant_all_app_packages_read_execute, inspect_path_dacl,
     query_current_process_appcontainer_status,
 };
+#[cfg(target_os = "windows")]
+pub use appcontainer::{AppContainerProcess, apply_owner_only_protected_dacl_handle};
 #[cfg(target_os = "windows")]
 pub use vbs_enclave::Win32VbsEnclaveHandle;
 pub use vbs_enclave::{

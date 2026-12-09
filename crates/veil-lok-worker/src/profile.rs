@@ -897,6 +897,9 @@ fn resolve_lexical_link_target(parent: &Path, link_target: &Path) -> Option<Path
     }
 }
 
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
 fn reject_ancestor_symlinks(path: &Path) -> LokResult<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -925,9 +928,16 @@ fn reject_ancestor_symlinks(path: &Path) -> LokResult<()> {
                         )));
                     }
                 };
-                if meta.file_type().is_symlink() {
+                #[cfg(windows)]
+                let is_reparse = {
+                    use std::os::windows::fs::MetadataExt as _;
+                    (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse = false;
+                if meta.file_type().is_symlink() || is_reparse {
                     return Err(LokError::InvalidPath(format!(
-                        "scratch path contains symlink component: {}",
+                        "scratch path contains symlink or reparse point component: {}",
                         current.display()
                     )));
                 }
@@ -937,7 +947,7 @@ fn reject_ancestor_symlinks(path: &Path) -> LokResult<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn normalize_windows_dos_path_for_compare(raw: &str) -> Option<String> {
     if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\.\") {
         return None;
@@ -951,17 +961,89 @@ fn normalize_windows_dos_path_for_compare(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Returns `true` when `segment` has the syntactic shape of an NTFS 8.3 short alias
+/// (e.g. `RUNNER~1`, `PROGRA~1`, `DOCUME~1.TXT`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_83_short_component(segment: &str) -> bool {
+    if segment.is_empty() || segment.len() > 12 || !segment.is_ascii() {
+        return false;
+    }
+    let Some((prefix, rest)) = segment.rsplit_once('~') else {
+        return false;
+    };
+    if prefix.is_empty()
+        || prefix.len() > 6
+        || prefix.contains('~')
+        || prefix.contains('.')
+        || !prefix
+            .chars()
+            .all(|c| !c.is_control() && c != '\\' && c != '/')
+    {
+        return false;
+    }
+    let (digits, ext) = match rest.split_once('.') {
+        Some((d, e)) => (d, Some(e)),
+        None => (rest, None),
+    };
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(ext) = ext
+        && (ext.is_empty() || ext.len() > 3 || ext.contains('.'))
+    {
+        return false;
+    }
+    true
+}
+
+/// Compares a raw Windows local DOS path against its `fs::canonicalize()` result without
+/// false-rejecting valid NTFS 8.3 short component aliases (such as `C:\Users\RUNNER~1\...`
+/// expanding to `C:\Users\runneradmin\...`), while still rejecting cross-drive redirections,
+/// depth changes, UNC/device targets, and non-8.3 symlink/junction rewrites.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_dos_paths_equivalent_allowing_83_short(raw: &str, canonical: &str) -> bool {
+    let (Some(raw_norm), Some(canon_norm)) = (
+        normalize_windows_dos_path_for_compare(raw),
+        normalize_windows_dos_path_for_compare(canonical),
+    ) else {
+        return false;
+    };
+    let raw_parts: Vec<&str> = raw_norm.split('\\').filter(|s| !s.is_empty()).collect();
+    let canon_parts: Vec<&str> = canon_norm.split('\\').filter(|s| !s.is_empty()).collect();
+    if raw_parts.is_empty() || raw_parts.len() != canon_parts.len() {
+        return false;
+    }
+    // Segment 0 must be a matching local DOS drive prefix (e.g. `C:`).
+    let drive_raw = raw_parts[0];
+    let drive_canon = canon_parts[0];
+    if drive_raw.len() != 2
+        || !drive_raw.as_bytes()[0].is_ascii_alphabetic()
+        || drive_raw.as_bytes()[1] != b':'
+        || !drive_raw.eq_ignore_ascii_case(drive_canon)
+    {
+        return false;
+    }
+    raw_parts[1..]
+        .iter()
+        .zip(canon_parts[1..].iter())
+        .all(|(r, c)| r.eq_ignore_ascii_case(c) || is_windows_83_short_component(r))
+}
+
 #[cfg(windows)]
 fn verify_windows_no_reparse_ancestors_via_canonicalize(path: &Path) -> LokResult<()> {
+    use std::os::windows::fs::MetadataExt as _;
+
     let meta = fs::symlink_metadata(path).map_err(|err| {
         LokError::InvalidPath(format!(
             "scratch path inaccessible ({}): {err}",
             path.display()
         ))
     })?;
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
         return Err(LokError::InvalidPath(format!(
-            "scratch path contains symlink component: {}",
+            "scratch path contains symlink or reparse point component: {}",
             path.display()
         )));
     }
@@ -984,7 +1066,7 @@ fn verify_windows_no_reparse_ancestors_via_canonicalize(path: &Path) -> LokResul
             path.display()
         )));
     };
-    if !canon_norm.eq_ignore_ascii_case(&path_norm) {
+    if !windows_dos_paths_equivalent_allowing_83_short(&path_norm, &canon_norm) {
         return Err(LokError::InvalidPath(format!(
             "scratch path traverses a symlink, junction, or reparse point: {} -> {canon_norm}",
             path.display(),
@@ -1997,5 +2079,33 @@ mod tests {
         )?;
         assert!(rep_depth.depth_budget_exhausted);
         Ok(())
+    }
+
+    #[test]
+    fn windows_83_short_path_equivalence_accepts_short_aliases_and_rejects_redirections() {
+        assert!(windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\RUNNER~1\AppData\Local\Veil\lok-scratch",
+            r"\\?\C:\Users\runneradmin\AppData\Local\Veil\lok-scratch",
+        ));
+        assert!(windows_dos_paths_equivalent_allowing_83_short(
+            r"c:\PROGRA~1\Veil\lok",
+            r"C:\Program Files\Veil\lok",
+        ));
+        assert!(!windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\RUNNER~1\AppData\Local",
+            r"D:\Users\runneradmin\AppData\Local",
+        ));
+        assert!(!windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\alice\link",
+            r"C:\Users\alice\target",
+        ));
+        assert!(!windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\RUNNER~1\AppData",
+            r"C:\Users\runneradmin\AppData\nested",
+        ));
+        assert!(!windows_dos_paths_equivalent_allowing_83_short(
+            r"C:\Users\RUNNER~1\AppData",
+            r"\\?\UNC\server\share\AppData",
+        ));
     }
 }
