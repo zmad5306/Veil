@@ -270,7 +270,7 @@ pub struct OpenDocumentSessionDto {
 }
 
 /// Non-secret session lifecycle snapshot returned by `session_state`, `login`, `verify_totp`,
-/// and `unlock_vault`.
+/// `unlock_vault`, and `refresh_session`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SessionStateDto {
@@ -302,6 +302,9 @@ pub struct SessionStateDto {
     /// Access token expiration timestamp, if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_expires_at: Option<DateTime<Utc>>,
+    /// Refresh token expiration timestamp, if active (non-secret metadata only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_expires_at: Option<DateTime<Utc>>,
     /// Cached step-up assertion expiration timestamp, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_up_expires_at: Option<DateTime<Utc>>,
@@ -457,6 +460,16 @@ pub async fn unlock_vault(
     request: UnlockVaultRequest,
 ) -> Result<SessionStateDto, DesktopError> {
     state.unlock_vault(request).await
+}
+
+/// Rotates the active authenticated session's access and refresh tokens in place
+/// without disturbing `unlocked_vault`, step-up state, or open document sessions.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn refresh_session(
+    state: State<'_, Arc<DesktopAppState>>,
+) -> Result<SessionStateDto, DesktopError> {
+    state.refresh_session().await
 }
 
 /// Purges all open document sessions, revokes the remote session, and wipes local tokens.
