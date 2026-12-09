@@ -2103,7 +2103,8 @@ impl DesktopAppState {
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
 
         let (session_copy, expected_session_id) = {
-            let slot = lock_unpoisoned(&self.session);
+            let now = self.now();
+            let mut slot = lock_unpoisoned(&self.session);
             match &*slot {
                 SessionSlot::Unauthenticated => {
                     code.purge();
@@ -2118,11 +2119,27 @@ impl DesktopAppState {
                     ));
                 }
                 SessionSlot::PendingTotp {
-                    handle, session_id, ..
+                    handle,
+                    session_id,
+                    access_expires_at,
+                    ..
                 }
                 | SessionSlot::Authenticated {
-                    handle, session_id, ..
+                    handle,
+                    session_id,
+                    access_expires_at,
+                    ..
                 } => {
+                    if now >= *access_expires_at {
+                        code.purge();
+                        let drained = self.transition_expired_session_locked(&mut slot);
+                        drop(slot);
+                        self.finalize_expired_session_purge(drained);
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session access token expired; re-authenticate to unlock"
+                                .to_owned(),
+                        ));
+                    }
                     let cloned = handle.with_lock(|v| v.clone());
                     (op_registry.register_secret(cloned), *session_id)
                 }
@@ -2161,18 +2178,30 @@ impl DesktopAppState {
         let active_device_id = updated_session.active_device_id.clone();
         let new_handle = self.session_registry.register_secret(updated_session);
 
-        // Verify session continuity under `self.session` BEFORE committing the handle
-        // (and never write tokens to disk). When refreshing step-up on an already
-        // Authenticated session with the same `session_id`, preserve `unlocked_vault`
-        // and purge ONLY the superseded `LocalSession` token handle.
+        // Verify session continuity & access-token non-expiry under `self.session`
+        // BEFORE committing the handle (and never write tokens to disk). When refreshing
+        // step-up on an already Authenticated session with the same `session_id`, preserve
+        // `unlocked_vault` and purge ONLY the superseded `LocalSession` token handle.
+        let now = self.now();
         let mut slot = lock_unpoisoned(&self.session);
         let (preserved_vault, effective_device_id) = match &mut *slot {
             SessionSlot::PendingTotp {
                 handle,
                 session_id: cur,
+                access_expires_at: cur_expires_at,
                 active_device_id: cur_dev,
                 ..
             } if *cur == expected_session_id => {
+                if now >= *cur_expires_at {
+                    new_handle.purge_now();
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session expired while verifying TOTP; re-authenticate to unlock"
+                            .to_owned(),
+                    ));
+                }
                 handle.purge_now();
                 let merged_dev = active_device_id.or_else(|| cur_dev.clone());
                 (None, merged_dev)
@@ -2180,10 +2209,21 @@ impl DesktopAppState {
             SessionSlot::Authenticated {
                 handle,
                 session_id: cur,
+                access_expires_at: cur_expires_at,
                 active_device_id: cur_dev,
                 unlocked_vault,
                 ..
             } if *cur == expected_session_id => {
+                if now >= *cur_expires_at {
+                    new_handle.purge_now();
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session expired while verifying TOTP; re-authenticate to unlock"
+                            .to_owned(),
+                    ));
+                }
                 handle.purge_now();
                 let vault = unlocked_vault
                     .take()
@@ -2624,12 +2664,12 @@ impl DesktopAppState {
             retrieved.current_key_version,
         )?;
 
-        if resolved_keypair.handle().is_purged() {
-            return Err(DesktopError::SessionLocked(
-                "desktop session locked while listing workspace entries".to_owned(),
-            ));
-        }
         let (wkek_buf, _) = resolved_keypair.handle().with_lock(|kp| {
+            if kp.is_purged() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while listing workspace entries".to_owned(),
+                ));
+            }
             unwrap_workspace_key_from_server(
                 manifest_env,
                 kp,
@@ -2638,6 +2678,7 @@ impl DesktopAppState {
                 retrieved.current_key_version,
                 MemoryLockPolicy::BestEffort,
             )
+            .map_err(DesktopError::from)
         })?;
         resolved_keypair.release_if_ephemeral();
 
@@ -2882,7 +2923,17 @@ impl DesktopAppState {
             )
             .await;
             drop(session_snapshot);
-            res?
+            match res {
+                Ok(unwrapped) => unwrapped,
+                Err(_err) if resolved_keypair.handle().is_purged() => {
+                    resolved_keypair.release_if_ephemeral();
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked, logged out, or switched during document open"
+                            .to_owned(),
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
         };
         resolved_keypair.release_if_ephemeral();
 
@@ -4007,8 +4058,8 @@ impl DesktopAppState {
         }
     }
 
-    /// Atomically purges an expired `SessionSlot::Authenticated` handle, transitions
-    /// the slot to `SessionSlot::Locked`, and drains all active documents under
+    /// Atomically purges an expired `SessionSlot::Authenticated` or `PendingTotp` handle,
+    /// transitions the slot to `SessionSlot::Locked`, and drains all active documents under
     /// canonical lock order (`session` -> `active_documents`).
     ///
     /// Caller MUST drop `slot` BEFORE calling [`Self::finalize_expired_session_purge`].
@@ -4017,6 +4068,24 @@ impl DesktopAppState {
         slot: &mut SessionSlot,
     ) -> Vec<ActiveDocumentSession> {
         let next = match &*slot {
+            SessionSlot::PendingTotp {
+                handle,
+                user_id,
+                username,
+                role,
+                totp_enrolled,
+                active_device_id,
+                ..
+            } => {
+                handle.purge_now();
+                SessionSlot::Locked {
+                    user_id: user_id.clone(),
+                    username: username.clone(),
+                    role: role.clone(),
+                    totp_enrolled: *totp_enrolled,
+                    active_device_id: active_device_id.clone(),
+                }
+            }
             SessionSlot::Authenticated {
                 handle,
                 user_id,
@@ -5010,15 +5079,24 @@ impl DesktopAppState {
     /// `active_documents` order.
     #[must_use]
     pub fn purge_documents_for_display_protection_loss(&self) -> PurgeSummary {
-        let drained = {
+        let (drained, purged_vault) = {
             // Canonical lock order: `session` -> `active_documents`.
-            let _session_guard = lock_unpoisoned(&self.session);
+            let mut session_guard = lock_unpoisoned(&self.session);
+            let vault_to_purge = match &mut *session_guard {
+                SessionSlot::Authenticated { unlocked_vault, .. } => unlocked_vault.take(),
+                _ => None,
+            };
             let mut docs = lock_unpoisoned(&self.active_documents);
             docs.display_protection_purge_epoch =
                 docs.display_protection_purge_epoch.saturating_add(1);
-            drain_active_documents_locked(&mut docs)
+            let drained = drain_active_documents_locked(&mut docs);
+            (drained, vault_to_purge)
         };
         let mut summary = self.purge_drained_documents(drained);
+        if let Some((_, vault_handle)) = purged_vault {
+            vault_handle.purge_now();
+            summary.purged_secret_targets = summary.purged_secret_targets.saturating_add(1);
+        }
         self.watermark_state().purge();
 
         // Snapshot hooks and release `document_loss_hooks` before invoking them so
@@ -7439,6 +7517,133 @@ mod tests {
         assert!(
             vault_handle.is_purged(),
             "access-token expiry must immediately zeroize unlocked_vault in RAM"
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_documents_for_display_protection_loss_zeroizes_unlocked_vault() {
+        let base = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let (_tmp, state, _clock, _sid, _doc_id, _sp_hits, _dc_hits) =
+            build_seeded_desktop_state(base, 600, 900);
+
+        let kp = veil_crypto::HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let vault_handle = state
+            .session_registry
+            .register_secret(UnlockedDeviceKeypair::Hybrid(Box::new(kp)));
+        {
+            let mut slot = lock_unpoisoned(&state.session);
+            if let SessionSlot::Authenticated { unlocked_vault, .. } = &mut *slot {
+                *unlocked_vault = Some((
+                    DeviceId::new("dev_display_loss").unwrap(),
+                    vault_handle.clone(),
+                ));
+            }
+        }
+
+        assert!(state.session_state().vault_unlocked);
+        assert!(!vault_handle.is_purged());
+
+        let summary = state.purge_documents_for_display_protection_loss();
+
+        assert!(
+            vault_handle.is_purged(),
+            "display-protection loss must immediately zeroize unlocked_vault in RAM"
+        );
+        assert!(
+            !state.session_state().vault_unlocked,
+            "session_state().vault_unlocked must flip to false after display-protection loss"
+        );
+        assert!(
+            summary.purged_secret_targets >= 1,
+            "purged_secret_targets must include the zeroized unlocked_vault handle"
+        );
+        assert_eq!(summary.purged_document_sessions, 1);
+    }
+
+    #[tokio::test]
+    async fn verify_totp_fails_closed_on_expired_session_without_network_call() {
+        use std::sync::atomic::Ordering;
+
+        let base = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let (_tmp, state, clock, _sid, _doc_id, _sp_hits, _dc_hits) =
+            build_seeded_desktop_state(base, 300, 900);
+
+        let kp = veil_crypto::HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+        let vault_handle = state
+            .session_registry
+            .register_secret(UnlockedDeviceKeypair::Hybrid(Box::new(kp)));
+        {
+            let mut slot = lock_unpoisoned(&state.session);
+            if let SessionSlot::Authenticated { unlocked_vault, .. } = &mut *slot {
+                *unlocked_vault = Some((
+                    DeviceId::new("dev_totp_expiry").unwrap(),
+                    vault_handle.clone(),
+                ));
+            }
+        }
+
+        // 1. Expired Authenticated session fails closed pre-await with SessionLocked and purges vault.
+        clock.store(base.timestamp() + 300, Ordering::SeqCst);
+        let err = state
+            .verify_totp(VerifyTotpRequest {
+                code: SecretText::new("123456"),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DesktopError::SessionLocked(_)));
+        assert_eq!(err.ipc_code(), "session_locked");
+        assert_eq!(state.session_state().status, SessionLifecycleStatus::Locked);
+        assert!(!state.session_state().vault_unlocked);
+        assert!(
+            vault_handle.is_purged(),
+            "expired Authenticated session must purge unlocked_vault on verify_totp"
+        );
+
+        // 2. Expired PendingTotp session also fails closed pre-await and purges its token handle.
+        let pending_sid = Uuid::new_v4();
+        let pending_session = LocalSession {
+            version: 1,
+            server_url: "http://127.0.0.1:18080".to_owned(),
+            user_id: "user_pending".to_owned(),
+            username: "pending@veil.test".to_owned(),
+            session_id: pending_sid,
+            role: "member".to_owned(),
+            access_token: SecretText::new("pending-access"),
+            refresh_token: SecretText::new("pending-refresh"),
+            access_expires_at: base + chrono::Duration::seconds(100),
+            refresh_expires_at: base + chrono::Duration::seconds(900),
+            totp_enrolled: true,
+            step_up_token: None,
+            step_up_verified_at: None,
+            step_up_expires_at: None,
+            active_device_id: Some("dev_pending".to_owned()),
+        };
+        let pending_handle = state.session_registry.register_secret(pending_session);
+        {
+            let mut slot = lock_unpoisoned(&state.session);
+            *slot = SessionSlot::PendingTotp {
+                handle: pending_handle.clone(),
+                user_id: "user_pending".to_owned(),
+                username: "pending@veil.test".to_owned(),
+                session_id: pending_sid,
+                role: "member".to_owned(),
+                totp_enrolled: true,
+                access_expires_at: base + chrono::Duration::seconds(100),
+                active_device_id: Some("dev_pending".to_owned()),
+            };
+        }
+        let pending_err = state
+            .verify_totp(VerifyTotpRequest {
+                code: SecretText::new("654321"),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(pending_err, DesktopError::SessionLocked(_)));
+        assert_eq!(pending_err.ipc_code(), "session_locked");
+        assert_eq!(state.session_state().status, SessionLifecycleStatus::Locked);
+        assert!(
+            pending_handle.is_purged(),
+            "expired PendingTotp session must purge its token handle on verify_totp"
         );
     }
 }

@@ -387,6 +387,13 @@ export function isVaultLockedError(err: unknown): boolean {
   return parsed?.code === "vault_locked";
 }
 
+export function isSessionEndedError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  return (
+    parsed?.code === "session_locked" || parsed?.code === "not_authenticated"
+  );
+}
+
 export function isWrongPassphraseError(err: unknown): boolean {
   const parsed = parseIpcError(err);
   return parsed?.code === "crypto_error";

@@ -977,6 +977,7 @@ test("[#149] Step 2 OTP single-flight race (6th digit + Enter + form submit) and
 
     // 3. Calm Lock Screen rapid double-submit invokes onLogin ONCE & auto-focuses passwordInput
     const lockCalls = [];
+    let releaseLockLogin = null;
     const lockCard = renderAuthWizardCard({
       session: makeSession({ status: "locked", vault_unlocked: false }),
       status,
@@ -985,6 +986,9 @@ test("[#149] Step 2 OTP single-flight race (6th digit + Enter + form submit) and
       inlineError: null,
       onLogin: (email, password) => {
         lockCalls.push({ email, password });
+        return new Promise((resolve) => {
+          releaseLockLogin = resolve;
+        });
       },
       onVerifyTotp: noop,
       onUnlockVault: noop,
@@ -1006,6 +1010,37 @@ test("[#149] Step 2 OTP single-flight race (6th digit + Enter + form submit) and
     lockForm.dispatch("submit");
     assert.deepEqual(lockCalls, [
       { email: "alice@veil.test", password: "UnlockPass!2" },
+    ]);
+    releaseLockLogin();
+    await new Promise((r) => setImmediate(r));
+
+    // 3b. Synchronous (non-Promise) return resets submitted flag so retry is never wedged (L3)
+    const syncCalls = [];
+    const syncCard = renderAuthWizardCard({
+      session: null,
+      status,
+      lastEmail: "alice@veil.test",
+      busy: false,
+      inlineError: null,
+      onLogin: (email, password) => {
+        syncCalls.push({ email, password });
+      },
+      onVerifyTotp: noop,
+      onUnlockVault: noop,
+      onSwitchAccount: noop,
+      onSignOut: noop,
+      onOpenSecuritySettings: noop,
+      populateProtectedPill: noop,
+    });
+    const syncPw = findAll(syncCard.card, (n) => n.name === "password")[0];
+    const syncForm = findAll(syncCard.card, (n) => n.tagName === "FORM")[0];
+    syncPw.value = "FirstSync!1";
+    syncForm.dispatch("submit");
+    syncPw.value = "SecondSync!2";
+    syncForm.dispatch("submit");
+    assert.deepEqual(syncCalls, [
+      { email: "alice@veil.test", password: "FirstSync!1" },
+      { email: "alice@veil.test", password: "SecondSync!2" },
     ]);
 
     // 4. Step 3 rapid double-submit invokes onUnlockVault ONCE
@@ -1145,6 +1180,215 @@ test("[#149] resolvePostClearAuthStatus preserves Calm Lock Screen ('locked') on
         .length === 1,
       "Lock Screen must retain Switch account button after failed password attempt",
     );
+  } finally {
+    restore();
+  }
+});
+
+test("[#149] M1: JitAuthCoordinator fails closed on lock/session-switch races and recovers cleanly on mid-modal session_locked", async () => {
+  const restore = installMockDocument();
+  try {
+    // 1. Session locks while an action fails with vault_locked -> must NOT open JIT modal or retry action.
+    let session = makeSession({
+      session_id: "sess_alice_1",
+      status: "authenticated",
+      vault_unlocked: true,
+    });
+    let invalidatedCount = 0;
+    const coord = new JitAuthCoordinator({
+      getSession: () => session,
+      setSession: (next) => {
+        session = next;
+      },
+      verifyTotp: async () => session,
+      unlockVault: async () => session,
+      onStateChanged: () => {},
+      onSessionInvalidated: () => {
+        invalidatedCount += 1;
+      },
+    });
+
+    let actionCalls = 0;
+    await assert.rejects(
+      () =>
+        coord.runWithJitAuth({ actionContext: "open ‘Board.docx’" }, async () => {
+          actionCalls += 1;
+          session = makeSession({
+            session_id: "sess_alice_1",
+            status: "locked",
+            vault_unlocked: false,
+          });
+          throw { code: "vault_locked", message: "vault locked" };
+        }),
+      (err) => isJitAuthCancelledError(err) && err.reason === "session_ended",
+    );
+    assert.equal(actionCalls, 1);
+    assert.equal(coord.isPromptOpen(), false);
+
+    // 2. Cross-account session_id switch while a JIT modal is open -> must NOT re-invoke actionFn under new session!
+    session = makeSession({
+      session_id: "sess_alice_1",
+      status: "authenticated",
+      vault_unlocked: false,
+    });
+    let switchedActionCalls = 0;
+    const switchPromise = coord.runWithJitAuth(
+      { actionContext: "share ‘Q4.pdf’", requiresVault: true },
+      async () => {
+        switchedActionCalls += 1;
+        return "should-not-run";
+      },
+    );
+    assert.equal(coord.isPromptOpen(), true);
+    const unlockCoord = new JitAuthCoordinator({
+      getSession: () => session,
+      setSession: (next) => {
+        session = next;
+      },
+      verifyTotp: async () => {
+        throw { code: "session_locked", message: "expired" };
+      },
+      unlockVault: async () => {
+        // Simulate server returning a different session_id (e.g. account switch race)
+        return makeSession({
+          session_id: "sess_bob_2",
+          status: "authenticated",
+          vault_unlocked: true,
+        });
+      },
+      onStateChanged: () => {},
+      onSessionInvalidated: () => {
+        invalidatedCount += 1;
+      },
+    });
+    coord.cancelActivePrompt("test_cleanup");
+    await assert.rejects(() => switchPromise, isJitAuthCancelledError);
+
+    let bobCalls = 0;
+    const crossSessionPromise = unlockCoord.runWithJitAuth(
+      { actionContext: "share ‘Q4.pdf’", requiresVault: true },
+      async () => {
+        bobCalls += 1;
+        return "leaked";
+      },
+    );
+    const modal = unlockCoord.renderActiveModal();
+    assert.ok(modal);
+    const pwInput = findAll(modal, (n) => n.name === "vault_passphrase")[0];
+    const form = findAll(modal, (n) => n.tagName === "FORM")[0];
+    pwInput.value = "pass123";
+    form.dispatch("submit");
+    await assert.rejects(
+      () => crossSessionPromise,
+      (err) => isJitAuthCancelledError(err) && err.reason === "session_ended",
+    );
+    assert.equal(
+      bobCalls,
+      0,
+      "actionFn must NEVER execute after session_id changes mid-JIT-auth",
+    );
+
+    // 3. Mid-modal verifyTotp returning session_locked cancels modal and invokes onSessionInvalidated.
+    session = makeSession({
+      session_id: "sess_alice_3",
+      status: "authenticated",
+      vault_unlocked: true,
+      step_up_valid: false,
+    });
+    const totpPromise = unlockCoord.runWithJitAuth(
+      { actionContext: "rotate key", requiresStepUp: true },
+      async () => "never",
+    );
+    const totpModal = unlockCoord.renderActiveModal();
+    assert.ok(totpModal);
+    const boxes = findAll(totpModal, (n) => n.classList.contains("otp-digit-box"));
+    assert.equal(boxes.length, 6);
+    boxes[0].dispatch("paste", {
+      clipboardData: { getData: () => "123456" },
+    });
+    await assert.rejects(
+      () => totpPromise,
+      (err) => isJitAuthCancelledError(err) && err.reason === "session_ended",
+    );
+    assert.equal(unlockCoord.isPromptOpen(), false);
+    assert.equal(invalidatedCount, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("[#149] M3 & L1: isPromptBusy tracks in-flight JIT submission and main.ts/markdownWiki.ts enforce busy & watermark guards", async () => {
+  const restore = installMockDocument();
+  try {
+    let session = makeSession({
+      session_id: "sess_busy",
+      status: "authenticated",
+      vault_unlocked: false,
+    });
+    let resolveUnlock = null;
+    const coord = new JitAuthCoordinator({
+      getSession: () => session,
+      setSession: (next) => {
+        session = next;
+      },
+      verifyTotp: async () => session,
+      unlockVault: () =>
+        new Promise((resolve) => {
+          resolveUnlock = resolve;
+        }),
+      onStateChanged: () => {},
+    });
+
+    const pending = coord.requestVaultUnlock("open ‘Plan.docx’");
+    assert.equal(coord.isPromptOpen(), true);
+    assert.equal(coord.isPromptBusy(), false);
+
+    const modal = coord.renderActiveModal();
+    assert.ok(modal);
+    const pwInput = findAll(modal, (n) => n.name === "vault_passphrase")[0];
+    const form = findAll(modal, (n) => n.tagName === "FORM")[0];
+    pwInput.value = "MyVaultPass!";
+    form.dispatch("submit");
+
+    assert.equal(
+      coord.isPromptBusy(),
+      true,
+      "isPromptBusy() must be true while unlockVault IPC is in flight",
+    );
+
+    resolveUnlock(makeSession({ ...session, vault_unlocked: true }));
+    const updated = await pending;
+    assert.equal(updated.vault_unlocked, true);
+    assert.equal(coord.isPromptOpen(), false);
+    assert.equal(coord.isPromptBusy(), false);
+
+    // Static verification of main.ts Escape busy guard, workspaceUnlocked modal mount, and markdownWiki.ts L1 guard
+    const mainSrc = fs
+      .readFileSync(path.join(UI_SRC_DIR, "main.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
+    assert.ok(
+      mainSrc.includes("if (!jitAuth.isPromptBusy())") &&
+        mainSrc.includes('jitAuth.cancelActivePrompt("escape")'),
+      "main.ts handleGlobalEscapeKey must ignore Escape while jitAuth.isPromptBusy()",
+    );
+    assert.ok(
+      mainSrc.includes("workspaceUnlocked ? jitAuth.renderActiveModal() : null"),
+      "main.ts must only mount jitAuth.renderActiveModal() when workspaceUnlocked is true",
+    );
+    assert.ok(
+      mainSrc.includes("onSessionInvalidated:"),
+      "main.ts must wire onSessionInvalidated to refreshSnapshot()",
+    );
+
+    const wikiSrc = fs
+      .readFileSync(path.join(UI_SRC_DIR, "markdownWiki.ts"), "utf8")
+      .replace(/\r\n/g, "\n");
+    const triggerSaveStart = wikiSrc.indexOf("public triggerSave(");
+    assert.notEqual(triggerSaveStart, -1);
+    const triggerSaveHead = wikiSrc.slice(triggerSaveStart, triggerSaveStart + 300);
+    assert.ok(triggerSaveHead.includes("this.watermarkFailClosedReason !== null"));
+    assert.ok(triggerSaveHead.includes("!this.activeWatermarkSpec"));
+    assert.ok(triggerSaveHead.includes("isEditorSaveBusy()"));
   } finally {
     restore();
   }

@@ -29,6 +29,7 @@ import {
   editorIoOpenDocument,
   editorIoSaveDocument,
   executeEditorSave,
+  isEditorSaveBusy,
   renderEditorSaveControlsBar,
   wipeEditorSaveControlsState,
   type EditorIoCloseRequest,
@@ -1035,7 +1036,13 @@ export class MarkdownWikiController {
   }
 
   public triggerSave(rotateKey = false): boolean {
-    if (this.mode !== "editable" || !this.activeBuffer) {
+    if (
+      this.mode !== "editable" ||
+      !this.activeBuffer ||
+      this.watermarkFailClosedReason !== null ||
+      !this.activeWatermarkSpec ||
+      isEditorSaveBusy()
+    ) {
       return false;
     }
     void executeEditorSave(

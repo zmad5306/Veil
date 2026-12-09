@@ -174,6 +174,9 @@ const jitAuth = new JitAuthCoordinator({
   onStateChanged: () => {
     render();
   },
+  onSessionInvalidated: () => {
+    void refreshSnapshot();
+  },
   onToast: showToast,
 });
 
@@ -2121,11 +2124,11 @@ function render(): void {
 
     const modalHost = el("div", "hub-modal-host");
     modalHost.id = "veil-modal-host";
-    const jitModal = jitAuth.renderActiveModal();
+    const jitModal = workspaceUnlocked ? jitAuth.renderActiveModal() : null;
     if (jitModal) {
       modalHost.appendChild(jitModal);
     } else {
-      const crudModal = contextualModal.renderModal();
+      const crudModal = workspaceUnlocked ? contextualModal.renderModal() : null;
       if (crudModal) {
         modalHost.appendChild(crudModal);
       } else if (state.settingsModalOpen) {
@@ -3028,7 +3031,9 @@ async function handleCloseDocument(documentSessionId: string): Promise<void> {
 
 function handleGlobalEscapeKey(): boolean {
   if (jitAuth.isPromptOpen()) {
-    jitAuth.cancelActivePrompt("escape");
+    if (!jitAuth.isPromptBusy()) {
+      jitAuth.cancelActivePrompt("escape");
+    }
     return true;
   }
   if (contextualModal.isOpen()) {

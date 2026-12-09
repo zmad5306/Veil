@@ -4524,7 +4524,16 @@ pub async fn wiki_create_subpage_inner(
                 )
                 .await;
                 drop(session_snapshot);
-                res?
+                match res {
+                    Ok(unwrapped) => unwrapped,
+                    Err(_err) if resolved_keypair.handle().is_purged() => {
+                        mctx.purge_now();
+                        return Err(DesktopError::SessionLocked(
+                            "desktop session locked while promoting wiki page".to_owned(),
+                        ));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             };
             resolved_keypair.release_if_ephemeral();
 

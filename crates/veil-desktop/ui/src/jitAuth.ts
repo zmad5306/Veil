@@ -17,6 +17,7 @@
 
 import {
   formatFriendlyAuthError,
+  isSessionEndedError,
   isTotpStepUpError,
   isVaultLockedError,
   type AppStatusDto,
@@ -334,6 +335,7 @@ export interface JitAuthCoordinatorDeps {
   unlockVault: (req: UnlockVaultRequest) => Promise<SessionStateDto>;
   getDeviceId?: () => string | undefined;
   onStateChanged: () => void;
+  onSessionInvalidated?: () => void | Promise<void>;
   onToast?: (message: string, tone?: ToastTone) => void;
   nowMs?: () => number;
 }
@@ -386,6 +388,10 @@ export class JitAuthCoordinator {
     return this.activePrompt !== null;
   }
 
+  public isPromptBusy(): boolean {
+    return Boolean(this.activePrompt?.busy);
+  }
+
   public getActivePromptKind(): "totp" | "vault" | null {
     return this.activePrompt?.kind ?? null;
   }
@@ -397,6 +403,21 @@ export class JitAuthCoordinator {
   public isVaultUnlocked(): boolean {
     const sess = this.deps.getSession();
     return Boolean(sess && sess.status === "authenticated" && sess.vault_unlocked);
+  }
+
+  private assertSessionContinuity(initialSessionId: string | undefined): SessionStateDto {
+    const sess = this.deps.getSession();
+    if (
+      !sess ||
+      sess.status !== "authenticated" ||
+      (initialSessionId && sess.session_id !== initialSessionId)
+    ) {
+      if (this.activePrompt) {
+        this.cancelActivePrompt("session_ended");
+      }
+      throw new JitAuthCancelledError("session_ended");
+    }
+    return sess;
   }
 
   /**
@@ -447,7 +468,10 @@ export class JitAuthCoordinator {
     forcePrompt = false,
   ): Promise<SessionStateDto> {
     const current = this.deps.getSession();
-    if (!forcePrompt && current && isStepUpWindowActive(current, this.nowMs)) {
+    if (!current || current.status !== "authenticated") {
+      return Promise.reject(new JitAuthCancelledError("session_ended"));
+    }
+    if (!forcePrompt && isStepUpWindowActive(current, this.nowMs)) {
       return Promise.resolve(current);
     }
     if (this.activePrompt?.kind === "totp") {
@@ -484,12 +508,10 @@ export class JitAuthCoordinator {
     forcePrompt = false,
   ): Promise<SessionStateDto> {
     const current = this.deps.getSession();
-    if (
-      !forcePrompt &&
-      current &&
-      current.status === "authenticated" &&
-      current.vault_unlocked
-    ) {
+    if (!current || current.status !== "authenticated") {
+      return Promise.reject(new JitAuthCancelledError("session_ended"));
+    }
+    if (!forcePrompt && current.vault_unlocked) {
       return Promise.resolve(current);
     }
     if (this.activePrompt?.kind === "vault") {
@@ -530,20 +552,17 @@ export class JitAuthCoordinator {
   ): Promise<T> {
     const maxRetries = Math.max(1, options.maxRetries ?? 3);
 
+    const initialSession = this.assertSessionContinuity(undefined);
+    const initialSessionId = initialSession.session_id;
+
     // Optional proactive single-factor check before first attempt.
-    const initialSession = this.deps.getSession();
-    if (
-      options.requiresVault &&
-      initialSession?.status === "authenticated" &&
-      !initialSession.vault_unlocked
-    ) {
+    if (options.requiresVault && !initialSession.vault_unlocked) {
       await this.requestVaultUnlock(options.actionContext, options.deviceId);
     }
 
-    const sessionAfterVault = this.deps.getSession();
+    const sessionAfterVault = this.assertSessionContinuity(initialSessionId);
     if (
       options.requiresStepUp &&
-      sessionAfterVault?.status === "authenticated" &&
       sessionAfterVault.totp_enrolled &&
       !isStepUpWindowActive(sessionAfterVault, this.nowMs)
     ) {
@@ -552,6 +571,7 @@ export class JitAuthCoordinator {
 
     let attempts = 0;
     while (true) {
+      this.assertSessionContinuity(initialSessionId);
       try {
         return await actionFn();
       } catch (err) {
@@ -560,10 +580,8 @@ export class JitAuthCoordinator {
         }
         if (isVaultLockedError(err)) {
           attempts += 1;
-          const sess = this.deps.getSession();
-          if (sess && sess.status === "authenticated") {
-            this.deps.setSession({ ...sess, vault_unlocked: false });
-          }
+          const sess = this.assertSessionContinuity(initialSessionId);
+          this.deps.setSession({ ...sess, vault_unlocked: false });
           await this.requestVaultUnlock(
             options.actionContext,
             options.deviceId,
@@ -573,14 +591,12 @@ export class JitAuthCoordinator {
         }
         if (isTotpStepUpError(err)) {
           attempts += 1;
-          const sess = this.deps.getSession();
-          if (sess && sess.status === "authenticated") {
-            this.deps.setSession({
-              ...sess,
-              step_up_valid: false,
-              step_up_expires_at: undefined,
-            });
-          }
+          const sess = this.assertSessionContinuity(initialSessionId);
+          this.deps.setSession({
+            ...sess,
+            step_up_valid: false,
+            step_up_expires_at: undefined,
+          });
           await this.requestTotpStepUp(options.actionContext, true);
           continue;
         }
@@ -623,6 +639,11 @@ export class JitAuthCoordinator {
       }
     } catch (err) {
       if (gen !== this.promptGeneration || this.activePrompt !== prompt) {
+        return;
+      }
+      if (isSessionEndedError(err)) {
+        this.cancelActivePrompt("session_ended");
+        void this.deps.onSessionInvalidated?.();
         return;
       }
       prompt.busy = false;
@@ -671,6 +692,11 @@ export class JitAuthCoordinator {
       }
     } catch (err) {
       if (gen !== this.promptGeneration || this.activePrompt !== prompt) {
+        return;
+      }
+      if (isSessionEndedError(err)) {
+        this.cancelActivePrompt("session_ended");
+        void this.deps.onSessionInvalidated?.();
         return;
       }
       prompt.busy = false;
@@ -1467,6 +1493,8 @@ export function renderAuthWizardCard(props: AuthWizardProps): {
             submitted = false;
           },
         );
+      } else {
+        submitted = false;
       }
     });
 
@@ -1647,6 +1675,8 @@ export function renderAuthWizardCard(props: AuthWizardProps): {
             submitted = false;
           },
         );
+      } else {
+        submitted = false;
       }
     });
 

@@ -1778,7 +1778,15 @@ impl EditorIoService {
             )
             .await;
             drop(session_snapshot);
-            res?
+            match res {
+                Ok(unwrapped) => unwrapped,
+                Err(_err) if resolved_keypair.handle().is_purged() => {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked while saving document".to_owned(),
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
         };
         state.verify_save_session_continuity(expected_session_id, doc_id, initial_switch_epoch)?;
 
@@ -2689,6 +2697,11 @@ pub(crate) async fn unlock_manifest_with_mode(
                 resp.current_key_version,
             )?;
             let (wkek_buf, manifest_cipher) = keypair_handle.with_lock(|kp| {
+                if kp.is_purged() {
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session locked while unlocking workspace manifest".to_owned(),
+                    ));
+                }
                 unwrap_workspace_key_from_server(
                     manifest_env,
                     kp,
@@ -2697,6 +2710,7 @@ pub(crate) async fn unlock_manifest_with_mode(
                     resp.current_key_version,
                     MemoryLockPolicy::BestEffort,
                 )
+                .map_err(DesktopError::from)
             })?;
             let wkek_key = PayloadKey::from_secret_buffer(wkek_buf.try_clone()?)?;
             let wkek_handle = op_registry.register_secret(wkek_key);
