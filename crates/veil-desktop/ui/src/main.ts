@@ -175,9 +175,17 @@ let activeAlertHostEl: HTMLElement | null = null;
 let activeProtectedPillEl: HTMLButtonElement | null = null;
 let globalHubListenersAttached = false;
 let inFlightSessionRefresh: Promise<boolean> | null = null;
+let inFlightRefreshSessionId: string | null = null;
 let inFlightRefreshNotifyManual = false;
 let lastUserActivityMs = 0;
 let sessionHealthTimerId: ReturnType<typeof setInterval> | null = null;
+
+function detachInFlightSessionRefresh(): void {
+  inFlightSessionRefresh = null;
+  inFlightRefreshSessionId = null;
+  inFlightRefreshNotifyManual = false;
+  state.sessionRefreshInFlight = false;
+}
 
 function recordUserActivity(event?: Event): void {
   if (event && "isTrusted" in event && !event.isTrusted) {
@@ -1759,7 +1767,7 @@ function clearLocalActiveSessionState(
 ): void {
   destroyAllWatermarks(true);
   state.sessionRefreshFailed = false;
-  state.sessionRefreshInFlight = false;
+  detachInFlightSessionRefresh();
   lastUserActivityMs = 0;
   if (state.session) {
     state.session = {
@@ -1949,7 +1957,11 @@ async function handleRefreshSession(
   if (state.session?.status !== "authenticated") {
     return false;
   }
-  if (inFlightSessionRefresh !== null) {
+  const expectedSessionId = state.session.session_id;
+  if (
+    inFlightSessionRefresh !== null &&
+    inFlightRefreshSessionId === expectedSessionId
+  ) {
     if (source === "auto") {
       return false;
     }
@@ -1962,8 +1974,8 @@ async function handleRefreshSession(
     return inFlightSessionRefresh;
   }
 
-  const expectedSessionId = state.session.session_id;
   state.sessionRefreshInFlight = true;
+  inFlightRefreshSessionId = expectedSessionId ?? null;
   inFlightRefreshNotifyManual = source === "manual";
   if (source === "manual") {
     if (state.settingsModalOpen) {
@@ -1973,7 +1985,8 @@ async function handleRefreshSession(
     }
   }
 
-  const task = (async (): Promise<boolean> => {
+  let task: Promise<boolean> | null = null;
+  task = (async (): Promise<boolean> => {
     try {
       const updated = await refreshSession();
       if (
@@ -1986,7 +1999,7 @@ async function handleRefreshSession(
       }
       state.session = updated;
       state.sessionRefreshFailed = false;
-      if (inFlightRefreshNotifyManual) {
+      if (inFlightSessionRefresh === task && inFlightRefreshNotifyManual) {
         showToast("Session extended", "success");
       }
       return true;
@@ -1997,18 +2010,22 @@ async function handleRefreshSession(
       if (stillSameSession && isSessionRefreshAuthError(err)) {
         state.sessionRefreshFailed = true;
       }
-      if (inFlightRefreshNotifyManual) {
+      if (
+        stillSameSession &&
+        inFlightSessionRefresh === task &&
+        inFlightRefreshNotifyManual
+      ) {
         showToast(formatFriendlyAuthError(err, "refresh"), "warning");
       }
       return false;
     } finally {
-      inFlightSessionRefresh = null;
-      inFlightRefreshNotifyManual = false;
-      state.sessionRefreshInFlight = false;
-      if (state.settingsModalOpen) {
-        render();
-      } else {
-        updateAmbientHealthDom();
+      if (inFlightSessionRefresh === task) {
+        detachInFlightSessionRefresh();
+        if (state.settingsModalOpen) {
+          render();
+        } else {
+          updateAmbientHealthDom();
+        }
       }
     }
   })();
@@ -3137,7 +3154,6 @@ async function handleUnlockVault(
       if (jitAuth.getActivePromptKind() === "vault") {
         jitAuth.cancelActivePrompt("vault_unlocked_directly");
       }
-      state.sessionRefreshFailed = false;
       recordUserActivity();
       await workspaceBrowser.refreshDiscoveredWorkspaces();
       showToast("Vault unlocked", "success");
@@ -4493,7 +4509,7 @@ async function bootstrap(): Promise<void> {
       state.settingsModalOpen = false;
       state.authInlineError = null;
       state.sessionRefreshFailed = false;
-      state.sessionRefreshInFlight = false;
+      detachInFlightSessionRefresh();
       lastUserActivityMs = 0;
       workspaceBrowser.purgeUiState(true);
       clearLocalActiveSessionState("locked");
@@ -4508,7 +4524,7 @@ async function bootstrap(): Promise<void> {
       toastManager.clearAll();
       state.settingsModalOpen = false;
       state.sessionRefreshFailed = false;
-      state.sessionRefreshInFlight = false;
+      detachInFlightSessionRefresh();
       lastUserActivityMs = 0;
       void purgeAllTabsAndExitFocusMode(`session_purged:${evt.reason}`);
       handleSessionPurgedPolicyEvent(evt, displayProtectionUiDeps);

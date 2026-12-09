@@ -2661,13 +2661,44 @@ test("Fix 1 silent auto-refresh gating, session status summary, and main.ts sess
     nowMs,
   );
   assert.match(summaryExpiredRefreshable, /extend your session/i);
-  const summaryUnrefreshable = formatSessionStatusSummary(activeSession, nowMs, true);
-  assert.match(summaryUnrefreshable, /sign in again/i);
+  const summaryUnrefreshableBeforeExpiry = formatSessionStatusSummary(
+    { ...activeSession, access_expires_at: "2026-12-09T00:05:00.000Z" },
+    nowMs,
+    true,
+  );
+  assert.equal(
+    summaryUnrefreshableBeforeExpiry,
+    "Session can no longer be extended — save your work and sign in again.",
+  );
+  const summaryUnrefreshableWindowExpiredBeforeAccess = formatSessionStatusSummary(
+    {
+      ...activeSession,
+      access_expires_at: "2026-12-09T00:05:00.000Z",
+      refresh_expires_at: "2026-12-08T23:59:00.000Z",
+    },
+    nowMs,
+    false,
+  );
+  assert.equal(
+    summaryUnrefreshableWindowExpiredBeforeAccess,
+    "Session can no longer be extended — save your work and sign in again.",
+  );
+  const summaryUnrefreshableAfterExpiry = formatSessionStatusSummary(
+    { ...activeSession, access_expires_at: "2026-12-08T23:59:00.000Z" },
+    nowMs,
+    true,
+  );
+  assert.equal(
+    summaryUnrefreshableAfterExpiry,
+    "Session expired — sign in again to continue.",
+  );
   for (const msg of [
     summaryPlural,
     summarySingular,
     summaryExpiredRefreshable,
-    summaryUnrefreshable,
+    summaryUnrefreshableBeforeExpiry,
+    summaryUnrefreshableWindowExpiredBeforeAccess,
+    summaryUnrefreshableAfterExpiry,
   ]) {
     assert.doesNotMatch(msg, /\b(jwt|bearer|access_token|refresh_token)\b/i);
   }
@@ -2683,12 +2714,23 @@ test("Fix 1 silent auto-refresh gating, session status summary, and main.ts sess
   assert.ok(mainSrc.includes("shouldAttemptSilentSessionRefresh("));
   assert.ok(mainSrc.includes("SESSION_AUTO_REFRESH_INTERVAL_MS"));
   assert.ok(mainSrc.includes("inFlightSessionRefresh"));
+  assert.ok(mainSrc.includes("inFlightRefreshSessionId"));
   assert.ok(mainSrc.includes("inFlightRefreshNotifyManual"));
+  assert.ok(mainSrc.includes("inFlightRefreshSessionId === expectedSessionId"));
+  assert.ok(mainSrc.includes("if (inFlightSessionRefresh === task)"));
   assert.ok(mainSrc.includes("updated.session_id !== expectedSessionId"));
   const clearIdx = mainSrc.indexOf("function clearLocalActiveSessionState(");
   assert.notEqual(clearIdx, -1);
   const clearSlice = mainSrc.slice(clearIdx, clearIdx + 650);
+  assert.ok(clearSlice.includes("detachInFlightSessionRefresh()"));
   assert.ok(clearSlice.includes("refresh_expires_at: undefined"));
+  const unlockIdx = mainSrc.indexOf("async function handleUnlockVault(");
+  assert.notEqual(unlockIdx, -1);
+  const unlockSlice = mainSrc.slice(unlockIdx, unlockIdx + 1200);
+  assert.ok(
+    !unlockSlice.includes("state.sessionRefreshFailed = false"),
+    "handleUnlockVault must not reset state.sessionRefreshFailed",
+  );
 });
 
 test("Fix 2 Open Workspace auto-discovery without vault_unlocked, synced single-workspace dropdown submit, manual override, switch reuse, and sidebar JIT unlock", async () => {
@@ -2970,11 +3012,15 @@ test("Fix 2 shrinking discovered workspace list resets stale non-manual selectio
   try {
     const sampleTree = createSampleTree();
     let discoveredResponse = [];
+    let failDiscover = false;
     const browseCalls = [];
 
     const tauriMock = {
       invoke: async (cmd, payload) => {
         if (cmd === "discover_workspaces") {
+          if (failDiscover) {
+            throw new Error("discover failed");
+          }
           return { workspaces: discoveredResponse };
         }
         if (cmd === "browse_workspace_tree") {
@@ -3112,6 +3158,51 @@ test("Fix 2 shrinking discovered workspace list resets stale non-manual selectio
       form.dispatch("submit");
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(browseCalls[browseCalls.length - 1], "ws_manual");
+    }
+
+    // 4. Shrinking discovered from [ws_1] -> [] clears stale non-manual workspaceIdInput,
+    //    rendering an empty manual input instead of leaving stale ws_1 behind.
+    {
+      const ctrl = makeController();
+      discoveredResponse = [{ workspace_id: "ws_1", source: "workspace_state" }];
+      await ctrl.refreshDiscoveredWorkspaces();
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "ws_1");
+
+      discoveredResponse = [];
+      await ctrl.refreshDiscoveredWorkspaces();
+      assert.equal(ctrl.getDiscoveredWorkspaces().length, 0);
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "");
+
+      const card = ctrl.renderHubWorkspace();
+      const wsInput = findAll(card, (n) => n.name === "workspace_id")[0];
+      assert.ok(wsInput);
+      assert.equal(wsInput.value, "");
+    }
+
+    // 5. discover_workspaces error fallback clears stale non-manual selection,
+    //    while preserving an explicit manual workspace ID override.
+    {
+      const ctrl = makeController();
+      discoveredResponse = [{ workspace_id: "ws_1", source: "workspace_state" }];
+      await ctrl.refreshDiscoveredWorkspaces();
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "ws_1");
+
+      failDiscover = true;
+      await ctrl.refreshDiscoveredWorkspaces();
+      failDiscover = false;
+      assert.equal(ctrl.getDiscoveredWorkspaces().length, 0);
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "");
+
+      // Now type a manual override and verify error fallback preserves it.
+      const card = ctrl.renderHubWorkspace();
+      const wsInput = findAll(card, (n) => n.name === "workspace_id")[0];
+      wsInput.value = "ws_keep_manual";
+      wsInput.dispatch("input");
+
+      failDiscover = true;
+      await ctrl.refreshDiscoveredWorkspaces();
+      failDiscover = false;
+      assert.equal(ctrl.getSelectedWorkspaceInput(), "ws_keep_manual");
     }
   } finally {
     restoreDoc();

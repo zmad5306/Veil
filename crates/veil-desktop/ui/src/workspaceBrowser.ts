@@ -621,20 +621,27 @@ export class WorkspaceBrowserController {
         return;
       }
       this.discovered = res.workspaces;
-      if (this.discovered.length > 0 && !this.manualWorkspaceIdInput.trim()) {
-        const trimmedSelection = this.workspaceIdInput.trim();
-        const stillDiscovered =
-          trimmedSelection.length > 0 &&
-          this.discovered.some((ws) => ws.workspace_id === trimmedSelection);
-        if (!stillDiscovered) {
-          const first = this.discovered[0];
-          if (first) {
-            this.workspaceIdInput = first.workspace_id;
+      if (!this.manualWorkspaceIdInput.trim()) {
+        if (this.discovered.length > 0) {
+          const trimmedSelection = this.workspaceIdInput.trim();
+          const stillDiscovered =
+            trimmedSelection.length > 0 &&
+            this.discovered.some((ws) => ws.workspace_id === trimmedSelection);
+          if (!stillDiscovered) {
+            const first = this.discovered[0];
+            if (first) {
+              this.workspaceIdInput = first.workspace_id;
+            }
           }
+        } else {
+          this.workspaceIdInput = "";
         }
       }
     } catch {
       this.discovered = [];
+      if (!this.manualWorkspaceIdInput.trim()) {
+        this.workspaceIdInput = "";
+      }
     }
   }
 

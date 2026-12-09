@@ -840,14 +840,17 @@ export function formatSessionStatusSummary(
   if (session?.status !== "authenticated") {
     return "Not signed in.";
   }
+  const expiresMs = session.access_expires_at
+    ? Date.parse(session.access_expires_at)
+    : Number.NaN;
+  const hasValidAccessExpiry = !Number.isNaN(expiresMs);
   if (!canRefreshSession(session, nowMs, sessionRefreshFailed)) {
+    if (!hasValidAccessExpiry || expiresMs > nowMs) {
+      return "Session can no longer be extended — save your work and sign in again.";
+    }
     return "Session expired — sign in again to continue.";
   }
-  if (!session.access_expires_at) {
-    return "Active.";
-  }
-  const expiresMs = Date.parse(session.access_expires_at);
-  if (Number.isNaN(expiresMs)) {
+  if (!hasValidAccessExpiry) {
     return "Active.";
   }
   const remainingMs = expiresMs - nowMs;

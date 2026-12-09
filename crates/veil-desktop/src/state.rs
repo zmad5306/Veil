@@ -2569,9 +2569,23 @@ impl DesktopAppState {
         let refresh_res = self.api.refresh(&token_snapshot).await;
         token_snapshot.purge();
         refresh_token_handle.purge_now();
-        let issued = refresh_res?;
+        let issued = match refresh_res {
+            Ok(issued) => issued,
+            Err(err) => {
+                let desktop_err = DesktopError::from(err);
+                let force_purge = Self::is_authoritative_refresh_revocation(&desktop_err);
+                self.purge_session_if_matching(expected_session_id, !force_purge);
+                drop(refresh_guard);
+                return Err(desktop_err);
+            }
+        };
 
-        self.commit_refreshed_session(expected_session_id, &expected_user_id, issued)?;
+        if let Err(err) =
+            self.commit_refreshed_session(expected_session_id, &expected_user_id, issued)
+        {
+            drop(refresh_guard);
+            return Err(err);
+        }
         drop(refresh_guard);
 
         tracing::info!(
@@ -2580,6 +2594,39 @@ impl DesktopAppState {
             "rotated desktop session tokens in RAM"
         );
         Ok(self.session_state())
+    }
+
+    fn is_authoritative_refresh_revocation(err: &DesktopError) -> bool {
+        matches!(
+            err,
+            DesktopError::Server { code, .. }
+                if code.eq_ignore_ascii_case("SESSION_REVOKED")
+                    || code.eq_ignore_ascii_case("ACCOUNT_INACTIVE")
+        )
+    }
+
+    fn purge_session_if_matching(&self, expected_session_id: Uuid, require_access_expired: bool) {
+        let now = self.now();
+        let drained = {
+            let mut slot = lock_unpoisoned(&self.session);
+            let should_purge = matches!(
+                &*slot,
+                SessionSlot::Authenticated {
+                    session_id,
+                    access_expires_at,
+                    ..
+                } if *session_id == expected_session_id
+                    && (!require_access_expired || now >= *access_expires_at)
+            );
+            if should_purge {
+                Some(self.transition_expired_session_locked(&mut slot))
+            } else {
+                None
+            }
+        };
+        if let Some(drained) = drained {
+            self.finalize_expired_session_purge(drained);
+        }
     }
 
     fn preflight_refresh_session(&self) -> Result<(Uuid, u64), DesktopError> {
@@ -2673,6 +2720,11 @@ impl DesktopAppState {
                     }
                 });
                 let Some(refresh_token) = refresh_token else {
+                    if now >= *access_expires_at {
+                        let drained = self.transition_expired_session_locked(&mut slot);
+                        drop(slot);
+                        self.finalize_expired_session_purge(drained);
+                    }
                     return Err(DesktopError::SessionLocked(
                         "desktop session refresh token is unavailable; re-authenticate to unlock"
                             .to_owned(),
@@ -2693,6 +2745,7 @@ impl DesktopAppState {
         if issued.session_id != expected_session_id || issued.user_id != expected_user_id {
             issued.access_token.purge();
             issued.refresh_token.purge();
+            self.purge_session_if_matching(expected_session_id, true);
             return Err(DesktopError::SecurityPolicyViolation(
                 "server returned refreshed tokens for a different session or user".to_owned(),
             ));
@@ -2700,6 +2753,7 @@ impl DesktopAppState {
         if issued.access_token.is_empty() || issued.refresh_token.is_empty() {
             issued.access_token.purge();
             issued.refresh_token.purge();
+            self.purge_session_if_matching(expected_session_id, true);
             return Err(DesktopError::SecurityPolicyViolation(
                 "server returned empty session tokens on refresh".to_owned(),
             ));
@@ -2708,6 +2762,7 @@ impl DesktopAppState {
         if now >= issued.access_expires_at || now >= issued.refresh_expires_at {
             issued.access_token.purge();
             issued.refresh_token.purge();
+            self.purge_session_if_matching(expected_session_id, true);
             return Err(DesktopError::SessionLocked(
                 "server returned already-expired session tokens; please authenticate again"
                     .to_owned(),
@@ -2746,6 +2801,11 @@ impl DesktopAppState {
                     true
                 });
                 if !rotated {
+                    if now >= *access_expires_at {
+                        let drained = self.transition_expired_session_locked(&mut slot);
+                        drop(slot);
+                        self.finalize_expired_session_purge(drained);
+                    }
                     return Err(DesktopError::SessionLocked(
                         "session state changed while refreshing; please authenticate again"
                             .to_owned(),
@@ -8038,6 +8098,8 @@ mod tests {
     type PauseGatePair = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     type PauseGate = Arc<Mutex<Option<PauseGatePair>>>;
 
+    type RefreshErrorSpec = (axum::http::StatusCode, String, String);
+
     struct RefreshMockConfig {
         user_id: String,
         session_id: Uuid,
@@ -8050,6 +8112,11 @@ mod tests {
         seen_tokens: Arc<Mutex<Vec<String>>>,
         override_user_id: Arc<Mutex<Option<String>>>,
         override_session_id: Arc<Mutex<Option<Uuid>>>,
+        override_access_token: Arc<Mutex<Option<String>>>,
+        override_refresh_token: Arc<Mutex<Option<String>>>,
+        override_access_ttl_secs: Arc<Mutex<Option<i64>>>,
+        override_refresh_ttl_secs: Arc<Mutex<Option<i64>>>,
+        error_response: Arc<Mutex<Option<RefreshErrorSpec>>>,
         pause_gate: PauseGate,
         totp_pause_gate: PauseGate,
     }
@@ -8059,9 +8126,11 @@ mod tests {
         refresh_token: String,
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn spawn_refresh_mock_server(
         cfg: Arc<RefreshMockConfig>,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::response::IntoResponse;
         use std::net::Ipv4Addr;
         use std::sync::atomic::Ordering;
 
@@ -8082,6 +8151,21 @@ mod tests {
                             release.notified().await;
                         }
 
+                        if let Some((status, code, message)) =
+                            lock_unpoisoned(&cfg.error_response).clone()
+                        {
+                            return (
+                                status,
+                                axum::Json(serde_json::json!({
+                                    "error": {
+                                        "code": code,
+                                        "message": message,
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+
                         let now = DateTime::<Utc>::from_timestamp(
                             cfg.clock_unix.load(Ordering::SeqCst),
                             0,
@@ -8092,22 +8176,31 @@ mod tests {
                             .unwrap_or_else(|| cfg.user_id.clone());
                         let resp_session_id =
                             lock_unpoisoned(&cfg.override_session_id).unwrap_or(cfg.session_id);
-                        let access_expires_at =
-                            now + chrono::Duration::seconds(cfg.access_ttl_secs);
-                        let refresh_expires_at =
-                            now + chrono::Duration::seconds(cfg.refresh_ttl_secs);
+                        let resp_access_token = lock_unpoisoned(&cfg.override_access_token)
+                            .clone()
+                            .unwrap_or_else(|| format!("rotated-access-token-{seq}"));
+                        let resp_refresh_token = lock_unpoisoned(&cfg.override_refresh_token)
+                            .clone()
+                            .unwrap_or_else(|| format!("rotated-refresh-token-{seq}"));
+                        let access_ttl_secs = lock_unpoisoned(&cfg.override_access_ttl_secs)
+                            .unwrap_or(cfg.access_ttl_secs);
+                        let refresh_ttl_secs = lock_unpoisoned(&cfg.override_refresh_ttl_secs)
+                            .unwrap_or(cfg.refresh_ttl_secs);
+                        let access_expires_at = now + chrono::Duration::seconds(access_ttl_secs);
+                        let refresh_expires_at = now + chrono::Duration::seconds(refresh_ttl_secs);
 
                         axum::Json(serde_json::json!({
                             "user_id": resp_user_id,
                             "session_id": resp_session_id,
                             "role": cfg.role,
-                            "access_token": format!("rotated-access-token-{seq}"),
-                            "refresh_token": format!("rotated-refresh-token-{seq}"),
-                            "expires_in": cfg.access_ttl_secs,
+                            "access_token": resp_access_token,
+                            "refresh_token": resp_refresh_token,
+                            "expires_in": access_ttl_secs.max(0),
                             "access_expires_at": access_expires_at,
                             "refresh_expires_at": refresh_expires_at,
                             "totp_enrolled": cfg.totp_enrolled,
                         }))
+                        .into_response()
                     }
                 }),
             )
@@ -8165,6 +8258,7 @@ mod tests {
         server_handle: tokio::task::JoinHandle<()>,
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn build_refresh_harness(
         base_time: DateTime<Utc>,
         access_ttl_secs: i64,
@@ -8187,6 +8281,11 @@ mod tests {
             seen_tokens: Arc::new(Mutex::new(Vec::new())),
             override_user_id: Arc::new(Mutex::new(None)),
             override_session_id: Arc::new(Mutex::new(None)),
+            override_access_token: Arc::new(Mutex::new(None)),
+            override_refresh_token: Arc::new(Mutex::new(None)),
+            override_access_ttl_secs: Arc::new(Mutex::new(None)),
+            override_refresh_ttl_secs: Arc::new(Mutex::new(None)),
+            error_response: Arc::new(Mutex::new(None)),
             pause_gate: Arc::new(Mutex::new(None)),
             totp_pause_gate: Arc::new(Mutex::new(None)),
         });
@@ -8758,5 +8857,313 @@ mod tests {
         );
 
         harness.server_handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn refresh_session_purges_expired_session_on_failed_refresh_and_preserves_unexpired_transient_failure()
+     {
+        use axum::http::StatusCode;
+        use std::sync::atomic::Ordering;
+
+        let base = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+
+        // 1. Transient 500 while `now < access_expires_at` must preserve live session, vault, and open docs.
+        {
+            let harness = build_refresh_harness(base, 300, 3600).await;
+            *lock_unpoisoned(&harness.mock_cfg.error_response) = Some((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR".to_owned(),
+                "upstream unavailable".to_owned(),
+            ));
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::Server { status: 500, .. }));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Authenticated
+            );
+            assert_eq!(harness.state.open_document_session_count(), 1);
+            assert!(!harness.session_handle.is_purged());
+            assert!(!harness.vault_handle.is_purged());
+            assert!(!harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
+
+        // 2. 500 error when `now >= access_expires_at` must atomically lock and purge session, vault, and open docs.
+        {
+            let harness = build_refresh_harness(base, 120, 3600).await;
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(180)).timestamp(),
+                Ordering::SeqCst,
+            );
+            *lock_unpoisoned(&harness.mock_cfg.error_response) = Some((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR".to_owned(),
+                "upstream unavailable".to_owned(),
+            ));
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::Server { status: 500, .. }));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
+
+        // 3. Transport failure when `now >= access_expires_at` must atomically lock and purge.
+        {
+            let harness = build_refresh_harness(base, 120, 3600).await;
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(180)).timestamp(),
+                Ordering::SeqCst,
+            );
+            harness.server_handle.abort();
+            let _ = harness.server_handle.await;
+
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::Transport(_)));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+        }
+
+        // 4. 401 failure when `now >= access_expires_at` must atomically lock and purge.
+        {
+            let harness = build_refresh_harness(base, 120, 3600).await;
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(180)).timestamp(),
+                Ordering::SeqCst,
+            );
+            *lock_unpoisoned(&harness.mock_cfg.error_response) = Some((
+                StatusCode::UNAUTHORIZED,
+                "INVALID_REFRESH_TOKEN".to_owned(),
+                "refresh token invalid".to_owned(),
+            ));
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::Server { status: 401, .. }));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
+
+        // 5. Unexpectedly empty refresh token in `prepare_refresh_token` when `now >= access_expires_at`
+        //    must atomically lock and purge without issuing any HTTP request.
+        {
+            let harness = build_refresh_harness(base, 120, 3600).await;
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(180)).timestamp(),
+                Ordering::SeqCst,
+            );
+            harness.session_handle.with_lock(|session| {
+                session.refresh_token.purge();
+            });
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(harness.mock_cfg.request_count.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_session_purges_on_authoritative_revocation_even_before_access_expiry() {
+        use axum::http::StatusCode;
+
+        let base = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+
+        // 1. 401 SESSION_REVOKED while `now < access_expires_at` -> fail closed & purge RAM immediately.
+        {
+            let harness = build_refresh_harness(base, 600, 3600).await;
+            *lock_unpoisoned(&harness.mock_cfg.error_response) = Some((
+                StatusCode::UNAUTHORIZED,
+                "SESSION_REVOKED".to_owned(),
+                "session has been revoked".to_owned(),
+            ));
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(
+                err,
+                DesktopError::Server {
+                    status: 401,
+                    ref code,
+                    ..
+                } if code == "SESSION_REVOKED"
+            ));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
+
+        // 2. 403 ACCOUNT_INACTIVE while `now < access_expires_at` -> fail closed & purge RAM immediately.
+        {
+            let harness = build_refresh_harness(base, 600, 3600).await;
+            *lock_unpoisoned(&harness.mock_cfg.error_response) = Some((
+                StatusCode::FORBIDDEN,
+                "ACCOUNT_INACTIVE".to_owned(),
+                "account disabled".to_owned(),
+            ));
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(
+                err,
+                DesktopError::Server {
+                    status: 403,
+                    ref code,
+                    ..
+                } if code == "ACCOUNT_INACTIVE"
+            ));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn commit_refreshed_session_rejects_empty_tokens_and_expired_timestamps_and_purges_if_access_expired()
+     {
+        use std::sync::atomic::Ordering;
+
+        let base = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+
+        // 1. Empty tokens while `now < access_expires_at` -> SecurityPolicyViolation, preserves live session.
+        {
+            let harness = build_refresh_harness(base, 300, 3600).await;
+            *lock_unpoisoned(&harness.mock_cfg.override_access_token) = Some(String::new());
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Authenticated
+            );
+            assert_eq!(harness.state.open_document_session_count(), 1);
+            harness.session_handle.with_lock(|s| {
+                assert_eq!(s.access_token.expose_secret(), "initial-access-token");
+                assert_eq!(s.refresh_token.expose_secret(), "initial-refresh-token");
+            });
+
+            *lock_unpoisoned(&harness.mock_cfg.override_access_token) = None;
+            *lock_unpoisoned(&harness.mock_cfg.override_refresh_token) = Some(String::new());
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Authenticated
+            );
+            harness.server_handle.abort();
+        }
+
+        // 2. Empty tokens when `now >= access_expires_at` -> SecurityPolicyViolation + atomic lock & purge.
+        {
+            let harness = build_refresh_harness(base, 120, 3600).await;
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(180)).timestamp(),
+                Ordering::SeqCst,
+            );
+            *lock_unpoisoned(&harness.mock_cfg.override_access_token) = Some(String::new());
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
+
+        // 3. Already-expired timestamps while `now < access_expires_at` -> SessionLocked, preserves live session.
+        {
+            let harness = build_refresh_harness(base, 300, 3600).await;
+            *lock_unpoisoned(&harness.mock_cfg.override_access_ttl_secs) = Some(-5);
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Authenticated
+            );
+            assert_eq!(harness.state.open_document_session_count(), 1);
+            harness.session_handle.with_lock(|s| {
+                assert_eq!(s.access_token.expose_secret(), "initial-access-token");
+                assert_eq!(s.refresh_token.expose_secret(), "initial-refresh-token");
+            });
+            harness.server_handle.abort();
+        }
+
+        // 4. Already-expired timestamps when `now >= access_expires_at` -> SessionLocked + atomic lock & purge.
+        {
+            let harness = build_refresh_harness(base, 120, 3600).await;
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(180)).timestamp(),
+                Ordering::SeqCst,
+            );
+            *lock_unpoisoned(&harness.mock_cfg.override_refresh_ttl_secs) = Some(0);
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::SessionLocked(_)));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
+
+        // 5. Mismatched session_id when `now >= access_expires_at` -> SecurityPolicyViolation + atomic lock & purge.
+        {
+            let harness = build_refresh_harness(base, 120, 3600).await;
+            harness.clock_unix.store(
+                (base + chrono::Duration::seconds(180)).timestamp(),
+                Ordering::SeqCst,
+            );
+            *lock_unpoisoned(&harness.mock_cfg.override_session_id) = Some(Uuid::new_v4());
+            let err = harness.state.refresh_session().await.unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+            assert_eq!(
+                harness.state.session_state().status,
+                SessionLifecycleStatus::Locked
+            );
+            assert_eq!(harness.state.open_document_session_count(), 0);
+            assert!(harness.session_handle.is_purged());
+            assert!(harness.vault_handle.is_purged());
+            assert!(harness.pt_handle.is_purged());
+            harness.server_handle.abort();
+        }
     }
 }
