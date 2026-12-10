@@ -91,7 +91,10 @@ impl PqDesktopHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "7d".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x7d; 32]);
         config.using_dev_totp_key = false;
@@ -230,6 +233,7 @@ impl PqDesktopHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": "AdminPqDesk!2026" }))
             .send()
             .await
             .unwrap()
@@ -329,9 +333,13 @@ impl PqDesktopHarness {
             )
             .await;
 
-        let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+        let mut enroll_in = ScriptedSecretInput::from_stdin_lines([password]);
         let enroll = self
-            .run_cli(&config_dir, &["totp", "enroll"], &mut empty_in)
+            .run_cli(
+                &config_dir,
+                &["totp", "enroll", "--password-stdin"],
+                &mut enroll_in,
+            )
             .await;
         let totp_secret = enroll["secret_base32"].as_str().unwrap().to_owned();
 
@@ -384,6 +392,7 @@ impl PqDesktopHarness {
                         sync_root: None,
                     },
                     sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                    keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
                 },
@@ -930,7 +939,10 @@ async fn desktop_pins_caller_device_keys_and_updates_active_device_posture_on_ex
     let key_vault = Arc::new(InMemoryKeyVaultStore::new());
     let audit_store = Arc::new(InMemoryAuditStore::new());
 
-    let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+    let mut config = ServerConfig::from_lookup(|key| {
+        (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "8e".repeat(32))
+    })
+    .unwrap();
     config.argon2 = Argon2Config::fast_for_tests();
     config.totp_encryption_key = SecretBytes32::new([0x8e; 32]);
     config.using_dev_totp_key = false;

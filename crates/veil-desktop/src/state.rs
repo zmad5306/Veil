@@ -34,10 +34,11 @@ use uuid::Uuid;
 use veil_cli::envelope_codec::{
     RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT, WORKSPACE_MANIFEST_RESOURCE_ID,
     find_active_device_envelope, manifest_resource_attr_key, unwrap_document_dek_dual_mode,
-    unwrap_file_dek_from_server, unwrap_workspace_key_from_server, wrap_file_dek_for_server,
+    unwrap_file_dek_from_server, unwrap_workspace_key_from_server,
+    verify_server_device_against_local_keystore, wrap_file_dek_for_server,
 };
 use veil_cli::{
-    CapabilityAccessMode, CliClock, CliError, EncryptedDeviceKeystore, LocalSession,
+    CapabilityAccessMode, CliClock, CliError, DeviceKeyDto, EncryptedDeviceKeystore, LocalSession,
     SESSION_SCHEMA_VERSION, SecretText, SessionProfileDto, SessionStore, UnlockedDeviceKeypair,
     VeilApiClient, WorkspaceRoleAssignmentDto, WorkspaceStateStore, WrappedEnvelopeInputDto,
     ephemeral_retrieve_verified,
@@ -47,9 +48,10 @@ use veil_core::{
     is_workspace_manifest_resource_id,
 };
 use veil_crypto::{
-    CipherSuite, DocumentMetadata, ENVELOPE_FORMAT_VERSION, EncryptedWorkspaceManifest, KdfParams,
-    KeyWrapAlgorithm, MemoryLockPolicy, OpaqueBlobName, PayloadKey, PurgeRegistry, Purgeable as _,
-    SealedBlob, SharedSecretHandle, TerminationPurgeGuard, WorkspaceManifest, ZeroizingPlaintext,
+    CipherSuite, CryptoError, DocumentMetadata, ENVELOPE_FORMAT_VERSION,
+    EncryptedWorkspaceManifest, KdfParams, KeyWrapAlgorithm, MemoryLockPolicy, OpaqueBlobName,
+    PayloadKey, PurgeRegistry, Purgeable, SealedBlob, SharedSecretHandle, TerminationPurgeGuard,
+    WorkspaceManifest, ZeroizingPlaintext,
 };
 use veil_sandbox::SandboxEnforcementMode;
 use veil_storage::{
@@ -60,7 +62,7 @@ use veil_storage::{
     OneDriveDriveTarget, OneDriveStorageBackend, S3Credentials, S3StorageBackend, S3StorageConfig,
     SecretString, StaticBearerTokenProvider, StorageBackend, StorageError, VersionToken,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::display_protection::DisplayProtectionManager;
 use crate::error::DesktopError;
@@ -101,6 +103,15 @@ pub struct PurgeSummary {
     pub purged_secret_targets: usize,
 }
 
+/// Maximum ciphertext byte size downloaded for an encrypted workspace manifest blob.
+/// Matches `veil-crypto`'s 8 MiB encrypted manifest ceiling plus framing overhead.
+pub(crate) const MAX_MANIFEST_BLOB_BYTES: usize = 8 * 1024 * 1024 + 64 * 1024;
+
+/// Maximum ciphertext byte size downloaded for a single encrypted document blob.
+/// Covers the 128 MiB view-only payload ceiling (`MAX_VIEW_ONLY_PAYLOAD_BYTES`) plus
+/// AEAD chunk tags and encrypted metadata framing overhead.
+pub(crate) const MAX_DOCUMENT_BLOB_BYTES: usize = 132 * 1024 * 1024;
+
 /// Non-secret local opaque workspace discovery record (never stores plaintext names).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDiscoveredWorkspace {
@@ -118,6 +129,10 @@ pub struct LocalDiscoveredWorkspace {
 /// (`nextcloud`, `nextcloud-local`, `s3`, `onedrive`, or `gdrive`; defaults to `nextcloud`).
 pub const ENV_STORAGE_BACKEND: &str = "VEIL_STORAGE_BACKEND";
 
+/// Environment variable selecting the desktop keystore OS memory-pinning policy
+/// (`required` / `strict` by default; `best_effort` to allow explicit unpinned fallback).
+pub const ENV_KEYSTORE_MEMORY_LOCK_POLICY: &str = "VEIL_KEYSTORE_MEMORY_LOCK_POLICY";
+
 /// Zeroizing [`GoogleDriveTokenProvider`] wrapper backed by [`BearerToken`] so Google Drive
 /// bearer credentials get ASCII-graphic validation, `ZeroizeOnDrop`, and redacted `Debug`.
 #[derive(Clone)]
@@ -134,15 +149,15 @@ impl fmt::Debug for ZeroizingGoogleDriveTokenProvider {
 }
 
 impl GoogleDriveTokenProvider for ZeroizingGoogleDriveTokenProvider {
-    fn access_token(&self) -> BoxFuture<'_, Result<String, StorageError>> {
-        let token = self.token.expose_secret().to_owned();
+    fn access_token(&self) -> BoxFuture<'_, Result<Zeroizing<String>, StorageError>> {
+        let token = Zeroizing::new(self.token.expose_secret().to_owned());
         Box::pin(async move { Ok(token) })
     }
 
     fn refresh_token<'a>(
         &'a self,
         _rejected_token: &'a str,
-    ) -> BoxFuture<'a, Result<String, StorageError>> {
+    ) -> BoxFuture<'a, Result<Zeroizing<String>, StorageError>> {
         Box::pin(async {
             Err(StorageError::BackendUnavailable(
                 "static Google Drive bearer token cannot be refreshed".to_owned(),
@@ -840,8 +855,14 @@ impl StorageBackendConfig {
                 }
             }
             Some("gdrive" | "google_drive") => {
-                let raw_token = required_env_no_control(&lookup, "VEIL_GDRIVE_BEARER_TOKEN")?;
-                let bearer_token = BearerToken::new(raw_token).map_err(|_| {
+                let raw_token = optional_secret_env_no_control(&lookup, "VEIL_GDRIVE_BEARER_TOKEN")?
+                    .ok_or_else(|| {
+                        DesktopError::Config(
+                            "missing required environment variable `VEIL_GDRIVE_BEARER_TOKEN` for configured storage backend"
+                                .to_owned(),
+                        )
+                    })?;
+                let bearer_token = BearerToken::new(raw_token.trim()).map_err(|_| {
                     DesktopError::Config(
                         "VEIL_GDRIVE_BEARER_TOKEN is empty or contains invalid HTTP header characters"
                             .to_owned(),
@@ -1132,6 +1153,89 @@ impl StorageBackendConfig {
     }
 }
 
+fn parse_keystore_memory_lock_policy<F: Fn(&str) -> Option<OsString>>(
+    lookup: &F,
+) -> Result<MemoryLockPolicy, DesktopError> {
+    let Some(raw) = optional_env_no_control(lookup, ENV_KEYSTORE_MEMORY_LOCK_POLICY)? else {
+        return Ok(MemoryLockPolicy::Required);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "required" | "strict" | "strict_fail_closed" => Ok(MemoryLockPolicy::Required),
+        "best_effort" | "best-effort" => Ok(MemoryLockPolicy::BestEffort),
+        other => Err(DesktopError::Config(format!(
+            "invalid {ENV_KEYSTORE_MEMORY_LOCK_POLICY} value `{other}`; expected `required` or `best_effort`"
+        ))),
+    }
+}
+
+const fn keystore_memory_lock_policy_label(policy: MemoryLockPolicy) -> &'static str {
+    match policy {
+        MemoryLockPolicy::Required => "required",
+        MemoryLockPolicy::BestEffort => "best_effort",
+        MemoryLockPolicy::NoLock => "no_lock",
+    }
+}
+
+fn map_keystore_unlock_error(err: veil_cli::CliError, policy: MemoryLockPolicy) -> DesktopError {
+    match err {
+        veil_cli::CliError::Crypto(CryptoError::MemoryLockFailed(detail)) => {
+            DesktopError::Crypto(CryptoError::MemoryLockFailed(format!(
+                "strict keystore memory pinning ({}) was denied by the OS ({detail}); increase RLIMIT_MEMLOCK / process working-set quota or set {ENV_KEYSTORE_MEMORY_LOCK_POLICY}=best_effort to allow unpinned fallback",
+                keystore_memory_lock_policy_label(policy)
+            )))
+        }
+        other => other.into(),
+    }
+}
+
+/// Zeroizing holder for session tokens extracted during logout or stale-login teardown.
+struct RevokeSessionTokens {
+    access_token: SecretText,
+    refresh_token: SecretText,
+    access_expires_at: DateTime<Utc>,
+}
+
+enum CommitRefreshOutcome {
+    Committed,
+    Rejected(DesktopError),
+    LoggedOutOrphan(RevokeSessionTokens),
+}
+
+impl fmt::Debug for RevokeSessionTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevokeSessionTokens")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("access_expires_at", &self.access_expires_at)
+            .finish()
+    }
+}
+
+impl Zeroize for RevokeSessionTokens {
+    fn zeroize(&mut self) {
+        self.access_token.purge();
+        self.refresh_token.purge();
+    }
+}
+
+impl Drop for RevokeSessionTokens {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RevokeSessionTokens {}
+
+impl Purgeable for RevokeSessionTokens {
+    fn purge(&mut self) {
+        self.zeroize();
+    }
+
+    fn is_purged(&self) -> bool {
+        self.access_token.is_purged() && self.refresh_token.is_purged()
+    }
+}
+
 /// Runtime configuration for [`DesktopAppState`].
 #[derive(Debug, Clone)]
 pub struct DesktopRuntimeConfig {
@@ -1147,6 +1251,8 @@ pub struct DesktopRuntimeConfig {
     pub storage_backend: StorageBackendConfig,
     /// Sandbox enforcement policy (`platform_adaptive` or `strict_fail_closed`).
     pub sandbox_enforcement: SandboxEnforcementMode,
+    /// OS memory-pinning policy enforced for local device keystore unlocks (`Required` by default).
+    pub keystore_memory_lock_policy: MemoryLockPolicy,
     /// Optional explicit 64-hex SHA-256 fingerprint pin for the server's Ed25519 capability key.
     pub pinned_capability_key_fingerprint: Option<String>,
     /// Argon2id parameters used for keystore operations.
@@ -1197,6 +1303,7 @@ impl DesktopRuntimeConfig {
             optional_env_no_control(&lookup, "VEIL_SERVER_CAPABILITY_KEY_FINGERPRINT")?;
         let storage_backend = StorageBackendConfig::from_env_os_lookup(&lookup, sync_root.clone())?;
         let sandbox_cfg = SandboxSecurityConfig::from_env_os_lookup(&lookup)?;
+        let keystore_memory_lock_policy = parse_keystore_memory_lock_policy(&lookup)?;
 
         Ok(Self {
             server_url,
@@ -1205,6 +1312,7 @@ impl DesktopRuntimeConfig {
             sync_root,
             storage_backend,
             sandbox_enforcement: sandbox_cfg.enforcement,
+            keystore_memory_lock_policy,
             pinned_capability_key_fingerprint,
             kdf_params: KdfParams::owasp_recommended(),
         })
@@ -1478,6 +1586,14 @@ pub struct DesktopAppState {
     document_close_hooks: Mutex<Vec<DocumentCloseHook>>,
     document_loss_hooks: Mutex<Vec<DocumentLossHook>>,
     window_close_approved: std::sync::atomic::AtomicBool,
+    login_generation: std::sync::atomic::AtomicU64,
+    /// Serializes synchronous Phase-1 prior-session teardown + Phase-2 commit across
+    /// concurrent `commit_login_session_slot` calls so a stale login's Phase-1
+    /// `session_registry.on_file_close()` can never race with or wipe a newer login's
+    /// committed handle. Canonical lock order: `login_commit_lock` -> `session` ->
+    /// `active_documents`. Never acquired by `lock_session`/`logout`/exit/purge hooks
+    /// and NEVER held across `.await`.
+    login_commit_lock: Mutex<()>,
 }
 
 impl fmt::Debug for DesktopAppState {
@@ -1487,6 +1603,10 @@ impl fmt::Debug for DesktopAppState {
         f.debug_struct("DesktopAppState")
             .field("server_url", &self.config.server_url)
             .field("storage_backend", &self.config.storage_backend.kind())
+            .field(
+                "keystore_memory_lock_policy",
+                &keystore_memory_lock_policy_label(self.config.keystore_memory_lock_policy),
+            )
             .field("csp_enforced", &self.csp_enforced)
             .field("session", &session_dbg)
             .field("open_document_sessions", &doc_count)
@@ -1507,6 +1627,11 @@ impl DesktopAppState {
         validate_embedded_security_configs()?;
         validate_service_url("VEIL_SERVER_URL", &config.server_url)?;
         validate_service_url("VEIL_NEXTCLOUD_URL", &config.nextcloud_url)?;
+        if config.keystore_memory_lock_policy == MemoryLockPolicy::NoLock {
+            return Err(DesktopError::Config(format!(
+                "invalid {ENV_KEYSTORE_MEMORY_LOCK_POLICY}: MemoryLockPolicy::NoLock is forbidden for device keystores; use `required` or `best_effort`"
+            )));
+        }
         config.storage_backend.validate()?;
         let api = VeilApiClient::new(&config.server_url)?;
         let store = SessionStore::new(config.config_dir.clone());
@@ -1537,7 +1662,29 @@ impl DesktopAppState {
             document_close_hooks: Mutex::new(Vec::new()),
             document_loss_hooks: Mutex::new(Vec::new()),
             window_close_approved: std::sync::atomic::AtomicBool::new(false),
+            login_generation: std::sync::atomic::AtomicU64::new(0),
+            login_commit_lock: Mutex::new(()),
         })
+    }
+
+    /// Returns the configured OS memory-pinning policy enforced during local device keystore unlocks.
+    #[must_use]
+    pub const fn keystore_memory_lock_policy(&self) -> MemoryLockPolicy {
+        self.config.keystore_memory_lock_policy
+    }
+
+    /// Advances the monotonic login generation while `self.session` is held,
+    /// invalidating any older in-flight `login()` attempts.
+    fn bump_login_generation_locked(&self, _slot: &SessionSlot) -> u64 {
+        self.login_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn is_login_generation_current_locked(&self, _slot: &SessionSlot, expected: u64) -> bool {
+        self.login_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == expected
     }
 
     /// Marks the main window close as approved by the user (after dirty-tab confirmation)
@@ -1697,6 +1844,10 @@ impl DesktopAppState {
             sync_root_configured: self.effective_nextcloud_sync_root().is_some(),
             platform: std::env::consts::OS.to_owned(),
             csp_enforced: self.csp_enforced,
+            keystore_memory_lock_policy: keystore_memory_lock_policy_label(
+                self.config.keystore_memory_lock_policy,
+            )
+            .to_owned(),
             open_document_sessions: self.open_document_session_count(),
         }
     }
@@ -1994,6 +2145,11 @@ impl DesktopAppState {
             ));
         }
 
+        let expected_login_gen = {
+            let slot = lock_unpoisoned(&self.session);
+            self.bump_login_generation_locked(&slot)
+        };
+
         let login_res = self.api.login(&email, &request.password).await;
         request.password.purge();
         let issued = match login_res {
@@ -2029,6 +2185,15 @@ impl DesktopAppState {
         let mut inline_totp = request.totp_code.take().map(|c| c.trimmed());
         if local_session.totp_enrolled {
             if let Some(mut code) = inline_totp.take().filter(|c| !c.is_empty()) {
+                let still_current = {
+                    let slot = lock_unpoisoned(&self.session);
+                    self.is_login_generation_current_locked(&slot, expected_login_gen)
+                };
+                if !still_current {
+                    code.purge();
+                    return Err(self.abort_stale_login_session(local_session).await);
+                }
+
                 let verify_res = self
                     .api
                     .totp_verify(&local_session.access_token, &code)
@@ -2042,8 +2207,14 @@ impl DesktopAppState {
                         local_session.step_up_expires_at = Some(assertion.expires_at);
                     }
                     Err(err) => {
-                        let _ = self.api.logout(&local_session.access_token).await;
+                        let tokens = RevokeSessionTokens {
+                            access_token: local_session.access_token.clone(),
+                            refresh_token: local_session.refresh_token.clone(),
+                            access_expires_at: local_session.access_expires_at,
+                        };
                         local_session.purge();
+                        let _ = self.revoke_tokens_remote(&tokens).await;
+                        drop(tokens);
                         return Err(err.into());
                     }
                 }
@@ -2056,16 +2227,19 @@ impl DesktopAppState {
                 let totp_enrolled = local_session.totp_enrolled;
                 let access_expires_at = local_session.access_expires_at;
                 let active_device_id = local_session.active_device_id.clone();
-                self.commit_login_session_slot(local_session, |handle| SessionSlot::PendingTotp {
-                    handle,
-                    user_id: user_id.clone(),
-                    username,
-                    session_id,
-                    role,
-                    totp_enrolled,
-                    access_expires_at,
-                    active_device_id,
-                });
+                self.commit_login_session_slot(expected_login_gen, local_session, |handle| {
+                    SessionSlot::PendingTotp {
+                        handle,
+                        user_id: user_id.clone(),
+                        username,
+                        session_id,
+                        role,
+                        totp_enrolled,
+                        access_expires_at,
+                        active_device_id,
+                    }
+                })
+                .await?;
 
                 tracing::info!(
                     user_id = %user_id,
@@ -2088,21 +2262,24 @@ impl DesktopAppState {
         let refresh_expires_at = local_session.refresh_expires_at;
         let step_up_expires_at = local_session.step_up_expires_at;
         let active_device_id = local_session.active_device_id.clone();
-        self.commit_login_session_slot(local_session, |handle| SessionSlot::Authenticated {
-            handle,
-            user_id: user_id.clone(),
-            username,
-            session_id,
-            role,
-            totp_enrolled,
-            totp_verified,
-            access_expires_at,
-            refresh_expires_at,
-            refresh_epoch: 0,
-            step_up_expires_at,
-            active_device_id,
-            unlocked_vault: None,
-        });
+        self.commit_login_session_slot(expected_login_gen, local_session, |handle| {
+            SessionSlot::Authenticated {
+                handle,
+                user_id: user_id.clone(),
+                username,
+                session_id,
+                role,
+                totp_enrolled,
+                totp_verified,
+                access_expires_at,
+                refresh_expires_at,
+                refresh_epoch: 0,
+                step_up_expires_at,
+                active_device_id,
+                unlocked_vault: None,
+            }
+        })
+        .await?;
 
         tracing::info!(
             user_id = %user_id,
@@ -2468,21 +2645,28 @@ impl DesktopAppState {
 
         let mut passphrase = request.passphrase;
         let kdf_registry = op_registry.clone();
+        let lock_policy = self.config.keystore_memory_lock_policy;
         let unlock_join = tokio::task::spawn_blocking(move || {
-            let res = keystore.unlock(&passphrase, &kdf_registry);
+            let res = keystore.unlock_with_policy(&passphrase, &kdf_registry, lock_policy);
             passphrase.purge();
             res
         })
         .await;
         let keypair = match unlock_join {
             Ok(Ok(kp)) => kp,
-            Ok(Err(err)) => return Err(err.into()),
+            Ok(Err(err)) => return Err(map_keystore_unlock_error(err, lock_policy)),
             Err(join_err) => {
                 return Err(DesktopError::Runtime(format!(
                     "vault unlock worker terminated unexpectedly: {join_err}"
                 )));
             }
         };
+        if lock_policy == MemoryLockPolicy::BestEffort && !keypair.is_locked() {
+            tracing::warn!(
+                keystore_memory_lock_policy = "best_effort",
+                "local device keystore unlocked without OS page pinning due to explicit best_effort policy"
+            );
+        }
 
         let new_vault_handle = self.session_registry.register_secret(keypair);
 
@@ -2585,13 +2769,30 @@ impl DesktopAppState {
             }
         };
 
-        if let Err(err) =
-            self.commit_refreshed_session(expected_session_id, &expected_user_id, issued)
-        {
-            drop(refresh_guard);
-            return Err(err);
-        }
+        let outcome = self.commit_refreshed_session(expected_session_id, &expected_user_id, issued);
         drop(refresh_guard);
+        match outcome {
+            CommitRefreshOutcome::Committed => {}
+            CommitRefreshOutcome::Rejected(err) => return Err(err),
+            CommitRefreshOutcome::LoggedOutOrphan(orphan_tokens) => {
+                let tok_handle = op_registry.register_secret(orphan_tokens);
+                let tokens = tok_handle.with_lock(|v| RevokeSessionTokens {
+                    access_token: v.access_token.clone(),
+                    refresh_token: v.refresh_token.clone(),
+                    access_expires_at: v.access_expires_at,
+                });
+                let _ = self.revoke_tokens_remote(&tokens).await;
+                drop(tokens);
+                tok_handle.purge_now();
+                tracing::warn!(
+                    session_id = %expected_session_id,
+                    "revoked rotated session tokens after concurrent logout raced in-flight refresh"
+                );
+                return Err(DesktopError::SessionLocked(
+                    "session logged out while refreshing; please authenticate again".to_owned(),
+                ));
+            }
+        }
 
         tracing::info!(
             user_id = %expected_user_id,
@@ -2746,12 +2947,12 @@ impl DesktopAppState {
         expected_session_id: Uuid,
         expected_user_id: &str,
         mut issued: veil_cli::IssuedSessionDto,
-    ) -> Result<(), DesktopError> {
+    ) -> CommitRefreshOutcome {
         if issued.session_id != expected_session_id || issued.user_id != expected_user_id {
             issued.access_token.purge();
             issued.refresh_token.purge();
             self.purge_session_if_matching(expected_session_id, true);
-            return Err(DesktopError::SecurityPolicyViolation(
+            return CommitRefreshOutcome::Rejected(DesktopError::SecurityPolicyViolation(
                 "server returned refreshed tokens for a different session or user".to_owned(),
             ));
         }
@@ -2759,7 +2960,7 @@ impl DesktopAppState {
             issued.access_token.purge();
             issued.refresh_token.purge();
             self.purge_session_if_matching(expected_session_id, true);
-            return Err(DesktopError::SecurityPolicyViolation(
+            return CommitRefreshOutcome::Rejected(DesktopError::SecurityPolicyViolation(
                 "server returned empty session tokens on refresh".to_owned(),
             ));
         }
@@ -2768,7 +2969,7 @@ impl DesktopAppState {
             issued.access_token.purge();
             issued.refresh_token.purge();
             self.purge_session_if_matching(expected_session_id, true);
-            return Err(DesktopError::SessionLocked(
+            return CommitRefreshOutcome::Rejected(DesktopError::SessionLocked(
                 "server returned already-expired session tokens; please authenticate again"
                     .to_owned(),
             ));
@@ -2811,7 +3012,7 @@ impl DesktopAppState {
                         drop(slot);
                         self.finalize_expired_session_purge(drained);
                     }
-                    return Err(DesktopError::SessionLocked(
+                    return CommitRefreshOutcome::Rejected(DesktopError::SessionLocked(
                         "session state changed while refreshing; please authenticate again"
                             .to_owned(),
                     ));
@@ -2821,45 +3022,106 @@ impl DesktopAppState {
                 *role = issued.role;
                 *totp_enrolled = issued.totp_enrolled;
                 *refresh_epoch = refresh_epoch.saturating_add(1);
-                Ok(())
+                CommitRefreshOutcome::Committed
+            }
+            SessionSlot::Unauthenticated => {
+                CommitRefreshOutcome::LoggedOutOrphan(RevokeSessionTokens {
+                    access_token: issued.access_token,
+                    refresh_token: issued.refresh_token,
+                    access_expires_at: issued.access_expires_at,
+                })
             }
             _ => {
                 issued.access_token.purge();
                 issued.refresh_token.purge();
-                Err(DesktopError::SessionLocked(
+                CommitRefreshOutcome::Rejected(DesktopError::SessionLocked(
                     "session state changed while refreshing; please authenticate again".to_owned(),
                 ))
             }
         }
     }
 
+    async fn revoke_tokens_remote(
+        &self,
+        tokens: &RevokeSessionTokens,
+    ) -> Result<(), veil_cli::CliError> {
+        if self.now() < tokens.access_expires_at && !tokens.access_token.is_empty() {
+            match self.api.logout(&tokens.access_token).await {
+                Ok(()) => return Ok(()),
+                Err(veil_cli::CliError::Server { status: 401, .. })
+                    if !tokens.refresh_token.is_empty() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if tokens.refresh_token.is_empty() {
+            self.api.logout(&tokens.access_token).await
+        } else {
+            self.api.logout_with_refresh(&tokens.refresh_token).await
+        }
+    }
+
+    async fn abort_stale_login_session(&self, mut local_session: LocalSession) -> DesktopError {
+        let op_registry = PurgeRegistry::new();
+        let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
+        let tok_handle = op_registry.register_secret(RevokeSessionTokens {
+            access_token: local_session.access_token.clone(),
+            refresh_token: local_session.refresh_token.clone(),
+            access_expires_at: local_session.access_expires_at,
+        });
+        local_session.purge();
+        let tokens = tok_handle.with_lock(|v| RevokeSessionTokens {
+            access_token: v.access_token.clone(),
+            refresh_token: v.refresh_token.clone(),
+            access_expires_at: v.access_expires_at,
+        });
+        let _ = self.revoke_tokens_remote(&tokens).await;
+        drop(tokens);
+        tok_handle.purge_now();
+        tracing::warn!(
+            "aborted stale in-flight login superseded by concurrent lock, logout, or newer login"
+        );
+        DesktopError::SessionLocked(
+            "login superseded by concurrent lock, logout, or newer login".to_owned(),
+        )
+    }
+
     /// Atomically clears the active session, purges all open document sessions,
-    /// revokes the active server session, and scrubs all in-memory tokens (`logout`).
+    /// revokes the active server session (falling back to refresh-token-authenticated
+    /// logout when access has expired), and scrubs all in-memory tokens (`logout`).
     pub async fn logout(&self) -> Result<LogoutResponseDto, DesktopError> {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
 
-        // Atomically transition `session` -> `Unauthenticated` and drain `active_documents`
-        // under canonical lock order (`session` -> `active_documents`).
+        // Atomically advance `login_generation`, transition `session` -> `Unauthenticated`,
+        // and drain `active_documents` under canonical lock order (`session` -> `active_documents`).
         let (token_for_revoke, had_local_session, drained_docs) = {
             let mut slot = lock_unpoisoned(&self.session);
+            let _ = self.bump_login_generation_locked(&slot);
             let (extracted, had_session) = match &*slot {
                 SessionSlot::PendingTotp { handle, .. } => {
-                    let tok = handle.with_lock(|s| s.access_token.clone());
+                    let tokens = handle.with_lock(|s| RevokeSessionTokens {
+                        access_token: s.access_token.clone(),
+                        refresh_token: s.refresh_token.clone(),
+                        access_expires_at: s.access_expires_at,
+                    });
                     handle.purge_now();
-                    (Some(op_registry.register_secret(tok)), true)
+                    (Some(op_registry.register_secret(tokens)), true)
                 }
                 SessionSlot::Authenticated {
                     handle,
                     unlocked_vault,
                     ..
                 } => {
-                    let tok = handle.with_lock(|s| s.access_token.clone());
+                    let tokens = handle.with_lock(|s| RevokeSessionTokens {
+                        access_token: s.access_token.clone(),
+                        refresh_token: s.refresh_token.clone(),
+                        access_expires_at: s.access_expires_at,
+                    });
                     handle.purge_now();
                     if let Some((_, vault_handle)) = unlocked_vault {
                         vault_handle.purge_now();
                     }
-                    (Some(op_registry.register_secret(tok)), true)
+                    (Some(op_registry.register_secret(tokens)), true)
                 }
                 SessionSlot::Locked { .. } => (None, true),
                 SessionSlot::Unauthenticated => (None, false),
@@ -2877,15 +3139,22 @@ impl DesktopAppState {
         let session_report = self.session_registry.on_file_close();
 
         let session_revoked = if let Some(tok_handle) = token_for_revoke {
-            let tok = tok_handle.with_lock(|v| v.clone());
-            let res = self.api.logout(&tok).await;
-            drop(tok);
+            let tokens = tok_handle.with_lock(|v| RevokeSessionTokens {
+                access_token: v.access_token.clone(),
+                refresh_token: v.refresh_token.clone(),
+                access_expires_at: v.access_expires_at,
+            });
+            let res = self.revoke_tokens_remote(&tokens).await;
+            drop(tokens);
             tok_handle.purge_now();
             match res {
                 Ok(()) => true,
-                Err(veil_cli::CliError::Server { status: 401, .. }) => false,
                 Err(err) => {
-                    return Err(err.into());
+                    tracing::warn!(
+                        error = %err,
+                        "local desktop session cleared, but server session revocation could not be confirmed"
+                    );
+                    false
                 }
             }
         } else {
@@ -2914,6 +3183,7 @@ impl DesktopAppState {
         // lock order (`session` -> `active_documents`).
         let (resulting_status, drained_docs) = {
             let mut slot = lock_unpoisoned(&self.session);
+            let _ = self.bump_login_generation_locked(&slot);
             let next = match &*slot {
                 SessionSlot::Unauthenticated => SessionSlot::Unauthenticated,
                 SessionSlot::PendingTotp {
@@ -3038,7 +3308,7 @@ impl DesktopAppState {
         let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
         let retrieved = {
             let session_snapshot = session_handle.with_lock(|v| v.clone());
-            let res = ephemeral_retrieve_verified(
+            let res = veil_cli::ephemeral_retrieve_best_available(
                 &self.api,
                 &self.store,
                 &session_snapshot,
@@ -3046,7 +3316,6 @@ impl DesktopAppState {
                 &core_ws_id,
                 &manifest_res_id,
                 &device_id,
-                None,
                 self.now(),
             )
             .await;
@@ -3105,7 +3374,11 @@ impl DesktopAppState {
 
         let manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
         let manifest_addr = BlobAddress::new(storage_ws_id, manifest_blob_id);
-        let (manifest_bytes, _) = backend.get_blob(&manifest_addr).await?.into_bytes().await?;
+        let (manifest_bytes, _) = backend
+            .get_blob(&manifest_addr)
+            .await?
+            .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
+            .await?;
         let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
         let manifest = wkek_handle.with_lock(|key| {
             encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
@@ -3262,18 +3535,35 @@ impl DesktopAppState {
 
         let retrieved = {
             let session_snapshot = session_handle.with_lock(|v| v.clone());
-            let res = ephemeral_retrieve_verified(
-                &self.api,
-                &self.store,
-                &session_snapshot,
-                self.config.pinned_capability_key_fingerprint.as_deref(),
-                &core_ws_id,
-                &resource_id,
-                &device_id,
-                requested_mode,
-                self.now(),
-            )
-            .await;
+            let res = match requested_mode {
+                Some(mode) => {
+                    ephemeral_retrieve_verified(
+                        &self.api,
+                        &self.store,
+                        &session_snapshot,
+                        self.config.pinned_capability_key_fingerprint.as_deref(),
+                        &core_ws_id,
+                        &resource_id,
+                        &device_id,
+                        Some(mode),
+                        self.now(),
+                    )
+                    .await
+                }
+                None => {
+                    veil_cli::ephemeral_retrieve_best_available(
+                        &self.api,
+                        &self.store,
+                        &session_snapshot,
+                        self.config.pinned_capability_key_fingerprint.as_deref(),
+                        &core_ws_id,
+                        &resource_id,
+                        &device_id,
+                        self.now(),
+                    )
+                    .await
+                }
+            };
             drop(session_snapshot);
             res?
         };
@@ -3347,8 +3637,11 @@ impl DesktopAppState {
         let blob_id = BlobId::new(blob_name.as_str())?;
         let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
 
-        let (ciphertext_bytes, blob_meta) =
-            backend.get_blob(&blob_addr).await?.into_bytes().await?;
+        let (ciphertext_bytes, blob_meta) = backend
+            .get_blob(&blob_addr)
+            .await?
+            .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
+            .await?;
         let sealed = SealedBlob {
             workspace_id: crypto_ws_id,
             blob_name,
@@ -3608,7 +3901,7 @@ impl DesktopAppState {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
         let (session_handle, expected_session_id) =
-            self.clone_authenticated_session_with_step_up(&op_registry)?;
+            self.clone_authenticated_session_with_step_up(&op_registry, 0)?;
 
         self.ensure_sharing_session_continuity(expected_session_id, "listing document access")?;
         let roles_res = {
@@ -3654,18 +3947,26 @@ impl DesktopAppState {
     ///
     /// Security invariants:
     /// - Validates `role` is `"viewer"` or `"editor"` and rejects workspace manifest IDs.
-    /// - Requires an authenticated session, fresh TOTP step-up assertion, and an unlocked
-    ///   RAM-only local vault (`unlocked_vault` via `resolve_and_unlock_device_keypair`).
+    /// - Requires an authenticated session, fresh TOTP step-up assertion with a minimum
+    ///   remaining margin (`> 15s`) before role mutations, and an unlocked RAM-only local
+    ///   vault (`unlocked_vault` via `resolve_and_unlock_device_keypair`).
     /// - Enforces `expected_session_id` continuity before and after every `.await`.
     /// - Fails closed on team-pool (`workspace_wrapped_dek`) resources before mutating roles.
-    /// - Handles `veil-server`'s non-admin `ensure_target_in_workspace` check by pre-assigning
-    ///   the resource-scoped role only when the recipient has no active workspace role yet,
-    ///   deferring role assignment/updates strictly after `POST /share` succeeds for existing
-    ///   workspace members so rollback never cascade-revokes pre-existing active envelopes.
-    /// - Unwraps the active DEK strictly into swap-pinned [`veil_crypto::SecretBuffer`]
-    ///   registered in `op_registry`, wraps one fresh hybrid PQ (`x25519-mlkem768`) or classical
-    ///   (`x25519`) envelope per active recipient device, and immediately zeroizes the DEK on
-    ///   every code path before any subsequent `.await`.
+    /// - Handles `veil-server`'s non-admin `ensure_target_in_workspace` check and Daybreak #179
+    ///   RBAC hierarchy by pre-assigning the resource-scoped role when the recipient holds no
+    ///   active role covering *this* document (workspace-wide or direct on `resource_id`),
+    ///   deferring role assignment/updates after `POST /share` strictly for existing
+    ///   document/workspace members, skipping redundant or Daybreak #179-forbidden Step 4e role
+    ///   writes when the recipient already holds a workspace-level role `>= normalized_role` (or
+    ///   is an Owner when called by a non-owner Workspace Admin), and surfacing
+    ///   [`DesktopError::SharePartialFailure`] if Step 4e fails after Step 4d persists envelopes.
+    /// - Paginates `GET /devices/public-keys` up to a strict page bound (failing closed on
+    ///   truncation or non-advancing cursors) and pins local AEAD keystores via
+    ///   [`verify_server_device_against_local_keystore`] when self-sharing.
+    /// - Unwraps the active DEK strictly into swap-pinned [`veil_crypto::SecretBuffer`] using
+    ///   `self.config.keystore_memory_lock_policy` registered in `op_registry`, wraps one fresh
+    ///   hybrid PQ (`x25519-mlkem768`) or classical (`x25519`) envelope per active recipient
+    ///   device, and immediately zeroizes the DEK on every code path before any subsequent `.await`.
     #[allow(clippy::too_many_lines)]
     pub async fn share_document_with_user(
         &self,
@@ -3677,11 +3978,22 @@ impl DesktopAppState {
         let recipient_user_id = UserId::new(request.recipient_user_id.trim())?;
         let normalized_role = parse_share_role(&request.role)?;
 
-        // Phase 2: Require authenticated session, fresh TOTP step-up, and unlocked RAM vault.
+        // Phase 2: Require authenticated session, fresh TOTP step-up (> 15s remaining),
+        // and unlocked RAM vault.
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
-        let (session_handle, expected_session_id) =
-            self.clone_authenticated_session_with_step_up(&op_registry)?;
+        let (session_handle, expected_session_id) = self.clone_authenticated_session_with_step_up(
+            &op_registry,
+            SHARE_MIN_STEP_UP_REMAINING_SECS,
+        )?;
+        let (caller_user_id, caller_account_role) = session_handle.with_lock(|session| {
+            if session.is_purged() {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session locked while sharing document".to_owned(),
+                ));
+            }
+            Ok((session.user_id.clone(), session.role.clone()))
+        })?;
         let (device_id, resolved_keypair) = self.resolve_and_unlock_device_keypair(
             &session_handle,
             expected_session_id,
@@ -3713,16 +4025,50 @@ impl DesktopAppState {
         let prior_resource_role = existing_roles
             .roles
             .iter()
-            .find(|r| {
+            .filter(|r| {
                 r.revoked_at.is_none()
                     && r.resource_id.as_deref() == Some(resource_id.as_str())
                     && r.user_id == recipient_user_id.as_str()
             })
+            .max_by_key(|r| workspace_role_rank(&r.role))
             .map(|r| r.role.clone());
-        let has_any_workspace_role = existing_roles
+        let recipient_workspace_role = existing_roles
             .roles
             .iter()
-            .any(|r| r.revoked_at.is_none() && r.user_id == recipient_user_id.as_str());
+            .filter(|r| {
+                r.revoked_at.is_none()
+                    && r.resource_id.is_none()
+                    && r.user_id == recipient_user_id.as_str()
+            })
+            .max_by_key(|r| workspace_role_rank(&r.role))
+            .map(|r| r.role.clone());
+        let caller_workspace_role = existing_roles
+            .roles
+            .iter()
+            .filter(|r| {
+                r.revoked_at.is_none() && r.resource_id.is_none() && r.user_id == caller_user_id
+            })
+            .max_by_key(|r| workspace_role_rank(&r.role))
+            .map(|r| r.role.clone());
+
+        let has_workspace_wide_role = recipient_workspace_role.is_some();
+        let has_role_covering_this_doc = has_workspace_wide_role || prior_resource_role.is_some();
+        let normalized_role_rank = workspace_role_rank(normalized_role);
+        let recipient_workspace_role_rank = recipient_workspace_role
+            .as_deref()
+            .map_or(0, workspace_role_rank);
+        let caller_is_owner_or_global_admin = caller_account_role.eq_ignore_ascii_case("admin")
+            || caller_workspace_role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("owner"));
+        let target_is_owner = recipient_workspace_role
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("owner"))
+            || prior_resource_role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("owner"));
+        let skip_post_share_role_write = recipient_workspace_role_rank >= normalized_role_rank
+            || (!caller_is_owner_or_global_admin && target_is_owner);
 
         self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
         let retrieved_res = {
@@ -3760,15 +4106,24 @@ impl DesktopAppState {
         let caller_env =
             find_active_device_envelope(&retrieved.envelopes, device_id.as_str(), key_version)?;
 
-        // Phase 4: Scoped role assignment + wrap + share with guaranteed rollback on any
-        // downstream failure ONLY when a brand-new external recipient (`!has_any_workspace_role`)
-        // had a resource-scoped role created in Step 4a.
+        // Phase 4: Re-verify step-up expiry margin (> 15s) right before Step 4a so step-up
+        // does not expire mid-share between role mutation, POST /share, and rollback.
+        self.ensure_sharing_step_up_margin(
+            expected_session_id,
+            SHARE_MIN_STEP_UP_REMAINING_SECS,
+            "sharing document",
+        )?;
+
+        // Scoped role assignment + wrap + share with guaranteed rollback on any downstream
+        // failure ONLY when the recipient held no prior role covering *this* document
+        // (`!has_role_covering_this_doc`, covering brand-new and cross-document-only users).
         let mut role_newly_granted = false;
 
-        // Step 4a: Non-global-admin Workspace Owners/Admins require the target user to hold
-        // at least one active role in `workspace_id` before `GET /devices/public-keys` succeeds
-        // (`ensure_target_in_workspace`). Pre-assign ONLY when they hold no active role yet.
-        if !has_any_workspace_role {
+        // Step 4a: Pre-assign the resource-scoped role on `resource_id` whenever the recipient
+        // does not yet hold a workspace-wide role or prior direct role on *this* document.
+        // This satisfies `ensure_target_in_workspace` for external users AND guarantees that
+        // cross-document-only users never leave unrolled-back envelopes on `resource_id`.
+        if !has_role_covering_this_doc {
             self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
             let assign_res = {
                 let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
@@ -3792,37 +4147,89 @@ impl DesktopAppState {
         }
 
         let share_outcome: Result<(u64, usize, usize), DesktopError> = async {
-            self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+            // Step 4b: Paginate `GET /devices/public-keys` up to a bounded limit and strictly
+            // validate recipient user_id binding, device_id syntax, duplicate active device
+            // rejection, local AEAD keystore pinning (when self-sharing), and public keys
+            // BEFORE unwrapping the document DEK.
+            let mut aggregated_devices = Vec::new();
+            let mut current_offset = 0u64;
+            for page_idx in 0..MAX_RECIPIENT_DEVICE_KEY_PAGES {
+                self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+                let page_offset = (page_idx > 0).then_some(current_offset);
+                let page_res = {
+                    let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
+                    let res = self
+                        .api
+                        .get_user_device_public_keys_page(
+                            &session_snapshot.access_token,
+                            session_snapshot.step_up_token.as_ref(),
+                            &recipient_user_id,
+                            &core_ws_id,
+                            Some(&resource_id),
+                            &device_id,
+                            None,
+                            page_offset,
+                        )
+                        .await;
+                    session_snapshot.purge();
+                    res
+                };
+                self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
+                let page = page_res?;
+                if page.user_id != recipient_user_id.as_str() {
+                    return Err(DesktopError::SecurityPolicyViolation(format!(
+                        "key directory returned device keys for unexpected user `{}` while sharing with `{recipient_user_id}`",
+                        page.user_id
+                    )));
+                }
+                aggregated_devices.extend(page.devices);
 
-            // Step 4b: Fetch and strictly validate recipient user_id binding, device_id syntax,
-            // duplicate active device rejection, and public key material BEFORE DEK unwrap.
-            let recipient_keys_res = {
-                let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
-                let res = self
-                    .api
-                    .get_user_device_public_keys(
-                        &session_snapshot.access_token,
-                        session_snapshot.step_up_token.as_ref(),
-                        &recipient_user_id,
-                        &core_ws_id,
-                        Some(&resource_id),
-                        &device_id,
-                    )
-                    .await;
-                session_snapshot.purge();
-                res
+                let is_truncated = page.truncated == Some(true);
+                match (is_truncated, page.next_offset) {
+                    (false, None) => break,
+                    (true, None) => {
+                        return Err(DesktopError::SecurityPolicyViolation(format!(
+                            "key directory truncated device keys for `{recipient_user_id}` without providing next_offset"
+                        )));
+                    }
+                    (_, Some(next)) => {
+                        if next <= current_offset {
+                            return Err(DesktopError::SecurityPolicyViolation(format!(
+                                "key directory returned non-advancing pagination offset `{next}` (current `{current_offset}`) for `{recipient_user_id}`"
+                            )));
+                        }
+                        if page_idx + 1 >= MAX_RECIPIENT_DEVICE_KEY_PAGES {
+                            return Err(DesktopError::SecurityPolicyViolation(format!(
+                                "key directory for `{recipient_user_id}` exceeded bounded pagination limit ({MAX_RECIPIENT_DEVICE_KEY_PAGES} pages)"
+                            )));
+                        }
+                        current_offset = next;
+                    }
+                }
+            }
+
+            let recipient_keys_resp = veil_cli::UserDevicePublicKeysResponseDto {
+                user_id: recipient_user_id.as_str().to_owned(),
+                devices: aggregated_devices,
+                next_offset: None,
+                truncated: None,
             };
-            self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
-            let recipient_keys_resp = recipient_keys_res?;
 
+            let self_pin = (recipient_user_id.as_str() == caller_user_id)
+                .then_some((&self.store, &device_id));
             let ActiveRecipientDevices {
                 devices: recipient_devices,
                 pq_protected_devices,
                 classical_devices,
-            } = collect_active_recipient_devices(&recipient_user_id, &recipient_keys_resp)?;
+            } = collect_active_recipient_devices(
+                &recipient_user_id,
+                &recipient_keys_resp,
+                self_pin,
+            )?;
 
-            // Step 4c: Unwrap active DEK into swap-pinned RAM, wrap per-device envelopes,
-            // and immediately zeroize DEK on every path before any subsequent `.await`.
+            // Step 4c: Unwrap active DEK into swap-pinned RAM using the configured memory-lock
+            // policy, wrap per-device envelopes, and immediately zeroize DEK on every path
+            // before any subsequent `.await`.
             self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
             if resolved_keypair.handle().is_purged() {
                 return Err(DesktopError::SessionLocked(
@@ -3830,6 +4237,7 @@ impl DesktopAppState {
                 ));
             }
 
+            let lock_policy = self.config.keystore_memory_lock_policy;
             let (dek_buf, payload_cipher) = resolved_keypair.handle().with_lock(|kp| {
                 if kp.is_purged() {
                     return Err(DesktopError::SessionLocked(
@@ -3843,7 +4251,7 @@ impl DesktopAppState {
                     resource_id.as_str(),
                     device_id.as_str(),
                     key_version,
-                    MemoryLockPolicy::BestEffort,
+                    lock_policy,
                 )
                 .map_err(DesktopError::from)
             })?;
@@ -3947,11 +4355,14 @@ impl DesktopAppState {
             };
 
             // Step 4e: Assign or update direct resource-scoped role strictly AFTER `POST /share`
-            // succeeds whenever Step 4a was skipped (`has_any_workspace_role == true`, including
-            // existing workspace members, self-sharing owners, and direct role upgrades). This
-            // ensures rollback `revoke_workspace_role` NEVER fires against users who may hold
-            // pre-existing active envelopes on this document.
-            if !role_newly_granted && prior_resource_role.as_deref() != Some(normalized_role) {
+            // succeeds whenever Step 4a was skipped AND the recipient does not already hold an
+            // equal-or-higher workspace-level role (or Owner status against a non-owner Admin).
+            // Never triggers rollback on failure so pre-existing envelopes remain intact; instead
+            // surfaces a distinct `SharePartialFailure` so the UI refreshes access state.
+            if !role_newly_granted
+                && !skip_post_share_role_write
+                && prior_resource_role.as_deref() != Some(normalized_role)
+            {
                 self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
                 let assign_res = {
                     let mut session_snapshot = snapshot_session_for_sharing(&session_handle)?;
@@ -3970,7 +4381,30 @@ impl DesktopAppState {
                     res
                 };
                 self.ensure_sharing_session_continuity(expected_session_id, "sharing document")?;
-                assign_res?;
+                if let Err(assign_err) = assign_res {
+                    let underlying = DesktopError::from(assign_err);
+                    if matches!(
+                        &underlying,
+                        DesktopError::Server { status: 401, .. }
+                    ) || matches!(
+                        &underlying,
+                        DesktopError::Server { code, .. }
+                            if matches!(
+                                code.as_str(),
+                                "SESSION_EXPIRED"
+                                    | "SESSION_REVOKED"
+                                    | "SESSION_INVALID"
+                                    | "ACCOUNT_SUSPENDED"
+                                    | "ACCOUNT_REVOKED"
+                            )
+                    ) {
+                        return Err(underlying);
+                    }
+                    return Err(DesktopError::SharePartialFailure(format!(
+                        "encrypted access was updated for `{recipient_user_id}`, but saving the `{normalized_role}` permission failed ({}); refresh the access list and retry",
+                        underlying.ipc_code()
+                    )));
+                }
             }
 
             Ok((shared_envelopes, pq_protected_devices, classical_devices))
@@ -4049,7 +4483,7 @@ impl DesktopAppState {
         let op_registry = PurgeRegistry::new();
         let _purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
         let (session_handle, expected_session_id) =
-            self.clone_authenticated_session_with_step_up(&op_registry)?;
+            self.clone_authenticated_session_with_step_up(&op_registry, 0)?;
 
         self.ensure_sharing_session_continuity(expected_session_id, "revoking document access")?;
         let revoke_res = {
@@ -4148,6 +4582,7 @@ impl DesktopAppState {
     pub fn purge_all_for_app_exit(&self) -> PurgeSummary {
         let drained_docs = {
             let mut slot = lock_unpoisoned(&self.session);
+            let _ = self.bump_login_generation_locked(&slot);
             slot.purge_handle_if_present();
             *slot = SessionSlot::Unauthenticated;
             let mut docs = lock_unpoisoned(&self.active_documents);
@@ -5062,18 +5497,6 @@ impl DesktopAppState {
         );
     }
 
-    fn purge_prior_session_before_login(&self) {
-        let drained = {
-            let mut slot = lock_unpoisoned(&self.session);
-            slot.purge_handle_if_present();
-            *slot = SessionSlot::Unauthenticated;
-            let mut docs = lock_unpoisoned(&self.active_documents);
-            drain_active_documents_locked(&mut docs)
-        };
-        let _ = self.purge_drained_documents(drained);
-        let _ = self.session_registry.on_file_close();
-    }
-
     fn is_authenticated_session(&self, expected_session_id: Uuid) -> bool {
         let now = self.now();
         let mut slot = lock_unpoisoned(&self.session);
@@ -5096,26 +5519,113 @@ impl DesktopAppState {
         }
     }
 
-    /// Atomically clears any prior session/documents and triggers session purge hooks
-    /// (stopping prior-user subsystems such as active sync watchers, viewer state,
-    /// watermark cache, and the embedded editor backend) BEFORE registering the
-    /// replacement `local_session` handle in `session_registry`.
-    fn commit_login_session_slot(
+    /// Atomically verifies `expected_login_gen` before clearing any prior session/documents
+    /// and committing `local_session`. If a concurrent lock, logout, newer login, window
+    /// close, or app exit superseded `expected_login_gen`, leaves current session state
+    /// completely untouched, scrubs `local_session`, revokes the stale remote session using
+    /// an isolated operation-scoped token snapshot, and returns `Err(DesktopError::SessionLocked(_))`.
+    async fn commit_login_session_slot(
         &self,
-        local_session: LocalSession,
+        expected_login_gen: u64,
+        mut local_session: LocalSession,
         build_slot: impl FnOnce(SharedSecretHandle<LocalSession>) -> SessionSlot,
-    ) {
-        self.purge_prior_session_before_login();
+    ) -> Result<(), DesktopError> {
+        // Snapshot revocation tokens into an isolated operation-scoped registry BEFORE
+        // publishing `local_session` to `self.session_registry` so a concurrent
+        // `self.session_registry.on_file_close()` can never zeroize the tokens needed
+        // to revoke a superseded remote session.
+        let op_registry = PurgeRegistry::new();
+        let _op_purge_guard = ScopedFileCloseGuard::new(op_registry.clone());
+        let backup_tokens = op_registry.register_secret(RevokeSessionTokens {
+            access_token: local_session.access_token.clone(),
+            refresh_token: local_session.refresh_token.clone(),
+            access_expires_at: local_session.access_expires_at,
+        });
 
-        let handle = self.session_registry.register_secret(local_session);
-        let racing_docs = {
-            let mut slot = lock_unpoisoned(&self.session);
-            slot.purge_handle_if_present();
-            *slot = build_slot(handle);
-            let mut docs = lock_unpoisoned(&self.active_documents);
-            drain_active_documents_locked(&mut docs)
+        // Synchronously serialize Phase-1 prior-session teardown + Phase-2 commit across
+        // concurrent `commit_login_session_slot` calls (`login_commit_lock` -> `self.session`
+        // -> `self.active_documents`). Dropped strictly before any `.await`.
+        let commit_outcome: Result<Vec<ActiveDocumentSession>, ()> = {
+            let _commit_guard = lock_unpoisoned(&self.login_commit_lock);
+
+            // Phase 1: Verify generation under `self.session` BEFORE tearing down any prior session.
+            let phase1 = {
+                let mut slot = lock_unpoisoned(&self.session);
+                if self.is_login_generation_current_locked(&slot, expected_login_gen) {
+                    let mut docs = lock_unpoisoned(&self.active_documents);
+                    let needs_prior_purge = matches!(
+                        &*slot,
+                        SessionSlot::PendingTotp { .. } | SessionSlot::Authenticated { .. }
+                    ) || !docs.docs.is_empty();
+                    if needs_prior_purge {
+                        slot.purge_handle_if_present();
+                        *slot = SessionSlot::Unauthenticated;
+                        Ok(Some(drain_active_documents_locked(&mut docs)))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Err(())
+                }
+            };
+
+            match phase1 {
+                Err(()) => {
+                    local_session.purge();
+                    Err(())
+                }
+                Ok(prior_drained) => {
+                    if let Some(drained) = prior_drained {
+                        let _ = self.purge_drained_documents(drained);
+                        // `_commit_guard` prevents any newer login from entering Phase 2 and
+                        // registering a live handle in `self.session_registry` until this
+                        // prior-session `on_file_close()` teardown finishes.
+                        let _ = self.session_registry.on_file_close();
+                    }
+
+                    // Phase 2: Re-verify generation atomically under `self.session` ->
+                    // `self.active_documents`, and register `local_session` in
+                    // `self.session_registry` ONLY after confirming `expected_login_gen` is
+                    // still current (`PurgeRegistry::register_secret` acquires only its own
+                    // leaf mutex and never calls back into `DesktopAppState`).
+                    let mut slot = lock_unpoisoned(&self.session);
+                    if self.is_login_generation_current_locked(&slot, expected_login_gen) {
+                        let handle = self.session_registry.register_secret(local_session);
+                        if handle.is_purged() {
+                            handle.purge_now();
+                            Err(())
+                        } else {
+                            slot.purge_handle_if_present();
+                            *slot = build_slot(handle);
+                            let mut docs = lock_unpoisoned(&self.active_documents);
+                            Ok(drain_active_documents_locked(&mut docs))
+                        }
+                    } else {
+                        local_session.purge();
+                        Err(())
+                    }
+                }
+            }
         };
-        let _ = self.purge_drained_documents(racing_docs);
+
+        if let Ok(racing_docs) = commit_outcome {
+            backup_tokens.purge_now();
+            let _ = self.purge_drained_documents(racing_docs);
+            Ok(())
+        } else {
+            let tokens_copy = backup_tokens.with_lock(|v| RevokeSessionTokens {
+                access_token: v.access_token.clone(),
+                refresh_token: v.refresh_token.clone(),
+                access_expires_at: v.access_expires_at,
+            });
+            let _ = self.revoke_tokens_remote(&tokens_copy).await;
+            drop(tokens_copy);
+            backup_tokens.purge_now();
+            tracing::warn!("aborted stale in-flight login during commit; remote session revoked");
+            Err(DesktopError::SessionLocked(
+                "login superseded by concurrent lock, logout, or newer login".to_owned(),
+            ))
+        }
     }
 
     /// Discovers a non-secret `active_device_id` hint for `user_id` without ever
@@ -5203,12 +5713,15 @@ impl DesktopAppState {
     }
 
     /// Clones the active authenticated [`LocalSession`] into `op_registry` ONLY when the
-    /// session is active (non-expired) AND holds a fresh, non-empty TOTP step-up assertion.
+    /// session is active (non-expired) AND holds a fresh, non-empty TOTP step-up assertion
+    /// with strictly more than `min_step_up_remaining_secs` remaining before expiration.
     fn clone_authenticated_session_with_step_up(
         &self,
         op_registry: &PurgeRegistry,
+        min_step_up_remaining_secs: i64,
     ) -> Result<(SharedSecretHandle<LocalSession>, Uuid), DesktopError> {
         let now = self.now();
+        let min_step_up_deadline = now + chrono::Duration::seconds(min_step_up_remaining_secs);
         let mut slot = lock_unpoisoned(&self.session);
         match &*slot {
             SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(
@@ -5236,7 +5749,8 @@ impl DesktopAppState {
                             .to_owned(),
                     ));
                 }
-                let step_up_fresh = step_up_expires_at.is_some_and(|exp| exp > now)
+                let step_up_fresh = step_up_expires_at
+                    .is_some_and(|exp| exp > min_step_up_deadline)
                     && handle.with_lock(|session| {
                         !session.is_purged()
                             && session
@@ -5252,6 +5766,61 @@ impl DesktopAppState {
                 let copy = handle.with_lock(|v| v.clone());
                 Ok((op_registry.register_secret(copy), *session_id))
             }
+        }
+    }
+
+    /// Verifies session continuity AND requires strictly more than `min_step_up_remaining_secs`
+    /// left on the active TOTP step-up assertion before mutating server role bindings.
+    fn ensure_sharing_step_up_margin(
+        &self,
+        expected_session_id: Uuid,
+        min_step_up_remaining_secs: i64,
+        context: &str,
+    ) -> Result<(), DesktopError> {
+        let now = self.now();
+        let min_step_up_deadline = now + chrono::Duration::seconds(min_step_up_remaining_secs);
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Authenticated {
+                handle,
+                session_id,
+                access_expires_at,
+                step_up_expires_at,
+                ..
+            } if *session_id == expected_session_id => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(format!(
+                        "desktop session expired while {context}"
+                    )));
+                }
+                let step_up_fresh = step_up_expires_at
+                    .is_some_and(|exp| exp > min_step_up_deadline)
+                    && handle.with_lock(|session| {
+                        !session.is_purged()
+                            && session
+                                .step_up_token
+                                .as_ref()
+                                .is_some_and(|tok| !tok.is_empty())
+                    });
+                if !step_up_fresh {
+                    return Err(DesktopError::TotpRequired(
+                        "fresh TOTP verification is required before modifying sharing permissions"
+                            .to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            SessionSlot::Unauthenticated => Err(DesktopError::NotAuthenticated(format!(
+                "desktop session ended while {context}"
+            ))),
+            SessionSlot::PendingTotp { .. }
+            | SessionSlot::Locked { .. }
+            | SessionSlot::Authenticated { .. } => Err(DesktopError::SessionLocked(format!(
+                "desktop session locked or changed while {context}"
+            ))),
         }
     }
 
@@ -5368,7 +5937,16 @@ impl DesktopAppState {
             ));
         }
 
-        let keypair = passphrase_handle.with_lock(|pw| keystore.unlock(pw, op_registry))?;
+        let lock_policy = self.config.keystore_memory_lock_policy;
+        let keypair = passphrase_handle
+            .with_lock(|pw| keystore.unlock_with_policy(pw, op_registry, lock_policy))
+            .map_err(|err| map_keystore_unlock_error(err, lock_policy))?;
+        if lock_policy == MemoryLockPolicy::BestEffort && !keypair.is_locked() {
+            tracing::warn!(
+                keystore_memory_lock_policy = "best_effort",
+                "ephemeral local device keystore unlocked without OS page pinning due to explicit best_effort policy"
+            );
+        }
         self.record_active_device_id_if_authenticated(&expected_user_id, device_id);
         Ok(op_registry.register_secret(keypair))
     }
@@ -6306,6 +6884,24 @@ fn snapshot_session_for_sharing(
     })
 }
 
+/// Minimum remaining TOTP step-up assertion lifetime (in seconds) required before
+/// mutating roles in [`DesktopAppState::share_document_with_user`].
+const SHARE_MIN_STEP_UP_REMAINING_SECS: i64 = 15;
+
+/// Upper bound on paginated `GET /v1/users/{user_id}/devices/public-keys` pages fetched
+/// during a single share operation before failing closed.
+const MAX_RECIPIENT_DEVICE_KEY_PAGES: usize = 16;
+
+fn workspace_role_rank(role: &str) -> u8 {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "viewer" => 1,
+        "editor" => 2,
+        "admin" => 3,
+        "owner" => 4,
+        _ => 0,
+    }
+}
+
 struct ActiveRecipientDevices {
     devices: Vec<(String, RecipientDevicePublicKey)>,
     pq_protected_devices: usize,
@@ -6315,6 +6911,7 @@ struct ActiveRecipientDevices {
 fn collect_active_recipient_devices(
     recipient_user_id: &UserId,
     response: &veil_cli::UserDevicePublicKeysResponseDto,
+    self_keystore_pin: Option<(&SessionStore, &DeviceId)>,
 ) -> Result<ActiveRecipientDevices, DesktopError> {
     if response.user_id != recipient_user_id.as_str() {
         return Err(DesktopError::SecurityPolicyViolation(format!(
@@ -6322,11 +6919,17 @@ fn collect_active_recipient_devices(
             response.user_id
         )));
     }
+    if response.truncated == Some(true) || response.next_offset.is_some() {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "key directory returned a truncated device list for `{recipient_user_id}`; refusing partial share"
+        )));
+    }
 
     let mut seen_device_ids = BTreeSet::new();
     let mut active_devices = Vec::new();
     let mut pq_protected_devices = 0usize;
     let mut classical_devices = 0usize;
+    let mut saw_active_caller_device = false;
 
     for dev in &response.devices {
         if dev.status != "active" {
@@ -6345,7 +6948,33 @@ fn collect_active_recipient_devices(
                 validated_device_id.as_str()
             )));
         }
-        let parsed_pk = RecipientDevicePublicKey::from_user_device_dto(dev)?;
+        let parsed_pk = if let Some((store, active_device_id)) = self_keystore_pin {
+            if validated_device_id == *active_device_id {
+                saw_active_caller_device = true;
+            }
+            let as_device_key = DeviceKeyDto {
+                device_id: dev.device_id.clone(),
+                user_id: dev.user_id.clone(),
+                public_key_b64: dev.public_key_b64.clone(),
+                algorithm: dev.algorithm.clone(),
+                public_key_mlkem768_b64: dev.public_key_mlkem768_b64.clone(),
+                trust_posture: dev.trust_posture.clone(),
+                hardware_isolation_posture: dev.hardware_isolation_posture.clone(),
+                label: None,
+                status: dev.status.clone(),
+                enrolled_at: dev.enrolled_at,
+                revoked_at: None,
+            };
+            verify_server_device_against_local_keystore(
+                store,
+                recipient_user_id.as_str(),
+                active_device_id,
+                &as_device_key,
+            )
+            .map_err(|err| DesktopError::SecurityPolicyViolation(err.to_string()))?
+        } else {
+            RecipientDevicePublicKey::from_user_device_dto(dev)?
+        };
         if parsed_pk.is_hybrid() {
             pq_protected_devices = pq_protected_devices.saturating_add(1);
         } else {
@@ -6357,6 +6986,14 @@ fn collect_active_recipient_devices(
     if active_devices.is_empty() {
         return Err(DesktopError::InvalidInput(format!(
             "recipient `{recipient_user_id}` has no active enrolled devices; ask them to sign in and enroll a device first"
+        )));
+    }
+
+    if let Some((_, active_device_id)) = self_keystore_pin
+        && !saw_active_caller_device
+    {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "active caller device `{active_device_id}` was omitted or not active in server key directory while self-sharing (refusing to bypass local keystore pinning)"
         )));
     }
 
@@ -6382,6 +7019,7 @@ mod tests {
             sync_root: Some(tmp.path().join("sync")),
             storage_backend: StorageBackendConfig::NextcloudLocal { sync_root: None },
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
         })
@@ -7295,6 +7933,7 @@ mod tests {
                 .with_allow_insecure_http(true),
             ))),
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::owasp_recommended(),
         };
@@ -7519,6 +8158,7 @@ mod tests {
                 sync_root: None,
                 storage_backend: StorageBackendConfig::Nextcloud(None),
                 sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+                keystore_memory_lock_policy: MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: None,
                 kdf_params: KdfParams::owasp_recommended(),
             };
@@ -7545,6 +8185,7 @@ mod tests {
             sync_root: None,
             storage_backend: StorageBackendConfig::Nextcloud(None),
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::owasp_recommended(),
         };
@@ -7859,6 +8500,7 @@ mod tests {
             sync_root: Some(tmp.path().join("sync")),
             storage_backend: StorageBackendConfig::NextcloudLocal { sync_root: None },
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
         };
@@ -8834,6 +9476,7 @@ mod tests {
         clock_unix: Arc<std::sync::atomic::AtomicI64>,
         request_count: Arc<std::sync::atomic::AtomicUsize>,
         seen_tokens: Arc<Mutex<Vec<String>>>,
+        seen_logout_auths: Arc<Mutex<Vec<String>>>,
         override_user_id: Arc<Mutex<Option<String>>>,
         override_session_id: Arc<Mutex<Option<Uuid>>>,
         override_access_token: Arc<Mutex<Option<String>>>,
@@ -8860,6 +9503,7 @@ mod tests {
 
         let refresh_cfg = Arc::clone(&cfg);
         let totp_cfg = Arc::clone(&cfg);
+        let logout_cfg = Arc::clone(&cfg);
         let app = axum::Router::new()
             .route(
                 "/v1/auth/refresh",
@@ -8955,8 +9599,22 @@ mod tests {
             )
             .route(
                 "/v1/auth/logout",
-                axum::routing::post(|| async {
-                    axum::Json(serde_json::json!({ "revoked": true }))
+                axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                    let cfg = Arc::clone(&logout_cfg);
+                    async move {
+                        let auth_hdr = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let entry = if auth_hdr.is_empty() {
+                            format!("body:{body}")
+                        } else {
+                            auth_hdr
+                        };
+                        lock_unpoisoned(&cfg.seen_logout_auths).push(entry);
+                        axum::Json(serde_json::json!({ "revoked": true }))
+                    }
                 }),
             );
 
@@ -9003,6 +9661,7 @@ mod tests {
             clock_unix: Arc::clone(&clock_unix),
             request_count: Arc::new(AtomicUsize::new(0)),
             seen_tokens: Arc::new(Mutex::new(Vec::new())),
+            seen_logout_auths: Arc::new(Mutex::new(Vec::new())),
             override_user_id: Arc::new(Mutex::new(None)),
             override_session_id: Arc::new(Mutex::new(None)),
             override_access_token: Arc::new(Mutex::new(None)),
@@ -9028,6 +9687,7 @@ mod tests {
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+            keystore_memory_lock_policy: MemoryLockPolicy::BestEffort,
         };
         let state = Arc::new(DesktopAppState::with_clock(cfg, clock).unwrap());
 
@@ -9895,6 +10555,8 @@ mod tests {
     // Story #174: Zero-Knowledge Document Sharing Unit Tests (Axum Mock + Gates)
     // -----------------------------------------------------------------------
 
+    type PaginatedDevicePage = (Vec<serde_json::Value>, Option<u64>, Option<bool>);
+
     struct SharingMockConfig {
         ws_id: String,
         resource_id: String,
@@ -9907,8 +10569,10 @@ mod tests {
         roles_response:
             Mutex<Result<Vec<serde_json::Value>, (axum::http::StatusCode, String, String)>>,
         recipient_devices: Mutex<Vec<serde_json::Value>>,
+        recipient_device_pages: Mutex<Option<Vec<PaginatedDevicePage>>>,
         recipient_keys_user_id_override: Mutex<Option<String>>,
         public_keys_error: Mutex<Option<(axum::http::StatusCode, String, String)>>,
+        assign_error: Mutex<Option<(axum::http::StatusCode, String, String)>>,
         share_error: Mutex<Option<(axum::http::StatusCode, String, String)>>,
         assign_calls: Mutex<Vec<serde_json::Value>>,
         revoke_calls: Mutex<Vec<serde_json::Value>>,
@@ -9954,6 +10618,7 @@ mod tests {
     async fn spawn_sharing_mock_server(
         cfg: Arc<SharingMockConfig>,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        use std::collections::HashMap;
         use std::net::Ipv4Addr;
         use std::sync::atomic::Ordering;
 
@@ -10123,10 +10788,22 @@ mod tests {
                     let cfg = Arc::clone(&cfg_roles_post);
                     async move {
                         lock_unpoisoned(&cfg.assign_calls).push(body);
+                        if let Some((status, code, message)) =
+                            lock_unpoisoned(&cfg.assign_error).clone()
+                        {
+                            return (
+                                status,
+                                axum::Json(serde_json::json!({
+                                    "error": { "code": code, "message": message }
+                                })),
+                            )
+                                .into_response();
+                        }
                         (
                             axum::http::StatusCode::CREATED,
                             axum::Json(serde_json::json!({})),
                         )
+                            .into_response()
                     }
                 }),
             )
@@ -10151,7 +10828,10 @@ mod tests {
             .route(
                 "/v1/users/{user_id}/devices/public-keys",
                 axum::routing::get(
-                    move |axum::extract::Path(user_id): axum::extract::Path<String>| {
+                    move |axum::extract::Path(user_id): axum::extract::Path<String>,
+                          axum::extract::Query(params): axum::extract::Query<
+                        HashMap<String, String>,
+                    >| {
                         let cfg = Arc::clone(&cfg_pubkeys);
                         async move {
                             let gate = lock_unpoisoned(&cfg.public_keys_pause_gate).take();
@@ -10170,10 +10850,34 @@ mod tests {
                                 )
                                     .into_response();
                             }
-                            let devices = lock_unpoisoned(&cfg.recipient_devices).clone();
                             let resp_user_id = lock_unpoisoned(&cfg.recipient_keys_user_id_override)
                                 .clone()
                                 .unwrap_or(user_id);
+                            if let Some(pages) =
+                                lock_unpoisoned(&cfg.recipient_device_pages).clone()
+                            {
+                                let offset = params
+                                    .get("offset")
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                let idx = offset.min(pages.len().saturating_sub(1));
+                                let (devices, next_offset, truncated) = pages
+                                    .get(idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| (Vec::new(), None, None));
+                                let mut payload = serde_json::json!({
+                                    "user_id": resp_user_id,
+                                    "devices": devices,
+                                });
+                                if let Some(next) = next_offset {
+                                    payload["next_offset"] = serde_json::json!(next);
+                                }
+                                if let Some(trunc) = truncated {
+                                    payload["truncated"] = serde_json::json!(trunc);
+                                }
+                                return axum::Json(payload).into_response();
+                            }
+                            let devices = lock_unpoisoned(&cfg.recipient_devices).clone();
                             axum::Json(serde_json::json!({
                                 "user_id": resp_user_id,
                                 "devices": devices,
@@ -10246,6 +10950,7 @@ mod tests {
         session_id: Uuid,
         session_handle: SharedSecretHandle<LocalSession>,
         vault_handle: SharedSecretHandle<UnlockedDeviceKeypair>,
+        caller_pk_json: serde_json::Value,
         mock_cfg: Arc<SharingMockConfig>,
         server_handle: tokio::task::JoinHandle<()>,
     }
@@ -10255,28 +10960,46 @@ mod tests {
         use std::sync::atomic::{AtomicI64, Ordering};
 
         let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
         let clock_unix = Arc::new(AtomicI64::new(base_time.timestamp()));
         let ws_id = "ws_share_unit".to_owned();
         let resource_id = "res_doc_unit".to_owned();
         let caller_user_id = "usr_alice".to_owned();
         let caller_device_id = "dev_alice_01".to_owned();
 
-        // Generate real hybrid PQ caller keypair and real wrapped DEK envelope.
-        let caller_kp =
-            veil_crypto::HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+        // Generate and persist a real local AEAD-authenticated hybrid PQ keystore for Alice
+        // so self-share local keystore pinning exercises real disk verification.
+        let ks_registry = PurgeRegistry::new();
+        let caller_passphrase = SecretText::new("AliceUnitPass!2026");
+        let caller_user = UserId::new(&caller_user_id).unwrap();
+        let caller_device = DeviceId::new(&caller_device_id).unwrap();
+        let caller_ks = EncryptedDeviceKeystore::generate_and_seal(
+            &caller_user,
+            &caller_device,
+            &caller_passphrase,
+            KdfParams::new(1024, 1, 1).unwrap(),
+            &ks_registry,
+        )
+        .unwrap();
+        let local_store = SessionStore::new(cfg_dir.clone());
+        caller_ks
+            .save(&local_store.device_keystore_path(&caller_device))
+            .unwrap();
+        let caller_unlocked = caller_ks
+            .unlock_with_policy(&caller_passphrase, &ks_registry, MemoryLockPolicy::Required)
+            .unwrap();
         let caller_pk_dto = veil_cli::UserDevicePublicKeyDto {
             device_id: caller_device_id.clone(),
             user_id: caller_user_id.clone(),
-            public_key_b64: test_b64_encode(caller_kp.public_key().x25519.as_bytes()),
-            algorithm: "x25519-mlkem768".to_owned(),
-            public_key_mlkem768_b64: Some(test_b64_encode(
-                caller_kp.public_key().ml_kem_768.as_bytes(),
-            )),
+            public_key_b64: caller_ks.public_key_b64.clone(),
+            algorithm: caller_ks.algorithm.clone(),
+            public_key_mlkem768_b64: caller_ks.public_key_mlkem768_b64.clone(),
             trust_posture: "trusted".to_owned(),
             hardware_isolation_posture: "software_only".to_owned(),
             status: "active".to_owned(),
             enrolled_at: base_time,
         };
+        let caller_pk_json = serde_json::to_value(&caller_pk_dto).unwrap();
         let caller_pk = RecipientDevicePublicKey::from_user_device_dto(&caller_pk_dto).unwrap();
         let dek = veil_crypto::SecretBuffer::new([0x5a; 32]).unwrap();
         let wrapped_caller = wrap_file_dek_for_server(
@@ -10342,8 +11065,10 @@ mod tests {
                 "granted_at": base_time,
             })])),
             recipient_devices: Mutex::new(vec![default_recipient_device]),
+            recipient_device_pages: Mutex::new(None),
             recipient_keys_user_id_override: Mutex::new(None),
             public_keys_error: Mutex::new(None),
+            assign_error: Mutex::new(None),
             share_error: Mutex::new(None),
             assign_calls: Mutex::new(Vec::new()),
             revoke_calls: Mutex::new(Vec::new()),
@@ -10360,10 +11085,11 @@ mod tests {
         let cfg = DesktopRuntimeConfig {
             server_url: server_url.clone(),
             nextcloud_url: "http://127.0.0.1:18088".to_owned(),
-            config_dir: tmp.path().join("cfg"),
+            config_dir: cfg_dir,
             sync_root: Some(tmp.path().join("sync")),
             storage_backend: StorageBackendConfig::NextcloudLocal { sync_root: None },
             sandbox_enforcement: SandboxEnforcementMode::PlatformAdaptive,
+            keystore_memory_lock_policy: MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
         };
@@ -10391,9 +11117,7 @@ mod tests {
             active_device_id: Some(caller_device_id.clone()),
         };
         let session_handle = state.session_registry.register_secret(local_session);
-        let vault_handle = state
-            .session_registry
-            .register_secret(UnlockedDeviceKeypair::Hybrid(Box::new(caller_kp)));
+        let vault_handle = state.session_registry.register_secret(caller_unlocked);
 
         {
             let mut slot = lock_unpoisoned(&state.session);
@@ -10410,10 +11134,7 @@ mod tests {
                 refresh_epoch: 0,
                 step_up_expires_at: Some(step_up_expires_at),
                 active_device_id: Some(caller_device_id.clone()),
-                unlocked_vault: Some((
-                    DeviceId::new(&caller_device_id).unwrap(),
-                    vault_handle.clone(),
-                )),
+                unlocked_vault: Some((caller_device, vault_handle.clone())),
             };
         }
 
@@ -10424,6 +11145,7 @@ mod tests {
             session_id,
             session_handle,
             vault_handle,
+            caller_pk_json,
             mock_cfg,
             server_handle,
         }
@@ -10612,19 +11334,7 @@ mod tests {
         // ZERO POST /roles calls and ZERO POST /roles/revoke calls.
         {
             let h = build_sharing_harness(base).await;
-            let alice_kp =
-                veil_crypto::HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
-            *lock_unpoisoned(&h.mock_cfg.recipient_devices) = vec![serde_json::json!({
-                "device_id": "dev_alice_01",
-                "user_id": "usr_alice",
-                "public_key_b64": test_b64_encode(alice_kp.public_key().x25519.as_bytes()),
-                "algorithm": "x25519-mlkem768",
-                "public_key_mlkem768_b64": test_b64_encode(alice_kp.public_key().ml_kem_768.as_bytes()),
-                "trust_posture": "trusted",
-                "hardware_isolation_posture": "software_only",
-                "status": "active",
-                "enrolled_at": base,
-            })];
+            *lock_unpoisoned(&h.mock_cfg.recipient_devices) = vec![h.caller_pk_json.clone()];
             *lock_unpoisoned(&h.mock_cfg.share_error) = Some((
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR".to_owned(),
@@ -11097,5 +11807,769 @@ mod tests {
         assert_eq!(revoke_totp_err.ipc_code(), "totp_required");
 
         h.server_handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn share_document_daybreak_rbac_skips_step4e_for_workspace_owner_and_higher_ws_roles() {
+        let base = DateTime::<Utc>::from_timestamp(1_796_854_000, 0).unwrap();
+
+        // 1. Non-owner WorkspaceAdmin (Alice) sharing with WorkspaceOwner (Bob) skips Step 4e
+        //    so no `403 INSUFFICIENT_ROLE_PRIVILEGE` partial-failure leak occurs.
+        {
+            let h = build_sharing_harness(base).await;
+            *lock_unpoisoned(&h.mock_cfg.roles_response) = Ok(vec![
+                serde_json::json!({
+                    "workspace_id": h.mock_cfg.ws_id,
+                    "user_id": "usr_alice",
+                    "role": "admin",
+                    "granted_by": "usr_bob",
+                    "granted_at": base,
+                }),
+                serde_json::json!({
+                    "workspace_id": h.mock_cfg.ws_id,
+                    "user_id": "usr_bob",
+                    "role": "owner",
+                    "granted_by": "usr_bob",
+                    "granted_at": base,
+                }),
+            ]);
+            // Even if POST /roles would return 403 INSUFFICIENT_ROLE_PRIVILEGE, Step 4e must be skipped.
+            *lock_unpoisoned(&h.mock_cfg.assign_error) = Some((
+                axum::http::StatusCode::FORBIDDEN,
+                "INSUFFICIENT_ROLE_PRIVILEGE".to_owned(),
+                "only workspace owners or global administrators may modify a workspace owner's role".to_owned(),
+            ));
+
+            let res = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_bob".to_owned(),
+                    role: "editor".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(res.shared_envelopes, 1);
+            assert_eq!(
+                lock_unpoisoned(&h.mock_cfg.assign_calls).len(),
+                0,
+                "must never write a resource role against a WorkspaceOwner"
+            );
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.share_calls).len(), 1);
+            h.server_handle.abort();
+        }
+
+        // 2. Workspace-level `editor` shared as `viewer` skips redundant Step 4e write because
+        //    effective role uses `.max()` and workspace-level role >= requested role.
+        {
+            let h = build_sharing_harness(base).await;
+            *lock_unpoisoned(&h.mock_cfg.roles_response) = Ok(vec![
+                serde_json::json!({
+                    "workspace_id": h.mock_cfg.ws_id,
+                    "user_id": "usr_alice",
+                    "role": "owner",
+                    "granted_by": "usr_alice",
+                    "granted_at": base,
+                }),
+                serde_json::json!({
+                    "workspace_id": h.mock_cfg.ws_id,
+                    "user_id": "usr_bob",
+                    "role": "editor",
+                    "granted_by": "usr_alice",
+                    "granted_at": base,
+                }),
+            ]);
+
+            let res = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_bob".to_owned(),
+                    role: "viewer".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(res.shared_envelopes, 1);
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.assign_calls).len(), 0);
+            h.server_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn share_document_cross_doc_user_takes_step4a_and_ws_member_step4e_failure_reports_partial_state()
+     {
+        let base = DateTime::<Utc>::from_timestamp(1_796_855_000, 0).unwrap();
+
+        // 1. Cross-document-only user (direct grant on `res_other`, NONE on `res_doc_unit` or workspace-wide)
+        //    takes Step 4a + scoped rollback on `res_doc_unit` when POST /share fails.
+        {
+            let h = build_sharing_harness(base).await;
+            *lock_unpoisoned(&h.mock_cfg.roles_response) = Ok(vec![
+                serde_json::json!({
+                    "workspace_id": h.mock_cfg.ws_id,
+                    "user_id": "usr_alice",
+                    "role": "owner",
+                    "granted_by": "usr_alice",
+                    "granted_at": base,
+                }),
+                serde_json::json!({
+                    "workspace_id": h.mock_cfg.ws_id,
+                    "resource_id": "res_other_doc",
+                    "user_id": "usr_bob",
+                    "role": "viewer",
+                    "granted_by": "usr_alice",
+                    "granted_at": base,
+                }),
+            ]);
+            *lock_unpoisoned(&h.mock_cfg.share_error) = Some((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR".to_owned(),
+                "injected share failure".to_owned(),
+            ));
+
+            let err = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_bob".to_owned(),
+                    role: "viewer".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::Server { status: 500, .. }));
+
+            let assigns = lock_unpoisoned(&h.mock_cfg.assign_calls);
+            assert_eq!(assigns.len(), 1, "cross-doc-only user must take Step 4a");
+            assert_eq!(assigns[0]["resource_id"], h.mock_cfg.resource_id);
+
+            let revokes = lock_unpoisoned(&h.mock_cfg.revoke_calls);
+            assert_eq!(
+                revokes.len(),
+                1,
+                "cross-doc-only user must roll back newly granted role on target resource"
+            );
+            assert_eq!(revokes[0]["resource_id"], h.mock_cfg.resource_id);
+            h.server_handle.abort();
+        }
+
+        // 2. Existing workspace `viewer` upgraded to direct `editor`: Step 4d succeeds, Step 4e fails ->
+        //    surfaces `SharePartialFailure` (`share_partial_failure`) and NEVER calls revoke.
+        {
+            let h = build_sharing_harness(base).await;
+            *lock_unpoisoned(&h.mock_cfg.roles_response) = Ok(vec![
+                serde_json::json!({
+                    "workspace_id": h.mock_cfg.ws_id,
+                    "user_id": "usr_alice",
+                    "role": "owner",
+                    "granted_by": "usr_alice",
+                    "granted_at": base,
+                }),
+                serde_json::json!({
+                    "workspace_id": h.mock_cfg.ws_id,
+                    "user_id": "usr_bob",
+                    "role": "viewer",
+                    "granted_by": "usr_alice",
+                    "granted_at": base,
+                }),
+            ]);
+            *lock_unpoisoned(&h.mock_cfg.assign_error) = Some((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR".to_owned(),
+                "transient role store failure".to_owned(),
+            ));
+
+            let err = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_bob".to_owned(),
+                    role: "editor".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, DesktopError::SharePartialFailure(_)),
+                "expected SharePartialFailure, got {err:?}"
+            );
+            assert_eq!(err.ipc_code(), "share_partial_failure");
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.share_calls).len(), 1);
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.assign_calls).len(), 1);
+            assert_eq!(
+                lock_unpoisoned(&h.mock_cfg.revoke_calls).len(),
+                0,
+                "partial Step 4e failure for workspace member must never cascade-revoke envelopes"
+            );
+            h.server_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn share_document_paginates_recipient_devices_and_fails_closed_on_truncation() {
+        let base = DateTime::<Utc>::from_timestamp(1_796_856_000, 0).unwrap();
+
+        let make_dev = |dev_id: &str| {
+            let kp =
+                veil_crypto::HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+            serde_json::json!({
+                "device_id": dev_id,
+                "user_id": "usr_bob",
+                "public_key_b64": test_b64_encode(kp.public_key().x25519.as_bytes()),
+                "algorithm": "x25519-mlkem768",
+                "public_key_mlkem768_b64": test_b64_encode(kp.public_key().ml_kem_768.as_bytes()),
+                "trust_posture": "trusted",
+                "hardware_isolation_posture": "software_only",
+                "status": "active",
+                "enrolled_at": base,
+            })
+        };
+
+        // 1. Multi-page pagination (2 pages -> 2 devices wrapped).
+        {
+            let h = build_sharing_harness(base).await;
+            *lock_unpoisoned(&h.mock_cfg.recipient_device_pages) = Some(vec![
+                (vec![make_dev("dev_bob_p1")], Some(1), Some(true)),
+                (vec![make_dev("dev_bob_p2")], None, None),
+            ]);
+
+            let res = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_bob".to_owned(),
+                    role: "viewer".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(res.shared_envelopes, 2);
+            assert_eq!(res.pq_protected_devices, 2);
+            h.server_handle.abort();
+        }
+
+        // 2. Truncated page with missing `next_offset` fails closed with SecurityPolicyViolation + rollback.
+        {
+            let h = build_sharing_harness(base).await;
+            *lock_unpoisoned(&h.mock_cfg.recipient_device_pages) =
+                Some(vec![(vec![make_dev("dev_bob_trunc")], None, Some(true))]);
+
+            let err = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_bob".to_owned(),
+                    role: "viewer".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.share_calls).len(), 0);
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.revoke_calls).len(), 1);
+            h.server_handle.abort();
+        }
+
+        // 3. Non-advancing `next_offset` (`0`) fails closed with SecurityPolicyViolation + rollback.
+        {
+            let h = build_sharing_harness(base).await;
+            *lock_unpoisoned(&h.mock_cfg.recipient_device_pages) =
+                Some(vec![(vec![make_dev("dev_bob_loop")], Some(0), Some(true))]);
+
+            let err = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_bob".to_owned(),
+                    role: "viewer".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.share_calls).len(), 0);
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.revoke_calls).len(), 1);
+            h.server_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn share_document_self_share_pins_local_keystore_against_tampering_and_downgrade() {
+        let base = DateTime::<Utc>::from_timestamp(1_796_857_000, 0).unwrap();
+
+        // 1. Tampered X25519 key for caller's own locally enrolled device fails closed BEFORE POST /share.
+        {
+            let h = build_sharing_harness(base).await;
+            let attacker_kp =
+                veil_crypto::HybridClientKeyPair::generate(MemoryLockPolicy::BestEffort).unwrap();
+            let mut tampered = h.caller_pk_json.clone();
+            tampered["public_key_b64"] =
+                serde_json::json!(test_b64_encode(attacker_kp.public_key().x25519.as_bytes()));
+            *lock_unpoisoned(&h.mock_cfg.recipient_devices) = vec![tampered];
+
+            let err = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_alice".to_owned(),
+                    role: "editor".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, DesktopError::SecurityPolicyViolation(_)),
+                "expected SecurityPolicyViolation on tampered self key, got {err:?}"
+            );
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.share_calls).len(), 0);
+            h.server_handle.abort();
+        }
+
+        // 2. PQ downgrade (stripping ML-KEM-768 key and advertising classical `x25519`) fails closed.
+        {
+            let h = build_sharing_harness(base).await;
+            let mut downgraded = h.caller_pk_json.clone();
+            downgraded["algorithm"] = serde_json::json!("x25519");
+            downgraded
+                .as_object_mut()
+                .unwrap()
+                .remove("public_key_mlkem768_b64");
+            *lock_unpoisoned(&h.mock_cfg.recipient_devices) = vec![downgraded];
+
+            let err = h
+                .state
+                .share_document_with_user(ShareDocumentWithUserRequest {
+                    workspace_id: h.mock_cfg.ws_id.clone(),
+                    resource_id: h.mock_cfg.resource_id.clone(),
+                    recipient_user_id: "usr_alice".to_owned(),
+                    role: "editor".to_owned(),
+                    device_id: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DesktopError::SecurityPolicyViolation(_)));
+            assert_eq!(lock_unpoisoned(&h.mock_cfg.share_calls).len(), 0);
+            h.server_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn share_document_requires_minimum_step_up_remaining_margin_before_role_mutation() {
+        use std::sync::atomic::Ordering;
+
+        let base = DateTime::<Utc>::from_timestamp(1_796_858_000, 0).unwrap();
+        let h = build_sharing_harness(base).await;
+
+        // Step-up expires at `base + 300s`. Advance clock to `base + 286s` (14s remaining <= 15s).
+        h.clock_unix.store(
+            (base + chrono::Duration::seconds(286)).timestamp(),
+            Ordering::SeqCst,
+        );
+
+        let err = h
+            .state
+            .share_document_with_user(ShareDocumentWithUserRequest {
+                workspace_id: h.mock_cfg.ws_id.clone(),
+                resource_id: h.mock_cfg.resource_id.clone(),
+                recipient_user_id: "usr_bob".to_owned(),
+                role: "viewer".to_owned(),
+                device_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DesktopError::TotpRequired(_)),
+            "share with <= 15s step-up remaining must require fresh TOTP, got {err:?}"
+        );
+        assert_eq!(err.ipc_code(), "totp_required");
+        assert_eq!(
+            lock_unpoisoned(&h.mock_cfg.assign_calls).len(),
+            0,
+            "must not mutate roles when step-up margin is insufficient"
+        );
+        h.server_handle.abort();
+    }
+
+    #[test]
+    fn desktop_runtime_config_parses_keystore_memory_lock_policy_strict_by_default() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Default when unset is Required.
+        let default_cfg =
+            DesktopRuntimeConfig::from_env_lookup(|_| None, tmp.path().join("cfg")).unwrap();
+        assert_eq!(
+            default_cfg.keystore_memory_lock_policy,
+            MemoryLockPolicy::Required
+        );
+        let default_state = DesktopAppState::new(default_cfg).unwrap();
+        assert_eq!(
+            default_state.keystore_memory_lock_policy(),
+            MemoryLockPolicy::Required
+        );
+        assert_eq!(
+            default_state.app_status().keystore_memory_lock_policy,
+            "required"
+        );
+
+        // 2. Explicit strict aliases resolve to Required.
+        for alias in ["required", "strict", "strict_fail_closed", "REQUIRED"] {
+            let cfg = DesktopRuntimeConfig::from_env_lookup(
+                |k| (k == ENV_KEYSTORE_MEMORY_LOCK_POLICY).then(|| alias.to_owned()),
+                tmp.path().join("cfg"),
+            )
+            .unwrap();
+            assert_eq!(cfg.keystore_memory_lock_policy, MemoryLockPolicy::Required);
+        }
+
+        // 3. Explicit best_effort aliases resolve to BestEffort and surface in AppStatusDto.
+        for alias in ["best_effort", "best-effort", "BEST_EFFORT"] {
+            let cfg = DesktopRuntimeConfig::from_env_lookup(
+                |k| (k == ENV_KEYSTORE_MEMORY_LOCK_POLICY).then(|| alias.to_owned()),
+                tmp.path().join("cfg"),
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.keystore_memory_lock_policy,
+                MemoryLockPolicy::BestEffort
+            );
+            let st = DesktopAppState::new(cfg).unwrap();
+            assert_eq!(st.app_status().keystore_memory_lock_policy, "best_effort");
+        }
+
+        // 4. Forbidden or invalid values fail closed.
+        for bad in ["no_lock", "nolock", "disabled", "invalid", "required\n"] {
+            let err = DesktopRuntimeConfig::from_env_lookup(
+                |k| (k == ENV_KEYSTORE_MEMORY_LOCK_POLICY).then(|| bad.to_owned()),
+                tmp.path().join("cfg"),
+            )
+            .unwrap_err();
+            assert!(matches!(err, DesktopError::Config(_)));
+        }
+
+        // 5. Direct programmatic MemoryLockPolicy::NoLock fails closed in DesktopAppState::new.
+        let mut no_lock_cfg =
+            DesktopRuntimeConfig::from_env_lookup(|_| None, tmp.path().join("cfg")).unwrap();
+        no_lock_cfg.keystore_memory_lock_policy = MemoryLockPolicy::NoLock;
+        assert!(matches!(
+            DesktopAppState::new(no_lock_cfg),
+            Err(DesktopError::Config(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn zeroizing_google_drive_token_provider_returns_zeroizing_string_and_redacts_debug() {
+        let provider = ZeroizingGoogleDriveTokenProvider {
+            token: BearerToken::new("ya29.desktop-gdrive-secret-token").unwrap(),
+        };
+        let debug_repr = format!("{provider:?}");
+        assert!(!debug_repr.contains("desktop-gdrive-secret-token"));
+        let token: Zeroizing<String> = provider.access_token().await.unwrap();
+        assert_eq!(token.as_str(), "ya29.desktop-gdrive-secret-token");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn commit_login_session_slot_preserves_revocation_tokens_and_newer_commit_on_phase1_phase2_race()
+     {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        type CommitTaskHandle = tokio::task::JoinHandle<Result<(), DesktopError>>;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured_requests);
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    lock_unpoisoned(&sink).push(req);
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let tmp = tempdir().unwrap();
+        let mut cfg =
+            DesktopRuntimeConfig::from_env_lookup(|_| None, tmp.path().join("cfg")).unwrap();
+        cfg.server_url = format!("http://{addr}");
+        let state = Arc::new(DesktopAppState::new(cfg).unwrap());
+        let now = Utc::now();
+        let server_url = format!("http://{addr}");
+
+        let make_session = {
+            let server_url = server_url.clone();
+            move |sid: Uuid, access: &str, refresh: &str| LocalSession {
+                version: SESSION_SCHEMA_VERSION,
+                server_url: server_url.clone(),
+                user_id: "usr_race_01".to_owned(),
+                username: "race@veil.test".to_owned(),
+                session_id: sid,
+                role: "editor".to_owned(),
+                access_token: SecretText::new(access.to_owned()),
+                refresh_token: SecretText::new(refresh.to_owned()),
+                access_expires_at: now + chrono::Duration::minutes(10),
+                refresh_expires_at: now + chrono::Duration::hours(1),
+                totp_enrolled: false,
+                step_up_token: None,
+                step_up_verified_at: None,
+                step_up_expires_at: None,
+                active_device_id: None,
+            }
+        };
+
+        // Seed an active prior session S0 so Login A enters Phase 1's prior-session purge path.
+        let gen0 = {
+            let slot = lock_unpoisoned(&state.session);
+            state.bump_login_generation_locked(&slot)
+        };
+        let sid0 = Uuid::new_v4();
+        state
+            .commit_login_session_slot(gen0, make_session(sid0, "tok_s0", "ref_s0"), |handle| {
+                SessionSlot::Authenticated {
+                    handle,
+                    user_id: "usr_race_01".to_owned(),
+                    username: "race@veil.test".to_owned(),
+                    session_id: sid0,
+                    role: "editor".to_owned(),
+                    totp_enrolled: false,
+                    totp_verified: false,
+                    access_expires_at: now + chrono::Duration::minutes(10),
+                    refresh_expires_at: now + chrono::Duration::hours(1),
+                    refresh_epoch: 0,
+                    step_up_expires_at: None,
+                    active_device_id: None,
+                    unlocked_vault: None,
+                }
+            })
+            .await
+            .unwrap();
+
+        // Register a session_registry hook that fires during Login A's Phase-1 `on_file_close()`:
+        // it bumps `login_generation` for Login B AND concurrently spawns Login B's commit on the
+        // second worker thread while Login A still holds `login_commit_lock`. Because
+        // `login_commit_lock` serializes commits, Login B waits until Login A's `on_file_close()`
+        // finishes, then commits cleanly without being wiped; Login A aborts in Phase 2 and
+        // revokes its stale remote session using its isolated `op_registry` backup token snapshot.
+        let gen_a = {
+            let slot = lock_unpoisoned(&state.session);
+            state.bump_login_generation_locked(&slot)
+        };
+        let sid_b = Uuid::new_v4();
+        let login_b_task_slot: Arc<Mutex<Option<CommitTaskHandle>>> = Arc::new(Mutex::new(None));
+        let state_for_hook = Arc::clone(&state);
+        let task_slot_for_hook = Arc::clone(&login_b_task_slot);
+        let rt_handle = tokio::runtime::Handle::current();
+        let server_url_for_hook = server_url.clone();
+        let _hook = state.session_registry.register_hook(move |_reason| {
+            let mut slot_guard = lock_unpoisoned(&task_slot_for_hook);
+            if slot_guard.is_none() {
+                let gen_b = {
+                    let slot = lock_unpoisoned(&state_for_hook.session);
+                    state_for_hook.bump_login_generation_locked(&slot)
+                };
+                let st_b = Arc::clone(&state_for_hook);
+                let url_b = server_url_for_hook.clone();
+                *slot_guard = Some(rt_handle.spawn(async move {
+                    let sess_b = LocalSession {
+                        version: SESSION_SCHEMA_VERSION,
+                        server_url: url_b,
+                        user_id: "usr_race_01".to_owned(),
+                        username: "race@veil.test".to_owned(),
+                        session_id: sid_b,
+                        role: "editor".to_owned(),
+                        access_token: SecretText::new("tok_live_b".to_owned()),
+                        refresh_token: SecretText::new("ref_live_b".to_owned()),
+                        access_expires_at: now + chrono::Duration::minutes(10),
+                        refresh_expires_at: now + chrono::Duration::hours(1),
+                        totp_enrolled: false,
+                        step_up_token: None,
+                        step_up_verified_at: None,
+                        step_up_expires_at: None,
+                        active_device_id: None,
+                    };
+                    st_b.commit_login_session_slot(gen_b, sess_b, |handle| {
+                        SessionSlot::Authenticated {
+                            handle,
+                            user_id: "usr_race_01".to_owned(),
+                            username: "race@veil.test".to_owned(),
+                            session_id: sid_b,
+                            role: "editor".to_owned(),
+                            totp_enrolled: false,
+                            totp_verified: false,
+                            access_expires_at: now + chrono::Duration::minutes(10),
+                            refresh_expires_at: now + chrono::Duration::hours(1),
+                            refresh_epoch: 0,
+                            step_up_expires_at: None,
+                            active_device_id: None,
+                            unlocked_vault: None,
+                        }
+                    })
+                    .await
+                }));
+                drop(slot_guard);
+                // Give Login B time to start contending on `login_commit_lock` while
+                // Login A is still inside Phase-1 `on_file_close()`.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+
+        let sid_a = Uuid::new_v4();
+        let res_a = state
+            .commit_login_session_slot(
+                gen_a,
+                make_session(sid_a, "tok_stale_a_intact", "ref_stale_a_intact"),
+                |handle| SessionSlot::Authenticated {
+                    handle,
+                    user_id: "usr_race_01".to_owned(),
+                    username: "race@veil.test".to_owned(),
+                    session_id: sid_a,
+                    role: "editor".to_owned(),
+                    totp_enrolled: false,
+                    totp_verified: false,
+                    access_expires_at: now + chrono::Duration::minutes(10),
+                    refresh_expires_at: now + chrono::Duration::hours(1),
+                    refresh_epoch: 0,
+                    step_up_expires_at: None,
+                    active_device_id: None,
+                    unlocked_vault: None,
+                },
+            )
+            .await;
+        assert!(matches!(res_a, Err(DesktopError::SessionLocked(_))));
+
+        let login_b_handle = lock_unpoisoned(&login_b_task_slot)
+            .take()
+            .expect("Phase-1 hook must have spawned Login B");
+        login_b_handle.await.unwrap().unwrap();
+
+        // Now simulate a second stale Login C (`gen_a < gen_b`) trying to commit AFTER Login B
+        // committed: Login B's live handle MUST remain untouched and unpurged, while Login C's
+        // remote session is revoked with its intact token!
+        let sid_c = Uuid::new_v4();
+        let res_c = state
+            .commit_login_session_slot(
+                gen_a,
+                make_session(sid_c, "tok_stale_c_intact", "ref_stale_c_intact"),
+                |handle| SessionSlot::Authenticated {
+                    handle,
+                    user_id: "usr_race_01".to_owned(),
+                    username: "race@veil.test".to_owned(),
+                    session_id: sid_c,
+                    role: "editor".to_owned(),
+                    totp_enrolled: false,
+                    totp_verified: false,
+                    access_expires_at: now + chrono::Duration::minutes(10),
+                    refresh_expires_at: now + chrono::Duration::hours(1),
+                    refresh_epoch: 0,
+                    step_up_expires_at: None,
+                    active_device_id: None,
+                    unlocked_vault: None,
+                },
+            )
+            .await;
+        assert!(matches!(res_c, Err(DesktopError::SessionLocked(_))));
+
+        // Verify Login B is still Authenticated with intact, unpurged tokens.
+        {
+            let slot = lock_unpoisoned(&state.session);
+            match &*slot {
+                SessionSlot::Authenticated {
+                    handle, session_id, ..
+                } => {
+                    assert_eq!(*session_id, sid_b);
+                    assert!(!handle.is_purged(), "Login B handle must remain unpurged");
+                    let tok = handle.with_lock(|s| s.access_token.expose_secret().to_owned());
+                    assert_eq!(tok, "tok_live_b");
+                }
+                other => panic!("expected Login B Authenticated slot, got {other:?}"),
+            }
+        }
+
+        let _ = server_task.await;
+        let reqs = lock_unpoisoned(&captured_requests).clone();
+        assert_eq!(reqs.len(), 2, "expected 2 stale-login logout revocations");
+        assert!(
+            reqs[0].contains("Bearer tok_stale_a_intact"),
+            "Phase-2 stale abort must send intact non-empty token, got: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1].contains("Bearer tok_stale_c_intact"),
+            "Phase-1 stale abort must send intact non-empty token, got: {}",
+            reqs[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_session_revokes_orphaned_rotated_tokens_when_concurrent_logout_wins() {
+        let base = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let harness = build_refresh_harness(base, 300, 3600).await;
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *lock_unpoisoned(&harness.mock_cfg.pause_gate) =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let state_clone = Arc::clone(&harness.state);
+        let refresh_task = tokio::spawn(async move { state_clone.refresh_session().await });
+        entered.notified().await;
+
+        // Explicit logout transitions slot to Unauthenticated while refresh is in flight.
+        let logout_res = harness.state.logout().await.unwrap();
+        assert!(logout_res.local_session_cleared);
+        assert_eq!(
+            harness.state.session_state().status,
+            SessionLifecycleStatus::Unauthenticated
+        );
+
+        // Release the in-flight refresh response carrying newly rotated server tokens.
+        release.notify_one();
+
+        let err = refresh_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DesktopError::SessionLocked(_)));
+        assert_eq!(
+            harness.state.session_state().status,
+            SessionLifecycleStatus::Unauthenticated
+        );
+        assert!(harness.session_handle.is_purged());
+        assert!(harness.vault_handle.is_purged());
+        assert!(harness.pt_handle.is_purged());
+
+        let logouts = lock_unpoisoned(&harness.mock_cfg.seen_logout_auths).clone();
+        assert!(
+            logouts.iter().any(|h| h == "Bearer initial-access-token"),
+            "explicit logout must revoke initial token; got: {logouts:?}"
+        );
+        assert!(
+            logouts.iter().any(|h| h == "Bearer rotated-access-token-1"),
+            "in-flight refresh observing Unauthenticated must best-effort revoke newly rotated token; got: {logouts:?}"
+        );
+        harness.server_handle.abort();
     }
 }

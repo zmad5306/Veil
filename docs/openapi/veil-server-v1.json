@@ -79,12 +79,21 @@
           "expires_at": { "type": "string", "format": "date-time" },
           "observed_client_ip": {
             "type": "string",
-            "description": "Authoritative client IP observed by veil-server via peer socket or trusted reverse-proxy headers."
+            "description": "Authoritative client IP observed by veil-server via peer socket or trusted reverse-proxy headers (omitted when unknown, e.g. when a trusted reverse proxy omits forwarding headers)."
           },
           "server_time_utc": {
             "type": "string",
             "format": "date-time",
             "description": "Authoritative UTC timestamp from veil-server's clock at session profile issuance."
+          }
+        }
+      },
+      "LogoutRequest": {
+        "type": "object",
+        "properties": {
+          "refresh_token": {
+            "type": "string",
+            "description": "Opaque session refresh token used to revoke the session when the access token is absent or expired."
           }
         }
       },
@@ -398,7 +407,11 @@
           "device_id": { "type": "string" },
           "exchange_session_id": { "type": "string", "format": "uuid" },
           "retrieval_nonce": { "type": "string" },
-          "access_mode": { "type": "string", "enum": ["view_only", "editable"] }
+          "access_mode": {
+            "type": "string",
+            "enum": ["view_only", "editable"],
+            "description": "Requested capability mode. Omitting access_mode or passing view_only authorizes KeyUnwrapRead and caps the signed capability claim at view_only; editable requires explicit KeyUnwrapEdit authorization."
+          }
         }
       },
       "KeyEnvelopeAccessResponse": {
@@ -595,6 +608,17 @@
           "revoked_at": { "type": "string", "format": "date-time" }
         }
       },
+      "TotpEnrollRequest": {
+        "type": "object",
+        "required": ["current_password"],
+        "properties": {
+          "current_password": {
+            "type": "string",
+            "format": "password",
+            "description": "Current account password verified via Argon2id before initiating first TOTP enrollment"
+          }
+        }
+      },
       "DeviceListResponse": {
         "type": "object",
         "required": ["devices"],
@@ -602,6 +626,15 @@
           "devices": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/DeviceKeyResponse" }
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Offset cursor for fetching the next page when truncated is true"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Present and true when additional device rows exist beyond this page"
           }
         }
       },
@@ -645,6 +678,15 @@
                 "enrolled_at": { "type": "string", "format": "date-time" }
               }
             }
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Offset cursor for fetching the next page when truncated is true"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Present and true when additional active device rows exist beyond this page"
           }
         }
       },
@@ -708,7 +750,8 @@
         "responses": {
           "201": { "description": "Account created" },
           "400": { "description": "Validation failure" },
-          "409": { "description": "Username already registered" }
+          "409": { "description": "Username already registered" },
+          "429": { "description": "Rate limited or Argon2id admission capacity exceeded" }
         }
       }
     },
@@ -718,7 +761,8 @@
         "responses": {
           "200": { "description": "Session issued" },
           "401": { "description": "Invalid credentials" },
-          "403": { "description": "Account suspended or revoked" }
+          "403": { "description": "Account suspended or revoked" },
+          "429": { "description": "Rate limited or Argon2id admission capacity exceeded" }
         }
       }
     },
@@ -738,7 +782,8 @@
         "responses": {
           "201": { "description": "Initial admin created" },
           "401": { "description": "Invalid bootstrap token" },
-          "409": { "description": "Admin already bootstrapped" }
+          "409": { "description": "Admin already bootstrapped" },
+          "429": { "description": "Rate limited or Argon2id admission capacity exceeded" }
         }
       }
     },
@@ -761,41 +806,68 @@
     },
     "/v1/auth/logout": {
       "post": {
-        "summary": "Revoke current session and bound step-up assertions",
-        "security": [{ "bearerAuth": [] }],
+        "summary": "Revoke current session and bound step-up assertions using bearer access token or refresh token",
+        "security": [{ "bearerAuth": [] }, {}],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/LogoutRequest" }
+            }
+          }
+        },
         "responses": {
-          "204": { "description": "Logged out" },
-          "401": { "description": "Unauthenticated" }
+          "204": { "description": "Logged out and session revoked" },
+          "400": { "description": "Invalid logout payload" },
+          "401": { "description": "Unauthenticated or invalid/expired/revoked token" },
+          "403": { "description": "Account suspended or revoked" }
         }
       }
     },
     "/v1/auth/rotate-credentials": {
       "post": {
-        "summary": "Rotate password hash and revoke all other sessions",
-        "security": [{ "bearerAuth": [] }],
+        "summary": "Rotate password hash and revoke all other sessions (requires fresh X-Veil-Step-Up when TOTP MFA is confirmed)",
+        "security": [{ "bearerAuth": [] }, { "bearerAuth": [], "totpStepUp": [] }],
         "responses": {
           "200": { "description": "Credentials rotated" },
-          "401": { "description": "Invalid current password or session" }
+          "401": { "description": "Invalid current password or session" },
+          "403": { "description": "Missing, invalid, or expired X-Veil-Step-Up on MFA-enrolled account" },
+          "409": { "description": "Concurrent credential modification (stale credential generation)" },
+          "429": { "description": "Rate limited or Argon2id admission capacity exceeded" }
         }
       }
     },
     "/v1/auth/totp/enroll": {
       "post": {
-        "summary": "Begin RFC 6238 TOTP MFA enrollment",
+        "summary": "Begin RFC 6238 TOTP MFA enrollment (requires fresh current-password verification)",
         "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/TotpEnrollRequest" }
+            }
+          }
+        },
         "responses": {
           "200": { "description": "One-time otpauth provisioning URI and secret" },
-          "409": { "description": "TOTP already confirmed" }
+          "400": { "description": "Malformed request" },
+          "401": { "description": "Invalid current password or session" },
+          "409": { "description": "TOTP already confirmed" },
+          "429": { "description": "Rate limited or Argon2id admission capacity exceeded" }
         }
       }
     },
     "/v1/auth/totp/confirm": {
       "post": {
-        "summary": "Confirm TOTP enrollment and issue initial step-up assertion",
+        "summary": "Confirm pending TOTP enrollment from the initiating session and issue initial step-up assertion",
         "security": [{ "bearerAuth": [] }],
         "responses": {
           "200": { "description": "TOTP confirmed and step-up issued" },
+          "400": { "description": "No pending enrollment or pending enrollment expired" },
           "401": { "description": "Invalid or replayed TOTP code" },
+          "403": { "description": "Pending enrollment belongs to a different authenticated session" },
+          "409": { "description": "TOTP already confirmed or enrollment generation superseded" },
           "429": { "description": "TOTP rate limited" }
         }
       }
@@ -813,8 +885,24 @@
     },
     "/v1/devices": {
       "get": {
-        "summary": "List registered X25519 or Hybrid X25519+ML-KEM-768 device keys owned by the caller",
+        "summary": "List registered X25519 or Hybrid X25519+ML-KEM-768 device keys owned by the caller (bounded & paginated)",
         "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of devices to return (default 100, server ceiling 200)",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 200 }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Zero-based pagination offset",
+            "schema": { "type": "integer", "minimum": 0 }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Device key list",
@@ -824,6 +912,7 @@
               }
             }
           },
+          "400": { "description": "Invalid pagination parameters" },
           "401": { "description": "Unauthenticated" }
         }
       }
@@ -858,7 +947,7 @@
             }
           },
           "403": { "description": "Missing or expired TOTP step-up" },
-          "409": { "description": "Device ID conflict" }
+          "409": { "description": "Device ID conflict or per-user device quota exceeded (DEVICE_QUOTA_EXCEEDED)" }
         }
       }
     },
@@ -871,8 +960,8 @@
         ],
         "responses": {
           "200": { "description": "Device and active envelopes revoked" },
-          "403": { "description": "Forbidden or missing step-up" },
-          "404": { "description": "Device not found" }
+          "403": { "description": "Missing or expired TOTP step-up" },
+          "404": { "description": "Device not found (returned uniformly to non-admin callers for foreign device IDs)" }
         }
       }
     },
@@ -896,7 +985,21 @@
             "description": "Workspace authorizing KeyShare policy evaluation and target workspace membership (required for cross-user non-admin lookup)",
             "schema": { "type": "string" }
           },
-          { "name": "resource_id", "in": "query", "required": false, "schema": { "type": "string" } }
+          { "name": "resource_id", "in": "query", "required": false, "schema": { "type": "string" } },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of active devices to return (default 100, server ceiling 200)",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 200 }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Zero-based pagination offset",
+            "schema": { "type": "integer", "minimum": 0 }
+          }
         ],
         "responses": {
           "200": {
@@ -966,6 +1069,7 @@
             "name": "access_mode",
             "in": "query",
             "required": false,
+            "description": "Requested capability mode. Omitting access_mode or passing view_only authorizes KeyUnwrapRead and caps the signed capability claim at view_only; editable requires explicit KeyUnwrapEdit authorization.",
             "schema": { "type": "string", "enum": ["view_only", "editable"] }
           }
         ],
@@ -1263,7 +1367,10 @@
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "200": { "description": "Workspace ABAC rules replaced" } }
+        "responses": {
+          "200": { "description": "Workspace ABAC rules replaced" },
+          "400": { "description": "Invalid ABAC rule condition/constraints or reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID)" }
+        }
       }
     },
     "/v1/policies/{workspace_id}/roles": {
@@ -1320,7 +1427,10 @@
         "parameters": [
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
-        "responses": { "201": { "description": "ABAC rule created" } }
+        "responses": {
+          "201": { "description": "ABAC rule created" },
+          "400": { "description": "Invalid ABAC rule condition/constraints or reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID)" }
+        }
       }
     },
     "/v1/policies/{workspace_id}/rules/{rule_id}": {
@@ -1331,7 +1441,10 @@
           { "name": "workspace_id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "rule_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
         ],
-        "responses": { "200": { "description": "ABAC rule updated" } }
+        "responses": {
+          "200": { "description": "ABAC rule updated" },
+          "400": { "description": "Invalid ABAC rule condition/constraints or reserved manifest resource_id (RESERVED_MANIFEST_RESOURCE_ID)" }
+        }
       },
       "delete": {
         "summary": "Admin: delete an ABAC rule",

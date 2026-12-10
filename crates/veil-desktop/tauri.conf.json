@@ -21,7 +21,8 @@
         "minWidth": 860,
         "minHeight": 600,
         "resizable": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "incognito": true
       }
     ],
     "security": {

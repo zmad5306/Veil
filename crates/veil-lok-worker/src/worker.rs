@@ -82,10 +82,7 @@ impl<E: LokEngine> WorkerLoop<E> {
                         request_id: 0,
                         response: WorkerResponse::Error {
                             code: WorkerErrorCode::Protocol,
-                            message: truncate_utf8_to_max_bytes(
-                                &err.to_string(),
-                                MAX_ERROR_MESSAGE_BYTES,
-                            ),
+                            message: sanitize_worker_error_message(&err),
                         },
                     };
                     let out_frame = encode_response_frame_resilient(resp, self.max_frame_bytes)?;
@@ -141,10 +138,7 @@ impl<E: LokEngine> WorkerLoop<E> {
                         request_id: 0,
                         response: WorkerResponse::Error {
                             code: WorkerErrorCode::Protocol,
-                            message: truncate_utf8_to_max_bytes(
-                                &err.to_string(),
-                                MAX_ERROR_MESSAGE_BYTES,
-                            ),
+                            message: sanitize_worker_error_message(&err),
                         },
                     };
                     let out_frame = encode_response_frame_resilient(resp, self.max_frame_bytes)?;
@@ -306,7 +300,7 @@ impl<E: LokEngine> WorkerLoop<E> {
             Ok(resp) => resp,
             Err(err) => WorkerResponse::Error {
                 code: WorkerErrorCode::from_lok_error(&err),
-                message: truncate_utf8_to_max_bytes(&err.to_string(), MAX_ERROR_MESSAGE_BYTES),
+                message: sanitize_worker_error_message(&err),
             },
         };
 
@@ -318,6 +312,28 @@ impl<E: LokEngine> WorkerLoop<E> {
             shutdown,
         )
     }
+}
+
+/// Returns a bounded, opaque diagnostic string for `WorkerResponse::Error` so
+/// decrypted OOXML part names, XML element/attribute tokens, scratch paths, and
+/// raw native C++ `LibreOfficeKit::getError()` strings never cross IPC.
+fn sanitize_worker_error_message(err: &LokError) -> String {
+    let fixed = match err {
+        LokError::UnoCommandRejected(_) => "UNO command rejected by worker security policy",
+        LokError::InvalidArgument(_) | LokError::InvalidPath(_) => {
+            "worker rejected invalid document or request argument"
+        }
+        LokError::NoDocumentOpen => "no document is currently open in worker",
+        LokError::Protocol(_) => "worker IPC protocol violation",
+        LokError::RuntimeUnavailable(_)
+        | LokError::LibraryLoad(_)
+        | LokError::UnsupportedApi(_) => "LibreOfficeKit runtime unavailable in worker",
+        LokError::InitializationFailed(_) => "LibreOfficeKit worker initialization failed",
+        LokError::EngineFailure(_) | LokError::Sandbox(_) | LokError::Io(_) => {
+            "LibreOfficeKit engine operation failed"
+        }
+    };
+    truncate_utf8_to_max_bytes(fixed, MAX_ERROR_MESSAGE_BYTES)
 }
 
 /// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
@@ -347,7 +363,7 @@ fn encode_response_frame_resilient(
                 request_id,
                 response: WorkerResponse::Error {
                     code: WorkerErrorCode::from_lok_error(&err),
-                    message: truncate_utf8_to_max_bytes(&err.to_string(), MAX_ERROR_MESSAGE_BYTES),
+                    message: sanitize_worker_error_message(&err),
                 },
             });
             encode_worker_message_frame(&fallback, max_frame_bytes)

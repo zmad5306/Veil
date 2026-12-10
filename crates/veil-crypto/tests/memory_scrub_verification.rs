@@ -16,6 +16,12 @@ use veil_crypto::{
     derive_master_key, encrypt_bytes_chunked, encrypt_stream, rotate_payload_key,
 };
 
+/// Serializes Linux `/proc/self/mem` full-process memory-scan tests so sibling
+/// test threads never copy another test's live sentinels into an unexcluded
+/// `read_buf` and trigger spurious post-drop residual hits.
+#[cfg(target_os = "linux")]
+static PROC_MEM_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn end_to_end_key_unwrap_to_sealed_blob_decrypt_shares_pinned_purge_lifecycle() {
@@ -231,6 +237,7 @@ fn linux_proc_mem_scan_proves_zero_residual_sentinel_bytes_after_close_and_drop(
 
     use sha2::{Digest, Sha256};
     use veil_crypto::X25519SecretKey;
+    use zeroize::Zeroize as _;
 
     struct Masked {
         mask: u8,
@@ -314,9 +321,10 @@ fn linux_proc_mem_scan_proves_zero_residual_sentinel_bytes_after_close_and_drop(
                 } else {
                     carry = valid;
                 }
+                read_buf.as_mut_slice()[carry..].zeroize();
                 pos = pos.saturating_add(n);
             }
-            read_buf.as_mut_slice().fill(0);
+            read_buf.as_mut_slice().zeroize();
         };
 
         for line in maps.lines() {
@@ -362,6 +370,9 @@ fn linux_proc_mem_scan_proves_zero_residual_sentinel_bytes_after_close_and_drop(
         total_hits
     }
 
+    let _proc_mem_guard = PROC_MEM_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let policy = MemoryLockPolicy::BestEffort;
     let sk_sentinel = Masked::new(b"veil-integ-test-sk-unique-sentinel-v1", 0x4E);
     let dek_sentinel = Masked::new(b"veil-integ-test-dek-unique-sentinel-v1", 0x73);
@@ -756,9 +767,10 @@ fn linux_proc_mem_scan_proves_zero_residual_hybrid_pq_kem_sentinels_after_close_
                 } else {
                     carry = valid;
                 }
+                read_buf.as_mut_slice()[carry..].zeroize();
                 pos = pos.saturating_add(n);
             }
-            read_buf.as_mut_slice().fill(0);
+            read_buf.as_mut_slice().zeroize();
         };
 
         for line in maps.lines() {
@@ -800,6 +812,9 @@ fn linux_proc_mem_scan_proves_zero_residual_hybrid_pq_kem_sentinels_after_close_
         total_hits
     }
 
+    let _proc_mem_guard = PROC_MEM_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let policy = MemoryLockPolicy::BestEffort;
     let d_sentinel = Masked32::from_domain(b"veil-integ-hybrid-mlkem-seed-d-v1", 0x39);
     let z_sentinel = Masked32::from_domain(b"veil-integ-hybrid-mlkem-seed-z-v1", 0x5A);

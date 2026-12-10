@@ -9,6 +9,9 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+test-hooks = []
+
 [dependencies]
 aes.workspace = true
 aes-gcm.workspace = true

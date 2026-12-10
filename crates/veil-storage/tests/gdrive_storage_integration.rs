@@ -35,6 +35,7 @@ use veil_storage::{
     GoogleDriveTokenProvider as TokenProvider, StaticTokenProvider, StorageBackend, StorageError,
     SyncEvent, SyncEventStream, SyncState, VersionToken, WorkspaceId, WriteCondition,
 };
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone)]
 struct RecordedRequest {
@@ -1229,8 +1230,8 @@ async fn handle_list_changes(
 }
 
 struct RotatingTokenProvider {
-    current: Mutex<String>,
-    next_token: String,
+    current: Mutex<Zeroizing<String>>,
+    next_token: Zeroizing<String>,
     refresh_calls: AtomicUsize,
     last_rejected: Mutex<Option<String>>,
     rotate_on_server: Option<(Arc<Mutex<MockDriveState>>, AtomicBool)>,
@@ -1239,8 +1240,8 @@ struct RotatingTokenProvider {
 impl RotatingTokenProvider {
     fn new(initial: &str, next: &str) -> Self {
         Self {
-            current: Mutex::new(initial.to_owned()),
-            next_token: next.to_owned(),
+            current: Mutex::new(Zeroizing::new(initial.to_owned())),
+            next_token: Zeroizing::new(next.to_owned()),
             refresh_calls: AtomicUsize::new(0),
             last_rejected: Mutex::new(None),
             rotate_on_server: None,
@@ -1260,7 +1261,7 @@ impl RotatingTokenProvider {
 }
 
 impl TokenProvider for RotatingTokenProvider {
-    fn access_token(&self) -> BoxFuture<'_, Result<String, StorageError>> {
+    fn access_token(&self) -> BoxFuture<'_, Result<Zeroizing<String>, StorageError>> {
         let tok = self
             .current
             .lock()
@@ -1272,7 +1273,7 @@ impl TokenProvider for RotatingTokenProvider {
     fn refresh_token<'a>(
         &'a self,
         rejected_token: &'a str,
-    ) -> BoxFuture<'a, Result<String, StorageError>> {
+    ) -> BoxFuture<'a, Result<Zeroizing<String>, StorageError>> {
         Box::pin(async move {
             self.refresh_calls.fetch_add(1, Ordering::SeqCst);
             *self

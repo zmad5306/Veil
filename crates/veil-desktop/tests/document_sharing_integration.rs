@@ -90,7 +90,11 @@ impl SharingDesktopHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let totp_key_hex = "5c".repeat(32);
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| totp_key_hex.clone())
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x5c; 32]);
         config.using_dev_totp_key = false;
@@ -229,6 +233,7 @@ impl SharingDesktopHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": "AdminShare!2026" }))
             .send()
             .await
             .unwrap()
@@ -328,9 +333,13 @@ impl SharingDesktopHarness {
             )
             .await;
 
-        let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+        let mut totp_pw_in = ScriptedSecretInput::from_stdin_lines([password]);
         let enroll = self
-            .run_cli(&config_dir, &["totp", "enroll"], &mut empty_in)
+            .run_cli(
+                &config_dir,
+                &["totp", "enroll", "--password-stdin"],
+                &mut totp_pw_in,
+            )
             .await;
         let totp_secret = enroll["secret_base32"].as_str().unwrap().to_owned();
 
@@ -405,6 +414,7 @@ impl SharingDesktopHarness {
                         sync_root: None,
                     },
                     sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                    keystore_memory_lock_policy: MemoryLockPolicy::Required,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
                 },
@@ -1218,4 +1228,148 @@ async fn share_document_failure_preserves_preexisting_envelopes_for_workspace_me
     assert_eq!(dave_ok.key_version, 1);
 
     proxy_handle.abort();
+}
+
+#[tokio::test]
+async fn workspace_admin_sharing_with_workspace_owner_succeeds_under_daybreak_rbac() {
+    let h = SharingDesktopHarness::spawn().await;
+    let mut admin = h.bootstrap_admin().await;
+
+    let owner = h
+        .provision_user(
+            "ws_owner_179",
+            "owner179@veil.test",
+            "Owner179!2026",
+            "dev_owner_179",
+            "Owner179Pass!2026",
+            false,
+        )
+        .await;
+    let ws_admin = h
+        .provision_user(
+            "ws_admin_179",
+            "wsadmin179@veil.test",
+            "WsAdmin179!2026",
+            "dev_wsadmin_179",
+            "WsAdmin179Pass!2026",
+            false,
+        )
+        .await;
+
+    h.advance_totp_window();
+    let mut create_ws_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&owner.totp_secret)]);
+    let ws_id = h
+        .run_cli(
+            &owner.config_dir,
+            &[
+                "workspace",
+                "create",
+                "--name",
+                "Daybreak 179 RBAC Workspace",
+                "--totp-stdin",
+            ],
+            &mut create_ws_in,
+        )
+        .await["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.assign_workspace_role(&mut admin, &ws_id, &owner.user_id, "owner")
+        .await;
+    h.assign_workspace_role(&mut admin, &ws_id, &ws_admin.user_id, "admin")
+        .await;
+
+    h.advance_totp_window();
+    let mut mount_in =
+        ScriptedSecretInput::from_stdin_lines([h.generate_totp_code(&ws_admin.totp_secret)]);
+    let _ = h
+        .run_cli(
+            &ws_admin.config_dir,
+            &[
+                "workspace",
+                "mount",
+                "--workspace-id",
+                &ws_id,
+                "--totp-stdin",
+            ],
+            &mut mount_in,
+        )
+        .await;
+
+    // WorkspaceAdmin uploads a restricted document (initially wrapped only for ws_admin).
+    let staging = tempfile::tempdir().unwrap();
+    let doc_path = staging.path().join("admin_restricted.txt");
+    fs::write(&doc_path, b"Restricted admin report for owner review").unwrap();
+    h.advance_totp_window();
+    let mut upload_in = ScriptedSecretInput::from_stdin_lines([
+        ws_admin.passphrase.clone(),
+        h.generate_totp_code(&ws_admin.totp_secret),
+    ]);
+    let res_id = h
+        .run_cli(
+            &ws_admin.config_dir,
+            &[
+                "upload",
+                "--workspace-id",
+                &ws_id,
+                "--input",
+                &doc_path.display().to_string(),
+                "--virtual-path",
+                "/Admin/Report.txt",
+                "--restricted",
+                "--passphrase-stdin",
+                "--totp-stdin",
+            ],
+            &mut upload_in,
+        )
+        .await["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let state_ws_admin = h.desktop_state(&ws_admin.config_dir);
+    h.login_and_unlock_desktop(&state_ws_admin, &ws_admin, true)
+        .await;
+    h.refresh_step_up(&state_ws_admin, &ws_admin).await;
+
+    // Non-owner WorkspaceAdmin shares the restricted document with WorkspaceOwner:
+    // MUST succeed without triggering Daybreak #179 `403 INSUFFICIENT_ROLE_PRIVILEGE`.
+    let share_res = state_ws_admin
+        .share_document_with_user(ShareDocumentWithUserRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res_id.clone(),
+            recipient_user_id: owner.user_id.clone(),
+            role: "editor".to_owned(),
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(share_res.shared_envelopes, 1);
+    assert_eq!(share_res.pq_protected_devices, 1);
+
+    // Owner now has an active envelope on the server and no spurious direct resource grant.
+    let core_ws = WorkspaceId::new(&ws_id).unwrap();
+    let core_res = ResourceId::new(&res_id).unwrap();
+    let envs = h
+        .key_vault
+        .list_wrapped_envelopes(&core_ws, &core_res, None, true)
+        .await
+        .unwrap();
+    assert!(
+        envs.iter()
+            .any(|e| e.recipient_user_id.as_str() == owner.user_id && e.revoked_at.is_none()),
+        "WorkspaceOwner must receive an active wrapped DEK envelope"
+    );
+    let listed = state_ws_admin
+        .list_document_access(ListDocumentAccessRequest {
+            workspace_id: ws_id,
+            resource_id: res_id,
+        })
+        .await
+        .unwrap();
+    assert!(
+        listed.document_grants.is_empty(),
+        "WorkspaceOwner should not receive a redundant resource-scoped role binding"
+    );
 }

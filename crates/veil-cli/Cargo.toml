@@ -31,10 +31,17 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+veil-sandbox.workspace = true
+
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true
 totp-rs.workspace = true
+veil-crypto = { workspace = true, features = ["test-hooks"] }
 veil-server = { path = "../veil-server" }
 
 [lints]

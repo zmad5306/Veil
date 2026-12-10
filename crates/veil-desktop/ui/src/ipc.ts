@@ -40,6 +40,7 @@ export interface AppStatusDto {
   sync_root_configured: boolean;
   platform: string;
   csp_enforced: boolean;
+  keystore_memory_lock_policy?: string;
   open_document_sessions: number;
 }
 
@@ -493,11 +494,34 @@ export function isVaultLockedError(err: unknown): boolean {
   return parsed?.code === "vault_locked";
 }
 
+const ACCOUNT_INACTIVE_ERROR_CODES = new Set([
+  "ACCOUNT_SUSPENDED",
+  "ACCOUNT_REVOKED",
+]);
+
+const SESSION_ENDED_ERROR_CODES = new Set([
+  "session_locked",
+  "not_authenticated",
+  "SESSION_EXPIRED",
+  "SESSION_REVOKED",
+  "SESSION_INVALID",
+  "UNAUTHORIZED",
+  "ACCOUNT_SUSPENDED",
+  "ACCOUNT_REVOKED",
+]);
+
 export function isSessionEndedError(err: unknown): boolean {
   const parsed = parseIpcError(err);
-  return (
-    parsed?.code === "session_locked" || parsed?.code === "not_authenticated"
-  );
+  if (!parsed) {
+    return false;
+  }
+  if (
+    INVALID_TOTP_ERROR_CODES.has(parsed.code) ||
+    parsed.code === "INVALID_CREDENTIALS"
+  ) {
+    return false;
+  }
+  return parsed.status === 401 || SESSION_ENDED_ERROR_CODES.has(parsed.code);
 }
 
 const SESSION_REFRESH_AUTH_ERROR_CODES = new Set([
@@ -552,7 +576,8 @@ export function isForbiddenError(err: unknown): boolean {
   }
   if (
     isTotpStepUpError(err) ||
-    parsed.code === "TOTP_ENROLLMENT_REQUIRED"
+    parsed.code === "TOTP_ENROLLMENT_REQUIRED" ||
+    ACCOUNT_INACTIVE_ERROR_CODES.has(parsed.code)
   ) {
     return false;
   }
@@ -589,6 +614,9 @@ export function formatFriendlyAuthError(
     if (parsed.code === "invalid_input") {
       return "Enter your vault passphrase to continue.";
     }
+    if (parsed.code === "memory_lock_failed") {
+      return "Strict OS memory pinning was denied while unlocking your device key. Increase RLIMIT_MEMLOCK / working-set quota or enable best-effort mode.";
+    }
     if (parsed.code === "config_error") {
       return "No enrolled device encryption key was found on this computer.";
     }
@@ -610,6 +638,9 @@ export function formatFriendlyAuthError(
   if (context === "login") {
     if (parsed.status === 401 || parsed.code === "INVALID_CREDENTIALS") {
       return "Incorrect email or password. Please try again.";
+    }
+    if (parsed.code === "session_locked") {
+      return "Sign-in was interrupted because the session was locked or signed out. Please try again.";
     }
     if (parsed.code === "transport_error") {
       return "Unable to reach the Veil server. Check your connection settings and try again.";
@@ -633,6 +664,9 @@ export function formatIpcError(err: unknown): string {
     }
     if (rawCode === "vault_locked") {
       return "Your vault is locked. Unlock Veil to continue.";
+    }
+    if (rawCode === "memory_lock_failed") {
+      return "Strict OS memory pinning was denied while unlocking your device key. Increase RLIMIT_MEMLOCK / working-set quota or enable best-effort mode.";
     }
     if (rawCode === "crypto_error") {
       return "Incorrect vault passphrase. Please try again.";

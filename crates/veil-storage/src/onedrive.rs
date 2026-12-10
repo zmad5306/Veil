@@ -66,6 +66,10 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::http_bounds::{
+    MAX_STORAGE_CONTROL_BODY_BYTES, MAX_STORAGE_LIST_ITEMS, MAX_STORAGE_LIST_PAGE_BYTES,
+    MAX_STORAGE_LIST_PAGES, MAX_STORAGE_LIST_TOTAL_BYTES, read_json_bounded,
+};
 use crate::mock::DEFAULT_EVENT_CAPACITY;
 use crate::nextcloud::DEFAULT_READ_CHUNK_SIZE;
 use crate::sync::{WorkspaceEventBroker, wake_all};
@@ -109,7 +113,7 @@ pub const DEFAULT_ONEDRIVE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub const DEFAULT_ONEDRIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Upper bound on Graph `@odata.nextLink` pages followed in a single `/children` or `/delta` pass.
-pub const MAX_GRAPH_PAGINATION_PAGES: usize = 10_000;
+pub const MAX_GRAPH_PAGINATION_PAGES: usize = MAX_STORAGE_LIST_PAGES;
 
 /// Opaque conflict marker recognized in `OneDrive` delta observations.
 pub const ONEDRIVE_CONFLICT_MARKER: &str = "_conflict-";
@@ -1055,6 +1059,10 @@ struct OneDriveInner {
     base_url: Url,
     sanitized_root: String,
     http: Client,
+    /// Dedicated redirect-disabled HTTP client used exclusively for pre-authenticated
+    /// transfer URLs (`uploadUrl`, `@microsoft.graph.downloadUrl`, `302 Location`),
+    /// structurally isolating transfers from Microsoft Graph `Authorization` headers.
+    transfer_http: Client,
     token_provider: Arc<dyn BearerTokenProvider>,
     /// `RwLock` serializing token refresh (`.write()`) against concurrent token reads (`.read()`),
     /// eliminating lock-gap races between reading generation and fetching the current token.
@@ -1154,11 +1162,26 @@ impl OneDriveStorageBackend {
                 ))
             })?;
 
+        let transfer_http = Client::builder()
+            .https_only(!config.allow_insecure_http)
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout)
+            .user_agent(BLIND_USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| {
+                StorageError::BackendUnavailable(format!(
+                    "failed to initialize OneDrive transfer HTTP client: {}",
+                    sanitize_reqwest_error(&err)
+                ))
+            })?;
+
         let inner = Arc::new(OneDriveInner {
             config,
             base_url,
             sanitized_root,
             http,
+            transfer_http,
             token_provider,
             refresh_gate: AsyncRwLock::new(0),
             workspaces: RwLock::new(BTreeMap::new()),
@@ -1243,12 +1266,12 @@ impl OneDriveStorageBackend {
 
         match resp.status() {
             StatusCode::OK => {
-                let item: GraphDriveItem = resp.json().await.map_err(|err| {
-                    StorageError::BackendUnavailable(format!(
-                        "invalid Microsoft Graph DriveItem metadata payload for `{address}`: {}",
-                        sanitize_reqwest_error(&err)
-                    ))
-                })?;
+                let (item, _): (GraphDriveItem, usize) = read_json_bounded(
+                    resp,
+                    MAX_STORAGE_CONTROL_BODY_BYTES,
+                    "Microsoft Graph DriveItem metadata",
+                )
+                .await?;
                 if item.deleted.is_some() {
                     return Ok(None);
                 }
@@ -1325,12 +1348,12 @@ impl OneDriveStorageBackend {
         }
 
         let fallback_etag = extract_etag_header(resp.headers());
-        let item: GraphDriveItem = resp.json().await.map_err(|err| {
-            StorageError::BackendUnavailable(format!(
-                "invalid Microsoft Graph DriveItem response after simple upload for `{address}`: {}",
-                sanitize_reqwest_error(&err)
-            ))
-        })?;
+        let (item, _): (GraphDriveItem, usize) = read_json_bounded(
+            resp,
+            MAX_STORAGE_CONTROL_BODY_BYTES,
+            "Microsoft Graph simple upload response",
+        )
+        .await?;
         let meta = drive_item_to_metadata(
             &address.workspace_id,
             &address.blob_id,
@@ -1432,12 +1455,12 @@ impl OneDriveStorageBackend {
             ));
         }
 
-        let session: CreateUploadSessionResponse = create_resp.json().await.map_err(|err| {
-            StorageError::BackendUnavailable(format!(
-                "invalid Microsoft Graph createUploadSession response for `{address}`: {}",
-                sanitize_reqwest_error(&err)
-            ))
-        })?;
+        let (session, _): (CreateUploadSessionResponse, usize) = read_json_bounded(
+            create_resp,
+            MAX_STORAGE_CONTROL_BODY_BYTES,
+            "Microsoft Graph createUploadSession response",
+        )
+        .await?;
         parse_preauth_url(&session.upload_url, self.inner.config.allow_insecure_http)
     }
 
@@ -1486,12 +1509,12 @@ impl OneDriveStorageBackend {
         if is_final_chunk {
             if status == StatusCode::OK || status == StatusCode::CREATED {
                 let fallback_etag = extract_etag_header(resp.headers());
-                let item: GraphDriveItem = resp.json().await.map_err(|err| {
-                    StorageError::BackendUnavailable(format!(
-                        "invalid Microsoft Graph DriveItem response on final upload chunk for `{address}`: {}",
-                        sanitize_reqwest_error(&err)
-                    ))
-                })?;
+                let (item, _): (GraphDriveItem, usize) = read_json_bounded(
+                    resp,
+                    MAX_STORAGE_CONTROL_BODY_BYTES,
+                    "Microsoft Graph upload session final chunk response",
+                )
+                .await?;
                 return Ok(Some((item, fallback_etag)));
             }
             self.inner
@@ -1845,13 +1868,14 @@ impl OneDriveInner {
         content_range: &str,
         if_match: Option<&HeaderValue>,
     ) -> Result<Response, StorageError> {
+        let verified_url = parse_preauth_url(upload_url, self.config.allow_insecure_http)?;
         let content_range_val = header_value_from_str(content_range)?;
         let mut throttle_attempts = 0_u32;
 
         loop {
             let mut req = self
-                .http
-                .put(upload_url)
+                .transfer_http
+                .put(verified_url.as_str())
                 .timeout(self.config.request_timeout)
                 .header(CONTENT_TYPE, BLOB_CONTENT_TYPE)
                 .header(CONTENT_LENGTH, chunk.len())
@@ -1902,24 +1926,28 @@ impl OneDriveInner {
     }
 
     async fn cancel_upload_session_best_effort(&self, upload_url: &str) {
+        let Ok(verified_url) = parse_preauth_url(upload_url, self.config.allow_insecure_http)
+        else {
+            return;
+        };
         let _ = self
-            .http
-            .delete(upload_url)
+            .transfer_http
+            .delete(verified_url.as_str())
             .timeout(self.config.request_timeout)
             .send()
             .await;
     }
 
     async fn send_preauth_download(&self, download_url: &str) -> Result<Response, StorageError> {
-        let _verified = parse_preauth_url(download_url, self.config.allow_insecure_http)?;
+        let verified_url = parse_preauth_url(download_url, self.config.allow_insecure_http)?;
         let mut throttle_attempts = 0_u32;
 
         loop {
             // Streaming downloads rely on client `connect_timeout` + `read_timeout`
             // (no whole-response `.timeout()` that would cut off large active transfers).
             let resp = self
-                .http
-                .get(download_url)
+                .transfer_http
+                .get(verified_url.as_str())
                 .send()
                 .await
                 .map_err(|err| classify_transport_error(&err))?;
@@ -1961,7 +1989,10 @@ impl OneDriveInner {
         let mut current_url = start_url;
         let mut collected_items: Vec<GraphDriveItem> = Vec::new();
         let mut visited_links: BTreeSet<String> = BTreeSet::new();
+        visited_links.insert(current_url.clone());
         let mut pages = 0_usize;
+        let mut total_items = 0_usize;
+        let mut cumulative_bytes = 0_usize;
 
         loop {
             if pages >= MAX_GRAPH_PAGINATION_PAGES {
@@ -1980,13 +2011,26 @@ impl OneDriveInner {
 
             match resp.status() {
                 StatusCode::OK => {
-                    let page: GraphCollectionResponse = resp.json().await.map_err(|err| {
-                        StorageError::BackendUnavailable(format!(
-                            "invalid Microsoft Graph /delta payload for workspace `{}`: {}",
-                            mounted.workspace_id,
-                            sanitize_reqwest_error(&err)
-                        ))
-                    })?;
+                    let (page, page_bytes): (GraphCollectionResponse, usize) = read_json_bounded(
+                        resp,
+                        MAX_STORAGE_LIST_PAGE_BYTES,
+                        "Microsoft Graph /delta page",
+                    )
+                    .await?;
+                    cumulative_bytes = cumulative_bytes.saturating_add(page_bytes);
+                    if cumulative_bytes > MAX_STORAGE_LIST_TOTAL_BYTES {
+                        return Err(StorageError::BackendUnavailable(format!(
+                            "Microsoft Graph /delta exceeded cumulative byte budget ({MAX_STORAGE_LIST_TOTAL_BYTES}) for workspace `{}`",
+                            mounted.workspace_id
+                        )));
+                    }
+                    total_items = total_items.saturating_add(page.value.len());
+                    if total_items > MAX_STORAGE_LIST_ITEMS {
+                        return Err(StorageError::BackendUnavailable(format!(
+                            "Microsoft Graph /delta exceeded maximum item limit ({MAX_STORAGE_LIST_ITEMS}) for workspace `{}`",
+                            mounted.workspace_id
+                        )));
+                    }
                     collected_items.extend(page.value);
                     if let Some(next) = page.next_link {
                         let _ = self.ensure_same_graph_origin(&next)?;
@@ -2418,7 +2462,10 @@ impl StorageBackend for OneDriveStorageBackend {
             let mut next_url = self.inner.workspace_children_url(workspace_id);
             let mut blobs: BTreeMap<BlobId, BlobMetadata> = BTreeMap::new();
             let mut visited_links: BTreeSet<String> = BTreeSet::new();
+            visited_links.insert(next_url.clone());
             let mut pages = 0_usize;
+            let mut total_items = 0_usize;
+            let mut cumulative_bytes = 0_usize;
 
             loop {
                 if pages >= MAX_GRAPH_PAGINATION_PAGES {
@@ -2437,12 +2484,25 @@ impl StorageBackend for OneDriveStorageBackend {
 
                 match resp.status() {
                     StatusCode::OK => {
-                        let page: GraphCollectionResponse = resp.json().await.map_err(|err| {
-                            StorageError::BackendUnavailable(format!(
-                                "invalid Microsoft Graph /children payload for workspace `{workspace_id}`: {}",
-                                sanitize_reqwest_error(&err)
-                            ))
-                        })?;
+                        let (page, page_bytes): (GraphCollectionResponse, usize) =
+                            read_json_bounded(
+                                resp,
+                                MAX_STORAGE_LIST_PAGE_BYTES,
+                                "Microsoft Graph /children page",
+                            )
+                            .await?;
+                        cumulative_bytes = cumulative_bytes.saturating_add(page_bytes);
+                        if cumulative_bytes > MAX_STORAGE_LIST_TOTAL_BYTES {
+                            return Err(StorageError::BackendUnavailable(format!(
+                                "Microsoft Graph /children exceeded cumulative byte budget ({MAX_STORAGE_LIST_TOTAL_BYTES}) for workspace `{workspace_id}`"
+                            )));
+                        }
+                        total_items = total_items.saturating_add(page.value.len());
+                        if total_items > MAX_STORAGE_LIST_ITEMS {
+                            return Err(StorageError::BackendUnavailable(format!(
+                                "Microsoft Graph /children exceeded maximum item limit ({MAX_STORAGE_LIST_ITEMS}) for workspace `{workspace_id}`"
+                            )));
+                        }
 
                         for item in page.value {
                             if item.deleted.is_some() || item.file.is_none() {
@@ -3065,8 +3125,80 @@ fn parse_http_url(raw: &str, allow_insecure_http: bool) -> Result<Url, StorageEr
     }
 }
 
+fn is_loopback_host(url: &Url) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    if raw_host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip_candidate = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    ip_candidate
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_allowlisted_onedrive_transfer_host(url: &Url) -> bool {
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        ".sharepoint.com",
+        ".sharepoint.us",
+        ".sharepoint-mil.us",
+        ".sharepoint.cn",
+        ".sharepoint.de",
+        ".sharepointonline.com",
+        ".1drv.com",
+        ".storage.live.com",
+        ".livefilestore.com",
+        ".onedrive.live.com",
+        ".svc.ms",
+    ];
+
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    if raw_host.is_empty()
+        || raw_host.starts_with('[')
+        || raw_host.starts_with('.')
+        || raw_host.ends_with('.')
+        || raw_host.contains("..")
+        || raw_host.parse::<std::net::IpAddr>().is_ok()
+        || !raw_host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+
+    let host = raw_host.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "graph.microsoft.com"
+            | "graph.microsoft.us"
+            | "dod-graph.microsoft.us"
+            | "microsoftgraph.chinacloudapi.cn"
+            | "graph.microsoft.de"
+            | "api.onedrive.com"
+            | "onedrive.live.com"
+            | "storage.live.com"
+    ) {
+        return true;
+    }
+
+    ALLOWED_SUFFIXES
+        .iter()
+        .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix))
+}
+
 fn parse_preauth_url(raw: &str, allow_insecure_http: bool) -> Result<Url, StorageError> {
-    let parsed = parse_http_url(raw, allow_insecure_http)?;
+    let parsed = Url::parse(raw).map_err(|_| {
+        StorageError::BackendUnavailable(format!(
+            "invalid pre-authenticated OneDrive transfer URL `{}`",
+            redact_url_sensitive(raw)
+        ))
+    })?;
     if parsed.host_str().is_none() {
         return Err(StorageError::BackendUnavailable(
             "pre-authenticated OneDrive URL omitted host".to_owned(),
@@ -3077,7 +3209,45 @@ fn parse_preauth_url(raw: &str, allow_insecure_http: bool) -> Result<Url, Storag
             "refusing pre-authenticated OneDrive URL containing embedded userinfo".to_owned(),
         ));
     }
-    Ok(parsed)
+
+    match parsed.scheme() {
+        "https" => {
+            if allow_insecure_http && is_loopback_host(&parsed) {
+                return Ok(parsed);
+            }
+            if parsed.port_or_known_default() != Some(443) {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "refusing pre-authenticated OneDrive transfer URL with non-default port `{}`",
+                    redact_url_sensitive(raw)
+                )));
+            }
+            if !is_allowlisted_onedrive_transfer_host(&parsed) {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "refusing pre-authenticated OneDrive transfer URL with non-allowlisted origin `{}`",
+                    redact_url_sensitive(raw)
+                )));
+            }
+            Ok(parsed)
+        }
+        "http" => {
+            if !allow_insecure_http {
+                return Err(StorageError::BackendUnavailable(
+                    "refusing insecure http:// OneDrive URL; set allow_insecure_http=true only for local mock testing"
+                        .to_owned(),
+                ));
+            }
+            if !is_loopback_host(&parsed) {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "refusing non-loopback insecure http:// pre-authenticated OneDrive transfer URL `{}`",
+                    redact_url_sensitive(raw)
+                )));
+            }
+            Ok(parsed)
+        }
+        scheme => Err(StorageError::BackendUnavailable(format!(
+            "unsupported OneDrive URL scheme `{scheme}`"
+        ))),
+    }
 }
 
 fn is_same_origin(base: &Url, target: &Url) -> bool {
@@ -3543,5 +3713,59 @@ mod tests {
         assert!(!is_same_origin(&base_url, &diff_host));
         assert!(!is_same_origin(&base_url, &diff_scheme));
         assert!(!is_same_origin(&base_url, &diff_port));
+    }
+
+    #[test]
+    fn parse_preauth_url_enforces_microsoft_origin_allowlist_port_and_loopback_policy() {
+        for allowed in [
+            "https://graph.microsoft.com/v1.0/upload",
+            "https://graph.microsoft.us/v1.0/upload",
+            "https://contoso.sharepoint.com/_api/v2.0/upload?tempauth=tok",
+            "https://contoso-my.sharepoint.us/dl",
+            "https://public.bn.files.1drv.com/y4m123",
+            "https://abc.storage.live.com/item",
+            "https://foo.livefilestore.com/item",
+            "https://media.svc.ms/item",
+        ] {
+            assert!(
+                parse_preauth_url(allowed, false).is_ok(),
+                "expected allowlisted URL `{allowed}` to pass"
+            );
+        }
+
+        for rejected in [
+            "https://evil.example.com/dl?tempauth=SECRET",
+            "https://evilsharepoint.com/dl",
+            "https://sharepoint.com.evil.com/dl",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/x",
+            "https://graph.microsoft.com:8443/v1.0/upload",
+            "https://user:pass@contoso.sharepoint.com/dl",
+            "https://contoso.sharepoint.com./dl",
+            "http://127.0.0.1:8080/dl",
+            "ftp://graph.microsoft.com/dl",
+        ] {
+            let err = parse_preauth_url(rejected, false).unwrap_err();
+            assert!(!err.to_string().contains("SECRET"));
+        }
+
+        // Loopback HTTP allowed ONLY when allow_insecure_http == true.
+        for loopback in [
+            "http://127.0.0.1:8080/dl",
+            "http://localhost:8080/dl",
+            "http://[::1]:8080/dl",
+        ] {
+            assert!(parse_preauth_url(loopback, true).is_ok());
+        }
+
+        // Even with allow_insecure_http == true, non-loopback HTTP & non-allowlisted HTTPS fail.
+        for still_rejected in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://evil.example.com/dl",
+            "https://evil.example.com/dl",
+            "https://contoso.sharepoint.com:8443/dl",
+        ] {
+            assert!(parse_preauth_url(still_rejected, true).is_err());
+        }
     }
 }

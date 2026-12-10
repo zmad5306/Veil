@@ -77,16 +77,26 @@
 }
 
 .share-access-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   min-width: 0;
   flex: 1 1 auto;
 }
 
 .share-user-id {
-  display: block;
+  display: inline-block;
   font-size: 0.86rem;
   font-weight: 500;
   color: var(--text);
   overflow-wrap: anywhere;
+}
+
+.share-self-tag {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 
 .share-access-controls {

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   isForbiddenError,
+  isSessionEndedError,
   listDocumentAccess,
   revokeDocumentAccess,
   shareDocumentWithUser,
@@ -14,8 +15,10 @@ import { JitAuthCoordinator } from "../src/jitAuth.ts";
 import {
   formatFriendlyShareError,
   formatRevokeSuccessToast,
+  formatShareRoleLabel,
   formatShareSuccessToast,
   SHARE_PERMISSION_DENIED_MESSAGE,
+  SHARE_SELF_ERROR_MESSAGE,
   ShareModalController,
 } from "../src/shareModal.ts";
 import { WorkspaceBrowserController } from "../src/workspaceBrowser.ts";
@@ -41,10 +44,12 @@ class MockNode {
     this.spellcheck = false;
     this.inputMode = "";
     this.maxLength = -1;
+    this.tabIndex = 0;
     this.disabled = false;
     this.selected = false;
     this.open = false;
     this.focused = false;
+    this.isConnected = true;
     this.children = [];
     this.attributes = new Map();
     this.listeners = new Map();
@@ -105,6 +110,9 @@ class MockNode {
 
   focus() {
     this.focused = true;
+    if (globalThis.document) {
+      globalThis.document.activeElement = this;
+    }
   }
 
   getBoundingClientRect() {
@@ -136,6 +144,7 @@ class MockNode {
 function installMockDocument() {
   const prevDoc = globalThis.document;
   globalThis.document = {
+    activeElement: null,
     createElement: (tag) => new MockNode(tag),
     createElementNS: (ns, tag) => new MockNode(tag, ns),
   };
@@ -401,6 +410,7 @@ test("[#174] ShareModalController lists grants & inherited members, adds people,
         return fn();
       },
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onToast: (message, tone) => toasts.push({ message, tone }),
     });
@@ -562,6 +572,7 @@ test("[#174] 403 renders exact permission-denied state and hides Add people form
       },
       runWithJitAuth: async (_opts, fn) => fn(),
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onToast: () => {},
     });
@@ -670,6 +681,7 @@ test("[#174] Real JitAuthCoordinator orchestrates TOTP on open, sequential Vault
         return session;
       },
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onSessionInvalidated: () => {},
       onToast: (m, t) => toasts.push({ m, t }),
@@ -718,6 +730,7 @@ test("[#174] Real JitAuthCoordinator orchestrates TOTP on open, sequential Vault
       },
       runWithJitAuth: (opts, fn) => jitAuth.runWithJitAuth(opts, fn),
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onToast: (m, t) => toasts.push({ m, t }),
     });
@@ -855,6 +868,7 @@ test("[#174] Mid-flight modal close discards stale async share responses and emi
       },
       runWithJitAuth: async (_opts, fn) => fn(),
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onToast: (m, t) => toasts.push({ m, t }),
     });
@@ -1168,14 +1182,37 @@ test("[#174] Static CSP, token-only CSS, print suppression, jargon-free copy, an
   assert.ok(mainTs.includes("shareModal.close()"));
   assert.ok(mainTs.includes("onShareDocument:"));
 
-  // Verify refreshSnapshot() closes shareModal whenever session.status !== "authenticated"
+  // Verify refreshSnapshot(), openContextualModal, handleReauthenticate, and workspace purge close shareModal
   const refreshFnStart = mainTs.indexOf("async function refreshSnapshot(");
   assert.notEqual(refreshFnStart, -1, "refreshSnapshot must exist in main.ts");
-  const refreshFnSlice = mainTs.slice(refreshFnStart, refreshFnStart + 900);
+  const refreshFnSlice = mainTs.slice(refreshFnStart, refreshFnStart + 1100);
   assert.match(
     refreshFnSlice,
-    /if\s*\(\s*session\.status\s*!==\s*"authenticated"\s*\)\s*\{[\s\S]*?shareModal\.close\(\);/,
+    /if\s*\(\s*session\.status\s*!==\s*"authenticated"\s*\)\s*\{[\s\S]*?shareModal\.close\([^)]*\);/,
     "refreshSnapshot() must close shareModal when session.status !== \"authenticated\"",
+  );
+  assert.match(
+    refreshFnSlice,
+    /prevSessionId\s*&&\s*session\.session_id\s*!==\s*prevSessionId[\s\S]*?shareModal\.close\(/,
+    "refreshSnapshot() must close shareModal on authenticated session_id swap",
+  );
+  assert.match(
+    mainTs,
+    /openContextualModal:\s*\(cfg\)\s*=>\s*\{[\s\S]*?shareModal\.close\(/,
+    "openContextualModal must close shareModal",
+  );
+  assert.match(
+    mainTs,
+    /async function handleReauthenticate\([\s\S]*?shareModal\.close\(/,
+    "handleReauthenticate must close shareModal",
+  );
+  assert.ok(
+    mainTs.includes("getCurrentUserId: () => state.session?.user_id"),
+    "main.ts must wire getCurrentUserId into ShareModalController",
+  );
+  assert.ok(
+    mainTs.includes("cancelJitPrompt:"),
+    "main.ts must wire cancelJitPrompt into ShareModalController",
   );
 });
 
@@ -1209,6 +1246,7 @@ test("[#174] Closing or switching modal during pending JIT Vault/TOTP executes 0
         return session;
       },
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onSessionInvalidated: () => {},
       onToast: () => {},
@@ -1257,6 +1295,7 @@ test("[#174] Closing or switching modal during pending JIT Vault/TOTP executes 0
       },
       runWithJitAuth: (opts, fn) => jitAuth.runWithJitAuth(opts, fn),
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onToast: () => {},
     });
@@ -1365,6 +1404,7 @@ test("[#174] Initial load error -> Retry -> cancel JIT TOTP keeps error+retry st
       },
       unlockVault: async () => session,
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onSessionInvalidated: () => {},
       onToast: () => {},
@@ -1383,6 +1423,7 @@ test("[#174] Initial load error -> Retry -> cancel JIT TOTP keeps error+retry st
       },
       runWithJitAuth: (opts, fn) => jitAuth.runWithJitAuth(opts, fn),
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onToast: () => {},
     });
@@ -1500,6 +1541,7 @@ test("[#174] Post-share/post-revoke refresh failure shows jargon-free role=alert
       },
       runWithJitAuth: async (_opts, fn) => fn(),
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onToast: () => {},
     });
@@ -1643,6 +1685,7 @@ test("[#174] Double-clicking retryBtn dispatches only 1 listDocumentAccess call;
       },
       runWithJitAuth: async (_opts, fn) => fn(),
       getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
       onStateChanged: () => {},
       onToast: () => {},
     });
@@ -1709,6 +1752,442 @@ test("[#174] Double-clicking retryBtn dispatches only 1 listDocumentAccess call;
       recipientInput2.focused,
       false,
       "routine re-render must not steal keyboard focus",
+    );
+  } finally {
+    restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Controller Review Regression Tests (High #3, Medium #5/#6/#7/#8, Low Polish)
+// ---------------------------------------------------------------------------
+
+test("[#174] Self-sharing/self-revocation guards, workspace-member badge, and pre-JIT recipient user ID validation", async () => {
+  const restore = installMockDocument();
+  try {
+    let jitInvokeCount = 0;
+    let shareCalls = 0;
+    let revokeCalls = 0;
+
+    const controller = new ShareModalController({
+      listDocumentAccess: async (req) => ({
+        workspace_id: req.workspace_id,
+        resource_id: req.resource_id,
+        document_grants: [
+          {
+            user_id: "usr_alice",
+            role: "owner",
+            granted_by: "usr_alice",
+            granted_at: "2026-12-09T20:00:00Z",
+          },
+          {
+            user_id: "usr_carol",
+            role: "admin",
+            granted_by: "usr_alice",
+            granted_at: "2026-12-09T20:01:00Z",
+          },
+        ],
+        workspace_members: [
+          {
+            user_id: "usr_alice",
+            role: "owner",
+            granted_by: "usr_alice",
+            granted_at: "2026-12-01T00:00:00Z",
+          },
+          {
+            user_id: "usr_carol",
+            role: "viewer",
+            granted_by: "usr_alice",
+            granted_at: "2026-12-02T00:00:00Z",
+          },
+        ],
+      }),
+      shareDocumentWithUser: async () => {
+        shareCalls += 1;
+        throw new Error("should not be invoked");
+      },
+      revokeDocumentAccess: async () => {
+        revokeCalls += 1;
+        throw new Error("should not be invoked");
+      },
+      runWithJitAuth: async (_opts, fn) => {
+        jitInvokeCount += 1;
+        return fn();
+      },
+      getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
+      onStateChanged: () => {},
+      onToast: () => {},
+    });
+
+    await controller.open({
+      workspaceId: "ws_1",
+      resourceId: "res_1",
+      filename: "Roadmap.docx",
+    });
+    assert.equal(jitInvokeCount, 1);
+
+    let dom = controller.renderModal();
+
+    // Direct access renders "(You)" with NO Remove button for usr_alice, and Owner/Admin labels
+    assert.equal(formatShareRoleLabel("owner"), "Owner");
+    assert.equal(formatShareRoleLabel("admin"), "Admin");
+    assert.equal(formatShareRoleLabel("editor"), "Can edit");
+    assert.equal(formatShareRoleLabel("viewer"), "Can view");
+
+    const aliceRow = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-grant-user") === "usr_alice",
+    )[0];
+    assert.ok(aliceRow);
+    assert.ok(collectText(aliceRow).includes("(You)"));
+    assert.ok(collectText(aliceRow).includes("Owner"));
+    assert.equal(
+      findAll(aliceRow, (n) => n.getAttribute("data-share-action") === "revoke")
+        .length,
+      0,
+      "current user direct grant row must omit Remove button",
+    );
+
+    const carolRow = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-grant-user") === "usr_carol",
+    )[0];
+    assert.ok(carolRow);
+    assert.ok(collectText(carolRow).includes("Admin"));
+    assert.equal(
+      findAll(
+        carolRow,
+        (n) => n.getAttribute("data-share-also-workspace-member") === "true",
+      ).length,
+      1,
+      "direct grant who also appears in workspace_members should be badged",
+    );
+    assert.equal(
+      findAll(carolRow, (n) => n.getAttribute("data-share-action") === "revoke")
+        .length,
+      1,
+    );
+
+    // Input enforces maxLength = 128
+    const input = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-input") === "recipient",
+    )[0];
+    assert.equal(input.maxLength, 128);
+    assert.equal(input.getAttribute("maxlength"), "128");
+
+    // Pre-JIT validation rejects malformed IDs / emails / oversized strings without calling runWithJitAuth
+    for (const badId of ["bob@example.com", "usr bob", "u".repeat(129), "bad/id"]) {
+      input.value = badId;
+      input.dispatch("input");
+      findAll(dom, (n) => n.getAttribute("data-share-form") === "true")[0].dispatch(
+        "submit",
+      );
+      await flushMicrotasks();
+      assert.equal(jitInvokeCount, 1, `malformed ID "${badId}" must not trigger JIT auth`);
+      assert.equal(shareCalls, 0);
+      dom = controller.renderModal();
+      await flushMicrotasks();
+      assert.ok(
+        findAll(dom, (n) => n.getAttribute("data-share-error") === "true")[0],
+      );
+      assert.equal(
+        findAll(dom, (n) => n.getAttribute("data-share-input") === "recipient")[0]
+          .focused,
+        true,
+        "validation error must restore focus to recipient input",
+      );
+    }
+
+    // Self-sharing rejected inline before JIT auth
+    const inputForSelf = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-input") === "recipient",
+    )[0];
+    inputForSelf.value = "usr_alice";
+    inputForSelf.dispatch("input");
+    findAll(dom, (n) => n.getAttribute("data-share-form") === "true")[0].dispatch(
+      "submit",
+    );
+    await flushMicrotasks();
+
+    assert.equal(jitInvokeCount, 1, "self-share must not trigger JIT auth");
+    assert.equal(shareCalls, 0);
+    dom = controller.renderModal();
+    const selfErr = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-error") === "true",
+    )[0];
+    assert.equal(collectText(selfErr).trim(), SHARE_SELF_ERROR_MESSAGE);
+    assert.equal(revokeCalls, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("[#174] Error classification excludes ACCOUNT_SUSPENDED/REVOKED from 403 forbidden, handles 401/session-end with refreshSnapshot, and refreshes on share_partial_failure", async () => {
+  const restore = installMockDocument();
+  try {
+    // Error classification checks
+    assert.equal(
+      isForbiddenError({ status: 403, code: "ACCOUNT_SUSPENDED", message: "suspended" }),
+      false,
+    );
+    assert.equal(
+      isForbiddenError({ status: 403, code: "ACCOUNT_REVOKED", message: "revoked" }),
+      false,
+    );
+    assert.equal(
+      isSessionEndedError({ status: 403, code: "ACCOUNT_SUSPENDED", message: "suspended" }),
+      true,
+    );
+    assert.equal(
+      isSessionEndedError({ status: 403, code: "ACCOUNT_REVOKED", message: "revoked" }),
+      true,
+    );
+    assert.equal(
+      isSessionEndedError({ status: 401, code: "SESSION_REVOKED", message: "revoked" }),
+      true,
+    );
+    assert.equal(
+      isSessionEndedError({ status: 401, code: "SESSION_EXPIRED", message: "expired" }),
+      true,
+    );
+    assert.equal(
+      isSessionEndedError({ status: 401, code: "TOTP_INVALID_CODE", message: "bad code" }),
+      false,
+      "invalid TOTP code 401 must NOT be misclassified as session-ended",
+    );
+
+    // 1. Server 401 / ACCOUNT_SUSPENDED closes modal AND triggers onSessionEnded (refreshSnapshot)
+    let sessionEndedCalls = 0;
+    const sessionEndCtrl = new ShareModalController({
+      listDocumentAccess: async () => {
+        throw { status: 403, code: "ACCOUNT_SUSPENDED", message: "account suspended" };
+      },
+      shareDocumentWithUser: async () => {
+        throw new Error("unused");
+      },
+      revokeDocumentAccess: async () => {
+        throw new Error("unused");
+      },
+      runWithJitAuth: async (_opts, fn) => fn(),
+      getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
+      onStateChanged: () => {},
+      onToast: () => {},
+      onSessionEnded: () => {
+        sessionEndedCalls += 1;
+      },
+    });
+    await sessionEndCtrl.open({
+      workspaceId: "ws_1",
+      resourceId: "res_1",
+      filename: "Brief.pdf",
+    });
+    assert.equal(sessionEndCtrl.isOpen(), false);
+    assert.equal(sessionEndedCalls, 1);
+
+    // 2. share_partial_failure surfaces jargon-free warning AND triggers post-error access list refresh
+    let listCalls = 0;
+    const partialCtrl = new ShareModalController({
+      listDocumentAccess: async (req) => {
+        listCalls += 1;
+        return {
+          workspace_id: req.workspace_id,
+          resource_id: req.resource_id,
+          document_grants: [],
+          workspace_members: [],
+        };
+      },
+      shareDocumentWithUser: async () => {
+        throw {
+          code: "share_partial_failure",
+          message: "encrypted access updated, role update failed",
+        };
+      },
+      revokeDocumentAccess: async () => {
+        throw new Error("unused");
+      },
+      runWithJitAuth: async (_opts, fn) => fn(),
+      getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
+      onStateChanged: () => {},
+      onToast: () => {},
+    });
+    await partialCtrl.open({
+      workspaceId: "ws_1",
+      resourceId: "res_1",
+      filename: "Brief.pdf",
+    });
+    assert.equal(listCalls, 1);
+
+    let dom = partialCtrl.renderModal();
+    const input = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-input") === "recipient",
+    )[0];
+    input.value = "usr_bob";
+    input.dispatch("input");
+    findAll(dom, (n) => n.getAttribute("data-share-form") === "true")[0].dispatch(
+      "submit",
+    );
+    await flushMicrotasks();
+
+    assert.equal(listCalls, 2, "share_partial_failure must refresh the access list");
+    dom = partialCtrl.renderModal();
+    const errEl = findAll(dom, (n) => n.getAttribute("data-share-error") === "true")[0];
+    assert.ok(errEl);
+    assert.ok(collectText(errEl).includes("partially updated"));
+    assert.equal(FORBIDDEN_JARGON_RE.test(collectText(errEl)), false);
+  } finally {
+    restore();
+  }
+});
+
+test("[#174] Focus trap wraps Tab/Shift+Tab, close() restores trigger focus, share-owned JIT cancels on close/re-open, and post-mutation JIT cancel shows stale notice", async () => {
+  const restore = installMockDocument();
+  try {
+    // 1. Focus trap + trigger focus restoration
+    const triggerBtn = document.createElement("button");
+    triggerBtn.focus();
+    assert.equal(document.activeElement, triggerBtn);
+
+    const cancelledReasons = [];
+    let session = makeSession({ step_up_valid: true, vault_unlocked: true });
+    let listAttempt = 0;
+
+    const jitAuth = new JitAuthCoordinator({
+      getSession: () => session,
+      setSession: (next) => {
+        session = next;
+      },
+      verifyTotp: async () => {
+        session = { ...session, step_up_valid: true };
+        return session;
+      },
+      unlockVault: async () => {
+        session = { ...session, vault_unlocked: true };
+        return session;
+      },
+      getDeviceId: () => "dev_alice_01",
+      onStateChanged: () => {},
+      onSessionInvalidated: () => {},
+      onToast: () => {},
+    });
+
+    const controller = new ShareModalController({
+      listDocumentAccess: async (req) => {
+        listAttempt += 1;
+        return {
+          workspace_id: req.workspace_id,
+          resource_id: req.resource_id,
+          document_grants: [],
+          workspace_members: [],
+        };
+      },
+      shareDocumentWithUser: async (req) => {
+        // Expire step-up right after share so post-mutation refresh prompts TOTP
+        session = { ...session, step_up_valid: false };
+        return {
+          workspace_id: req.workspace_id,
+          resource_id: req.resource_id,
+          recipient_user_id: req.recipient_user_id,
+          role: req.role,
+          key_version: 1,
+          shared_envelopes: 1,
+          pq_protected_devices: 1,
+          classical_devices: 0,
+        };
+      },
+      revokeDocumentAccess: async () => {
+        throw new Error("unused");
+      },
+      runWithJitAuth: (opts, fn) => jitAuth.runWithJitAuth(opts, fn),
+      getDeviceId: () => "dev_alice_01",
+      getCurrentUserId: () => "usr_alice",
+      onStateChanged: () => {},
+      onToast: () => {},
+      cancelJitPrompt: (reason) => {
+        cancelledReasons.push(reason);
+        jitAuth.cancelActivePrompt(reason);
+      },
+    });
+
+    await controller.open({
+      workspaceId: "ws_1",
+      resourceId: "res_1",
+      filename: "Spec.docx",
+    });
+    assert.equal(listAttempt, 1);
+
+    let dom = controller.renderModal();
+    const dialog = findAll(dom, (n) => n.getAttribute("role") === "dialog")[0];
+    const closeBtn = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-action") === "close",
+    )[0];
+    const doneBtn = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-action") === "done",
+    )[0];
+
+    // Tab on last focusable element wraps to first (closeBtn)
+    doneBtn.focus();
+    const tabForward = dialog.dispatch("keydown", { key: "Tab", shiftKey: false });
+    assert.equal(tabForward.prevented, true);
+    assert.equal(document.activeElement, closeBtn);
+
+    // Shift+Tab on first focusable element wraps to last (doneBtn)
+    closeBtn.focus();
+    const tabBack = dialog.dispatch("keydown", { key: "Tab", shiftKey: true });
+    assert.equal(tabBack.prevented, true);
+    assert.equal(document.activeElement, doneBtn);
+
+    // 2. Post-mutation refresh JIT cancellation shows stale-list refresh notice
+    const input = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-input") === "recipient",
+    )[0];
+    input.value = "usr_bob";
+    input.dispatch("input");
+    findAll(dom, (n) => n.getAttribute("data-share-form") === "true")[0].dispatch(
+      "submit",
+    );
+    await flushMicrotasks();
+
+    assert.equal(jitAuth.getActivePromptKind(), "totp");
+    jitAuth.cancelActivePrompt("user_cancel");
+    await flushMicrotasks();
+
+    dom = controller.renderModal();
+    const staleAlert = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-refresh-error") === "true",
+    )[0];
+    assert.ok(staleAlert, "post-mutation JIT cancel must display inline stale-list notice");
+    assert.ok(collectText(staleAlert).includes("could not be refreshed"));
+
+    // 3. Closing while a share-owned JIT prompt is active cancels the JIT prompt AND restores focus to triggerBtn
+    session = { ...session, step_up_valid: false };
+    const retryRefreshBtn = findAll(
+      dom,
+      (n) => n.getAttribute("data-share-action") === "refresh",
+    )[0];
+    retryRefreshBtn.dispatch("click");
+    await flushMicrotasks();
+    assert.equal(jitAuth.getActivePromptKind(), "totp");
+
+    controller.close("workspace_purge");
+    await flushMicrotasks();
+    assert.equal(controller.isOpen(), false);
+    assert.equal(jitAuth.getActivePromptKind(), null);
+    assert.deepEqual(cancelledReasons, ["workspace_purge"]);
+    assert.equal(
+      document.activeElement,
+      triggerBtn,
+      "closing share modal must restore focus to triggering element",
     );
   } finally {
     restore();

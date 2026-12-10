@@ -1888,5 +1888,446 @@ test("[#150 H3] EditorViewportController.renderCard Close Document routes throug
   }
 });
 
+test("[BUG 1] Editable .txt and fallback .docx basic-editor tabs open immediately enabled during outer runAction state.busy and isolate per-tab busy from sibling tabs", async () => {
+  const dom = installFakeDom();
+  try {
+    // Simulate main.ts `runAction` holding outer global `state.busy === true` while
+    // opening documents into persistent TabWorkspaceManager panes (which are NOT rebuilt
+    // when outer `state.busy` resets to `false` in `runAction`'s `finally` block).
+    let outerStateBusy = true;
+
+    const workspace = new TabWorkspaceManager({
+      onStateChanged: () => {},
+      onSaveTab: async () => true,
+      onCloseTabConfirmed: async () => {},
+    });
+
+    const makeWatermarkSpec = (docId) => ({
+      document_session_id: docId,
+      workspace_id: "ws-1",
+      resource_id: `res-${docId}`,
+      claim_id: `claim-${docId}`,
+      access_mode: "editable",
+      watermark_required: true,
+      watermark_label: "CONFIDENTIAL",
+      user_id: "usr-1",
+      username: "alice@veil.test",
+      session_id: "sess-bug1",
+      client_ip: "127.0.0.1",
+      server_time_utc: "2026-12-09T00:00:00Z",
+      server_time_utc_ms: 1_796_774_400_000,
+      opened_at: "2026-12-09T00:00:00Z",
+      claim_expires_at: "2099-01-01T00:00:00Z",
+      server_verified: true,
+    });
+
+    let resolveTxtSave = null;
+    let resolveTxtEdit = null;
+    let txtHealthCalls = 0;
+    let txtEditCalls = 0;
+
+    const txtDocId = "doc-bug1-txt";
+    const txtCtrl = new EditorViewportController();
+    const txtWrapper = document.createElement("div");
+    const txtDesc = makeTabDesc(txtDocId, "Notes.txt");
+    workspace.openOrFocusTab(
+      txtDesc,
+      workspace.createDocumentTabPane(txtDesc, txtWrapper).paneEl,
+    );
+
+    const txtSaveIpc = {
+      editorIoSaveDocument: async (req) => {
+        await new Promise((r) => {
+          resolveTxtSave = r;
+        });
+        return {
+          document_session_id: req.document_session_id,
+          workspace_id: "ws-1",
+          resource_id: `res-${txtDocId}`,
+          previous_opaque_blob_id: "blob-1",
+          opaque_blob_id: "blob-2",
+          blob_version: "v2",
+          previous_key_version: 1,
+          key_version: req.rotate_key ? 2 : 1,
+          rotated: Boolean(req.rotate_key),
+          nonce_refreshed: true,
+          cipher_suite: "aes-256-gcm",
+          document_version: 2,
+          plaintext_bytes: 18,
+          ciphertext_bytes: 128,
+          plaintext_sha256: "a".repeat(64),
+          modified_at: "2026-12-09T00:01:00Z",
+          revoked_previous_envelopes: 0,
+          stored_new_envelopes: 0,
+          closed_after_save: false,
+          purged_targets: 0,
+        };
+      },
+    };
+
+    const renderTxtWrapper = () => {
+      // Matches fixed `renderEditorTabWrapper` in main.ts: passes `false` (never outer `state.busy`).
+      const card = txtCtrl.renderCard(false, renderTxtWrapper, {
+        expectedSessionId: "sess-bug1",
+        saveIpc: txtSaveIpc,
+        onRequestCloseTab: (id) => {
+          void workspace.requestCloseTab(id);
+        },
+      });
+      txtWrapper.replaceChildren(card);
+    };
+
+    await txtCtrl.openEditableDocumentViaMemoryPipe(
+      {
+        workspace_id: "ws-1",
+        resource_id: `res-${txtDocId}`,
+        expected_session_id: "sess-bug1",
+        close_previous_editor_sessions: false,
+      },
+      renderTxtWrapper,
+      {
+        watermarkRequired: true,
+        ipc: {
+          editorIoOpenDocument: async () => ({
+            document: {
+              document_session_id: txtDocId,
+              workspace_id: "ws-1",
+              resource_id: `res-${txtDocId}`,
+              opaque_blob_id: "blob-1",
+              key_version: 1,
+              cipher_suite: "aes-256-gcm",
+              claim_id: `claim-${txtDocId}`,
+              access_mode: "editable",
+              watermark_required: true,
+              original_filename: "Notes.txt",
+              virtual_path: "/Notes.txt",
+              mime_hint: "text/plain",
+              document_version: 1,
+              plaintext_bytes: 11,
+              plaintext_sha256: "b".repeat(64),
+              opened_at: "2026-12-09T00:00:00Z",
+              modified_at: "2026-12-09T00:00:00Z",
+              claim_expires_at: "2099-01-01T00:00:00Z",
+              server_key_id: "ed25519-k1",
+            },
+            purged_previous_sessions: 0,
+            buffer: {
+              document_session_id: txtDocId,
+              original_filename: "Notes.txt",
+              virtual_path: "/Notes.txt",
+              format: "txt",
+              dirty: false,
+              revision: 1,
+              plaintext_bytes: 11,
+              plaintext_sha256: "b".repeat(64),
+              modified_at: "2026-12-09T00:00:00Z",
+              content: { format: "txt", text: "Hello Veil!" },
+              runtime: { health: "ready", active_editor_sessions: 1 },
+            },
+          }),
+          getDocumentWatermarkSpec: async () => makeWatermarkSpec(txtDocId),
+          editorHealth: async () => {
+            txtHealthCalls += 1;
+            return { health: "ready", active_editor_sessions: 1 };
+          },
+          editorApplyEdit: async (req) => {
+            txtEditCalls += 1;
+            await new Promise((r) => {
+              resolveTxtEdit = r;
+            });
+            return {
+              document_session_id: req.document_session_id,
+              original_filename: "Notes.txt",
+              virtual_path: "/Notes.txt",
+              format: "txt",
+              dirty: true,
+              revision: 2,
+              plaintext_bytes: 18,
+              plaintext_sha256: "c".repeat(64),
+              modified_at: "2026-12-09T00:00:30Z",
+              content: { format: "txt", text: "Updated Veil note!" },
+              runtime: { health: "ready", active_editor_sessions: 1 },
+            };
+          },
+        },
+      },
+    );
+    // Final mount inside `runAction` while `outerStateBusy` is STILL `true` (exact main.ts:3596 sequence).
+    renderTxtWrapper();
+
+    // Open a sibling fallback basic-editor `.docx` tab via `openInEmbeddedEditor` while `outerStateBusy === true`.
+    const docxDocId = "doc-bug1-docx";
+    const docxCtrl = new EditorViewportController();
+    const docxWrapper = document.createElement("div");
+    const docxDesc = makeTabDesc(docxDocId, "Memo.docx");
+    workspace.openOrFocusTab(
+      docxDesc,
+      workspace.createDocumentTabPane(docxDesc, docxWrapper).paneEl,
+    );
+    const renderDocxWrapper = () => {
+      const card = docxCtrl.renderCard(false, renderDocxWrapper, {
+        expectedSessionId: "sess-bug1",
+        onRequestCloseTab: (id) => {
+          void workspace.requestCloseTab(id);
+        },
+      });
+      docxWrapper.replaceChildren(card);
+    };
+
+    await docxCtrl.openInEmbeddedEditor(docxDocId, "sess-bug1", renderDocxWrapper, {
+      watermarkRequired: true,
+      ipc: {
+        getDocumentWatermarkSpec: async () => makeWatermarkSpec(docxDocId),
+        editorOpenSession: async () => ({
+          document_session_id: docxDocId,
+          original_filename: "Memo.docx",
+          virtual_path: "/Memo.docx",
+          format: "docx",
+          dirty: false,
+          revision: 1,
+          plaintext_bytes: 16,
+          plaintext_sha256: "d".repeat(64),
+          modified_at: "2026-12-09T00:00:00Z",
+          content: { format: "docx", paragraphs: ["Paragraph 1"] },
+          runtime: { health: "ready", active_editor_sessions: 2 },
+        }),
+      },
+    });
+    renderDocxWrapper();
+
+    const getTxtControls = () => {
+      const buttons = txtWrapper.querySelectorAll("button");
+      return {
+        textarea: txtWrapper.querySelector("textarea"),
+        applyBtn: buttons.find((b) => b.textContent.trim() === "Apply Changes"),
+        refreshBtn: buttons.find((b) => b.textContent.trim() === "Refresh Status"),
+        saveBtn: txtWrapper.querySelector('[data-editor-action="save"]'),
+        rotateBtn: txtWrapper.querySelector('[data-editor-action="save-rotate"]'),
+        closeBtn: txtWrapper.querySelector('[data-editor-action="close"]'),
+      };
+    };
+
+    const getDocxControls = () => {
+      const buttons = docxWrapper.querySelectorAll("button");
+      return {
+        textarea: docxWrapper.querySelector("textarea"),
+        applyBtn: buttons.find((b) => b.textContent.trim() === "Apply"),
+        deleteBtn: buttons.find((b) => b.textContent.trim() === "Delete"),
+        addParaBtn: buttons.find((b) => b.textContent.trim() === "+ Add Paragraph"),
+        refreshBtn: buttons.find((b) => b.textContent.trim() === "Refresh Status"),
+        saveBtn: docxWrapper.querySelector('[data-editor-action="save"]'),
+        rotateBtn: docxWrapper.querySelector('[data-editor-action="save-rotate"]'),
+        closeBtn: docxWrapper.querySelector('[data-editor-action="close"]'),
+      };
+    };
+
+    // 1. Even while outer `state.busy === true`, every control on both `.txt` and fallback `.docx` tabs MUST be enabled.
+    assert.equal(outerStateBusy, true);
+    for (const [name, el] of Object.entries(getTxtControls())) {
+      assert.ok(el, `.txt control '${name}' must be rendered`);
+      assert.equal(el.disabled, false, `.txt control '${name}' must be enabled immediately after open`);
+    }
+    for (const [name, el] of Object.entries(getDocxControls())) {
+      assert.ok(el, `fallback .docx control '${name}' must be rendered`);
+      assert.equal(el.disabled, false, `fallback .docx control '${name}' must be enabled immediately after open`);
+    }
+
+    // 2. Simulate `runAction`'s `finally` resetting `outerStateBusy = false` WITHOUT rebuilding persistent panes.
+    outerStateBusy = false;
+    assert.equal(outerStateBusy, false);
+    for (const [name, el] of Object.entries(getTxtControls())) {
+      assert.equal(el.disabled, false, `.txt control '${name}' must remain enabled after outer state.busy resets`);
+    }
+
+    // 3. Per-tab busy during in-flight Save on Tab A disables Tab A's controls & blocks concurrent refreshHealth/edit,
+    //    WITHOUT freezing sibling Tab B (.docx).
+    const saveTask = txtCtrl.saveDocumentAsync(
+      renderTxtWrapper,
+      { expectedSessionId: "sess-bug1", saveIpc: txtSaveIpc },
+      false,
+    );
+    assert.equal(typeof resolveTxtSave, "function", "Tab A save IPC must be in flight");
+    for (const [name, el] of Object.entries(getTxtControls())) {
+      assert.equal(el.disabled, true, `Tab A '${name}' must be disabled while Tab A save is in flight`);
+    }
+    // Defense-in-depth: programmatic refreshHealth while Tab A is saving must be ignored.
+    await txtCtrl.refreshHealth(renderTxtWrapper);
+    assert.equal(txtHealthCalls, 0, "refreshHealth must be guarded while per-tab save is busy");
+    // Sibling Tab B remains completely interactive!
+    for (const [name, el] of Object.entries(getDocxControls())) {
+      assert.equal(el.disabled, false, `Sibling Tab B '${name}' must NOT be frozen by Tab A's in-flight save`);
+    }
+
+    resolveTxtSave();
+    const saveOk = await saveTask;
+    assert.equal(saveOk, true);
+    for (const [name, el] of Object.entries(getTxtControls())) {
+      assert.equal(el.disabled, false, `Tab A '${name}' must re-enable after save resolves`);
+    }
+
+    // 4. Per-tab busy during in-flight Apply Changes (dispatchEdit) disables Tab A without freezing sibling Tab B.
+    const txtBeforeEdit = getTxtControls();
+    txtBeforeEdit.textarea.value = "Updated Veil note!";
+    txtBeforeEdit.applyBtn.click();
+    assert.equal(txtEditCalls, 1);
+    assert.equal(typeof resolveTxtEdit, "function", "Tab A edit IPC must be in flight");
+    for (const [name, el] of Object.entries(getTxtControls())) {
+      assert.equal(el.disabled, true, `Tab A '${name}' must be disabled while Apply Changes is in flight`);
+    }
+    for (const [name, el] of Object.entries(getDocxControls())) {
+      assert.equal(el.disabled, false, `Sibling Tab B '${name}' must NOT be frozen by Tab A's in-flight edit`);
+    }
+
+    resolveTxtEdit();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    for (const [name, el] of Object.entries(getTxtControls())) {
+      assert.equal(el.disabled, false, `Tab A '${name}' must re-enable after Apply Changes resolves`);
+    }
+    assert.equal(getTxtControls().textarea.value, "Updated Veil note!");
+  } finally {
+    dom.restore();
+  }
+});
+
+test("[BUG 1 & BUG 2] Static main.ts contract: renderEditorTabWrapper passes false (not state.busy) and createPerTabViewerController wires onRequestCloseTab", () => {
+  const mainSrc = fs
+    .readFileSync(path.join(UI_ROOT, "src", "main.ts"), "utf8")
+    .replace(/\r\n/g, "\n")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+
+  // BUG 1: renderEditorTabWrapper must pass `false` and NEVER `state.busy` to entry.controller.renderCard(...)
+  const renderWrapperStart = mainSrc.indexOf("function renderEditorTabWrapper(");
+  assert.notEqual(renderWrapperStart, -1, "renderEditorTabWrapper must exist in main.ts");
+  const saveTabStart = mainSrc.indexOf("async function saveTabById(", renderWrapperStart);
+  assert.notEqual(saveTabStart, -1, "saveTabById must follow renderEditorTabWrapper in main.ts");
+  const renderWrapperBody = mainSrc.slice(renderWrapperStart, saveTabStart);
+
+  assert.equal(
+    /entry\.controller\.renderCard\s*\(\s*false\s*,/.test(renderWrapperBody),
+    true,
+    "renderEditorTabWrapper must pass `false` for global outer busy into entry.controller.renderCard(...)",
+  );
+  assert.equal(
+    /entry\.controller\.renderCard\s*\(\s*state\.busy\b/.test(renderWrapperBody),
+    false,
+    "renderEditorTabWrapper must NEVER pass global `state.busy` into entry.controller.renderCard(...)",
+  );
+
+  // BUG 2: createPerTabViewerController must wire `onRequestCloseTab` -> `tabWorkspace.requestCloseTab(`
+  const viewerFactoryStart = mainSrc.indexOf("function createPerTabViewerController(");
+  assert.notEqual(viewerFactoryStart, -1, "createPerTabViewerController must exist in main.ts");
+  const wikiFactoryStart = mainSrc.indexOf("function createPerTabWikiController(", viewerFactoryStart);
+  assert.notEqual(wikiFactoryStart, -1, "createPerTabWikiController must follow createPerTabViewerController");
+  const viewerFactoryBody = mainSrc.slice(viewerFactoryStart, wikiFactoryStart);
+
+  assert.equal(
+    /onRequestCloseTab\s*:\s*\([^)]*\)\s*=>\s*\{[\s\S]*?tabWorkspace\.requestCloseTab\s*\(/.test(
+      viewerFactoryBody,
+    ),
+    true,
+    "createPerTabViewerController must wire onRequestCloseTab to tabWorkspace.requestCloseTab(...)",
+  );
+});
+
+test("[CLEANUP 3] EditorViewportController.renderCard renders strictly 1 red Close button (header Close Document) and omits duplicate Close inside .editor-save-controls", async () => {
+  const dom = installFakeDom();
+  try {
+    const docId = "doc-cleanup3-editor";
+    const ctrl = new EditorViewportController();
+    await ctrl.openInEmbeddedEditor(docId, "sess-c3", () => {}, {
+      watermarkRequired: true,
+      ipc: {
+        getDocumentWatermarkSpec: async () => ({
+          document_session_id: docId,
+          workspace_id: "ws-1",
+          resource_id: "res-c3",
+          claim_id: "claim-c3",
+          access_mode: "editable",
+          watermark_required: true,
+          watermark_label: "CONFIDENTIAL",
+          user_id: "usr-1",
+          username: "alice@veil.test",
+          session_id: "sess-c3",
+          client_ip: "127.0.0.1",
+          server_time_utc: "2026-12-09T00:00:00Z",
+          server_time_utc_ms: 1_796_774_400_000,
+          opened_at: "2026-12-09T00:00:00Z",
+          claim_expires_at: "2099-01-01T00:00:00Z",
+          server_verified: true,
+        }),
+        editorOpenSession: async () => ({
+          document_session_id: docId,
+          original_filename: "SingleClose.txt",
+          virtual_path: "/SingleClose.txt",
+          format: "txt",
+          dirty: false,
+          revision: 1,
+          plaintext_bytes: 12,
+          plaintext_sha256: "e".repeat(64),
+          modified_at: "2026-12-09T00:00:00Z",
+          content: { format: "txt", text: "Hello single close" },
+          runtime: { health: "ready", active_editor_sessions: 1 },
+        }),
+      },
+    });
+
+    const requestedCloseIds = [];
+    for (const tabbed of [true, false]) {
+      const card = ctrl.renderCard(
+        false,
+        () => {},
+        tabbed
+          ? {
+              onRequestCloseTab: (id) => {
+                requestedCloseIds.push(id);
+              },
+            }
+          : {},
+      );
+
+      const allButtons = card.querySelectorAll("button");
+      const redCloseButtons = allButtons.filter(
+        (b) => b.classList.contains("btn-danger") && /close/i.test(b.textContent),
+      );
+      assert.equal(
+        redCloseButtons.length,
+        1,
+        `EditorViewportController card (tabbed=${tabbed}) must render strictly 1 red Close button`,
+      );
+      assert.equal(redCloseButtons[0].textContent.trim(), "Close Document");
+      assert.equal(redCloseButtons[0].getAttribute("data-editor-action"), "close");
+
+      const actionCloseButtons = card.querySelectorAll('[data-editor-action="close"]');
+      assert.equal(actionCloseButtons.length, 1);
+
+      const saveControlsBar = card.querySelector(".editor-save-controls");
+      assert.ok(saveControlsBar, "Save controls bar must still be rendered");
+      assert.equal(
+        saveControlsBar.querySelectorAll('[data-editor-action="close"]').length,
+        0,
+        ".editor-save-controls must contain 0 duplicate Close buttons inside EditorViewportController",
+      );
+      assert.ok(
+        saveControlsBar.querySelector('[data-editor-action="save"]'),
+        "Save button must remain present in .editor-save-controls",
+      );
+      assert.ok(
+        saveControlsBar.querySelector('[data-editor-action="save-rotate"]'),
+        "Save & Rotate Key button must remain present in .editor-save-controls",
+      );
+
+      if (tabbed) {
+        redCloseButtons[0].click();
+        assert.deepEqual(requestedCloseIds, [docId]);
+      }
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
+
 
 

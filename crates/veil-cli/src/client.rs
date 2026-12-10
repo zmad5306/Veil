@@ -33,6 +33,12 @@ pub const STEP_UP_HEADER: &str = "x-veil-step-up";
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
+/// Maximum accepted JSON response body size from `veil-server` (4 MiB).
+pub const MAX_API_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum accepted error response body size from `veil-server` (64 KiB).
+pub const MAX_API_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
+
 // ---------------------------------------------------------------------------
 // Response DTOs
 // ---------------------------------------------------------------------------
@@ -695,6 +701,12 @@ pub struct UserDevicePublicKeysResponseDto {
     pub user_id: String,
     /// Active registered device public keys for `user_id`.
     pub devices: Vec<UserDevicePublicKeyDto>,
+    /// Next pagination offset when additional active devices exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    /// Indicates whether the server truncated this page and more devices remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -710,6 +722,11 @@ struct AuthCredentialsPayload<'a> {
 #[derive(Serialize)]
 struct RefreshTokenPayload<'a> {
     refresh_token: &'a str,
+}
+
+#[derive(Serialize)]
+struct TotpEnrollPayload<'a> {
+    current_password: &'a str,
 }
 
 #[derive(Serialize)]
@@ -904,6 +921,19 @@ impl VeilApiClient {
         Ok(())
     }
 
+    /// Revokes a session on the server via `POST /v1/auth/logout` authenticated by
+    /// its refresh token (used when the short-lived access token has expired).
+    pub async fn logout_with_refresh(&self, refresh_token: &SecretText) -> Result<(), CliError> {
+        let payload = RefreshTokenPayload {
+            refresh_token: refresh_token.expose_secret(),
+        };
+        let resp = self
+            .send_json(Method::POST, "/v1/auth/logout", None, None, &payload)
+            .await?;
+        ensure_success(resp).await?;
+        Ok(())
+    }
+
     /// Retrieves active session profile metadata via `GET /v1/auth/me`.
     pub async fn me(&self, access_token: &SecretText) -> Result<SessionProfileDto, CliError> {
         let resp = self
@@ -912,17 +942,23 @@ impl VeilApiClient {
         parse_json_response(resp).await
     }
 
-    /// Initiates RFC 6238 TOTP MFA enrollment via `POST /v1/auth/totp/enroll`.
+    /// Initiates RFC 6238 TOTP MFA enrollment via `POST /v1/auth/totp/enroll`
+    /// with fresh primary-factor password verification.
     pub async fn totp_enroll(
         &self,
         access_token: &SecretText,
+        current_password: &SecretText,
     ) -> Result<TotpEnrollmentDto, CliError> {
+        let payload = TotpEnrollPayload {
+            current_password: current_password.expose_secret(),
+        };
         let resp = self
-            .send_empty(
+            .send_json(
                 Method::POST,
                 "/v1/auth/totp/enroll",
                 Some(access_token),
                 None,
+                &payload,
             )
             .await?;
         parse_json_response(resp).await
@@ -1471,7 +1507,7 @@ impl VeilApiClient {
         parse_json_response(resp).await
     }
 
-    /// Fetches active registered X25519 device public keys for `target_user_id` via
+    /// Fetches active registered X25519/PQ device public keys for `target_user_id` via
     /// `GET /v1/users/{user_id}/devices/public-keys`.
     #[allow(clippy::too_many_arguments)]
     pub async fn get_user_device_public_keys(
@@ -1483,15 +1519,48 @@ impl VeilApiClient {
         resource_id: Option<&ResourceId>,
         caller_device_id: &DeviceId,
     ) -> Result<UserDevicePublicKeysResponseDto, CliError> {
+        self.get_user_device_public_keys_page(
+            access_token,
+            step_up_token,
+            target_user_id,
+            workspace_id,
+            resource_id,
+            caller_device_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Fetches a single paginated slice of active registered device public keys for
+    /// `target_user_id` via `GET /v1/users/{user_id}/devices/public-keys`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_user_device_public_keys_page(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        target_user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        caller_device_id: &DeviceId,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> Result<UserDevicePublicKeysResponseDto, CliError> {
         let path = format!("/v1/users/{}/devices/public-keys", target_user_id.as_str());
         let headers = build_auth_headers(Some(access_token), step_up_token)?;
         let url = format!("{}{path}", self.base_url);
-        let mut query_pairs: Vec<(&str, &str)> = vec![
-            ("workspace_id", workspace_id.as_str()),
-            ("device_id", caller_device_id.as_str()),
+        let mut query_pairs: Vec<(&str, String)> = vec![
+            ("workspace_id", workspace_id.as_str().to_owned()),
+            ("device_id", caller_device_id.as_str().to_owned()),
         ];
         if let Some(res_id) = resource_id {
-            query_pairs.push(("resource_id", res_id.as_str()));
+            query_pairs.push(("resource_id", res_id.as_str().to_owned()));
+        }
+        if let Some(limit_val) = limit {
+            query_pairs.push(("limit", limit_val.to_string()));
+        }
+        if let Some(offset_val) = offset {
+            query_pairs.push(("offset", offset_val.to_string()));
         }
 
         let resp = self
@@ -1642,14 +1711,44 @@ async fn ensure_success(resp: Response) -> Result<Response, CliError> {
     Err(parse_error_response(resp).await)
 }
 
+async fn read_bounded_response_bytes(
+    mut resp: Response,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    if let Some(content_len) = resp.content_length()
+        && content_len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+    {
+        return Err(CliError::Transport(format!(
+            "server response body exceeded maximum allowed size of {max_bytes} byte(s)"
+        )));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut body = Zeroizing::new(Vec::with_capacity(initial_cap));
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| sanitize_reqwest_error("response body", &err))?
+    {
+        let remaining = max_bytes.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            return Err(CliError::Transport(format!(
+                "server response body exceeded maximum allowed size of {max_bytes} byte(s)"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok(body)
+}
+
 async fn parse_json_response<T: for<'de> Deserialize<'de>>(resp: Response) -> Result<T, CliError> {
     let resp = ensure_success(resp).await?;
-    let bytes = Zeroizing::new(
-        resp.bytes()
-            .await
-            .map_err(|err| CliError::Transport(format!("failed to read response body: {err}")))?
-            .to_vec(),
-    );
+    let bytes = read_bounded_response_bytes(resp, MAX_API_JSON_RESPONSE_BYTES).await?;
     serde_json::from_slice(bytes.as_slice()).map_err(|_| {
         CliError::Serialization("unexpected JSON structure returned by server".to_owned())
     })
@@ -1663,7 +1762,7 @@ async fn parse_error_response(resp: Response) -> CliError {
         .unwrap_or("request failed")
         .to_owned();
 
-    let Ok(bytes) = resp.bytes().await else {
+    let Ok(bytes) = read_bounded_response_bytes(resp, MAX_API_ERROR_RESPONSE_BYTES).await else {
         return CliError::Server {
             status,
             code: "HTTP_ERROR".to_owned(),
@@ -1672,7 +1771,7 @@ async fn parse_error_response(resp: Response) -> CliError {
         };
     };
 
-    if let Ok(env) = serde_json::from_slice::<ServerErrorEnvelope>(&bytes) {
+    if let Ok(env) = serde_json::from_slice::<ServerErrorEnvelope>(bytes.as_slice()) {
         return CliError::Server {
             status,
             code: env.error.code,
@@ -1960,5 +2059,219 @@ mod tests {
                 "role": "viewer"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_response_reader_enforces_caps_on_chunked_success_and_error_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("/ok-exact ") {
+                        let body = "a".repeat(128);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/ok-oversized-content-length ") {
+                        let body = "b".repeat(256);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/ok-oversized-chunked ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let chunk = "c".repeat(64);
+                        for _ in 0..8 {
+                            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+                            if sock.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    } else if first_line.contains("/err-oversized-chunked ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let chunk = "e".repeat(8 * 1024);
+                        for _ in 0..16 {
+                            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+                            if sock.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+
+        // Exact cap succeeds.
+        let resp = http
+            .get(format!("http://{addr}/ok-exact"))
+            .send()
+            .await
+            .unwrap();
+        let bytes = read_bounded_response_bytes(resp, 128).await.unwrap();
+        assert_eq!(bytes.len(), 128);
+
+        // Oversized Content-Length rejected early.
+        let resp = http
+            .get(format!("http://{addr}/ok-oversized-content-length"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_bounded_response_bytes(resp, 128).await.unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref msg) if msg.contains("128 byte(s)")));
+
+        // Oversized chunked response (no Content-Length) rejected incrementally.
+        let resp = http
+            .get(format!("http://{addr}/ok-oversized-chunked"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.content_length().is_none());
+        let err = read_bounded_response_bytes(resp, 128).await.unwrap_err();
+        assert!(matches!(err, CliError::Transport(ref msg) if msg.contains("128 byte(s)")));
+
+        // Oversized chunked error response (> 64 KiB) falls back cleanly to status-only CliError::Server.
+        let resp = http
+            .get(format!("http://{addr}/err-oversized-chunked"))
+            .send()
+            .await
+            .unwrap();
+        let err = parse_error_response(resp).await;
+        assert!(matches!(
+            err,
+            CliError::Server {
+                status: 500,
+                ref code,
+                ..
+            } if code == "HTTP_ERROR"
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_user_device_public_keys_page_sends_pagination_params_and_deserializes_cursor() {
+        use std::collections::HashMap;
+        use std::net::Ipv4Addr;
+        use std::sync::{Arc, Mutex};
+
+        let seen_queries: Arc<Mutex<Vec<HashMap<String, String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_queries);
+
+        let app = axum::Router::new().route(
+            "/v1/users/{user_id}/devices/public-keys",
+            axum::routing::get(
+                move |axum::extract::Path(user_id): axum::extract::Path<String>,
+                      axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| {
+                    let seen_clone = Arc::clone(&seen_clone);
+                    async move {
+                        let offset = params
+                            .get("offset")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        seen_clone.lock().unwrap().push(params);
+                        if offset == 0 {
+                            axum::Json(serde_json::json!({
+                                "user_id": user_id,
+                                "devices": [],
+                                "next_offset": 2,
+                                "truncated": true
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "user_id": user_id,
+                                "devices": []
+                            }))
+                        }
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}")).unwrap();
+        let access_token = SecretText::new("access-token");
+        let step_up_token = SecretText::new("step-up-token");
+        let ws_id = WorkspaceId::new("ws_page").unwrap();
+        let res_id = ResourceId::new("res_page").unwrap();
+        let target_user = UserId::new("usr_bob").unwrap();
+        let caller_dev = DeviceId::new("dev_alice").unwrap();
+
+        let page1 = client
+            .get_user_device_public_keys_page(
+                &access_token,
+                Some(&step_up_token),
+                &target_user,
+                &ws_id,
+                Some(&res_id),
+                &caller_dev,
+                Some(2),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1.next_offset, Some(2));
+        assert_eq!(page1.truncated, Some(true));
+
+        let page2 = client
+            .get_user_device_public_keys_page(
+                &access_token,
+                Some(&step_up_token),
+                &target_user,
+                &ws_id,
+                Some(&res_id),
+                &caller_dev,
+                Some(2),
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.next_offset, None);
+        assert_eq!(page2.truncated, None);
+
+        server_handle.abort();
+
+        let queries = seen_queries.lock().unwrap();
+        assert_eq!(queries.len(), 2);
+        assert_eq!(queries[0].get("limit").map(String::as_str), Some("2"));
+        assert_eq!(queries[0].get("offset").map(String::as_str), Some("0"));
+        assert_eq!(queries[1].get("limit").map(String::as_str), Some("2"));
+        assert_eq!(queries[1].get("offset").map(String::as_str), Some("2"));
     }
 }

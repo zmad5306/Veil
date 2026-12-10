@@ -24,6 +24,11 @@ import {
 export const SHARE_PERMISSION_DENIED_MESSAGE =
   "Only workspace owners and admins can manage sharing for this document.";
 
+export const SHARE_SELF_ERROR_MESSAGE =
+  "You already have access to this document.";
+
+export const SHARE_RECIPIENT_USER_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
 export interface ShareDocumentTarget {
   workspaceId: string;
   resourceId: string;
@@ -46,8 +51,11 @@ export interface ShareModalDeps {
     actionFn: () => Promise<T>,
   ) => Promise<T>;
   getDeviceId: () => string | undefined;
+  getCurrentUserId: () => string | undefined;
   onStateChanged: () => void;
   onToast: (message: string, tone?: ToastTone) => void;
+  onSessionEnded?: () => void;
+  cancelJitPrompt?: (reason: string) => void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -67,10 +75,16 @@ function el<K extends keyof HTMLElementTagNameMap>(
 
 export function formatShareRoleLabel(role: string): string {
   const normalized = role.trim().toLowerCase();
-  if (normalized === "editor") {
-    return "Can edit";
+  switch (normalized) {
+    case "owner":
+      return "Owner";
+    case "admin":
+      return "Admin";
+    case "editor":
+      return "Can edit";
+    default:
+      return "Can view";
   }
-  return "Can view";
 }
 
 export function formatWorkspaceRoleLabel(role: string | undefined): string {
@@ -122,6 +136,9 @@ export function formatFriendlyShareError(
   }
   const parsed = parseIpcError(err);
   if (parsed) {
+    if (parsed.code === "share_partial_failure") {
+      return "Access was partially updated, but saving the permission level did not finish. The access list has been refreshed — please review and try again.";
+    }
     if (parsed.code === "TOTP_ENROLLMENT_REQUIRED") {
       return "Two-factor authentication must be set up on your account before managing sharing.";
     }
@@ -198,6 +215,47 @@ export function formatFriendlyShareError(
   return "Unable to share this document right now. Please try again.";
 }
 
+function isFocusableElement(node: HTMLElement): boolean {
+  const tag = (node.tagName ?? "").toUpperCase();
+  const disabled = (node as HTMLButtonElement).disabled === true;
+  if (disabled) {
+    return false;
+  }
+  if (
+    tag === "BUTTON" ||
+    tag === "INPUT" ||
+    tag === "SELECT" ||
+    tag === "TEXTAREA" ||
+    tag === "SUMMARY"
+  ) {
+    return true;
+  }
+  if (tag === "A" && node.getAttribute("href") !== null) {
+    return true;
+  }
+  const tabIndexAttr = node.getAttribute("tabindex");
+  if (tabIndexAttr !== null) {
+    const parsed = Number.parseInt(tabIndexAttr, 10);
+    return !Number.isNaN(parsed) && parsed >= 0;
+  }
+  return false;
+}
+
+function collectFocusableElements(root: HTMLElement): HTMLElement[] {
+  const results: HTMLElement[] = [];
+  const walk = (parent: HTMLElement): void => {
+    const children = Array.from(parent.children ?? []) as HTMLElement[];
+    for (const child of children) {
+      if (isFocusableElement(child)) {
+        results.push(child);
+      }
+      walk(child);
+    }
+  };
+  walk(root);
+  return results;
+}
+
 export class ShareModalController {
   private readonly deps: ShareModalDeps;
   private target: ShareDocumentTarget | null = null;
@@ -213,7 +271,10 @@ export class ShareModalController {
   private selectedRole: DocumentShareRole = "viewer";
   private inheritedExpanded = false;
   private pendingInitialFocus = false;
+  private pendingRecipientInputFocus = false;
   private modalGeneration = 0;
+  private activeJitRequests = 0;
+  private previouslyFocusedElement: HTMLElement | null = null;
 
   constructor(deps: ShareModalDeps) {
     this.deps = deps;
@@ -231,7 +292,28 @@ export class ShareModalController {
     return this.target?.workspaceId ?? null;
   }
 
+  private async runOwnedJitAuth<T>(
+    options: JitAuthActionOptions,
+    actionFn: () => Promise<T>,
+  ): Promise<T> {
+    this.activeJitRequests += 1;
+    try {
+      return await this.deps.runWithJitAuth(options, actionFn);
+    } finally {
+      this.activeJitRequests = Math.max(0, this.activeJitRequests - 1);
+    }
+  }
+
   open(target: ShareDocumentTarget): Promise<void> {
+    if (!this.target && typeof document !== "undefined") {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && typeof active.focus === "function") {
+        this.previouslyFocusedElement = active;
+      }
+    }
+    if (this.activeJitRequests > 0) {
+      this.deps.cancelJitPrompt?.("share_modal_reopened");
+    }
     this.modalGeneration += 1;
     const generation = this.modalGeneration;
     this.target = { ...target };
@@ -247,15 +329,22 @@ export class ShareModalController {
     this.selectedRole = "viewer";
     this.inheritedExpanded = false;
     this.pendingInitialFocus = true;
+    this.pendingRecipientInputFocus = false;
     this.deps.onStateChanged();
 
     return this.loadAccessList(generation, true);
   }
 
-  close(): void {
+  close(reason = "share_modal_closed"): void {
     if (!this.target) {
       return;
     }
+    if (this.activeJitRequests > 0) {
+      this.deps.cancelJitPrompt?.(reason);
+    }
+    const restoreTarget = this.previouslyFocusedElement;
+    this.previouslyFocusedElement = null;
+
     this.modalGeneration += 1;
     this.target = null;
     this.accessList = null;
@@ -270,7 +359,16 @@ export class ShareModalController {
     this.selectedRole = "viewer";
     this.inheritedExpanded = false;
     this.pendingInitialFocus = false;
+    this.pendingRecipientInputFocus = false;
     this.deps.onStateChanged();
+
+    if (
+      restoreTarget &&
+      typeof restoreTarget.focus === "function" &&
+      restoreTarget.isConnected !== false
+    ) {
+      restoreTarget.focus();
+    }
   }
 
   private isCurrentGeneration(generation: number): boolean {
@@ -298,7 +396,7 @@ export class ShareModalController {
     this.deps.onStateChanged();
 
     try {
-      const response = await this.deps.runWithJitAuth(
+      const response = await this.runOwnedJitAuth(
         {
           actionContext: `manage sharing for '${activeTarget.filename}'`,
           requiresStepUp: true,
@@ -337,7 +435,7 @@ export class ShareModalController {
       }
       if (isJitAuthCancelledError(err)) {
         if (closeOnJitCancel && this.accessList === null) {
-          this.close();
+          this.close("jit_cancelled");
           return;
         }
         this.loading = false;
@@ -346,12 +444,16 @@ export class ShareModalController {
             previousLoadError ??
             "Two-factor verification is required to load sharing settings.";
           this.pendingInitialFocus = true;
+        } else {
+          this.loadError =
+            "Changes were saved, but the access list could not be refreshed because verification was cancelled.";
         }
         this.deps.onStateChanged();
         return;
       }
       if (isSessionEndedError(err)) {
-        this.close();
+        this.close("session_ended");
+        this.deps.onSessionEnded?.();
         return;
       }
       this.loading = false;
@@ -376,6 +478,21 @@ export class ShareModalController {
     const recipientUserId = this.recipientDraft.trim();
     if (!recipientUserId) {
       this.actionError = "Enter a user ID to share this document.";
+      this.pendingRecipientInputFocus = true;
+      this.deps.onStateChanged();
+      return;
+    }
+    if (!SHARE_RECIPIENT_USER_ID_PATTERN.test(recipientUserId)) {
+      this.actionError =
+        "Enter a valid user ID (letters, numbers, hyphens, or underscores only).";
+      this.pendingRecipientInputFocus = true;
+      this.deps.onStateChanged();
+      return;
+    }
+    const currentUserId = this.deps.getCurrentUserId()?.trim();
+    if (currentUserId && recipientUserId === currentUserId) {
+      this.actionError = SHARE_SELF_ERROR_MESSAGE;
+      this.pendingRecipientInputFocus = true;
       this.deps.onStateChanged();
       return;
     }
@@ -388,7 +505,7 @@ export class ShareModalController {
     this.deps.onStateChanged();
 
     try {
-      const response = await this.deps.runWithJitAuth(
+      const response = await this.runOwnedJitAuth(
         {
           actionContext: `share '${activeTarget.filename}'`,
           requiresVault: true,
@@ -434,22 +551,34 @@ export class ShareModalController {
         return;
       }
       if (isSessionEndedError(err)) {
-        this.close();
+        this.close("session_ended");
+        this.deps.onSessionEnded?.();
         return;
       }
       if (isForbiddenError(err)) {
         this.permissionDenied = true;
         this.actionError = null;
-      } else {
-        this.actionError = formatFriendlyShareError(err, "share");
+        this.deps.onStateChanged();
+        return;
       }
+      const parsed = parseIpcError(err);
+      this.actionError = formatFriendlyShareError(err, "share");
       this.deps.onStateChanged();
+      if (parsed?.code === "share_partial_failure") {
+        await this.loadAccessList(generation, false);
+      }
     }
   }
 
   private async handleRevokeGrant(recipientUserId: string): Promise<void> {
     const activeTarget = this.target;
     if (!activeTarget || this.isBusy() || this.permissionDenied) {
+      return;
+    }
+    const currentUserId = this.deps.getCurrentUserId()?.trim();
+    if (currentUserId && recipientUserId === currentUserId) {
+      this.actionError = "You cannot remove your own access to this document.";
+      this.deps.onStateChanged();
       return;
     }
 
@@ -459,7 +588,7 @@ export class ShareModalController {
     this.deps.onStateChanged();
 
     try {
-      const response = await this.deps.runWithJitAuth(
+      const response = await this.runOwnedJitAuth(
         {
           actionContext: `remove access to '${activeTarget.filename}'`,
           requiresStepUp: true,
@@ -496,7 +625,8 @@ export class ShareModalController {
         return;
       }
       if (isSessionEndedError(err)) {
-        this.close();
+        this.close("session_ended");
+        this.deps.onSessionEnded?.();
         return;
       }
       if (isForbiddenError(err)) {
@@ -522,7 +652,7 @@ export class ShareModalController {
     backdrop.setAttribute("data-share-modal", "true");
     backdrop.addEventListener("click", (event) => {
       if (event.target === backdrop && !this.isBusy()) {
-        this.close();
+        this.close("backdrop");
       }
     });
 
@@ -530,6 +660,39 @@ export class ShareModalController {
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("aria-labelledby", "share-modal-title");
+    dialog.tabIndex = -1;
+    dialog.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key !== "Tab") {
+        return;
+      }
+      const focusable = collectFocusableElements(dialog);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        if (typeof dialog.focus === "function") {
+          dialog.focus();
+        }
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) {
+        return;
+      }
+      const active =
+        typeof document !== "undefined"
+          ? (document.activeElement as HTMLElement | null)
+          : null;
+      const activeIdx = active ? focusable.indexOf(active) : -1;
+      if (event.shiftKey) {
+        if (activeIdx <= 0) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (activeIdx === -1 || activeIdx >= focusable.length - 1) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
 
     // Header
     const header = el("div", "hub-modal-header");
@@ -554,7 +717,7 @@ export class ShareModalController {
     closeBtn.appendChild(createNavIcon("close", "veil-icon-sm"));
     closeBtn.addEventListener("click", () => {
       if (!this.isBusy()) {
-        this.close();
+        this.close("close_button");
       }
     });
     header.appendChild(closeBtn);
@@ -619,7 +782,7 @@ export class ShareModalController {
         body.appendChild(alertEl);
       }
 
-      // Inline refresh failure alert when a post-mutation refresh fails
+      // Inline refresh failure alert when a post-mutation refresh fails or is cancelled
       if (this.loadError) {
         const refreshAlert = el("div", "jit-inline-error share-refresh-error");
         refreshAlert.setAttribute("role", "alert");
@@ -644,10 +807,10 @@ export class ShareModalController {
 
       // 2. People with direct access
       const grants = this.accessList.document_grants;
-      body.appendChild(this.renderDirectAccessSection(grants));
+      const members = this.accessList.workspace_members;
+      body.appendChild(this.renderDirectAccessSection(grants, members));
 
       // 3. Workspace members (inherited)
-      const members = this.accessList.workspace_members;
       body.appendChild(this.renderWorkspaceMembersSection(members));
     }
 
@@ -661,7 +824,7 @@ export class ShareModalController {
     doneBtn.disabled = this.isBusy();
     doneBtn.addEventListener("click", () => {
       if (!this.isBusy()) {
-        this.close();
+        this.close("done_button");
       }
     });
     footer.appendChild(doneBtn);
@@ -669,13 +832,17 @@ export class ShareModalController {
 
     backdrop.appendChild(dialog);
 
-    if (this.pendingInitialFocus) {
+    if (this.pendingInitialFocus || this.pendingRecipientInputFocus) {
+      const wantsRecipient = this.pendingRecipientInputFocus;
       this.pendingInitialFocus = false;
+      this.pendingRecipientInputFocus = false;
       const focusGeneration = this.modalGeneration;
       const focusTarget: HTMLElement =
         recipientInputEl && !recipientInputEl.disabled
           ? recipientInputEl
-          : closeBtn;
+          : wantsRecipient
+            ? dialog
+            : closeBtn;
       queueMicrotask(() => {
         if (
           this.isCurrentGeneration(focusGeneration) &&
@@ -707,6 +874,8 @@ export class ShareModalController {
     userInput.type = "text";
     userInput.placeholder = "User ID (e.g. usr_...)";
     userInput.value = this.recipientDraft;
+    userInput.maxLength = 128;
+    userInput.setAttribute("maxlength", "128");
     userInput.autocomplete = "off";
     userInput.spellcheck = false;
     userInput.disabled = this.isBusy();
@@ -754,6 +923,7 @@ export class ShareModalController {
 
   private renderDirectAccessSection(
     grants: DocumentAccessGrantDto[],
+    workspaceMembers: DocumentAccessGrantDto[],
   ): HTMLElement {
     const section = el("section", "hub-modal-section share-section");
     section.setAttribute("data-share-section", "direct");
@@ -772,44 +942,69 @@ export class ShareModalController {
       return section;
     }
 
+    const currentUserId = this.deps.getCurrentUserId()?.trim();
+    const workspaceMemberIds = new Set(workspaceMembers.map((m) => m.user_id));
+
     const list = el("ul", "share-access-list");
     list.setAttribute("data-share-direct-list", "true");
 
     for (const grant of grants) {
+      const isSelf = Boolean(currentUserId && grant.user_id === currentUserId);
+      const isWorkspaceMember = workspaceMemberIds.has(grant.user_id);
+
       const row = el("li", "share-access-row");
       row.setAttribute("data-share-grant-user", grant.user_id);
 
       const identity = el("div", "share-access-identity");
       identity.appendChild(el("span", "share-user-id", grant.user_id));
+      if (isSelf) {
+        const selfTag = el("span", "share-self-tag", "(You)");
+        selfTag.setAttribute("data-share-self", "true");
+        identity.appendChild(selfTag);
+      }
+      if (isWorkspaceMember) {
+        const wsBadge = el(
+          "span",
+          "share-role-badge share-role-badge-inherited",
+          "Workspace member",
+        );
+        wsBadge.setAttribute("data-share-also-workspace-member", "true");
+        identity.appendChild(wsBadge);
+      }
       row.appendChild(identity);
 
       const controls = el("div", "share-access-controls");
+      const normalizedRole = grant.role.trim().toLowerCase();
       const roleClass =
-        grant.role.trim().toLowerCase() === "editor"
+        normalizedRole === "editor" ||
+        normalizedRole === "admin" ||
+        normalizedRole === "owner"
           ? "share-role-badge share-role-badge-editor"
           : "share-role-badge share-role-badge-viewer";
       controls.appendChild(
         el("span", roleClass, formatShareRoleLabel(grant.role)),
       );
 
-      const isRevokingThis = this.revokingUserId === grant.user_id;
-      const removeBtn = el(
-        "button",
-        "btn btn-secondary btn-sm share-remove-btn",
-        isRevokingThis ? "Removing…" : "Remove",
-      );
-      removeBtn.type = "button";
-      removeBtn.disabled = this.isBusy();
-      removeBtn.setAttribute("data-share-action", "revoke");
-      removeBtn.setAttribute("data-share-user-id", grant.user_id);
-      removeBtn.setAttribute(
-        "aria-label",
-        `Remove access for ${grant.user_id}`,
-      );
-      removeBtn.addEventListener("click", () => {
-        void this.handleRevokeGrant(grant.user_id);
-      });
-      controls.appendChild(removeBtn);
+      if (!isSelf) {
+        const isRevokingThis = this.revokingUserId === grant.user_id;
+        const removeBtn = el(
+          "button",
+          "btn btn-secondary btn-sm share-remove-btn",
+          isRevokingThis ? "Removing…" : "Remove",
+        );
+        removeBtn.type = "button";
+        removeBtn.disabled = this.isBusy();
+        removeBtn.setAttribute("data-share-action", "revoke");
+        removeBtn.setAttribute("data-share-user-id", grant.user_id);
+        removeBtn.setAttribute(
+          "aria-label",
+          `Remove access for ${grant.user_id}`,
+        );
+        removeBtn.addEventListener("click", () => {
+          void this.handleRevokeGrant(grant.user_id);
+        });
+        controls.appendChild(removeBtn);
+      }
 
       row.appendChild(controls);
       list.appendChild(row);
@@ -850,14 +1045,23 @@ export class ShareModalController {
         el("p", "share-empty-state", "No workspace-wide members found."),
       );
     } else {
+      const currentUserId = this.deps.getCurrentUserId()?.trim();
       const list = el("ul", "share-access-list share-inherited-list");
       list.setAttribute("data-share-inherited-list", "true");
       for (const member of members) {
+        const isSelf = Boolean(
+          currentUserId && member.user_id === currentUserId,
+        );
         const row = el("li", "share-access-row share-access-row-readonly");
         row.setAttribute("data-share-member-user", member.user_id);
 
         const identity = el("div", "share-access-identity");
         identity.appendChild(el("span", "share-user-id", member.user_id));
+        if (isSelf) {
+          const selfTag = el("span", "share-self-tag", "(You)");
+          selfTag.setAttribute("data-share-self", "true");
+          identity.appendChild(selfTag);
+        }
         row.appendChild(identity);
 
         const controls = el("div", "share-access-controls");

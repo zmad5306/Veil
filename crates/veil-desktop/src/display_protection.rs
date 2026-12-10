@@ -1526,6 +1526,7 @@ mod tests {
             sync_root: None,
             storage_backend: crate::state::StorageBackendConfig::default(),
             sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+            keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: veil_crypto::KdfParams::new(1024, 1, 1).expect("kdf params"),
         };

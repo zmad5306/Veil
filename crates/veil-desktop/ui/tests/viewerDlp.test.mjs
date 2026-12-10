@@ -3329,6 +3329,178 @@ test("[#150 L3] live dual-watermark Split View runtime isolates tamper on Pane A
   }
 });
 
+test("[BUG 2] SecureViewerController Close invokes onRequestCloseTab synchronously for active and loading docs without waiting on async teardown, and falls back to closeActiveDocument standalone", async () => {
+  const env = installMockDomEnvironment();
+  ensureOfflinePdfWorkerConfigured();
+
+  // Case A: Active loaded PDF with `onRequestCloseTab` wired and a pending/never-resolving `closeViewOnlyDocument` IPC
+  const requestedActive = [];
+  let activeIpcCloseCalls = 0;
+  let activeClosedCallbacks = 0;
+  const activeViewer = new SecureViewerController(
+    {
+      onRequestCloseTab: (docId) => {
+        requestedActive.push(docId);
+      },
+      onDocumentClosed: () => {
+        activeClosedCallbacks += 1;
+      },
+    },
+    {
+      openViewOnlyDescriptor: async (req) =>
+        makeDescriptor({
+          document_session_id: req.document_session_id,
+          display_name: "Quarterly.pdf",
+        }),
+      fetchViewOnlyPayload: async () =>
+        buildHelveticaTwoPagePdf("QUARTERLY REPORT", "PAGE 2"),
+      closeViewOnlyDocument: async () => {
+        activeIpcCloseCalls += 1;
+        return new Promise(() => {});
+      },
+    },
+  );
+
+  // Case B: Mid-load PDF (`loadingDocumentSessionId` set, `activeDescriptor === null`) with `onRequestCloseTab` wired
+  let resolveLoadingDescriptor = null;
+  const requestedLoading = [];
+  let loadingIpcCloseCalls = 0;
+  const loadingViewer = new SecureViewerController(
+    {
+      onRequestCloseTab: (docId) => {
+        requestedLoading.push(docId);
+      },
+    },
+    {
+      openViewOnlyDescriptor: async (req) =>
+        new Promise((resolve) => {
+          resolveLoadingDescriptor = () =>
+            resolve(
+              makeDescriptor({
+                document_session_id: req.document_session_id,
+                display_name: "Loading.pdf",
+              }),
+            );
+        }),
+      fetchViewOnlyPayload: async () =>
+        buildHelveticaTwoPagePdf("LOADING DOC", "PAGE 2"),
+      closeViewOnlyDocument: async () => {
+        loadingIpcCloseCalls += 1;
+        return { document_session_id: "doc-viewer-loading", closed: true };
+      },
+    },
+  );
+
+  // Case C: Standalone fallback (no `onRequestCloseTab` wired) -> still invokes closeActiveDocument + IPC + onDocumentClosed
+  const standaloneIpcCloseArgs = [];
+  const standaloneClosedResults = [];
+  const standaloneViewer = new SecureViewerController(
+    {
+      onDocumentClosed: (res) => {
+        standaloneClosedResults.push(res);
+      },
+    },
+    {
+      openViewOnlyDescriptor: async (req) =>
+        makeDescriptor({
+          document_session_id: req.document_session_id,
+          display_name: "Standalone.pdf",
+        }),
+      fetchViewOnlyPayload: async () =>
+        buildHelveticaTwoPagePdf("STANDALONE DOC", "PAGE 2"),
+      closeViewOnlyDocument: async (req) => {
+        standaloneIpcCloseArgs.push(req);
+        return {
+          document_session_id: req.document_session_id,
+          closed: true,
+        };
+      },
+    },
+  );
+
+  try {
+    // --- Verify Case A (active document) ---
+    const activeDesc = await activeViewer.openDocument("doc-viewer-active", "sess-bug2");
+    assert.equal(activeDesc?.document_session_id, "doc-viewer-active");
+    const activeCloseBtn = findElementsByTag(activeViewer.getElement(), "button").find(
+      (b) => b.getAttribute("data-viewer-close-btn") === "true",
+    );
+    assert.ok(activeCloseBtn, "SecureViewerController must tag its toolbar Close button with data-viewer-close-btn='true'");
+    assert.equal(activeCloseBtn.textContent, "Close");
+
+    // Click synchronously: onRequestCloseTab MUST fire immediately on the click tick without invoking IPC.
+    activeCloseBtn.dispatch("click", makeEvent(), false);
+    assert.deepEqual(
+      requestedActive,
+      ["doc-viewer-active"],
+      "clicking Close on an active viewer tab must invoke onRequestCloseTab synchronously",
+    );
+    assert.equal(
+      activeIpcCloseCalls,
+      0,
+      "clicking Close with onRequestCloseTab wired must NOT directly call closeViewOnlyDocument IPC",
+    );
+    assert.equal(
+      activeClosedCallbacks,
+      0,
+      "clicking Close with onRequestCloseTab wired must NOT wait on closeActiveDocument -> onDocumentClosed",
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(activeIpcCloseCalls, 0);
+    assert.equal(activeClosedCallbacks, 0);
+
+    // --- Verify Case B (loading state: loadingDocumentSessionId set, activeDescriptor === null) ---
+    const loadingOpenPromise = loadingViewer.openDocument("doc-viewer-loading", "sess-bug2");
+    assert.equal(loadingViewer.getActiveDocumentSessionId(), null);
+    assert.equal(loadingViewer.getDisplayedDocumentSessionId(), "doc-viewer-loading");
+    const loadingCloseBtn = findElementsByTag(loadingViewer.getElement(), "button").find(
+      (b) => b.getAttribute("data-viewer-close-btn") === "true",
+    );
+    assert.ok(loadingCloseBtn);
+
+    loadingCloseBtn.dispatch("click", makeEvent(), false);
+    assert.deepEqual(
+      requestedLoading,
+      ["doc-viewer-loading"],
+      "clicking Close while viewer is still loading must invoke onRequestCloseTab synchronously with loadingDocumentSessionId",
+    );
+    assert.equal(loadingIpcCloseCalls, 0);
+
+    await loadingViewer.purgeLocalOnly("test_cleanup_loading");
+    if (resolveLoadingDescriptor) {
+      resolveLoadingDescriptor();
+    }
+    await loadingOpenPromise;
+
+    // --- Verify Case C (standalone fallback without onRequestCloseTab) ---
+    const standaloneDesc = await standaloneViewer.openDocument("doc-viewer-standalone", "sess-bug2");
+    assert.equal(standaloneDesc?.document_session_id, "doc-viewer-standalone");
+    const standaloneCloseBtn = findElementsByTag(standaloneViewer.getElement(), "button").find(
+      (b) => b.getAttribute("data-viewer-close-btn") === "true",
+    );
+    assert.ok(standaloneCloseBtn);
+
+    standaloneCloseBtn.dispatch("click", makeEvent(), false);
+    // Allow async purgeLocalOnly + closeViewOnlyDocument IPC to settle.
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.deepEqual(standaloneIpcCloseArgs, [
+      { document_session_id: "doc-viewer-standalone" },
+    ]);
+    assert.equal(standaloneClosedResults.length, 1);
+    assert.equal(standaloneClosedResults[0]?.document_session_id, "doc-viewer-standalone");
+    assert.equal(standaloneViewer.getActiveDocumentSessionId(), null);
+  } finally {
+    await activeViewer.purgeLocalOnly("test_cleanup_active");
+    activeViewer.dispose();
+    loadingViewer.dispose();
+    standaloneViewer.dispose();
+    env.restore();
+  }
+});
+
+
 
 
 

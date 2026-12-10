@@ -61,6 +61,7 @@ import {
 import { createNavIcon, createVeilLogoMark } from "./icons";
 import {
   ContextualModalController,
+  formatLogoutFeedback,
   isJitAuthCancelledError,
   JitAuthCoordinator,
   renderAuthWizardCard,
@@ -255,10 +256,17 @@ const shareModal = new ShareModalController({
   revokeDocumentAccess,
   runWithJitAuth,
   getDeviceId: () => workspaceBrowser.getActiveDeviceId(),
+  getCurrentUserId: () => state.session?.user_id,
   onStateChanged: () => {
     render();
   },
   onToast: showToast,
+  onSessionEnded: () => {
+    void refreshSnapshot();
+  },
+  cancelJitPrompt: (reason) => {
+    jitAuth.cancelActivePrompt(reason);
+  },
 });
 
 const printDlpCoordinator = getSharedPrintAndDlpCoordinator();
@@ -448,7 +456,11 @@ function refreshTabHeaderAndStatus(docId: string): void {
 }
 
 function renderEditorTabWrapper(entry: Extract<OpenDocumentTabEntry, { kind: "editor" }>): void {
-  const card = entry.controller.renderCard(state.busy, () => {
+  // Pass `false` for global outer busy so persistent editor tab panes are never
+  // frozen by `runAction`'s `state.busy` during initial open or unrelated hub/sibling
+  // tab actions. `EditorViewportController` and `EditorSaveControlsController` manage
+  // their own per-tab busy state for save/edit/health actions.
+  const card = entry.controller.renderCard(false, () => {
     renderEditorTabWrapper(entry);
     refreshTabHeaderAndStatus(entry.docId);
   }, {
@@ -605,6 +617,9 @@ function createPerTabViewerController(docId: string): SecureViewerController {
     onDocumentClosed: () => {
       cleanupClosedTabLocally(docId);
       void refreshSnapshot();
+    },
+    onRequestCloseTab: (targetDocId) => {
+      void tabWorkspace.requestCloseTab(targetDocId);
     },
     onViewportOpen: (documentSessionId) => {
       mountPerTabWatermarkForHost(
@@ -1106,6 +1121,7 @@ const workspaceBrowser = new WorkspaceBrowserController({
   setBanner,
   showToast,
   openContextualModal: (cfg) => {
+    shareModal.close("contextual_modal");
     contextualModal.open(cfg);
   },
   runWithJitAuth,
@@ -1815,7 +1831,7 @@ async function handleWorkspacePurge(
   preserveWorkspaceId?: string,
 ): Promise<void> {
   if (preserveWorkspaceId === undefined) {
-    shareModal.close();
+    shareModal.close(`workspace_purge:${reason}`);
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode(reason);
     if (state.session) {
@@ -1830,7 +1846,7 @@ async function handleWorkspacePurge(
 
   const activeShareWs = shareModal.getActiveWorkspaceId();
   if (activeShareWs !== null && activeShareWs !== preserveWorkspaceId) {
-    shareModal.close();
+    shareModal.close(`workspace_purge:${reason}`);
   }
 
   const currentDocs = state.session?.open_document_sessions ?? [];
@@ -1894,11 +1910,14 @@ async function refreshSnapshot(
     state.sessionRefreshFailed = false;
   }
   if (session.status !== "authenticated") {
-    shareModal.close();
+    shareModal.close("session_inactive");
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
     await purgeAllTabsAndExitFocusMode("session_inactive");
   } else {
+    if (prevSessionId && session.session_id !== prevSessionId) {
+      shareModal.close("session_changed");
+    }
     const activeIds = new Set(
       session.open_document_sessions.map((d) => d.document_session_id),
     );
@@ -2077,6 +2096,7 @@ function getUnsavedDocumentFilenames(): string[] {
 
 async function handleReauthenticate(): Promise<void> {
   state.settingsModalOpen = false;
+  shareModal.close("reauthenticate");
   const dirtyFilenames = getUnsavedDocumentFilenames();
   if (dirtyFilenames.length > 0) {
     contextualModal.open({
@@ -3264,9 +3284,11 @@ async function handleLogout(): Promise<void> {
     const tabPurgePromise = purgeAllTabsAndExitFocusMode("logout");
     render();
     await tabPurgePromise;
-    await logout();
+    const result = await logout();
     await refreshSnapshot();
-    showToast("Signed out", "info");
+    const feedback = formatLogoutFeedback(result);
+    setBanner(feedback.bannerNotice, null);
+    showToast(feedback.toastMessage, feedback.toastTone);
   });
 }
 

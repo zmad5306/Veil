@@ -1424,17 +1424,19 @@ pub fn encrypt_bytes(
 }
 
 /// Encrypts a small in-memory secret slice (such as a 32-byte or 96-byte device private key
-/// payload) keeping the temporary encryption scratch and AAD buffers swap-pinned via
-/// [`MemoryLockPolicy::BestEffort`].
+/// payload) keeping the temporary encryption scratch and AAD buffers swap-pinned via the
+/// caller-specified [`MemoryLockPolicy`].
 ///
-/// Produces standard Veil AEAD wire framing interoperable with both [`decrypt_bytes`] and
-/// [`decrypt_bytes_pinned`], while sizing the chunk buffer tightly (`plaintext.len().clamp(16, 65536)`)
-/// so small secrets consume at most a single pinned OS page.
-pub fn encrypt_bytes_pinned(
+/// Produces standard Veil AEAD wire framing interoperable with [`decrypt_bytes`],
+/// [`decrypt_bytes_pinned`], and [`decrypt_bytes_with_policy`], while sizing the chunk buffer
+/// tightly (`plaintext.len().clamp(16, 65536)`) so small secrets consume at most a single pinned
+/// OS page.
+pub fn encrypt_bytes_with_policy(
     cipher_suite: CipherSuite,
     key: &PayloadKey,
     aad: &[u8],
     plaintext: &[u8],
+    policy: MemoryLockPolicy,
 ) -> Result<Vec<u8>, CryptoError> {
     let chunk_size = plaintext.len().clamp(MIN_CHUNK_SIZE, DEFAULT_CHUNK_SIZE);
     let estimated_chunks = (plaintext.len() / chunk_size).saturating_add(1);
@@ -1448,11 +1450,33 @@ pub fn encrypt_bytes_pinned(
         key,
         aad,
         chunk_size,
-        MemoryLockPolicy::BestEffort,
+        policy,
         Cursor::new(plaintext),
         &mut out,
     )?;
     Ok(out)
+}
+
+/// Encrypts a small in-memory secret slice (such as a 32-byte or 96-byte device private key
+/// payload) keeping the temporary encryption scratch and AAD buffers swap-pinned via
+/// [`MemoryLockPolicy::BestEffort`].
+///
+/// Produces standard Veil AEAD wire framing interoperable with both [`decrypt_bytes`] and
+/// [`decrypt_bytes_pinned`], while sizing the chunk buffer tightly (`plaintext.len().clamp(16, 65536)`)
+/// so small secrets consume at most a single pinned OS page.
+pub fn encrypt_bytes_pinned(
+    cipher_suite: CipherSuite,
+    key: &PayloadKey,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    encrypt_bytes_with_policy(
+        cipher_suite,
+        key,
+        aad,
+        plaintext,
+        MemoryLockPolicy::BestEffort,
+    )
 }
 
 /// Encrypts an in-memory binary slice using an explicit `chunk_size` and fresh CSPRNG nonce.
@@ -1492,6 +1516,21 @@ pub fn decrypt_bytes(
     decrypt_slice_to_secret_buffer(key, aad, ciphertext)
 }
 
+/// Authenticates and decrypts a small in-memory secret payload directly into a
+/// [`ZeroizingPlaintext`] ([`SecretBuffer`]) using the caller-specified [`MemoryLockPolicy`].
+///
+/// When `policy == MemoryLockPolicy::Required`, all intermediate AEAD buffers and the returned
+/// plaintext buffer fail closed with [`CryptoError::MemoryLockFailed`] if OS page locking
+/// (`mlock` / `VirtualLock`) is denied.
+pub fn decrypt_bytes_with_policy(
+    key: &PayloadKey,
+    aad: &[u8],
+    ciphertext: &[u8],
+    policy: MemoryLockPolicy,
+) -> Result<ZeroizingPlaintext, CryptoError> {
+    decrypt_slice_to_secret_buffer_with_policy(key, aad, ciphertext, policy)
+}
+
 /// Authenticates and decrypts a small in-memory secret payload directly into a swap-pinned
 /// [`ZeroizingPlaintext`] ([`SecretBuffer`]) using [`MemoryLockPolicy::BestEffort`].
 ///
@@ -1502,7 +1541,7 @@ pub fn decrypt_bytes_pinned(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<ZeroizingPlaintext, CryptoError> {
-    decrypt_slice_to_secret_buffer_with_policy(key, aad, ciphertext, MemoryLockPolicy::BestEffort)
+    decrypt_bytes_with_policy(key, aad, ciphertext, MemoryLockPolicy::BestEffort)
 }
 
 /// Re-encrypts `ciphertext` under the same [`PayloadKey`] and [`CipherSuite`] with a freshly
@@ -2074,6 +2113,79 @@ mod tests {
             MemoryLockPolicy::BestEffort
         );
         assert_eq!(decrypted_legacy_pinned.as_slice(), &secret_payload);
+    }
+
+    #[test]
+    fn decrypt_bytes_with_policy_honors_required_and_fails_closed_on_denial() {
+        #[cfg(unix)]
+        const CHILD_ENV: &str = "VEIL_TEST_AEAD_DECRYPT_LOCK_POLICY_CHILD";
+
+        #[cfg(unix)]
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let key = PayloadKey::generate_with_policy(MemoryLockPolicy::BestEffort).unwrap();
+            let aad = b"veil-keystore-v2-required-aad";
+            let secret_payload = [0xA5u8; 96];
+            let ct = encrypt_bytes_with_policy(
+                CipherSuite::Aes256Gcm,
+                &key,
+                aad,
+                &secret_payload,
+                MemoryLockPolicy::BestEffort,
+            )
+            .unwrap();
+
+            let lowered = crate::memory::lower_soft_rlimit_memlock_to_zero_for_test();
+            if lowered
+                && matches!(
+                    crate::SecretBuffer::zeroed(32, MemoryLockPolicy::Required),
+                    Err(CryptoError::MemoryLockFailed(_))
+                )
+            {
+                assert!(matches!(
+                    decrypt_bytes_with_policy(&key, aad, &ct, MemoryLockPolicy::Required),
+                    Err(CryptoError::MemoryLockFailed(_))
+                ));
+                let best_effort =
+                    decrypt_bytes_with_policy(&key, aad, &ct, MemoryLockPolicy::BestEffort)
+                        .unwrap();
+                assert_eq!(best_effort.policy(), MemoryLockPolicy::BestEffort);
+                assert!(!best_effort.is_locked());
+                assert_eq!(best_effort.as_slice(), &secret_payload);
+            }
+            return;
+        }
+
+        let key = PayloadKey::generate_with_policy(MemoryLockPolicy::Required).unwrap();
+        let aad = b"veil-keystore-v2-required-aad";
+        let secret_payload = [0xA5u8; 96];
+        let ct = encrypt_bytes_with_policy(
+            CipherSuite::Aes256Gcm,
+            &key,
+            aad,
+            &secret_payload,
+            MemoryLockPolicy::Required,
+        )
+        .unwrap();
+        let pt = decrypt_bytes_with_policy(&key, aad, &ct, MemoryLockPolicy::Required).unwrap();
+        assert_eq!(pt.policy(), MemoryLockPolicy::Required);
+        assert!(pt.is_locked());
+        assert_eq!(pt.as_slice(), &secret_payload);
+
+        #[cfg(unix)]
+        {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .env(CHILD_ENV, "1")
+                .arg("--exact")
+                .arg("aead::tests::decrypt_bytes_with_policy_honors_required_and_fails_closed_on_denial")
+                .arg("--nocapture")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "RLIMIT_MEMLOCK=0 child subprocess failed with status {status}"
+            );
+        }
     }
 
     proptest! {

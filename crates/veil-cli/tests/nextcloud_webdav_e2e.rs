@@ -568,7 +568,10 @@ impl WebDavE2eHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "4d".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x4d; 32]);
         config.using_dev_totp_key = false;
@@ -719,6 +722,7 @@ impl WebDavE2eHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
@@ -817,14 +821,14 @@ impl WebDavE2eHarness {
         .await
         .unwrap();
 
-        let mut empty_in = ScriptedSecretInput::from_stdin_lines(std::iter::empty::<&str>());
+        let mut enroll_in = ScriptedSecretInput::from_stdin_lines([account_password.as_str()]);
         let enroll_out = self
             .run_cli_raw(
                 &config_dir,
                 &[],
-                &["--json", "totp", "enroll"],
+                &["--json", "totp", "enroll", "--password-stdin"],
                 &[],
-                &mut empty_in,
+                &mut enroll_in,
             )
             .await
             .unwrap();

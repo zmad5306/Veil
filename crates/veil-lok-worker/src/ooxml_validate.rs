@@ -176,9 +176,9 @@ pub fn validate_ooxml_archive(format: LokDocumentFormat, bytes: &[u8]) -> LokRes
         let name_bytes = &bytes[name_start..name_end];
         let name = validate_zip_entry_name(name_bytes)?;
         if !seen_names.insert(name) {
-            return Err(LokError::InvalidArgument(format!(
-                "duplicate ZIP entry name `{name}`"
-            )));
+            return Err(LokError::InvalidArgument(
+                "duplicate ZIP entry in OOXML archive".to_owned(),
+            ));
         }
 
         total_uncompressed = total_uncompressed
@@ -226,11 +226,12 @@ pub fn validate_ooxml_archive(format: LokDocumentFormat, bytes: &[u8]) -> LokRes
 
         if needs_xml_check {
             let xml = captured_xml.ok_or_else(|| {
-                LokError::InvalidArgument(format!(
-                    "OOXML XML/rels part `{name}` payload could not be captured for XML validation"
-                ))
+                LokError::InvalidArgument(
+                    "OOXML XML/rels part payload could not be captured for XML validation"
+                        .to_owned(),
+                )
             })?;
-            validate_xml_well_formed(name, xml.as_slice())?;
+            validate_xml_well_formed(xml.as_slice())?;
             if name == CONTENT_TYPES_PART {
                 seen_content_types = true;
                 collect_xml_content_types(
@@ -327,12 +328,11 @@ pub fn validate_ooxml_archive(format: LokDocumentFormat, bytes: &[u8]) -> LokRes
             &mut scratch_buf,
         )?;
         let payload = captured.ok_or_else(|| {
-            LokError::InvalidArgument(format!(
-                "OOXML part `{}` payload could not be captured for XML validation",
-                entry.name
-            ))
+            LokError::InvalidArgument(
+                "OOXML XML part payload could not be captured for XML validation".to_owned(),
+            )
         })?;
-        validate_xml_well_formed(entry.name, payload.as_slice())?;
+        validate_xml_well_formed(payload.as_slice())?;
         drop(payload);
     }
 
@@ -629,26 +629,26 @@ fn validate_zip_entry_name(name_bytes: &[u8]) -> LokResult<&str> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn validate_xml_well_formed(part_name: &str, raw_bytes: &[u8]) -> LokResult<()> {
+fn validate_xml_well_formed(raw_bytes: &[u8]) -> LokResult<()> {
     let without_bom = raw_bytes
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(raw_bytes);
     if without_bom.is_empty() {
-        return Err(LokError::InvalidArgument(format!(
-            "required OOXML part `{part_name}` is empty"
-        )));
+        return Err(LokError::InvalidArgument(
+            "OOXML XML part is empty".to_owned(),
+        ));
     }
     if std::str::from_utf8(without_bom).is_err() {
-        return Err(LokError::InvalidArgument(format!(
-            "required OOXML part `{part_name}` is not valid UTF-8 XML"
-        )));
+        return Err(LokError::InvalidArgument(
+            "OOXML XML part is not valid UTF-8 XML".to_owned(),
+        ));
     }
     if contains_ascii_case_insensitive(without_bom, b"<!doctype")
         || contains_ascii_case_insensitive(without_bom, b"<!entity")
     {
-        return Err(LokError::InvalidArgument(format!(
-            "required OOXML part `{part_name}` contains forbidden DTD/ENTITY declaration"
-        )));
+        return Err(LokError::InvalidArgument(
+            "OOXML XML part contains forbidden DTD/ENTITY declaration".to_owned(),
+        ));
     }
 
     let mut reader = Reader::from_reader(without_bom);
@@ -666,88 +666,86 @@ fn validate_xml_well_formed(part_name: &str, raw_bytes: &[u8]) -> LokResult<()> 
         event_count = event_count.saturating_add(1);
         if event_count > MAX_XML_EVENTS {
             return Err(LokError::InvalidArgument(format!(
-                "required OOXML part `{part_name}` exceeds XML event limit ({MAX_XML_EVENTS})"
+                "OOXML XML part exceeds XML event limit ({MAX_XML_EVENTS})"
             )));
         }
 
-        let event = reader.read_event().map_err(|err| {
-            LokError::InvalidArgument(format!(
-                "required OOXML part `{part_name}` contains malformed XML: {err}"
-            ))
+        let event = reader.read_event().map_err(|_| {
+            LokError::InvalidArgument("OOXML XML part contains malformed XML".to_owned())
         })?;
 
         match event {
             Event::Start(e) => {
                 if depth == 0 {
                     if root_count >= 1 {
-                        return Err(LokError::InvalidArgument(format!(
-                            "required OOXML part `{part_name}` contains multiple root elements"
-                        )));
+                        return Err(LokError::InvalidArgument(
+                            "OOXML XML part contains multiple root elements".to_owned(),
+                        ));
                     }
                     root_count = 1;
                 }
                 depth = depth.saturating_add(1);
                 if depth > MAX_XML_DEPTH {
                     return Err(LokError::InvalidArgument(format!(
-                        "required OOXML part `{part_name}` exceeds XML nesting depth ({MAX_XML_DEPTH})"
+                        "OOXML XML part exceeds XML nesting depth ({MAX_XML_DEPTH})"
                     )));
                 }
-                validate_xml_attributes(part_name, &e)?;
+                validate_xml_attributes(&e)?;
             }
             Event::Empty(e) => {
                 if depth == 0 {
                     if root_count >= 1 {
-                        return Err(LokError::InvalidArgument(format!(
-                            "required OOXML part `{part_name}` contains multiple root elements"
-                        )));
+                        return Err(LokError::InvalidArgument(
+                            "OOXML XML part contains multiple root elements".to_owned(),
+                        ));
                     }
                     root_count = 1;
                 }
                 if depth.saturating_add(1) > MAX_XML_DEPTH {
                     return Err(LokError::InvalidArgument(format!(
-                        "required OOXML part `{part_name}` exceeds XML nesting depth ({MAX_XML_DEPTH})"
+                        "OOXML XML part exceeds XML nesting depth ({MAX_XML_DEPTH})"
                     )));
                 }
-                validate_xml_attributes(part_name, &e)?;
+                validate_xml_attributes(&e)?;
             }
             Event::End(_) => {
                 let Some(next_depth) = depth.checked_sub(1) else {
-                    return Err(LokError::InvalidArgument(format!(
-                        "required OOXML part `{part_name}` has unexpected closing XML tag"
-                    )));
+                    return Err(LokError::InvalidArgument(
+                        "OOXML XML part has unexpected closing XML tag".to_owned(),
+                    ));
                 };
                 depth = next_depth;
             }
             Event::DocType(_) => {
-                return Err(LokError::InvalidArgument(format!(
-                    "required OOXML part `{part_name}` contains forbidden XML DOCTYPE declaration"
-                )));
+                return Err(LokError::InvalidArgument(
+                    "OOXML XML part contains forbidden XML DOCTYPE declaration".to_owned(),
+                ));
             }
             Event::Decl(_) => {
                 if depth != 0 || root_count != 0 {
-                    return Err(LokError::InvalidArgument(format!(
-                        "required OOXML part `{part_name}` has misplaced XML declaration"
-                    )));
+                    return Err(LokError::InvalidArgument(
+                        "OOXML XML part has misplaced XML declaration".to_owned(),
+                    ));
                 }
             }
             Event::Text(t) => {
                 let raw_text: &str = t.as_ref();
                 if depth == 0 && raw_text.bytes().any(|b| !b.is_ascii_whitespace()) {
-                    return Err(LokError::InvalidArgument(format!(
-                        "required OOXML part `{part_name}` contains unexpected text outside root element"
-                    )));
+                    return Err(LokError::InvalidArgument(
+                        "OOXML XML part contains unexpected text outside root element".to_owned(),
+                    ));
                 }
                 if raw_text.contains('<') {
-                    return Err(LokError::InvalidArgument(format!(
-                        "required OOXML part `{part_name}` contains unclosed or malformed XML tag"
-                    )));
+                    return Err(LokError::InvalidArgument(
+                        "OOXML XML part contains unclosed or malformed XML tag".to_owned(),
+                    ));
                 }
             }
             Event::CData(_) | Event::GeneralRef(_) => {
                 if depth == 0 {
-                    return Err(LokError::InvalidArgument(format!(
-                        "required OOXML part `{part_name}` contains XML content outside root element"
-                    )));
+                    return Err(LokError::InvalidArgument(
+                        "OOXML XML part contains XML content outside root element".to_owned(),
+                    ));
                 }
             }
             Event::Comment(_) | Event::PI(_) => {}
@@ -756,24 +754,22 @@ fn validate_xml_well_formed(part_name: &str, raw_bytes: &[u8]) -> LokResult<()> 
     }
 
     if depth != 0 || root_count != 1 {
-        return Err(LokError::InvalidArgument(format!(
-            "required OOXML part `{part_name}` does not contain a single complete XML root element"
-        )));
+        return Err(LokError::InvalidArgument(
+            "OOXML XML part does not contain a single complete XML root element".to_owned(),
+        ));
     }
     Ok(())
 }
 
-fn validate_xml_attributes(part_name: &str, elem: &BytesStart<'_>) -> LokResult<()> {
+fn validate_xml_attributes(elem: &BytesStart<'_>) -> LokResult<()> {
     if elem.name().as_ref().is_empty() {
-        return Err(LokError::InvalidArgument(format!(
-            "required OOXML part `{part_name}` contains empty XML tag name"
-        )));
+        return Err(LokError::InvalidArgument(
+            "OOXML XML part contains empty XML tag name".to_owned(),
+        ));
     }
     for attr in elem.attributes() {
-        attr.map_err(|err| {
-            LokError::InvalidArgument(format!(
-                "required OOXML part `{part_name}` contains malformed XML attribute: {err}"
-            ))
+        attr.map_err(|_| {
+            LokError::InvalidArgument("OOXML XML part contains malformed XML attribute".to_owned())
         })?;
     }
     Ok(())
@@ -789,8 +785,8 @@ fn collect_xml_content_types(
         .unwrap_or(raw_bytes);
     let mut reader = Reader::from_reader(without_bom);
     loop {
-        let event = reader.read_event().map_err(|err| {
-            LokError::InvalidArgument(format!("malformed [Content_Types].xml: {err}"))
+        let event = reader.read_event().map_err(|_| {
+            LokError::InvalidArgument("malformed [Content_Types].xml in OOXML archive".to_owned())
         })?;
         match event {
             Event::Start(e) | Event::Empty(e) => {
@@ -837,8 +833,8 @@ fn collect_rels_internal_targets(
     let base_dir = rels_source_directory(rels_part_name);
     let mut reader = Reader::from_reader(without_bom);
     loop {
-        let event = reader.read_event().map_err(|err| {
-            LokError::InvalidArgument(format!("malformed OOXML .rels `{rels_part_name}`: {err}"))
+        let event = reader.read_event().map_err(|_| {
+            LokError::InvalidArgument("OOXML relationship part contains malformed XML".to_owned())
         })?;
         match event {
             Event::Start(e) | Event::Empty(e) => {
@@ -880,14 +876,16 @@ fn xml_local_name(raw_name: &[u8]) -> &[u8] {
 
 fn xml_attr_string(elem: &BytesStart<'_>, attr_name: &[u8]) -> LokResult<Option<String>> {
     for attr_res in elem.attributes() {
-        let attr = attr_res.map_err(|err| {
-            LokError::InvalidArgument(format!("malformed XML attribute in OPC metadata: {err}"))
+        let attr = attr_res.map_err(|_| {
+            LokError::InvalidArgument("malformed XML attribute in OPC metadata".to_owned())
         })?;
         if xml_local_name(attr.key.as_ref().as_bytes()).eq_ignore_ascii_case(attr_name) {
             let val = attr
                 .normalized_value(quick_xml::XmlVersion::Explicit1_0)
-                .map_err(|err| {
-                    LokError::InvalidArgument(format!("invalid XML attribute value: {err}"))
+                .map_err(|_| {
+                    LokError::InvalidArgument(
+                        "invalid XML attribute value in OPC metadata".to_owned(),
+                    )
                 })?;
             return Ok(Some(val.into_owned()));
         }
@@ -1918,6 +1916,85 @@ mod tests {
         let sniffed = sniff_entry_prefix(ZIP_METHOD_DEFLATE, &deflated)?;
         assert_eq!(sniffed.len(), XML_SNIFF_PREFIX_BYTES);
         assert!(!looks_like_xml_or_dtd(sniffed.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn ooxml_validation_errors_redact_decrypted_part_names_and_xml_tags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ct = br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+        let rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+        let doc = br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+
+        // 1. Malformed XML part with sensitive part name + sensitive XML tag name.
+        let malformed_xml = b"<?xml version=\"1.0\"?><SECRET_TAG_CANARY_9187><MISMATCH_TAG></SECRET_TAG_CANARY_9187>";
+        let archive_bad_xml = build_zip(
+            &[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", rels),
+                ("word/document.xml", doc),
+                ("word/customXml/SECRET_MERGER_PART_9187.xml", malformed_xml),
+            ],
+            ZIP_METHOD_DEFLATE,
+            false,
+        )?;
+        let err_xml = validate_ooxml_archive(LokDocumentFormat::Docx, &archive_bad_xml)
+            .expect_err("malformed customXml part must fail");
+        let msg_xml = err_xml.to_string();
+        assert!(
+            !msg_xml.contains("SECRET_MERGER_PART_9187"),
+            "leaked part name: {msg_xml}"
+        );
+        assert!(
+            !msg_xml.contains("SECRET_TAG_CANARY_9187"),
+            "leaked XML tag: {msg_xml}"
+        );
+        assert!(
+            !msg_xml.contains("MISMATCH_TAG"),
+            "leaked mismatched tag: {msg_xml}"
+        );
+
+        // 2. Malformed `.rels` part with sensitive `.rels` filename.
+        let archive_bad_rels = build_zip(
+            &[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", rels),
+                ("word/document.xml", doc),
+                (
+                    "word/_rels/SECRET_RELS_9187.rels",
+                    b"<Relationships><BROKEN",
+                ),
+            ],
+            ZIP_METHOD_DEFLATE,
+            false,
+        )?;
+        let err_rels = validate_ooxml_archive(LokDocumentFormat::Docx, &archive_bad_rels)
+            .expect_err("malformed .rels part must fail");
+        let msg_rels = err_rels.to_string();
+        assert!(
+            !msg_rels.contains("SECRET_RELS_9187"),
+            "leaked rels name: {msg_rels}"
+        );
+
+        // 3. Duplicate ZIP entry with sensitive entry name.
+        let archive_dup = build_zip(
+            &[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", rels),
+                ("word/document.xml", doc),
+                ("word/SECRET_DUP_9187.xml", doc),
+                ("word/SECRET_DUP_9187.xml", doc),
+            ],
+            ZIP_METHOD_DEFLATE,
+            false,
+        )?;
+        let err_dup = validate_ooxml_archive(LokDocumentFormat::Docx, &archive_dup)
+            .expect_err("duplicate ZIP entry must fail");
+        let msg_dup = err_dup.to_string();
+        assert!(
+            !msg_dup.contains("SECRET_DUP_9187"),
+            "leaked duplicate entry name: {msg_dup}"
+        );
         Ok(())
     }
 }

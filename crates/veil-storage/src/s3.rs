@@ -21,7 +21,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,6 +38,11 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use crate::http_bounds::{
+    BoundedErrorBody, MAX_STORAGE_CONTROL_BODY_BYTES, MAX_STORAGE_ERROR_BODY_BYTES,
+    MAX_STORAGE_LIST_ITEMS, MAX_STORAGE_LIST_PAGE_BYTES, MAX_STORAGE_LIST_PAGES,
+    MAX_STORAGE_LIST_TOTAL_BYTES, read_error_body_bounded, read_response_text_bounded,
+};
 use crate::mock::DEFAULT_EVENT_CAPACITY;
 use crate::sync::{WorkspaceEventBroker, wake_all};
 use crate::{
@@ -54,6 +59,9 @@ pub const DEFAULT_S3_MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
 
 /// Maximum number of parts permitted in a single S3 multipart upload.
 pub const MAX_S3_MULTIPART_PARTS: usize = 10_000;
+
+/// Maximum number of `ListObjectsV2` pages followed in a single workspace listing pass.
+pub const MAX_S3_LIST_PAGES: usize = MAX_STORAGE_LIST_PAGES;
 
 /// Default background polling interval for [`StorageBackend::watch_sync_state`] (2 seconds).
 pub const DEFAULT_S3_WATCH_INTERVAL: Duration = Duration::from_secs(2);
@@ -807,11 +815,8 @@ impl StorageBackend for S3StorageBackend {
                 return Ok(BlobObject::new(metadata, stream));
             }
 
-            Err(map_s3_error_response(
-                status,
-                &resp.text().await.unwrap_or_default(),
-                Some(address),
-            ))
+            let err_body = read_s3_error_text(resp).await;
+            Err(map_s3_error_response(status, &err_body, Some(address)))
         })
     }
 
@@ -914,11 +919,8 @@ impl StorageBackend for S3StorageBackend {
                 });
             }
 
-            Err(map_s3_error_response(
-                status,
-                &resp.text().await.unwrap_or_default(),
-                Some(address),
-            ))
+            let err_body = read_s3_error_text(resp).await;
+            Err(map_s3_error_response(status, &err_body, Some(address)))
         })
     }
 
@@ -1002,11 +1004,8 @@ impl S3Inner {
             });
         }
 
-        Err(map_s3_error_response(
-            status,
-            &resp.text().await.unwrap_or_default(),
-            Some(address),
-        ))
+        let err_body = read_s3_error_text(resp).await;
+        Err(map_s3_error_response(status, &err_body, Some(address)))
     }
 
     async fn fetch_current_version_best_effort(
@@ -1026,8 +1025,19 @@ impl S3Inner {
         let ws_prefix = self.workspace_list_prefix(workspace_id);
         let mut blobs: BTreeMap<BlobId, BlobMetadata> = BTreeMap::new();
         let mut continuation_token: Option<String> = None;
+        let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+        let mut pages = 0_usize;
+        let mut inspected_items = 0_usize;
+        let mut cumulative_bytes = 0_usize;
 
         loop {
+            if pages >= MAX_S3_LIST_PAGES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "S3 ListObjectsV2 exceeded maximum page limit ({MAX_S3_LIST_PAGES}) for workspace `{workspace_id}`"
+                )));
+            }
+            pages += 1;
+
             let mut query: Vec<(&str, &str)> = vec![
                 ("delimiter", "/"),
                 ("list-type", "2"),
@@ -1041,15 +1051,31 @@ impl S3Inner {
                 .send_signed_control(Method::GET, None, &query, &[], Bytes::new())
                 .await?;
             let status = resp.status();
-            let body = resp.text().await.map_err(|err| {
-                StorageError::StreamError(format!("failed reading S3 ListObjectsV2 body: {err}"))
-            })?;
-
             if status != StatusCode::OK {
-                return Err(map_s3_error_response(status, &body, None));
+                let err_body = read_s3_error_text(resp).await;
+                return Err(map_s3_error_response(status, &err_body, None));
+            }
+
+            let body = read_response_text_bounded(
+                resp,
+                MAX_STORAGE_LIST_PAGE_BYTES,
+                "S3 ListObjectsV2 XML response",
+            )
+            .await?;
+            cumulative_bytes = cumulative_bytes.saturating_add(body.len());
+            if cumulative_bytes > MAX_STORAGE_LIST_TOTAL_BYTES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "S3 ListObjectsV2 exceeded cumulative byte budget ({MAX_STORAGE_LIST_TOTAL_BYTES}) for workspace `{workspace_id}`"
+                )));
             }
 
             let page = parse_list_objects_v2_xml(&body)?;
+            inspected_items = inspected_items.saturating_add(page.contents.len());
+            if inspected_items > MAX_STORAGE_LIST_ITEMS {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "S3 ListObjectsV2 exceeded maximum item limit ({MAX_STORAGE_LIST_ITEMS}) for workspace `{workspace_id}`"
+                )));
+            }
             for item in page.contents {
                 let Some(remainder) = item.key.strip_prefix(&ws_prefix) else {
                     continue;
@@ -1075,12 +1101,17 @@ impl S3Inner {
             }
 
             if page.is_truncated {
-                let Some(next) = page.next_continuation_token else {
+                let Some(next) = page.next_continuation_token.filter(|t| !t.is_empty()) else {
                     return Err(StorageError::BackendUnavailable(
                         "S3 ListObjectsV2 returned IsTruncated=true without NextContinuationToken"
                             .to_owned(),
                     ));
                 };
+                if !seen_tokens.insert(next.clone()) {
+                    return Err(StorageError::BackendUnavailable(format!(
+                        "S3 ListObjectsV2 returned cyclic or non-progressing NextContinuationToken for workspace `{workspace_id}`"
+                    )));
+                }
                 continuation_token = Some(next);
             } else {
                 break;
@@ -1183,7 +1214,7 @@ impl S3Inner {
             return Ok(meta);
         }
 
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_s3_error_text(resp).await;
         if is_conditional_put_conflict(status, &body, condition) {
             return Err(self.handle_put_conflict(mounted, address, condition).await);
         }
@@ -1398,15 +1429,17 @@ impl S3Inner {
             )
             .await?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|err| {
-            StorageError::StreamError(format!(
-                "failed reading S3 CreateMultipartUpload response for `{address}`: {err}"
-            ))
-        })?;
-
         if status != StatusCode::OK {
-            return Err(map_s3_error_response(status, &body, Some(address)));
+            let err_body = read_s3_error_text(resp).await;
+            return Err(map_s3_error_response(status, &err_body, Some(address)));
         }
+
+        let body = read_response_text_bounded(
+            resp,
+            MAX_STORAGE_CONTROL_BODY_BYTES,
+            "S3 CreateMultipartUpload response",
+        )
+        .await?;
 
         extract_xml_tag(&body, "UploadId")
             .filter(|id| !id.is_empty())
@@ -1451,11 +1484,8 @@ impl S3Inner {
             return Ok(etag.to_owned());
         }
 
-        Err(map_s3_error_response(
-            status,
-            &resp.text().await.unwrap_or_default(),
-            Some(address),
-        ))
+        let err_body = read_s3_error_text(resp).await;
+        Err(map_s3_error_response(status, &err_body, Some(address)))
     }
 
     async fn complete_multipart_upload(
@@ -1485,27 +1515,29 @@ impl S3Inner {
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let body = resp.text().await.map_err(|err| {
-            StorageError::StreamError(format!(
-                "failed reading S3 CompleteMultipartUpload response for `{address}`: {err}"
-            ))
-        })?;
-
-        if is_conditional_put_conflict(status, &body, condition) {
-            return Err(StorageError::Conflict {
-                workspace_id: address.workspace_id.as_str().to_owned(),
-                blob_id: address.blob_id.as_str().to_owned(),
-                expected: match condition {
-                    WriteCondition::IfMatch(tok) => Some(tok.as_str().to_owned()),
-                    WriteCondition::Any | WriteCondition::IfNotExists => None,
-                },
-                actual: None,
-            });
-        }
 
         if status != StatusCode::OK {
-            return Err(map_s3_error_response(status, &body, Some(address)));
+            let err_body = read_s3_error_text(resp).await;
+            if is_conditional_put_conflict(status, &err_body, condition) {
+                return Err(StorageError::Conflict {
+                    workspace_id: address.workspace_id.as_str().to_owned(),
+                    blob_id: address.blob_id.as_str().to_owned(),
+                    expected: match condition {
+                        WriteCondition::IfMatch(tok) => Some(tok.as_str().to_owned()),
+                        WriteCondition::Any | WriteCondition::IfNotExists => None,
+                    },
+                    actual: None,
+                });
+            }
+            return Err(map_s3_error_response(status, &err_body, Some(address)));
         }
+
+        let body = read_response_text_bounded(
+            resp,
+            MAX_STORAGE_CONTROL_BODY_BYTES,
+            "S3 CompleteMultipartUpload response",
+        )
+        .await?;
 
         // Per S3 specification, CompleteMultipartUpload can return HTTP 200 OK with an
         // `<Error>` XML body if server-side assembly fails.
@@ -2628,40 +2660,72 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
-fn xml_unescape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp_idx) = rest.find('&') {
-        out.push_str(&rest[..amp_idx]);
-        let after_amp = &rest[amp_idx + 1..];
-        if let Some(semi_idx) = after_amp.find(';') {
-            let entity = &after_amp[..semi_idx];
-            let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after_amp[semi_idx + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after_amp;
+async fn read_s3_error_text(resp: Response) -> String {
+    match read_error_body_bounded(resp, MAX_STORAGE_ERROR_BODY_BYTES).await {
+        BoundedErrorBody::Complete(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+        BoundedErrorBody::OversizedOrUnavailable => String::new(),
     }
-    out.push_str(rest);
+}
+
+fn decode_xml_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            u32::from_str_radix(&entity[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+        }
+        _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+fn xml_unescape(input: &str) -> String {
+    // Bounded single-pass lookahead: supported named/numeric entities are <= 16 bytes
+    // between `&` and `;`, and scanning stops immediately on `&` or non-entity bytes.
+    const MAX_ENTITY_BODY_LEN: usize = 16;
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0_usize;
+    let mut plain_start = 0_usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        let body_start = i + 1;
+        let scan_limit = bytes.len().min(body_start + MAX_ENTITY_BODY_LEN);
+        let mut semi_pos = None;
+        let mut j = body_start;
+        while j < scan_limit {
+            let b = bytes[j];
+            if b == b';' {
+                semi_pos = Some(j);
+                break;
+            }
+            if b == b'&' || !(b.is_ascii_alphanumeric() || b == b'#') {
+                break;
+            }
+            j += 1;
+        }
+        if let Some(semi) = semi_pos
+            && let Some(ch) = decode_xml_entity(&input[body_start..semi])
+        {
+            out.push_str(&input[plain_start..i]);
+            out.push(ch);
+            i = semi + 1;
+            plain_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&input[plain_start..]);
     out
 }
 
@@ -3194,5 +3258,30 @@ mod tests {
         // Large base intervals > MAX_S3_WATCH_BACKOFF never shrink below base.
         let large_base = Duration::from_secs(120);
         assert_eq!(compute_watch_backoff(large_base, 3), large_base);
+    }
+
+    #[test]
+    fn xml_unescape_is_linear_on_pathological_ampersands_and_preserves_valid_entities() {
+        assert_eq!(
+            xml_unescape("&amp;&lt;&gt;&quot;&apos;&#38;&#x26;&#X1F600;"),
+            "&<>\"'&&😀"
+        );
+        assert_eq!(
+            xml_unescape("&bogus;&&amp;&#xFFFFFFFF;日本語"),
+            "&bogus;&&&#xFFFFFFFF;日本語"
+        );
+
+        let amps = "&".repeat(200_000);
+        let start = std::time::Instant::now();
+        let unescaped = xml_unescape(&amps);
+        let elapsed = start.elapsed();
+        assert_eq!(unescaped.len(), 200_000);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "linear xml_unescape took unexpectedly long: {elapsed:?}"
+        );
+
+        let amps_semi = format!("{}a;", "&".repeat(100_000));
+        assert_eq!(xml_unescape(&amps_semi), amps_semi);
     }
 }
