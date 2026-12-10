@@ -471,6 +471,27 @@ pub struct WrappedKeyEnvelopeRecord {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// Lightweight wrap-algorithm posture summary projected strictly for a single
+/// `(workspace_id, resource_id, key_version)` epoch without loading historical
+/// epochs, recipient identities, or key ciphertext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EpochWrapPosture {
+    /// `true` iff at least one active, non-revoked PQ-hybrid envelope exists at `key_version`.
+    pub has_active_pq_hybrid: bool,
+    /// `true` iff ANY envelope (active OR revoked) at `key_version` used a classical wrap algorithm.
+    pub has_any_classical: bool,
+}
+
+impl EpochWrapPosture {
+    /// Returns `true` iff the queried key epoch has at least one active PQ-hybrid
+    /// envelope and zero classical envelopes (active or revoked — preventing
+    /// HNDL-tainted WKEKs from appearing PQ-clean).
+    #[must_use]
+    pub const fn all_active_envelopes_pq_hybrid(self) -> bool {
+        self.has_active_pq_hybrid && !self.has_any_classical
+    }
+}
+
 /// Single `O(1)` `WKEK -> DEK` wrapped file key record stored in `workspace_wrapped_deks`.
 ///
 /// Contains strictly AEAD-wrapped ciphertext and integrity/version metadata — never

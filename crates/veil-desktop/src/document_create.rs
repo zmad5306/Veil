@@ -85,9 +85,10 @@ pub const MAX_UPLOAD_PLAINTEXT_BYTES: usize =
 /// Maximum UTF-8 byte length of a single folder or filename path segment.
 pub const MAX_DOCUMENT_SEGMENT_BYTES: usize = 200;
 
-/// Maximum initial `Vec` pre-allocation when reading an uploaded file (1 MiB) so
-/// untrusted or stale filesystem metadata can never trigger an upfront OOM.
-const MAX_INITIAL_READ_PREALLOC_BYTES: usize = 1024 * 1024;
+/// Fixed chunk size (64 KiB) used inside a stack `Zeroizing` buffer when reading local files
+/// directly into a pre-allocated [`SecretBuffer`] (preventing `Vec` reallocations that could
+/// leave unzeroized plaintext fragments on the heap for files > 1 MiB).
+const UPLOAD_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 #[cfg(windows)]
 const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -373,6 +374,57 @@ pub fn is_reserved_manifest_name(name: &str) -> bool {
     )
 }
 
+const fn is_forbidden_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn contains_forbidden_control_or_bidi(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() || is_forbidden_bidi_or_format_char(ch))
+}
+
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim();
+    // On Windows, device names are reserved whether bare (`CON`), with any extension
+    // (`CON.docx`, `NUL.tar.gz`), or with trailing whitespace before the first dot (`CON .txt`).
+    let base = trimmed.split('.').next().unwrap_or(trimmed).trim_end();
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_single_segment(raw_segment: &str, decoded_segment: &str) -> Result<(), DesktopError> {
     if raw_segment.is_empty()
         || raw_segment.trim().is_empty()
@@ -403,16 +455,21 @@ fn validate_single_segment(raw_segment: &str, decoded_segment: &str) -> Result<(
             || candidate.contains('/')
             || candidate.contains('\\')
             || candidate.contains(':')
-            || candidate.chars().any(char::is_control)
+            || contains_forbidden_control_or_bidi(candidate)
         {
             return Err(DesktopError::InvalidInput(
-                "path segment contains forbidden traversal, separator, leading-dot, colon, or control characters"
+                "path segment contains forbidden traversal, separator, leading-dot, colon, bidi, or control characters"
                     .to_owned(),
             ));
         }
         if is_reserved_manifest_name(candidate) {
             return Err(DesktopError::InvalidInput(
                 "path segment uses a reserved workspace manifest name".to_owned(),
+            ));
+        }
+        if is_windows_reserved_device_name(candidate) {
+            return Err(DesktopError::InvalidInput(
+                "path segment uses a reserved device name".to_owned(),
             ));
         }
     }
@@ -422,9 +479,10 @@ fn validate_single_segment(raw_segment: &str, decoded_segment: &str) -> Result<(
 /// Normalizes and validates a target workspace folder path (`""` / `"/"` -> `"/"`, or
 /// `"/Folder/Subfolder"`).
 pub fn normalize_target_folder_path(raw: &str) -> Result<String, DesktopError> {
-    if raw.chars().any(char::is_control) {
+    if contains_forbidden_control_or_bidi(raw) {
         return Err(DesktopError::InvalidInput(
-            "target folder path cannot contain control characters".to_owned(),
+            "target folder path cannot contain control or bidirectional format characters"
+                .to_owned(),
         ));
     }
     let trimmed = raw.trim();
@@ -466,11 +524,12 @@ pub fn normalize_target_folder_path(raw: &str) -> Result<String, DesktopError> {
 }
 
 /// Validates and normalizes a single workspace document filename (no separators, traversal,
-/// empty stems, leading dots, control chars, or reserved manifest names).
+/// empty stems, leading dots, control/bidi chars, reserved device names, or reserved manifest names).
 pub fn validate_document_filename(raw: &str) -> Result<String, DesktopError> {
-    if raw.chars().any(char::is_control) {
+    if contains_forbidden_control_or_bidi(raw) {
         return Err(DesktopError::InvalidInput(
-            "document filename cannot contain control characters".to_owned(),
+            "document filename cannot contain control or bidirectional format characters"
+                .to_owned(),
         ));
     }
     let trimmed = raw.trim();
@@ -537,9 +596,9 @@ pub fn normalize_office_filename(
     raw_title: &str,
     format: OfficeDocumentFormat,
 ) -> Result<String, DesktopError> {
-    if raw_title.chars().any(char::is_control) {
+    if contains_forbidden_control_or_bidi(raw_title) {
         return Err(DesktopError::InvalidInput(
-            "document title cannot contain control characters".to_owned(),
+            "document title cannot contain control or bidirectional format characters".to_owned(),
         ));
     }
     let trimmed = raw_title.trim();
@@ -552,19 +611,24 @@ pub fn normalize_office_filename(
     if decoded.contains('/')
         || decoded.contains('\\')
         || decoded.contains(':')
-        || decoded.chars().any(char::is_control)
+        || contains_forbidden_control_or_bidi(&decoded)
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains(':')
     {
         return Err(DesktopError::InvalidInput(
-            "document title contains forbidden path characters".to_owned(),
+            "document title contains forbidden path, bidi, or control characters".to_owned(),
         ));
     }
 
     if is_reserved_manifest_name(trimmed) || is_reserved_manifest_name(&decoded) {
         return Err(DesktopError::InvalidInput(
             "document title uses a reserved workspace manifest name".to_owned(),
+        ));
+    }
+    if is_windows_reserved_device_name(trimmed) || is_windows_reserved_device_name(&decoded) {
+        return Err(DesktopError::InvalidInput(
+            "document title uses a reserved device name".to_owned(),
         ));
     }
 
@@ -609,21 +673,26 @@ pub fn infer_document_mime_type(virtual_path: &str) -> String {
 }
 
 /// Sanitizes a host filesystem path down to a display-safe basename ONLY.
-/// Never returns parent directories, drive prefixes, or control characters.
+/// Never returns parent directories, drive prefixes, control/bidi characters, or > `MAX_DOCUMENT_SEGMENT_BYTES` UTF-8 bytes.
 fn sanitize_basename_for_ipc(path: &Path) -> String {
     let Some(raw) = path.file_name().and_then(|name| name.to_str()) else {
         return "(unnamed file)".to_owned();
     };
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|ch| !ch.is_control() && *ch != '/' && *ch != '\\')
-        .take(MAX_DOCUMENT_SEGMENT_BYTES)
-        .collect();
-    if cleaned.is_empty() {
+    let mut cleaned = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control() || is_forbidden_bidi_or_format_char(ch) || ch == '/' || ch == '\\' {
+            continue;
+        }
+        if cleaned.len() + ch.len_utf8() > MAX_DOCUMENT_SEGMENT_BYTES {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         "(unnamed file)".to_owned()
     } else {
-        cleaned
+        trimmed.to_owned()
     }
 }
 
@@ -913,7 +982,9 @@ impl PreparedWorkspaceCreateSession {
         self.verify_continuity(state)?;
         let blob_obj = self.backend.get_blob(&self.mctx.manifest_addr).await?;
         self.verify_continuity(state)?;
-        let (manifest_bytes, _) = blob_obj.into_bytes().await?;
+        let (manifest_bytes, _) = blob_obj
+            .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
+            .await?;
         // Re-verify session & display-protection continuity after both storage `.await`s
         // and BEFORE decrypting the manifest so a locked or display-protection-tripped
         // session never decrypts manifest entries or leaks path-existence `Conflict`.
@@ -1080,8 +1151,9 @@ impl PreparedWorkspaceCreateSession {
             )
             .await?;
 
-        // Pre-registration continuity failure: server has not been called yet -> safe rollback.
+        // Pre-registration continuity failure: purge secrets immediately before awaiting rollback.
         if let Err(err) = self.verify_continuity(state) {
+            self.purge_now();
             rollback_uncommitted_blob(
                 self.backend.as_ref(),
                 &blob_addr,
@@ -1376,27 +1448,12 @@ fn read_regular_file_bounded_nofollow(
     }
 
     let effective_max = max_plaintext_bytes.min(MAX_UPLOAD_PLAINTEXT_BYTES);
-    let max_u64 = u64::try_from(effective_max).unwrap_or(u64::MAX);
-    if meta.len() > max_u64 {
-        return Err(FileReadFailure {
-            filename: validated_filename,
-            code: "file_too_large",
-            reason: "File exceeds the maximum allowed size.",
-        });
-    }
-
-    let initial_cap = usize::try_from(meta.len())
-        .unwrap_or(0)
-        .min(MAX_INITIAL_READ_PREALLOC_BYTES);
-    let mut raw = Zeroizing::new(Vec::with_capacity(initial_cap));
-    let mut bounded = file.take(max_u64.saturating_add(1));
-    bounded.read_to_end(&mut raw).map_err(|_| FileReadFailure {
+    let expected_len = usize::try_from(meta.len()).map_err(|_| FileReadFailure {
         filename: validated_filename.clone(),
-        code: "read_failed",
-        reason: "Could not read the selected file.",
+        code: "file_too_large",
+        reason: "File exceeds the maximum allowed size.",
     })?;
-
-    if raw.len() > effective_max {
+    if expected_len > effective_max {
         return Err(FileReadFailure {
             filename: validated_filename,
             code: "file_too_large",
@@ -1404,19 +1461,87 @@ fn read_regular_file_bounded_nofollow(
         });
     }
 
-    // Move plaintext into page-isolated, MADV_DONTDUMP, ZeroizeOnDrop SecretBuffer
-    // (using NoLock for bulk payloads so OS RLIMIT_MEMLOCK remains reserved for 32-byte DEKs).
-    let plaintext = SecretBuffer::from_vec(std::mem::take(&mut *raw), MemoryLockPolicy::NoLock)
-        .map_err(|_| FileReadFailure {
-            filename: validated_filename.clone(),
-            code: "memory_allocation_failed",
-            reason: "Could not allocate secure memory for the selected file.",
-        })?;
+    let plaintext =
+        read_open_file_into_secret_buffer(file, &validated_filename, expected_len, effective_max)?;
 
     Ok(ReadLocalFileResult {
         filename: validated_filename,
         plaintext,
     })
+}
+
+fn read_open_file_into_secret_buffer(
+    mut file: std::fs::File,
+    validated_filename: &str,
+    expected_len: usize,
+    effective_max: usize,
+) -> Result<SecretBuffer, FileReadFailure> {
+    // Pre-allocate page-isolated, MADV_DONTDUMP, ZeroizeOnDrop SecretBuffer once at exact
+    // handle-metadata length (using NoLock for bulk payloads so OS RLIMIT_MEMLOCK remains
+    // reserved for 32-byte DEKs), and stream via a fixed 64 KiB boxed Zeroizing slice so files
+    // > 1 MiB never trigger Vec reallocations that could leave unzeroized heap fragments behind.
+    let mut plaintext =
+        SecretBuffer::zeroed(expected_len, MemoryLockPolicy::NoLock).map_err(|_| {
+            FileReadFailure {
+                filename: validated_filename.to_owned(),
+                code: "memory_allocation_failed",
+                reason: "Could not allocate secure memory for the selected file.",
+            }
+        })?;
+
+    let mut chunk = Zeroizing::new(vec![0u8; UPLOAD_READ_CHUNK_BYTES].into_boxed_slice());
+    let mut written = 0usize;
+    loop {
+        let remaining = expected_len - written;
+        let read_cap = if remaining > 0 {
+            remaining.min(chunk.len())
+        } else {
+            // Probe 1 byte past `expected_len` to detect concurrent file growth during read.
+            1
+        };
+        let n = match file.read(&mut chunk[..read_cap]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(FileReadFailure {
+                    filename: validated_filename.to_owned(),
+                    code: "read_failed",
+                    reason: "Could not read the selected file.",
+                });
+            }
+        };
+        if remaining == 0 {
+            let (code, reason) = if expected_len >= effective_max {
+                ("file_too_large", "File exceeds the maximum allowed size.")
+            } else {
+                (
+                    "read_failed",
+                    "The selected file changed while it was being read.",
+                )
+            };
+            return Err(FileReadFailure {
+                filename: validated_filename.to_owned(),
+                code,
+                reason,
+            });
+        }
+        plaintext.as_mut_slice()[written..written + n].copy_from_slice(&chunk[..n]);
+        written += n;
+    }
+
+    if written < expected_len {
+        // File shrank concurrently during read: copy into an exact-sized SecretBuffer
+        // (dropping `plaintext` immediately zeroizes its full page allocation).
+        SecretBuffer::with_policy(&plaintext.as_slice()[..written], MemoryLockPolicy::NoLock)
+            .map_err(|_| FileReadFailure {
+                filename: validated_filename.to_owned(),
+                code: "memory_allocation_failed",
+                reason: "Could not allocate secure memory for the selected file.",
+            })
+    } else {
+        Ok(plaintext)
+    }
 }
 
 const fn is_fatal_batch_error(err: &DesktopError) -> bool {
@@ -1460,6 +1585,29 @@ async fn upload_paths_with_prepared_session(
     host_paths: Vec<PathBuf>,
     max_plaintext_bytes: usize,
 ) -> Result<UploadFilesResultDto, DesktopError> {
+    upload_paths_with_prepared_session_with_reader(
+        state,
+        prepared,
+        normalized_folder,
+        host_paths,
+        max_plaintext_bytes,
+        Arc::new(read_regular_file_bounded_nofollow),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn upload_paths_with_prepared_session_with_reader<R>(
+    state: &DesktopAppState,
+    prepared: PreparedWorkspaceCreateSession,
+    normalized_folder: String,
+    host_paths: Vec<PathBuf>,
+    max_plaintext_bytes: usize,
+    reader: Arc<R>,
+) -> Result<UploadFilesResultDto, DesktopError>
+where
+    R: Fn(&Path, usize) -> Result<ReadLocalFileResult, FileReadFailure> + Send + Sync + 'static,
+{
     let workspace_id = prepared.workspace_id().to_owned();
     if host_paths.is_empty() {
         prepared.purge_now();
@@ -1480,11 +1628,20 @@ async fn upload_paths_with_prepared_session(
         prepared.verify_continuity(state)?;
         let fallback_name = sanitize_basename_for_ipc(&host_path);
 
-        let read_res = tokio::task::spawn_blocking(move || {
-            read_regular_file_bounded_nofollow(&host_path, effective_max)
-        })
-        .await
-        .map_err(|_| DesktopError::Runtime("file reader worker task failed".to_owned()))?;
+        let reader_for_task = Arc::clone(&reader);
+        let read_res =
+            tokio::task::spawn_blocking(move || reader_for_task(&host_path, effective_max))
+                .await
+                .map_err(|_| DesktopError::Runtime("file reader worker task failed".to_owned()))?;
+
+        // Re-check session & display-protection continuity immediately after blocking disk read
+        // and BEFORE inspecting `read_res`, so a locked or display-protection-tripped session
+        // always fails closed (and scrubs any buffered plaintext) even if the last file failed.
+        if let Err(err) = prepared.verify_continuity(state) {
+            drop(read_res);
+            prepared.purge_now();
+            return Err(err);
+        }
 
         let read_file = match read_res {
             Ok(file) => file,
@@ -1493,9 +1650,6 @@ async fn upload_paths_with_prepared_session(
                 continue;
             }
         };
-
-        // Re-check session continuity immediately after blocking disk read.
-        prepared.verify_continuity(state)?;
 
         let Ok((_, filename, virtual_path)) =
             join_folder_and_filename(&normalized_folder, &read_file.filename)
@@ -1606,7 +1760,7 @@ async fn pick_native_upload_files(
 /// Non-secret pre-flight guard captured before opening the native OS file picker.
 ///
 /// Intentionally holds ZERO unwrapped WKEK, ZERO device keys, ZERO `LocalSession` tokens,
-/// and ZERO `PurgeRegistry` handles across the unbounded OS picker `.await`.
+/// ZERO vault passphrases, and ZERO `PurgeRegistry` handles across the unbounded OS picker `.await`.
 struct PreflightUploadGuard {
     workspace_id: String,
     normalized_folder: String,
@@ -1629,11 +1783,22 @@ impl PreflightUploadGuard {
 
 /// Runs fail-closed pre-flight validation BEFORE spawning the OS file picker, immediately
 /// purging and dropping all short-lived secret handles before returning so ZERO unwrapped
-/// WKEK and ZERO cloned session tokens exist in RAM while the native file dialog is open.
+/// WKEK, ZERO vault passphrases, and ZERO cloned session tokens exist in RAM while the native
+/// file dialog is open.
 fn preflight_upload_before_picker(
     state: &DesktopAppState,
-    request: &UploadWorkspaceFilesRequest,
+    request: &mut UploadWorkspaceFilesRequest,
 ) -> Result<PreflightUploadGuard, DesktopError> {
+    // Never retain an inline vault passphrase across the unbounded OS file picker `.await`.
+    // Interactive uploads must unlock the local vault first via JIT auth (`unlock_vault`).
+    if let Some(inline_passphrase) = request.passphrase.take() {
+        drop(inline_passphrase);
+        return Err(DesktopError::InvalidInput(
+            "inline vault passphrase is not permitted for interactive file picker uploads; unlock the local vault first"
+                .to_owned(),
+        ));
+    }
+
     let normalized_folder = normalize_target_folder_path(&request.folder_path)?;
     let core_ws_id = WorkspaceId::new(&request.workspace_id)?;
     let _ = core_ws_id.to_storage_id()?;
@@ -1658,28 +1823,19 @@ fn preflight_upload_before_picker(
 
         state.ensure_fresh_step_up(active_session_id)?;
 
-        if request.passphrase.is_none() {
-            let (_device_id, resolved_keypair) = state.resolve_and_unlock_device_keypair(
-                &session_handle,
-                active_session_id,
-                request.device_id.as_deref(),
-                None,
-                &preflight_registry,
-            )?;
-            if resolved_keypair.handle().is_purged() {
-                return Err(DesktopError::VaultLocked(
-                    "local vault is locked; unlock Veil to continue".to_owned(),
-                ));
-            }
-            resolved_keypair.release_if_ephemeral();
-        } else if let Some(raw_dev) = request
-            .device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let _ = DeviceId::new(raw_dev)?;
+        let (_device_id, resolved_keypair) = state.resolve_and_unlock_device_keypair(
+            &session_handle,
+            active_session_id,
+            request.device_id.as_deref(),
+            None,
+            &preflight_registry,
+        )?;
+        if resolved_keypair.handle().is_purged() {
+            return Err(DesktopError::VaultLocked(
+                "local vault is locked; unlock Veil to continue".to_owned(),
+            ));
         }
+        resolved_keypair.release_if_ephemeral();
 
         state.verify_workspace_mutation_continuity(
             active_session_id,
@@ -1709,29 +1865,29 @@ fn preflight_upload_before_picker(
     })
 }
 
-/// Tauri IPC command: runs zero-key-retaining pre-flight checks, opens the native OS file
-/// picker strictly in Rust, and on non-empty selection prepares a fresh zero-knowledge
-/// session, reads selected files via single-handle no-follow into zeroizing RAM, encrypts
-/// with fresh per-file DEKs, uploads `.vblob`(s), registers envelopes, and commits the
-/// updated encrypted manifest.
-#[tauri::command]
-pub async fn upload_workspace_files(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<DesktopAppState>>,
-    request: UploadWorkspaceFilesRequest,
-) -> Result<UploadFilesResultDto, DesktopError> {
-    let mut request = request;
-    let preflight = preflight_upload_before_picker(state.inner(), &request)?;
+/// Interactive file-picker upload pipeline parameterized by an async picker closure so tests
+/// can deterministically verify pre-flight passphrase rejection, post-picker continuity, and
+/// cancel handling without spawning a native GUI dialog.
+pub async fn upload_workspace_files_with_picker_inner<F, Fut>(
+    state: &DesktopAppState,
+    mut request: UploadWorkspaceFilesRequest,
+    picker: F,
+) -> Result<UploadFilesResultDto, DesktopError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Vec<PathBuf>>, DesktopError>>,
+{
+    let preflight = preflight_upload_before_picker(state, &mut request)?;
     // Pin the pre-flight session ID if not explicitly supplied so logging out and
     // logging in as a different session while the OS picker is open fails closed.
     if request.expected_session_id.is_none() {
         request.expected_session_id = Some(preflight.active_session_id);
     }
 
-    let picked = pick_native_upload_files(&app).await?;
-    preflight.verify_post_picker_continuity(state.inner())?;
+    let selected_paths = picker().await?;
+    preflight.verify_post_picker_continuity(state)?;
 
-    let Some(paths) = picked else {
+    let Some(paths) = selected_paths else {
         return Ok(UploadFilesResultDto {
             workspace_id: preflight.workspace_id,
             folder_path: preflight.normalized_folder,
@@ -1750,7 +1906,24 @@ pub async fn upload_workspace_files(
         });
     }
 
-    upload_workspace_files_from_paths_inner(state.inner(), request, paths).await
+    upload_workspace_files_from_paths_inner(state, request, paths).await
+}
+
+/// Tauri IPC command: runs zero-key-retaining pre-flight checks, opens the native OS file
+/// picker strictly in Rust, and on non-empty selection prepares a fresh zero-knowledge
+/// session, reads selected files via single-handle no-follow into zeroizing RAM, encrypts
+/// with fresh per-file DEKs, uploads `.vblob`(s), registers envelopes, and commits the
+/// updated encrypted manifest.
+#[tauri::command]
+pub async fn upload_workspace_files(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopAppState>>,
+    request: UploadWorkspaceFilesRequest,
+) -> Result<UploadFilesResultDto, DesktopError> {
+    upload_workspace_files_with_picker_inner(state.inner(), request, || {
+        pick_native_upload_files(&app)
+    })
+    .await
 }
 
 /// Deterministic Rust-only multi-file upload entrypoint taking explicit host paths so
@@ -2310,5 +2483,344 @@ mod tests {
             assert_eq!(link_err.filename, "symlink.txt");
             assert!(!link_err.reason.contains("TopSecretHostDirectory"));
         }
+    }
+
+    #[test]
+    fn bidi_and_windows_reserved_device_names_are_rejected_across_validators() {
+        let bidi_chars = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}',
+        ];
+        for ch in bidi_chars {
+            let spoofed_file = format!("invoice_{ch}fdp.exe");
+            assert!(
+                validate_document_filename(&spoofed_file).is_err(),
+                "expected Bidi/format char U+{:04X} to be rejected in filename",
+                ch as u32
+            );
+            let spoofed_folder = format!("/Docs/{ch}Finance");
+            assert!(
+                normalize_target_folder_path(&spoofed_folder).is_err(),
+                "expected Bidi/format char U+{:04X} to be rejected in folder",
+                ch as u32
+            );
+            let spoofed_office = format!("Report{ch}Q4");
+            for fmt in [
+                OfficeDocumentFormat::Docx,
+                OfficeDocumentFormat::Xlsx,
+                OfficeDocumentFormat::Pptx,
+            ] {
+                assert!(
+                    normalize_office_filename(&spoofed_office, fmt).is_err(),
+                    "expected Bidi/format char U+{:04X} to be rejected in office title",
+                    ch as u32
+                );
+            }
+        }
+
+        // Percent-encoded RLO (U+202E = %E2%80%AE) must also be rejected via decoded check.
+        assert!(validate_document_filename("invoice%E2%80%AEfdp.exe").is_err());
+        assert!(normalize_target_folder_path("/Docs/a%E2%80%AEb").is_err());
+        assert!(normalize_office_filename("Memo%E2%80%AE", OfficeDocumentFormat::Docx).is_err());
+
+        // Windows reserved device names (bare, extensions, mixed case, trailing space before dot, percent-encoded).
+        let reserved_stems = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        for stem in reserved_stems {
+            for candidate in [
+                stem.to_owned(),
+                stem.to_ascii_lowercase(),
+                format!("{stem}.txt"),
+                format!("{}.docx", stem.to_ascii_lowercase()),
+                format!("{stem}.tar.gz"),
+                format!("{stem} .txt"),
+            ] {
+                assert!(
+                    validate_document_filename(&candidate).is_err(),
+                    "expected Windows reserved filename `{candidate}` to be rejected"
+                );
+                assert!(
+                    normalize_target_folder_path(&format!("/{candidate}")).is_err(),
+                    "expected Windows reserved folder `/{candidate}` to be rejected"
+                );
+            }
+            for fmt in [
+                OfficeDocumentFormat::Docx,
+                OfficeDocumentFormat::Xlsx,
+                OfficeDocumentFormat::Pptx,
+            ] {
+                assert!(
+                    normalize_office_filename(stem, fmt).is_err(),
+                    "expected Windows reserved office title `{stem}` to be rejected"
+                );
+                assert!(
+                    normalize_office_filename(&format!("{stem}.{}", fmt.extension()), fmt).is_err(),
+                    "expected Windows reserved office title `{stem}.{}` to be rejected",
+                    fmt.extension()
+                );
+            }
+        }
+        assert!(validate_document_filename("%43%4F%4E.txt").is_err());
+        assert!(normalize_office_filename("%4E%55%4C", OfficeDocumentFormat::Xlsx).is_err());
+
+        // Non-reserved lookalikes remain valid.
+        for valid in ["console.txt", "COM0.txt", "LPT0.pdf", "aux_notes.docx"] {
+            assert_eq!(validate_document_filename(valid).unwrap(), valid);
+        }
+        assert_eq!(
+            normalize_office_filename("Console Notes", OfficeDocumentFormat::Docx).unwrap(),
+            "Console Notes.docx"
+        );
+    }
+
+    #[test]
+    fn sanitize_basename_strips_bidi_and_truncates_on_utf8_byte_boundary() {
+        let spoofed = Path::new("/secret/dir/invoice_\u{202E}fdp.\u{2066}exe\u{FEFF}");
+        assert_eq!(sanitize_basename_for_ipc(spoofed), "invoice_fdp.exe");
+
+        let only_bidi = Path::new("/secret/dir/\u{202E}\u{200F}\u{FEFF}");
+        assert_eq!(sanitize_basename_for_ipc(only_bidi), "(unnamed file)");
+
+        // 120 copies of 'é' = 240 UTF-8 bytes -> must truncate cleanly to <= 200 UTF-8 bytes.
+        let long_utf8_name = "é".repeat(120);
+        let long_path = PathBuf::from("/secret/dir").join(&long_utf8_name);
+        let sanitized = sanitize_basename_for_ipc(&long_path);
+        assert!(sanitized.len() <= MAX_DOCUMENT_SEGMENT_BYTES);
+        assert_eq!(sanitized.len(), 200);
+        assert_eq!(sanitized.chars().count(), 100);
+
+        // 3-byte UTF-8 chars ('中', 3 bytes each): 66 * 3 = 198 bytes <= 200 (never panics or splits char).
+        let long_cjk = "中".repeat(90);
+        let cjk_sanitized = sanitize_basename_for_ipc(Path::new(&long_cjk));
+        assert!(cjk_sanitized.len() <= MAX_DOCUMENT_SEGMENT_BYTES);
+        assert_eq!(cjk_sanitized.len(), 198);
+        assert_eq!(cjk_sanitized.chars().count(), 66);
+    }
+
+    #[test]
+    fn nofollow_reader_handles_multimegabyte_file_via_fixed_chunk_secret_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("large_dataset.bin");
+        // 1.5 MiB (> 1 MiB old prealloc cap and spans 24 fixed 64 KiB chunks).
+        let payload_len = 1_572_864usize;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(7)) & 0xFF).unwrap())
+            .collect();
+        std::fs::write(&file_path, &expected).unwrap();
+
+        let read =
+            read_regular_file_bounded_nofollow(&file_path, MAX_UPLOAD_PLAINTEXT_BYTES).unwrap();
+        assert_eq!(read.filename, "large_dataset.bin");
+        assert_eq!(read.plaintext.len(), payload_len);
+        assert_eq!(read.plaintext.as_slice(), expected.as_slice());
+        assert_eq!(read.plaintext.policy(), MemoryLockPolicy::NoLock);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn final_file_read_failure_enforces_post_read_continuity_and_purges_session() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::net::TcpListener;
+        use veil_crypto::KdfParams;
+        use veil_server::{
+            AppState, Argon2Config, Clock as _, InMemoryAuditStore, InMemoryIdentityStore,
+            InMemoryKeyVaultStore, InMemoryPolicyStore, SecretBytes32, SecretString, ServerConfig,
+            TestClock, build_router,
+        };
+        use veil_storage::InMemoryBlobStore;
+
+        let clock = Arc::new(TestClock::new(chrono::Utc::now()));
+        let mut cfg = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "4e".repeat(32))
+        })
+        .unwrap();
+        cfg.argon2 = Argon2Config::fast_for_tests();
+        cfg.totp_encryption_key = SecretBytes32::new([0x4e; 32]);
+        cfg.using_dev_totp_key = false;
+        cfg.admin_bootstrap_token = Some(SecretString::new("unit-bootstrap-176".to_owned()));
+        let server_state = AppState::with_stores(
+            Arc::new(cfg),
+            Arc::new(InMemoryIdentityStore::new()),
+            Arc::new(InMemoryPolicyStore::new()),
+            Arc::new(InMemoryKeyVaultStore::new()),
+            Arc::new(InMemoryAuditStore::new()),
+            Arc::clone(&clock) as Arc<dyn veil_server::Clock>,
+        )
+        .unwrap();
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, build_router(server_state))
+                .await
+                .unwrap();
+        });
+        let server_url = format!("http://{addr}");
+
+        let http = reqwest::Client::new();
+        let email = "continuity-unit@veil.example";
+        let password = "UnitPassword!2026#Continuity";
+        let reg = http
+            .post(format!("{server_url}/v1/auth/register"))
+            .json(&serde_json::json!({ "username": email, "password": password }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), reqwest::StatusCode::CREATED);
+
+        let desktop_dir = tempfile::tempdir().unwrap();
+        let clock_for_cli = Arc::clone(&clock);
+        let cli_clock: veil_cli::CliClock = Arc::new(move || clock_for_cli.now());
+        let state = Arc::new(
+            DesktopAppState::with_clock(
+                crate::DesktopRuntimeConfig {
+                    server_url: server_url.clone(),
+                    nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+                    config_dir: desktop_dir.path().to_path_buf(),
+                    sync_root: None,
+                    storage_backend: crate::StorageBackendConfig::NextcloudLocal {
+                        sync_root: None,
+                    },
+                    sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                    keystore_memory_lock_policy: MemoryLockPolicy::Required,
+                    pinned_capability_key_fingerprint: None,
+                    kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                },
+                cli_clock,
+            )
+            .unwrap()
+            .with_storage_backend(Arc::new(InMemoryBlobStore::new())),
+        );
+
+        let login_dto = state
+            .login(crate::ipc::LoginRequest {
+                email: email.to_owned(),
+                password: SecretText::new(password.to_owned()),
+                totp_code: None,
+            })
+            .await
+            .unwrap();
+        let session_id = login_dto.session_id.unwrap();
+
+        let op_registry = PurgeRegistry::new();
+        let purge_guard = ScopedPurgeGuard::new(op_registry.clone());
+        let initial_display_guard = state
+            .current_display_protection_manager_and_epoch()
+            .unwrap();
+        let (session_handle, active_session_id, initial_switch_epoch, initial_display_purge_epoch) =
+            state
+                .clone_non_expired_authenticated_session(Some(session_id), &op_registry)
+                .unwrap();
+
+        // Enroll & verify TOTP step-up so pre-read `verify_continuity` passes.
+        let enroll_json: serde_json::Value = http
+            .post(format!("{server_url}/v1/auth/totp/enroll"))
+            .bearer_auth(session_handle.with_lock(|s| s.access_token.expose_secret().to_owned()))
+            .json(&serde_json::json!({ "current_password": password }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let totp_secret = enroll_json["secret_base32"].as_str().unwrap().to_owned();
+        let secret_bytes = totp_rs::Secret::Encoded(totp_secret).to_bytes().unwrap();
+        let totp = totp_rs::TOTP::new_unchecked(
+            totp_rs::Algorithm::SHA1,
+            6,
+            1,
+            30,
+            secret_bytes,
+            Some("Veil".to_owned()),
+            email.to_owned(),
+        );
+        let code = totp.generate(u64::try_from(clock.now().timestamp()).unwrap());
+        let confirm = http
+            .post(format!("{server_url}/v1/auth/totp/confirm"))
+            .bearer_auth(session_handle.with_lock(|s| s.access_token.expose_secret().to_owned()))
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirm.status(), reqwest::StatusCode::OK);
+        clock.advance_secs(35);
+        let fresh_code = totp.generate(u64::try_from(clock.now().timestamp()).unwrap());
+        state
+            .verify_totp(crate::ipc::VerifyTotpRequest {
+                code: SecretText::new(fresh_code),
+            })
+            .await
+            .unwrap();
+
+        let core_ws_id = WorkspaceId::new(format!("ws_{}", Uuid::new_v4())).unwrap();
+        let storage_ws_id = core_ws_id.to_storage_id().unwrap();
+        let crypto_ws_id = core_ws_id.to_crypto_id().unwrap();
+        let wkek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort).unwrap();
+        let wkek_key = PayloadKey::from_secret_buffer(wkek_buf.try_clone().unwrap()).unwrap();
+        let wkek_handle = op_registry.register_secret(wkek_key);
+        let wkek_buf_handle = op_registry.register_secret(wkek_buf);
+        let wkek_probe = wkek_handle.clone();
+        let session_probe = session_handle.clone();
+        let mctx = UnlockedManifestContext {
+            wkek_handle,
+            wkek_buf_handle,
+            wk_version: 1,
+            manifest_addr: BlobAddress::new(
+                storage_ws_id.clone(),
+                BlobId::new(OpaqueBlobName::random().as_str()).unwrap(),
+            ),
+            manifest_cipher: CipherSuite::Aes256Gcm,
+        };
+        let prepared = PreparedWorkspaceCreateSession {
+            op_registry,
+            _purge_guard: purge_guard,
+            core_ws_id,
+            storage_ws_id,
+            crypto_ws_id,
+            cipher_suite: CipherSuite::Aes256Gcm,
+            active_session_id,
+            initial_switch_epoch,
+            initial_display_purge_epoch,
+            initial_display_guard,
+            session_handle,
+            device_id: DeviceId::new("dev_unit_continuity").unwrap(),
+            mctx,
+            backend: Arc::new(InMemoryBlobStore::new()),
+            use_restricted: false,
+            recipients: Vec::new(),
+            surviving_collaborators: BTreeSet::new(),
+        };
+
+        // Simulate the session locking WHILE the final (only) file fails to read on disk.
+        let state_for_reader = Arc::clone(&state);
+        let err = upload_paths_with_prepared_session_with_reader(
+            &state,
+            prepared,
+            "/".to_owned(),
+            vec![PathBuf::from("/tmp/missing_final_file.txt")],
+            MAX_UPLOAD_PLAINTEXT_BYTES,
+            Arc::new(move |_path: &Path, _limit: usize| {
+                let _ = state_for_reader.lock_session();
+                Err(FileReadFailure {
+                    filename: "missing_final_file.txt".to_owned(),
+                    code: "file_not_found",
+                    reason: "Selected file could not be found.",
+                })
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, DesktopError::SessionLocked(_)),
+            "expected SessionLocked even when the final file failed to read, got: {err:?}"
+        );
+        assert!(session_probe.is_purged());
+        assert!(wkek_probe.is_purged());
+
+        server_handle.abort();
     }
 }

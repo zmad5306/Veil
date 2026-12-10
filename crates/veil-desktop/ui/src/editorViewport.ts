@@ -680,6 +680,9 @@ export class EditorViewportController {
   }
 
   async refreshHealth(onRender: () => void): Promise<void> {
+    if (this.state.busy || this.saveControls.isBusy()) {
+      return;
+    }
     const generation = this.purgeGeneration;
     this.state.busy = true;
     onRender();
@@ -1059,6 +1062,8 @@ export class EditorViewportController {
     onRender: () => void,
   ): Promise<void> {
     if (
+      this.state.busy ||
+      this.saveControls.isBusy() ||
       this.state.watermarkTamperLocked ||
       this.state.watermarkBlockedDocId !== null ||
       this.state.watermarkError !== null ||
@@ -1200,8 +1205,22 @@ export class EditorViewportController {
     onRender: () => void,
   ): HTMLElement {
     const container = createEl("div", "editor-docx-list");
+    const MAX_EDITOR_DOCX_DOM_PARAGRAPHS = 1000;
+    const visibleParagraphCount = Math.min(
+      doc.paragraphs.length,
+      MAX_EDITOR_DOCX_DOM_PARAGRAPHS,
+    );
+    if (doc.paragraphs.length > visibleParagraphCount) {
+      container.appendChild(
+        createEl(
+          "p",
+          "doc-sub",
+          `Showing first ${visibleParagraphCount} of ${doc.paragraphs.length} paragraphs for browser performance.`,
+        ),
+      );
+    }
 
-    doc.paragraphs.forEach((paragraph, index) => {
+    doc.paragraphs.slice(0, visibleParagraphCount).forEach((paragraph, index) => {
       const row = createEl("div", "editor-docx-row");
       const head = createEl("div", "editor-docx-row-head");
       head.appendChild(createEl("span", "mono", `Paragraph ${index + 1}`));
@@ -1333,11 +1352,29 @@ export class EditorViewportController {
       return container;
     }
 
-    const rowCount = Math.max(activeSheet.rows.length + 1, 3);
-    const colCount = Math.max(
+    const rawRowCount = Math.max(activeSheet.rows.length + 1, 3);
+    const rawColCount = Math.max(
       activeSheet.rows.reduce((max, row) => Math.max(max, row.length), 0) + 1,
       4,
     );
+    const MAX_EDITOR_XLSX_DOM_COLS = 64;
+    const MAX_EDITOR_XLSX_DOM_ROWS = 500;
+    const MAX_EDITOR_XLSX_DOM_CELLS = 10000;
+    const colCount = Math.min(rawColCount, MAX_EDITOR_XLSX_DOM_COLS);
+    const rowCount = Math.min(
+      rawRowCount,
+      MAX_EDITOR_XLSX_DOM_ROWS,
+      Math.max(1, Math.floor(MAX_EDITOR_XLSX_DOM_CELLS / Math.max(1, colCount))),
+    );
+    if (rowCount < rawRowCount || colCount < rawColCount) {
+      container.appendChild(
+        createEl(
+          "p",
+          "doc-sub",
+          `Showing first ${rowCount} of ${rawRowCount} rows and ${colCount} of ${rawColCount} columns for browser performance.`,
+        ),
+      );
+    }
 
     const scroll = createEl("div", "editor-xlsx-scroll");
     const table = createEl("table", "editor-xlsx-table");
@@ -1636,6 +1673,7 @@ export class EditorViewportController {
       );
       closeBtn.type = "button";
       closeBtn.disabled = disabled;
+      closeBtn.setAttribute("data-editor-action", "close");
       closeBtn.addEventListener("click", () => {
         if (saveOptions?.onRequestCloseTab) {
           void saveOptions.onRequestCloseTab(activeOrBlockedDocId);
@@ -1698,6 +1736,7 @@ export class EditorViewportController {
         this.saveControls.renderBar(buffer, disabled, {
           expectedSessionId: saveOptions?.expectedSessionId,
           documentLabel: buffer.original_filename,
+          showCloseButton: false,
           onRender,
           runWithJitAuth: saveOptions?.runWithJitAuth,
           ipc: saveOptions?.saveIpc,

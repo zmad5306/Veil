@@ -56,7 +56,8 @@ use veil_desktop::{
     OfficeDocumentFormat, OpenDocumentSessionRequest, UnlockVaultRequest,
     UploadWorkspaceFilesRequest, VerifyTotpRequest, create_office_document_inner,
     parse_document_bytes, upload_workspace_files_from_paths_inner,
-    upload_workspace_files_from_paths_with_limit_inner, validate_embedded_security_configs,
+    upload_workspace_files_from_paths_with_limit_inner, upload_workspace_files_with_picker_inner,
+    validate_embedded_security_configs,
 };
 use veil_lok_worker::{LokDocumentFormat, validate_ooxml_archive};
 use veil_server::{
@@ -77,6 +78,7 @@ struct SpyStorageBackend<B: StorageBackend> {
     put_calls: AtomicUsize,
     delete_calls: AtomicUsize,
     fail_if_match_with_conflict: AtomicBool,
+    oversized_get_blob_bytes: AtomicUsize,
 }
 
 impl<B: StorageBackend> SpyStorageBackend<B> {
@@ -86,12 +88,17 @@ impl<B: StorageBackend> SpyStorageBackend<B> {
             put_calls: AtomicUsize::new(0),
             delete_calls: AtomicUsize::new(0),
             fail_if_match_with_conflict: AtomicBool::new(false),
+            oversized_get_blob_bytes: AtomicUsize::new(0),
         }
     }
 
     fn set_fail_if_match_with_conflict(&self, enabled: bool) {
         self.fail_if_match_with_conflict
             .store(enabled, Ordering::SeqCst);
+    }
+
+    fn set_oversized_get_blob_bytes(&self, bytes: usize) {
+        self.oversized_get_blob_bytes.store(bytes, Ordering::SeqCst);
     }
 
     fn put_count(&self) -> usize {
@@ -138,6 +145,18 @@ impl<B: StorageBackend + Send + Sync> StorageBackend for SpyStorageBackend<B> {
         &'a self,
         address: &'a BlobAddress,
     ) -> BoxFuture<'a, Result<BlobObject, StorageError>> {
+        let oversized = self.oversized_get_blob_bytes.load(Ordering::SeqCst);
+        if oversized > 0 {
+            return Box::pin(async move {
+                let real = self.inner.get_blob(address).await?;
+                let mut meta = real.metadata;
+                meta.size_bytes = u64::try_from(oversized).unwrap_or(u64::MAX);
+                Ok(BlobObject::new(
+                    meta,
+                    BlobStream::from_bytes(vec![0u8; oversized]),
+                ))
+            });
+        }
         self.inner.get_blob(address)
     }
 
@@ -237,7 +256,10 @@ impl Story176Harness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5c".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x5c; 32]);
         config.using_dev_totp_key = false;
@@ -372,6 +394,7 @@ impl Story176Harness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
@@ -471,6 +494,7 @@ impl Story176Harness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(sess.access_token.expose_secret())
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
@@ -576,6 +600,7 @@ impl Story176Harness {
                         sync_root: None,
                     },
                     sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                    keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                     pinned_capability_key_fingerprint: None,
                     kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
                 },
@@ -1995,5 +2020,464 @@ async fn create_office_document_round_trips_docx_xlsx_pptx_and_validates_ooxml_a
             "ppt/presentation.xml",
             "Sheet1",
         ],
+    );
+}
+
+#[tokio::test]
+async fn upload_and_office_create_enforce_bounded_manifest_cap() {
+    let harness = Story176Harness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let owner_cfg = TempDir::new().unwrap();
+    let owner_email = "owner-mcap@veil.example";
+    let owner_pw = "OwnerPass!2026#MCap";
+    let owner_pass = "OwnerVault!2026#MCap";
+    let device_id = "dev_mcap_owner";
+    let (owner_uid, owner_totp) = harness
+        .provision_user(
+            owner_cfg.path(),
+            owner_email,
+            owner_pw,
+            device_id,
+            owner_pass,
+        )
+        .await;
+    let ws_id = harness
+        .create_workspace(owner_cfg.path(), &owner_totp, "Bounded Manifest Cap")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &owner_uid, "owner")
+        .await;
+    harness
+        .seed_workspace_manifest(owner_cfg.path(), &owner_totp, owner_pass, &ws_id)
+        .await;
+
+    let nc = NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+        harness.sync_root.path().to_path_buf(),
+    ))
+    .unwrap();
+    let spy = Arc::new(SpyStorageBackend::wrap(nc));
+    let state = harness.build_desktop_state(owner_cfg.path(), Arc::clone(&spy));
+    let session_id = harness
+        .login_and_unlock_vault(
+            &state,
+            owner_email,
+            owner_pw,
+            &owner_totp,
+            device_id,
+            owner_pass,
+        )
+        .await;
+
+    // Exceed Daybreak #172 MAX_MANIFEST_BLOB_BYTES (8 MiB + 64 KiB) by 1 byte.
+    let max_manifest_blob_bytes_plus_one: usize = 8 * 1024 * 1024 + 64 * 1024 + 1;
+    spy.set_oversized_get_blob_bytes(max_manifest_blob_bytes_plus_one);
+    spy.reset_counts();
+
+    let office_err = create_office_document_inner(
+        &state,
+        CreateOfficeDocumentRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            title: "ShouldFailBounded".to_owned(),
+            format: OfficeDocumentFormat::Docx,
+            passphrase: None,
+            device_id: Some(device_id.to_owned()),
+            expected_session_id: Some(session_id),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    match office_err {
+        DesktopError::Storage(StorageError::StreamError(msg)) => {
+            assert!(
+                msg.contains("exceeded maximum allowed size"),
+                "expected bounded stream cap error, got: {msg}"
+            );
+        }
+        other => panic!(
+            "expected DesktopError::Storage(StreamError) on oversized manifest, got: {other:?}"
+        ),
+    }
+    assert_eq!(
+        spy.put_count(),
+        0,
+        "no blob should be staged when manifest exceeds cap"
+    );
+
+    let local_file = harness.work_dir.path().join("bounded_upload.txt");
+    fs::write(&local_file, b"hello bounded manifest").unwrap();
+    let upload_res = upload_workspace_files_from_paths_inner(
+        &state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: None,
+            device_id: Some(device_id.to_owned()),
+            expected_session_id: Some(session_id),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        vec![local_file],
+    )
+    .await
+    .unwrap();
+    assert_eq!(upload_res.uploaded.len(), 0);
+    assert_eq!(upload_res.failed.len(), 1);
+    assert_eq!(upload_res.failed[0].code, "upload_failed");
+    assert_eq!(
+        spy.put_count(),
+        0,
+        "no blob should be staged when manifest exceeds cap"
+    );
+}
+
+#[tokio::test]
+async fn upload_handles_file_larger_than_one_megabyte_end_to_end() {
+    let harness = Story176Harness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let owner_cfg = TempDir::new().unwrap();
+    let owner_email = "owner-large@veil.example";
+    let owner_pw = "OwnerPass!2026#Large";
+    let owner_pass = "OwnerVault!2026#Large";
+    let device_id = "dev_large_owner";
+    let (owner_uid, owner_totp) = harness
+        .provision_user(
+            owner_cfg.path(),
+            owner_email,
+            owner_pw,
+            device_id,
+            owner_pass,
+        )
+        .await;
+    let ws_id = harness
+        .create_workspace(owner_cfg.path(), &owner_totp, "Large Upload Suite")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &owner_uid, "owner")
+        .await;
+    harness
+        .seed_workspace_manifest(owner_cfg.path(), &owner_totp, owner_pass, &ws_id)
+        .await;
+
+    let nc = NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+        harness.sync_root.path().to_path_buf(),
+    ))
+    .unwrap();
+    let spy = Arc::new(SpyStorageBackend::wrap(nc));
+    let state = harness.build_desktop_state(owner_cfg.path(), Arc::clone(&spy));
+    let session_id = harness
+        .login_and_unlock_vault(
+            &state,
+            owner_email,
+            owner_pw,
+            &owner_totp,
+            device_id,
+            owner_pass,
+        )
+        .await;
+
+    // 1.5 MiB (> 1 MiB) deterministic payload with a sentinel marker to verify zero disk leakage.
+    let sentinel = b"LARGE_UPLOAD_SECRET_SENTINEL_176_MULTI_CHUNK";
+    let payload_len = 1_572_864usize;
+    let mut expected: Vec<u8> = (0..payload_len)
+        .map(|i| u8::try_from((i.wrapping_mul(17).wrapping_add(3)) & 0xFF).unwrap())
+        .collect();
+    expected[..sentinel.len()].copy_from_slice(sentinel);
+    let tail_start = payload_len - sentinel.len();
+    expected[tail_start..].copy_from_slice(sentinel);
+
+    let host_file = harness.work_dir.path().join("Telemetry_1_5MiB.bin");
+    fs::write(&host_file, &expected).unwrap();
+
+    let res = upload_workspace_files_from_paths_inner(
+        &state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/LargeFiles".to_owned(),
+            passphrase: None,
+            device_id: Some(device_id.to_owned()),
+            expected_session_id: Some(session_id),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        vec![host_file],
+    )
+    .await
+    .unwrap();
+    assert!(!res.cancelled);
+    assert_eq!(res.failed.len(), 0);
+    assert_eq!(res.uploaded.len(), 1);
+    assert_eq!(
+        res.uploaded[0].plaintext_bytes,
+        u64::try_from(payload_len).unwrap()
+    );
+    assert_eq!(
+        res.uploaded[0].virtual_path,
+        "/LargeFiles/Telemetry_1_5MiB.bin"
+    );
+
+    let opened = state
+        .open_document_session(OpenDocumentSessionRequest {
+            workspace_id: ws_id.clone(),
+            resource_id: res.uploaded[0].resource_id.clone(),
+            device_id: Some(device_id.to_owned()),
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+    let (_, decrypted) = state
+        .with_active_document_plaintext(
+            opened.document_session_id,
+            Some(session_id),
+            |_sid, _dto, bytes| Ok(bytes.to_vec()),
+        )
+        .unwrap();
+    assert_eq!(decrypted.len(), payload_len);
+    assert_eq!(decrypted, expected);
+
+    assert_zero_plaintext_fragments_on_disk(
+        harness.sync_root.path(),
+        &[
+            "LARGE_UPLOAD_SECRET_SENTINEL_176_MULTI_CHUNK",
+            "Telemetry_1_5MiB.bin",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn upload_picker_rejects_inline_passphrase_before_invoking_native_dialog() {
+    let harness = Story176Harness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let owner_cfg = TempDir::new().unwrap();
+    let owner_email = "owner-picker@veil.example";
+    let owner_pw = "OwnerPass!2026#Picker";
+    let owner_pass = "OwnerVault!2026#Picker";
+    let device_id = "dev_picker_owner";
+    let (owner_uid, owner_totp) = harness
+        .provision_user(
+            owner_cfg.path(),
+            owner_email,
+            owner_pw,
+            device_id,
+            owner_pass,
+        )
+        .await;
+    let ws_id = harness
+        .create_workspace(owner_cfg.path(), &owner_totp, "Picker Passphrase Guard")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &owner_uid, "owner")
+        .await;
+    harness
+        .seed_workspace_manifest(owner_cfg.path(), &owner_totp, owner_pass, &ws_id)
+        .await;
+
+    let nc = NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+        harness.sync_root.path().to_path_buf(),
+    ))
+    .unwrap();
+    let spy = Arc::new(SpyStorageBackend::wrap(nc));
+    let state = harness.build_desktop_state(owner_cfg.path(), Arc::clone(&spy));
+    let session_id = harness
+        .login_and_unlock_vault(
+            &state,
+            owner_email,
+            owner_pw,
+            &owner_totp,
+            device_id,
+            owner_pass,
+        )
+        .await;
+
+    // 1. Passing an inline passphrase to the interactive picker entrypoint MUST fail closed
+    //    BEFORE invoking the OS picker so zero unregistered passphrase ever crosses `.await`.
+    let picker_invoked = Arc::new(AtomicBool::new(false));
+    let picker_flag = Arc::clone(&picker_invoked);
+    let err = upload_workspace_files_with_picker_inner(
+        &state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: Some(SecretText::new(owner_pass.to_owned())),
+            device_id: Some(device_id.to_owned()),
+            expected_session_id: Some(session_id),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        move || {
+            picker_flag.store(true, Ordering::SeqCst);
+            async { Ok(None) }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, DesktopError::InvalidInput(_)),
+        "expected InvalidInput when inline passphrase is sent to picker command, got: {err:?}"
+    );
+    assert!(
+        !picker_invoked.load(Ordering::SeqCst),
+        "native picker MUST NOT be invoked when inline passphrase is provided"
+    );
+
+    // 2. With passphrase: None and unlocked vault, picker executes cleanly and uploads the file.
+    let valid_file = harness.work_dir.path().join("PickerClean.txt");
+    fs::write(&valid_file, b"unlocked vault picker upload").unwrap();
+    let picker_called = Arc::new(AtomicBool::new(false));
+    let picker_called_clone = Arc::clone(&picker_called);
+    let picked_path = valid_file.clone();
+    let ok = upload_workspace_files_with_picker_inner(
+        &state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: None,
+            device_id: Some(device_id.to_owned()),
+            expected_session_id: Some(session_id),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        move || {
+            picker_called_clone.store(true, Ordering::SeqCst);
+            async move { Ok(Some(vec![picked_path])) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(picker_called.load(Ordering::SeqCst));
+    assert!(!ok.cancelled);
+    assert_eq!(ok.uploaded.len(), 1);
+    assert_eq!(ok.uploaded[0].filename, "PickerClean.txt");
+}
+
+#[tokio::test]
+async fn upload_and_office_create_reject_bidi_and_windows_reserved_device_names() {
+    let harness = Story176Harness::spawn().await;
+    let mut admin = harness.bootstrap_admin().await;
+
+    let owner_cfg = TempDir::new().unwrap();
+    let owner_email = "owner-names@veil.example";
+    let owner_pw = "OwnerPass!2026#Names";
+    let owner_pass = "OwnerVault!2026#Names";
+    let device_id = "dev_names_owner";
+    let (owner_uid, owner_totp) = harness
+        .provision_user(
+            owner_cfg.path(),
+            owner_email,
+            owner_pw,
+            device_id,
+            owner_pass,
+        )
+        .await;
+    let ws_id = harness
+        .create_workspace(owner_cfg.path(), &owner_totp, "Filename Hardening Suite")
+        .await;
+    harness
+        .assign_role(&mut admin, &ws_id, &owner_uid, "owner")
+        .await;
+    harness
+        .seed_workspace_manifest(owner_cfg.path(), &owner_totp, owner_pass, &ws_id)
+        .await;
+
+    let nc = NextcloudSyncBackend::new(NextcloudSyncConfig::from_nextcloud_root(
+        harness.sync_root.path().to_path_buf(),
+    ))
+    .unwrap();
+    let spy = Arc::new(SpyStorageBackend::wrap(nc));
+    let state = harness.build_desktop_state(owner_cfg.path(), Arc::clone(&spy));
+    let session_id = harness
+        .login_and_unlock_vault(
+            &state,
+            owner_email,
+            owner_pw,
+            &owner_totp,
+            device_id,
+            owner_pass,
+        )
+        .await;
+
+    spy.reset_counts();
+
+    // 1. Upload rejects Bidi/RLO filenames & Windows reserved device names with sanitized IPC filenames.
+    let bidi_path = harness.work_dir.path().join("invoice_\u{202E}fdp.exe");
+    let con_path = harness.work_dir.path().join("CON.docx");
+    let nul_path = harness.work_dir.path().join("nul.tar.gz");
+    let lpt1_path = harness.work_dir.path().join("LPT1");
+    let upload_res = upload_workspace_files_from_paths_inner(
+        &state,
+        UploadWorkspaceFilesRequest {
+            workspace_id: ws_id.clone(),
+            folder_path: "/".to_owned(),
+            passphrase: None,
+            device_id: Some(device_id.to_owned()),
+            expected_session_id: Some(session_id),
+            cipher_suite: None,
+            restricted: false,
+            additional_recipient_users: Vec::new(),
+        },
+        vec![bidi_path, con_path, nul_path, lpt1_path],
+    )
+    .await
+    .unwrap();
+    assert_eq!(upload_res.uploaded.len(), 0);
+    assert_eq!(upload_res.failed.len(), 4);
+    for failure in &upload_res.failed {
+        assert_eq!(failure.code, "invalid_filename");
+        assert!(
+            !failure.filename.contains('\u{202E}'),
+            "sanitized IPC failure filename must strip Bidi override chars"
+        );
+    }
+    assert_eq!(upload_res.failed[0].filename, "invoice_fdp.exe");
+
+    // 2. Blank Office document creation rejects Bidi/format chars and Windows reserved names.
+    for (bad_title, fmt) in [
+        ("Memo\u{202E}fdp", OfficeDocumentFormat::Docx),
+        ("Budget\u{FEFF}Q4", OfficeDocumentFormat::Xlsx),
+        ("Deck\u{2066}Final", OfficeDocumentFormat::Pptx),
+        ("CON", OfficeDocumentFormat::Docx),
+        ("PRN.xlsx", OfficeDocumentFormat::Xlsx),
+        ("AUX", OfficeDocumentFormat::Pptx),
+        ("NUL.docx", OfficeDocumentFormat::Docx),
+        ("COM9", OfficeDocumentFormat::Xlsx),
+        ("LPT1.pptx", OfficeDocumentFormat::Pptx),
+    ] {
+        let err = create_office_document_inner(
+            &state,
+            CreateOfficeDocumentRequest {
+                workspace_id: ws_id.clone(),
+                folder_path: "/".to_owned(),
+                title: bad_title.to_owned(),
+                format: fmt,
+                passphrase: None,
+                device_id: Some(device_id.to_owned()),
+                expected_session_id: Some(session_id),
+                cipher_suite: None,
+                restricted: false,
+                additional_recipient_users: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, DesktopError::InvalidInput(_)),
+            "expected InvalidInput for title `{bad_title}`, got: {err:?}"
+        );
+    }
+
+    assert_eq!(
+        spy.put_count(),
+        0,
+        "no blobs should be written for rejected filenames"
     );
 }

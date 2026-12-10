@@ -32,7 +32,7 @@ use veil_crypto::{
     CipherSuite, ClientKeyPair, HybridClientKeyPair, HybridPublicKey, KdfParams,
     ML_KEM_768_SEED_LEN, MemoryLockPolicy, MlKem768PublicKey, MlKem768SecretSeed, PayloadKey,
     PurgeRegistry, Purgeable, SecretBuffer, X25519_PUBLIC_KEY_LEN, X25519_SECRET_KEY_LEN,
-    X25519PublicKey, X25519SecretKey, decrypt_bytes_pinned, derive_master_key,
+    X25519PublicKey, X25519SecretKey, decrypt_bytes_with_policy, derive_master_key,
     encrypt_bytes_pinned, generate_symmetric_key,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -606,14 +606,32 @@ impl EncryptedDeviceKeystore {
         }
     }
 
-    /// Unlocks this encrypted keystore (`version: 1` or `version: 2`) using `passphrase`,
-    /// returning the recovered swap-pinned [`UnlockedDeviceKeypair`] and verifying that
-    /// all derived public keys match the authenticated keystore metadata fail-closed.
-    #[allow(clippy::too_many_lines)]
+    /// Unlocks this encrypted keystore (`version: 1` or `version: 2`) using `passphrase`
+    /// and [`MemoryLockPolicy::BestEffort`], returning the recovered swap-pinned
+    /// [`UnlockedDeviceKeypair`] and verifying that all derived public keys match the
+    /// authenticated keystore metadata fail-closed.
     pub fn unlock(
         &self,
         passphrase: &SecretText,
         registry: &PurgeRegistry,
+    ) -> Result<UnlockedDeviceKeypair, CliError> {
+        self.unlock_with_policy(passphrase, registry, MemoryLockPolicy::BestEffort)
+    }
+
+    /// Unlocks this encrypted keystore using `passphrase` under the explicit
+    /// [`MemoryLockPolicy`] across key derivation, AEAD decryption, and all recovered
+    /// secret key buffers.
+    ///
+    /// When `policy == MemoryLockPolicy::Required`, any OS page-locking denial
+    /// (`RLIMIT_MEMLOCK` / Windows working-set quota exhaustion) fails closed with
+    /// [`CliError::Crypto`] (`CryptoError::MemoryLockFailed`) while scrubbing and
+    /// freeing every intermediate secret buffer before returning.
+    #[allow(clippy::too_many_lines)]
+    pub fn unlock_with_policy(
+        &self,
+        passphrase: &SecretText,
+        registry: &PurgeRegistry,
+        policy: MemoryLockPolicy,
     ) -> Result<UnlockedDeviceKeypair, CliError> {
         if self.kdf.algorithm != "argon2id" {
             return Err(CliError::Config(format!(
@@ -638,15 +656,6 @@ impl EncryptedDeviceKeystore {
                 CliError::Config("keystore encrypted_private_key_b64 is invalid base64".to_owned())
             })?;
 
-        let wrapping_secret = derive_master_key(
-            passphrase.expose_secret().as_bytes(),
-            &salt,
-            &kdf_params,
-            MemoryLockPolicy::BestEffort,
-        )?;
-        let wrapping_key = PayloadKey::from_secret_buffer(wrapping_secret)?;
-        let wrapping_key_handle = registry.register_secret(wrapping_key);
-
         let aad = match device_algorithm {
             DeviceKeyAlgorithm::X25519 => {
                 keystore_v1_aad(&self.user_id, &self.device_id, &self.public_key_b64)
@@ -668,8 +677,17 @@ impl EncryptedDeviceKeystore {
             }
         };
 
+        let wrapping_secret = derive_master_key(
+            passphrase.expose_secret().as_bytes(),
+            &salt,
+            &kdf_params,
+            policy,
+        )?;
+        let wrapping_key = PayloadKey::from_secret_buffer(wrapping_secret)?;
+        let wrapping_key_handle = registry.register_secret(wrapping_key);
+
         let decrypted_res = wrapping_key_handle
-            .with_lock(|key| decrypt_bytes_pinned(key, aad.as_bytes(), &ciphertext));
+            .with_lock(|key| decrypt_bytes_with_policy(key, aad.as_bytes(), &ciphertext, policy));
         wrapping_key_handle.purge_now();
         let decrypted = decrypted_res?;
 
@@ -684,8 +702,7 @@ impl EncryptedDeviceKeystore {
                     )));
                 }
 
-                let pinned_scalar =
-                    SecretBuffer::with_policy(decrypted_slice, MemoryLockPolicy::BestEffort)?;
+                let pinned_scalar = SecretBuffer::with_policy(decrypted_slice, policy)?;
                 drop(decrypted);
 
                 let secret_key = X25519SecretKey::from_secret_buffer(pinned_scalar)?;
@@ -708,14 +725,10 @@ impl EncryptedDeviceKeystore {
                     )));
                 }
 
-                let pinned_x25519 = SecretBuffer::with_policy(
-                    &decrypted_slice[..X25519_SECRET_KEY_LEN],
-                    MemoryLockPolicy::BestEffort,
-                )?;
-                let pinned_mlkem_seed = SecretBuffer::with_policy(
-                    &decrypted_slice[X25519_SECRET_KEY_LEN..],
-                    MemoryLockPolicy::BestEffort,
-                )?;
+                let pinned_x25519 =
+                    SecretBuffer::with_policy(&decrypted_slice[..X25519_SECRET_KEY_LEN], policy)?;
+                let pinned_mlkem_seed =
+                    SecretBuffer::with_policy(&decrypted_slice[X25519_SECRET_KEY_LEN..], policy)?;
                 drop(decrypted);
 
                 let x25519_sk = X25519SecretKey::from_secret_buffer(pinned_x25519)?;
@@ -1011,5 +1024,121 @@ mod tests {
         let mut bad_device = ks;
         bad_device.device_id = "dev/bad".to_owned();
         assert!(bad_device.validate_metadata().is_err());
+    }
+
+    #[test]
+    fn keystore_unlock_with_policy_required_pins_both_v1_and_v2_keys() {
+        let registry = PurgeRegistry::new();
+        let user_id = UserId::new("usr_pin_req").unwrap();
+        let device_v2 = DeviceId::new("dev_pin_req_v2").unwrap();
+        let device_v1 = DeviceId::new("dev_pin_req_v1").unwrap();
+        let passphrase = SecretText::new("StrictPinningPass!2026");
+        let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
+
+        let ks_v2 = EncryptedDeviceKeystore::generate_and_seal(
+            &user_id,
+            &device_v2,
+            &passphrase,
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+        let mut unlocked_v2 = ks_v2
+            .unlock_with_policy(&passphrase, &registry, MemoryLockPolicy::Required)
+            .unwrap();
+        assert_eq!(unlocked_v2.policy(), MemoryLockPolicy::Required);
+        assert!(unlocked_v2.is_locked());
+        unlocked_v2.purge();
+
+        let ks_v1 = EncryptedDeviceKeystore::generate_and_seal_classical(
+            &user_id,
+            &device_v1,
+            &passphrase,
+            fast_kdf,
+            &registry,
+        )
+        .unwrap();
+        let mut unlocked_v1 = ks_v1
+            .unlock_with_policy(&passphrase, &registry, MemoryLockPolicy::Required)
+            .unwrap();
+        assert_eq!(unlocked_v1.policy(), MemoryLockPolicy::Required);
+        assert!(unlocked_v1.is_locked());
+        unlocked_v1.purge();
+    }
+
+    #[test]
+    fn keystore_unlock_with_policy_required_fails_closed_and_scrubs_on_every_pinning_denial_point()
+    {
+        use veil_crypto::CryptoError;
+        use veil_crypto::memory::test_hooks::ScopedMemoryLockFailureGuard;
+
+        const CHILD_ENV: &str = "VEIL_TEST_KEYSTORE_LOCK_DENIAL_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let registry = PurgeRegistry::new();
+            let user_id = UserId::new("usr_lock_denial").unwrap();
+            let device_id = DeviceId::new("dev_lock_denial").unwrap();
+            let passphrase = SecretText::new("DenialPinningPass!2026");
+            let fast_kdf = KdfParams::new(1024, 1, 1).unwrap();
+
+            let ks = EncryptedDeviceKeystore::generate_and_seal(
+                &user_id,
+                &device_id,
+                &passphrase,
+                fast_kdf,
+                &registry,
+            )
+            .unwrap();
+
+            // Sweep all 6 lock allocation points during v2 hybrid unlock:
+            // 0: derive_master_key, 1: derive_stream_subkey, 2: external_aad,
+            // 3: decrypt output, 4: pinned_x25519, 5: pinned_mlkem_seed.
+            for fail_after in 0..=5usize {
+                let op_reg = PurgeRegistry::new();
+                let _deny = ScopedMemoryLockFailureGuard::fail_after(fail_after);
+                let err = ks
+                    .unlock_with_policy(&passphrase, &op_reg, MemoryLockPolicy::Required)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, CliError::Crypto(CryptoError::MemoryLockFailed(_))),
+                    "fail_after={fail_after} must fail closed with MemoryLockFailed, got {err:?}"
+                );
+                let report = op_reg.on_file_close();
+                assert_eq!(
+                    report.purged_targets, 0,
+                    "wrapping key handle must already be purged on failure at fail_after={fail_after}"
+                );
+            }
+
+            // Explicit BestEffort under immediate pinning denial must succeed unpinned.
+            {
+                let op_reg = PurgeRegistry::new();
+                let _deny = ScopedMemoryLockFailureGuard::fail_immediately();
+                let mut unlocked = ks
+                    .unlock_with_policy(&passphrase, &op_reg, MemoryLockPolicy::BestEffort)
+                    .unwrap();
+                assert_eq!(unlocked.policy(), MemoryLockPolicy::BestEffort);
+                assert!(!unlocked.is_locked());
+                assert_eq!(
+                    unlocked.x25519_public_key().as_bytes(),
+                    ks.public_key().unwrap().as_bytes()
+                );
+                unlocked.purge();
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .arg("--exact")
+            .arg("keystore::tests::keystore_unlock_with_policy_required_fails_closed_and_scrubs_on_every_pinning_denial_point")
+            .arg("--nocapture")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "isolated keystore memory-lock denial child test failed: {status}"
+        );
     }
 }

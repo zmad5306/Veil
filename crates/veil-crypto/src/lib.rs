@@ -16,9 +16,10 @@ pub use aead::{
     ChunkDecryptor, ChunkEncryptor, CipherSuite, DEFAULT_CHUNK_SIZE, ENVELOPE_FORMAT_VERSION,
     HEADER_LEN, KEY_LEN, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, NONCE_LEN, PAYLOAD_CONTENT_TYPE,
     PayloadKey, STREAM_MAGIC, StreamHeader, TAG_LEN, ZeroizingPlaintext, decrypt_bytes,
-    decrypt_bytes_pinned, decrypt_stream, derive_chunk_nonce, encrypt_bytes, encrypt_bytes_chunked,
-    encrypt_bytes_pinned, encrypt_stream, generate_nonce, inspect_header,
-    reencrypt_with_nonce_rotation, rotate_payload_key, rotate_stream,
+    decrypt_bytes_pinned, decrypt_bytes_with_policy, decrypt_stream, derive_chunk_nonce,
+    encrypt_bytes, encrypt_bytes_chunked, encrypt_bytes_pinned, encrypt_bytes_with_policy,
+    encrypt_stream, generate_nonce, inspect_header, reencrypt_with_nonce_rotation,
+    rotate_payload_key, rotate_stream,
 };
 pub use envelope::{
     ClientKeyPair, EnvelopeScope, FileKeyEnvelope, HybridClientKeyPair, HybridPublicKey,
@@ -41,9 +42,11 @@ pub use memory::{
 };
 pub use metadata::{
     BlobNamingKey, DocumentMetadata, EncryptedMetadata, EncryptedWorkspaceManifest,
-    MAX_OPAQUE_BLOB_NAME_LEN, MAX_OPAQUE_WORKSPACE_ID_LEN, METADATA_MAGIC, METADATA_SCHEMA_VERSION,
-    OPAQUE_BLOB_PREFIX, OPAQUE_WORKSPACE_PREFIX, OpaqueBlobName, SEALED_BLOB_MAGIC,
-    SEALED_BLOB_VERSION, SealedBlob, WORKSPACE_MANIFEST_MAGIC, WORKSPACE_MANIFEST_SCHEMA_VERSION,
-    WorkspaceId, WorkspaceManifest, decrypt_sealed_blob_metadata, open_blob_stream,
-    seal_blob_stream,
+    MAX_CUSTOM_ATTRIBUTES, MAX_OPAQUE_BLOB_NAME_LEN, MAX_OPAQUE_WORKSPACE_ID_LEN,
+    MAX_ORIGINAL_FILENAME_BYTES, MAX_VIRTUAL_PATH_BYTES, MAX_VIRTUAL_PATH_SEGMENT_BYTES,
+    MAX_VIRTUAL_PATH_SEGMENTS, MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES,
+    MAX_WORKSPACE_MANIFEST_ENTRIES, METADATA_MAGIC, METADATA_SCHEMA_VERSION, OPAQUE_BLOB_PREFIX,
+    OPAQUE_WORKSPACE_PREFIX, OpaqueBlobName, SEALED_BLOB_MAGIC, SEALED_BLOB_VERSION, SealedBlob,
+    WORKSPACE_MANIFEST_MAGIC, WORKSPACE_MANIFEST_SCHEMA_VERSION, WorkspaceId, WorkspaceManifest,
+    decrypt_sealed_blob_metadata, open_blob_stream, seal_blob_stream,
 };

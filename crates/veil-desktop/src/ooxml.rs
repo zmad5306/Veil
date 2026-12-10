@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read as _, Write as _};
+use std::ops::ControlFlow;
 
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
@@ -92,6 +93,28 @@ pub(crate) const MAX_XLSX_ROWS: usize = 10_000;
 pub(crate) const MAX_XLSX_COLS: usize = 256;
 /// Maximum total cells parsed across all worksheets in a single `.xlsx` workbook.
 pub(crate) const MAX_XLSX_TOTAL_CELLS: usize = 200_000;
+/// Maximum worksheets parsed in a single `.xlsx` workbook.
+pub(crate) const MAX_XLSX_SHEETS: usize = 128;
+/// Maximum cumulative structural rows parsed across all worksheets in a single `.xlsx` workbook.
+pub(crate) const MAX_XLSX_TOTAL_ROWS: usize = 50_000;
+/// Maximum shared string table entries (`<si>`) parsed from `xl/sharedStrings.xml`.
+pub(crate) const MAX_XLSX_SHARED_STRINGS: usize = 100_000;
+/// Maximum `<t>` text run elements permitted inside a single `.xlsx` `inlineStr` cell.
+pub(crate) const MAX_XLSX_CELL_TEXT_ELEMENTS: usize = 4_096;
+
+/// Maximum paragraphs parsed from a single `.docx` document.
+pub(crate) const MAX_DOCX_PARAGRAPHS: usize = 20_000;
+/// Maximum text runs (`<w:t>`) parsed across a single `.docx` document.
+pub(crate) const MAX_DOCX_TOTAL_RUNS: usize = 100_000;
+
+/// Maximum slides parsed from a single `.pptx` presentation.
+pub(crate) const MAX_PPTX_SLIDES: usize = 256;
+/// Maximum `DrawingML` paragraphs (`<a:p>`) parsed across an entire `.pptx` presentation.
+pub(crate) const MAX_PPTX_TOTAL_PARAGRAPHS: usize = 20_000;
+
+/// Maximum package metadata elements scanned when updating OPC manifests
+/// (`workbook.xml`, `presentation.xml`, `.rels`, `[Content_Types].xml`).
+const MAX_OPC_METADATA_ELEMENTS: usize = 4_096;
 
 /// Single extracted ZIP entry held strictly in zeroizing memory.
 #[derive(Debug)]
@@ -214,6 +237,7 @@ impl Drop for ZeroizingXlsxRows {
 
 /// Parses raw plaintext bytes into an [`EditableDocumentContent`] enforcing `max_total_bytes`
 /// for cumulative uncompressed OOXML extraction.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn parse_document_bytes_with_limit(
     format: EditableDocumentFormat,
     bytes: &[u8],
@@ -221,6 +245,11 @@ pub(crate) fn parse_document_bytes_with_limit(
 ) -> Result<EditableDocumentContent, DesktopError> {
     match format {
         EditableDocumentFormat::Txt => {
+            if bytes.len() > max_total_bytes {
+                return Err(DesktopError::InvalidInput(format!(
+                    "plain-text document exceeds maximum editable size of {max_total_bytes} bytes"
+                )));
+            }
             let text = std::str::from_utf8(bytes)
                 .map_err(|_| {
                     DesktopError::InvalidInput("plain-text document is not valid UTF-8".to_owned())
@@ -266,7 +295,10 @@ pub(crate) fn parse_document_bytes_with_limit(
             let xml_str = std::str::from_utf8(doc_xml).map_err(|_| {
                 DesktopError::InvalidInput("`word/document.xml` is not valid UTF-8".to_owned())
             })?;
-            Ok(EditableDocumentContent::Docx(parse_docx_xml(xml_str)))
+            Ok(EditableDocumentContent::Docx(parse_docx_xml_bounded(
+                xml_str,
+                max_total_bytes,
+            )?))
         }
         EditableDocumentFormat::Xlsx => {
             if bytes.is_empty() {
@@ -286,13 +318,16 @@ pub(crate) fn parse_document_bytes_with_limit(
             let wb_str = std::str::from_utf8(wb_xml).map_err(|_| {
                 DesktopError::InvalidInput("`xl/workbook.xml` is not valid UTF-8".to_owned())
             })?;
-            let shared_strings = ZeroizingStringVec(
-                archive
-                    .get("xl/sharedStrings.xml")
-                    .and_then(|raw| std::str::from_utf8(raw).ok())
-                    .map(parse_xlsx_shared_strings)
-                    .unwrap_or_default(),
-            );
+            let shared_strings =
+                ZeroizingStringVec(if let Some(raw_ss) = archive.get("xl/sharedStrings.xml") {
+                    if let Ok(ss_str) = std::str::from_utf8(raw_ss) {
+                        parse_xlsx_shared_strings_bounded(ss_str, max_total_bytes)?
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                });
             Ok(EditableDocumentContent::Xlsx(parse_xlsx_entries(
                 wb_str,
                 &archive,
@@ -315,7 +350,10 @@ pub(crate) fn parse_document_bytes_with_limit(
                     "`.pptx` archive missing required `ppt/presentation.xml` entry".to_owned(),
                 ));
             }
-            Ok(EditableDocumentContent::Pptx(parse_pptx_entries(&archive)?))
+            Ok(EditableDocumentContent::Pptx(parse_pptx_entries(
+                &archive,
+                max_total_bytes,
+            )?))
         }
     }
 }
@@ -725,13 +763,19 @@ fn skip_xml_non_element_construct(xml: &str, i: usize) -> Option<usize> {
     None
 }
 
-fn find_non_overlapping_element_spans(xml: &str, tag: &str) -> Vec<ElementSpan> {
+fn visit_non_overlapping_element_spans<F>(
+    xml: &str,
+    tag: &str,
+    mut on_span: F,
+) -> Result<(), DesktopError>
+where
+    F: FnMut(ElementSpan) -> Result<ControlFlow<()>, DesktopError>,
+{
     if tag.is_empty() {
-        return Vec::new();
+        return Ok(());
     }
     let bytes = xml.as_bytes();
     let tag_bytes = tag.as_bytes();
-    let mut spans = Vec::new();
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut outer_start = 0usize;
@@ -759,13 +803,16 @@ fn find_non_overlapping_element_spans(xml: &str, tag: &str) -> Vec<ElementSpan> 
                 if depth > 0 {
                     depth -= 1;
                     if depth == 0 {
-                        spans.push(ElementSpan {
+                        let span = ElementSpan {
                             start: outer_start,
                             end: close_angle + 1,
                             body_start: outer_body_start,
                             body_end: i,
                             is_self_closing: false,
-                        });
+                        };
+                        if on_span(span)?.is_break() {
+                            return Ok(());
+                        }
                     }
                 }
                 i = close_angle + 1;
@@ -790,13 +837,16 @@ fn find_non_overlapping_element_spans(xml: &str, tag: &str) -> Vec<ElementSpan> 
             if is_self_closing {
                 if depth == 0 {
                     let end = open_end + 1;
-                    spans.push(ElementSpan {
+                    let span = ElementSpan {
                         start: i,
                         end,
                         body_start: end,
                         body_end: end,
                         is_self_closing: true,
-                    });
+                    };
+                    if on_span(span)?.is_break() {
+                        return Ok(());
+                    }
                 }
             } else {
                 if depth == 0 {
@@ -816,23 +866,56 @@ fn find_non_overlapping_element_spans(xml: &str, tag: &str) -> Vec<ElementSpan> 
         i = tag_end + 1;
     }
 
-    spans
+    Ok(())
 }
 
-/// Finds non-overlapping element spans matching `local_name` regardless of namespace prefix
+/// Finds the first non-overlapping element span matching `tag`, stopping immediately on the
+/// first match without allocating a `Vec`.
+fn find_first_element_span(xml: &str, tag: &str) -> Option<ElementSpan> {
+    let mut first = None;
+    let _ = visit_non_overlapping_element_spans(xml, tag, |span| {
+        first = Some(span);
+        Ok(ControlFlow::Break(()))
+    });
+    first
+}
+
+fn find_non_overlapping_element_spans_bounded(
+    xml: &str,
+    tag: &str,
+    max_elements: usize,
+    limit_label: &str,
+) -> Result<Vec<ElementSpan>, DesktopError> {
+    let mut spans = Vec::new();
+    visit_non_overlapping_element_spans(xml, tag, |span| {
+        if spans.len() >= max_elements {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "{limit_label} exceeds safety limit ({max_elements})"
+            )));
+        }
+        spans.push(span);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(spans)
+}
+
+/// Streams non-overlapping element spans matching `local_name` regardless of namespace prefix
 /// (`<local>` or `<prefix:local>`), skipping XML comments, CDATA, processing instructions,
-/// and quoted `>` inside attribute values. Open/close depth is tracked using the exact
-/// matched qualified tag name so nested or mixed-prefix tags never mis-pair.
+/// and quoted `>` inside attribute values, stopping immediately when `on_span` returns
+/// `ControlFlow::Break` or an error.
 #[allow(clippy::too_many_lines)]
-fn find_non_overlapping_element_spans_by_local_name<'a>(
+fn visit_non_overlapping_element_spans_by_local_name<'a, F>(
     xml: &'a str,
     local_name: &str,
-) -> Vec<QualifiedElementSpan<'a>> {
+    mut on_span: F,
+) -> Result<(), DesktopError>
+where
+    F: FnMut(QualifiedElementSpan<'a>) -> Result<ControlFlow<()>, DesktopError>,
+{
     if local_name.is_empty() {
-        return Vec::new();
+        return Ok(());
     }
     let bytes = xml.as_bytes();
-    let mut spans = Vec::new();
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut outer_start = 0usize;
@@ -865,7 +948,7 @@ fn find_non_overlapping_element_spans_by_local_name<'a>(
             {
                 depth -= 1;
                 if depth == 0 {
-                    spans.push(QualifiedElementSpan {
+                    let qspan = QualifiedElementSpan {
                         span: ElementSpan {
                             start: outer_start,
                             end: close_angle + 1,
@@ -875,8 +958,11 @@ fn find_non_overlapping_element_spans_by_local_name<'a>(
                         },
                         qualified_name: aq,
                         prefix_with_colon: ap,
-                    });
+                    };
                     active_qname = None;
+                    if on_span(qspan)?.is_break() {
+                        return Ok(());
+                    }
                 }
             }
             i = close_angle + 1;
@@ -901,7 +987,7 @@ fn find_non_overlapping_element_spans_by_local_name<'a>(
                 let is_self_closing = open_end > i + 1 && bytes[open_end - 1] == b'/';
                 if is_self_closing {
                     let end = open_end + 1;
-                    spans.push(QualifiedElementSpan {
+                    let qspan = QualifiedElementSpan {
                         span: ElementSpan {
                             start: i,
                             end,
@@ -911,7 +997,10 @@ fn find_non_overlapping_element_spans_by_local_name<'a>(
                         },
                         qualified_name: qname,
                         prefix_with_colon,
-                    });
+                    };
+                    if on_span(qspan)?.is_break() {
+                        return Ok(());
+                    }
                 } else {
                     outer_start = i;
                     outer_body_start = open_end + 1;
@@ -939,45 +1028,101 @@ fn find_non_overlapping_element_spans_by_local_name<'a>(
         i = tag_end + 1;
     }
 
-    spans
+    Ok(())
+}
+
+/// Finds the first non-overlapping element span matching `local_name` regardless of namespace
+/// prefix, stopping immediately on the first match without allocating a `Vec`.
+fn find_first_element_span_by_local_name<'a>(
+    xml: &'a str,
+    local_name: &str,
+) -> Option<QualifiedElementSpan<'a>> {
+    let mut first = None;
+    let _ = visit_non_overlapping_element_spans_by_local_name(xml, local_name, |qspan| {
+        first = Some(qspan);
+        Ok(ControlFlow::Break(()))
+    });
+    first
+}
+
+/// Finds non-overlapping element spans matching `local_name` regardless of namespace prefix
+/// (`<local>` or `<prefix:local>`), failing closed immediately once `max_elements` would be
+/// exceeded without scanning or allocating unbounded spans.
+fn find_non_overlapping_element_spans_by_local_name_bounded<'a>(
+    xml: &'a str,
+    local_name: &str,
+    max_elements: usize,
+    limit_label: &str,
+) -> Result<Vec<QualifiedElementSpan<'a>>, DesktopError> {
+    let mut spans = Vec::new();
+    visit_non_overlapping_element_spans_by_local_name(xml, local_name, |qspan| {
+        if spans.len() >= max_elements {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "{limit_label} exceeds safety limit ({max_elements})"
+            )));
+        }
+        spans.push(qspan);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(spans)
 }
 
 fn extract_first_subelement_raw<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    find_non_overlapping_element_spans(xml, tag)
-        .into_iter()
-        .next()
-        .map(|span| &xml[span.start..span.end])
+    find_first_element_span(xml, tag).map(|span| &xml[span.start..span.end])
 }
 
 fn docx_wordml_prefix(xml: &str) -> &str {
-    find_non_overlapping_element_spans_by_local_name(xml, "body")
-        .into_iter()
-        .next()
-        .or_else(|| {
-            find_non_overlapping_element_spans_by_local_name(xml, "document")
-                .into_iter()
-                .next()
-        })
+    find_first_element_span_by_local_name(xml, "body")
+        .or_else(|| find_first_element_span_by_local_name(xml, "document"))
         .map_or("w:", |qspan| qspan.prefix_with_colon)
 }
 
-fn extract_docx_paragraph_text(para_inner: &str, prefix: &str) -> String {
+fn extract_docx_paragraph_text(
+    para_inner: &str,
+    prefix: &str,
+    total_runs: &mut usize,
+) -> Result<String, DesktopError> {
     let t_tag = format!("{prefix}t");
+    let remaining_runs = MAX_DOCX_TOTAL_RUNS.saturating_sub(*total_runs);
+    let spans = find_non_overlapping_element_spans_bounded(
+        para_inner,
+        &t_tag,
+        remaining_runs,
+        "`.docx` text run count",
+    )?;
+    *total_runs = total_runs.saturating_add(spans.len());
     let mut combined = String::new();
-    for run_text in extract_element_blocks(para_inner, &t_tag) {
-        let decoded = Zeroizing::new(unescape_xml(run_text));
+    for span in spans {
+        if span.is_self_closing {
+            continue;
+        }
+        let decoded = Zeroizing::new(unescape_xml(&para_inner[span.body_start..span.body_end]));
         combined.push_str(&decoded);
     }
-    combined
+    Ok(combined)
 }
 
-fn extract_drawingml_paragraph_text(para_inner: &str) -> String {
+fn extract_drawingml_paragraph_text(
+    para_inner: &str,
+    total_runs: &mut usize,
+) -> Result<String, DesktopError> {
+    let remaining_runs = MAX_DOCX_TOTAL_RUNS.saturating_sub(*total_runs);
+    let spans = find_non_overlapping_element_spans_bounded(
+        para_inner,
+        "a:t",
+        remaining_runs,
+        "`.pptx` text run count",
+    )?;
+    *total_runs = total_runs.saturating_add(spans.len());
     let mut combined = String::new();
-    for t in extract_element_blocks(para_inner, "a:t") {
-        let decoded = Zeroizing::new(unescape_xml(t));
+    for span in spans {
+        if span.is_self_closing {
+            continue;
+        }
+        let decoded = Zeroizing::new(unescape_xml(&para_inner[span.body_start..span.body_end]));
         combined.push_str(&decoded);
     }
-    combined
+    Ok(combined)
 }
 
 fn rebuild_docx_paragraph_preserving_style(
@@ -1008,9 +1153,7 @@ fn rebuild_docx_paragraph_preserving_style(
     let ppr = extract_first_subelement_raw(orig_inner, &ppr_tag).unwrap_or("");
     // Extract `<w:rPr>` strictly from the first `<w:r>` run element, NOT from inside
     // `<w:pPr>` (where Word stores paragraph-mark `<w:rPr>` formatting).
-    let rpr = find_non_overlapping_element_spans(orig_inner, &r_tag)
-        .into_iter()
-        .next()
+    let rpr = find_first_element_span(orig_inner, &r_tag)
         .and_then(|run_span| {
             extract_first_subelement_raw(
                 &orig_inner[run_span.body_start..run_span.body_end],
@@ -1038,9 +1181,7 @@ fn splice_appended_docx_paragraphs(
     patched: &mut String,
 ) -> Result<(), DesktopError> {
     let tail = &orig_xml[cursor..];
-    let body_match = find_non_overlapping_element_spans_by_local_name(orig_xml, "body")
-        .into_iter()
-        .next();
+    let body_match = find_first_element_span_by_local_name(orig_xml, "body");
     if let Some(body_match) = body_match {
         let span = body_match.span;
         let sect_tag = format!("{}sectPr", body_match.prefix_with_colon);
@@ -1067,8 +1208,7 @@ fn splice_appended_docx_paragraphs(
             return Ok(());
         } else if !span.is_self_closing && span.body_end >= cursor {
             let body_close_rel = span.body_end - cursor;
-            let insert_pos = find_non_overlapping_element_spans(&tail[..body_close_rel], &sect_tag)
-                .first()
+            let insert_pos = find_first_element_span(&tail[..body_close_rel], &sect_tag)
                 .map_or(body_close_rel, |s| s.start);
             patched.push_str(&tail[..insert_pos]);
             patched.push_str(appended);
@@ -1103,7 +1243,12 @@ fn patch_docx_package(
     let p_tag = format!("{prefix}p");
     let r_tag = format!("{prefix}r");
     let t_tag = format!("{prefix}t");
-    let spans = find_non_overlapping_element_spans(&orig_xml, &p_tag);
+    let spans = find_non_overlapping_element_spans_bounded(
+        &orig_xml,
+        &p_tag,
+        MAX_DOCX_PARAGRAPHS,
+        "`.docx` paragraph count",
+    )?;
 
     let deleted_index = match patch_hint {
         Some(OoxmlPatchHint::DeleteDocxParagraph(index))
@@ -1117,6 +1262,7 @@ fn patch_docx_package(
     let mut patched = Zeroizing::new(String::with_capacity(orig_xml.len() + 128));
     let mut cursor = 0usize;
     let mut new_idx = 0usize;
+    let mut total_runs = 0usize;
 
     for (orig_idx, span) in spans.iter().enumerate() {
         patched.push_str(&orig_xml[cursor..span.start]);
@@ -1127,7 +1273,11 @@ fn patch_docx_package(
         if let Some(target_text) = doc.paragraphs.get(new_idx) {
             let orig_full = &orig_xml[span.start..span.end];
             let orig_inner = &orig_xml[span.body_start..span.body_end];
-            let orig_text = Zeroizing::new(extract_docx_paragraph_text(orig_inner, &prefix));
+            let orig_text = Zeroizing::new(extract_docx_paragraph_text(
+                orig_inner,
+                &prefix,
+                &mut total_runs,
+            )?);
             if orig_text.as_str() == target_text.as_str() {
                 patched.push_str(orig_full);
             } else {
@@ -1228,7 +1378,7 @@ fn resolve_opc_target(base_dir: &str, target: &str) -> Option<String> {
 fn resolve_xlsx_sheet_parts(
     workbook_xml: &str,
     archive: &ParsedZipArchive,
-) -> Vec<ResolvedXlsxSheetPart> {
+) -> Result<Vec<ResolvedXlsxSheetPart>, DesktopError> {
     let rels = archive
         .get("xl/_rels/workbook.xml.rels")
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -1243,6 +1393,11 @@ fn resolve_xlsx_sheet_parts(
             Ok(Event::Start(e) | Event::Empty(e))
                 if local_xml_name(e.name().as_ref().as_bytes()) == b"sheet" =>
             {
+                if declared_sheets.len() >= MAX_XLSX_SHEETS {
+                    return Err(DesktopError::SecurityPolicyViolation(format!(
+                        "`.xlsx` workbook sheet count exceeds safety limit ({MAX_XLSX_SHEETS})"
+                    )));
+                }
                 let name = read_quick_xml_attr(&e, b"name")
                     .unwrap_or_else(|| format!("Sheet{}", declared_sheets.len() + 1));
                 let r_id = read_quick_xml_rel_id(&e, &rels);
@@ -1255,12 +1410,18 @@ fn resolve_xlsx_sheet_parts(
     }
 
     let mut resolved = Vec::new();
+    let mut seen_part_paths: HashSet<String> = HashSet::new();
     for (name, r_id) in &declared_sheets {
         if let Some(id) = r_id
             && let Some(target) = rels.get(id)
             && let Some(part_path) = resolve_opc_target("xl", target)
             && archive.contains_key(&part_path)
         {
+            if !seen_part_paths.insert(part_path.to_ascii_lowercase()) {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "`.xlsx` workbook declares duplicate worksheet part reference `{part_path}`"
+                )));
+            }
             resolved.push(ResolvedXlsxSheetPart {
                 name: name.clone(),
                 part_path,
@@ -1270,7 +1431,13 @@ fn resolve_xlsx_sheet_parts(
     }
 
     if !resolved.is_empty() {
-        return resolved;
+        if resolved.len() > MAX_XLSX_SHEETS {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "`.xlsx` workbook sheet count ({}) exceeds safety limit ({MAX_XLSX_SHEETS})",
+                resolved.len()
+            )));
+        }
+        return Ok(resolved);
     }
 
     let mut numbered: Vec<(usize, String)> = archive
@@ -1284,19 +1451,30 @@ fn resolve_xlsx_sheet_parts(
             Some((num, entry.name.clone()))
         })
         .collect();
+    if numbered.len() > MAX_XLSX_SHEETS {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "`.xlsx` workbook sheet count ({}) exceeds safety limit ({MAX_XLSX_SHEETS})",
+            numbered.len()
+        )));
+    }
     numbered.sort_by_key(|(num, _)| *num);
 
-    numbered
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (_, part_path))| ResolvedXlsxSheetPart {
+    let mut fallback_resolved = Vec::with_capacity(numbered.len());
+    for (idx, (_, part_path)) in numbered.into_iter().enumerate() {
+        if !seen_part_paths.insert(part_path.to_ascii_lowercase()) {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "`.xlsx` workbook declares duplicate worksheet part reference `{part_path}`"
+            )));
+        }
+        fallback_resolved.push(ResolvedXlsxSheetPart {
             name: declared_sheets
                 .get(idx)
                 .map_or_else(|| format!("Sheet{}", idx + 1), |(n, _)| n.clone()),
             part_path,
             r_id: None,
-        })
-        .collect()
+        });
+    }
+    Ok(fallback_resolved)
 }
 
 struct OrigXlsxCell {
@@ -1321,15 +1499,9 @@ fn patch_xlsx_worksheet_xml(
     max_document_bytes: usize,
 ) -> Result<Zeroizing<String>, DesktopError> {
     // Detect worksheet namespace prefix (`""` or `"x:"`) from `<sheetData>` or `<worksheet>`.
-    let sd_qspan = find_non_overlapping_element_spans_by_local_name(orig_xml, "sheetData")
-        .into_iter()
-        .next();
+    let sd_qspan = find_first_element_span_by_local_name(orig_xml, "sheetData");
     let ws_prefix = sd_qspan
-        .or_else(|| {
-            find_non_overlapping_element_spans_by_local_name(orig_xml, "worksheet")
-                .into_iter()
-                .next()
-        })
+        .or_else(|| find_first_element_span_by_local_name(orig_xml, "worksheet"))
         .map_or("", |qspan| qspan.prefix_with_colon);
 
     // Map original `<row>` / `<x:row>` spans sequentially (1-to-1 with
@@ -1339,10 +1511,13 @@ fn patch_xlsx_worksheet_xml(
     let mut orig_rows: Vec<OrigXlsxRow> = Vec::new();
     let mut max_seen_row_num = 0usize;
 
-    for (seq_idx, row_qspan) in find_non_overlapping_element_spans_by_local_name(orig_xml, "row")
-        .into_iter()
-        .enumerate()
-    {
+    let row_qspans = find_non_overlapping_element_spans_by_local_name_bounded(
+        orig_xml,
+        "row",
+        MAX_XLSX_ROWS,
+        "`.xlsx` worksheet row count",
+    )?;
+    for (seq_idx, row_qspan) in row_qspans.into_iter().enumerate() {
         let row_span = row_qspan.span;
         let row_full = &orig_xml[row_span.start..row_span.end];
         let open_end = find_tag_close_angle(row_full.as_bytes(), 0).unwrap_or(0);
@@ -1368,7 +1543,13 @@ fn patch_xlsx_worksheet_xml(
         let mut cell_map: BTreeMap<usize, OrigXlsxCell> = BTreeMap::new();
         let row_body = &orig_xml[row_span.body_start..row_span.body_end];
         let mut next_auto_col = 0usize;
-        for c_qspan in find_non_overlapping_element_spans_by_local_name(row_body, "c") {
+        let c_qspans = find_non_overlapping_element_spans_by_local_name_bounded(
+            row_body,
+            "c",
+            MAX_XLSX_COLS,
+            "`.xlsx` row column count",
+        )?;
+        for c_qspan in c_qspans {
             let c_span = c_qspan.span;
             let cell_full = &row_body[c_span.start..c_span.end];
             let c_open_end = find_tag_close_angle(cell_full.as_bytes(), 0).unwrap_or(0);
@@ -1532,13 +1713,23 @@ fn collect_rid_num(id: &str, used: &mut HashSet<usize>, max_id: &mut usize) {
     }
 }
 
-fn next_unused_rid(rels_xml: &str, container_xml: &str, elem_local_name: &str) -> usize {
+fn next_unused_rid(
+    rels_xml: &str,
+    container_xml: &str,
+    elem_local_name: &str,
+) -> Result<usize, DesktopError> {
     let mut used = HashSet::new();
     let mut max_id = 0usize;
     for id in parse_opc_relationships(rels_xml).keys() {
         collect_rid_num(id, &mut used, &mut max_id);
     }
-    for qspan in find_non_overlapping_element_spans_by_local_name(container_xml, elem_local_name) {
+    let qspans = find_non_overlapping_element_spans_by_local_name_bounded(
+        container_xml,
+        elem_local_name,
+        MAX_OPC_METADATA_ELEMENTS,
+        "OOXML package relationship element count",
+    )?;
+    for qspan in qspans {
         let span = qspan.span;
         let open_end = find_tag_close_angle(container_xml.as_bytes(), span.start)
             .map_or(span.end, |pos| pos + 1);
@@ -1550,14 +1741,14 @@ fn next_unused_rid(rels_xml: &str, container_xml: &str, elem_local_name: &str) -
             }
         });
     }
-    max_id
+    Ok(max_id
         .checked_add(1)
         .filter(|n| !used.contains(n))
         .unwrap_or_else(|| {
             (1usize..=usize::MAX)
                 .find(|n| !used.contains(n))
                 .unwrap_or(1)
-        })
+        }))
 }
 
 fn next_unused_numeric_part_multi(archive: &ParsedZipArchive, patterns: &[(&str, &str)]) -> usize {
@@ -1590,11 +1781,22 @@ fn next_unused_numeric_part_multi(archive: &ParsedZipArchive, patterns: &[(&str,
         })
 }
 
-fn next_unused_attr_u32(xml: &str, local_tag: &str, attr: &str, min_start: u32) -> u32 {
+fn next_unused_attr_u32(
+    xml: &str,
+    local_tag: &str,
+    attr: &str,
+    min_start: u32,
+) -> Result<u32, DesktopError> {
     let min_start = min_start.max(1);
     let mut used = HashSet::new();
     let mut max_val = min_start.saturating_sub(1);
-    for qspan in find_non_overlapping_element_spans_by_local_name(xml, local_tag) {
+    let qspans = find_non_overlapping_element_spans_by_local_name_bounded(
+        xml,
+        local_tag,
+        MAX_OPC_METADATA_ELEMENTS,
+        "OOXML package metadata element count",
+    )?;
+    for qspan in qspans {
         let span = qspan.span;
         let open_end =
             find_tag_close_angle(xml.as_bytes(), span.start).map_or(span.end, |pos| pos + 1);
@@ -1606,21 +1808,18 @@ fn next_unused_attr_u32(xml: &str, local_tag: &str, attr: &str, min_start: u32) 
             max_val = max_val.max(v);
         }
     }
-    max_val
+    Ok(max_val
         .checked_add(1)
         .filter(|&n| n >= min_start && !used.contains(&n))
         .unwrap_or_else(|| {
             (min_start..=u32::MAX)
                 .find(|n| !used.contains(n))
                 .unwrap_or(min_start)
-        })
+        }))
 }
 
 fn ensure_relationships_namespace(xml: &str, root_local_name: &str) -> String {
-    let Some(qspan) = find_non_overlapping_element_spans_by_local_name(xml, root_local_name)
-        .into_iter()
-        .next()
-    else {
+    let Some(qspan) = find_first_element_span_by_local_name(xml, root_local_name) else {
         return xml.to_owned();
     };
     let span = qspan.span;
@@ -1689,8 +1888,8 @@ fn register_xlsx_sheet_in_package_xml(
     sheet_name: &str,
     part_path: &str,
 ) -> Result<(), DesktopError> {
-    let sheet_id = next_unused_attr_u32(wb_xml, "sheet", "sheetId", 1);
-    let rid_num = next_unused_rid(rels_xml, wb_xml, "sheet");
+    let sheet_id = next_unused_attr_u32(wb_xml, "sheet", "sheetId", 1)?;
+    let rid_num = next_unused_rid(rels_xml, wb_xml, "sheet")?;
     let target = opc_relative_target("xl", part_path);
 
     let mut escaped_name = Zeroizing::new(String::new());
@@ -1798,12 +1997,13 @@ fn patch_xlsx_package(
             })?,
     );
     let shared_strings = ZeroizingStringVec(
-        read_optional_utf8_archive_entry(archive, "xl/sharedStrings.xml")?
-            .map(|raw| parse_xlsx_shared_strings(&raw))
-            .unwrap_or_default(),
+        match read_optional_utf8_archive_entry(archive, "xl/sharedStrings.xml")? {
+            Some(raw) => parse_xlsx_shared_strings_bounded(&raw, max_document_bytes)?,
+            None => Vec::new(),
+        },
     );
 
-    let orig_sheets = resolve_xlsx_sheet_parts(&wb_xml_orig, archive);
+    let orig_sheets = resolve_xlsx_sheet_parts(&wb_xml_orig, archive)?;
     let preferred_method = archive.preferred_method();
     let mut total_expanded_bytes = 0usize;
 
@@ -1923,7 +2123,9 @@ struct ResolvedPptxSlidePart {
     r_id: Option<String>,
 }
 
-fn resolve_pptx_slide_parts(archive: &ParsedZipArchive) -> Vec<ResolvedPptxSlidePart> {
+fn resolve_pptx_slide_parts(
+    archive: &ParsedZipArchive,
+) -> Result<Vec<ResolvedPptxSlidePart>, DesktopError> {
     let rels = archive
         .get("ppt/_rels/presentation.xml.rels")
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -1931,6 +2133,7 @@ fn resolve_pptx_slide_parts(archive: &ParsedZipArchive) -> Vec<ResolvedPptxSlide
         .unwrap_or_default();
 
     let mut resolved = Vec::new();
+    let mut seen_part_paths: HashSet<String> = HashSet::new();
     if let Some(pres_xml) = archive
         .get("ppt/presentation.xml")
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -1947,6 +2150,16 @@ fn resolve_pptx_slide_parts(archive: &ParsedZipArchive) -> Vec<ResolvedPptxSlide
                         && let Some(part_path) = resolve_opc_target("ppt", target)
                         && archive.contains_key(&part_path)
                     {
+                        if resolved.len() >= MAX_PPTX_SLIDES {
+                            return Err(DesktopError::SecurityPolicyViolation(format!(
+                                "`.pptx` presentation slide count exceeds safety limit ({MAX_PPTX_SLIDES})"
+                            )));
+                        }
+                        if !seen_part_paths.insert(part_path.to_ascii_lowercase()) {
+                            return Err(DesktopError::SecurityPolicyViolation(format!(
+                                "`.pptx` presentation declares duplicate slide part reference `{part_path}`"
+                            )));
+                        }
                         resolved.push(ResolvedPptxSlidePart {
                             part_path,
                             r_id: Some(r_id),
@@ -1961,7 +2174,7 @@ fn resolve_pptx_slide_parts(archive: &ParsedZipArchive) -> Vec<ResolvedPptxSlide
     }
 
     if !resolved.is_empty() {
-        return resolved;
+        return Ok(resolved);
     }
 
     let mut numbered: Vec<(usize, String)> = archive
@@ -1975,28 +2188,75 @@ fn resolve_pptx_slide_parts(archive: &ParsedZipArchive) -> Vec<ResolvedPptxSlide
             Some((num, entry.name.clone()))
         })
         .collect();
+    if numbered.len() > MAX_PPTX_SLIDES {
+        return Err(DesktopError::SecurityPolicyViolation(format!(
+            "`.pptx` presentation slide count ({}) exceeds safety limit ({MAX_PPTX_SLIDES})",
+            numbered.len()
+        )));
+    }
     numbered.sort_by_key(|(num, _)| *num);
 
-    numbered
-        .into_iter()
-        .map(|(_, part_path)| ResolvedPptxSlidePart {
+    let mut fallback_resolved = Vec::with_capacity(numbered.len());
+    for (_, part_path) in numbered {
+        if !seen_part_paths.insert(part_path.to_ascii_lowercase()) {
+            return Err(DesktopError::SecurityPolicyViolation(format!(
+                "`.pptx` presentation declares duplicate slide part reference `{part_path}`"
+            )));
+        }
+        fallback_resolved.push(ResolvedPptxSlidePart {
             part_path,
             r_id: None,
-        })
-        .collect()
+        });
+    }
+    Ok(fallback_resolved)
 }
 
-fn parse_single_pptx_slide_xml(xml_str: &str) -> PptxSlide {
-    let mut paragraphs = ZeroizingStringVec(Vec::new());
-    for span in find_non_overlapping_element_spans(xml_str, "a:p") {
+fn parse_single_pptx_slide_xml_bounded(
+    xml_str: &str,
+    total_paragraphs: &mut usize,
+    total_text_bytes: &mut usize,
+    max_total_bytes: usize,
+) -> Result<PptxSlide, DesktopError> {
+    let remaining_paragraphs = MAX_PPTX_TOTAL_PARAGRAPHS.saturating_sub(*total_paragraphs);
+    let spans = find_non_overlapping_element_spans_bounded(
+        xml_str,
+        "a:p",
+        remaining_paragraphs,
+        "`.pptx` presentation paragraph count",
+    )?;
+    let mut paragraphs = ZeroizingStringVec(Vec::with_capacity(spans.len()));
+    for span in spans {
+        *total_paragraphs = total_paragraphs.saturating_add(1);
         let p_block = &xml_str[span.body_start..span.body_end];
-        paragraphs.0.push(extract_drawingml_paragraph_text(p_block));
+        let mut combined = Zeroizing::new(String::new());
+        let runs = extract_element_blocks_bounded(
+            p_block,
+            "a:t",
+            MAX_DOCX_TOTAL_RUNS,
+            "`.pptx` text run count",
+        )?;
+        for t in runs {
+            let decoded = Zeroizing::new(unescape_xml(t));
+            let next_bytes = total_text_bytes.checked_add(decoded.len()).ok_or_else(|| {
+                DesktopError::SecurityPolicyViolation(
+                    "`.pptx` presentation decoded text byte count overflow".to_owned(),
+                )
+            })?;
+            if next_bytes > max_total_bytes {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "`.pptx` presentation decoded text ({next_bytes} bytes) exceeds safety limit ({max_total_bytes} bytes)"
+                )));
+            }
+            *total_text_bytes = next_bytes;
+            combined.push_str(&decoded);
+        }
+        paragraphs.0.push(std::mem::take(&mut *combined));
     }
     let mut iter = std::mem::take(&mut paragraphs.0).into_iter();
     let title = iter.next().unwrap_or_default();
     let body_parts = ZeroizingStringVec(iter.collect());
     let body = body_parts.0.join("\n");
-    PptxSlide { title, body }
+    Ok(PptxSlide { title, body })
 }
 
 fn rebuild_drawingml_paragraph_preserving_style(
@@ -2016,9 +2276,7 @@ fn rebuild_drawingml_paragraph_preserving_style(
         "<a:p>".to_owned()
     };
     let ppr = extract_first_subelement_raw(orig_inner, "a:pPr").unwrap_or("");
-    let rpr = find_non_overlapping_element_spans(orig_inner, "a:r")
-        .into_iter()
-        .next()
+    let rpr = find_first_element_span(orig_inner, "a:r")
         .and_then(|run_span| {
             extract_first_subelement_raw(
                 &orig_inner[run_span.body_start..run_span.body_end],
@@ -2039,15 +2297,30 @@ fn rebuild_drawingml_paragraph_preserving_style(
     out
 }
 
-fn patch_pptx_slide_xml(orig_xml: &str, slide: &PptxSlide) -> Zeroizing<String> {
-    let orig_parsed = parse_single_pptx_slide_xml(orig_xml);
+fn patch_pptx_slide_xml(
+    orig_xml: &str,
+    slide: &PptxSlide,
+    total_paragraphs: &mut usize,
+) -> Result<Zeroizing<String>, DesktopError> {
+    let mut tmp_bytes = 0usize;
+    let orig_parsed = parse_single_pptx_slide_xml_bounded(
+        orig_xml,
+        total_paragraphs,
+        &mut tmp_bytes,
+        MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES,
+    )?;
     if orig_parsed.title == slide.title && orig_parsed.body == slide.body {
-        return Zeroizing::new(orig_xml.to_owned());
+        return Ok(Zeroizing::new(orig_xml.to_owned()));
     }
 
-    let spans = find_non_overlapping_element_spans(orig_xml, "a:p");
+    let spans = find_non_overlapping_element_spans_bounded(
+        orig_xml,
+        "a:p",
+        MAX_PPTX_TOTAL_PARAGRAPHS,
+        "`.pptx` presentation paragraph count",
+    )?;
     if spans.is_empty() {
-        return build_fresh_slide_xml(slide);
+        return Ok(build_fresh_slide_xml(slide));
     }
 
     let mut desired_lines: Vec<&str> = Vec::new();
@@ -2071,6 +2344,7 @@ fn patch_pptx_slide_xml(orig_xml: &str, slide: &PptxSlide) -> Zeroizing<String> 
 
     let mut patched = Zeroizing::new(String::with_capacity(orig_xml.len() + 128));
     let mut cursor = 0usize;
+    let mut total_runs = 0usize;
     let last_span_idx = spans.len() - 1;
 
     for (idx, span) in spans.iter().enumerate() {
@@ -2078,7 +2352,10 @@ fn patch_pptx_slide_xml(orig_xml: &str, slide: &PptxSlide) -> Zeroizing<String> 
         if let Some(&target_line) = desired_lines.get(idx) {
             let orig_p = &orig_xml[span.start..span.end];
             let orig_inner = &orig_xml[span.body_start..span.body_end];
-            let orig_line = Zeroizing::new(extract_drawingml_paragraph_text(orig_inner));
+            let orig_line = Zeroizing::new(extract_drawingml_paragraph_text(
+                orig_inner,
+                &mut total_runs,
+            )?);
             if orig_line.as_str() == target_line {
                 patched.push_str(orig_p);
             } else {
@@ -2106,7 +2383,7 @@ fn patch_pptx_slide_xml(orig_xml: &str, slide: &PptxSlide) -> Zeroizing<String> 
     }
 
     patched.push_str(&orig_xml[cursor..]);
-    patched
+    Ok(patched)
 }
 
 fn remove_xml_element_matching_attr(
@@ -2115,11 +2392,16 @@ fn remove_xml_element_matching_attr(
     attr: &str,
     expected: &str,
     case_insensitive: bool,
-) {
-    let spans: Vec<ElementSpan> = find_non_overlapping_element_spans_by_local_name(xml, local_tag)
-        .into_iter()
-        .map(|qspan| qspan.span)
-        .collect();
+) -> Result<(), DesktopError> {
+    let spans: Vec<ElementSpan> = find_non_overlapping_element_spans_by_local_name_bounded(
+        xml,
+        local_tag,
+        MAX_OPC_METADATA_ELEMENTS,
+        "OOXML package metadata element count",
+    )?
+    .into_iter()
+    .map(|qspan| qspan.span)
+    .collect();
     for span in spans.into_iter().rev() {
         let open_end =
             find_tag_close_angle(xml.as_bytes(), span.start).map_or(span.end, |pos| pos + 1);
@@ -2163,6 +2445,7 @@ fn remove_xml_element_matching_attr(
             xml.replace_range(span.start..span.end, "");
         }
     }
+    Ok(())
 }
 
 fn slide_rels_path_for(part_path: &str) -> Option<String> {
@@ -2184,8 +2467,8 @@ fn register_pptx_slide_in_package_xml(
     content_types: &mut Option<String>,
     part_path: &str,
 ) -> Result<(), DesktopError> {
-    let slide_id = next_unused_attr_u32(pres_xml, "sldId", "id", 256);
-    let rid_num = next_unused_rid(pres_rels, pres_xml, "sldId");
+    let slide_id = next_unused_attr_u32(pres_xml, "sldId", "id", 256)?;
+    let rid_num = next_unused_rid(pres_rels, pres_xml, "sldId")?;
     let target = opc_relative_target("ppt", part_path);
 
     if let Some(updated) =
@@ -2272,7 +2555,7 @@ fn remove_pptx_slide_from_archive(
     }
     if let Some(r_id) = removed.r_id.as_deref() {
         if let Some(ref mut pres) = pres_xml {
-            remove_xml_element_matching_attr(pres, "sldId", "r:id", r_id, false);
+            remove_xml_element_matching_attr(pres, "sldId", "r:id", r_id, false)?;
             archive.set_or_insert(
                 "ppt/presentation.xml".to_owned(),
                 preferred_method,
@@ -2280,7 +2563,7 @@ fn remove_pptx_slide_from_archive(
             );
         }
         if let Some(ref mut rels) = pres_rels {
-            remove_xml_element_matching_attr(rels, "Relationship", "Id", r_id, false);
+            remove_xml_element_matching_attr(rels, "Relationship", "Id", r_id, false)?;
             archive.set_or_insert(
                 "ppt/_rels/presentation.xml.rels".to_owned(),
                 preferred_method,
@@ -2290,7 +2573,7 @@ fn remove_pptx_slide_from_archive(
     }
     if let Some(ref mut ct) = ct_xml {
         let part_name = format!("/{}", removed.part_path);
-        remove_xml_element_matching_attr(ct, "Override", "PartName", &part_name, true);
+        remove_xml_element_matching_attr(ct, "Override", "PartName", &part_name, true)?;
         archive.set_or_insert(
             "[Content_Types].xml".to_owned(),
             preferred_method,
@@ -2306,7 +2589,7 @@ fn patch_pptx_package(
     deck: &PptxDocument,
     patch_hint: Option<OoxmlPatchHint>,
 ) -> Result<(), DesktopError> {
-    let orig_slides = resolve_pptx_slide_parts(archive);
+    let orig_slides = resolve_pptx_slide_parts(archive)?;
     let preferred_method = archive.preferred_method();
 
     if let Some(OoxmlPatchHint::DeletePptxSlide(slide_index)) = patch_hint
@@ -2318,6 +2601,7 @@ fn patch_pptx_package(
     }
 
     // Update existing slides in place.
+    let mut total_paragraphs = 0usize;
     for (orig_part, slide) in orig_slides.iter().zip(deck.slides.iter()) {
         let orig_slide_xml = Zeroizing::new(
             archive
@@ -2331,7 +2615,7 @@ fn patch_pptx_package(
                     ))
                 })?,
         );
-        let patched = patch_pptx_slide_xml(&orig_slide_xml, slide);
+        let patched = patch_pptx_slide_xml(&orig_slide_xml, slide, &mut total_paragraphs)?;
         if patched.as_str() != orig_slide_xml.as_str() {
             archive.set_or_insert(
                 orig_part.part_path.clone(),
@@ -2463,9 +2747,7 @@ fn insert_into_element_or_expand_self_closing<F>(
 where
     F: FnOnce(&str) -> String,
 {
-    let qspan = find_non_overlapping_element_spans_by_local_name(xml, local_tag_name)
-        .into_iter()
-        .next()?;
+    let qspan = find_first_element_span_by_local_name(xml, local_tag_name)?;
     let span = qspan.span;
     let fragment = Zeroizing::new(build_fragment(qspan.prefix_with_colon));
     let mut out =
@@ -2493,29 +2775,97 @@ where
 // OOXML Content Parsers (DOCX / XLSX / PPTX)
 // ---------------------------------------------------------------------------
 
-fn parse_docx_xml(xml: &str) -> DocxDocument {
+fn parse_docx_xml_bounded(xml: &str, max_total_bytes: usize) -> Result<DocxDocument, DesktopError> {
     let prefix = docx_wordml_prefix(xml);
     let p_tag = format!("{prefix}p");
-    let mut paragraphs = Vec::new();
-    for span in find_non_overlapping_element_spans(xml, &p_tag) {
-        let para_block = &xml[span.body_start..span.body_end];
-        paragraphs.push(extract_docx_paragraph_text(para_block, prefix));
-    }
-    DocxDocument { paragraphs }
-}
+    let t_tag = format!("{prefix}t");
+    let spans = find_non_overlapping_element_spans_bounded(
+        xml,
+        &p_tag,
+        MAX_DOCX_PARAGRAPHS,
+        "`.docx` paragraph count",
+    )?;
+    let mut paragraphs = ZeroizingStringVec(Vec::with_capacity(spans.len()));
+    let mut total_runs = 0_usize;
+    let mut total_text_bytes = 0_usize;
 
-fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
-    let mut strings = Vec::new();
-    for qspan in find_non_overlapping_element_spans_by_local_name(xml, "si") {
-        let si = &xml[qspan.span.body_start..qspan.span.body_end];
-        let mut combined = String::new();
-        for t in extract_element_blocks_by_local_name(si, "t") {
-            let decoded = Zeroizing::new(unescape_xml(t));
+    for span in spans {
+        let para_block = &xml[span.body_start..span.body_end];
+        let mut combined = Zeroizing::new(String::new());
+        let remaining_runs = MAX_DOCX_TOTAL_RUNS.saturating_sub(total_runs);
+        let run_spans = find_non_overlapping_element_spans_bounded(
+            para_block,
+            &t_tag,
+            remaining_runs,
+            "`.docx` text run count",
+        )?;
+        total_runs = total_runs.saturating_add(run_spans.len());
+        for run_span in run_spans {
+            if run_span.is_self_closing {
+                continue;
+            }
+            let run_text = &para_block[run_span.body_start..run_span.body_end];
+            let decoded = Zeroizing::new(unescape_xml(run_text));
+            let next_bytes = total_text_bytes.checked_add(decoded.len()).ok_or_else(|| {
+                DesktopError::SecurityPolicyViolation(
+                    "`.docx` decoded text byte count overflow".to_owned(),
+                )
+            })?;
+            if next_bytes > max_total_bytes {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "`.docx` decoded text ({next_bytes} bytes) exceeds safety limit ({max_total_bytes} bytes)"
+                )));
+            }
+            total_text_bytes = next_bytes;
             combined.push_str(&decoded);
         }
-        strings.push(combined);
+        paragraphs.0.push(std::mem::take(&mut *combined));
     }
-    strings
+
+    Ok(DocxDocument {
+        paragraphs: std::mem::take(&mut paragraphs.0),
+    })
+}
+
+fn parse_xlsx_shared_strings_bounded(
+    xml: &str,
+    max_total_bytes: usize,
+) -> Result<Vec<String>, DesktopError> {
+    let si_spans = find_non_overlapping_element_spans_by_local_name_bounded(
+        xml,
+        "si",
+        MAX_XLSX_SHARED_STRINGS,
+        "`.xlsx` sharedStrings table",
+    )?;
+    let mut strings = ZeroizingStringVec(Vec::with_capacity(si_spans.len()));
+    let mut total_bytes = 0_usize;
+    for qspan in si_spans {
+        let si = &xml[qspan.span.body_start..qspan.span.body_end];
+        let mut combined = Zeroizing::new(String::new());
+        let t_blocks = extract_element_blocks_by_local_name_bounded(
+            si,
+            "t",
+            MAX_XLSX_SHARED_STRINGS,
+            "`.xlsx` sharedStrings text run count",
+        )?;
+        for t in t_blocks {
+            let decoded = Zeroizing::new(unescape_xml(t));
+            let next_bytes = total_bytes.checked_add(decoded.len()).ok_or_else(|| {
+                DesktopError::SecurityPolicyViolation(
+                    "`.xlsx` sharedStrings decoded byte count overflow".to_owned(),
+                )
+            })?;
+            if next_bytes > max_total_bytes {
+                return Err(DesktopError::SecurityPolicyViolation(format!(
+                    "`.xlsx` sharedStrings decoded text ({next_bytes} bytes) exceeds safety limit ({max_total_bytes} bytes)"
+                )));
+            }
+            total_bytes = next_bytes;
+            combined.push_str(&decoded);
+        }
+        strings.0.push(std::mem::take(&mut *combined));
+    }
+    Ok(std::mem::take(&mut strings.0))
 }
 
 fn parse_xlsx_entries(
@@ -2524,13 +2874,14 @@ fn parse_xlsx_entries(
     shared_strings: &[String],
     max_document_bytes: usize,
 ) -> Result<XlsxDocument, DesktopError> {
-    let resolved_parts = resolve_xlsx_sheet_parts(workbook_xml, archive);
+    let resolved_parts = resolve_xlsx_sheet_parts(workbook_xml, archive)?;
     if resolved_parts.is_empty() {
         return Err(DesktopError::InvalidInput(
             "`.xlsx` archive contains no worksheet XML entries under `xl/worksheets/`".to_owned(),
         ));
     }
 
+    let mut total_rows: usize = 0;
     let mut total_cells: usize = 0;
     let mut total_expanded_bytes: usize = 0;
     let mut sheets = Vec::with_capacity(resolved_parts.len());
@@ -2547,6 +2898,7 @@ fn parse_xlsx_entries(
         let rows = parse_xlsx_worksheet_rows(
             xml_str,
             shared_strings,
+            &mut total_rows,
             &mut total_cells,
             &mut total_expanded_bytes,
             max_document_bytes,
@@ -2590,16 +2942,22 @@ fn extract_xlsx_cell_value_bounded(
 ) -> Result<String, DesktopError> {
     if cell_type == "inlineStr" {
         let mut text = Zeroizing::new(String::new());
-        for t in extract_element_blocks_by_local_name(cell_body, "t") {
+        let t_blocks = extract_element_blocks_by_local_name_bounded(
+            cell_body,
+            "t",
+            MAX_XLSX_CELL_TEXT_ELEMENTS,
+            "`.xlsx` inlineStr text run count",
+        )?;
+        for t in t_blocks {
             let decoded = Zeroizing::new(unescape_xml(t));
             account_xlsx_expanded_bytes(total_expanded_bytes, decoded.len(), max_document_bytes)?;
             text.push_str(&decoded);
         }
         Ok(std::mem::take(&mut *text))
     } else if cell_type == "s" {
-        let Some(shared) = extract_element_blocks_by_local_name(cell_body, "v")
-            .into_iter()
-            .next()
+        let Some(shared) = find_first_element_span_by_local_name(cell_body, "v")
+            .filter(|qspan| !qspan.span.is_self_closing)
+            .map(|qspan| &cell_body[qspan.span.body_start..qspan.span.body_end])
             .and_then(|v| v.trim().parse::<usize>().ok())
             .and_then(|idx| shared_strings.get(idx))
         else {
@@ -2611,10 +2969,9 @@ fn extract_xlsx_cell_value_bounded(
         Ok(shared.clone())
     } else {
         let mut value = Zeroizing::new(
-            extract_element_blocks_by_local_name(cell_body, "v")
-                .into_iter()
-                .next()
-                .map(unescape_xml)
+            find_first_element_span_by_local_name(cell_body, "v")
+                .filter(|qspan| !qspan.span.is_self_closing)
+                .map(|qspan| unescape_xml(&cell_body[qspan.span.body_start..qspan.span.body_end]))
                 .unwrap_or_default(),
         );
         account_xlsx_expanded_bytes(total_expanded_bytes, value.len(), max_document_bytes)?;
@@ -2626,21 +2983,39 @@ fn extract_xlsx_cell_value_bounded(
 fn parse_xlsx_worksheet_rows(
     xml: &str,
     shared_strings: &[String],
+    total_rows: &mut usize,
     total_cells: &mut usize,
     total_expanded_bytes: &mut usize,
     max_document_bytes: usize,
 ) -> Result<Vec<Vec<String>>, DesktopError> {
-    let mut rows = ZeroizingXlsxRows(Vec::new());
-    for row_qspan in find_non_overlapping_element_spans_by_local_name(xml, "row") {
+    let remaining_total_rows = MAX_XLSX_TOTAL_ROWS.saturating_sub(*total_rows);
+    let (row_cap, row_limit_label) = if remaining_total_rows < MAX_XLSX_ROWS {
+        (
+            remaining_total_rows,
+            "`.xlsx` workbook cumulative row count",
+        )
+    } else {
+        (MAX_XLSX_ROWS, "`.xlsx` worksheet row count")
+    };
+    let row_qspans = find_non_overlapping_element_spans_by_local_name_bounded(
+        xml,
+        "row",
+        row_cap,
+        row_limit_label,
+    )?;
+    let mut rows = ZeroizingXlsxRows(Vec::with_capacity(row_qspans.len()));
+    for row_qspan in row_qspans {
         let row_span = row_qspan.span;
-        if rows.0.len() >= MAX_XLSX_ROWS {
-            return Err(DesktopError::SecurityPolicyViolation(format!(
-                "`.xlsx` worksheet row count exceeds safety limit ({MAX_XLSX_ROWS})"
-            )));
-        }
+        *total_rows = total_rows.saturating_add(1);
         let mut current_row = ZeroizingStringVec(Vec::new());
         let row_body = &xml[row_span.body_start..row_span.body_end];
-        for c_qspan in find_non_overlapping_element_spans_by_local_name(row_body, "c") {
+        let c_qspans = find_non_overlapping_element_spans_by_local_name_bounded(
+            row_body,
+            "c",
+            MAX_XLSX_COLS,
+            "`.xlsx` row column count",
+        )?;
+        for c_qspan in c_qspans {
             let c_span = c_qspan.span;
             let cell_full = &row_body[c_span.start..c_span.end];
             let open_end = find_tag_close_angle(cell_full.as_bytes(), 0).unwrap_or(0);
@@ -2706,8 +3081,14 @@ fn parse_xlsx_worksheet_rows(
     Ok(std::mem::take(&mut rows.0))
 }
 
-fn parse_pptx_entries(archive: &ParsedZipArchive) -> Result<PptxDocument, DesktopError> {
-    let resolved_parts = resolve_pptx_slide_parts(archive);
+fn parse_pptx_entries(
+    archive: &ParsedZipArchive,
+    max_total_bytes: usize,
+) -> Result<PptxDocument, DesktopError> {
+    let resolved_parts = resolve_pptx_slide_parts(archive)?;
+
+    let mut total_paragraphs = 0_usize;
+    let mut total_text_bytes = 0_usize;
     let mut slides = Vec::with_capacity(resolved_parts.len());
     for part in resolved_parts {
         let raw_xml = archive.get(&part.part_path).ok_or_else(|| {
@@ -2719,7 +3100,12 @@ fn parse_pptx_entries(archive: &ParsedZipArchive) -> Result<PptxDocument, Deskto
         let xml_str = std::str::from_utf8(raw_xml).map_err(|_| {
             DesktopError::InvalidInput("`.pptx` slide XML is not valid UTF-8".to_owned())
         })?;
-        slides.push(parse_single_pptx_slide_xml(xml_str));
+        slides.push(parse_single_pptx_slide_xml_bounded(
+            xml_str,
+            &mut total_paragraphs,
+            &mut total_text_bytes,
+            max_total_bytes,
+        )?);
     }
     Ok(PptxDocument { slides })
 }
@@ -2823,20 +3209,37 @@ fn parse_cell_ref_col(cell_ref: &str) -> Option<usize> {
     acc.checked_sub(1)
 }
 
-fn extract_element_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    find_non_overlapping_element_spans(xml, tag)
-        .into_iter()
-        .filter(|span| !span.is_self_closing)
-        .map(|span| &xml[span.body_start..span.body_end])
-        .collect()
+fn extract_element_blocks_bounded<'a>(
+    xml: &'a str,
+    tag: &str,
+    max_elements: usize,
+    limit_label: &str,
+) -> Result<Vec<&'a str>, DesktopError> {
+    Ok(
+        find_non_overlapping_element_spans_bounded(xml, tag, max_elements, limit_label)?
+            .into_iter()
+            .filter(|span| !span.is_self_closing)
+            .map(|span| &xml[span.body_start..span.body_end])
+            .collect(),
+    )
 }
 
-fn extract_element_blocks_by_local_name<'a>(xml: &'a str, local_name: &str) -> Vec<&'a str> {
-    find_non_overlapping_element_spans_by_local_name(xml, local_name)
-        .into_iter()
-        .filter(|qspan| !qspan.span.is_self_closing)
-        .map(|qspan| &xml[qspan.span.body_start..qspan.span.body_end])
-        .collect()
+fn extract_element_blocks_by_local_name_bounded<'a>(
+    xml: &'a str,
+    local_name: &str,
+    max_elements: usize,
+    limit_label: &str,
+) -> Result<Vec<&'a str>, DesktopError> {
+    Ok(find_non_overlapping_element_spans_by_local_name_bounded(
+        xml,
+        local_name,
+        max_elements,
+        limit_label,
+    )?
+    .into_iter()
+    .filter(|qspan| !qspan.span.is_self_closing)
+    .map(|qspan| &xml[qspan.span.body_start..qspan.span.body_end])
+    .collect())
 }
 
 /// Visits every `(name, raw_value)` attribute pair inside an XML open tag (`<elem ...>`),
@@ -2961,23 +3364,47 @@ fn decode_xml_entity(entity: &str) -> Option<char> {
 }
 
 pub(crate) fn unescape_xml(raw: &str) -> String {
+    // Bounded single-pass lookahead: every valid XML 1.0 predefined or numeric character
+    // reference (`&amp;`, `&#1114111;`, `&#x10FFFF;`) has <= 16 bytes between `&` and `;`.
+    const MAX_XML_ENTITY_LEN: usize = 16;
+
+    let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
-            if let Some(decoded) = decode_xml_entity(entity) {
-                out.push(decoded);
-                rest = &after[semi + 1..];
-                continue;
-            }
+    let mut i = 0_usize;
+    let mut plain_start = 0_usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
         }
-        out.push('&');
-        rest = after;
+        let body_start = i + 1;
+        let scan_limit = bytes.len().min(body_start + MAX_XML_ENTITY_LEN);
+        let mut semi_pos = None;
+        let mut j = body_start;
+        while j < scan_limit {
+            let b = bytes[j];
+            if b == b';' {
+                semi_pos = Some(j);
+                break;
+            }
+            if b == b'&' || !(b.is_ascii_alphanumeric() || b == b'#') {
+                break;
+            }
+            j += 1;
+        }
+        if let Some(semi) = semi_pos
+            && let Some(decoded) = decode_xml_entity(&raw[body_start..semi])
+        {
+            out.push_str(&raw[plain_start..i]);
+            out.push(decoded);
+            i = semi + 1;
+            plain_start = i;
+            continue;
+        }
+        i += 1;
     }
-    out.push_str(rest);
+    out.push_str(&raw[plain_start..]);
     out
 }
 
@@ -5170,7 +5597,9 @@ mod tests {
         let out_pres =
             std::str::from_utf8(saved_empty_arc.get("ppt/presentation.xml").unwrap()).unwrap();
         assert_eq!(
-            find_non_overlapping_element_spans(out_pres, "p:sldIdLst").len(),
+            find_non_overlapping_element_spans_bounded(out_pres, "p:sldIdLst", 1_024, "test")
+                .unwrap()
+                .len(),
             1,
             "must emit exactly one <p:sldIdLst> element: {out_pres}"
         );
@@ -5531,7 +5960,9 @@ mod tests {
         let saved_pres =
             std::str::from_utf8(saved_arc.get("ppt/presentation.xml").unwrap()).unwrap();
         assert_eq!(
-            find_non_overlapping_element_spans(saved_pres, "p:sldIdLst").len(),
+            find_non_overlapping_element_spans_bounded(saved_pres, "p:sldIdLst", 1_024, "test")
+                .unwrap()
+                .len(),
             1
         );
         let reparsed = parse_document_bytes_with_limit(
@@ -5594,7 +6025,9 @@ mod tests {
         );
         let multi_ct = std::str::from_utf8(multi_arc.get("[Content_Types].xml").unwrap()).unwrap();
         assert_eq!(
-            find_non_overlapping_element_spans(multi_ct, "Override").len(),
+            find_non_overlapping_element_spans_bounded(multi_ct, "Override", 1_024, "test")
+                .unwrap()
+                .len(),
             3,
             "Content_Types must have exactly 3 slide overrides without duplicating uppercase SLIDE2.XML: {multi_ct}"
         );
@@ -5664,7 +6097,9 @@ mod tests {
             let saved_arc = parse_zip_archive(&saved, DEFAULT_MAX_EDITOR_DOCUMENT_BYTES).unwrap();
             let out_wb = std::str::from_utf8(saved_arc.get("xl/workbook.xml").unwrap()).unwrap();
             assert_eq!(
-                find_non_overlapping_element_spans(out_wb, "sheets").len(),
+                find_non_overlapping_element_spans_bounded(out_wb, "sheets", 1_024, "test")
+                    .unwrap()
+                    .len(),
                 1,
                 "{label}: workbook.xml must contain exactly one <sheets> element: {out_wb}"
             );
@@ -5736,7 +6171,9 @@ mod tests {
         );
         let multi_ct = std::str::from_utf8(multi_arc.get("[Content_Types].xml").unwrap()).unwrap();
         assert_eq!(
-            find_non_overlapping_element_spans(multi_ct, "Override").len(),
+            find_non_overlapping_element_spans_bounded(multi_ct, "Override", 1_024, "test")
+                .unwrap()
+                .len(),
             3,
             "Content_Types must not duplicate uppercase SHEET2.XML override: {multi_ct}"
         );
@@ -6119,12 +6556,23 @@ mod tests {
             assert_xml_namespaces_valid(rels_after, "3g2 rels");
             assert_xml_namespaces_valid(ct_after, "3g2 ct");
             assert_eq!(
-                find_non_overlapping_element_spans_by_local_name(pres_after, "sldId").len(),
+                find_non_overlapping_element_spans_by_local_name_bounded(
+                    pres_after, "sldId", 1_024, "test",
+                )
+                .unwrap()
+                .len(),
                 1,
                 "dangling <sldId> remained (hint={hint:?}): {pres_after}"
             );
             assert_eq!(
-                find_non_overlapping_element_spans_by_local_name(rels_after, "Relationship").len(),
+                find_non_overlapping_element_spans_by_local_name_bounded(
+                    rels_after,
+                    "Relationship",
+                    1_024,
+                    "test",
+                )
+                .unwrap()
+                .len(),
                 1,
                 "dangling <rel:Relationship> remained (hint={hint:?}): {rels_after}"
             );
@@ -6390,7 +6838,11 @@ mod tests {
             assert_xml_namespaces_valid(out_rels, "7a delete rels");
             assert_xml_namespaces_valid(out_ct, "7a delete ct");
             assert_eq!(
-                find_non_overlapping_element_spans_by_local_name(out_pres, "sldId").len(),
+                find_non_overlapping_element_spans_by_local_name_bounded(
+                    out_pres, "sldId", 1_024, "test",
+                )
+                .unwrap()
+                .len(),
                 1,
                 "expected single <p:sldId> after delete (hint={hint:?}): {out_pres}"
             );
@@ -6399,7 +6851,14 @@ mod tests {
                 "dangling rel:id=\"rId2\" remained (hint={hint:?}): {out_pres}"
             );
             assert_eq!(
-                find_non_overlapping_element_spans_by_local_name(out_rels, "Relationship").len(),
+                find_non_overlapping_element_spans_by_local_name_bounded(
+                    out_rels,
+                    "Relationship",
+                    1_024,
+                    "test",
+                )
+                .unwrap()
+                .len(),
                 1,
                 "dangling <Relationship> remained (hint={hint:?}): {out_rels}"
             );
@@ -6463,7 +6922,14 @@ mod tests {
         assert_xml_namespaces_valid(out_rels_7a2, "7a2 append rels");
         assert_xml_namespaces_valid(out_ct_7a2, "7a2 append ct");
         assert_eq!(
-            find_non_overlapping_element_spans_by_local_name(out_pres_7a2, "sldId").len(),
+            find_non_overlapping_element_spans_by_local_name_bounded(
+                out_pres_7a2,
+                "sldId",
+                1_024,
+                "test",
+            )
+            .unwrap()
+            .len(),
             2,
             "duplicate <ns0:sldId> emitted on append: {out_pres_7a2}"
         );
@@ -6495,7 +6961,14 @@ mod tests {
             std::str::from_utf8(arc_del_first.get("ppt/presentation.xml").unwrap()).unwrap();
         assert_xml_namespaces_valid(pres_del_first, "7a2 delete first pres");
         assert_eq!(
-            find_non_overlapping_element_spans_by_local_name(pres_del_first, "sldId").len(),
+            find_non_overlapping_element_spans_by_local_name_bounded(
+                pres_del_first,
+                "sldId",
+                1_024,
+                "test",
+            )
+            .unwrap()
+            .len(),
             1,
             "ns1:id slide was not deleted: {pres_del_first}"
         );
@@ -6862,6 +7335,437 @@ mod tests {
         assert!(matches!(
             ok,
             EditableDocumentContent::Xlsx(ref doc) if doc.sheets.len() == 1 && doc.sheets[0].rows.len() == 5
+        ));
+    }
+
+    #[test]
+    fn docx_rejects_excessive_paragraph_count_and_run_count_and_text_bytes() {
+        let many_paras = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}</w:body></w:document>"#,
+            "<w:p/>".repeat(MAX_DOCX_PARAGRAPHS + 1)
+        );
+        let zip_paras = build_zip_archive(&[("word/document.xml", many_paras.as_bytes())]).unwrap();
+        let err = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Docx,
+            &zip_paras,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DesktopError::SecurityPolicyViolation(ref m) if m.contains("paragraph count"))
+        );
+
+        let many_runs = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{}</w:p></w:body></w:document>"#,
+            "<w:r><w:t>a</w:t></w:r>".repeat(MAX_DOCX_TOTAL_RUNS + 1)
+        );
+        let zip_runs = build_zip_archive(&[("word/document.xml", many_runs.as_bytes())]).unwrap();
+        let err_runs = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Docx,
+            &zip_runs,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_runs, DesktopError::SecurityPolicyViolation(ref m) if m.contains("text run count"))
+        );
+
+        // Custom small text budget rejects decoded text exceeding max_total_bytes.
+        let xml_small = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>0123456789</w:t></w:r></w:p></w:body></w:document>"#;
+        let err_text = parse_docx_xml_bounded(xml_small, 5).unwrap_err();
+        assert!(
+            matches!(err_text, DesktopError::SecurityPolicyViolation(ref m) if m.contains("decoded text"))
+        );
+    }
+
+    #[test]
+    fn xlsx_rejects_duplicate_worksheet_parts_excessive_sheets_rows_and_shared_strings() {
+        // 1. Duplicate worksheet part reference via different r:id / casing.
+        let dup_wb = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+        let dup_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/Sheet1.xml"/></Relationships>"#;
+        let empty_sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
+        let zip_dup = build_zip_archive(&[
+            ("xl/workbook.xml", dup_wb.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", dup_rels.as_bytes()),
+            ("xl/worksheets/sheet1.xml", empty_sheet.as_bytes()),
+        ])
+        .unwrap();
+        let err_dup = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Xlsx,
+            &zip_dup,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_dup, DesktopError::SecurityPolicyViolation(ref m) if m.contains("duplicate worksheet part"))
+        );
+
+        // 2. Multi-sheet empty structural row bomb: 6 sheets * 9,000 empty <row/> = 54,000 > MAX_XLSX_TOTAL_ROWS (50,000), 0 cells!
+        let rows_9k = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{}</sheetData></worksheet>"#,
+            "<row/>".repeat(9_000)
+        );
+        let mut sheets_xml = String::new();
+        let mut rels_xml = String::new();
+        let mut owned_sheets = Vec::new();
+        for i in 1..=6 {
+            let _ = write!(
+                sheets_xml,
+                r#"<sheet name="S{i}" sheetId="{i}" r:id="rId{i}"/>"#
+            );
+            let _ = write!(
+                rels_xml,
+                r#"<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>"#
+            );
+            owned_sheets.push((format!("xl/worksheets/sheet{i}.xml"), rows_9k.as_bytes()));
+        }
+        let wb_6 = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{sheets_xml}</sheets></workbook>"#
+        );
+        let rels_6 = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels_xml}</Relationships>"#
+        );
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("xl/workbook.xml", wb_6.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", rels_6.as_bytes()),
+        ];
+        for (p, data) in &owned_sheets {
+            entries.push((p.as_str(), *data));
+        }
+        let zip_rows = build_zip_archive(&entries).unwrap();
+        let err_rows = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Xlsx,
+            &zip_rows,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_rows, DesktopError::SecurityPolicyViolation(ref m) if m.contains("cumulative row count"))
+        );
+
+        // 3. sharedStrings.xml exceeding MAX_XLSX_SHARED_STRINGS fails closed.
+        let ss_overflow = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><sst>{}</sst>"#,
+            "<si/>".repeat(MAX_XLSX_SHARED_STRINGS + 1)
+        );
+        let err_ss = parse_xlsx_shared_strings_bounded(&ss_overflow, 32 * 1024 * 1024).unwrap_err();
+        assert!(
+            matches!(err_ss, DesktopError::SecurityPolicyViolation(ref m) if m.contains("sharedStrings"))
+        );
+    }
+
+    #[test]
+    fn pptx_rejects_duplicate_slide_part_refs_excessive_slides_and_paragraph_budget() {
+        let dup_pres = r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
+        let dup_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/Slide1.xml"/></Relationships>"#;
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Hello</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let zip_dup = build_zip_archive(&[
+            ("ppt/presentation.xml", dup_pres.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", dup_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1.as_bytes()),
+        ])
+        .unwrap();
+        let err_dup = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Pptx,
+            &zip_dup,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_dup, DesktopError::SecurityPolicyViolation(ref m) if m.contains("duplicate slide part"))
+        );
+
+        // Excessive paragraphs in a single slide rejected.
+        let many_ap = format!(
+            "<p:sld><p:cSld><p:spTree><p:sp><p:txBody>{}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+            "<a:p/>".repeat(MAX_PPTX_TOTAL_PARAGRAPHS + 1)
+        );
+        let mut p_cnt = 0;
+        let mut t_bytes = 0;
+        let err_ap = parse_single_pptx_slide_xml_bounded(
+            &many_ap,
+            &mut p_cnt,
+            &mut t_bytes,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_ap, DesktopError::SecurityPolicyViolation(ref m) if m.contains("paragraph count"))
+        );
+    }
+
+    #[test]
+    fn unescape_xml_handles_malformed_ampersands_in_linear_time() {
+        assert_eq!(
+            unescape_xml("&amp;&lt;&gt;&quot;&apos;&#65;&#x42;&#x1F600;"),
+            "&<>\"'AB😀"
+        );
+        assert_eq!(unescape_xml("&unknown;&&amp;"), "&unknown;&&");
+
+        let amps = "&".repeat(100_000);
+        let start = std::time::Instant::now();
+        let out = unescape_xml(&amps);
+        let elapsed = start.elapsed();
+        assert_eq!(out.len(), 100_000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "linear unescape_xml took too long: {elapsed:?}"
+        );
+
+        let trailing_semi = format!("{};", "&".repeat(50_000));
+        assert_eq!(unescape_xml(&trailing_semi), trailing_semi);
+    }
+
+    #[test]
+    fn bounded_span_scanners_and_patchers_reject_overflow_and_duplicate_parts_early() {
+        // 1. Bounded span scanner rejects immediately on element (max + 1) without scanning huge suffix.
+        let xml_p = format!("<root>{}</root>", "<w:p/>".repeat(50_000));
+        let err_span =
+            find_non_overlapping_element_spans_bounded(&xml_p, "w:p", 16, "test elements")
+                .unwrap_err();
+        assert!(matches!(
+            err_span,
+            DesktopError::SecurityPolicyViolation(ref m) if m.contains("test elements")
+        ));
+
+        let xml_c = format!("<row>{}</row>", "<c/>".repeat(50_000));
+        let err_local = find_non_overlapping_element_spans_by_local_name_bounded(
+            &xml_c,
+            "c",
+            MAX_XLSX_COLS,
+            "row cells",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_local,
+            DesktopError::SecurityPolicyViolation(ref m) if m.contains("row cells")
+        ));
+
+        // 2. patch_xlsx_package rejects case-insensitive duplicate worksheet part references.
+        let dup_wb = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+        let dup_wb_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/Sheet1.xml"/></Relationships>"#;
+        let sheet1 = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>"#;
+        let dup_xlsx_bytes = build_zip_archive(&[
+            ("xl/workbook.xml", dup_wb.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", dup_wb_rels.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+        ])
+        .unwrap();
+        let edited_wb = EditableDocumentContent::Xlsx(XlsxDocument {
+            sheets: vec![XlsxSheet {
+                name: "S1".to_owned(),
+                rows: vec![vec!["edited".to_owned()]],
+            }],
+        });
+        let err_patch_xlsx = reserialize_document_content_preserving_package(
+            &dup_xlsx_bytes,
+            &edited_wb,
+            None,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_patch_xlsx,
+            DesktopError::SecurityPolicyViolation(ref m) if m.contains("duplicate worksheet part")
+        ));
+
+        // 3. patch_pptx_package rejects case-insensitive duplicate slide part references.
+        let dup_pres = r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
+        let dup_pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/Slide1.xml"/></Relationships>"#;
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Hello</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let dup_pptx_bytes = build_zip_archive(&[
+            ("ppt/presentation.xml", dup_pres.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", dup_pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1.as_bytes()),
+        ])
+        .unwrap();
+        let edited_deck = EditableDocumentContent::Pptx(PptxDocument {
+            slides: vec![PptxSlide {
+                title: "Edited".to_owned(),
+                body: String::new(),
+            }],
+        });
+        let err_patch_pptx = reserialize_document_content_preserving_package(
+            &dup_pptx_bytes,
+            &edited_deck,
+            None,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_patch_pptx,
+            DesktopError::SecurityPolicyViolation(ref m) if m.contains("duplicate slide part")
+        ));
+    }
+
+    #[test]
+    fn xlsx_inlinestr_text_run_overflow_and_v_first_match_are_bounded() {
+        let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let wb_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+
+        // 1. Single inlineStr cell packed with > MAX_XLSX_CELL_TEXT_ELEMENTS empty `<t/>`
+        //    elements MUST fail closed immediately rather than allocating unbounded spans
+        //    and returning `Ok("")`.
+        let inline_bomb_sheet = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is>{}</is></c></row></sheetData></worksheet>"#,
+            "<t/>".repeat(MAX_XLSX_CELL_TEXT_ELEMENTS + 10_000)
+        );
+        let inline_bomb_xlsx = build_zip_archive(&[
+            ("xl/workbook.xml", wb_xml.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+            ("xl/worksheets/sheet1.xml", inline_bomb_sheet.as_bytes()),
+        ])
+        .unwrap();
+
+        let start = std::time::Instant::now();
+        let err_parse = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Xlsx,
+            &inline_bomb_xlsx,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_parse,
+                DesktopError::SecurityPolicyViolation(ref m) if m.contains("inlineStr text run count")
+            ),
+            "expected SecurityPolicyViolation for inlineStr <t/> overflow, got: {err_parse:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "inlineStr <t/> overflow rejection took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Patching path must enforce the exact same fail-closed bound.
+        let edited_wb = EditableDocumentContent::Xlsx(XlsxDocument {
+            sheets: vec![XlsxSheet {
+                name: "S1".to_owned(),
+                rows: vec![vec!["edited".to_owned()]],
+            }],
+        });
+        let err_patch = reserialize_document_content_preserving_package(
+            &inline_bomb_xlsx,
+            &edited_wb,
+            None,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_patch,
+            DesktopError::SecurityPolicyViolation(ref m) if m.contains("inlineStr text run count")
+        ));
+
+        // 2. Numeric and shared-string (`t="s"`) cells containing hundreds of thousands of
+        //    `<v/>` elements use zero-Vec first-match short-circuiting cleanly.
+        let shared_strings = r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>hello</t></si></sst>"#;
+        let many_v_empty = "<v/>".repeat(200_000);
+        let v_sheet = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1">{many_v_empty}</c><c r="B1" t="s">{many_v_empty}</c></row><row r="2"><c r="A2"><v>42</v>{many_v_empty}</c><c r="B2" t="s"><v>0</v>{many_v_empty}</c></row></sheetData></worksheet>"#
+        );
+        let v_xlsx = build_zip_archive(&[
+            ("xl/workbook.xml", wb_xml.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+            ("xl/sharedStrings.xml", shared_strings.as_bytes()),
+            ("xl/worksheets/sheet1.xml", v_sheet.as_bytes()),
+        ])
+        .unwrap();
+
+        let v_start = std::time::Instant::now();
+        let parsed = parse_document_bytes_with_limit(
+            EditableDocumentFormat::Xlsx,
+            &v_xlsx,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        assert!(
+            v_start.elapsed() < std::time::Duration::from_secs(2),
+            "XLSX <v/> first-match scan took too long: {:?}",
+            v_start.elapsed()
+        );
+        match &parsed {
+            EditableDocumentContent::Xlsx(wb) => {
+                assert_eq!(wb.sheets.len(), 1);
+                assert_eq!(
+                    wb.sheets[0].rows,
+                    vec![
+                        vec![String::new(), String::new()],
+                        vec!["42".to_owned(), "hello".to_owned()],
+                    ]
+                );
+            }
+            other => panic!("expected Xlsx, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn docx_body_prefix_short_circuits_and_paragraph_text_runs_fail_closed() {
+        // 1. `docx_wordml_prefix` uses zero-Vec first-match so a document packed with
+        //    hundreds of thousands of `<body/>` elements before the real body short-circuits
+        //    immediately on the first match without allocating any span Vec.
+        let many_bodies = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{}<w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>"#,
+            "<body/>".repeat(200_000)
+        );
+        let prefix_start = std::time::Instant::now();
+        assert_eq!(docx_wordml_prefix(&many_bodies), "");
+        assert!(
+            prefix_start.elapsed() < std::time::Duration::from_secs(1),
+            "docx_wordml_prefix took too long on repeated <body/>: {:?}",
+            prefix_start.elapsed()
+        );
+
+        let many_w_bodies = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{}</w:document>"#,
+            "<w:body/>".repeat(200_000)
+        );
+        assert_eq!(docx_wordml_prefix(&many_w_bodies), "w:");
+
+        // 2. Single `<w:p>` containing > MAX_DOCX_TOTAL_RUNS empty `<w:t/>` elements fails
+        //    closed immediately in both parse (`parse_docx_xml_bounded`) and patch
+        //    (`extract_docx_paragraph_text` / `reserialize_document_content_preserving_package`).
+        let many_t = "<w:t/>".repeat(MAX_DOCX_TOTAL_RUNS + 10_000);
+        let bomb_doc_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{many_t}</w:r></w:p></w:body></w:document>"#
+        );
+
+        let parse_start = std::time::Instant::now();
+        let err_parse = parse_docx_xml_bounded(&bomb_doc_xml, 32 * 1024 * 1024).unwrap_err();
+        assert!(
+            matches!(
+                err_parse,
+                DesktopError::SecurityPolicyViolation(ref m) if m.contains("text run count")
+            ),
+            "expected SecurityPolicyViolation for DOCX <w:t/> overflow, got: {err_parse:?}"
+        );
+        assert!(
+            parse_start.elapsed() < std::time::Duration::from_secs(2),
+            "DOCX <w:t/> parse rejection took too long: {:?}",
+            parse_start.elapsed()
+        );
+
+        let mut total_runs = 0usize;
+        let err_extract = extract_docx_paragraph_text(&many_t, "w:", &mut total_runs).unwrap_err();
+        assert!(matches!(
+            err_extract,
+            DesktopError::SecurityPolicyViolation(ref m) if m.contains("text run count")
+        ));
+
+        let bomb_docx =
+            build_zip_archive(&[("word/document.xml", bomb_doc_xml.as_bytes())]).unwrap();
+        let edited_doc = EditableDocumentContent::Docx(DocxDocument {
+            paragraphs: vec!["updated".to_owned()],
+        });
+        let err_patch = reserialize_document_content_preserving_package(
+            &bomb_docx,
+            &edited_doc,
+            None,
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_patch,
+            DesktopError::SecurityPolicyViolation(ref m) if m.contains("text run count")
         ));
     }
 }

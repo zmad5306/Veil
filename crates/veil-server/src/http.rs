@@ -6,12 +6,17 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use core::fmt;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::hash::Hash;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path, Query, Request, State};
+use axum::body::Bytes;
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path, Query, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -20,7 +25,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::trace::TraceLayer;
@@ -55,12 +60,13 @@ use crate::keys::{
 use crate::policy::{
     AbacCondition, AbacEffect, AbacRule, AccessMode, CapabilityConstraints, EvaluationContext,
     IpCidr, PolicyAction, PolicyDecision, PolicyPrincipal, PolicyScope, WorkspaceRole,
-    WorkspaceRoleAssignment, evaluate_policy,
+    WorkspaceRoleAssignment, evaluate_editor_team_pool_rotation_policy, evaluate_policy,
 };
 use crate::secret::{SecretString, constant_time_str_eq, generate_opaque_token};
 use crate::store::{
-    AuditStore, Clock, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
-    InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore,
+    AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, AuditStore, Clock,
+    DEFAULT_DEVICE_LIST_LIMIT, IdentityStore, InMemoryAuditStore, InMemoryKeyVaultStore,
+    InMemoryPolicyStore, KeyVaultStore, MAX_DEVICE_LIST_LIMIT, PolicyStore, PostgresAuditStore,
     PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
     PostgresPolicyStore, StatusTransitionResult,
 };
@@ -133,6 +139,201 @@ pub const API_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/v1/policies/{workspace_id}/rules/{rule_id}"),
 ];
 
+/// Hard bucket cap for per-source public auth rate limiting to prevent IP-rotation OOM.
+const MAX_AUTH_RATE_LIMIT_BUCKETS: usize = 16_384;
+
+/// Hard bucket cap for per-principal denied-request audit throttling.
+const MAX_AUDIT_DENIAL_THROTTLE_BUCKETS: usize = 8_192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AuthRateLimitKey {
+    Ip(IpAddr),
+    UnknownSource,
+}
+
+/// Normalizes a client IP address for rate-limit bucketing:
+/// - IPv4 addresses (and IPv4-mapped IPv6 addresses) are keyed by exact IPv4 address.
+/// - Native IPv6 addresses are masked to their `/64` network prefix so `/128` interface-ID
+///   rotation within a single allocation cannot bypass rate limits or saturate buckets.
+fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let octets = v6.octets();
+                IpAddr::V6(Ipv6Addr::from([
+                    octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6],
+                    octets[7], 0, 0, 0, 0, 0, 0, 0, 0,
+                ]))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AuditDenialThrottleKey {
+    actor_user_id: String,
+    action: String,
+    reason_code: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WindowCounter {
+    window_started_at: DateTime<Utc>,
+    count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaturationPolicy {
+    /// Reject new unseen keys with `Err(retry_after_secs)` when all buckets hold active
+    /// windows instead of evicting active rate-limited buckets (fail-closed).
+    FailClosed,
+    /// Evict the oldest live bucket in O(1) when saturated (suitable for audit-denial
+    /// throttling where shedding an older throttle bucket only permits writing an audit row).
+    EvictOldest,
+}
+
+#[derive(Debug)]
+struct LimiterInner<K> {
+    map: HashMap<K, WindowCounter>,
+    /// FIFO queue of `(key, window_started_at)` snapshots. Because `window_secs` is
+    /// constant, entries expire in FIFO order under monotonic time, enabling amortized
+    /// O(1) expiry pruning and O(1) oldest-bucket inspection without scanning `map`.
+    order: VecDeque<(K, DateTime<Utc>)>,
+}
+
+#[derive(Debug)]
+struct BoundedWindowLimiter<K> {
+    max_per_window: u32,
+    window_secs: i64,
+    max_buckets: usize,
+    saturation_policy: SaturationPolicy,
+    inner: Mutex<LimiterInner<K>>,
+}
+
+impl<K> BoundedWindowLimiter<K>
+where
+    K: Eq + Hash + Clone,
+{
+    fn new(
+        max_per_window: u32,
+        window_secs: i64,
+        max_buckets: usize,
+        saturation_policy: SaturationPolicy,
+    ) -> Self {
+        Self {
+            max_per_window: max_per_window.max(1),
+            window_secs: window_secs.max(1),
+            max_buckets: max_buckets.max(1),
+            saturation_policy,
+            inner: Mutex::new(LimiterInner {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn prune_expired_front(inner: &mut LimiterInner<K>, now: DateTime<Utc>, window: TimeDelta) {
+        while let Some((front_key, queued_at)) = inner.order.front() {
+            match inner.map.get(front_key) {
+                None => {
+                    inner.order.pop_front();
+                }
+                Some(current) if current.window_started_at != *queued_at => {
+                    // Stale queue snapshot superseded by a refreshed window for the same key.
+                    inner.order.pop_front();
+                }
+                Some(current)
+                    if now >= current.window_started_at + window
+                        || now < current.window_started_at =>
+                {
+                    if let Some((expired_key, _)) = inner.order.pop_front() {
+                        inner.map.remove(&expired_key);
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn compact_order_if_bloated(inner: &mut LimiterInner<K>, max_buckets: usize) {
+        // Bound tombstones in `order` when hot keys repeatedly roll over windows while
+        // older keys remain live. Triggering at 4x `max_buckets` ensures amortized O(1).
+        let threshold = max_buckets.saturating_mul(4).max(16);
+        if inner.order.len() >= threshold {
+            let map = &inner.map;
+            inner.order.retain(|(k, queued_at)| {
+                map.get(k)
+                    .is_some_and(|entry| entry.window_started_at == *queued_at)
+            });
+        }
+    }
+
+    fn check_and_record(&self, key: K, now: DateTime<Utc>) -> Result<(), u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = TimeDelta::seconds(self.window_secs);
+
+        if let Some(entry) = inner.map.get_mut(&key) {
+            if now >= entry.window_started_at + window || now < entry.window_started_at {
+                entry.window_started_at = now;
+                entry.count = 1;
+                inner.order.push_back((key, now));
+                Self::compact_order_if_bloated(&mut inner, self.max_buckets);
+                return Ok(());
+            }
+            if entry.count >= self.max_per_window {
+                let remaining = (entry.window_started_at + window - now)
+                    .num_seconds()
+                    .max(1);
+                return Err(u64::try_from(remaining).unwrap_or(1));
+            }
+            entry.count = entry.count.saturating_add(1);
+            return Ok(());
+        }
+
+        // Amortized O(1) FIFO expiry pruning before checking saturation.
+        Self::prune_expired_front(&mut inner, now, window);
+
+        if inner.map.len() >= self.max_buckets {
+            match self.saturation_policy {
+                SaturationPolicy::FailClosed => {
+                    let retry_after = inner.order.front().map_or(1, |(_, started_at)| {
+                        (*started_at + window - now).num_seconds().max(1)
+                    });
+                    return Err(u64::try_from(retry_after).unwrap_or(1));
+                }
+                SaturationPolicy::EvictOldest => {
+                    if let Some((oldest_key, _)) = inner.order.pop_front() {
+                        inner.map.remove(&oldest_key);
+                    }
+                }
+            }
+        }
+
+        inner.map.insert(
+            key.clone(),
+            WindowCounter {
+                window_started_at: now,
+                count: 1,
+            },
+        );
+        inner.order.push_back((key, now));
+        Self::compact_order_if_bloated(&mut inner, self.max_buckets);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn bucket_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .len()
+    }
+}
+
 /// Shared application state injected into Axum handlers and middleware.
 #[derive(Clone)]
 pub struct AppState {
@@ -156,6 +357,10 @@ pub struct AppState {
     pub capability_signer: Arc<CapabilitySigner>,
     /// Short-lived single-use ephemeral key-exchange session store.
     pub exchange_sessions: Arc<dyn ExchangeSessionStore>,
+    /// Bounded per-source fixed-window rate limiter protecting public auth endpoints.
+    auth_rate_limiter: Arc<BoundedWindowLimiter<AuthRateLimitKey>>,
+    /// Bounded per-principal fixed-window throttler protecting `audit_log` from denial floods.
+    audit_denial_throttler: Arc<BoundedWindowLimiter<AuditDenialThrottleKey>>,
 }
 
 impl fmt::Debug for AppState {
@@ -171,6 +376,8 @@ impl fmt::Debug for AppState {
             .field("totp", &self.totp)
             .field("capability_signer", &self.capability_signer)
             .field("exchange_sessions", &self.exchange_sessions)
+            .field("auth_rate_limiter", &self.auth_rate_limiter)
+            .field("audit_denial_throttler", &self.audit_denial_throttler)
             .finish()
     }
 }
@@ -184,11 +391,14 @@ impl AppState {
         store: Arc<dyn IdentityStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
+        let max_devices_per_user = config.max_devices_per_user;
         Self::with_stores(
             config,
             store,
             Arc::new(InMemoryPolicyStore::new()),
-            Arc::new(InMemoryKeyVaultStore::new()),
+            Arc::new(InMemoryKeyVaultStore::with_max_devices_per_user(
+                max_devices_per_user,
+            )),
             Arc::new(InMemoryAuditStore::new()),
             clock,
         )
@@ -204,13 +414,18 @@ impl AppState {
         audit_store: Arc<dyn AuditStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
+        let max_exchange_sessions = config.max_exchange_sessions;
+        let max_exchange_sessions_per_user = config.max_exchange_sessions_per_user;
         Self::with_all_stores(
             config,
             store,
             policy_store,
             key_vault,
             audit_store,
-            Arc::new(ExchangeSessionManager::new()),
+            Arc::new(ExchangeSessionManager::with_limits(
+                max_exchange_sessions,
+                max_exchange_sessions_per_user,
+            )),
             clock,
         )
     }
@@ -238,6 +453,18 @@ impl AppState {
             Arc::clone(&clock),
         )?);
         let capability_signer = Arc::new(CapabilitySigner::from_config(&config)?);
+        let auth_rate_limiter = Arc::new(BoundedWindowLimiter::new(
+            config.auth_rate_limit_max_requests,
+            config.auth_rate_limit_window_secs,
+            MAX_AUTH_RATE_LIMIT_BUCKETS,
+            SaturationPolicy::FailClosed,
+        ));
+        let audit_denial_throttler = Arc::new(BoundedWindowLimiter::new(
+            config.audit_denial_burst,
+            config.audit_denial_window_secs,
+            MAX_AUDIT_DENIAL_THROTTLE_BUCKETS,
+            SaturationPolicy::EvictOldest,
+        ));
         Ok(Self {
             config,
             store,
@@ -249,6 +476,8 @@ impl AppState {
             totp,
             capability_signer,
             exchange_sessions,
+            auth_rate_limiter,
+            audit_denial_throttler,
         })
     }
 
@@ -262,10 +491,18 @@ impl AppState {
     ) -> Result<Self, ServerError> {
         let pool = identity_store.pool().clone();
         let policy_store: Arc<dyn PolicyStore> = Arc::new(PostgresPolicyStore::new(pool.clone()));
-        let key_vault: Arc<dyn KeyVaultStore> = Arc::new(PostgresKeyVaultStore::new(pool.clone()));
+        let key_vault: Arc<dyn KeyVaultStore> =
+            Arc::new(PostgresKeyVaultStore::with_max_devices_per_user(
+                pool.clone(),
+                config.max_devices_per_user,
+            ));
         let audit_store: Arc<dyn AuditStore> = Arc::new(PostgresAuditStore::new(pool.clone()));
         let exchange_sessions: Arc<dyn ExchangeSessionStore> =
-            Arc::new(PostgresExchangeSessionStore::new(pool));
+            Arc::new(PostgresExchangeSessionStore::with_limits(
+                pool,
+                config.max_exchange_sessions,
+                config.max_exchange_sessions_per_user,
+            ));
         Self::with_all_stores(
             config,
             identity_store,
@@ -329,6 +566,9 @@ fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
 /// 5. Only when no `X-Forwarded-For` header is present, a single valid `X-Real-IP` header from a
 ///    trusted proxy peer is accepted; duplicate, empty, non-UTF-8, or unparseable `X-Real-IP`
 ///    headers fail closed to `None`.
+/// 6. When `behind_tls_proxy` is `true` and `peer_ip` matches `trusted_proxy_cidrs`, omitting both
+///    `X-Forwarded-For` and `X-Real-IP` fails closed to `None` (unknown client IP) so IP-gated
+///    ABAC policies never attribute the trusted reverse proxy's own socket IP to the client.
 fn extract_client_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
@@ -386,14 +626,33 @@ fn extract_client_ip(
         return val.parse::<IpAddr>().ok().map(canonicalize_ip);
     }
 
-    Some(peer)
+    None
 }
 
-/// Optional observed client IP extractor supporting direct `ConnectInfo<SocketAddr>` and
-/// trusted reverse-proxy `X-Forwarded-For` / `X-Real-IP` extraction when `config.behind_tls_proxy`
-/// is enabled and the immediate peer matches `config.trusted_proxy_cidrs`.
-#[derive(Debug, Clone, Copy)]
-struct ObservedClientIp(Option<IpAddr>);
+/// Observed direct peer and authoritative client IP extractor.
+///
+/// Separates canonicalized socket `peer_ip` from forwarded `client_ip` so
+/// ABAC and `/v1/auth/me` strictly inspect `abac_client_ip()`, while
+/// admission rate limiting can fall back to `peer_ip` when forwarding
+/// headers are absent in trusted-proxy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservedClientIp {
+    peer_ip: Option<IpAddr>,
+    client_ip: Option<IpAddr>,
+}
+
+impl ObservedClientIp {
+    const fn abac_client_ip(self) -> Option<IpAddr> {
+        self.client_ip
+    }
+
+    const fn rate_limit_source_ip(self) -> Option<IpAddr> {
+        match self.client_ip {
+            Some(ip) => Some(ip),
+            None => self.peer_ip,
+        }
+    }
+}
 
 impl FromRequestParts<AppState> for ObservedClientIp {
     type Rejection = Infallible;
@@ -402,17 +661,18 @@ impl FromRequestParts<AppState> for ObservedClientIp {
         parts: &mut Parts,
         state: &AppState,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let peer_ip = parts
+        let raw_peer_ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip());
-        let observed = extract_client_ip(
+        let peer_ip = raw_peer_ip.map(canonicalize_ip);
+        let client_ip = extract_client_ip(
             &parts.headers,
-            peer_ip,
+            raw_peer_ip,
             state.config.behind_tls_proxy,
             &state.config.trusted_proxy_cidrs,
         );
-        std::future::ready(Ok(Self(observed)))
+        std::future::ready(Ok(Self { peer_ip, client_ip }))
     }
 }
 
@@ -437,10 +697,23 @@ struct RefreshRequest {
     refresh_token: SecretString,
 }
 
+const MAX_LOGOUT_BODY_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct LogoutRequest {
+    #[serde(default)]
+    refresh_token: Option<SecretString>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RotateCredentialsRequest {
     current_password: SecretString,
     new_password: SecretString,
+}
+
+#[derive(Debug, Deserialize)]
+struct TotpEnrollRequest {
+    current_password: SecretString,
 }
 
 #[derive(Debug, Deserialize)]
@@ -515,9 +788,21 @@ impl From<&DevicePublicKeyRecord> for DeviceKeyResponse {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct DeviceListQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 struct DeviceListResponse {
     devices: Vec<DeviceKeyResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -917,6 +1202,10 @@ struct UserDeviceKeysQuery {
     #[serde(default)]
     resource_id: Option<String>,
     device_id: String,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -953,6 +1242,10 @@ impl From<&DevicePublicKeyRecord> for UserDevicePublicKeyItem {
 struct UserDevicePublicKeysResponse {
     user_id: String,
     devices: Vec<UserDevicePublicKeyItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1188,11 +1481,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/register", post(register_handler))
         .route("/v1/auth/login", post(login_handler))
         .route("/v1/auth/refresh", post(refresh_handler))
+        .route(
+            "/v1/auth/logout",
+            post(logout_handler).layer(DefaultBodyLimit::max(MAX_LOGOUT_BODY_BYTES)),
+        )
         .route("/v1/admin/bootstrap", post(bootstrap_admin_handler));
 
     let session_routes = Router::new()
         .route("/v1/auth/me", get(me_handler))
-        .route("/v1/auth/logout", post(logout_handler))
         .route(
             "/v1/auth/rotate-credentials",
             post(rotate_credentials_handler),
@@ -1504,10 +1800,79 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthStatus> {
     ))
 }
 
+fn enforce_auth_rate_limit(
+    state: &AppState,
+    observed_ip: ObservedClientIp,
+) -> Result<(), ServerError> {
+    let key = observed_ip
+        .rate_limit_source_ip()
+        .map(normalize_rate_limit_ip)
+        .map_or(AuthRateLimitKey::UnknownSource, AuthRateLimitKey::Ip);
+    state
+        .auth_rate_limiter
+        .check_and_record(key, state.clock.now())
+        .map_err(|retry_after_secs| ServerError::TooManyRequests {
+            code: "AUTH_RATE_LIMITED",
+            message: "too many authentication requests from this source; retry later".to_owned(),
+            retry_after_secs,
+        })
+}
+
+fn parse_device_pagination(
+    limit: Option<u32>,
+    offset: Option<u64>,
+) -> Result<(u32, u64), ServerError> {
+    if limit == Some(0) {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_PAGINATION",
+            message: "limit must be a positive integer".to_owned(),
+        });
+    }
+    let effective_limit = limit
+        .unwrap_or(DEFAULT_DEVICE_LIST_LIMIT)
+        .min(MAX_DEVICE_LIST_LIMIT);
+    let effective_offset = offset.unwrap_or(0);
+    if i64::try_from(effective_offset).is_err() {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_PAGINATION",
+            message: "offset out of range".to_owned(),
+        });
+    }
+    Ok((effective_limit, effective_offset))
+}
+
+async fn append_denied_audit_event(
+    state: &AppState,
+    event: NewAuditEvent,
+) -> Result<bool, ServerError> {
+    let key = AuditDenialThrottleKey {
+        actor_user_id: event.actor_user_id.as_str().to_owned(),
+        action: event.action.clone(),
+        reason_code: event.reason_code.clone(),
+    };
+    if let Err(retry_after_secs) = state
+        .audit_denial_throttler
+        .check_and_record(key, event.occurred_at)
+    {
+        tracing::warn!(
+            actor_user_id = %event.actor_user_id,
+            action = %event.action,
+            reason_code = %event.reason_code,
+            retry_after_secs,
+            "throttled repeated denied-request audit event"
+        );
+        return Ok(false);
+    }
+    state.audit_store.append_audit_event(event).await?;
+    Ok(true)
+}
+
 async fn register_handler(
     State(state): State<AppState>,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
     let summary = state
         .auth
         .register(&payload.username, &payload.password, AccountRole::User)
@@ -1517,9 +1882,11 @@ async fn register_handler(
 
 async fn bootstrap_admin_handler(
     State(state): State<AppState>,
+    observed_ip: ObservedClientIp,
     headers: axum::http::HeaderMap,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
     let Some(expected) = state.config.admin_bootstrap_token.as_ref() else {
         return Err(ServerError::Forbidden(
             "admin bootstrap is disabled".to_owned(),
@@ -1546,8 +1913,10 @@ async fn bootstrap_admin_handler(
 
 async fn login_handler(
     State(state): State<AppState>,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<IssuedSession>, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
     let session = state
         .auth
         .login(&payload.username, &payload.password)
@@ -1566,8 +1935,9 @@ async fn refresh_handler(
 async fn me_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
-    ObservedClientIp(observed_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
 ) -> Result<Json<SessionProfileResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let totp_enrolled = state
         .store
         .find_totp_enrollment(&claims.user_id)
@@ -1582,27 +1952,87 @@ async fn me_handler(
         totp_enrolled,
         totp_verified: claims.totp_verified,
         expires_at: claims.expires_at,
-        observed_client_ip: observed_ip.map(|ip| ip.to_string()),
+        observed_client_ip: client_ip.map(|ip| ip.to_string()),
         server_time_utc: Some(state.clock.now()),
     }))
 }
 
 async fn logout_handler(
     State(state): State<AppState>,
-    Extension(claims): Extension<SessionClaims>,
+    observed_ip: ObservedClientIp,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<StatusCode, ServerError> {
-    state.auth.logout(&claims).await?;
+    enforce_auth_rate_limit(&state, observed_ip)?;
+    if body.len() > MAX_LOGOUT_BODY_BYTES {
+        return Err(ServerError::BadRequest {
+            code: "INVALID_REQUEST",
+            message: "logout request payload too large".to_owned(),
+        });
+    }
+
+    let refresh_token = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        let payload: LogoutRequest =
+            serde_json::from_slice(&body).map_err(|_| ServerError::BadRequest {
+                code: "INVALID_REQUEST",
+                message: "invalid logout request payload".to_owned(),
+            })?;
+        payload.refresh_token
+    };
+
+    let raw_access = if headers.contains_key(header::AUTHORIZATION) {
+        Some(extract_bearer_token(&headers)?)
+    } else {
+        None
+    };
+
+    state
+        .auth
+        .logout_with_credentials(raw_access, refresh_token.as_ref())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn rotate_credentials_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    observed_ip: ObservedClientIp,
+    headers: HeaderMap,
     Json(payload): Json<RotateCredentialsRequest>,
 ) -> Result<Json<CredentialRotationResult>, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
+
+    let totp_enrolled = state
+        .store
+        .find_totp_enrollment(&claims.user_id)
+        .await?
+        .is_some_and(|rec| rec.confirmed);
+
+    let step_up_assertion_id = if totp_enrolled {
+        let header_name = HeaderName::from_static(STEP_UP_HEADER);
+        let raw_step_up = headers
+            .get(&header_name)
+            .and_then(|val| val.to_str().ok())
+            .map(str::trim);
+        let step_up = state
+            .totp
+            .validate_step_up_token(&claims.user_id, claims.session_id, raw_step_up)
+            .await?;
+        Some(step_up.assertion_id)
+    } else {
+        None
+    };
+
     let result = state
         .auth
-        .rotate_credentials(&claims, &payload.current_password, &payload.new_password)
+        .rotate_credentials(
+            &claims,
+            &payload.current_password,
+            &payload.new_password,
+            step_up_assertion_id,
+        )
         .await?;
     Ok(Json(result))
 }
@@ -1614,10 +2044,35 @@ async fn rotate_credentials_handler(
 async fn totp_enroll_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    observed_ip: ObservedClientIp,
+    Json(payload): Json<TotpEnrollRequest>,
 ) -> Result<Json<TotpEnrollmentPayload>, ServerError> {
+    enforce_auth_rate_limit(&state, observed_ip)?;
+
+    if state
+        .store
+        .find_totp_enrollment(&claims.user_id)
+        .await?
+        .is_some_and(|rec| rec.confirmed)
+    {
+        return Err(ServerError::Conflict {
+            code: "TOTP_ALREADY_ENROLLED",
+            message: "TOTP MFA is already enrolled and confirmed for this account".to_owned(),
+        });
+    }
+
+    let expected_credentials_version = state
+        .auth
+        .verify_current_password(&claims.user_id, &payload.current_password)
+        .await?;
     let payload = state
         .totp
-        .begin_enrollment(&claims.user_id, &claims.username)
+        .begin_enrollment(
+            &claims.user_id,
+            &claims.username,
+            claims.session_id,
+            expected_credentials_version,
+        )
         .await?;
     Ok(Json(payload))
 }
@@ -1961,32 +2416,72 @@ async fn enroll_device_handler(
 async fn list_devices_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    Query(query): Query<DeviceListQuery>,
 ) -> Result<Json<DeviceListResponse>, ServerError> {
-    let devices = state.key_vault.list_user_devices(&claims.user_id).await?;
+    let (limit, offset) = parse_device_pagination(query.limit, query.offset)?;
+    let page = state
+        .key_vault
+        .list_user_devices_paginated(&claims.user_id, false, limit, offset)
+        .await?;
     Ok(Json(DeviceListResponse {
-        devices: devices.iter().map(DeviceKeyResponse::from).collect(),
+        devices: page.devices.iter().map(DeviceKeyResponse::from).collect(),
+        next_offset: page.next_offset,
+        truncated: page.has_more.then_some(true),
     }))
 }
 
 async fn revoke_device_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
+    observed_ip: ObservedClientIp,
     Path(raw_device_id): Path<String>,
 ) -> Result<Json<DeviceRevokeResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let device_id = DeviceId::new(raw_device_id)?;
-    let existing = state
-        .key_vault
-        .find_device_key(&device_id)
-        .await?
-        .ok_or_else(|| ServerError::NotFound("device key not found".to_owned()))?;
+    let now = state.clock.now();
+    let Some(existing) = state.key_vault.find_device_key(&device_id).await? else {
+        // Record a denied audit event uniformly on nonexistent device_id lookups too so
+        // Postgres audit-insert latency cannot leak whether a foreign device_id exists.
+        append_denied_audit_event(
+            &state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "device_revoke",
+                "deny",
+                "DEVICE_NOT_FOUND",
+                json!({
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(device_id)),
+        )
+        .await?;
+        return Err(ServerError::NotFound("device key not found".to_owned()));
+    };
 
     if existing.user_id != claims.user_id && claims.role != AccountRole::Admin {
-        return Err(ServerError::Forbidden(
-            "caller is not permitted to revoke another user's device".to_owned(),
-        ));
+        append_denied_audit_event(
+            &state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id,
+                "device_revoke",
+                "deny",
+                "DEVICE_OWNERSHIP_MISMATCH",
+                json!({
+                    "target_user_id": existing.user_id.as_str(),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
+            )
+            .with_device(Some(device_id)),
+        )
+        .await?;
+        // Return a uniform 404 identical to a nonexistent device_id so non-admin
+        // callers cannot probe whether a foreign device exists in another account.
+        return Err(ServerError::NotFound("device key not found".to_owned()));
     }
 
-    let now = state.clock.now();
     let result = state.key_vault.revoke_device_key(&device_id, now).await?;
 
     state
@@ -2160,70 +2655,15 @@ async fn authorize_workspace_role_manager(
     }
 }
 
-async fn enforce_workspace_owner_guard(
-    state: &AppState,
-    privilege: WorkspaceRoleManagerPrivilege,
-    workspace_id: &WorkspaceId,
-    target_user_id: &UserId,
-    new_role: Option<WorkspaceRole>,
-) -> Result<(), ServerError> {
-    if privilege == WorkspaceRoleManagerPrivilege::GlobalAdmin {
-        return Ok(());
-    }
-    let active_roles = state
-        .policy_store
-        .list_role_assignments(workspace_id, false)
-        .await?;
-    let target_is_owner = active_roles.iter().any(|r| {
-        r.resource_id.is_none()
-            && r.revoked_at.is_none()
-            && r.user_id == *target_user_id
-            && r.role == WorkspaceRole::Owner
-    });
-    if !target_is_owner {
-        return Ok(());
-    }
-    if privilege == WorkspaceRoleManagerPrivilege::WorkspaceAdmin {
-        let message = if new_role.is_some() {
-            "only workspace owners or global administrators may modify a workspace owner's role"
-        } else {
-            "only workspace owners or global administrators may revoke a workspace owner"
-        };
-        return Err(ServerError::PolicyDenied {
-            code: "INSUFFICIENT_ROLE_PRIVILEGE",
-            message: message.to_owned(),
-        });
-    }
-    if new_role != Some(WorkspaceRole::Owner) {
-        let active_owner_count = active_roles
-            .iter()
-            .filter(|r| {
-                r.resource_id.is_none() && r.revoked_at.is_none() && r.role == WorkspaceRole::Owner
-            })
-            .count();
-        if active_owner_count <= 1 {
-            let message = if new_role.is_some() {
-                "cannot demote the last active owner of a workspace"
-            } else {
-                "cannot revoke the last active owner of a workspace"
-            };
-            return Err(ServerError::Conflict {
-                code: "LAST_WORKSPACE_OWNER",
-                message: message.to_owned(),
-            });
-        }
-    }
-    Ok(())
-}
-
 async fn assign_workspace_role_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<AssignRoleRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
@@ -2252,16 +2692,6 @@ async fn assign_workspace_role_handler(
                 .to_owned(),
         });
     }
-    if resource_id.is_none() {
-        enforce_workspace_owner_guard(
-            &state,
-            privilege,
-            &workspace_id,
-            &target_user_id,
-            Some(payload.role),
-        )
-        .await?;
-    }
 
     if state
         .store
@@ -2284,7 +2714,13 @@ async fn assign_workspace_role_handler(
         revoked_at: None,
     };
 
-    let persisted = state.policy_store.upsert_role_assignment(binding).await?;
+    let persisted = state
+        .policy_store
+        .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+            actor_is_global_admin: privilege == WorkspaceRoleManagerPrivilege::GlobalAdmin,
+            assignment: binding,
+        })
+        .await?;
     state
         .audit_store
         .append_audit_event(
@@ -2314,10 +2750,11 @@ async fn list_workspace_roles_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Query(query): Query<IncludeAllQuery>,
 ) -> Result<Json<WorkspaceRolesListResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let now = state.clock.now();
     let _ =
@@ -2367,10 +2804,11 @@ async fn revoke_workspace_role_delete_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_user_id)): Path<(String, String)>,
     Query(query): Query<RoleScopeQuery>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(raw_user_id)?;
     let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
@@ -2393,10 +2831,11 @@ async fn revoke_workspace_role_post_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_workspace_id): Path<String>,
     Json(payload): Json<RevokeRoleRequest>,
 ) -> Result<Json<RoleRevokeResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let target_user_id = UserId::new(payload.user_id)?;
     let resource_id = payload.resource_id.map(ResourceId::new).transpose()?;
@@ -2415,6 +2854,7 @@ async fn revoke_workspace_role_post_handler(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_role_revocation(
     state: &AppState,
     actor: &SessionClaims,
@@ -2440,34 +2880,140 @@ async fn execute_role_revocation(
         });
     }
 
-    if resource_id.is_none() {
-        enforce_workspace_owner_guard(state, privilege, &workspace_id, &target_user_id, None)
-            .await?;
+    if resource_id
+        .as_ref()
+        .is_some_and(|res_id| is_workspace_manifest_resource_id(res_id.as_str()))
+    {
+        return Err(ServerError::BadRequest {
+            code: "RESERVED_MANIFEST_RESOURCE_ID",
+            message: "resource-scoped roles cannot target the workspace manifest; revoke the workspace-level role instead".to_owned(),
+        });
     }
 
-    let (revoked, revoked_envelopes) = if workspace_only {
-        let revoked = state
-            .policy_store
-            .revoke_workspace_level_role_only(&workspace_id, &target_user_id, now)
-            .await?;
-        let revoked_envelopes =
-            revoke_manifest_envelopes_for_user(state, &target_user_id, &workspace_id, now).await?;
-        (revoked, revoked_envelopes)
-    } else {
-        let revoked = state
-            .policy_store
-            .revoke_role_assignment(&workspace_id, resource_id.as_ref(), &target_user_id, now)
-            .await?;
-        let revoked_envelopes = state
-            .key_vault
-            .revoke_user_envelopes_in_scope(
-                &target_user_id,
-                &workspace_id,
-                resource_id.as_ref(),
-                now,
+    // Enforce scoped `KeyRevoke` authorization BEFORE mutating roles so role and envelope
+    // revocation never diverge when an ABAC policy denies key revocation.
+    if privilege != WorkspaceRoleManagerPrivilege::GlobalAdmin {
+        let (revoke_scope, resource_tags) = if let Some(ref res_id) = resource_id {
+            let tags = state
+                .key_vault
+                .find_opaque_resource(&workspace_id, res_id)
+                .await?
+                .map_or_else(Vec::new, |r| r.classification_tags);
+            (
+                PolicyScope::Resource {
+                    workspace_id: workspace_id.clone(),
+                    resource_id: res_id.clone(),
+                },
+                tags,
             )
-            .await?;
-        (revoked, revoked_envelopes)
+        } else {
+            (
+                PolicyScope::Workspace {
+                    workspace_id: workspace_id.clone(),
+                },
+                Vec::new(),
+            )
+        };
+        let _ = enforce_policy_allow(
+            state,
+            actor,
+            step_up,
+            client_ip,
+            None,
+            PolicyAction::KeyRevoke,
+            &revoke_scope,
+            resource_tags,
+            now,
+        )
+        .await?;
+
+        // For workspace-wide cascade revocations (`resource_id.is_none() && !workspace_only`),
+        // also enforce resource-scoped & tag-gated `KeyRevoke` ABAC policies against EVERY
+        // non-manifest resource in the workspace where the target currently holds an active
+        // resource-scoped role or active wrapped envelope, failing closed BEFORE any mutation.
+        if resource_id.is_none() && !workspace_only {
+            let mut affected_resources: std::collections::BTreeSet<ResourceId> =
+                std::collections::BTreeSet::new();
+
+            for assignment in state
+                .policy_store
+                .list_user_role_assignments(&workspace_id, &target_user_id)
+                .await?
+            {
+                if assignment.revoked_at.is_none()
+                    && let Some(res_id) = assignment.resource_id
+                    && !is_workspace_manifest_resource_id(res_id.as_str())
+                {
+                    affected_resources.insert(res_id);
+                }
+            }
+
+            for res_id in state
+                .key_vault
+                .list_active_envelope_resources_for_user(&workspace_id, &target_user_id)
+                .await?
+            {
+                if !is_workspace_manifest_resource_id(res_id.as_str()) {
+                    affected_resources.insert(res_id);
+                }
+            }
+
+            for res_id in affected_resources {
+                let tags = state
+                    .key_vault
+                    .find_opaque_resource(&workspace_id, &res_id)
+                    .await?
+                    .map_or_else(Vec::new, |r| r.classification_tags);
+                let _ = enforce_policy_allow(
+                    state,
+                    actor,
+                    step_up,
+                    client_ip,
+                    None,
+                    PolicyAction::KeyRevoke,
+                    &PolicyScope::Resource {
+                        workspace_id: workspace_id.clone(),
+                        resource_id: res_id,
+                    },
+                    tags,
+                    now,
+                )
+                .await?;
+            }
+        }
+    }
+
+    let revoked = state
+        .policy_store
+        .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+            actor_user_id: actor.user_id.clone(),
+            actor_is_global_admin: privilege == WorkspaceRoleManagerPrivilege::GlobalAdmin,
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            target_user_id: target_user_id.clone(),
+            workspace_only,
+            now,
+        })
+        .await?;
+
+    // Condition envelope revocation strictly on an actual role mutation (`revoked == true`)
+    // so no-op role revocations never revoke unrelated wrapped envelopes.
+    let revoked_envelopes = if revoked {
+        if workspace_only {
+            revoke_manifest_envelopes_for_user(state, &target_user_id, &workspace_id, now).await?
+        } else {
+            state
+                .key_vault
+                .revoke_user_envelopes_in_scope(
+                    &target_user_id,
+                    &workspace_id,
+                    resource_id.as_ref(),
+                    now,
+                )
+                .await?
+        }
+    } else {
+        0
     };
 
     state
@@ -2846,76 +3392,75 @@ async fn verify_caller_active_device(
     now: DateTime<Utc>,
 ) -> Result<DevicePublicKeyRecord, ServerError> {
     let Some(device) = state.key_vault.find_device_key(device_id).await? else {
-        state
-            .audit_store
-            .append_audit_event(
-                NewAuditEvent::new(
-                    now,
-                    claims.user_id.clone(),
-                    action_name,
-                    "deny",
-                    "DEVICE_NOT_REGISTERED",
-                    json!({
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
-                )
-                .with_device(Some(device_id.clone()))
-                .with_workspace(workspace_id.cloned())
-                .with_resource(resource_id.cloned()),
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "DEVICE_NOT_REGISTERED",
+                json!({
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
             )
-            .await?;
+            .with_device(Some(device_id.clone()))
+            .with_workspace(workspace_id.cloned())
+            .with_resource(resource_id.cloned()),
+        )
+        .await?;
+        // Return an identical client-facing 403 code & message for missing vs foreign
+        // device_id so non-admin callers cannot probe foreign device_id existence.
         return Err(ServerError::PolicyDenied {
-            code: "DEVICE_NOT_REGISTERED",
-            message: "target device is not registered".to_owned(),
+            code: "DEVICE_ACCESS_DENIED",
+            message: "target device is not registered to the authenticated user".to_owned(),
         });
     };
 
     if device.user_id != claims.user_id {
-        state
-            .audit_store
-            .append_audit_event(
-                NewAuditEvent::new(
-                    now,
-                    claims.user_id.clone(),
-                    action_name,
-                    "deny",
-                    "DEVICE_OWNERSHIP_MISMATCH",
-                    json!({
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
-                )
-                .with_device(Some(device_id.clone()))
-                .with_workspace(workspace_id.cloned())
-                .with_resource(resource_id.cloned()),
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "DEVICE_OWNERSHIP_MISMATCH",
+                json!({
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
             )
-            .await?;
+            .with_device(Some(device_id.clone()))
+            .with_workspace(workspace_id.cloned())
+            .with_resource(resource_id.cloned()),
+        )
+        .await?;
         return Err(ServerError::PolicyDenied {
-            code: "DEVICE_OWNERSHIP_MISMATCH",
-            message: "target device does not belong to the authenticated user".to_owned(),
+            code: "DEVICE_ACCESS_DENIED",
+            message: "target device is not registered to the authenticated user".to_owned(),
         });
     }
 
     if device.status != DeviceKeyStatus::Active {
-        state
-            .audit_store
-            .append_audit_event(
-                NewAuditEvent::new(
-                    now,
-                    claims.user_id.clone(),
-                    action_name,
-                    "deny",
-                    "DEVICE_REVOKED",
-                    json!({
-                        "device_posture": device.trust_posture.as_db_str(),
-                        "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
-                )
-                .with_device(Some(device_id.clone()))
-                .with_workspace(workspace_id.cloned())
-                .with_resource(resource_id.cloned()),
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "DEVICE_REVOKED",
+                json!({
+                    "device_posture": device.trust_posture.as_db_str(),
+                    "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
             )
-            .await?;
+            .with_device(Some(device_id.clone()))
+            .with_workspace(workspace_id.cloned())
+            .with_resource(resource_id.cloned()),
+        )
+        .await?;
         return Err(ServerError::PolicyDenied {
             code: "DEVICE_REVOKED",
             message: "target device key has been revoked".to_owned(),
@@ -2925,18 +3470,24 @@ async fn verify_caller_active_device(
     Ok(device)
 }
 
+struct LoadedPolicyInputs {
+    principal: PolicyPrincipal,
+    context: EvaluationContext,
+    role_assignments: Vec<WorkspaceRoleAssignment>,
+    abac_rules: Vec<AbacRule>,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn evaluate_request_policy(
+async fn load_request_policy_inputs(
     state: &AppState,
     claims: &SessionClaims,
     step_up: &StepUpClaims,
     client_ip: Option<IpAddr>,
     device: Option<&DevicePublicKeyRecord>,
-    action: PolicyAction,
     scope: &PolicyScope,
     resource_tags: Vec<String>,
     now: DateTime<Utc>,
-) -> Result<PolicyDecision, ServerError> {
+) -> Result<LoadedPolicyInputs, ServerError> {
     let account = state
         .store
         .find_account_by_id(&claims.user_id)
@@ -2968,13 +3519,45 @@ async fn evaluate_request_policy(
         .list_abac_rules(scope.workspace_id(), false)
         .await?;
 
+    Ok(LoadedPolicyInputs {
+        principal,
+        context,
+        role_assignments,
+        abac_rules,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_request_policy(
+    state: &AppState,
+    claims: &SessionClaims,
+    step_up: &StepUpClaims,
+    client_ip: Option<IpAddr>,
+    device: Option<&DevicePublicKeyRecord>,
+    action: PolicyAction,
+    scope: &PolicyScope,
+    resource_tags: Vec<String>,
+    now: DateTime<Utc>,
+) -> Result<PolicyDecision, ServerError> {
+    let inputs = load_request_policy_inputs(
+        state,
+        claims,
+        step_up,
+        client_ip,
+        device,
+        scope,
+        resource_tags,
+        now,
+    )
+    .await?;
+
     Ok(evaluate_policy(
-        &principal,
-        &context,
+        &inputs.principal,
+        &inputs.context,
         action,
         scope,
-        &role_assignments,
-        &abac_rules,
+        &inputs.role_assignments,
+        &inputs.abac_rules,
     ))
 }
 
@@ -2991,27 +3574,26 @@ async fn audit_policy_denial(
     now: DateTime<Utc>,
 ) -> Result<ServerError, ServerError> {
     let action_name = policy_action_name(action);
-    state
-        .audit_store
-        .append_audit_event(
-            NewAuditEvent::new(
-                now,
-                claims.user_id.clone(),
-                action_name,
-                "deny",
-                reason,
-                json!({
-                    "matched_rule_ids": matched_rule_ids,
-                    "device_posture": device.map(|d| d.trust_posture.as_db_str()),
-                    "device_hardware_isolation": device.map(|d| d.hardware_isolation_posture.as_db_str()),
-                    "client_ip": client_ip.map(|ip| ip.to_string()),
-                }),
-            )
-            .with_device(device.map(|d| d.device_id.clone()))
-            .with_workspace(Some(scope.workspace_id().clone()))
-            .with_resource(scope.resource_id().cloned()),
+    append_denied_audit_event(
+        state,
+        NewAuditEvent::new(
+            now,
+            claims.user_id.clone(),
+            action_name,
+            "deny",
+            reason,
+            json!({
+                "matched_rule_ids": matched_rule_ids,
+                "device_posture": device.map(|d| d.trust_posture.as_db_str()),
+                "device_hardware_isolation": device.map(|d| d.hardware_isolation_posture.as_db_str()),
+                "client_ip": client_ip.map(|ip| ip.to_string()),
+            }),
         )
-        .await?;
+        .with_device(device.map(|d| d.device_id.clone()))
+        .with_workspace(Some(scope.workspace_id().clone()))
+        .with_resource(scope.resource_id().cloned()),
+    )
+    .await?;
 
     Ok(ServerError::PolicyDenied {
         code: reason,
@@ -3096,7 +3678,7 @@ async fn execute_envelope_retrieval(
     )
     .await?;
 
-    let (capabilities, matched_rule_ids) = match decision {
+    let (mut capabilities, matched_rule_ids) = match decision {
         PolicyDecision::Deny {
             reason,
             matched_rule_ids,
@@ -3121,6 +3703,14 @@ async fn execute_envelope_retrieval(
         } => (capabilities, matched_rule_ids),
     };
 
+    // Option A (#160.1): Read-authorized opens (`access_mode` omitted or `view_only`) MUST
+    // never yield an `editable` capability claim, audit record, or rotation recipient list
+    // unless `access_mode = editable` was explicitly requested AND passed `KeyUnwrapEdit`
+    // under the exact same policy context.
+    if params.requested_access_mode != Some(AccessMode::Editable) {
+        capabilities.access_mode = AccessMode::ViewOnly;
+    }
+
     // Validate & atomically consume ephemeral retrieval session if supplied (anti-replay).
     let (exchange_session_id_for_audit, retrieval_nonce) = if let Some((
         exchange_session_id,
@@ -3143,27 +3733,26 @@ async fn execute_envelope_retrieval(
         {
             Ok(nonce) => (Some(exchange_session_id), nonce),
             Err(code) => {
-                state
-                        .audit_store
-                        .append_audit_event(
-                            NewAuditEvent::new(
-                                now,
-                                claims.user_id.clone(),
-                                action_name,
-                                "deny",
-                                code,
-                                json!({
-                                    "exchange_session_id": exchange_session_id,
-                                    "device_posture": device.trust_posture.as_db_str(),
-                                    "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
-                                    "client_ip": client_ip.map(|ip| ip.to_string()),
-                                }),
-                            )
-                            .with_device(Some(params.device_id.clone()))
-                            .with_workspace(Some(params.workspace_id.clone()))
-                            .with_resource(Some(params.resource_id.clone())),
-                        )
-                        .await?;
+                append_denied_audit_event(
+                    state,
+                    NewAuditEvent::new(
+                        now,
+                        claims.user_id.clone(),
+                        action_name,
+                        "deny",
+                        code,
+                        json!({
+                            "exchange_session_id": exchange_session_id,
+                            "device_posture": device.trust_posture.as_db_str(),
+                            "device_hardware_isolation": device.hardware_isolation_posture.as_db_str(),
+                            "client_ip": client_ip.map(|ip| ip.to_string()),
+                        }),
+                    )
+                    .with_device(Some(params.device_id.clone()))
+                    .with_workspace(Some(params.workspace_id.clone()))
+                    .with_resource(Some(params.resource_id.clone())),
+                )
+                .await?;
                 return Err(ServerError::PolicyDenied {
                     code,
                     message: format!("ephemeral key exchange session rejected: {code}"),
@@ -3175,25 +3764,24 @@ async fn execute_envelope_retrieval(
     };
 
     let Some(resource) = maybe_resource else {
-        state
-            .audit_store
-            .append_audit_event(
-                NewAuditEvent::new(
-                    now,
-                    claims.user_id.clone(),
-                    action_name,
-                    "deny",
-                    "RESOURCE_NOT_FOUND",
-                    json!({
-                        "matched_rule_ids": matched_rule_ids,
-                        "client_ip": client_ip.map(|ip| ip.to_string()),
-                    }),
-                )
-                .with_device(Some(params.device_id.clone()))
-                .with_workspace(Some(params.workspace_id.clone()))
-                .with_resource(Some(params.resource_id.clone())),
+        append_denied_audit_event(
+            state,
+            NewAuditEvent::new(
+                now,
+                claims.user_id.clone(),
+                action_name,
+                "deny",
+                "RESOURCE_NOT_FOUND",
+                json!({
+                    "matched_rule_ids": matched_rule_ids,
+                    "client_ip": client_ip.map(|ip| ip.to_string()),
+                }),
             )
-            .await?;
+            .with_device(Some(params.device_id.clone()))
+            .with_workspace(Some(params.workspace_id.clone()))
+            .with_resource(Some(params.resource_id.clone())),
+        )
+        .await?;
         return Err(ServerError::NotFound(
             "opaque resource not found".to_owned(),
         ));
@@ -3202,18 +3790,19 @@ async fn execute_envelope_retrieval(
     let claim_id = Uuid::new_v4();
 
     // Step 7 (part A, strictly AFTER PolicyDecision::Allow): Fetch recipient's active per-device
-    // wrapped envelopes, optional team-pool `workspace_wrapped_dek`, and workspace `current_wk_version`.
+    // wrapped envelopes strictly for the current key epoch, optional team-pool
+    // `workspace_wrapped_dek`, and workspace `current_wk_version`.
     let envelopes: Vec<WrappedKeyEnvelopeResponse> = state
         .key_vault
-        .list_wrapped_envelopes(
+        .list_active_envelopes_for_device_version(
             &params.workspace_id,
             &params.resource_id,
-            Some(&claims.user_id),
-            true,
+            &claims.user_id,
+            &params.device_id,
+            resource.current_key_version,
         )
         .await?
         .iter()
-        .filter(|env| env.recipient_device_id == params.device_id)
         .map(WrappedKeyEnvelopeResponse::from)
         .collect();
 
@@ -3307,79 +3896,61 @@ async fn execute_envelope_retrieval(
     // non-secret `all_active_envelopes_pq_hybrid` posture flag: `true` iff at least one active
     // PQ-hybrid WKEK envelope exists and zero active or revoked classical envelopes exist at
     // `current_key_version` (preventing HNDL-tainted WKEKs from appearing PQ-clean).
-    let is_manifest = is_workspace_manifest_resource_id(params.resource_id.as_str());
-    let (active_recipient_user_ids, all_active_envelopes_pq_hybrid) = if workspace_wrapped_dek
-        .is_none()
-    {
-        let can_rotate = if capabilities.access_mode == AccessMode::Editable {
-            matches!(
-                evaluate_request_policy(
-                    state,
-                    claims,
-                    step_up,
-                    client_ip,
-                    Some(&device),
-                    PolicyAction::KeyRotate,
-                    &scope,
-                    resource.classification_tags.clone(),
-                    now,
+    let (active_recipient_user_ids, all_active_envelopes_pq_hybrid) =
+        if workspace_wrapped_dek.is_none() {
+            let can_rotate = if capabilities.access_mode == AccessMode::Editable {
+                matches!(
+                    evaluate_request_policy(
+                        state,
+                        claims,
+                        step_up,
+                        client_ip,
+                        Some(&device),
+                        PolicyAction::KeyRotate,
+                        &scope,
+                        resource.classification_tags.clone(),
+                        now,
+                    )
+                    .await?,
+                    PolicyDecision::Allow { .. }
                 )
-                .await?,
-                PolicyDecision::Allow { .. }
-            )
-        } else {
-            false
-        };
-        if is_manifest {
-            // Include revoked envelopes so HNDL-tainted classical wraps at `current_key_version`
-            // are still detected until WKEK is rotated to a fresh `wk_version + 1`.
-            let all_manifest_envelopes = state
-                .key_vault
-                .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, false)
-                .await?;
-            let mut distinct_users = std::collections::BTreeSet::new();
-            let mut has_active_pq_hybrid = false;
-            let mut has_any_classical = false;
-            for env in &all_manifest_envelopes {
-                if env.key_version != resource.current_key_version {
-                    continue;
-                }
-                if !env.wrap_algorithm.is_hybrid() {
-                    has_any_classical = true;
-                } else if env.status == WrappedEnvelopeStatus::Active && env.revoked_at.is_none() {
-                    has_active_pq_hybrid = true;
-                }
-                if can_rotate
-                    && env.status == WrappedEnvelopeStatus::Active
-                    && env.revoked_at.is_none()
-                {
-                    distinct_users.insert(env.recipient_user_id.as_str().to_owned());
-                }
-            }
-            let users = if can_rotate {
-                distinct_users.into_iter().collect()
+            } else {
+                false
+            };
+            let all_active_envelopes_pq_hybrid = if is_manifest {
+                Some(
+                    state
+                        .key_vault
+                        .summarize_envelope_epoch_posture(
+                            &params.workspace_id,
+                            &params.resource_id,
+                            resource.current_key_version,
+                        )
+                        .await?
+                        .all_active_envelopes_pq_hybrid(),
+                )
+            } else {
+                None
+            };
+            let active_recipient_user_ids = if can_rotate {
+                state
+                    .key_vault
+                    .list_active_epoch_recipient_user_ids(
+                        &params.workspace_id,
+                        &params.resource_id,
+                        resource.current_key_version,
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|uid| uid.as_str().to_owned())
+                    .collect()
             } else {
                 Vec::new()
             };
-            (users, Some(has_active_pq_hybrid && !has_any_classical))
-        } else if can_rotate {
-            let all_active = state
-                .key_vault
-                .list_wrapped_envelopes(&params.workspace_id, &params.resource_id, None, true)
-                .await?;
-            let mut distinct_users = std::collections::BTreeSet::new();
-            for env in &all_active {
-                if env.key_version == resource.current_key_version {
-                    distinct_users.insert(env.recipient_user_id.as_str().to_owned());
-                }
-            }
-            (distinct_users.into_iter().collect(), None)
+            (active_recipient_user_ids, all_active_envelopes_pq_hybrid)
         } else {
             (Vec::new(), None)
-        }
-    } else {
-        (Vec::new(), None)
-    };
+        };
 
     let capability_claim = state.capability_signer.issue_signed_claim(
         CapabilityClaimInput {
@@ -3490,9 +4061,10 @@ async fn create_exchange_session_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<CreateExchangeSessionRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let device_id = DeviceId::new(payload.device_id)?;
@@ -3595,10 +4167,11 @@ async fn get_key_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_resource_id): Path<String>,
     Query(query): Query<RetrieveEnvelopesQuery>,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let resource_id = ResourceId::new(raw_resource_id)?;
     let workspace_id = WorkspaceId::new(query.workspace_id)?;
     let device_id = DeviceId::new(query.device_id)?;
@@ -3623,9 +4196,10 @@ async fn retrieve_key_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<RetrieveEnvelopesRequest>,
 ) -> Result<Json<KeyEnvelopeAccessResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let device_id = DeviceId::new(payload.device_id)?;
@@ -3761,10 +4335,11 @@ async fn create_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<CreateResourceEnvelopesRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let current_blob_id = parse_blob_id(payload.current_blob_id, "current_blob_id")?;
@@ -3788,10 +4363,15 @@ async fn create_resource_envelopes_handler(
                 .to_owned(),
         });
     }
-    if is_manifest && payload.key_version != 1 {
+    if payload.key_version != 1 {
+        let message = if is_manifest {
+            "initial workspace manifest key_version must be 1".to_owned()
+        } else {
+            "initial resource key_version must be 1".to_owned()
+        };
         return Err(ServerError::BadRequest {
             code: "INVALID_KEY_VERSION",
-            message: "initial workspace manifest key_version must be 1".to_owned(),
+            message,
         });
     }
 
@@ -4008,10 +4588,11 @@ async fn share_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<ShareResourceEnvelopesRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let is_manifest = is_workspace_manifest_resource_id(resource_id.as_str());
@@ -4116,9 +4697,10 @@ async fn rotate_keys_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Json(payload): Json<KeyRotateRequest>,
 ) -> Result<Json<KeyRotateResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(payload.workspace_id)?;
     let resource_id = ResourceId::new(payload.resource_id)?;
     let new_blob_id = parse_blob_id(payload.new_blob_id, "new_blob_id")?;
@@ -4167,18 +4749,26 @@ async fn rotate_keys_handler(
         .as_ref()
         .map_or_else(Vec::new, |r| r.classification_tags.clone());
 
-    let rotate_decision = evaluate_request_policy(
+    let policy_inputs = load_request_policy_inputs(
         &state,
         &claims,
         &step_up,
         client_ip,
         Some(&caller_device),
-        PolicyAction::KeyRotate,
         &scope,
-        resource_tags.clone(),
+        resource_tags,
         now,
     )
     .await?;
+
+    let rotate_decision = evaluate_policy(
+        &policy_inputs.principal,
+        &policy_inputs.context,
+        PolicyAction::KeyRotate,
+        &scope,
+        &policy_inputs.role_assignments,
+        &policy_inputs.abac_rules,
+    );
 
     let (matched_rule_ids, require_existing_team_pool) = match rotate_decision {
         PolicyDecision::Allow {
@@ -4188,28 +4778,46 @@ async fn rotate_keys_handler(
             reason,
             matched_rule_ids,
         } => {
-            // Editor lazy DEK rotation fallback: strictly when KeyRotate denied SOLELY due to
-            // `ROLE_INSUFFICIENT` (never ABAC deny) on a non-manifest `workspace_wrapped_dek`
-            // request. Evaluate `KeyUnwrapEdit` FIRST — strictly before touching
-            // `workspace_wrapped_deks` or the manifest `wk_version` — and then enforce
-            // `require_existing_team_pool = true` atomically inside the KeyVaultStore transaction.
+            // Editor lazy DEK rotation fallback (#160.2): strictly when KeyRotate denied
+            // SOLELY due to `ROLE_INSUFFICIENT` (never ABAC deny) on a non-manifest
+            // `workspace_wrapped_dek` request. Evaluate BOTH `KeyUnwrapEdit` AND the complete
+            // `KeyRotate` ABAC policy (including `Allow` allowlists and `Deny` rules) against
+            // the exact same policy snapshot — strictly before touching `workspace_wrapped_deks`
+            // or the manifest `wk_version` — and enforce `require_existing_team_pool = true`
+            // atomically inside the KeyVaultStore transaction.
             if reason == "ROLE_INSUFFICIENT"
                 && !is_manifest
                 && payload.workspace_wrapped_dek.is_some()
             {
-                let (_, edit_rule_ids) = enforce_policy_allow(
-                    &state,
-                    &claims,
-                    &step_up,
-                    client_ip,
-                    Some(&caller_device),
-                    PolicyAction::KeyUnwrapEdit,
+                match evaluate_editor_team_pool_rotation_policy(
+                    &policy_inputs.principal,
+                    &policy_inputs.context,
                     &scope,
-                    resource_tags,
-                    now,
-                )
-                .await?;
-                (edit_rule_ids, true)
+                    &policy_inputs.role_assignments,
+                    &policy_inputs.abac_rules,
+                ) {
+                    PolicyDecision::Allow {
+                        matched_rule_ids: fallback_rule_ids,
+                        ..
+                    } => (fallback_rule_ids, true),
+                    PolicyDecision::Deny {
+                        reason: fallback_reason,
+                        matched_rule_ids: fallback_rule_ids,
+                    } => {
+                        return Err(audit_policy_denial(
+                            &state,
+                            &claims,
+                            Some(&caller_device),
+                            &scope,
+                            PolicyAction::KeyRotate,
+                            fallback_reason,
+                            &fallback_rule_ids,
+                            client_ip,
+                            now,
+                        )
+                        .await?);
+                    }
+                }
             } else {
                 return Err(audit_policy_denial(
                     &state,
@@ -4384,10 +4992,11 @@ async fn revoke_resource_envelopes_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path((raw_workspace_id, raw_resource_id)): Path<(String, String)>,
     Json(payload): Json<RevokeResourceEnvelopesRequest>,
 ) -> Result<Json<RevokeResourceEnvelopesResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
     let workspace_id = WorkspaceId::new(raw_workspace_id)?;
     let resource_id = ResourceId::new(raw_resource_id)?;
     let recipient_user_id = payload.recipient_user_id.map(UserId::new).transpose()?;
@@ -4520,25 +5129,24 @@ async fn ensure_target_in_workspace(
         return Ok(());
     }
 
-    state
-        .audit_store
-        .append_audit_event(
-            NewAuditEvent::new(
-                now,
-                claims.user_id.clone(),
-                "key_share",
-                "deny",
-                "TARGET_NOT_IN_WORKSPACE",
-                json!({
-                    "target_user_id": target_user_id.as_str(),
-                    "client_ip": client_ip.map(|ip| ip.to_string()),
-                }),
-            )
-            .with_device(Some(caller_device.device_id.clone()))
-            .with_workspace(Some(workspace_id.clone()))
-            .with_resource(resource_id.cloned()),
+    append_denied_audit_event(
+        state,
+        NewAuditEvent::new(
+            now,
+            claims.user_id.clone(),
+            "key_share",
+            "deny",
+            "TARGET_NOT_IN_WORKSPACE",
+            json!({
+                "target_user_id": target_user_id.as_str(),
+                "client_ip": client_ip.map(|ip| ip.to_string()),
+            }),
         )
-        .await?;
+        .with_device(Some(caller_device.device_id.clone()))
+        .with_workspace(Some(workspace_id.clone()))
+        .with_resource(resource_id.cloned()),
+    )
+    .await?;
     // Return a uniform 404 for nonexistent, inactive, or out-of-workspace
     // users to prevent cross-workspace user/device enumeration.
     Err(ServerError::NotFound(
@@ -4550,10 +5158,12 @@ async fn get_user_device_public_keys_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
     Extension(step_up): Extension<StepUpClaims>,
-    ObservedClientIp(client_ip): ObservedClientIp,
+    observed_ip: ObservedClientIp,
     Path(raw_user_id): Path<String>,
     Query(query): Query<UserDeviceKeysQuery>,
 ) -> Result<Json<UserDevicePublicKeysResponse>, ServerError> {
+    let client_ip = observed_ip.abac_client_ip();
+    let (limit, offset) = parse_device_pagination(query.limit, query.offset)?;
     let target_user_id = UserId::new(raw_user_id)?;
     let workspace_id = query.workspace_id.map(WorkspaceId::new).transpose()?;
     let resource_id = query.resource_id.map(ResourceId::new).transpose()?;
@@ -4635,21 +5245,26 @@ async fn get_user_device_public_keys_handler(
         return Ok(Json(UserDevicePublicKeysResponse {
             user_id: target_user_id.as_str().to_owned(),
             devices: Vec::new(),
+            next_offset: None,
+            truncated: None,
         }));
     }
 
-    let active_devices: Vec<UserDevicePublicKeyItem> = state
+    let page = state
         .key_vault
-        .list_user_devices(&target_user_id)
-        .await?
+        .list_user_devices_paginated(&target_user_id, true, limit, offset)
+        .await?;
+    let active_devices: Vec<UserDevicePublicKeyItem> = page
+        .devices
         .iter()
-        .filter(|d| d.status == DeviceKeyStatus::Active)
         .map(UserDevicePublicKeyItem::from)
         .collect();
 
     Ok(Json(UserDevicePublicKeysResponse {
         user_id: target_user_id.as_str().to_owned(),
         devices: active_devices,
+        next_offset: page.next_offset,
+        truncated: page.has_more.then_some(true),
     }))
 }
 
@@ -4873,7 +5488,18 @@ mod tests {
                 true,
                 &loopback_only
             ),
-            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            None
+        );
+        let mapped_untrusted_peer =
+            Some(IpAddr::V6(Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped()));
+        assert_eq!(
+            extract_client_ip(
+                &HeaderMap::new(),
+                mapped_untrusted_peer,
+                true,
+                &loopback_only
+            ),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
         );
         assert_eq!(
             extract_client_ip(
@@ -4960,5 +5586,262 @@ mod tests {
             extract_client_ip(&bad_mid_hop, loopback_peer, true, &multi_hop_proxies),
             None
         );
+    }
+
+    #[test]
+    fn extract_client_ip_returns_none_when_trusted_proxy_omits_forwarding_headers_and_preserves_rate_limit_peer()
+     {
+        let loopback_peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let loopback_only = vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()];
+        let internal_proxy_peer = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
+        let internal_cidr = vec!["10.0.0.0/8".parse::<IpCidr>().unwrap()];
+
+        // 1. Trusted proxy omitting forwarding headers MUST fail closed to `None`.
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), loopback_peer, true, &loopback_only),
+            None
+        );
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), internal_proxy_peer, true, &internal_cidr),
+            None
+        );
+
+        // 2. Unsupported RFC 7239 `Forwarded` header alone still fails closed to `None`.
+        let mut forwarded_only = HeaderMap::new();
+        forwarded_only.insert("forwarded", HeaderValue::from_static("for=10.0.0.42"));
+        assert_eq!(
+            extract_client_ip(&forwarded_only, loopback_peer, true, &loopback_only),
+            None
+        );
+
+        // 3. Direct-client mode (`behind_tls_proxy == false`) preserves `Some(peer)`.
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), loopback_peer, false, &loopback_only),
+            loopback_peer
+        );
+
+        // 4. Untrusted direct peer in proxy mode preserves `Some(peer)`.
+        let untrusted_peer = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), untrusted_peer, true, &loopback_only),
+            untrusted_peer
+        );
+
+        // 5. ObservedClientIp separation keeps ABAC client_ip = None while rate limiting uses peer_ip.
+        let observed = ObservedClientIp {
+            peer_ip: loopback_peer,
+            client_ip: None,
+        };
+        assert_eq!(observed.abac_client_ip(), None);
+        assert_eq!(observed.rate_limit_source_ip(), loopback_peer);
+    }
+
+    #[test]
+    fn bounded_window_limiter_enforces_burst_window_reset_fail_closed_and_ipv6_64() {
+        // 1. EvictOldest mode (used for audit-denial throttling) bounds buckets in O(1).
+        let evict_limiter = BoundedWindowLimiter::new(2, 60, 4, SaturationPolicy::EvictOldest);
+        let t0 = Utc::now();
+
+        assert_eq!(
+            evict_limiter.check_and_record("alice".to_owned(), t0),
+            Ok(())
+        );
+        assert_eq!(
+            evict_limiter.check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(5)),
+            Ok(())
+        );
+        let retry = evict_limiter
+            .check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(10))
+            .unwrap_err();
+        assert!((49..=50).contains(&retry));
+
+        // Window expiry resets the counter.
+        assert_eq!(
+            evict_limiter.check_and_record("alice".to_owned(), t0 + TimeDelta::seconds(61)),
+            Ok(())
+        );
+
+        // Hard bucket cap prevents attacker key-rotation OOM.
+        for idx in 0..50u32 {
+            assert_eq!(
+                evict_limiter
+                    .check_and_record(format!("attacker_{idx}"), t0 + TimeDelta::seconds(62)),
+                Ok(())
+            );
+            assert!(
+                evict_limiter.bucket_count() <= 4,
+                "bucket count must never exceed max_buckets"
+            );
+        }
+
+        // 2. FailClosed mode (used for auth_rate_limiter) rejects unseen keys when saturated
+        //    and NEVER evicts active rate-limited buckets.
+        let auth_limiter = BoundedWindowLimiter::new(1, 60, 2, SaturationPolicy::FailClosed);
+        assert_eq!(
+            auth_limiter.check_and_record("victim_or_attacker_1".to_owned(), t0),
+            Ok(())
+        );
+        assert_eq!(
+            auth_limiter.check_and_record(
+                "victim_or_attacker_2".to_owned(),
+                t0 + TimeDelta::seconds(1)
+            ),
+            Ok(())
+        );
+        // Active bucket 1 is rate-limited.
+        assert!(
+            auth_limiter
+                .check_and_record(
+                    "victim_or_attacker_1".to_owned(),
+                    t0 + TimeDelta::seconds(2)
+                )
+                .is_err()
+        );
+        // Saturated limiter MUST fail closed for a brand-new key instead of evicting bucket 1.
+        for idx in 0..10u32 {
+            assert!(
+                auth_limiter
+                    .check_and_record(format!("flood_{idx}"), t0 + TimeDelta::seconds(3))
+                    .is_err()
+            );
+            assert_eq!(auth_limiter.bucket_count(), 2);
+        }
+        // Bucket 1 MUST still be rate-limited (was never evicted by the flood).
+        assert!(
+            auth_limiter
+                .check_and_record(
+                    "victim_or_attacker_1".to_owned(),
+                    t0 + TimeDelta::seconds(4)
+                )
+                .is_err()
+        );
+        // Once the window expires, FIFO pruning frees capacity and admits new keys cleanly.
+        assert_eq!(
+            auth_limiter.check_and_record("after_expiry".to_owned(), t0 + TimeDelta::seconds(62)),
+            Ok(())
+        );
+        assert_eq!(auth_limiter.bucket_count(), 1);
+
+        // 3. IPv6 /64 normalization collapses /128 interface-ID rotations into one bucket,
+        //    while preserving IPv4-mapped IPv6 addresses as distinct IPv4 keys.
+        let v6_a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:0012:ffff:ffff:ffff:fffe".parse().unwrap();
+        let v6_other_subnet: IpAddr = "2001:db8:abcd:0013::1".parse().unwrap();
+        assert_eq!(normalize_rate_limit_ip(v6_a), normalize_rate_limit_ip(v6_b));
+        assert_eq!(
+            normalize_rate_limit_ip(v6_a),
+            "2001:db8:abcd:0012::".parse::<IpAddr>().unwrap()
+        );
+        assert_ne!(
+            normalize_rate_limit_ip(v6_a),
+            normalize_rate_limit_ip(v6_other_subnet)
+        );
+        let v4_mapped_1: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        let v4_mapped_2: IpAddr = "::ffff:192.0.2.11".parse().unwrap();
+        assert_eq!(
+            normalize_rate_limit_ip(v4_mapped_1),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        assert_ne!(
+            normalize_rate_limit_ip(v4_mapped_1),
+            normalize_rate_limit_ip(v4_mapped_2)
+        );
+    }
+
+    #[tokio::test]
+    async fn totp_enroll_handler_rejects_already_confirmed_before_argon2_even_when_saturated() {
+        use crate::config::Argon2Config;
+        use crate::store::{InMemoryIdentityStore, TestClock, TotpEnrollmentRecord};
+
+        let mut cfg = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5a".repeat(32))
+        })
+        .unwrap();
+        cfg.argon2 = Argon2Config::fast_for_tests();
+        cfg.argon2_max_concurrency = 1;
+        cfg.argon2_max_queue_waiters = 0;
+        cfg.argon2_queue_wait_ms = 0;
+
+        let store = Arc::new(InMemoryIdentityStore::new());
+        let clock = Arc::new(TestClock::new(Utc::now()));
+        let state = AppState::new(
+            Arc::new(cfg),
+            Arc::clone(&store) as Arc<dyn IdentityStore>,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap();
+
+        let pw = SecretString::new("AlreadyEnrolledPass!1");
+        let summary = state
+            .auth
+            .register("confirmed_totp@veil.test", &pw, AccountRole::User)
+            .await
+            .unwrap();
+        let issued = state
+            .auth
+            .login("confirmed_totp@veil.test", &pw)
+            .await
+            .unwrap();
+        let claims = state
+            .auth
+            .authenticate_access_token(&issued.access_token)
+            .await
+            .unwrap();
+        let user_id = UserId::new(summary.user_id).unwrap();
+        let now = clock.now();
+
+        let gen1 = store
+            .upsert_totp_enrollment(
+                TotpEnrollmentRecord {
+                    user_id: user_id.clone(),
+                    encrypted_seed: vec![0xAA; 36],
+                    seed_nonce: [0xBB; 12],
+                    key_version: 1,
+                    enrollment_generation: 1,
+                    confirmed: false,
+                    last_used_time_step: None,
+                    failed_attempts: 0,
+                    window_started_at: None,
+                    locked_until: None,
+                    created_at: now,
+                    updated_at: now,
+                    confirmed_at: None,
+                    enrolled_by_session_id: Some(claims.session_id),
+                    pending_expires_at: Some(now + TimeDelta::seconds(300)),
+                },
+                1,
+                now,
+            )
+            .await
+            .unwrap();
+        let commit = store
+            .record_totp_success(&user_id, gen1, Some(claims.session_id), 100, true, now)
+            .await
+            .unwrap();
+        assert_eq!(commit, crate::store::TotpCommitOutcome::Accepted);
+
+        // Hold the sole Argon2id permit so any Argon2id attempt would fail with 429 AUTH_BUSY.
+        let _held_permit = state.auth.argon2_semaphore().try_acquire_owned().unwrap();
+
+        let err = totp_enroll_handler(
+            State(state),
+            Extension(claims),
+            ObservedClientIp {
+                peer_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            },
+            Json(TotpEnrollRequest {
+                current_password: SecretString::new("WrongPassword!999"),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ServerError::Conflict {
+                code: "TOTP_ALREADY_ENROLLED",
+                ..
+            }
+        ));
     }
 }

@@ -64,6 +64,7 @@ reqwest.workspace = true
 ring.workspace = true
 tempfile.workspace = true
 totp-rs.workspace = true
+veil-crypto = { workspace = true, features = ["test-hooks"] }
 veil-server = { path = "../veil-server" }
 
 [lints]

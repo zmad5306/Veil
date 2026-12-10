@@ -181,6 +181,10 @@ fn default_storage_backend_kind() -> String {
     "nextcloud".to_owned()
 }
 
+fn default_keystore_memory_lock_policy() -> String {
+    "required".to_owned()
+}
+
 /// Non-secret runtime metadata returned by `app_status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatusDto {
@@ -211,6 +215,9 @@ pub struct AppStatusDto {
     pub platform: String,
     /// Whether hardened CSP and minimized Tauri capabilities passed verification.
     pub csp_enforced: bool,
+    /// Active keystore OS memory-pinning posture (`required` or `best_effort`).
+    #[serde(default = "default_keystore_memory_lock_policy")]
+    pub keystore_memory_lock_policy: String,
     /// Number of currently open Rust-side in-memory document sessions.
     pub open_document_sessions: usize,
 }
@@ -832,6 +839,7 @@ mod tests {
             sync_root: Some(tmp.path().join("sync")),
             storage_backend: crate::state::StorageBackendConfig::NextcloudLocal { sync_root: None },
             sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+            keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
             pinned_capability_key_fingerprint: None,
             kdf_params: veil_crypto::KdfParams::new(1024, 1, 1).expect("kdf"),
         };

@@ -15,14 +15,17 @@ NEXTCLOUD_DB_USER="${NEXTCLOUD_DB_USER:-nextcloud}"
 NEXTCLOUD_DB_PASSWORD="${NEXTCLOUD_DB_PASSWORD:-veil_dev_nc_db_pass}"
 NEXTCLOUD_DB_NAME="${NEXTCLOUD_DB_NAME:-nextcloud}"
 
+export VEIL_DB_PASSWORD NEXTCLOUD_DB_PASSWORD
+
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
   -v veil_user="$VEIL_DB_USER" \
-  -v veil_pass="$VEIL_DB_PASSWORD" \
   -v veil_db="$VEIL_DB_NAME" \
   -v veil_test_db="$VEIL_TEST_DB_NAME" \
   -v nc_user="$NEXTCLOUD_DB_USER" \
-  -v nc_pass="$NEXTCLOUD_DB_PASSWORD" \
   -v nc_db="$NEXTCLOUD_DB_NAME" <<'EOSQL'
+\getenv veil_pass VEIL_DB_PASSWORD
+\getenv nc_pass NEXTCLOUD_DB_PASSWORD
+
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'veil_user', :'veil_pass')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'veil_user')\gexec
 

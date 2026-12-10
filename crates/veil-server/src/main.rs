@@ -59,7 +59,8 @@ async fn main() -> ExitCode {
 
     if config.using_dev_totp_key {
         tracing::warn!(
-            "VEIL_TOTP_ENCRYPTION_KEY is not set; using dev-only fallback key (do not use in production)"
+            "VEIL_TOTP_ENCRYPTION_KEY is not set and VEIL_ALLOW_INSECURE_DEV_DEFAULTS=true is enabled; \
+             using dev-only fallback key (do not use in production)"
         );
     }
 
@@ -78,35 +79,82 @@ fn print_help() {
     println!("    veil-server [--check-config | --version | --help]");
     println!();
     println!("ENVIRONMENT:");
-    println!("    VEIL_SERVER_BIND                 Bind address (default: 127.0.0.1:8443)");
-    println!("    DATABASE_URL                     PostgreSQL DSN");
+    println!("    VEIL_SERVER_BIND                        Bind address (default: 127.0.0.1:8443)");
+    println!("    DATABASE_URL                            PostgreSQL DSN");
     println!(
-        "    VEIL_TOTP_ENCRYPTION_KEY         64-hex-char (256-bit) master key for TOTP seeds"
-    );
-    println!("    VEIL_TOTP_ISSUER                 TOTP issuer label (default: Veil)");
-    println!("    VEIL_ACCESS_TOKEN_TTL_SECS       Short-lived access token TTL (default: 900)");
-    println!("    VEIL_REFRESH_TOKEN_TTL_SECS      Refresh token TTL (default: 86400)");
-    println!("    VEIL_STEP_UP_TTL_SECS            Fresh TOTP step-up TTL (default: 300)");
-    println!(
-        "    VEIL_TOTP_MAX_ATTEMPTS           Max failed TOTP attempts per window (default: 5)"
-    );
-    println!("    VEIL_TOTP_RATE_LIMIT_WINDOW_SECS Rate-limit window in seconds (default: 300)");
-    println!("    VEIL_ADMIN_BOOTSTRAP_TOKEN       Optional bootstrap secret for initial admin");
-    println!("    VEIL_BEHIND_TLS_PROXY            Set true when fronted by a TLS reverse proxy");
-    println!(
-        "    VEIL_TRUSTED_PROXY_CIDRS         Comma-separated trusted proxy CIDRs (default: 127.0.0.1/32,::1/128)"
+        "    VEIL_TOTP_ENCRYPTION_KEY                64-hex-char (256-bit) master key for TOTP seeds (required unless VEIL_ALLOW_INSECURE_DEV_DEFAULTS=true)"
     );
     println!(
-        "    VEIL_CAPABILITY_SIGNING_KEY      Optional 64-hex-char Ed25519 capability signing seed"
+        "    VEIL_ALLOW_INSECURE_DEV_DEFAULTS        Allow built-in dev fallback TOTP key when unset; dev-only (default: false)"
+    );
+    println!("    VEIL_TOTP_ISSUER                        TOTP issuer label (default: Veil)");
+    println!(
+        "    VEIL_ACCESS_TOKEN_TTL_SECS              Short-lived access token TTL (default: 900)"
+    );
+    println!("    VEIL_REFRESH_TOKEN_TTL_SECS             Refresh token TTL (default: 86400)");
+    println!("    VEIL_STEP_UP_TTL_SECS                   Fresh TOTP step-up TTL (default: 300)");
+    println!(
+        "    VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS   Pending TOTP enrollment confirmation TTL (default: 600)"
     );
     println!(
-        "    VEIL_CAPABILITY_CLAIM_TTL_SECS   Signed capability claim TTL in seconds (default: 300)"
+        "    VEIL_TOTP_MAX_ATTEMPTS                  Max failed TOTP attempts per window (default: 5)"
     );
     println!(
-        "    VEIL_EXCHANGE_SESSION_TTL_SECS   Ephemeral retrieval session TTL in seconds (default: 60)"
+        "    VEIL_TOTP_RATE_LIMIT_WINDOW_SECS        TOTP rate-limit window in seconds (default: 300)"
     );
     println!(
-        "    VEIL_REQUIRE_PQ_HYBRID_KEM       Reject classical x25519 enrollments/envelopes when true (default: false)"
+        "    VEIL_ARGON2_MAX_CONCURRENCY             Max concurrent Argon2id operations (default: 4)"
+    );
+    println!(
+        "    VEIL_ARGON2_MAX_QUEUE_WAITERS           Max queued Argon2id waiters before 429 (default: 16)"
+    );
+    println!(
+        "    VEIL_ARGON2_QUEUE_WAIT_MS               Max wait time in ms for Argon2id permit (default: 250)"
+    );
+    println!(
+        "    VEIL_AUTH_RATE_LIMIT_MAX_REQUESTS       Max password-auth requests per source per window (default: 30)"
+    );
+    println!(
+        "    VEIL_AUTH_RATE_LIMIT_WINDOW_SECS        Password-auth rate-limit window in seconds (default: 60)"
+    );
+    println!(
+        "    VEIL_MAX_ACTIVE_SESSIONS_PER_USER       Max active sessions per user (default: 16)"
+    );
+    println!(
+        "    VEIL_MAX_RETAINED_SESSIONS_PER_USER     Max retained session rows per user (default: 64)"
+    );
+    println!(
+        "    VEIL_MAX_DEVICES_PER_USER               Max registered device keys per user (default: 64)"
+    );
+    println!(
+        "    VEIL_MAX_EXCHANGE_SESSIONS              Max tracked ephemeral exchange sessions (default: 8192)"
+    );
+    println!(
+        "    VEIL_AUDIT_DENIAL_BURST                 Max denied audit events per principal per window (default: 10)"
+    );
+    println!(
+        "    VEIL_AUDIT_DENIAL_WINDOW_SECS           Denied audit throttle window in seconds (default: 60)"
+    );
+    println!(
+        "    VEIL_ADMIN_BOOTSTRAP_TOKEN              Optional bootstrap secret for initial admin"
+    );
+    println!(
+        "    VEIL_BEHIND_TLS_PROXY                   Set true when fronted by a TLS reverse proxy"
+    );
+    println!(
+        "    VEIL_TRUSTED_PROXY_CIDRS                Comma-separated trusted proxy CIDRs (default: 127.0.0.1/32,::1/128)"
+    );
+    println!(
+        "    VEIL_CAPABILITY_SIGNING_KEY             Optional 64-hex-char Ed25519 capability signing seed"
+    );
+    println!(
+        "    VEIL_CAPABILITY_CLAIM_TTL_SECS          Signed capability claim TTL in seconds (default: 300)"
+    );
+    println!(
+        "    VEIL_EXCHANGE_SESSION_TTL_SECS          Ephemeral retrieval session TTL in seconds (default: 60)"
+    );
+    println!(
+        "    VEIL_REQUIRE_PQ_HYBRID_KEM              Reject classical x25519 enrollments/envelopes when true (default: false)"
     );
 }
 

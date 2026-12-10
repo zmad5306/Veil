@@ -1140,15 +1140,14 @@ export class WorkspaceBrowserController {
         return;
       }
       initialSessionId = sess.session_id;
-      const dispatchUpload = () => {
-        const activeSession = this.host.getSession();
-        return uploadWorkspaceFiles({
+      const pinnedSessionId = initialSessionId;
+      const dispatchUpload = () =>
+        uploadWorkspaceFiles({
           workspace_id: workspaceId,
           folder_path: folderPath,
           device_id: deviceId,
-          expected_session_id: activeSession?.session_id,
+          expected_session_id: pinnedSessionId,
         });
-      };
       try {
         result = this.host.runWithJitAuth
           ? await this.host.runWithJitAuth(
@@ -1305,17 +1304,16 @@ export class WorkspaceBrowserController {
         return;
       }
       initialSessionId = sess.session_id;
-      const dispatchCreate = () => {
-        const activeSession = this.host.getSession();
-        return createOfficeDocument({
+      const pinnedSessionId = initialSessionId;
+      const dispatchCreate = () =>
+        createOfficeDocument({
           workspace_id: workspaceId,
           folder_path: folderPath,
           title,
           format,
           device_id: deviceId,
-          expected_session_id: activeSession?.session_id,
+          expected_session_id: pinnedSessionId,
         });
-      };
       try {
         created = this.host.runWithJitAuth
           ? await this.host.runWithJitAuth(
@@ -1389,13 +1387,15 @@ export class WorkspaceBrowserController {
     if (!reloaded || this.tree?.workspace_id !== workspaceId) {
       return;
     }
+    const effectivePermission: EffectivePermission =
+      this.tree.access_mode === "editable" ? "edit" : "view_only";
     await this.host.onOpenDocument(
       createdDoc.workspace_id,
       createdDoc.resource_id,
       deviceId,
       undefined,
       {
-        effectivePermission: "edit",
+        effectivePermission,
         filename: createdDoc.filename,
       },
     );

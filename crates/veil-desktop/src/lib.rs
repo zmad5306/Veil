@@ -54,7 +54,7 @@ pub use crate::document_create::{
     infer_document_mime_type, is_reserved_manifest_name, join_folder_and_filename,
     normalize_office_filename, normalize_target_folder_path,
     upload_workspace_files_from_paths_inner, upload_workspace_files_from_paths_with_limit_inner,
-    validate_document_filename,
+    upload_workspace_files_with_picker_inner, validate_document_filename,
 };
 pub use crate::editor_io::{
     ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
@@ -111,7 +111,7 @@ pub use crate::markdown_wiki::{
 };
 pub use crate::sandbox_posture::{
     DesktopSecurityPostureDto, ENV_SANDBOX_MODE, ENV_SANDBOX_STRICT, SandboxPostureManager,
-    SandboxSecurityConfig,
+    SandboxSecurityConfig, WorkerFailurePhase,
 };
 pub use crate::security::{
     ALLOWED_CAPABILITY_PERMISSIONS, DESKTOP_CAPABILITY_JSON, TAURI_CONFIG_JSON,
@@ -119,8 +119,8 @@ pub use crate::security::{
     validate_csp_policy, validate_embedded_security_configs, validate_tauri_security_config,
 };
 pub use crate::state::{
-    DesktopAppState, DesktopRuntimeConfig, ENV_STORAGE_BACKEND, LocalDiscoveredWorkspace,
-    PurgeSummary, SessionLifecycleStatus, StorageBackendConfig,
+    DesktopAppState, DesktopRuntimeConfig, ENV_KEYSTORE_MEMORY_LOCK_POLICY, ENV_STORAGE_BACKEND,
+    LocalDiscoveredWorkspace, PurgeSummary, SessionLifecycleStatus, StorageBackendConfig,
 };
 pub use crate::viewer::{
     ActiveViewerSession, CloseViewOnlyDocumentResponseDto, ViewOnlyDlpPolicyDto,
@@ -215,6 +215,7 @@ pub fn build_app_with_display_protection(
                 })?;
 
             let window = WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?
+                .incognito(true)
                 .content_protected(true)
                 .devtools(cfg!(debug_assertions))
                 .on_navigation(is_allowed_navigation_url)

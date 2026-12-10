@@ -1209,6 +1209,151 @@ test("[#176] Regression: isBusy() guards, modal workspace pinning & access_mode 
         h.cleanup();
       }
     }
+
+    // 4a. Pinned initialSessionId is passed to expected_session_id even if session changes during JIT auth.
+    {
+      const editableTree = makeTree("editable");
+      let capturedUploadExpectedSessionId = null;
+      let capturedCreateExpectedSessionId = null;
+      const h = createHarness({
+        tree: editableTree,
+        runWithJitAuth: async (_opts, action) => {
+          // Simulate session switch occurring while JIT auth modal is active.
+          h.setSession(makeSession({ session_id: "sess_switched_during_jit" }));
+          return action();
+        },
+        invokeHandler: async (cmd, args) => {
+          if (cmd === "browse_workspace_tree") {
+            return editableTree;
+          }
+          if (cmd === "upload_workspace_files") {
+            capturedUploadExpectedSessionId = args?.request?.expected_session_id ?? null;
+            return {
+              workspace_id: editableTree.workspace_id,
+              folder_path: "/",
+              cancelled: true,
+              uploaded: [],
+              failed: [],
+            };
+          }
+          if (cmd === "create_office_document") {
+            capturedCreateExpectedSessionId = args?.request?.expected_session_id ?? null;
+            return {
+              workspace_id: editableTree.workspace_id,
+              resource_id: "res_pinned_check",
+              virtual_path: "/Pinned.docx",
+              filename: "Pinned.docx",
+              opaque_blob_id: "blob_pinned.vblob",
+              mime_type:
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+              ciphertext_bytes: 512,
+              manifest_revision: 5,
+            };
+          }
+          throw new Error(`Unexpected cmd: ${cmd}`);
+        },
+      });
+      try {
+        await openWorkspaceViaForm(h.controller, editableTree.workspace_id);
+        await h.controller.handleUploadFiles();
+        assert.equal(
+          capturedUploadExpectedSessionId,
+          "sess_176_001",
+          "upload must pass pinned initialSessionId instead of re-reading switched session",
+        );
+
+        // Reset session back to initial and verify Office create also passes pinned initialSessionId.
+        h.setSession(makeSession({ session_id: "sess_176_001" }));
+        await h.controller.handleBrowseWorkspace(editableTree.workspace_id);
+        await h.controller.createOfficeDocumentInCurrentFolder("docx", "Pinned");
+        assert.equal(
+          capturedCreateExpectedSessionId,
+          "sess_176_001",
+          "createOfficeDocument must pass pinned initialSessionId instead of re-reading switched session",
+        );
+      } finally {
+        h.cleanup();
+      }
+    }
+
+    // 4b. Post-create effectivePermission derives from reloaded tree.access_mode ("view_only" if downgraded).
+    {
+      const editableTree = makeTree("editable");
+      const downgradedTree = makeTree("view_only");
+      let createdOnce = false;
+      const h = createHarness({
+        tree: editableTree,
+        invokeHandler: async (cmd) => {
+          if (cmd === "browse_workspace_tree") {
+            return createdOnce ? downgradedTree : editableTree;
+          }
+          if (cmd === "create_office_document") {
+            createdOnce = true;
+            return {
+              workspace_id: editableTree.workspace_id,
+              resource_id: "res_downgraded",
+              virtual_path: "/Downgraded.docx",
+              filename: "Downgraded.docx",
+              opaque_blob_id: "blob_downgraded.vblob",
+              mime_type:
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+              ciphertext_bytes: 900,
+              manifest_revision: 6,
+            };
+          }
+          throw new Error(`Unexpected cmd: ${cmd}`);
+        },
+      });
+      try {
+        await openWorkspaceViaForm(h.controller, editableTree.workspace_id);
+        await h.controller.createOfficeDocumentInCurrentFolder("docx", "Downgraded");
+        assert.equal(h.openDocCalls.length, 1);
+        assert.equal(
+          h.openDocCalls[0][4].effectivePermission,
+          "view_only",
+          "post-create open must derive effectivePermission from reloaded tree.access_mode",
+        );
+      } finally {
+        h.cleanup();
+      }
+    }
+
+    // 4c. ContextualModalController ignores submit on a closed/superseded modal form (this.active !== cfg).
+    {
+      const modalCtrl = new ContextualModalController(() => {});
+      let firstConfirmCalls = 0;
+      let secondConfirmCalls = 0;
+      modalCtrl.open({
+        kind: "new_office_document",
+        format: "docx",
+        folderLabel: "Workspace Root",
+        onConfirm: () => {
+          firstConfirmCalls += 1;
+        },
+      });
+      const firstModal = modalCtrl.renderModal();
+      assert.ok(firstModal);
+      const firstInput = findAll(
+        firstModal,
+        (n) => n.name === "office_document_title",
+      )[0];
+      const firstForm = findAll(firstModal, (n) => n.tagName === "FORM")[0];
+      firstInput.value = "StaleDoc";
+
+      // Supersede with a second modal (so this.active !== firstCfg).
+      modalCtrl.open({
+        kind: "new_office_document",
+        format: "xlsx",
+        folderLabel: "Workspace Root",
+        onConfirm: () => {
+          secondConfirmCalls += 1;
+        },
+      });
+      firstForm.dispatch("submit");
+      await flushMicrotasks();
+      assert.equal(firstConfirmCalls, 0);
+      assert.equal(secondConfirmCalls, 0);
+    }
   } finally {
     restoreDoc();
   }

@@ -53,6 +53,7 @@ import {
 import { createNavIcon, createVeilLogoMark } from "./icons";
 import {
   ContextualModalController,
+  formatLogoutFeedback,
   isJitAuthCancelledError,
   JitAuthCoordinator,
   renderAuthWizardCard,
@@ -427,7 +428,11 @@ function refreshTabHeaderAndStatus(docId: string): void {
 }
 
 function renderEditorTabWrapper(entry: Extract<OpenDocumentTabEntry, { kind: "editor" }>): void {
-  const card = entry.controller.renderCard(state.busy, () => {
+  // Pass `false` for global outer busy so persistent editor tab panes are never
+  // frozen by `runAction`'s `state.busy` during initial open or unrelated hub/sibling
+  // tab actions. `EditorViewportController` and `EditorSaveControlsController` manage
+  // their own per-tab busy state for save/edit/health actions.
+  const card = entry.controller.renderCard(false, () => {
     renderEditorTabWrapper(entry);
     refreshTabHeaderAndStatus(entry.docId);
   }, {
@@ -584,6 +589,9 @@ function createPerTabViewerController(docId: string): SecureViewerController {
     onDocumentClosed: () => {
       cleanupClosedTabLocally(docId);
       void refreshSnapshot();
+    },
+    onRequestCloseTab: (targetDocId) => {
+      void tabWorkspace.requestCloseTab(targetDocId);
     },
     onViewportOpen: (documentSessionId) => {
       mountPerTabWatermarkForHost(
@@ -3222,9 +3230,11 @@ async function handleLogout(): Promise<void> {
     const tabPurgePromise = purgeAllTabsAndExitFocusMode("logout");
     render();
     await tabPurgePromise;
-    await logout();
+    const result = await logout();
     await refreshSnapshot();
-    showToast("Signed out", "info");
+    const feedback = formatLogoutFeedback(result);
+    setBanner(feedback.bannerNotice, null);
+    showToast(feedback.toastMessage, feedback.toastTone);
   });
 }
 

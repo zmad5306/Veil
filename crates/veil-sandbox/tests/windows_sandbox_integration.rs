@@ -2053,6 +2053,7 @@ mod windows_live_tests {
     struct DesktopScratchProbeReport {
         is_appcontainer: bool,
         capability_count: usize,
+        appcontainer_sid: Option<String>,
         user32_loaded: bool,
         user32_error: String,
         clipboard_denied: bool,
@@ -2105,6 +2106,7 @@ mod windows_live_tests {
         let report = DesktopScratchProbeReport {
             is_appcontainer: token.is_appcontainer,
             capability_count: token.capability_count,
+            appcontainer_sid: token.appcontainer_sid,
             user32_loaded,
             user32_error,
             clipboard_denied,
@@ -2226,6 +2228,114 @@ mod windows_live_tests {
             assert!(
                 !report.scratch_read_ok,
                 "distinct AppContainer SID (Child B) MUST NOT be able to read Child A's scratch dir"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_appcontainer_scratch_dacl_is_protected_and_excludes_broad_principals() {
+        use std::collections::BTreeSet;
+        use veil_sandbox::windows::{
+            apply_owner_only_protected_dacl, current_process_user_sid_string, inspect_path_dacl,
+        };
+
+        let host_user_sid =
+            current_process_user_sid_string().expect("query current process user SID");
+        let owner_dir = tempfile::tempdir().expect("temp owner-only dir");
+        apply_owner_only_protected_dacl(owner_dir.path()).expect("apply protected owner-only DACL");
+        let owner_dacl = inspect_path_dacl(owner_dir.path()).expect("inspect owner-only DACL");
+        assert!(
+            owner_dacl.dacl_protected,
+            "owner-only scratch parent MUST have SE_DACL_PROTECTED set"
+        );
+        assert!(
+            !owner_dacl.has_inherited_ace,
+            "owner-only scratch parent MUST NOT carry inherited ACEs"
+        );
+        let owner_sids: BTreeSet<String> = owner_dacl.ace_sids.iter().cloned().collect();
+        let expected_owner_sids: BTreeSet<String> = [
+            host_user_sid.clone(),
+            "S-1-5-18".to_owned(),
+            "S-1-5-32-544".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            owner_sids, expected_owner_sids,
+            "owner-only protected DACL must grant access strictly to host user, SYSTEM, and Administrators"
+        );
+
+        let test_bin_dir = tempfile::tempdir().expect("temp test bin dir");
+        grant_all_app_packages_read_execute(test_bin_dir.path())
+            .expect("grant ALL APPLICATION PACKAGES RX on test_bin_dir");
+        let child_exe = test_bin_dir.path().join("veil_ac_dacl_child.exe");
+        let current_exe = std::env::current_exe().expect("current_exe");
+        std::fs::copy(&current_exe, &child_exe).expect("copy test binary");
+        grant_all_app_packages_read_execute(&child_exe)
+            .expect("grant ALL APPLICATION PACKAGES RX on child_exe");
+
+        let scratch_dir = tempfile::tempdir().expect("per-session scratch dir");
+        let spec = SandboxSpawnSpec::new(&child_exe, "ac-dacl-check")
+            .with_args([
+                "--exact",
+                "windows_live_tests::appcontainer_desktop_and_scratch_child_probe",
+                "--test-threads=1",
+                "--quiet",
+            ])
+            .with_env(
+                ENV_SCRATCH_DIR,
+                scratch_dir.path().to_string_lossy().into_owned(),
+            );
+        let executor = AppContainerSandboxExecutor::new()
+            .with_ipc_binding(AppContainerIpcBinding::InheritedHandleEnv {
+                read_handle_env: ENV_READ_HANDLE.to_owned(),
+                write_handle_env: ENV_WRITE_HANDLE.to_owned(),
+            })
+            .with_isolated_desktop(true)
+            .with_writable_scratch_dir(scratch_dir.path())
+            .with_io_timeout(Duration::from_secs(15));
+        let registry = PurgeRegistry::new();
+        let policy = SandboxPolicy::hardened_default();
+        let mut proc = executor
+            .spawn(spec, &policy, &registry)
+            .expect("spawn AppContainer child for DACL inspection");
+        let reply = proc.channel().recv_frame().expect("recv DACL probe report");
+        let report: DesktopScratchProbeReport =
+            serde_json::from_slice(reply.payload()).expect("parse DACL probe report");
+        let child_sid = report
+            .appcontainer_sid
+            .clone()
+            .expect("child must report AppContainer package SID");
+
+        let scratch_dacl = inspect_path_dacl(scratch_dir.path()).expect("inspect scratch DACL");
+        let status = proc.terminate_and_reap().expect("reap DACL probe child");
+        assert!(status.reaped);
+
+        assert!(
+            scratch_dacl.dacl_protected,
+            "AppContainer scratch dir MUST have SE_DACL_PROTECTED set"
+        );
+        assert!(
+            !scratch_dacl.has_inherited_ace,
+            "AppContainer scratch dir MUST NOT retain inherited parent ACEs"
+        );
+        let scratch_sids: BTreeSet<String> = scratch_dacl.ace_sids.iter().cloned().collect();
+        let expected_scratch_sids: BTreeSet<String> = [
+            host_user_sid,
+            "S-1-5-18".to_owned(),
+            "S-1-5-32-544".to_owned(),
+            child_sid,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            scratch_sids, expected_scratch_sids,
+            "AppContainer scratch DACL must grant access strictly to host user, SYSTEM, Administrators, and target AppContainer SID"
+        );
+        for forbidden_sid in ["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-15-2-1"] {
+            assert!(
+                !scratch_sids.contains(forbidden_sid),
+                "AppContainer scratch DACL must NOT include broad SID {forbidden_sid}"
             );
         }
     }
