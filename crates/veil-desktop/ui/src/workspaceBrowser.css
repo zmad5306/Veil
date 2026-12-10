@@ -691,6 +691,7 @@
 .hub-details-actions {
   display: flex;
   flex-direction: column;
+  gap: 8px;
 }
 
 /* Conflict Strip & Auth/Locked Callouts */

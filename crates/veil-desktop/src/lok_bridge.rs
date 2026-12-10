@@ -147,6 +147,7 @@ const fn lok_error_reason_code(err: &DesktopError) -> &'static str {
         DesktopError::Storage(_) => "storage_error",
         DesktopError::Core(_) => "validation_error",
         DesktopError::Sandbox(_) => "sandbox_error",
+        DesktopError::SharePartialFailure(_) => "share_partial_failure",
         DesktopError::Runtime(_) => "runtime_error",
     }
 }

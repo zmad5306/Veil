@@ -264,6 +264,62 @@ export interface CreatedDocumentDto {
   wk_version?: number;
 }
 
+export type DocumentShareRole = "viewer" | "editor";
+
+export interface DocumentAccessGrantDto {
+  user_id: string;
+  role: string;
+  granted_by: string;
+  granted_at: string;
+}
+
+export interface ListDocumentAccessRequest {
+  workspace_id: string;
+  resource_id: string;
+}
+
+export interface DocumentAccessListDto {
+  workspace_id: string;
+  resource_id: string;
+  document_grants: DocumentAccessGrantDto[];
+  workspace_members: DocumentAccessGrantDto[];
+}
+
+export interface ShareDocumentWithUserRequest {
+  workspace_id: string;
+  resource_id: string;
+  recipient_user_id: string;
+  role: DocumentShareRole;
+  device_id?: string;
+}
+
+export interface ShareDocumentWithUserResponseDto {
+  workspace_id: string;
+  resource_id: string;
+  recipient_user_id: string;
+  role: DocumentShareRole;
+  key_version: number;
+  shared_envelopes: number;
+  pq_protected_devices: number;
+  classical_devices: number;
+}
+
+export interface RevokeDocumentAccessRequest {
+  workspace_id: string;
+  resource_id: string;
+  recipient_user_id: string;
+}
+
+export interface RevokeDocumentAccessResponseDto {
+  workspace_id: string;
+  resource_id: string;
+  recipient_user_id: string;
+  revoked: boolean;
+  revoked_envelopes: number;
+  has_inherited_workspace_role: boolean;
+  inherited_workspace_role?: string;
+}
+
 export interface SetWindowFullscreenRequest {
   fullscreen: boolean;
 }
@@ -384,6 +440,28 @@ export function createOfficeDocument(
   return invoke<CreatedDocumentDto>("create_office_document", { request });
 }
 
+export function listDocumentAccess(
+  request: ListDocumentAccessRequest,
+): Promise<DocumentAccessListDto> {
+  return invoke<DocumentAccessListDto>("list_document_access", { request });
+}
+
+export function shareDocumentWithUser(
+  request: ShareDocumentWithUserRequest,
+): Promise<ShareDocumentWithUserResponseDto> {
+  return invoke<ShareDocumentWithUserResponseDto>("share_document_with_user", {
+    request,
+  });
+}
+
+export function revokeDocumentAccess(
+  request: RevokeDocumentAccessRequest,
+): Promise<RevokeDocumentAccessResponseDto> {
+  return invoke<RevokeDocumentAccessResponseDto>("revoke_document_access", {
+    request,
+  });
+}
+
 export function setWindowFullscreen(
   request: SetWindowFullscreenRequest,
 ): Promise<void> {
@@ -489,11 +567,34 @@ export function isVaultLockedError(err: unknown): boolean {
   return parsed?.code === "vault_locked";
 }
 
+const ACCOUNT_INACTIVE_ERROR_CODES = new Set([
+  "ACCOUNT_SUSPENDED",
+  "ACCOUNT_REVOKED",
+]);
+
+const SESSION_ENDED_ERROR_CODES = new Set([
+  "session_locked",
+  "not_authenticated",
+  "SESSION_EXPIRED",
+  "SESSION_REVOKED",
+  "SESSION_INVALID",
+  "UNAUTHORIZED",
+  "ACCOUNT_SUSPENDED",
+  "ACCOUNT_REVOKED",
+]);
+
 export function isSessionEndedError(err: unknown): boolean {
   const parsed = parseIpcError(err);
-  return (
-    parsed?.code === "session_locked" || parsed?.code === "not_authenticated"
-  );
+  if (!parsed) {
+    return false;
+  }
+  if (
+    INVALID_TOTP_ERROR_CODES.has(parsed.code) ||
+    parsed.code === "INVALID_CREDENTIALS"
+  ) {
+    return false;
+  }
+  return parsed.status === 401 || SESSION_ENDED_ERROR_CODES.has(parsed.code);
 }
 
 const SESSION_REFRESH_AUTH_ERROR_CODES = new Set([
@@ -528,6 +629,32 @@ export function isWrongPassphraseError(err: unknown): boolean {
 export function isInvalidTotpCodeError(err: unknown): boolean {
   const parsed = parseIpcError(err);
   return parsed !== null && INVALID_TOTP_ERROR_CODES.has(parsed.code);
+}
+
+const FORBIDDEN_ERROR_CODES = new Set([
+  "FORBIDDEN",
+  "forbidden",
+  "ADMIN_REQUIRED",
+  "capability_denied",
+  "ROLE_INSUFFICIENT",
+  "NO_ROLE_ASSIGNMENT",
+  "EXPLICIT_ABAC_DENY",
+  "ABAC_POLICY_NOT_SATISFIED",
+]);
+
+export function isForbiddenError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return false;
+  }
+  if (
+    isTotpStepUpError(err) ||
+    parsed.code === "TOTP_ENROLLMENT_REQUIRED" ||
+    ACCOUNT_INACTIVE_ERROR_CODES.has(parsed.code)
+  ) {
+    return false;
+  }
+  return parsed.status === 403 || FORBIDDEN_ERROR_CODES.has(parsed.code);
 }
 
 export function formatFriendlyAuthError(

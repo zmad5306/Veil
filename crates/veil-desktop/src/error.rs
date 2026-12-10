@@ -98,6 +98,10 @@ pub enum DesktopError {
     #[error("sandbox error: {0}")]
     Sandbox(#[from] SandboxError),
 
+    /// Document sharing persisted encrypted access, but a follow-up permission update failed.
+    #[error("share partial failure: {0}")]
+    SharePartialFailure(String),
+
     /// Tauri desktop runtime initialization or event loop failure.
     #[error("desktop runtime error: {0}")]
     Runtime(String),
@@ -212,6 +216,7 @@ impl DesktopError {
             Self::Storage(_) => "storage_error",
             Self::Core(_) => "validation_error",
             Self::Sandbox(_) => "sandbox_error",
+            Self::SharePartialFailure(_) => "share_partial_failure",
             Self::Runtime(_) => "runtime_error",
         }
     }

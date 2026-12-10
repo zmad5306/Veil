@@ -252,6 +252,12 @@ export interface WorkspaceBrowserHostCallbacks {
     },
   ) => Promise<boolean | void> | void;
   onCloseDocument: (documentSessionId: string) => Promise<void>;
+  onShareDocument?: (target: {
+    workspaceId: string;
+    resourceId: string;
+    filename: string;
+    deviceId?: string;
+  }) => void | Promise<void>;
   onRenameItem?: (item: HubListItem, newName: string) => Promise<void>;
   onDeleteItem?: (item: HubListItem) => Promise<void>;
   onTreeUpdated?: (tree: WorkspaceTreeDto | null) => void;
@@ -2194,6 +2200,23 @@ export class WorkspaceBrowserController {
       this.setDetailsOpen(true);
     });
 
+    if (item.kind === "file" && item.resourceId && this.host.onShareDocument) {
+      const resourceId = item.resourceId;
+      addItem("share", "Share…", () => {
+        if (this.host.isDisplayProtectionBlocked?.()) {
+          this.purgeUiState(false);
+          this.host.requestRender();
+          return;
+        }
+        void this.host.onShareDocument?.({
+          workspaceId: tree.workspace_id,
+          resourceId,
+          filename: item.name,
+          deviceId: this.deviceIdInput.trim() || undefined,
+        });
+      });
+    }
+
     const isReadOnly = item.effectivePermission !== "edit";
     addItem(
       "rename",
@@ -2444,6 +2467,31 @@ export class WorkspaceBrowserController {
       this.triggerPrimaryItemAction(selected, tree);
     });
     footerAction.appendChild(actionBtn);
+
+    if (!model.isFolder && selected.resourceId && this.host.onShareDocument) {
+      const resourceId = selected.resourceId;
+      const shareBtn = el("button", "btn btn-secondary");
+      shareBtn.type = "button";
+      shareBtn.disabled = this.host.isBusy();
+      shareBtn.setAttribute("data-details-action", "share");
+      shareBtn.appendChild(createNavIcon("share", "veil-icon-sm"));
+      shareBtn.appendChild(el("span", undefined, "Share…"));
+      shareBtn.addEventListener("click", () => {
+        if (this.host.isDisplayProtectionBlocked?.()) {
+          this.purgeUiState(false);
+          this.host.requestRender();
+          return;
+        }
+        void this.host.onShareDocument?.({
+          workspaceId: tree.workspace_id,
+          resourceId,
+          filename: selected.name,
+          deviceId: this.deviceIdInput.trim() || undefined,
+        });
+      });
+      footerAction.appendChild(shareBtn);
+    }
+
     drawer.appendChild(footerAction);
 
     host.appendChild(drawer);
