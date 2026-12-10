@@ -161,7 +161,11 @@ async fn run_cmd(
 #[tokio::test]
 async fn cli_update_retains_staged_blob_on_ambiguous_502_deletes_on_409_and_escapes_ansi_bidi() {
     let test_clock = Arc::new(TestClock::new(Utc::now()));
-    let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+    let mut config = ServerConfig::from_lookup(|key| match key {
+        "VEIL_TOTP_ENCRYPTION_KEY" => Some("42".repeat(32)),
+        _ => None,
+    })
+    .unwrap();
     config.argon2 = Argon2Config::fast_for_tests();
     config.totp_encryption_key = SecretBytes32::new([0x42u8; 32]);
     config.using_dev_totp_key = false;
@@ -246,8 +250,8 @@ async fn cli_update_retains_staged_blob_on_ambiguous_502_deletes_on_409_and_esca
         &config_dir,
         &sync_root,
         true,
-        &["totp", "enroll"],
-        vec![],
+        &["totp", "enroll", "--password-stdin"],
+        vec!["CorrectHorseBatteryStaple!2026"],
         Arc::clone(&cli_clock),
     )
     .await
