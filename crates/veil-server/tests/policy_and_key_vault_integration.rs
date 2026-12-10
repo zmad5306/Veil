@@ -57,15 +57,21 @@ struct PolicyVaultTestServer {
 
 impl PolicyVaultTestServer {
     async fn spawn() -> Self {
+        Self::spawn_with_config(|_| {}).await
+    }
+
+    async fn spawn_with_config(customize: impl FnOnce(&mut ServerConfig)) -> Self {
         let initial_time = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).single().unwrap();
         let clock = Arc::new(TestClock::new(initial_time));
         let identity_store = Arc::new(InMemoryIdentityStore::new());
         let policy_store = Arc::new(InMemoryPolicyStore::new());
-        let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
         let bootstrap_token = "veil_policy_vault_bootstrap_secret_99".to_owned();
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "3c".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x3c; 32]);
         config.using_dev_totp_key = false;
@@ -73,6 +79,11 @@ impl PolicyVaultTestServer {
         config.refresh_token_ttl_secs = 900;
         config.step_up_ttl_secs = 300;
         config.admin_bootstrap_token = Some(SecretString::new(bootstrap_token.clone()));
+        customize(&mut config);
+
+        let key_vault = Arc::new(InMemoryKeyVaultStore::with_max_devices_per_user(
+            config.max_devices_per_user,
+        ));
 
         let state = AppState::with_stores(
             Arc::new(config),
@@ -90,7 +101,11 @@ impl PolicyVaultTestServer {
             .unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         Self {
@@ -176,6 +191,7 @@ impl PolicyVaultTestServer {
             .client
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access)
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
@@ -367,6 +383,11 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         .await
         .unwrap();
     assert_eq!(dup_same.status(), StatusCode::CONFLICT);
+    let dup_same_body: Value = dup_same.json().await.unwrap();
+    assert_eq!(
+        cross_body["error"], dup_same_body["error"],
+        "cross-user and same-user duplicate device_id conflicts must return identical error payloads"
+    );
 
     // 4. GET /v1/devices lists Alice's device.
     let list_resp: Value = srv
@@ -436,7 +457,7 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
     assert_eq!(unauthorized_body["error"]["code"], "NO_ROLE_ASSIGNMENT");
     assert!(unauthorized_body.get("envelopes").is_none());
 
-    // Bob cannot revoke Alice's device.
+    // Bob cannot revoke Alice's device (normalized to 404 NOT_FOUND for non-admins to hide existence).
     let bob_revoke = srv
         .client
         .post(srv.url("/v1/devices/dev_alice_laptop/revoke"))
@@ -445,7 +466,9 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         .send()
         .await
         .unwrap();
-    assert_eq!(bob_revoke.status(), StatusCode::FORBIDDEN);
+    assert_eq!(bob_revoke.status(), StatusCode::NOT_FOUND);
+    let bob_revoke_body: Value = bob_revoke.json().await.unwrap();
+    assert_eq!(bob_revoke_body["error"]["code"], "NOT_FOUND");
 
     // 6. Alice revokes her device -> atomically cascade-revokes active wrapped envelopes.
     let revoke_resp = srv
@@ -485,8 +508,9 @@ async fn device_enrollment_validation_listing_conflicts_and_cascade_revocation()
         }
     ));
 
-    // Audit chain recorded enrollment, posture update, denied retrieval, and revocation cleanly.
-    assert_eq!(srv.audit_store.verify_chain().await.unwrap(), 4);
+    // Audit chain recorded enrollment, posture update, denied retrieval, denied foreign device
+    // revoke, and Alice's revocation cleanly.
+    assert_eq!(srv.audit_store.verify_chain().await.unwrap(), 5);
 }
 
 #[tokio::test]
@@ -2184,14 +2208,14 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                     wrapped_dek_id: Uuid::new_v4(),
                     workspace_id: ws.clone(),
                     resource_id: res.clone(),
-                    key_version: 3,
+                    key_version: 2,
                     wk_version: 2,
                     wrap_algorithm: CipherSuite::Aes256Gcm,
                     payload_cipher_suite: CipherSuite::Aes256Gcm,
                     nonce: [0x41; 12],
                     wrapped_dek_ciphertext: vec![0x42; 32],
                     integrity_tag: [0x43; 16],
-                    aad_context: b"editor-lazy-v3".to_vec(),
+                    aad_context: b"editor-lazy-v2".to_vec(),
                     status: WrappedEnvelopeStatus::Active,
                     created_at: now,
                     revoked_at: None,
@@ -2200,8 +2224,8 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 v.rotate_resource_workspace_wrapped_dek(
                     &ws,
                     &res,
-                    BlobId::new(format!("blob_cas_v3_editor_{round}")).unwrap(),
-                    3,
+                    BlobId::new(format!("blob_cas_v2_editor_{round}")).unwrap(),
+                    2,
                     Some(1),
                     true,
                     false,
@@ -2227,6 +2251,10 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
             .unwrap();
         if owner_res.is_ok() {
             assert_eq!(final_doc.current_key_version, 2);
+            assert_eq!(
+                final_doc.current_blob_id.as_str(),
+                format!("blob_cas_v2_owner_{round}")
+            );
             assert!(matches!(
                 editor_res,
                 Err(ServerError::PolicyDenied {
@@ -2254,7 +2282,11 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 1
             );
         } else {
-            assert_eq!(final_doc.current_key_version, 3);
+            assert_eq!(final_doc.current_key_version, 2);
+            assert_eq!(
+                final_doc.current_blob_id.as_str(),
+                format!("blob_cas_v2_editor_{round}")
+            );
             assert!(matches!(
                 owner_res,
                 Err(ServerError::Conflict {
@@ -2262,15 +2294,15 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                     ..
                 })
             ));
-            // Now restrict the doc as Owner (v3 -> v4) and confirm Editor WITHOUT expected_current_key_version
+            // Now restrict the doc as Owner (v2 -> v3) and confirm Editor WITHOUT expected_current_key_version
             // is STILL blocked by `require_existing_team_pool = true` with 403 ROLE_INSUFFICIENT!
-            let restrict_v4_env = WrappedKeyEnvelopeRecord {
+            let restrict_v3_env = WrappedKeyEnvelopeRecord {
                 envelope_id: Uuid::new_v4(),
                 workspace_id: ws_id.clone(),
                 resource_id: race_doc.clone(),
                 recipient_user_id: user_id.clone(),
                 recipient_device_id: device_id.clone(),
-                key_version: 4,
+                key_version: 3,
                 wrap_algorithm: KeyWrapAlgorithm::X25519HkdfSha256Aes256Gcm,
                 payload_cipher_suite: CipherSuite::Aes256Gcm,
                 ephemeral_public_key: pk,
@@ -2278,7 +2310,7 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 nonce: [0x51; 12],
                 wrapped_key_ciphertext: vec![0x52; 32],
                 integrity_tag: [0x53; 16],
-                aad_context: b"owner-restrict-v4".to_vec(),
+                aad_context: b"owner-restrict-v3".to_vec(),
                 status: WrappedEnvelopeStatus::Active,
                 created_at: now,
                 revoked_at: None,
@@ -2287,10 +2319,10 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 .rotate_resource_keys(
                     &ws_id,
                     &race_doc,
-                    BlobId::new(format!("blob_cas_v4_owner_{round}")).unwrap(),
-                    4,
-                    Some(3),
-                    vec![restrict_v4_env],
+                    BlobId::new(format!("blob_cas_v3_owner_{round}")).unwrap(),
+                    3,
+                    Some(2),
+                    vec![restrict_v3_env],
                     now,
                 )
                 .await
@@ -2300,14 +2332,14 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 wrapped_dek_id: Uuid::new_v4(),
                 workspace_id: ws_id.clone(),
                 resource_id: race_doc.clone(),
-                key_version: 5,
+                key_version: 4,
                 wk_version: 2,
                 wrap_algorithm: CipherSuite::Aes256Gcm,
                 payload_cipher_suite: CipherSuite::Aes256Gcm,
                 nonce: [0x61; 12],
                 wrapped_dek_ciphertext: vec![0x62; 32],
                 integrity_tag: [0x63; 16],
-                aad_context: b"editor-blocked-v5".to_vec(),
+                aad_context: b"editor-blocked-v4".to_vec(),
                 status: WrappedEnvelopeStatus::Active,
                 created_at: now,
                 revoked_at: None,
@@ -2317,8 +2349,8 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                     .rotate_resource_workspace_wrapped_dek(
                         &ws_id,
                         &race_doc,
-                        BlobId::new(format!("blob_cas_v5_editor_{round}")).unwrap(),
-                        5,
+                        BlobId::new(format!("blob_cas_v4_editor_{round}")).unwrap(),
+                        4,
                         None,
                         true,
                         false,
@@ -2824,6 +2856,741 @@ async fn postgres_migration_0005_and_workspace_wrapped_dek_store_parity() {
                 .contains("chk_wrapped_key_envelopes_kem_ciphertext_consistency"),
             "expected chk_wrapped_key_envelopes_kem_ciphertext_consistency violation, got: {bad_env_consistency_err}"
         );
+
+        // --- Story #159 Migration 0008 + Postgres Store Parity ---
+        {
+            use sha2::{Digest as _, Sha256};
+            use veil_server::{
+                ExchangeSessionBinding, ExchangeSessionStore as _, IdentityStore as _,
+                PasswordRotation, PostgresExchangeSessionStore, PostgresIdentityStore,
+                SessionCreationLimits, TotpCommitOutcome,
+                store::{SessionRecord, StepUpRecord, TotpEnrollmentRecord, TotpRateLimitState},
+            };
+
+            let identity_store = PostgresIdentityStore::new(pool.clone());
+            let pg_user_id = UserId::new(format!("usr_pg159_{suffix}")).unwrap();
+            let pg_user_name = format!("pg159_{suffix}@veil.test");
+            identity_store
+                .create_account(veil_server::store::AccountRecord {
+                    user_id: pg_user_id.clone(),
+                    username: pg_user_name,
+                    password_hash: "$argon2id$v1".to_owned(),
+                    role: AccountRole::User,
+                    status: AccountStatus::Active,
+                    credentials_version: 1,
+                    created_at: now,
+                    updated_at: now,
+                    status_changed_at: None,
+                })
+                .await
+                .unwrap();
+
+            let derive_token_hash = |label: &str, idx: u8| -> [u8; 32] {
+                let mut hasher = Sha256::new();
+                hasher.update(suffix.as_bytes());
+                hasher.update(b":");
+                hasher.update(label.as_bytes());
+                hasher.update([idx]);
+                hasher.finalize().into()
+            };
+
+            let limits = SessionCreationLimits {
+                max_active_per_user: 2,
+                max_retained_per_user: 3,
+            };
+            let mk_sess = |sid: Uuid, idx: u8, ts: chrono::DateTime<Utc>| SessionRecord {
+                session_id: sid,
+                user_id: pg_user_id.clone(),
+                access_token_hash: derive_token_hash("access", idx),
+                refresh_token_hash: derive_token_hash("refresh", idx),
+                access_expires_at: ts + chrono::TimeDelta::seconds(900),
+                refresh_expires_at: ts + chrono::TimeDelta::seconds(3600),
+                revoked_at: None,
+                created_at: ts,
+                last_refreshed_at: None,
+            };
+
+            // 159.4: Stale credentials_version rejected atomically in create_session.
+            assert!(matches!(
+                identity_store
+                    .create_session(mk_sess(Uuid::new_v4(), 99, now), 99, limits)
+                    .await,
+                Err(ServerError::InvalidCredentials)
+            ));
+
+            // 159.7b: Create 4 sessions -> oldest deleted, 2nd revoked, newest 2 active.
+            let mut pg_sids = Vec::new();
+            for idx in 0..4u8 {
+                let sid = Uuid::new_v4();
+                let ts = now + chrono::TimeDelta::seconds(i64::from(idx) * 10);
+                identity_store
+                    .create_session(mk_sess(sid, idx, ts), 1, limits)
+                    .await
+                    .unwrap();
+                identity_store
+                    .create_step_up_assertion(StepUpRecord {
+                        assertion_id: Uuid::new_v4(),
+                        session_id: sid,
+                        user_id: pg_user_id.clone(),
+                        token_hash: derive_token_hash("step_up", idx),
+                        verified_time_step: i64::from(idx) + 1,
+                        issued_at: ts,
+                        expires_at: ts + chrono::TimeDelta::seconds(300),
+                        revoked_at: None,
+                    })
+                    .await
+                    .unwrap();
+                pg_sids.push(sid);
+            }
+            assert!(
+                identity_store
+                    .find_session_by_access_hash(&derive_token_hash("access", 0))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                identity_store
+                    .find_step_up_by_token_hash(&derive_token_hash("step_up", 0))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                identity_store
+                    .find_session_by_access_hash(&derive_token_hash("access", 1))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .revoked_at
+                    .is_some()
+            );
+            let active_sid = pg_sids[3];
+
+            // 159.5 + 159.2: Conditional upsert_totp_enrollment + generation-guarded success/failure.
+            let mk_pg_totp = |sid: Uuid| TotpEnrollmentRecord {
+                user_id: pg_user_id.clone(),
+                encrypted_seed: vec![0xAAu8; 36],
+                seed_nonce: [0xBBu8; 12],
+                key_version: 1,
+                enrollment_generation: 1,
+                confirmed: false,
+                last_used_time_step: None,
+                failed_attempts: 0,
+                window_started_at: None,
+                locked_until: None,
+                created_at: now,
+                updated_at: now,
+                confirmed_at: None,
+                enrolled_by_session_id: Some(sid),
+                pending_expires_at: Some(now + chrono::TimeDelta::seconds(300)),
+            };
+            let g1 = identity_store
+                .upsert_totp_enrollment(mk_pg_totp(pg_sids[2]), 1, now)
+                .await
+                .unwrap();
+            assert_eq!(g1, 1);
+            // Stale credentials_version and nonexistent session fail closed atomically.
+            assert!(matches!(
+                identity_store
+                    .upsert_totp_enrollment(mk_pg_totp(active_sid), 99, now)
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "CREDENTIALS_CONFLICT",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                identity_store
+                    .upsert_totp_enrollment(mk_pg_totp(Uuid::new_v4()), 1, now)
+                    .await,
+                Err(ServerError::SessionInvalid)
+            ));
+            let g2 = identity_store
+                .upsert_totp_enrollment(mk_pg_totp(active_sid), 1, now)
+                .await
+                .unwrap();
+            assert_eq!(g2, 2);
+            assert_eq!(
+                identity_store
+                    .record_totp_failure(&pg_user_id, g1, now, 3, 300)
+                    .await
+                    .unwrap(),
+                TotpRateLimitState::EnrollmentChanged
+            );
+            assert_eq!(
+                identity_store
+                    .record_totp_success(&pg_user_id, g1, Some(pg_sids[2]), 500, true, now)
+                    .await
+                    .unwrap(),
+                TotpCommitOutcome::EnrollmentChanged
+            );
+            assert_eq!(
+                identity_store
+                    .record_totp_success(&pg_user_id, g2, Some(pg_sids[2]), 500, true, now)
+                    .await
+                    .unwrap(),
+                TotpCommitOutcome::PendingSessionMismatch
+            );
+            assert_eq!(
+                identity_store
+                    .record_totp_success(&pg_user_id, g2, Some(active_sid), 500, true, now)
+                    .await
+                    .unwrap(),
+                TotpCommitOutcome::Accepted
+            );
+            assert!(matches!(
+                identity_store
+                    .upsert_totp_enrollment(mk_pg_totp(active_sid), 1, now)
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "TOTP_ALREADY_ENROLLED",
+                    ..
+                })
+            ));
+
+            // 159.4 + 159.3: rotate_password_hash guards credentials_version & live confirmed-TOTP step-up.
+            let pg_step_up_id = Uuid::new_v4();
+            identity_store
+                .create_step_up_assertion(veil_server::store::StepUpRecord {
+                    assertion_id: pg_step_up_id,
+                    session_id: active_sid,
+                    user_id: pg_user_id.clone(),
+                    token_hash: [0x99u8; 32],
+                    verified_time_step: 500,
+                    issued_at: now,
+                    expires_at: now + chrono::TimeDelta::seconds(300),
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                identity_store
+                    .rotate_password_hash(PasswordRotation {
+                        user_id: pg_user_id.clone(),
+                        expected_credentials_version: 99,
+                        new_password_hash: "$argon2id$v2".to_owned(),
+                        keep_session_id: active_sid,
+                        step_up_assertion_id: Some(pg_step_up_id),
+                        now,
+                    })
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "CREDENTIALS_CONFLICT",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                identity_store
+                    .rotate_password_hash(PasswordRotation {
+                        user_id: pg_user_id.clone(),
+                        expected_credentials_version: 1,
+                        new_password_hash: "$argon2id$v2".to_owned(),
+                        keep_session_id: active_sid,
+                        step_up_assertion_id: None,
+                        now,
+                    })
+                    .await,
+                Err(ServerError::TotpStepUpRequired)
+            ));
+            assert!(matches!(
+                identity_store
+                    .rotate_password_hash(PasswordRotation {
+                        user_id: pg_user_id.clone(),
+                        expected_credentials_version: 1,
+                        new_password_hash: "$argon2id$v2".to_owned(),
+                        keep_session_id: active_sid,
+                        step_up_assertion_id: Some(pg_step_up_id),
+                        now: now + chrono::TimeDelta::seconds(301),
+                    })
+                    .await,
+                Err(ServerError::TotpStepUpExpired)
+            ));
+            let (rotated_ver, _) = identity_store
+                .rotate_password_hash(PasswordRotation {
+                    user_id: pg_user_id.clone(),
+                    expected_credentials_version: 1,
+                    new_password_hash: "$argon2id$v2".to_owned(),
+                    keep_session_id: active_sid,
+                    step_up_assertion_id: Some(pg_step_up_id),
+                    now,
+                })
+                .await
+                .unwrap();
+            assert_eq!(rotated_ver, 2);
+
+            // 159.7c: PostgresKeyVaultStore pagination + per-user device quota.
+            let pg_kv_capped = PostgresKeyVaultStore::with_max_devices_per_user(pool.clone(), 2);
+            let d1 = DeviceId::new(format!("dev_pg159_1_{suffix}")).unwrap();
+            let d2 = DeviceId::new(format!("dev_pg159_2_{suffix}")).unwrap();
+            let d3 = DeviceId::new(format!("dev_pg159_3_{suffix}")).unwrap();
+            for (idx, did) in [&d1, &d2].iter().enumerate() {
+                pg_kv_capped
+                    .register_device_key(veil_server::DevicePublicKeyRecord {
+                        device_id: (*did).clone(),
+                        user_id: pg_user_id.clone(),
+                        public_key_x25519: [0x41 + u8::try_from(idx).unwrap(); 32],
+                        public_key_mlkem768: None,
+                        algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
+                        trust_posture: DeviceTrustPosture::Trusted,
+                        hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                        label: None,
+                        status: DeviceKeyStatus::Active,
+                        enrolled_at: now + chrono::TimeDelta::seconds(i64::try_from(idx).unwrap()),
+                        revoked_at: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                pg_kv_capped
+                    .register_device_key(veil_server::DevicePublicKeyRecord {
+                        device_id: d1.clone(),
+                        user_id: pg_user_id.clone(),
+                        public_key_x25519: [0x44; 32],
+                        public_key_mlkem768: None,
+                        algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
+                        trust_posture: DeviceTrustPosture::Trusted,
+                        hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                        label: None,
+                        status: DeviceKeyStatus::Active,
+                        enrolled_at: now + chrono::TimeDelta::seconds(4),
+                        revoked_at: None,
+                    })
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "DEVICE_QUOTA_EXCEEDED",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                pg_kv_capped
+                    .register_device_key(veil_server::DevicePublicKeyRecord {
+                        device_id: d3,
+                        user_id: pg_user_id.clone(),
+                        public_key_x25519: [0x45; 32],
+                        public_key_mlkem768: None,
+                        algorithm: veil_server::DevicePublicKeyAlgorithm::X25519,
+                        trust_posture: DeviceTrustPosture::Trusted,
+                        hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+                        label: None,
+                        status: DeviceKeyStatus::Active,
+                        enrolled_at: now + chrono::TimeDelta::seconds(5),
+                        revoked_at: None,
+                    })
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "DEVICE_QUOTA_EXCEEDED",
+                    ..
+                })
+            ));
+            let pg_active_res = pg_kv_capped
+                .list_active_envelope_resources_for_user(&ws_id, &pg_user_id)
+                .await
+                .unwrap();
+            assert_eq!(pg_active_res, Vec::<ResourceId>::new());
+            let pg_page = pg_kv_capped
+                .list_user_devices_paginated(&pg_user_id, true, 1, 0)
+                .await
+                .unwrap();
+            assert_eq!(pg_page.devices.len(), 1);
+            assert!(pg_page.has_more);
+            assert_eq!(pg_page.next_offset, Some(1));
+
+            // 159.7a: PostgresExchangeSessionStore capacity cap + consumed/expired reclamation.
+            sqlx::query("DELETE FROM ephemeral_exchange_sessions")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let pg_ex = PostgresExchangeSessionStore::with_max_sessions(pool.clone(), 2);
+            let ex1 = pg_ex
+                .create_session(
+                    pg_user_id.clone(),
+                    active_sid,
+                    d1.clone(),
+                    ws_id.clone(),
+                    pq_res_id.clone(),
+                    now,
+                    60,
+                )
+                .await
+                .unwrap();
+            let _ex2 = pg_ex
+                .create_session(
+                    pg_user_id.clone(),
+                    active_sid,
+                    d1.clone(),
+                    ws_id.clone(),
+                    pq_res_id.clone(),
+                    now,
+                    60,
+                )
+                .await
+                .unwrap();
+            let ex3_err = pg_ex
+                .create_session(
+                    pg_user_id.clone(),
+                    active_sid,
+                    d1.clone(),
+                    ws_id.clone(),
+                    pq_res_id.clone(),
+                    now,
+                    60,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                ex3_err,
+                ServerError::TooManyRequests {
+                    code: "EXCHANGE_SESSION_CAPACITY_EXCEEDED",
+                    ..
+                }
+            ));
+            // Consuming ex1 frees capacity via consumed-row reclamation when at cap.
+            let consumed = pg_ex
+                .consume_session(&ExchangeSessionBinding {
+                    exchange_session_id: ex1.exchange_session_id,
+                    expected_nonce: &ex1.retrieval_nonce,
+                    user_id: &pg_user_id,
+                    session_id: active_sid,
+                    device_id: &d1,
+                    workspace_id: &ws_id,
+                    resource_id: &pq_res_id,
+                    now,
+                })
+                .await
+                .unwrap();
+            assert!(consumed.is_ok());
+            let _ex3_ok = pg_ex
+                .create_session(
+                    pg_user_id.clone(),
+                    active_sid,
+                    d1.clone(),
+                    ws_id.clone(),
+                    pq_res_id.clone(),
+                    now,
+                    60,
+                )
+                .await
+                .unwrap();
+        }
+
+        // --- Story #160 Postgres Store Parity (Items 160.5 & 160.6) ---
+        {
+            use veil_server::{
+                AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, IdentityStore as _,
+                PostgresIdentityStore, WorkspaceRoleAssignment,
+            };
+
+            let pg_identity = PostgresIdentityStore::new(pool.clone());
+            let pg_policy = Arc::new(veil_server::PostgresPolicyStore::new(pool.clone()));
+            let pg_owner1 = UserId::new(format!("usr_pg160_o1_{suffix}")).unwrap();
+            let pg_owner2 = UserId::new(format!("usr_pg160_o2_{suffix}")).unwrap();
+            let pg_ws_admin = UserId::new(format!("usr_pg160_adm_{suffix}")).unwrap();
+            let pg_ws160 = WorkspaceId::new(format!("ws_pg160_atomic_{suffix}")).unwrap();
+            let pg_doc160 = ResourceId::new(format!("res_pg160_doc_{suffix}")).unwrap();
+
+            for (uid, uname) in [
+                (&pg_owner1, format!("pg160_o1_{suffix}@veil.test")),
+                (&pg_owner2, format!("pg160_o2_{suffix}@veil.test")),
+                (&pg_ws_admin, format!("pg160_adm_{suffix}@veil.test")),
+            ] {
+                pg_identity
+                    .create_account(veil_server::store::AccountRecord {
+                        user_id: uid.clone(),
+                        username: uname,
+                        password_hash: "$argon2id$v1".to_owned(),
+                        role: AccountRole::User,
+                        status: AccountStatus::Active,
+                        credentials_version: 1,
+                        created_at: now,
+                        updated_at: now,
+                        status_changed_at: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            for uid in [&pg_owner1, &pg_owner2] {
+                pg_policy
+                    .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                        actor_is_global_admin: true,
+                        assignment: WorkspaceRoleAssignment {
+                            workspace_id: pg_ws160.clone(),
+                            resource_id: None,
+                            user_id: uid.clone(),
+                            role: WorkspaceRole::Owner,
+                            granted_by: uid.clone(),
+                            granted_at: now,
+                            revoked_at: None,
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            pg_policy
+                .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                    actor_is_global_admin: true,
+                    assignment: WorkspaceRoleAssignment {
+                        workspace_id: pg_ws160.clone(),
+                        resource_id: None,
+                        user_id: pg_ws_admin.clone(),
+                        role: WorkspaceRole::Admin,
+                        granted_by: pg_owner1.clone(),
+                        granted_at: now,
+                        revoked_at: None,
+                    },
+                })
+                .await
+                .unwrap();
+
+            // 160.5 parity: WorkspaceAdmin cannot assign or revoke resource-scoped roles on a workspace Owner.
+            assert!(matches!(
+                pg_policy
+                    .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                        actor_is_global_admin: false,
+                        assignment: WorkspaceRoleAssignment {
+                            workspace_id: pg_ws160.clone(),
+                            resource_id: Some(pg_doc160.clone()),
+                            user_id: pg_owner1.clone(),
+                            role: WorkspaceRole::Viewer,
+                            granted_by: pg_ws_admin.clone(),
+                            granted_at: now,
+                            revoked_at: None,
+                        },
+                    })
+                    .await,
+                Err(ServerError::PolicyDenied {
+                    code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                    ..
+                })
+            ));
+            // Owner CAN assign a resource-scoped role on self; WorkspaceAdmin still cannot revoke it.
+            pg_policy
+                .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                    actor_is_global_admin: false,
+                    assignment: WorkspaceRoleAssignment {
+                        workspace_id: pg_ws160.clone(),
+                        resource_id: Some(pg_doc160.clone()),
+                        user_id: pg_owner1.clone(),
+                        role: WorkspaceRole::Editor,
+                        granted_by: pg_owner1.clone(),
+                        granted_at: now,
+                        revoked_at: None,
+                    },
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                pg_policy
+                    .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                        actor_user_id: pg_ws_admin.clone(),
+                        actor_is_global_admin: false,
+                        workspace_id: pg_ws160.clone(),
+                        resource_id: Some(pg_doc160.clone()),
+                        target_user_id: pg_owner1.clone(),
+                        workspace_only: false,
+                        now,
+                    })
+                    .await,
+                Err(ServerError::PolicyDenied {
+                    code: "INSUFFICIENT_ROLE_PRIVILEGE",
+                    ..
+                })
+            ));
+            assert!(
+                pg_policy
+                    .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                        actor_user_id: pg_owner1.clone(),
+                        actor_is_global_admin: false,
+                        workspace_id: pg_ws160.clone(),
+                        resource_id: Some(pg_doc160),
+                        target_user_id: pg_owner1.clone(),
+                        workspace_only: false,
+                        now,
+                    })
+                    .await
+                    .unwrap()
+            );
+
+            // Concurrent last-owner demotion barrier race on live Postgres advisory lock.
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let t1 = {
+                let p = Arc::clone(&pg_policy);
+                let b = Arc::clone(&barrier);
+                let ws = pg_ws160.clone();
+                let u = pg_owner1.clone();
+                tokio::spawn(async move {
+                    b.wait().await;
+                    p.assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                        actor_is_global_admin: false,
+                        assignment: WorkspaceRoleAssignment {
+                            workspace_id: ws,
+                            resource_id: None,
+                            user_id: u.clone(),
+                            role: WorkspaceRole::Admin,
+                            granted_by: u,
+                            granted_at: now,
+                            revoked_at: None,
+                        },
+                    })
+                    .await
+                })
+            };
+            let t2 = {
+                let p = Arc::clone(&pg_policy);
+                let b = Arc::clone(&barrier);
+                let ws = pg_ws160.clone();
+                let u = pg_owner2.clone();
+                tokio::spawn(async move {
+                    b.wait().await;
+                    p.assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                        actor_is_global_admin: false,
+                        assignment: WorkspaceRoleAssignment {
+                            workspace_id: ws,
+                            resource_id: None,
+                            user_id: u.clone(),
+                            role: WorkspaceRole::Admin,
+                            granted_by: u,
+                            granted_at: now,
+                            revoked_at: None,
+                        },
+                    })
+                    .await
+                })
+            };
+            let (r1, r2) = tokio::join!(t1, t2);
+            let (r1, r2) = (r1.unwrap(), r2.unwrap());
+            assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
+            let loser_err = if r1.is_err() {
+                r1.unwrap_err()
+            } else {
+                r2.unwrap_err()
+            };
+            assert!(matches!(
+                loser_err,
+                ServerError::Conflict {
+                    code: "LAST_WORKSPACE_OWNER",
+                    ..
+                }
+            ));
+
+            // Reserved manifest rejection in PostgresPolicyStore atomic revoke.
+            assert!(matches!(
+                pg_policy
+                    .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                        actor_user_id: pg_owner1.clone(),
+                        actor_is_global_admin: true,
+                        workspace_id: pg_ws160.clone(),
+                        resource_id: Some(ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID).unwrap()),
+                        target_user_id: pg_owner2.clone(),
+                        workspace_only: false,
+                        now,
+                    })
+                    .await,
+                Err(ServerError::BadRequest {
+                    code: "RESERVED_MANIFEST_RESOURCE_ID",
+                    ..
+                })
+            ));
+
+            // 160.6a: Postgres exact successor + exhaustion parity.
+            let pg_step_res = ResourceId::new(format!("res_pg160_step_{suffix}")).unwrap();
+            let pg_step_record = OpaqueResourceRecord {
+                workspace_id: ws_id.clone(),
+                resource_id: pg_step_res.clone(),
+                current_blob_id: BlobId::new(format!("blob_pg160_step_v1_{suffix}")).unwrap(),
+                current_key_version: 1,
+                classification_tags: vec![],
+                created_by: user_id.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            let pg_step_env_v1 =
+                make_envelope(&ws_id, &pg_step_res, &user_id, &device_id, 1, 0x21, now);
+            vault
+                .create_resource_with_envelopes(pg_step_record, vec![pg_step_env_v1])
+                .await
+                .unwrap();
+            let pg_jump_env =
+                make_envelope(&ws_id, &pg_step_res, &user_id, &device_id, 3, 0x22, now);
+            assert!(matches!(
+                vault
+                    .rotate_resource_keys(
+                        &ws_id,
+                        &pg_step_res,
+                        BlobId::new(format!("blob_pg160_step_v3_{suffix}")).unwrap(),
+                        3,
+                        Some(1),
+                        vec![pg_jump_env],
+                        now,
+                    )
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "INVALID_KEY_VERSION_STEP",
+                    ..
+                })
+            ));
+
+            let pg_max_res = ResourceId::new(format!("res_pg160_max_{suffix}")).unwrap();
+            let pg_max_record = OpaqueResourceRecord {
+                workspace_id: ws_id.clone(),
+                resource_id: pg_max_res.clone(),
+                current_blob_id: BlobId::new(format!("blob_pg160_max_{suffix}")).unwrap(),
+                current_key_version: i32::MAX as u32,
+                classification_tags: vec![],
+                created_by: user_id.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            vault.create_opaque_resource(pg_max_record).await.unwrap();
+            let pg_overflow_ver = (i32::MAX as u32) + 1;
+            let pg_overflow_env = make_envelope(
+                &ws_id,
+                &pg_max_res,
+                &user_id,
+                &device_id,
+                pg_overflow_ver,
+                0x23,
+                now,
+            );
+            assert!(matches!(
+                vault
+                    .rotate_resource_keys(
+                        &ws_id,
+                        &pg_max_res,
+                        BlobId::new(format!("blob_pg160_ovf_{suffix}")).unwrap(),
+                        pg_overflow_ver,
+                        None,
+                        vec![pg_overflow_env],
+                        now,
+                    )
+                    .await,
+                Err(ServerError::Conflict {
+                    code: "KEY_VERSION_EXHAUSTED",
+                    ..
+                })
+            ));
+
+            // 160.6b: Postgres active-epoch projection methods parity.
+            let pg_posture = vault
+                .summarize_envelope_epoch_posture(&ws_id, &pq_res_id, 1)
+                .await
+                .unwrap();
+            assert!(pg_posture.all_active_envelopes_pq_hybrid());
+            let pg_recips = vault
+                .list_active_epoch_recipient_user_ids(&ws_id, &pq_res_id, 1)
+                .await
+                .unwrap();
+            assert_eq!(pg_recips, vec![user_id.clone()]);
+            let pg_dev_envs = vault
+                .list_active_envelopes_for_device_version(
+                    &ws_id, &pq_res_id, &user_id, &pq_dev_id, 1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(pg_dev_envs.len(), 1);
+        }
     }
 }
 
@@ -3007,4 +3774,1795 @@ async fn in_memory_key_vault_envelope_id_uniqueness_revoked_slot_and_role_cascad
             .len(),
         0
     );
+}
+
+#[tokio::test]
+async fn device_inventory_listing_is_bounded_paginated_and_enforces_per_user_quota() {
+    let srv = PolicyVaultTestServer::spawn_with_config(|cfg| {
+        cfg.max_devices_per_user = 5;
+    })
+    .await;
+
+    let (alice_id, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("dev_page_alice@veil.test", "DevPageStrongPass!1", false)
+        .await;
+
+    // Enroll 5 devices (hits configured quota of 5).
+    for idx in 0..5u8 {
+        let secret = StaticSecret::from([0x20 + idx; 32]);
+        let public_b64 = BASE64_STANDARD.encode(DalekPublicKey::from(&secret).as_bytes());
+        let resp = srv
+            .client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(&alice_access)
+            .header(STEP_UP_HEADER, &alice_step_up)
+            .json(&json!({
+                "device_id": format!("dev_pg_{idx:02}"),
+                "public_key_b64": public_b64,
+                "label": format!("Device {idx}")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        srv.clock.advance_secs(1);
+    }
+
+    // 6th distinct device is rejected with 409 DEVICE_QUOTA_EXCEEDED.
+    let extra_secret = StaticSecret::from([0x77; 32]);
+    let extra_b64 = BASE64_STANDARD.encode(DalekPublicKey::from(&extra_secret).as_bytes());
+    let quota_resp = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "device_id": "dev_pg_05",
+            "public_key_b64": extra_b64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(quota_resp.status(), StatusCode::CONFLICT);
+    let quota_err: Value = quota_resp.json().await.unwrap();
+    assert_eq!(quota_err["error"]["code"], "DEVICE_QUOTA_EXCEEDED");
+
+    // limit=0 fails closed with 400 INVALID_PAGINATION.
+    let bad_limit = srv
+        .client
+        .get(srv.url("/v1/devices?limit=0"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_limit.status(), StatusCode::BAD_REQUEST);
+    let bad_err: Value = bad_limit.json().await.unwrap();
+    assert_eq!(bad_err["error"]["code"], "INVALID_PAGINATION");
+
+    // Paginate through all 5 devices in pages of 2.
+    let p1: Value = srv
+        .client
+        .get(srv.url("/v1/devices?limit=2&offset=0"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p1["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["next_offset"], 2);
+    assert_eq!(p1["truncated"], true);
+
+    let p2: Value = srv
+        .client
+        .get(srv.url("/v1/devices?limit=2&offset=2"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p2["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(p2["next_offset"], 4);
+    assert_eq!(p2["truncated"], true);
+
+    let p3: Value = srv
+        .client
+        .get(srv.url("/v1/devices?limit=2&offset=4"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p3["devices"].as_array().unwrap().len(), 1);
+    assert!(p3.get("next_offset").is_none());
+    assert!(p3.get("truncated").is_none());
+
+    // Over-ceiling limit=9999 is clamped cleanly by the server without error.
+    let clamped: Value = srv
+        .client
+        .get(srv.url("/v1/devices?limit=9999"))
+        .bearer_auth(&alice_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clamped["devices"].as_array().unwrap().len(), 5);
+
+    // Revoke dev_pg_01 and verify /v1/users/{id}/devices/public-keys paginates active devices only.
+    let rev = srv
+        .client
+        .post(srv.url("/v1/devices/dev_pg_01/revoke"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), StatusCode::OK);
+
+    let pub_p1: Value = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/users/{alice_id}/devices/public-keys?device_id=dev_pg_00&limit=2&offset=0"
+        )))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pub_p1["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(pub_p1["next_offset"], 2);
+    assert_eq!(pub_p1["truncated"], true);
+    assert!(
+        pub_p1["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["device_id"] != "dev_pg_01")
+    );
+}
+
+#[tokio::test]
+async fn denied_request_audit_throttle_caps_repeated_denials_per_principal_and_resets_after_window()
+{
+    let srv = PolicyVaultTestServer::spawn_with_config(|cfg| {
+        cfg.audit_denial_burst = 3;
+        cfg.audit_denial_window_secs = 60;
+    })
+    .await;
+
+    let (alice_id, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("audit_spam_a@veil.test", "AuditSpamStrongPass!1", false)
+        .await;
+    let (bob_id, bob_access, bob_step_up) = srv
+        .provision_actor_with_step_up("audit_spam_b@veil.test", "AuditSpamStrongPass!2", false)
+        .await;
+
+    // Enroll one active device each so requests reach policy denial (NO_ROLE_ASSIGNMENT).
+    for (access, step_up, dev_id, seed) in [
+        (&alice_access, &alice_step_up, "dev_spam_a", 0x51u8),
+        (&bob_access, &bob_step_up, "dev_spam_b", 0x52u8),
+    ] {
+        let pk = BASE64_STANDARD
+            .encode(DalekPublicKey::from(&StaticSecret::from([seed; 32])).as_bytes());
+        let resp = srv
+            .client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(access)
+            .header(STEP_UP_HEADER, step_up)
+            .json(&json!({ "device_id": dev_id, "public_key_b64": pk }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Alice triggers 10 NO_ROLE_ASSIGNMENT denials across 10 DIFFERENT attacker-chosen workspace_ids
+    // (proving workspace_id rotation cannot bypass per-principal throttling!).
+    for idx in 0..10usize {
+        let resp = srv
+            .client
+            .get(srv.url(&format!(
+                "/v1/keys/envelopes/res_spam_{idx}?workspace_id=ws_random_{idx}&device_id=dev_spam_a"
+            )))
+            .bearer_auth(&alice_access)
+            .header(STEP_UP_HEADER, &alice_step_up)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "NO_ROLE_ASSIGNMENT");
+    }
+
+    // Bob's denial MUST still be audited (throttling is strictly per-principal!).
+    let bob_resp = srv
+        .client
+        .get(srv.url("/v1/keys/envelopes/res_spam_bob?workspace_id=ws_bob&device_id=dev_spam_b"))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), StatusCode::FORBIDDEN);
+
+    // Alice triggers a DIFFERENT reason_code (DEVICE_NOT_REGISTERED) -> still audited immediately.
+    let diff_reason = srv
+        .client
+        .get(srv.url(
+            "/v1/keys/envelopes/res_spam_0?workspace_id=ws_random_0&device_id=dev_missing_999",
+        ))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_reason.status(), StatusCode::FORBIDDEN);
+
+    let entries = srv.audit_store.list_audit_entries(None).await.unwrap();
+    verify_audit_chain(&entries).unwrap();
+    let alice_no_role = entries
+        .iter()
+        .filter(|e| {
+            e.actor_user_id.as_str() == alice_id
+                && e.decision == "deny"
+                && e.reason_code == "NO_ROLE_ASSIGNMENT"
+        })
+        .count();
+    let alice_dev_missing = entries
+        .iter()
+        .filter(|e| {
+            e.actor_user_id.as_str() == alice_id
+                && e.decision == "deny"
+                && e.reason_code == "DEVICE_NOT_REGISTERED"
+        })
+        .count();
+    let bob_no_role = entries
+        .iter()
+        .filter(|e| {
+            e.actor_user_id.as_str() == bob_id
+                && e.decision == "deny"
+                && e.reason_code == "NO_ROLE_ASSIGNMENT"
+        })
+        .count();
+    assert_eq!(alice_no_role, 3, "Alice's burst must be capped at 3");
+    assert_eq!(
+        alice_dev_missing, 1,
+        "distinct reason_code must still be audited"
+    );
+    assert_eq!(
+        bob_no_role, 1,
+        "other principal's denial must still be audited"
+    );
+
+    // Advance clock past window -> Alice's next NO_ROLE_ASSIGNMENT denial is audited again (4th row).
+    srv.clock.advance_secs(61);
+    let after_win = srv
+        .client
+        .get(
+            srv.url("/v1/keys/envelopes/res_spam_after?workspace_id=ws_after&device_id=dev_spam_a"),
+        )
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_win.status(), StatusCode::FORBIDDEN);
+
+    let entries_after = srv.audit_store.list_audit_entries(None).await.unwrap();
+    verify_audit_chain(&entries_after).unwrap();
+    let alice_no_role_after = entries_after
+        .iter()
+        .filter(|e| {
+            e.actor_user_id.as_str() == alice_id
+                && e.decision == "deny"
+                && e.reason_code == "NO_ROLE_ASSIGNMENT"
+        })
+        .count();
+    assert_eq!(alice_no_role_after, 4);
+}
+
+#[tokio::test]
+async fn policy_management_endpoints_reject_manifest_targeted_abac_rules_fail_closed() {
+    let srv = PolicyVaultTestServer::spawn().await;
+    let (_admin_id, admin_access, admin_step_up) = srv
+        .provision_actor_with_step_up("admin_abac160@veil.test", "AdminAbac!2026", true)
+        .await;
+    let (owner_id, owner_access, owner_step_up) = srv
+        .provision_actor_with_step_up("owner_abac160@veil.test", "OwnerAbac!2026", false)
+        .await;
+    let ws = "ws_manifest_abac_160_3";
+
+    // Assign Owner role and seed a valid workspace-scoped rule first.
+    let assign = srv
+        .client
+        .post(srv.url(&format!("/v1/policies/{ws}/roles")))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({ "user_id": owner_id, "role": "owner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(assign.status(), StatusCode::CREATED);
+
+    let create_valid = srv
+        .client
+        .post(srv.url(&format!("/v1/policies/{ws}/rules")))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "effect": "allow",
+            "priority": 10,
+            "condition": { "type": "always" },
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_valid.status(), StatusCode::CREATED);
+    let valid_rule_body: Value = create_valid.json().await.unwrap();
+    let valid_rule_id = valid_rule_body["rule_id"].as_str().unwrap().to_owned();
+
+    // All three policy-management write endpoints MUST reject BOTH reserved manifest IDs fail-closed!
+    for manifest_id in [
+        veil_core::WORKSPACE_MANIFEST_RESOURCE_ID,
+        veil_core::LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+    ] {
+        // 1. POST /v1/policies/{ws}/rules
+        let post_bad = srv
+            .client
+            .post(srv.url(&format!("/v1/policies/{ws}/rules")))
+            .bearer_auth(&admin_access)
+            .header(STEP_UP_HEADER, &admin_step_up)
+            .json(&json!({
+                "resource_id": manifest_id,
+                "effect": "deny",
+                "priority": 100,
+                "condition": { "type": "always" },
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_bad.status(), StatusCode::BAD_REQUEST);
+        let post_body: Value = post_bad.json().await.unwrap();
+        assert_eq!(post_body["error"]["code"], "RESERVED_MANIFEST_RESOURCE_ID");
+        let msg = post_body["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("omit resource_id") && msg.contains("workspace-scoped"));
+
+        // 2. PUT /v1/policies/{ws}/rules/{valid_rule_id}
+        let put_bad = srv
+            .client
+            .put(srv.url(&format!("/v1/policies/{ws}/rules/{valid_rule_id}")))
+            .bearer_auth(&admin_access)
+            .header(STEP_UP_HEADER, &admin_step_up)
+            .json(&json!({
+                "resource_id": manifest_id,
+                "effect": "allow",
+                "priority": 10,
+                "condition": { "type": "always" },
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_bad.status(), StatusCode::BAD_REQUEST);
+        let put_body: Value = put_bad.json().await.unwrap();
+        assert_eq!(put_body["error"]["code"], "RESERVED_MANIFEST_RESOURCE_ID");
+
+        // 3. PUT /v1/policies/{ws} (batch with one valid + one manifest-targeted rule -> atomic reject)
+        let replace_bad = srv
+            .client
+            .put(srv.url(&format!("/v1/policies/{ws}")))
+            .bearer_auth(&admin_access)
+            .header(STEP_UP_HEADER, &admin_step_up)
+            .json(&json!({
+                "rules": [
+                    {
+                        "effect": "allow",
+                        "priority": 5,
+                        "condition": { "type": "always" },
+                        "enabled": true,
+                    },
+                    {
+                        "resource_id": manifest_id,
+                        "effect": "deny",
+                        "priority": 50,
+                        "condition": { "type": "always" },
+                        "enabled": true,
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replace_bad.status(), StatusCode::BAD_REQUEST);
+        let rep_body: Value = replace_bad.json().await.unwrap();
+        assert_eq!(rep_body["error"]["code"], "RESERVED_MANIFEST_RESOURCE_ID");
+
+        // Original valid workspace-scoped rule MUST remain intact!
+        let list_rules: Value = srv
+            .client
+            .get(srv.url(&format!("/v1/policies/{ws}/rules")))
+            .bearer_auth(&admin_access)
+            .header(STEP_UP_HEADER, &admin_step_up)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rules_arr = list_rules["rules"].as_array().unwrap();
+        assert_eq!(rules_arr.len(), 1);
+        assert_eq!(rules_arr[0]["rule_id"], valid_rule_id);
+        assert!(rules_arr[0].get("resource_id").is_none() || rules_arr[0]["resource_id"].is_null());
+    }
+
+    // Verify a workspace-scoped Deny rule (resource_id omitted) IS enforced on manifest retrieval!
+    let enroll = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&owner_access)
+        .header(STEP_UP_HEADER, &owner_step_up)
+        .json(&json!({
+            "device_id": "dev_owner_abac160",
+            "public_key_b64": valid_x25519_b64(0x61),
+            "label": "owner-dev",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enroll.status(), StatusCode::OK);
+
+    let add_ws_deny = srv
+        .client
+        .post(srv.url(&format!("/v1/policies/{ws}/rules")))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "effect": "deny",
+            "priority": 100,
+            "condition": { "type": "action_in", "actions": ["key_unwrap_read"] },
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_ws_deny.status(), StatusCode::CREATED);
+
+    let manifest_get = srv
+        .client
+        .get(srv.url(&format!(
+            "/v1/keys/envelopes/res_workspace_manifest?workspace_id={ws}&device_id=dev_owner_abac160"
+        )))
+        .bearer_auth(&owner_access)
+        .header(STEP_UP_HEADER, &owner_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifest_get.status(), StatusCode::FORBIDDEN);
+    let mg_body: Value = manifest_get.json().await.unwrap();
+    assert_eq!(mg_body["error"]["code"], "EXPLICIT_ABAC_DENY");
+}
+
+#[tokio::test]
+async fn atomic_role_mutations_enforce_grantor_authority_last_owner_and_manifest_rejection() {
+    use veil_server::{
+        AtomicRoleAssignmentRequest, AtomicRoleRevocationRequest, WorkspaceRoleAssignment,
+    };
+
+    let store = Arc::new(InMemoryPolicyStore::new());
+    let now = Utc::now();
+    let ws = WorkspaceId::new("ws_atomic_store_160_5").unwrap();
+    let owner1 = UserId::new("usr_owner1_160_5").unwrap();
+    let owner2 = UserId::new("usr_owner2_160_5").unwrap();
+    let ws_admin = UserId::new("usr_admin_160_5").unwrap();
+    let member = UserId::new("usr_member_160_5").unwrap();
+    let revoked_actor = UserId::new("usr_revoked_actor_160_5").unwrap();
+
+    // GlobalAdmin seeds initial owner1 + ws_admin.
+    store
+        .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+            actor_is_global_admin: true,
+            assignment: WorkspaceRoleAssignment {
+                workspace_id: ws.clone(),
+                resource_id: None,
+                user_id: owner1.clone(),
+                role: WorkspaceRole::Owner,
+                granted_by: owner1.clone(),
+                granted_at: now,
+                revoked_at: None,
+            },
+        })
+        .await
+        .unwrap();
+    store
+        .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+            actor_is_global_admin: true,
+            assignment: WorkspaceRoleAssignment {
+                workspace_id: ws.clone(),
+                resource_id: None,
+                user_id: ws_admin.clone(),
+                role: WorkspaceRole::Admin,
+                granted_by: owner1.clone(),
+                granted_at: now,
+                revoked_at: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    // 1. Revoked / non-admin grantor fails closed with AdminRequired.
+    assert!(matches!(
+        store
+            .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                actor_is_global_admin: false,
+                assignment: WorkspaceRoleAssignment {
+                    workspace_id: ws.clone(),
+                    resource_id: None,
+                    user_id: member.clone(),
+                    role: WorkspaceRole::Editor,
+                    granted_by: revoked_actor.clone(),
+                    granted_at: now,
+                    revoked_at: None,
+                },
+            })
+            .await,
+        Err(ServerError::AdminRequired)
+    ));
+
+    // 2. WorkspaceAdmin cannot grant Owner, demote Owner, or revoke Owner.
+    assert!(matches!(
+        store
+            .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                actor_is_global_admin: false,
+                assignment: WorkspaceRoleAssignment {
+                    workspace_id: ws.clone(),
+                    resource_id: None,
+                    user_id: member.clone(),
+                    role: WorkspaceRole::Owner,
+                    granted_by: ws_admin.clone(),
+                    granted_at: now,
+                    revoked_at: None,
+                },
+            })
+            .await,
+        Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store
+            .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                actor_is_global_admin: false,
+                assignment: WorkspaceRoleAssignment {
+                    workspace_id: ws.clone(),
+                    resource_id: None,
+                    user_id: owner1.clone(),
+                    role: WorkspaceRole::Editor,
+                    granted_by: ws_admin.clone(),
+                    granted_at: now,
+                    revoked_at: None,
+                },
+            })
+            .await,
+        Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store
+            .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                actor_user_id: ws_admin.clone(),
+                actor_is_global_admin: false,
+                workspace_id: ws.clone(),
+                resource_id: None,
+                target_user_id: owner1.clone(),
+                workspace_only: false,
+                now,
+            })
+            .await,
+        Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            ..
+        })
+    ));
+    // WorkspaceAdmin also cannot assign or revoke a resource-scoped role on a workspace-level Owner.
+    let admin_probe_doc = ResourceId::new("res_owner_protected_160_5").unwrap();
+    assert!(matches!(
+        store
+            .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                actor_is_global_admin: false,
+                assignment: WorkspaceRoleAssignment {
+                    workspace_id: ws.clone(),
+                    resource_id: Some(admin_probe_doc.clone()),
+                    user_id: owner1.clone(),
+                    role: WorkspaceRole::Viewer,
+                    granted_by: ws_admin.clone(),
+                    granted_at: now,
+                    revoked_at: None,
+                },
+            })
+            .await,
+        Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store
+            .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                actor_user_id: ws_admin.clone(),
+                actor_is_global_admin: false,
+                workspace_id: ws.clone(),
+                resource_id: Some(admin_probe_doc.clone()),
+                target_user_id: owner1.clone(),
+                workspace_only: false,
+                now,
+            })
+            .await,
+        Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            ..
+        })
+    ));
+    // Even if the Owner already holds a resource-scoped Editor role, WorkspaceAdmin cannot modify or revoke it.
+    store
+        .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+            actor_is_global_admin: false,
+            assignment: WorkspaceRoleAssignment {
+                workspace_id: ws.clone(),
+                resource_id: Some(admin_probe_doc.clone()),
+                user_id: owner1.clone(),
+                role: WorkspaceRole::Editor,
+                granted_by: owner1.clone(),
+                granted_at: now,
+                revoked_at: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                actor_is_global_admin: false,
+                assignment: WorkspaceRoleAssignment {
+                    workspace_id: ws.clone(),
+                    resource_id: Some(admin_probe_doc.clone()),
+                    user_id: owner1.clone(),
+                    role: WorkspaceRole::Viewer,
+                    granted_by: ws_admin.clone(),
+                    granted_at: now,
+                    revoked_at: None,
+                },
+            })
+            .await,
+        Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store
+            .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                actor_user_id: ws_admin.clone(),
+                actor_is_global_admin: false,
+                workspace_id: ws.clone(),
+                resource_id: Some(admin_probe_doc.clone()),
+                target_user_id: owner1.clone(),
+                workspace_only: false,
+                now,
+            })
+            .await,
+        Err(ServerError::PolicyDenied {
+            code: "INSUFFICIENT_ROLE_PRIVILEGE",
+            ..
+        })
+    ));
+    assert!(
+        store
+            .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                actor_user_id: owner1.clone(),
+                actor_is_global_admin: false,
+                workspace_id: ws.clone(),
+                resource_id: Some(admin_probe_doc),
+                target_user_id: owner1.clone(),
+                workspace_only: false,
+                now,
+            })
+            .await
+            .unwrap()
+    );
+
+    // 3. Sole Owner cannot demote self, cascade-revoke self, or workspace_only-revoke self.
+    assert!(matches!(
+        store
+            .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                actor_is_global_admin: false,
+                assignment: WorkspaceRoleAssignment {
+                    workspace_id: ws.clone(),
+                    resource_id: None,
+                    user_id: owner1.clone(),
+                    role: WorkspaceRole::Admin,
+                    granted_by: owner1.clone(),
+                    granted_at: now,
+                    revoked_at: None,
+                },
+            })
+            .await,
+        Err(ServerError::Conflict {
+            code: "LAST_WORKSPACE_OWNER",
+            ..
+        })
+    ));
+    for ws_only in [false, true] {
+        assert!(matches!(
+            store
+                .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                    actor_user_id: owner1.clone(),
+                    actor_is_global_admin: false,
+                    workspace_id: ws.clone(),
+                    resource_id: None,
+                    target_user_id: owner1.clone(),
+                    workspace_only: ws_only,
+                    now,
+                })
+                .await,
+            Err(ServerError::Conflict {
+                code: "LAST_WORKSPACE_OWNER",
+                ..
+            })
+        ));
+    }
+
+    // Sole Owner CAN idempotently re-assign self to Owner and assign/revoke a resource role on self.
+    store
+        .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+            actor_is_global_admin: false,
+            assignment: WorkspaceRoleAssignment {
+                workspace_id: ws.clone(),
+                resource_id: None,
+                user_id: owner1.clone(),
+                role: WorkspaceRole::Owner,
+                granted_by: owner1.clone(),
+                granted_at: now,
+                revoked_at: None,
+            },
+        })
+        .await
+        .unwrap();
+    let doc_res = ResourceId::new("res_self_doc_160_5").unwrap();
+    store
+        .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+            actor_is_global_admin: false,
+            assignment: WorkspaceRoleAssignment {
+                workspace_id: ws.clone(),
+                resource_id: Some(doc_res.clone()),
+                user_id: owner1.clone(),
+                role: WorkspaceRole::Editor,
+                granted_by: owner1.clone(),
+                granted_at: now,
+                revoked_at: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                actor_user_id: owner1.clone(),
+                actor_is_global_admin: false,
+                workspace_id: ws.clone(),
+                resource_id: Some(doc_res),
+                target_user_id: owner1.clone(),
+                workspace_only: false,
+                now,
+            })
+            .await
+            .unwrap()
+    );
+
+    // 4. Reserved manifest IDs rejected on both assign and revoke.
+    for manifest_id in [
+        veil_core::WORKSPACE_MANIFEST_RESOURCE_ID,
+        veil_core::LEGACY_WORKSPACE_MANIFEST_RESOURCE_ID,
+    ] {
+        let mres = ResourceId::new(manifest_id).unwrap();
+        assert!(matches!(
+            store
+                .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                    actor_is_global_admin: true,
+                    assignment: WorkspaceRoleAssignment {
+                        workspace_id: ws.clone(),
+                        resource_id: Some(mres.clone()),
+                        user_id: member.clone(),
+                        role: WorkspaceRole::Editor,
+                        granted_by: owner1.clone(),
+                        granted_at: now,
+                        revoked_at: None,
+                    },
+                })
+                .await,
+            Err(ServerError::BadRequest {
+                code: "RESERVED_MANIFEST_RESOURCE_ID",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store
+                .revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                    actor_user_id: owner1.clone(),
+                    actor_is_global_admin: true,
+                    workspace_id: ws.clone(),
+                    resource_id: Some(mres),
+                    target_user_id: owner1.clone(),
+                    workspace_only: false,
+                    now,
+                })
+                .await,
+            Err(ServerError::BadRequest {
+                code: "RESERVED_MANIFEST_RESOURCE_ID",
+                ..
+            })
+        ));
+    }
+
+    // 5. 20-round Barrier concurrent race: 2 active owners simultaneously demote/revoke themselves.
+    for round in 0..20usize {
+        let race_ws = WorkspaceId::new(format!("ws_store_race_{round}")).unwrap();
+        for uid in [&owner1, &owner2] {
+            store
+                .assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                    actor_is_global_admin: true,
+                    assignment: WorkspaceRoleAssignment {
+                        workspace_id: race_ws.clone(),
+                        resource_id: None,
+                        user_id: uid.clone(),
+                        role: WorkspaceRole::Owner,
+                        granted_by: uid.clone(),
+                        granted_at: now,
+                        revoked_at: None,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let t1 = {
+            let st = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let w = race_ws.clone();
+            let u = owner1.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                st.revoke_role_assignment_atomic(AtomicRoleRevocationRequest {
+                    actor_user_id: u.clone(),
+                    actor_is_global_admin: false,
+                    workspace_id: w,
+                    resource_id: None,
+                    target_user_id: u,
+                    workspace_only: false,
+                    now,
+                })
+                .await
+            })
+        };
+        let t2 = {
+            let st = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let w = race_ws.clone();
+            let u = owner2.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                st.assign_role_assignment_atomic(AtomicRoleAssignmentRequest {
+                    actor_is_global_admin: false,
+                    assignment: WorkspaceRoleAssignment {
+                        workspace_id: w,
+                        resource_id: None,
+                        user_id: u.clone(),
+                        role: WorkspaceRole::Admin,
+                        granted_by: u,
+                        granted_at: now,
+                        revoked_at: None,
+                    },
+                })
+                .await
+                .map(|_| true)
+            })
+        };
+        let (r1, r2) = tokio::join!(t1, t2);
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
+        let remaining_owners = store
+            .list_role_assignments(&race_ws, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_id.is_none() && r.role == WorkspaceRole::Owner)
+            .count();
+        assert_eq!(remaining_owners, 1);
+    }
+}
+
+#[tokio::test]
+async fn key_rotation_enforces_exact_checked_successor_and_exhaustion_with_zero_side_effects() {
+    use veil_server::{DevicePublicKeyAlgorithm, DevicePublicKeyRecord, WorkspaceWrappedDekRecord};
+
+    let vault = InMemoryKeyVaultStore::new();
+    let now = Utc::now();
+    let ws = WorkspaceId::new("ws_step_unit_160_6").unwrap();
+    let uid = UserId::new("usr_step_unit_160_6").unwrap();
+    let dev = DeviceId::new("dev_step_unit_160_6").unwrap();
+    let manifest_res = ResourceId::new(veil_core::WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let doc_res = ResourceId::new("res_doc_step_unit").unwrap();
+    let team_res = ResourceId::new("res_team_step_unit").unwrap();
+    let max_res = ResourceId::new("res_max_step_unit").unwrap();
+
+    vault
+        .register_device_key(DevicePublicKeyRecord {
+            device_id: dev.clone(),
+            user_id: uid.clone(),
+            public_key_x25519: valid_x25519_key(0x71),
+            public_key_mlkem768: None,
+            algorithm: DevicePublicKeyAlgorithm::X25519,
+            trust_posture: DeviceTrustPosture::Trusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: None,
+            status: DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed manifest v1, per-device doc v1, team-pool doc v1, and counter-exhausted doc at i32::MAX.
+    vault
+        .create_resource_with_envelopes(
+            OpaqueResourceRecord {
+                workspace_id: ws.clone(),
+                resource_id: manifest_res.clone(),
+                current_blob_id: BlobId::new("blob_m_v1").unwrap(),
+                current_key_version: 1,
+                classification_tags: vec![],
+                created_by: uid.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            vec![make_envelope(&ws, &manifest_res, &uid, &dev, 1, 0x11, now)],
+        )
+        .await
+        .unwrap();
+    vault
+        .create_resource_with_envelopes(
+            OpaqueResourceRecord {
+                workspace_id: ws.clone(),
+                resource_id: doc_res.clone(),
+                current_blob_id: BlobId::new("blob_d_v1").unwrap(),
+                current_key_version: 1,
+                classification_tags: vec![],
+                created_by: uid.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            vec![make_envelope(&ws, &doc_res, &uid, &dev, 1, 0x12, now)],
+        )
+        .await
+        .unwrap();
+    let make_wwd = |res: &ResourceId, kv: u32| WorkspaceWrappedDekRecord {
+        wrapped_dek_id: Uuid::new_v4(),
+        workspace_id: ws.clone(),
+        resource_id: res.clone(),
+        key_version: kv,
+        wk_version: 1,
+        wrap_algorithm: CipherSuite::Aes256Gcm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        nonce: [0x21; 12],
+        wrapped_dek_ciphertext: vec![0x22; 32],
+        integrity_tag: [0x23; 16],
+        aad_context: format!("wwd-v{kv}").into_bytes(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+    vault
+        .create_resource_with_workspace_wrapped_dek(
+            OpaqueResourceRecord {
+                workspace_id: ws.clone(),
+                resource_id: team_res.clone(),
+                current_blob_id: BlobId::new("blob_t_v1").unwrap(),
+                current_key_version: 1,
+                classification_tags: vec![],
+                created_by: uid.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            make_wwd(&team_res, 1),
+            false,
+        )
+        .await
+        .unwrap();
+    vault
+        .create_resource_with_workspace_wrapped_dek(
+            OpaqueResourceRecord {
+                workspace_id: ws.clone(),
+                resource_id: max_res.clone(),
+                current_blob_id: BlobId::new("blob_max").unwrap(),
+                current_key_version: i32::MAX as u32,
+                classification_tags: vec![],
+                created_by: uid.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            make_wwd(&max_res, i32::MAX as u32),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // 1. Non-manifest rotate_resource_keys: jump 1->3 and 1->i32::MAX fail with INVALID_KEY_VERSION_STEP,
+    //    rollback 1->1 fails with KEY_VERSION_ROLLBACK, zero side effects.
+    for jump in [3u32, i32::MAX as u32] {
+        assert!(matches!(
+            vault
+                .rotate_resource_keys(
+                    &ws,
+                    &doc_res,
+                    BlobId::new(format!("blob_d_jump_{jump}")).unwrap(),
+                    jump,
+                    None,
+                    vec![make_envelope(&ws, &doc_res, &uid, &dev, jump, 0x13, now)],
+                    now,
+                )
+                .await,
+            Err(ServerError::Conflict {
+                code: "INVALID_KEY_VERSION_STEP",
+                ..
+            })
+        ));
+    }
+    assert!(matches!(
+        vault
+            .rotate_resource_keys(
+                &ws,
+                &doc_res,
+                BlobId::new("blob_d_rb").unwrap(),
+                1,
+                None,
+                vec![make_envelope(&ws, &doc_res, &uid, &dev, 1, 0x14, now)],
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "KEY_VERSION_ROLLBACK",
+            ..
+        })
+    ));
+    let doc_after = vault
+        .find_opaque_resource(&ws, &doc_res)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc_after.current_key_version, 1);
+    assert_eq!(doc_after.current_blob_id.as_str(), "blob_d_v1");
+    assert_eq!(
+        vault
+            .list_wrapped_envelopes(&ws, &doc_res, None, true)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Team-pool rotate_resource_workspace_wrapped_dek: jump 1->3 and 1->i32::MAX fail with INVALID_KEY_VERSION_STEP.
+    for jump in [3u32, i32::MAX as u32] {
+        assert!(matches!(
+            vault
+                .rotate_resource_workspace_wrapped_dek(
+                    &ws,
+                    &team_res,
+                    BlobId::new(format!("blob_t_jump_{jump}")).unwrap(),
+                    jump,
+                    None,
+                    true,
+                    false,
+                    make_wwd(&team_res, jump),
+                    now,
+                )
+                .await,
+            Err(ServerError::Conflict {
+                code: "INVALID_KEY_VERSION_STEP",
+                ..
+            })
+        ));
+    }
+    let team_after = vault
+        .find_opaque_resource(&ws, &team_res)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(team_after.current_key_version, 1);
+    assert_eq!(team_after.current_blob_id.as_str(), "blob_t_v1");
+
+    // 3. Manifest rotate_resource_keys: jump 1->3 fails with INVALID_WK_VERSION_STEP.
+    assert!(matches!(
+        vault
+            .rotate_resource_keys(
+                &ws,
+                &manifest_res,
+                BlobId::new("blob_m_jump").unwrap(),
+                3,
+                None,
+                vec![make_envelope(&ws, &manifest_res, &uid, &dev, 3, 0x15, now)],
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "INVALID_WK_VERSION_STEP",
+            ..
+        })
+    ));
+
+    // 4. Exhaustion at i32::MAX -> BOTH rotation methods return 409 KEY_VERSION_EXHAUSTED with 0 side effects.
+    let overflow_ver = (i32::MAX as u32) + 1;
+    assert!(matches!(
+        vault
+            .rotate_resource_keys(
+                &ws,
+                &max_res,
+                BlobId::new("blob_max_ovf1").unwrap(),
+                overflow_ver,
+                None,
+                vec![make_envelope(
+                    &ws,
+                    &max_res,
+                    &uid,
+                    &dev,
+                    overflow_ver,
+                    0x16,
+                    now
+                )],
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "KEY_VERSION_EXHAUSTED",
+            ..
+        })
+    ));
+    assert!(matches!(
+        vault
+            .rotate_resource_workspace_wrapped_dek(
+                &ws,
+                &max_res,
+                BlobId::new("blob_max_ovf2").unwrap(),
+                overflow_ver,
+                None,
+                true,
+                false,
+                make_wwd(&max_res, overflow_ver),
+                now,
+            )
+            .await,
+        Err(ServerError::Conflict {
+            code: "KEY_VERSION_EXHAUSTED",
+            ..
+        })
+    ));
+    let max_after = vault
+        .find_opaque_resource(&ws, &max_res)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(max_after.current_key_version, i32::MAX as u32);
+    assert_eq!(max_after.current_blob_id.as_str(), "blob_max");
+}
+
+#[tokio::test]
+async fn active_epoch_projection_excludes_historical_epochs_and_detects_current_revoked_classical()
+{
+    use veil_server::{
+        DevicePublicKeyAlgorithm, DevicePublicKeyRecord, MLKEM768_CIPHERTEXT_LEN,
+        MLKEM768_PUBLIC_KEY_LEN,
+    };
+
+    let vault = InMemoryKeyVaultStore::new();
+    let now = Utc::now();
+    let ws = WorkspaceId::new("ws_epoch_proj_160_6").unwrap();
+    let manifest_res = ResourceId::new(veil_core::WORKSPACE_MANIFEST_RESOURCE_ID).unwrap();
+    let alice = UserId::new("usr_alice_proj").unwrap();
+    let bob = UserId::new("usr_bob_proj").unwrap();
+    let dev_alice_pq = DeviceId::new("dev_alice_pq_proj").unwrap();
+    let dev_bob_classic = DeviceId::new("dev_bob_classic_proj").unwrap();
+
+    vault
+        .register_device_key(DevicePublicKeyRecord {
+            device_id: dev_alice_pq.clone(),
+            user_id: alice.clone(),
+            public_key_x25519: valid_x25519_key(0x81),
+            public_key_mlkem768: Some(vec![0xAA; MLKEM768_PUBLIC_KEY_LEN]),
+            algorithm: DevicePublicKeyAlgorithm::X25519MlKem768,
+            trust_posture: DeviceTrustPosture::Trusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: None,
+            status: DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    vault
+        .register_device_key(DevicePublicKeyRecord {
+            device_id: dev_bob_classic.clone(),
+            user_id: bob.clone(),
+            public_key_x25519: valid_x25519_key(0x82),
+            public_key_mlkem768: None,
+            algorithm: DevicePublicKeyAlgorithm::X25519,
+            trust_posture: DeviceTrustPosture::Trusted,
+            hardware_isolation_posture: HardwareIsolationPosture::SoftwareOnly,
+            label: None,
+            status: DeviceKeyStatus::Active,
+            enrolled_at: now,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let make_pq_env = |ver: u32| WrappedKeyEnvelopeRecord {
+        envelope_id: Uuid::new_v4(),
+        workspace_id: ws.clone(),
+        resource_id: manifest_res.clone(),
+        recipient_user_id: alice.clone(),
+        recipient_device_id: dev_alice_pq.clone(),
+        key_version: ver,
+        wrap_algorithm: KeyWrapAlgorithm::X25519MlKem768HkdfSha256Aes256Gcm,
+        payload_cipher_suite: CipherSuite::Aes256Gcm,
+        ephemeral_public_key: valid_x25519_key(0x83),
+        kem_ciphertext: Some(vec![0xBB; MLKEM768_CIPHERTEXT_LEN]),
+        nonce: [0x11; 12],
+        wrapped_key_ciphertext: vec![0x22; 32],
+        integrity_tag: [0x33; 16],
+        aad_context: format!("pq-v{ver}").into_bytes(),
+        status: WrappedEnvelopeStatus::Active,
+        created_at: now,
+        revoked_at: None,
+    };
+
+    // v1: classical envelope for Bob + PQ envelope for Alice.
+    vault
+        .create_resource_with_envelopes(
+            OpaqueResourceRecord {
+                workspace_id: ws.clone(),
+                resource_id: manifest_res.clone(),
+                current_blob_id: BlobId::new("blob_proj_v1").unwrap(),
+                current_key_version: 1,
+                classification_tags: vec![],
+                created_by: alice.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            vec![
+                make_pq_env(1),
+                make_envelope(&ws, &manifest_res, &bob, &dev_bob_classic, 1, 0x84, now),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(
+        !vault
+            .summarize_envelope_epoch_posture(&ws, &manifest_res, 1)
+            .await
+            .unwrap()
+            .all_active_envelopes_pq_hybrid()
+    );
+
+    // Rotate to v2: pure PQ-hybrid for Alice only. Historical v1 classical MUST be ignored!
+    vault
+        .rotate_resource_keys(
+            &ws,
+            &manifest_res,
+            BlobId::new("blob_proj_v2").unwrap(),
+            2,
+            Some(1),
+            vec![make_pq_env(2)],
+            now,
+        )
+        .await
+        .unwrap();
+    let v2_posture = vault
+        .summarize_envelope_epoch_posture(&ws, &manifest_res, 2)
+        .await
+        .unwrap();
+    assert!(v2_posture.all_active_envelopes_pq_hybrid());
+    assert_eq!(
+        vault
+            .list_active_epoch_recipient_user_ids(&ws, &manifest_res, 2)
+            .await
+            .unwrap(),
+        vec![alice.clone()]
+    );
+
+    // Rotate to v3 with Alice PQ + Bob classical, then REVOKE Bob's classical v3 envelope:
+    // v3 posture MUST still detect the revoked classical envelope in v3 (HNDL taint)!
+    vault
+        .rotate_resource_keys(
+            &ws,
+            &manifest_res,
+            BlobId::new("blob_proj_v3").unwrap(),
+            3,
+            Some(2),
+            vec![
+                make_pq_env(3),
+                make_envelope(&ws, &manifest_res, &bob, &dev_bob_classic, 3, 0x85, now),
+            ],
+            now,
+        )
+        .await
+        .unwrap();
+    vault
+        .revoke_resource_envelopes(
+            &ws,
+            &manifest_res,
+            Some(&bob),
+            Some(&dev_bob_classic),
+            Some(3),
+            now,
+        )
+        .await
+        .unwrap();
+    let v3_posture = vault
+        .summarize_envelope_epoch_posture(&ws, &manifest_res, 3)
+        .await
+        .unwrap();
+    assert!(v3_posture.has_active_pq_hybrid);
+    assert!(v3_posture.has_any_classical);
+    assert!(!v3_posture.all_active_envelopes_pq_hybrid());
+    // Active v3 recipients excludes revoked Bob and lists only Alice.
+    assert_eq!(
+        vault
+            .list_active_epoch_recipient_user_ids(&ws, &manifest_res, 3)
+            .await
+            .unwrap(),
+        vec![alice]
+    );
+}
+
+#[tokio::test]
+async fn revoke_device_normalizes_foreign_and_nonexistent_device_errors_for_non_admins() {
+    let srv = PolicyVaultTestServer::spawn().await;
+    let (_admin_id, admin_access, admin_step_up) = srv
+        .provision_actor_with_step_up("admin_dev160@veil.test", "AdminDev!2026", true)
+        .await;
+    let (alice_id, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("alice_dev160@veil.test", "AliceDev!2026", false)
+        .await;
+    let (bob_id, bob_access, bob_step_up) = srv
+        .provision_actor_with_step_up("bob_dev160@veil.test", "BobDevice!2026", false)
+        .await;
+
+    // Enroll two devices for Alice and revoke one of them.
+    for (dev_id, seed) in [
+        ("dev_alice_active", 0x91),
+        ("dev_alice_already_revoked", 0x92),
+    ] {
+        let resp = srv
+            .client
+            .post(srv.url("/v1/devices/enroll"))
+            .bearer_auth(&alice_access)
+            .header(STEP_UP_HEADER, &alice_step_up)
+            .json(&json!({
+                "device_id": dev_id,
+                "public_key_b64": valid_x25519_b64(seed),
+                "label": dev_id,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let alice_self_rev = srv
+        .client
+        .post(srv.url("/v1/devices/dev_alice_already_revoked/revoke"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_self_rev.status(), StatusCode::OK);
+
+    // As non-admin Bob: nonexistent, foreign active, and foreign revoked MUST return identical
+    // 404 Not Found status and byte-for-byte identical JSON response body!
+    let mut results = Vec::new();
+    for target_dev in [
+        "dev_does_not_exist_999",
+        "dev_alice_active",
+        "dev_alice_already_revoked",
+    ] {
+        let resp = srv
+            .client
+            .post(srv.url(&format!("/v1/devices/{target_dev}/revoke")))
+            .bearer_auth(&bob_access)
+            .header(STEP_UP_HEADER, &bob_step_up)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let raw_bytes = resp.bytes().await.unwrap().to_vec();
+        let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        results.push((target_dev, status, raw_bytes, parsed));
+    }
+
+    for (target_dev, status, _, parsed) in &results {
+        assert_eq!(*status, StatusCode::NOT_FOUND, "target={target_dev}");
+        assert_eq!(parsed["error"]["code"], "NOT_FOUND", "target={target_dev}");
+    }
+    assert_eq!(
+        results[0].2, results[1].2,
+        "nonexistent vs foreign active device MUST return byte-identical 404 body"
+    );
+    assert_eq!(
+        results[0].2, results[2].2,
+        "nonexistent vs foreign revoked device MUST return byte-identical 404 body"
+    );
+
+    // Alice's active device MUST remain Active.
+    let alice_dev = srv
+        .key_vault
+        .find_device_key(&DeviceId::new("dev_alice_active").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_dev.status, DeviceKeyStatus::Active);
+
+    // Private audit trail records Bob's denied attempts uniformly for BOTH foreign devices
+    // (DEVICE_OWNERSHIP_MISMATCH) and nonexistent devices (DEVICE_NOT_FOUND) to eliminate
+    // asymmetric audit-write timing oracles while preserving distinct internal reasons.
+    let entries = srv.audit_store.list_audit_entries(None).await.unwrap();
+    verify_audit_chain(&entries).unwrap();
+    assert!(entries.iter().any(|e| {
+        e.actor_user_id.as_str() == bob_id
+            && e.action == "device_revoke"
+            && e.decision == "deny"
+            && e.reason_code == "DEVICE_OWNERSHIP_MISMATCH"
+            && e.actor_device_id.as_deref() == Some("dev_alice_active")
+            && e.metadata_json["target_user_id"] == alice_id
+    }));
+    assert!(entries.iter().any(|e| {
+        e.actor_user_id.as_str() == bob_id
+            && e.action == "device_revoke"
+            && e.decision == "deny"
+            && e.reason_code == "DEVICE_NOT_FOUND"
+            && e.actor_device_id.as_deref() == Some("dev_does_not_exist_999")
+    }));
+
+    // Admin visibility preserved: 404 for nonexistent, 200 OK for revoking Alice's active device!
+    let admin_missing = srv
+        .client
+        .post(srv.url("/v1/devices/dev_does_not_exist_999/revoke"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_missing.status(), StatusCode::NOT_FOUND);
+
+    let admin_revoke = srv
+        .client
+        .post(srv.url("/v1/devices/dev_alice_active/revoke"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_revoke.status(), StatusCode::OK);
+    let admin_body: Value = admin_revoke.json().await.unwrap();
+    assert_eq!(admin_body["status"], "revoked");
+    assert_eq!(admin_body["user_id"], alice_id);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn verify_caller_active_device_and_register_device_close_foreign_existence_oracles() {
+    let srv = PolicyVaultTestServer::spawn_with_config(|cfg| {
+        cfg.max_devices_per_user = 1;
+    })
+    .await;
+
+    let (_alice_id, alice_access, alice_step_up) = srv
+        .provision_actor_with_step_up("oracle_alice@veil.test", "OracleAlice!123", false)
+        .await;
+    let (_bob_id, bob_access, bob_step_up) = srv
+        .provision_actor_with_step_up("oracle_bob@veil.test", "OracleBob!123", false)
+        .await;
+
+    // Enroll Alice's device and Bob's sole quota slot device.
+    let reg_alice = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&alice_access)
+        .header(STEP_UP_HEADER, &alice_step_up)
+        .json(&json!({
+            "device_id": "dev_oracle_alice_01",
+            "public_key_b64": valid_x25519_b64(0x31)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_alice.status(), StatusCode::OK);
+
+    let reg_bob = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .json(&json!({
+            "device_id": "dev_oracle_bob_01",
+            "public_key_b64": valid_x25519_b64(0x32)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_bob.status(), StatusCode::OK);
+
+    // 1. Bob is at device quota (1/1). Probing Alice's foreign device_id vs a nonexistent
+    //    device_id on /v1/devices/enroll MUST both return identical 409 DEVICE_QUOTA_EXCEEDED.
+    let probe_foreign_at_quota = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .json(&json!({
+            "device_id": "dev_oracle_alice_01",
+            "public_key_b64": valid_x25519_b64(0x33)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_foreign_at_quota.status(), StatusCode::CONFLICT);
+    let foreign_quota_body: Value = probe_foreign_at_quota.json().await.unwrap();
+    assert_eq!(foreign_quota_body["error"]["code"], "DEVICE_QUOTA_EXCEEDED");
+
+    let probe_missing_at_quota = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .json(&json!({
+            "device_id": "dev_oracle_nonexistent_99",
+            "public_key_b64": valid_x25519_b64(0x34)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_missing_at_quota.status(), StatusCode::CONFLICT);
+    let missing_quota_body: Value = probe_missing_at_quota.json().await.unwrap();
+    assert_eq!(foreign_quota_body["error"], missing_quota_body["error"]);
+
+    // 2. Across verify_caller_active_device (e.g. GET /v1/keys/envelopes/...),
+    //    Bob probing Alice's foreign device_id vs a nonexistent device_id MUST receive
+    //    byte-identical 403 DEVICE_ACCESS_DENIED responses while audit logs keep distinct reasons.
+    let foreign_get = srv
+        .client
+        .get(
+            srv.url("/v1/keys/envelopes/res_any?workspace_id=ws_any&device_id=dev_oracle_alice_01"),
+        )
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_get.status(), StatusCode::FORBIDDEN);
+    let foreign_get_bytes = foreign_get.bytes().await.unwrap().to_vec();
+    let foreign_get_json: Value = serde_json::from_slice(&foreign_get_bytes).unwrap();
+    assert_eq!(foreign_get_json["error"]["code"], "DEVICE_ACCESS_DENIED");
+
+    let missing_get = srv
+        .client
+        .get(srv.url(
+            "/v1/keys/envelopes/res_any?workspace_id=ws_any&device_id=dev_oracle_nonexistent_99",
+        ))
+        .bearer_auth(&bob_access)
+        .header(STEP_UP_HEADER, &bob_step_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_get.status(), StatusCode::FORBIDDEN);
+    let missing_get_bytes = missing_get.bytes().await.unwrap().to_vec();
+    assert_eq!(
+        foreign_get_bytes, missing_get_bytes,
+        "foreign vs nonexistent device_id on verify_caller_active_device must return identical 403 body"
+    );
+
+    let audit = srv.audit_store.list_audit_entries(None).await.unwrap();
+    assert!(audit.iter().any(|e| {
+        e.reason_code == "DEVICE_OWNERSHIP_MISMATCH"
+            && e.actor_device_id.as_deref() == Some("dev_oracle_alice_01")
+    }));
+    assert!(audit.iter().any(|e| {
+        e.reason_code == "DEVICE_NOT_REGISTERED"
+            && e.actor_device_id.as_deref() == Some("dev_oracle_nonexistent_99")
+    }));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workspace_wide_cascade_role_revocation_enforces_resource_and_tag_gated_key_revoke_abac() {
+    let srv = PolicyVaultTestServer::spawn().await;
+    let (_admin_id, admin_access, admin_step_up) = srv
+        .provision_actor_with_step_up("cascade_admin@veil.test", "CascadeAdmin!123", true)
+        .await;
+    let (owner_id, owner_access, owner_step_up) = srv
+        .provision_actor_with_step_up("cascade_owner@veil.test", "CascadeOwner!123", false)
+        .await;
+    let (member_id, member_access, member_step_up) = srv
+        .provision_actor_with_step_up("cascade_target@veil.test", "CascadeTarget!123", false)
+        .await;
+
+    let ws = WorkspaceId::new("ws_cascade_abac").unwrap();
+    let res = ResourceId::new("res_cascade_restricted").unwrap();
+    let now = srv.clock.now();
+
+    // Enroll target device.
+    let reg = srv
+        .client
+        .post(srv.url("/v1/devices/enroll"))
+        .bearer_auth(&member_access)
+        .header(STEP_UP_HEADER, &member_step_up)
+        .json(&json!({
+            "device_id": "dev_cascade_target_01",
+            "public_key_b64": valid_x25519_b64(0x41)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::OK);
+
+    // Assign Owner (workspace-level) and Member (workspace-level Viewer + resource-level Editor).
+    for (uid, role, rid) in [
+        (&owner_id, "owner", None),
+        (&member_id, "viewer", None),
+        (&member_id, "editor", Some("res_cascade_restricted")),
+    ] {
+        let mut body = json!({ "user_id": uid, "role": role });
+        if let Some(r) = rid {
+            body["resource_id"] = json!(r);
+        }
+        let resp = srv
+            .client
+            .post(srv.url("/v1/policies/ws_cascade_abac/roles"))
+            .bearer_auth(&admin_access)
+            .header(STEP_UP_HEADER, &admin_step_up)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    // Create a restricted-tagged resource and active envelope for Member in ws_cascade_abac.
+    let owner_user = UserId::new(&owner_id).unwrap();
+    let member_user = UserId::new(&member_id).unwrap();
+    let member_dev = DeviceId::new("dev_cascade_target_01").unwrap();
+    srv.key_vault
+        .create_resource_with_envelopes(
+            OpaqueResourceRecord {
+                workspace_id: ws.clone(),
+                resource_id: res.clone(),
+                current_blob_id: BlobId::new("blob_cascade_01").unwrap(),
+                current_key_version: 1,
+                classification_tags: vec!["restricted".to_owned()],
+                created_by: owner_user,
+                created_at: now,
+                updated_at: now,
+            },
+            vec![make_envelope(
+                &ws,
+                &res,
+                &member_user,
+                &member_dev,
+                1,
+                0x55,
+                now,
+            )],
+        )
+        .await
+        .unwrap();
+
+    // Add a tag-gated Deny(KeyRevoke) rule on "restricted" resources.
+    let add_deny = srv
+        .client
+        .post(srv.url("/v1/policies/ws_cascade_abac/rules"))
+        .bearer_auth(&admin_access)
+        .header(STEP_UP_HEADER, &admin_step_up)
+        .json(&json!({
+            "resource_id": "res_cascade_restricted",
+            "effect": "deny",
+            "priority": 100,
+            "condition": {
+                "type": "all",
+                "conditions": [
+                    { "type": "action_in", "actions": ["key_revoke"] },
+                    { "type": "resource_has_any_tag", "tags": ["restricted"] }
+                ]
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_deny.status(), StatusCode::CREATED);
+
+    // Owner attempts a workspace-wide cascade revocation (`resource_id = None, workspace_only = false`).
+    // MUST fail closed with 403 BEFORE mutating ANY role or revoking ANY envelope!
+    let cascade_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_cascade_abac/roles/revoke"))
+        .bearer_auth(&owner_access)
+        .header(STEP_UP_HEADER, &owner_step_up)
+        .json(&json!({
+            "user_id": member_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cascade_resp.status(), StatusCode::FORBIDDEN);
+    let cascade_err: Value = cascade_resp.json().await.unwrap();
+    assert_eq!(cascade_err["error"]["code"], "EXPLICIT_ABAC_DENY");
+
+    // Verify zero roles and zero envelopes were mutated on failed cascade revocation.
+    let roles_after = srv
+        .policy_store
+        .list_user_role_assignments(&ws, &member_user)
+        .await
+        .unwrap();
+    assert_eq!(
+        roles_after
+            .iter()
+            .filter(|r| r.revoked_at.is_none())
+            .count(),
+        2,
+        "workspace and resource roles must remain intact after denied cascade revocation"
+    );
+    let active_envs_after = srv
+        .key_vault
+        .list_wrapped_envelopes(&ws, &res, Some(&member_user), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        active_envs_after.len(),
+        1,
+        "restricted resource envelope must remain active after denied cascade revocation"
+    );
+
+    // Workspace-only revocation (`workspace_only = true`) does NOT touch resource roles or
+    // document envelopes, so it still succeeds while leaving the restricted document intact.
+    let ws_only_resp = srv
+        .client
+        .post(srv.url("/v1/policies/ws_cascade_abac/roles/revoke"))
+        .bearer_auth(&owner_access)
+        .header(STEP_UP_HEADER, &owner_step_up)
+        .json(&json!({
+            "user_id": member_id,
+            "workspace_only": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_only_resp.status(), StatusCode::OK);
+    let active_envs_still = srv
+        .key_vault
+        .list_wrapped_envelopes(&ws, &res, Some(&member_user), true)
+        .await
+        .unwrap();
+    assert_eq!(active_envs_still.len(), 1);
 }

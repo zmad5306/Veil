@@ -6,6 +6,7 @@ import {
   formatIpcError,
   getDisplayProtectionStatus,
   getSecurityPosture,
+  isSessionRefreshAuthError,
   lockSession,
   login,
   logout,
@@ -14,6 +15,7 @@ import {
   onSessionPurged,
   onWindowCloseRequested,
   openDocumentSession,
+  refreshSession,
   sessionState,
   setWindowFullscreen,
   unlockVault,
@@ -117,9 +119,13 @@ import {
   type EffectivePermission,
 } from "./workspaceBrowser";
 import {
+  canRefreshSession,
   evaluateProtectionHealth,
   formatFriendlySyncStatus,
+  formatSessionStatusSummary,
   formatWorkspaceShortLabel,
+  SESSION_AUTO_REFRESH_INTERVAL_MS,
+  shouldAttemptSilentSessionRefresh,
   shouldTriggerHubSearchShortcut,
   switchSettingsModalTab,
   type HubNavSection,
@@ -139,6 +145,8 @@ interface UiState {
   notice: string | null;
   error: string | null;
   busy: boolean;
+  sessionRefreshInFlight: boolean;
+  sessionRefreshFailed: boolean;
   theme: HubThemeMode;
   settingsModalOpen: boolean;
   activeSettingsTab: SettingsTabId;
@@ -155,6 +163,8 @@ const state: UiState = {
   notice: null,
   error: null,
   busy: false,
+  sessionRefreshInFlight: false,
+  sessionRefreshFailed: false,
   theme: "light",
   settingsModalOpen: false,
   activeSettingsTab: "security",
@@ -164,6 +174,35 @@ let activeAuthWizardRefs: AuthWizardRefs | null = null;
 let activeAlertHostEl: HTMLElement | null = null;
 let activeProtectedPillEl: HTMLButtonElement | null = null;
 let globalHubListenersAttached = false;
+let inFlightSessionRefresh: Promise<boolean> | null = null;
+let inFlightRefreshSessionId: string | null = null;
+let inFlightRefreshNotifyManual = false;
+let lastUserActivityMs = 0;
+let sessionHealthTimerId: ReturnType<typeof setInterval> | null = null;
+
+function detachInFlightSessionRefresh(): void {
+  inFlightSessionRefresh = null;
+  inFlightRefreshSessionId = null;
+  inFlightRefreshNotifyManual = false;
+  state.sessionRefreshInFlight = false;
+}
+
+function recordUserActivity(event?: Event): void {
+  if (event && "isTrusted" in event && !event.isTrusted) {
+    return;
+  }
+  lastUserActivityMs = Date.now();
+}
+
+function recordThrottledPointerActivity(event?: Event): void {
+  if (event && "isTrusted" in event && !event.isTrusted) {
+    return;
+  }
+  const now = Date.now();
+  if (now - lastUserActivityMs >= 5000) {
+    lastUserActivityMs = now;
+  }
+}
 
 const toastManager = new ToastManager(3500);
 
@@ -388,13 +427,18 @@ function refreshTabHeaderAndStatus(docId: string): void {
 }
 
 function renderEditorTabWrapper(entry: Extract<OpenDocumentTabEntry, { kind: "editor" }>): void {
-  const card = entry.controller.renderCard(state.busy, () => {
+  // Pass `false` for global outer busy so persistent editor tab panes are never
+  // frozen by `runAction`'s `state.busy` during initial open or unrelated hub/sibling
+  // tab actions. `EditorViewportController` and `EditorSaveControlsController` manage
+  // their own per-tab busy state for save/edit/health actions.
+  const card = entry.controller.renderCard(false, () => {
     renderEditorTabWrapper(entry);
     refreshTabHeaderAndStatus(entry.docId);
   }, {
     expectedSessionId: state.session?.session_id,
     runWithJitAuth,
     onDirtyChanged: (docId, dirty) => {
+      recordUserActivity();
       tabWorkspace.updateTabMeta(docId, { dirty });
     },
     onDocumentSaved: (res) => {
@@ -436,6 +480,7 @@ async function saveTabById(tabId: string): Promise<boolean> {
         expectedSessionId: state.session?.session_id,
         runWithJitAuth,
         onDirtyChanged: (docId, dirty) => {
+          recordUserActivity();
           tabWorkspace.updateTabMeta(docId, { dirty });
         },
         onDocumentSaved: (res) => {
@@ -544,6 +589,9 @@ function createPerTabViewerController(docId: string): SecureViewerController {
       cleanupClosedTabLocally(docId);
       void refreshSnapshot();
     },
+    onRequestCloseTab: (targetDocId) => {
+      void tabWorkspace.requestCloseTab(targetDocId);
+    },
     onViewportOpen: (documentSessionId) => {
       mountPerTabWatermarkForHost(
         documentSessionId,
@@ -591,6 +639,7 @@ function createPerTabWikiController(docId: string): MarkdownWikiController {
       }
     },
     onDirtyChanged: (dirtyDocId, dirty) => {
+      recordUserActivity();
       tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
     },
     onViewStateChanged: () => {
@@ -668,6 +717,7 @@ function createPerTabLokController(docId: string): LokEditorController {
       }
     },
     onDirtyChanged: (dirtyDocId, dirty) => {
+      recordUserActivity();
       tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
     },
     onViewStateChanged: () => {
@@ -1723,6 +1773,9 @@ function clearLocalActiveSessionState(
   nextStatus: "locked" | "unauthenticated",
 ): void {
   destroyAllWatermarks(true);
+  state.sessionRefreshFailed = false;
+  detachInFlightSessionRefresh();
+  lastUserActivityMs = 0;
   if (state.session) {
     state.session = {
       ...state.session,
@@ -1731,6 +1784,7 @@ function clearLocalActiveSessionState(
       step_up_valid: false,
       vault_unlocked: false,
       access_expires_at: undefined,
+      refresh_expires_at: undefined,
       step_up_expires_at: undefined,
       open_document_sessions: [],
     };
@@ -1804,9 +1858,16 @@ function syncWatermarkForDocument(
 async function refreshSnapshot(
   skipAutoWatermarkSync?: Set<string>,
 ): Promise<void> {
+  const prevSessionId = state.session?.session_id;
   const [status, session] = await Promise.all([appStatus(), sessionState()]);
   state.status = status;
   state.session = session;
+  if (
+    session.status !== "authenticated" ||
+    session.session_id !== prevSessionId
+  ) {
+    state.sessionRefreshFailed = false;
+  }
   if (session.status !== "authenticated") {
     workspaceBrowser.purgeUiState(session.status === "unauthenticated");
     destroyAllWatermarks(true);
@@ -1893,7 +1954,138 @@ function computeProtectionHealth(): ProtectionHealthSummary {
     securityPosture: state.securityPosture,
     syncSnapshot: workspaceBrowser.getSyncSnapshot(),
     nowMs: Date.now(),
+    sessionRefreshFailed: state.sessionRefreshFailed,
   });
+}
+
+async function handleRefreshSession(
+  source: "manual" | "auto",
+): Promise<boolean> {
+  if (state.session?.status !== "authenticated") {
+    return false;
+  }
+  const expectedSessionId = state.session.session_id;
+  if (
+    inFlightSessionRefresh !== null &&
+    inFlightRefreshSessionId === expectedSessionId
+  ) {
+    if (source === "auto") {
+      return false;
+    }
+    inFlightRefreshNotifyManual = true;
+    if (state.settingsModalOpen) {
+      render();
+    } else {
+      updateAmbientHealthDom();
+    }
+    return inFlightSessionRefresh;
+  }
+
+  state.sessionRefreshInFlight = true;
+  inFlightRefreshSessionId = expectedSessionId ?? null;
+  inFlightRefreshNotifyManual = source === "manual";
+  if (source === "manual") {
+    if (state.settingsModalOpen) {
+      render();
+    } else {
+      updateAmbientHealthDom();
+    }
+  }
+
+  let task: Promise<boolean> | null = null;
+  task = (async (): Promise<boolean> => {
+    try {
+      const updated = await refreshSession();
+      if (
+        state.session?.status !== "authenticated" ||
+        updated.status !== "authenticated" ||
+        (expectedSessionId && state.session.session_id !== expectedSessionId) ||
+        (expectedSessionId && updated.session_id !== expectedSessionId)
+      ) {
+        return false;
+      }
+      state.session = updated;
+      state.sessionRefreshFailed = false;
+      if (inFlightSessionRefresh === task && inFlightRefreshNotifyManual) {
+        showToast("Session extended", "success");
+      }
+      return true;
+    } catch (err) {
+      const stillSameSession =
+        state.session?.status === "authenticated" &&
+        (!expectedSessionId || state.session.session_id === expectedSessionId);
+      if (stillSameSession && isSessionRefreshAuthError(err)) {
+        state.sessionRefreshFailed = true;
+      }
+      if (
+        stillSameSession &&
+        inFlightSessionRefresh === task &&
+        inFlightRefreshNotifyManual
+      ) {
+        showToast(formatFriendlyAuthError(err, "refresh"), "warning");
+      }
+      return false;
+    } finally {
+      if (inFlightSessionRefresh === task) {
+        detachInFlightSessionRefresh();
+        if (state.settingsModalOpen) {
+          render();
+        } else {
+          updateAmbientHealthDom();
+        }
+      }
+    }
+  })();
+
+  inFlightSessionRefresh = task;
+  return task;
+}
+
+function getUnsavedDocumentFilenames(): string[] {
+  for (const docId of openTabEntries.keys()) {
+    refreshTabHeaderAndStatus(docId);
+  }
+  return tabWorkspace.getDirtyTabs().map((tab) => tab.filename);
+}
+
+async function handleReauthenticate(): Promise<void> {
+  state.settingsModalOpen = false;
+  const dirtyFilenames = getUnsavedDocumentFilenames();
+  if (dirtyFilenames.length > 0) {
+    contextualModal.open({
+      kind: "reauthenticate_confirm",
+      filenames: dirtyFilenames,
+      onConfirm: async () => {
+        await handleLock();
+      },
+    });
+    return;
+  }
+  await handleLock();
+}
+
+function startSessionHealthTimer(): void {
+  if (sessionHealthTimerId !== null) {
+    return;
+  }
+  sessionHealthTimerId = setInterval(() => {
+    if (state.session?.status !== "authenticated") {
+      return;
+    }
+    if (
+      shouldAttemptSilentSessionRefresh({
+        session: state.session,
+        nowMs: Date.now(),
+        lastUserActivityMs,
+        refreshInFlight: state.sessionRefreshInFlight,
+        sessionRefreshFailed: state.sessionRefreshFailed,
+      })
+    ) {
+      void handleRefreshSession("auto");
+      return;
+    }
+    updateAmbientHealthDom();
+  }, SESSION_AUTO_REFRESH_INTERVAL_MS);
 }
 
 async function handleVerifyDisplayProtection(): Promise<void> {
@@ -1947,10 +2139,17 @@ function populateAlertHost(
     banner.appendChild(left);
 
     if (alert.actionLabel && alert.actionKind) {
-      const actionBtn = el("button", "btn btn-secondary btn-sm", alert.actionLabel);
-      actionBtn.type = "button";
-      actionBtn.disabled = state.busy;
       const actionKind = alert.actionKind;
+      const isRefreshingThis =
+        actionKind === "refresh_session" && state.sessionRefreshInFlight;
+      const actionBtn = el(
+        "button",
+        "btn btn-secondary btn-sm",
+        isRefreshingThis ? "Extending…" : alert.actionLabel,
+      );
+      actionBtn.type = "button";
+      actionBtn.disabled = state.busy || isRefreshingThis;
+      actionBtn.setAttribute("data-alert-action", actionKind);
       actionBtn.addEventListener("click", () => {
         if (actionKind === "reverify_display") {
           void handleVerifyDisplayProtection();
@@ -1958,6 +2157,10 @@ function populateAlertHost(
           openSettingsModal("security");
         } else if (actionKind === "view_conflicts") {
           workspaceBrowser.setConflictsOnly(true);
+        } else if (actionKind === "refresh_session") {
+          void handleRefreshSession("manual");
+        } else if (actionKind === "reauthenticate") {
+          void handleReauthenticate();
         }
       });
       banner.appendChild(actionBtn);
@@ -2041,7 +2244,7 @@ function renderSidebar(health: ProtectionHealthSummary): HTMLElement {
       discovered.length > 0 ? "Select workspace…" : "Open workspace…",
     );
     placeholder.value = "";
-    placeholder.selected = !workspaceBrowser.getSelectedWorkspaceInput();
+    placeholder.selected = true;
     wsSelect.appendChild(placeholder);
   }
 
@@ -2055,9 +2258,6 @@ function renderSidebar(health: ProtectionHealthSummary): HTMLElement {
       formatWorkspaceShortLabel(ws.workspace_id),
     );
     opt.value = ws.workspace_id;
-    if (!activeTree && workspaceBrowser.getSelectedWorkspaceInput() === ws.workspace_id) {
-      opt.selected = true;
-    }
     wsSelect.appendChild(opt);
     seenIds.add(ws.workspace_id);
   }
@@ -2066,6 +2266,9 @@ function renderSidebar(health: ProtectionHealthSummary): HTMLElement {
     const switchOther = el("option", undefined, "Switch workspace…");
     switchOther.value = "__switch__";
     wsSelect.appendChild(switchOther);
+    wsSelect.value = activeTree.workspace_id;
+  } else {
+    wsSelect.value = "";
   }
 
   wsSelect.addEventListener("change", () => {
@@ -2284,6 +2487,52 @@ function renderSettingsModal(): HTMLElement {
     body.appendChild(actionsRow);
 
     if (state.session?.status === "authenticated") {
+      const nowMs = Date.now();
+      const sessionSection = el("div", "hub-modal-section");
+      sessionSection.setAttribute("data-settings-session-section", "true");
+      sessionSection.appendChild(el("h3", "hub-modal-subtitle", "Session"));
+      sessionSection.appendChild(
+        el(
+          "p",
+          "section-meta",
+          formatSessionStatusSummary(
+            state.session,
+            nowMs,
+            state.sessionRefreshFailed,
+          ),
+        ),
+      );
+      const sessionActions = el("div", "hub-modal-actions-row");
+      if (canRefreshSession(state.session, nowMs, state.sessionRefreshFailed)) {
+        const extendBtn = el(
+          "button",
+          "btn btn-secondary btn-sm",
+          state.sessionRefreshInFlight ? "Extending…" : "Extend Session",
+        );
+        extendBtn.type = "button";
+        extendBtn.disabled = state.busy || state.sessionRefreshInFlight;
+        extendBtn.setAttribute("data-settings-extend-session", "true");
+        extendBtn.addEventListener("click", () => {
+          void handleRefreshSession("manual");
+        });
+        sessionActions.appendChild(extendBtn);
+      } else {
+        const reauthBtn = el(
+          "button",
+          "btn btn-secondary btn-sm",
+          "Sign In Again",
+        );
+        reauthBtn.type = "button";
+        reauthBtn.disabled = state.busy;
+        reauthBtn.setAttribute("data-settings-reauthenticate", "true");
+        reauthBtn.addEventListener("click", () => {
+          void handleReauthenticate();
+        });
+        sessionActions.appendChild(reauthBtn);
+      }
+      sessionSection.appendChild(sessionActions);
+      body.appendChild(sessionSection);
+
       const mfaSection = el("div", "hub-modal-section");
       mfaSection.appendChild(
         el("h3", "hub-modal-subtitle", "Two-Factor Verification"),
@@ -2558,6 +2807,7 @@ async function openDocumentInEditor(
       recordRuntimeFailClosed(lockedDocId, reason);
     },
     onDirtyChanged: (dirtyDocId, dirty) => {
+      recordUserActivity();
       tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
     },
   });
@@ -2850,7 +3100,9 @@ async function handleLogin(email: string, password: string): Promise<void> {
     }
     state.status = await appStatus();
     state.authInlineError = null;
-    if (sess.status === "authenticated" && sess.vault_unlocked) {
+    if (sess.status === "authenticated") {
+      state.sessionRefreshFailed = false;
+      recordUserActivity();
       await workspaceBrowser.refreshDiscoveredWorkspaces();
       showToast("Signed in", "success");
     }
@@ -2875,7 +3127,9 @@ async function handleVerifyTotp(code: string): Promise<void> {
     const sess = await verifyTotp({ code });
     state.session = sess;
     state.authInlineError = null;
-    if (sess.status === "authenticated" && sess.vault_unlocked) {
+    if (sess.status === "authenticated") {
+      state.sessionRefreshFailed = false;
+      recordUserActivity();
       await workspaceBrowser.refreshDiscoveredWorkspaces();
       showToast("Verification complete", "success");
     }
@@ -2907,11 +3161,18 @@ async function handleUnlockVault(
       if (jitAuth.getActivePromptKind() === "vault") {
         jitAuth.cancelActivePrompt("vault_unlocked_directly");
       }
+      recordUserActivity();
       await workspaceBrowser.refreshDiscoveredWorkspaces();
       showToast("Vault unlocked", "success");
       const discovered = workspaceBrowser.getDiscoveredWorkspaces();
       const firstWs = discovered[0];
-      if (discovered.length === 1 && firstWs && !isDisplayProtectionBlocked()) {
+      const selectedWs = workspaceBrowser.getSelectedWorkspaceInput().trim();
+      if (
+        discovered.length === 1 &&
+        firstWs &&
+        (!selectedWs || selectedWs === firstWs.workspace_id) &&
+        !isDisplayProtectionBlocked()
+      ) {
         state.busy = false;
         render();
         await workspaceBrowser.openWorkspaceById(
@@ -3304,6 +3565,7 @@ async function handleOpenDocument(
                 recordRuntimeFailClosed(lockedDocId, reason);
               },
               onDirtyChanged: (dirtyDocId, dirty) => {
+                recordUserActivity();
                 tabWorkspace.updateTabMeta(dirtyDocId, { dirty });
               },
             },
@@ -4029,6 +4291,7 @@ function attachGlobalHubListeners(): void {
   document.addEventListener(
     "keydown",
     (event) => {
+      recordUserActivity(event);
       if (event.key === "Escape") {
         if (handleGlobalEscapeKey()) {
           event.preventDefault();
@@ -4192,6 +4455,23 @@ function attachGlobalHubListeners(): void {
     true,
   );
 
+  document.addEventListener("pointerdown", recordUserActivity, {
+    capture: true,
+    passive: true,
+  });
+  document.addEventListener("input", recordUserActivity, {
+    capture: true,
+    passive: true,
+  });
+  document.addEventListener("wheel", recordUserActivity, {
+    capture: true,
+    passive: true,
+  });
+  document.addEventListener("pointermove", recordThrottledPointerActivity, {
+    capture: true,
+    passive: true,
+  });
+
   document.addEventListener("click", (event) => {
     const target = event.target as HTMLElement | null;
     if (!target || typeof target.closest !== "function") {
@@ -4215,6 +4495,7 @@ function attachGlobalHubListeners(): void {
 
 async function bootstrap(): Promise<void> {
   attachGlobalHubListeners();
+  startSessionHealthTimer();
   render();
   try {
     // Subscribe to display-protection transitions BEFORE querying startup status
@@ -4234,6 +4515,9 @@ async function bootstrap(): Promise<void> {
       toastManager.clearAll();
       state.settingsModalOpen = false;
       state.authInlineError = null;
+      state.sessionRefreshFailed = false;
+      detachInFlightSessionRefresh();
+      lastUserActivityMs = 0;
       workspaceBrowser.purgeUiState(true);
       clearLocalActiveSessionState("locked");
       void purgeAllTabsAndExitFocusMode(`session_locked:${evt.reason}`);
@@ -4246,6 +4530,9 @@ async function bootstrap(): Promise<void> {
       contextualModal.close();
       toastManager.clearAll();
       state.settingsModalOpen = false;
+      state.sessionRefreshFailed = false;
+      detachInFlightSessionRefresh();
+      lastUserActivityMs = 0;
       void purgeAllTabsAndExitFocusMode(`session_purged:${evt.reason}`);
       handleSessionPurgedPolicyEvent(evt, displayProtectionUiDeps);
     });
@@ -4261,9 +4548,9 @@ async function bootstrap(): Promise<void> {
     await refreshSnapshot();
     if (
       state.session?.status === "authenticated" &&
-      state.session.vault_unlocked &&
       !isDisplayProtectionBlocked()
     ) {
+      recordUserActivity();
       await workspaceBrowser.refreshDiscoveredWorkspaces();
       render();
     }

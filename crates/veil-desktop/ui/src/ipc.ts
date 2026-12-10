@@ -124,6 +124,7 @@ export interface SessionStateDto {
   step_up_valid: boolean;
   vault_unlocked?: boolean;
   access_expires_at?: string;
+  refresh_expires_at?: string;
   step_up_expires_at?: string;
   active_device_id?: string;
   crypto_posture?: "pq_hybrid_x25519_mlkem768" | "classical_x25519" | string;
@@ -277,6 +278,10 @@ export function unlockVault(request: UnlockVaultRequest): Promise<SessionStateDt
   return invoke<SessionStateDto>("unlock_vault", { request });
 }
 
+export function refreshSession(): Promise<SessionStateDto> {
+  return invoke<SessionStateDto>("refresh_session");
+}
+
 export function logout(): Promise<LogoutResponseDto> {
   return invoke<LogoutResponseDto>("logout");
 }
@@ -417,6 +422,30 @@ export function isSessionEndedError(err: unknown): boolean {
   );
 }
 
+const SESSION_REFRESH_AUTH_ERROR_CODES = new Set([
+  "not_authenticated",
+  "session_locked",
+  "totp_required",
+  "security_policy_violation",
+  "SESSION_INVALID",
+  "SESSION_EXPIRED",
+  "SESSION_REVOKED",
+  "UNAUTHORIZED",
+  "ACCOUNT_SUSPENDED",
+  "ACCOUNT_REVOKED",
+]);
+
+export function isSessionRefreshAuthError(err: unknown): boolean {
+  const parsed = parseIpcError(err);
+  if (!parsed) {
+    return false;
+  }
+  return (
+    parsed.status === 401 ||
+    SESSION_REFRESH_AUTH_ERROR_CODES.has(parsed.code)
+  );
+}
+
 export function isWrongPassphraseError(err: unknown): boolean {
   const parsed = parseIpcError(err);
   return parsed?.code === "crypto_error";
@@ -429,7 +458,7 @@ export function isInvalidTotpCodeError(err: unknown): boolean {
 
 export function formatFriendlyAuthError(
   err: unknown,
-  context: "login" | "totp" | "vault",
+  context: "login" | "totp" | "vault" | "refresh",
 ): string {
   const parsed = parseIpcError(err);
   if (!parsed) {
@@ -440,6 +469,15 @@ export function formatFriendlyAuthError(
     return wait
       ? `Too many attempts. Please wait ${wait} seconds and try again.`
       : "Too many attempts. Please wait a moment and try again.";
+  }
+  if (context === "refresh") {
+    if (parsed.code === "transport_error") {
+      return "Unable to reach the Veil server. Check your connection and try again.";
+    }
+    if (isSessionRefreshAuthError(err)) {
+      return "Your session could not be extended. Please sign in again.";
+    }
+    return "Unable to extend your session right now. Please try again.";
   }
   if (context === "vault") {
     if (parsed.code === "crypto_error") {

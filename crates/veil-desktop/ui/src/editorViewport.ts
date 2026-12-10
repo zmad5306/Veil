@@ -680,6 +680,9 @@ export class EditorViewportController {
   }
 
   async refreshHealth(onRender: () => void): Promise<void> {
+    if (this.state.busy || this.saveControls.isBusy()) {
+      return;
+    }
     const generation = this.purgeGeneration;
     this.state.busy = true;
     onRender();
@@ -1059,6 +1062,8 @@ export class EditorViewportController {
     onRender: () => void,
   ): Promise<void> {
     if (
+      this.state.busy ||
+      this.saveControls.isBusy() ||
       this.state.watermarkTamperLocked ||
       this.state.watermarkBlockedDocId !== null ||
       this.state.watermarkError !== null ||
@@ -1668,6 +1673,7 @@ export class EditorViewportController {
       );
       closeBtn.type = "button";
       closeBtn.disabled = disabled;
+      closeBtn.setAttribute("data-editor-action", "close");
       closeBtn.addEventListener("click", () => {
         if (saveOptions?.onRequestCloseTab) {
           void saveOptions.onRequestCloseTab(activeOrBlockedDocId);
@@ -1730,6 +1736,7 @@ export class EditorViewportController {
         this.saveControls.renderBar(buffer, disabled, {
           expectedSessionId: saveOptions?.expectedSessionId,
           documentLabel: buffer.original_filename,
+          showCloseButton: false,
           onRender,
           runWithJitAuth: saveOptions?.runWithJitAuth,
           ipc: saveOptions?.saveIpc,

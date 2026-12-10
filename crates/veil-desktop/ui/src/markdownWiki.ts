@@ -1228,6 +1228,7 @@ export class MarkdownWikiController {
     const bar = this.saveControls.renderBar(bufferSnapshot, false, {
       expectedSessionId: this.expectedSessionId,
       documentLabel: this.resolveCurrentPageTitle(),
+      showCloseButton: false,
       onRender: () => {
         this.renderSaveControls();
       },

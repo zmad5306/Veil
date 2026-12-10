@@ -410,6 +410,28 @@ pub(crate) async fn ephemeral_retrieve_verified(
     .await
 }
 
+/// Executes [`crate::capability::ephemeral_retrieve_best_available`] probing `Editable`
+/// first and falling back cleanly to `ViewOnly` when edit authorization is denied.
+pub(crate) async fn ephemeral_retrieve_best_available(
+    ctx: &CommandContext<'_>,
+    session: &LocalSession,
+    workspace_id: &WorkspaceId,
+    resource_id: &ResourceId,
+    device_id: &DeviceId,
+) -> Result<KeyEnvelopeAccessResponseDto, CliError> {
+    crate::capability::ephemeral_retrieve_best_available(
+        &ctx.api,
+        &ctx.store,
+        session,
+        ctx.pinned_capability_key_fingerprint.as_deref(),
+        workspace_id,
+        resource_id,
+        device_id,
+        ctx.now(),
+    )
+    .await
+}
+
 /// Publishes any pending locally-wrapped WKEK envelopes for `workspace_id` to `veil-server`
 /// once the workspace creator has been granted a role on `workspace_id`.
 pub(crate) async fn sync_pending_workspace_manifest_envelope(

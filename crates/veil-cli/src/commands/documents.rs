@@ -32,12 +32,13 @@ use veil_storage::{
     WriteCondition,
 };
 
-use crate::capability::CapabilityAccessMode;
+use crate::capability::{CapabilityAccessMode, is_editable_probe_fallback_code};
 use crate::client::WrappedEnvelopeInputDto;
 use crate::commands::{
     CommandContext, MAX_DOCUMENT_BLOB_BYTES, MAX_MANIFEST_BLOB_BYTES, ensure_step_up,
-    ephemeral_retrieve_verified, open_mounted_storage, resolve_device_id, sanitize_terminal_text,
-    sync_pending_workspace_manifest_envelope, unlock_device_keypair,
+    ephemeral_retrieve_best_available, ephemeral_retrieve_verified, open_mounted_storage,
+    resolve_device_id, sanitize_terminal_text, sync_pending_workspace_manifest_envelope,
+    unlock_device_keypair,
 };
 use crate::envelope_codec::{
     PreUnlockedWorkspaceKey, RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT,
@@ -688,7 +689,7 @@ async fn list_inner(
     // Policy-checked ephemeral retrieval + pinned Ed25519 signature & expiry verification.
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let retrieved =
-        ephemeral_retrieve_verified(ctx, session, core_ws_id, &manifest_res_id, &device_id, None)
+        ephemeral_retrieve_best_available(ctx, session, core_ws_id, &manifest_res_id, &device_id)
             .await?;
 
     let access_mode = retrieved.capability_claim.claims.access_mode;
@@ -914,9 +915,38 @@ async fn open_inner(
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
     // Ephemeral retrieval + strict pinned Ed25519 SignedCapabilityClaim verification.
-    let retrieved =
-        ephemeral_retrieve_verified(ctx, session, core_ws_id, resource_id, &device_id, None)
-            .await?;
+    // Exporting plaintext via `--output` strictly requires `Editable` authorization
+    // (zero fallback, zero envelopes released on edit denial).
+    let retrieved = if args.output.is_some() {
+        match ephemeral_retrieve_verified(
+            ctx,
+            session,
+            core_ws_id,
+            resource_id,
+            &device_id,
+            Some(CapabilityAccessMode::Editable),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(CliError::Server {
+                status: 403,
+                ref code,
+                ..
+            }) if is_editable_probe_fallback_code(code) => {
+                keypair_handle.purge_now();
+                return Err(CliError::CapabilityDenied(format!(
+                    "server denied editable capability ({code}); exporting decrypted plaintext via --output is forbidden"
+                )));
+            }
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        }
+    } else {
+        ephemeral_retrieve_best_available(ctx, session, core_ws_id, resource_id, &device_id).await?
+    };
 
     let claim = &retrieved.capability_claim.claims;
     if args.output.is_some() && claim.access_mode == CapabilityAccessMode::ViewOnly {

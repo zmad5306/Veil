@@ -41,7 +41,8 @@ pub use crate::capability::{
     CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_PINS_FILENAME, CAPABILITY_PINS_SCHEMA_VERSION,
     CAPABILITY_SIGNATURE_ALGORITHM, CapabilityAccessMode, CapabilityClaimsDto, CapabilityKeyPin,
     CapabilityPinStore, CapabilityPublicKeyDto, ExpectedCapabilityContext,
-    SignedCapabilityClaimDto, ephemeral_retrieve_verified,
+    SignedCapabilityClaimDto, ephemeral_retrieve_best_available, ephemeral_retrieve_verified,
+    is_editable_probe_fallback_code,
 };
 pub use crate::client::{
     AccountSummaryDto, CreateExchangeSessionResponseDto, CreateResourceEnvelopesResponseDto,
@@ -358,14 +359,22 @@ pub struct TotpArgs {
 /// Subcommands under `veil totp`.
 #[derive(Debug, Subcommand)]
 pub enum TotpCommand {
-    /// Initiate TOTP MFA enrollment and display the one-time authenticator provisioning URI/secret.
-    Enroll,
+    /// Initiate TOTP MFA enrollment (requires current password) and display the one-time provisioning URI/secret.
+    Enroll(TotpEnrollArgs),
 
     /// Confirm pending TOTP MFA enrollment with a live 6-digit authenticator code.
     Confirm(TotpCodeArgs),
 
     /// Verify a live 6-digit TOTP code to obtain/refresh a fresh step-up assertion.
     Verify(TotpCodeArgs),
+}
+
+/// Arguments for `veil totp enroll`.
+#[derive(Debug, Args)]
+pub struct TotpEnrollArgs {
+    /// Read current account password from stdin instead of a hidden interactive prompt.
+    #[arg(long, default_value_t = false)]
+    pub password_stdin: bool,
 }
 
 /// Arguments for `veil totp confirm` and `veil totp verify`.
@@ -1752,8 +1761,8 @@ where
             let _ = commands::auth::whoami(&mut ctx).await?;
         }
         Commands::Totp(totp_args) => match &totp_args.command {
-            TotpCommand::Enroll => {
-                commands::totp::enroll(&mut ctx).await?;
+            TotpCommand::Enroll(enroll_args) => {
+                commands::totp::enroll(&mut ctx, enroll_args).await?;
             }
             TotpCommand::Confirm(code_args) => {
                 let _ = commands::totp::confirm(&mut ctx, code_args).await?;
@@ -1943,6 +1952,17 @@ mod tests {
         assert_eq!(reg.sync_root, Some(PathBuf::from("/tmp/veil-sync")));
         assert!(reg.json);
         assert!(matches!(reg.command, Commands::Register(_)));
+
+        let totp_enroll =
+            Cli::try_parse_from(["veil", "totp", "enroll", "--password-stdin"]).unwrap();
+        assert!(matches!(
+            totp_enroll.command,
+            Commands::Totp(TotpArgs {
+                command: TotpCommand::Enroll(TotpEnrollArgs {
+                    password_stdin: true
+                })
+            })
+        ));
 
         let totp_confirm =
             Cli::try_parse_from(["veil", "totp", "confirm", "--code", "654321", "--json"]).unwrap();

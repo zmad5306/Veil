@@ -1996,4 +1996,124 @@ test("[PR2 Item 6] Unsaved wiki edits trigger unsaved_confirm before + New Page,
   });
 });
 
+test("[CLEANUP 3] MarkdownWikiController renders strictly 1 red Close button in editable mode (header Close only, 0 Close buttons in .wiki-save-controls-host)", async () => {
+  await withMockDom(async () => {
+    const tree = makeSampleWorkspaceTree("editable");
+    const requestedCloseIds = [];
+
+    const controller = new MarkdownWikiController({
+      getDeviceId: () => "dev-wiki-cleanup3",
+      onRequestCloseTab: (docId) => {
+        requestedCloseIds.push(docId);
+      },
+      ipc: {
+        editorApplyEdit: async () => ({}),
+        editorSaveDocument: async () => ({}),
+        editorIoCloseDocument: async () => ({}),
+        openViewOnlyDescriptor: async () => ({}),
+        fetchViewOnlyPayload: async () => new Uint8Array(),
+        closeViewOnlyDocument: async () => ({}),
+        wikiCreatePage: async () => ({}),
+        wikiCreateSubpage: async () => ({}),
+      },
+    });
+
+    controller.openEditableBuffer(
+      {
+        document: {
+          document_session_id: "doc-wiki-cleanup3",
+          workspace_id: tree.workspace_id,
+          resource_id: "res_root_readme",
+          opaque_blob_id: "blob_res_root_readme",
+          key_version: 1,
+          cipher_suite: "aes-256-gcm",
+          claim_id: "claim-c3",
+          server_key_id: "kid-1",
+          access_mode: "editable",
+          watermark_required: false,
+          original_filename: "Readme.md",
+          virtual_path: "/Readme.md",
+          mime_hint: "text/markdown",
+          document_version: 1,
+          plaintext_bytes: 28,
+          plaintext_sha256: "abc",
+          created_at: "2026-01-01T00:00:00Z",
+          modified_at: "2026-01-01T00:00:00Z",
+          claim_expires_at: "2099-01-01T00:00:00Z",
+        },
+        buffer: {
+          document_session_id: "doc-wiki-cleanup3",
+          workspace_id: tree.workspace_id,
+          resource_id: "res_root_readme",
+          original_filename: "Readme.md",
+          virtual_path: "/Readme.md",
+          format: "markdown",
+          revision: 1,
+          dirty: false,
+          plaintext_bytes: 28,
+          plaintext_sha256: "abc",
+          opened_at: "2026-01-01T00:00:00Z",
+          modified_at: "2026-01-01T00:00:00Z",
+          runtime: {
+            backend_kind: "embedded",
+            health: "healthy",
+            external_network_disabled: true,
+            disk_persistence_disabled: true,
+            restart_count: 0,
+            max_restarts: 3,
+            active_editor_sessions: 1,
+            detail: "ok",
+          },
+          content: {
+            format: "markdown",
+            text: "# Wiki Cleanup 3\nSingle close button.\n",
+          },
+        },
+      },
+      tree,
+      "sess-c3",
+    );
+
+    const root = controller.getElement();
+    const redCloseButtons = findAll(
+      root,
+      (n) =>
+        n.tagName === "BUTTON" &&
+        n.className.split(/\s+/).includes("btn-danger") &&
+        /close/i.test(n.textContent),
+    );
+    assert.equal(
+      redCloseButtons.length,
+      1,
+      "Editable MarkdownWikiController must render strictly 1 red Close button (in header)",
+    );
+    assert.equal(redCloseButtons[0].textContent.trim(), "Close");
+
+    const saveHost = findAll(root, (n) =>
+      n.className.split(/\s+/).includes("wiki-save-controls-host"),
+    )[0];
+    assert.ok(saveHost, ".wiki-save-controls-host must exist in editable mode");
+    assert.equal(
+      findAll(saveHost, (n) => n.getAttribute("data-editor-action") === "close").length,
+      0,
+      ".wiki-save-controls-host must contain 0 Close buttons",
+    );
+    assert.equal(
+      findAll(saveHost, (n) => n.getAttribute("data-editor-action") === "save").length,
+      1,
+      ".wiki-save-controls-host must keep Save button",
+    );
+    assert.equal(
+      findAll(saveHost, (n) => n.getAttribute("data-editor-action") === "save-rotate").length,
+      1,
+      ".wiki-save-controls-host must keep Save & Rotate Key button",
+    );
+
+    // Clicking the single header Close button must route through onRequestCloseTab.
+    redCloseButtons[0].click();
+    assert.deepEqual(requestedCloseIds, ["doc-wiki-cleanup3"]);
+  });
+});
+
+
 

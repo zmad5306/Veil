@@ -99,7 +99,12 @@ export interface HubAlertBanner {
   severity: "warning" | "error";
   message: string;
   actionLabel?: string;
-  actionKind?: "reverify_display" | "open_settings" | "view_conflicts";
+  actionKind?:
+    | "reverify_display"
+    | "open_settings"
+    | "view_conflicts"
+    | "refresh_session"
+    | "reauthenticate";
   isDisplayProtectionBlocked?: boolean;
 }
 
@@ -110,6 +115,7 @@ export interface ProtectionHealthInputs {
   securityPosture: DesktopSecurityPostureDto | null;
   syncSnapshot: WorkspaceSyncSnapshotDto;
   nowMs: number;
+  sessionRefreshFailed?: boolean;
 }
 
 export interface ProtectionHealthSummary {
@@ -150,7 +156,10 @@ const IMAGE_EXTENSIONS = new Set([
   ".tiff",
 ]);
 
-const SESSION_EXPIRY_WARNING_MS = 10 * 60 * 1000;
+export const SESSION_EXPIRY_WARNING_MS = 3 * 60 * 1000;
+export const SESSION_AUTO_REFRESH_LEAD_MS = 2 * 60 * 1000;
+export const SESSION_ACTIVITY_WINDOW_MS = 2 * 60 * 1000;
+export const SESSION_AUTO_REFRESH_INTERVAL_MS = 30 * 1000;
 
 export function normalizeFolderPath(folderPath: string): string {
   const trimmed = folderPath.trim();
@@ -769,6 +778,89 @@ export function filterWorkspaceHubItems(
     });
 }
 
+export interface SilentRefreshCheckInputs {
+  session: SessionStateDto | null;
+  nowMs: number;
+  lastUserActivityMs: number;
+  refreshInFlight: boolean;
+  sessionRefreshFailed?: boolean;
+}
+
+export function canRefreshSession(
+  session: SessionStateDto | null,
+  nowMs: number,
+  sessionRefreshFailed = false,
+): boolean {
+  if (session?.status !== "authenticated" || sessionRefreshFailed) {
+    return false;
+  }
+  if (session.refresh_expires_at === undefined) {
+    return true;
+  }
+  const refreshExpiresMs = Date.parse(session.refresh_expires_at);
+  return !Number.isNaN(refreshExpiresMs) && refreshExpiresMs > nowMs;
+}
+
+export function shouldAttemptSilentSessionRefresh(
+  inputs: SilentRefreshCheckInputs,
+): boolean {
+  if (
+    inputs.refreshInFlight ||
+    !canRefreshSession(
+      inputs.session,
+      inputs.nowMs,
+      Boolean(inputs.sessionRefreshFailed),
+    )
+  ) {
+    return false;
+  }
+  if (
+    inputs.lastUserActivityMs <= 0 ||
+    inputs.nowMs < inputs.lastUserActivityMs ||
+    inputs.nowMs - inputs.lastUserActivityMs > SESSION_ACTIVITY_WINDOW_MS
+  ) {
+    return false;
+  }
+  const accessIso = inputs.session?.access_expires_at;
+  if (!accessIso) {
+    return false;
+  }
+  const accessExpiresMs = Date.parse(accessIso);
+  if (Number.isNaN(accessExpiresMs)) {
+    return false;
+  }
+  return accessExpiresMs - inputs.nowMs <= SESSION_AUTO_REFRESH_LEAD_MS;
+}
+
+export function formatSessionStatusSummary(
+  session: SessionStateDto | null,
+  nowMs: number,
+  sessionRefreshFailed = false,
+): string {
+  if (session?.status !== "authenticated") {
+    return "Not signed in.";
+  }
+  const expiresMs = session.access_expires_at
+    ? Date.parse(session.access_expires_at)
+    : Number.NaN;
+  const hasValidAccessExpiry = !Number.isNaN(expiresMs);
+  if (!canRefreshSession(session, nowMs, sessionRefreshFailed)) {
+    if (!hasValidAccessExpiry || expiresMs > nowMs) {
+      return "Session can no longer be extended — save your work and sign in again.";
+    }
+    return "Session expired — sign in again to continue.";
+  }
+  if (!hasValidAccessExpiry) {
+    return "Active.";
+  }
+  const remainingMs = expiresMs - nowMs;
+  if (remainingMs <= 0) {
+    return "Session expired — extend your session to continue.";
+  }
+  const mins = Math.max(1, Math.ceil(remainingMs / 60_000));
+  return `Active — expires in ${mins} minute${mins === 1 ? "" : "s"}.`;
+}
+
 export function evaluateProtectionHealth(
   inputs: ProtectionHealthInputs,
 ): ProtectionHealthSummary {
@@ -864,30 +956,55 @@ export function evaluateProtectionHealth(
     hasWarning = true;
   }
 
-  if (
-    inputs.session?.status === "authenticated" &&
-    inputs.session.access_expires_at
-  ) {
-    const expiresMs = Date.parse(inputs.session.access_expires_at);
-    if (!Number.isNaN(expiresMs)) {
-      const remainingMs = expiresMs - inputs.nowMs;
-      if (remainingMs <= 0) {
-        hasWarning = true;
-        alerts.push({
-          id: "session_expiring",
-          severity: "warning",
-          message:
-            "Your session has expired. Save your work or sign in again.",
-        });
-      } else if (remainingMs <= SESSION_EXPIRY_WARNING_MS) {
-        hasWarning = true;
-        const mins = Math.max(1, Math.ceil(remainingMs / 60_000));
-        alerts.push({
-          id: "session_expiring",
-          severity: "warning",
-          message: `Your session expires in ${mins} minute${mins === 1 ? "" : "s"}. Save your work or sign in again soon.`,
-        });
-      }
+  if (inputs.session?.status === "authenticated") {
+    const refreshable = canRefreshSession(
+      inputs.session,
+      inputs.nowMs,
+      Boolean(inputs.sessionRefreshFailed),
+    );
+    const accessExpiresMs = inputs.session.access_expires_at
+      ? Date.parse(inputs.session.access_expires_at)
+      : Number.NaN;
+    const hasValidAccessExpiry = !Number.isNaN(accessExpiresMs);
+    const remainingMs = hasValidAccessExpiry
+      ? accessExpiresMs - inputs.nowMs
+      : Number.POSITIVE_INFINITY;
+
+    if (!refreshable) {
+      hasWarning = true;
+      alerts.push({
+        id: "session_expiring",
+        severity: "warning",
+        message:
+          remainingMs <= 0 || !hasValidAccessExpiry
+            ? "Your session has expired. Save your work or sign in again."
+            : "Your session can no longer be extended. Save your work and sign in again.",
+        actionLabel: "Sign In Again",
+        actionKind: "reauthenticate",
+      });
+    } else if (hasValidAccessExpiry && remainingMs <= 0) {
+      hasWarning = true;
+      alerts.push({
+        id: "session_expiring",
+        severity: "warning",
+        message:
+          "Your session has expired. Extend your session or sign in again.",
+        actionLabel: "Extend Session",
+        actionKind: "refresh_session",
+      });
+    } else if (
+      hasValidAccessExpiry &&
+      remainingMs <= SESSION_EXPIRY_WARNING_MS
+    ) {
+      hasWarning = true;
+      const mins = Math.max(1, Math.ceil(remainingMs / 60_000));
+      alerts.push({
+        id: "session_expiring",
+        severity: "warning",
+        message: `Your session expires in ${mins} minute${mins === 1 ? "" : "s"}. Extend your session to stay signed in.`,
+        actionLabel: "Extend Session",
+        actionKind: "refresh_session",
+      });
     }
   }
 
