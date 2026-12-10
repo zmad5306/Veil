@@ -98,7 +98,10 @@ impl PqCliHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5c".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x5c; 32]);
         config.using_dev_totp_key = false;
@@ -241,6 +244,7 @@ impl PqCliHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": "AdminPqPassword!2026" }))
             .send()
             .await
             .unwrap()
@@ -343,9 +347,13 @@ impl PqCliHarness {
             .await
             .unwrap();
 
-        let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+        let mut enroll_in = ScriptedSecretInput::from_stdin_lines([password]);
         let enroll = self
-            .run_cli(&config_dir, &["totp", "enroll"], &mut empty_in)
+            .run_cli(
+                &config_dir,
+                &["totp", "enroll", "--password-stdin"],
+                &mut enroll_in,
+            )
             .await
             .unwrap()
             .json();
@@ -1390,9 +1398,13 @@ async fn fail_closed_require_pq_server_policy_and_kem_ciphertext_tamper_rejectio
         )
         .await
         .unwrap();
-    let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+    let mut enroll_in = ScriptedSecretInput::from_stdin_lines(["StrictSrvPw!2026"]);
     let totp_secret = strict_srv
-        .run_cli(&config_dir, &["totp", "enroll"], &mut empty_in)
+        .run_cli(
+            &config_dir,
+            &["totp", "enroll", "--password-stdin"],
+            &mut enroll_in,
+        )
         .await
         .unwrap()
         .json()["secret_base32"]
@@ -1506,7 +1518,10 @@ async fn cli_pins_local_keystore_and_verifies_enroll_response_fail_closed() {
     let key_vault = Arc::new(InMemoryKeyVaultStore::new());
     let audit_store = Arc::new(InMemoryAuditStore::new());
 
-    let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+    let mut config = ServerConfig::from_lookup(|key| {
+        (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "6b".repeat(32))
+    })
+    .unwrap();
     config.argon2 = Argon2Config::fast_for_tests();
     config.totp_encryption_key = SecretBytes32::new([0x6b; 32]);
     config.using_dev_totp_key = false;

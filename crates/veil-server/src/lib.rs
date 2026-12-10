@@ -32,7 +32,7 @@ pub use capability::{
     CAPABILITY_CLAIM_SIGNING_DOMAIN, CAPABILITY_SIGNATURE_ALGORITHM, CapabilityClaimInput,
     CapabilityClaims, CapabilityPublicKeyResponse, CapabilitySigner, CapabilityVerifyingKey,
     EphemeralExchangeSession, ExchangeSessionBinding, ExchangeSessionManager, ExchangeSessionStore,
-    SignedCapabilityClaim,
+    MAX_CACHED_EXCHANGE_SESSIONS, SignedCapabilityClaim,
 };
 pub use config::{Argon2Config, ServerConfig, TlsConfig};
 pub use error::{ErrorBody, ErrorEnvelope, ServerError};
@@ -58,10 +58,11 @@ pub use policy::{
 };
 pub use secret::{SecretBytes32, SecretString};
 pub use store::{
-    AuditStore, Clock, IdentityStore, InMemoryAuditStore, InMemoryIdentityStore,
-    InMemoryKeyVaultStore, InMemoryPolicyStore, KeyVaultStore, PolicyStore, PostgresAuditStore,
+    AuditStore, Clock, DEFAULT_DEVICE_LIST_LIMIT, DeviceListPage, IdentityStore,
+    InMemoryAuditStore, InMemoryIdentityStore, InMemoryKeyVaultStore, InMemoryPolicyStore,
+    KeyVaultStore, MAX_DEVICE_LIST_LIMIT, PasswordRotation, PolicyStore, PostgresAuditStore,
     PostgresExchangeSessionStore, PostgresIdentityStore, PostgresKeyVaultStore,
-    PostgresPolicyStore, SystemClock, TestClock, TotpCommitOutcome,
+    PostgresPolicyStore, SessionCreationLimits, SystemClock, TestClock, TotpCommitOutcome,
 };
 pub use totp::{
     EncryptedTotpSeed, StepUpAssertionResponse, StepUpClaims, TotpEnrollmentPayload,

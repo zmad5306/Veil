@@ -160,7 +160,10 @@ impl E2eHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "3c".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x3c; 32]);
         config.using_dev_totp_key = false;
@@ -317,6 +320,7 @@ impl E2eHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
@@ -458,9 +462,13 @@ impl E2eHarness {
         .unwrap();
 
         // 3. TOTP enroll + confirm
-        let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
+        let mut enroll_in = ScriptedSecretInput::from_stdin_lines([password]);
         let totp_out = self
-            .run_cli(&config_dir, &["--json", "totp", "enroll"], &mut empty_in)
+            .run_cli(
+                &config_dir,
+                &["--json", "totp", "enroll", "--password-stdin"],
+                &mut enroll_in,
+            )
             .await
             .unwrap();
         let totp_secret = totp_out.json()["secret_base32"]

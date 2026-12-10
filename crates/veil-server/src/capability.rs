@@ -48,7 +48,11 @@ pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 
 /// Maximum cached ephemeral exchange sessions before pruning stale entries.
-const MAX_CACHED_EXCHANGE_SESSIONS: usize = 8_192;
+pub const MAX_CACHED_EXCHANGE_SESSIONS: usize = 8_192;
+
+/// Default maximum concurrent active (unconsumed, unexpired) ephemeral exchange
+/// sessions a single user may hold simultaneously.
+pub const DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER: usize = 64;
 
 /// Validated 32-byte RFC 8032 Ed25519 verifying key for offline claim verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -503,6 +507,7 @@ pub trait ExchangeSessionStore: Send + Sync + fmt::Debug {
 pub struct ExchangeSessionManager {
     sessions: RwLock<HashMap<Uuid, EphemeralExchangeSession>>,
     max_sessions: usize,
+    max_sessions_per_user: usize,
 }
 
 impl Default for ExchangeSessionManager {
@@ -513,29 +518,43 @@ impl Default for ExchangeSessionManager {
 
 impl ExchangeSessionManager {
     /// Creates an empty [`ExchangeSessionManager`] with the default hard capacity
-    /// (`MAX_CACHED_EXCHANGE_SESSIONS`).
+    /// (`MAX_CACHED_EXCHANGE_SESSIONS`) and per-user cap
+    /// (`DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER`).
     #[must_use]
     pub fn new() -> Self {
-        Self::with_max_sessions(MAX_CACHED_EXCHANGE_SESSIONS)
+        Self::with_limits(
+            MAX_CACHED_EXCHANGE_SESSIONS,
+            DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER,
+        )
     }
 
     /// Creates an empty [`ExchangeSessionManager`] enforcing an explicit hard
     /// maximum number of tracked sessions (clamped to at least 1).
     #[must_use]
     pub fn with_max_sessions(max_sessions: usize) -> Self {
+        Self::with_limits(max_sessions, DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER)
+    }
+
+    /// Creates an empty [`ExchangeSessionManager`] enforcing explicit global and
+    /// per-user active session ceilings (each clamped to at least 1, and per-user
+    /// clamped to `<= max_sessions`).
+    #[must_use]
+    pub fn with_limits(max_sessions: usize, max_sessions_per_user: usize) -> Self {
+        let clamped_global = max_sessions.max(1);
+        let clamped_per_user = max_sessions_per_user.max(1).min(clamped_global);
         Self {
             sessions: RwLock::new(HashMap::new()),
-            max_sessions: max_sessions.max(1),
+            max_sessions: clamped_global,
+            max_sessions_per_user: clamped_per_user,
         }
     }
 
     /// Creates and stores a fresh ephemeral retrieval session bound to
     /// `(user_id, session_id, device_id, workspace_id, resource_id)`.
     ///
-    /// Enforces a hard capacity limit: expired sessions are evicted first, then
-    /// already-consumed sessions; if the table is still full of active unconsumed
-    /// sessions, returns `ServerError::TooManyRequests` (`429`) instead of allowing
-    /// unbounded memory growth.
+    /// Enforces both a per-user active/retained cap and a global hard capacity
+    /// limit so no single tenant can exhaust all global slots or evict other
+    /// tenants' consumed replay-detection nonces.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_session(
         &self,
@@ -564,16 +583,74 @@ impl ExchangeSessionManager {
         };
 
         let mut guard = self.sessions.write().await;
+
+        // Step 1: Enforce per-user active (unconsumed, unexpired) session cap BEFORE
+        // touching global capacity or reclaiming any other tenant's consumed nonces.
+        let user_active_count = guard
+            .values()
+            .filter(|existing| {
+                existing.user_id == session.user_id
+                    && existing.consumed_at.is_none()
+                    && existing.expires_at > issued_at
+            })
+            .count();
+        if user_active_count >= self.max_sessions_per_user {
+            return Err(ServerError::TooManyRequests {
+                code: "EXCHANGE_SESSION_CAPACITY_EXCEEDED",
+                message: "too many active key-exchange sessions for this user; retry shortly"
+                    .to_owned(),
+                retry_after_secs: 5,
+            });
+        }
+
+        // Step 2: Bound per-user consumed rows (evicting only THIS user's oldest
+        // consumed nonces when they exceed their per-user consumed quota) so a single
+        // user looping create+consume cannot fill global capacity and flush other
+        // tenants' consumed replay-detection nonces.
+        let mut user_consumed: Vec<(Uuid, DateTime<Utc>)> = guard
+            .iter()
+            .filter(|(_, existing)| {
+                existing.user_id == session.user_id
+                    && existing.consumed_at.is_some()
+                    && existing.expires_at > issued_at
+            })
+            .map(|(id, existing)| (*id, existing.consumed_at.unwrap_or(existing.issued_at)))
+            .collect();
+        if user_consumed.len() > self.max_sessions_per_user {
+            user_consumed.sort_by_key(|(_, ts)| *ts);
+            let excess = user_consumed.len() - self.max_sessions_per_user;
+            for (id, _) in user_consumed.into_iter().take(excess) {
+                guard.remove(&id);
+            }
+        }
+
+        // Step 3: Enforce global hard capacity limit.
         if guard.len() >= self.max_sessions {
-            // Step 1: Evict all expired sessions immediately.
+            // Evict all expired sessions first.
             guard.retain(|_, existing| existing.expires_at > issued_at);
         }
         if guard.len() >= self.max_sessions {
-            // Step 2: Evict already-consumed sessions before rejecting new traffic.
-            guard.retain(|_, existing| existing.consumed_at.is_none());
+            // Reclaim this user's own consumed sessions before touching any other tenant.
+            guard.retain(|_, existing| {
+                !(existing.user_id == session.user_id && existing.consumed_at.is_some())
+            });
         }
         if guard.len() >= self.max_sessions {
-            // Step 3: Enforce hard capacity limit to prevent unbounded memory growth (DoS).
+            // Reclaim only the oldest consumed sessions needed to open a single slot,
+            // preserving recent replay-detection nonces for other tenants.
+            let mut consumed: Vec<(Uuid, DateTime<Utc>)> = guard
+                .iter()
+                .filter(|(_, existing)| existing.consumed_at.is_some())
+                .map(|(id, existing)| (*id, existing.consumed_at.unwrap_or(existing.issued_at)))
+                .collect();
+            consumed.sort_by_key(|(_, ts)| *ts);
+            let needed = guard.len() - self.max_sessions + 1;
+            for (id, _) in consumed.into_iter().take(needed) {
+                guard.remove(&id);
+            }
+        }
+        if guard.len() >= self.max_sessions {
+            // Hard global capacity limit reached with active unconsumed sessions.
             return Err(ServerError::TooManyRequests {
                 code: "EXCHANGE_SESSION_CAPACITY_EXCEEDED",
                 message: "too many active key-exchange sessions; retry shortly".to_owned(),
@@ -968,6 +1045,143 @@ mod tests {
         // Once active sessions expire, expired entries are evicted automatically.
         let _s4 = mgr
             .create_session(uid, sid, dev, ws, res, now + TimeDelta::seconds(61), 60)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn exchange_session_manager_enforces_per_user_cap_and_protects_other_tenants_nonces() {
+        let mgr = ExchangeSessionManager::with_limits(8, 2);
+        let now = Utc.with_ymd_and_hms(2026, 6, 3, 14, 0, 0).unwrap();
+        let alice = UserId::new("usr_alice_tenant").unwrap();
+        let bob = UserId::new("usr_bob_tenant").unwrap();
+        let sid_a = Uuid::new_v4();
+        let sid_b = Uuid::new_v4();
+        let dev_a = DeviceId::new("dev_alice").unwrap();
+        let dev_b = DeviceId::new("dev_bob").unwrap();
+        let ws = WorkspaceId::new("ws_shared").unwrap();
+        let res = ResourceId::new("res_shared").unwrap();
+
+        // Bob creates and consumes a session; his consumed nonce must stay protected for replay checks.
+        let bob_s1 = mgr
+            .create_session(
+                bob.clone(),
+                sid_b,
+                dev_b.clone(),
+                ws.clone(),
+                res.clone(),
+                now,
+                60,
+            )
+            .await
+            .unwrap();
+        mgr.consume_session(&ExchangeSessionBinding {
+            exchange_session_id: bob_s1.exchange_session_id,
+            expected_nonce: &bob_s1.retrieval_nonce,
+            user_id: &bob,
+            session_id: sid_b,
+            device_id: &dev_b,
+            workspace_id: &ws,
+            resource_id: &res,
+            now,
+        })
+        .await
+        .unwrap();
+
+        // Alice creates & consumes 20 sessions in a loop to try to flush Bob's consumed nonce.
+        for step in 0..20i64 {
+            let ts = now + TimeDelta::milliseconds(step);
+            let s = mgr
+                .create_session(
+                    alice.clone(),
+                    sid_a,
+                    dev_a.clone(),
+                    ws.clone(),
+                    res.clone(),
+                    ts,
+                    60,
+                )
+                .await
+                .unwrap();
+            mgr.consume_session(&ExchangeSessionBinding {
+                exchange_session_id: s.exchange_session_id,
+                expected_nonce: &s.retrieval_nonce,
+                user_id: &alice,
+                session_id: sid_a,
+                device_id: &dev_a,
+                workspace_id: &ws,
+                resource_id: &res,
+                now: ts,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Bob's consumed session MUST still return EXCHANGE_SESSION_REPLAYED (not evicted to INVALID).
+        assert_eq!(
+            mgr.consume_session(&ExchangeSessionBinding {
+                exchange_session_id: bob_s1.exchange_session_id,
+                expected_nonce: &bob_s1.retrieval_nonce,
+                user_id: &bob,
+                session_id: sid_b,
+                device_id: &dev_b,
+                workspace_id: &ws,
+                resource_id: &res,
+                now: now + TimeDelta::seconds(1),
+            })
+            .await,
+            Err("EXCHANGE_SESSION_REPLAYED")
+        );
+
+        // Alice hits her per-user active cap (2) while global cap (8) still has ample headroom for Bob.
+        let _a1 = mgr
+            .create_session(
+                alice.clone(),
+                sid_a,
+                dev_a.clone(),
+                ws.clone(),
+                res.clone(),
+                now + TimeDelta::seconds(2),
+                60,
+            )
+            .await
+            .unwrap();
+        let _a2 = mgr
+            .create_session(
+                alice.clone(),
+                sid_a,
+                dev_a.clone(),
+                ws.clone(),
+                res.clone(),
+                now + TimeDelta::seconds(2),
+                60,
+            )
+            .await
+            .unwrap();
+        let alice_third = mgr
+            .create_session(
+                alice.clone(),
+                sid_a,
+                dev_a.clone(),
+                ws.clone(),
+                res.clone(),
+                now + TimeDelta::seconds(2),
+                60,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            alice_third,
+            ServerError::TooManyRequests {
+                code: "EXCHANGE_SESSION_CAPACITY_EXCEEDED",
+                ..
+            }
+        ));
+
+        // Bob is completely unaffected by Alice's per-user saturation.
+        let _bob_s2 = mgr
+            .create_session(bob, sid_b, dev_b, ws, res, now + TimeDelta::seconds(2), 60)
             .await
             .unwrap();
     }

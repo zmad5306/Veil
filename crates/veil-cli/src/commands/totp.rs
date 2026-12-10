@@ -4,10 +4,10 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::TotpCodeArgs;
 use crate::commands::CommandContext;
 use crate::error::CliError;
 use crate::secret::SecretText;
+use crate::{TotpCodeArgs, TotpEnrollArgs};
 
 /// Non-secret summary emitted after successful `veil totp confirm` or `veil totp verify`.
 #[derive(Debug, Clone, Serialize)]
@@ -35,15 +35,42 @@ struct TotpEnrollJson<'a> {
     algorithm: &'a str,
 }
 
-/// Executes `veil totp enroll`.
+/// Executes `veil totp enroll [--password-stdin]`.
 ///
-/// Displays the one-time `otpauth://` provisioning URI and manual Base32 secret
-/// cleanly to `stdout` for authenticator app setup without logging either value
-/// to `tracing` or `stderr`, then immediately zeroizes both in memory.
-pub async fn enroll(ctx: &mut CommandContext<'_>) -> Result<(), CliError> {
+/// Requires fresh primary-factor password verification, then displays the
+/// one-time `otpauth://` provisioning URI and manual Base32 secret cleanly to
+/// `stdout` for authenticator app setup without logging any secret value to
+/// `tracing` or `stderr`, immediately zeroizing all secrets in memory.
+pub async fn enroll(ctx: &mut CommandContext<'_>, args: &TotpEnrollArgs) -> Result<(), CliError> {
+    // Load and server-bind the active session FIRST so unauthenticated or
+    // cross-server-mismatch invocations fail closed before prompting for a password.
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let user_id = session.user_id.clone();
-    let res = ctx.api.totp_enroll(&session.access_token).await;
+
+    let mut current_password =
+        match ctx
+            .input
+            .read_secret("Current password: ", args.password_stdin, ctx.stderr)
+        {
+            Ok(pw) => pw,
+            Err(err) => {
+                session.purge();
+                return Err(err);
+            }
+        };
+    if current_password.is_empty() {
+        current_password.purge();
+        session.purge();
+        return Err(CliError::InvalidInput(
+            "current password must not be empty".to_owned(),
+        ));
+    }
+
+    let res = ctx
+        .api
+        .totp_enroll(&session.access_token, &current_password)
+        .await;
+    current_password.purge();
     session.purge();
 
     let mut payload = res?;

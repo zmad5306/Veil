@@ -713,6 +713,11 @@ struct RefreshTokenPayload<'a> {
 }
 
 #[derive(Serialize)]
+struct TotpEnrollPayload<'a> {
+    current_password: &'a str,
+}
+
+#[derive(Serialize)]
 struct TotpCodePayload<'a> {
     code: &'a str,
 }
@@ -910,17 +915,23 @@ impl VeilApiClient {
         parse_json_response(resp).await
     }
 
-    /// Initiates RFC 6238 TOTP MFA enrollment via `POST /v1/auth/totp/enroll`.
+    /// Initiates RFC 6238 TOTP MFA enrollment via `POST /v1/auth/totp/enroll`
+    /// with fresh primary-factor password verification.
     pub async fn totp_enroll(
         &self,
         access_token: &SecretText,
+        current_password: &SecretText,
     ) -> Result<TotpEnrollmentDto, CliError> {
+        let payload = TotpEnrollPayload {
+            current_password: current_password.expose_secret(),
+        };
         let resp = self
-            .send_empty(
+            .send_json(
                 Method::POST,
                 "/v1/auth/totp/enroll",
                 Some(access_token),
                 None,
+                &payload,
             )
             .await?;
         parse_json_response(resp).await

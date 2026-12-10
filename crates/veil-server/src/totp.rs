@@ -266,12 +266,15 @@ impl TotpService {
     }
 
     /// Generates a new RFC 6238 TOTP secret, encrypts it at rest bound to
-    /// `user_id`, stores a pending enrollment, and returns the one-time
-    /// `otpauth://` URI payload.
+    /// `user_id`, atomically stores a pending enrollment bound to `session_id`
+    /// and `expected_credentials_version` with a short confirmation TTL, and
+    /// returns the one-time `otpauth://` URI payload.
     pub async fn begin_enrollment(
         &self,
         user_id: &UserId,
         username: &str,
+        session_id: Uuid,
+        expected_credentials_version: i64,
     ) -> Result<TotpEnrollmentPayload, ServerError> {
         if let Some(existing) = self.store.find_totp_enrollment(user_id).await?
             && existing.confirmed
@@ -291,23 +294,37 @@ impl TotpService {
 
         let encrypted = self.cipher.encrypt_seed(user_id, raw_seed.as_slice())?;
         let now = self.clock.now();
+        let pending_expires_at =
+            Some(now + TimeDelta::seconds(self.config.totp_pending_enrollment_ttl_secs));
 
         let record = TotpEnrollmentRecord {
             user_id: user_id.clone(),
             encrypted_seed: encrypted.ciphertext,
             seed_nonce: encrypted.nonce,
             key_version: encrypted.key_version,
+            enrollment_generation: 1,
             confirmed: false,
             last_used_time_step: None,
             failed_attempts: 0,
             window_started_at: None,
             locked_until: None,
             created_at: now,
+            updated_at: now,
             confirmed_at: None,
+            enrolled_by_session_id: Some(session_id),
+            pending_expires_at,
         };
-        self.store.upsert_totp_enrollment(record).await?;
+        let enrollment_generation = self
+            .store
+            .upsert_totp_enrollment(record, expected_credentials_version, now)
+            .await?;
 
-        tracing::info!(user_id = %user_id, "initiated TOTP enrollment");
+        tracing::info!(
+            user_id = %user_id,
+            session_id = %session_id,
+            enrollment_generation,
+            "initiated TOTP enrollment"
+        );
 
         Ok(TotpEnrollmentPayload {
             otpauth_uri,
@@ -320,8 +337,9 @@ impl TotpService {
         })
     }
 
-    /// Confirms a pending TOTP enrollment by verifying a live 6-digit code,
-    /// recording the consumed time-step, and issuing a fresh step-up assertion.
+    /// Confirms a pending TOTP enrollment by verifying the initiating session binding,
+    /// pending TTL, enrollment generation, and a live 6-digit code, recording the
+    /// consumed time-step, and issuing a fresh step-up assertion.
     pub async fn confirm_enrollment(
         &self,
         user_id: &UserId,
@@ -342,6 +360,25 @@ impl TotpService {
             return Err(ServerError::Conflict {
                 code: "TOTP_ALREADY_ENROLLED",
                 message: "TOTP MFA is already confirmed for this account".to_owned(),
+            });
+        }
+
+        if record.enrolled_by_session_id != Some(session_id) {
+            return Err(ServerError::PolicyDenied {
+                code: "TOTP_ENROLLMENT_SESSION_MISMATCH",
+                message:
+                    "pending TOTP enrollment must be confirmed from the session that initiated it"
+                        .to_owned(),
+            });
+        }
+
+        let now = self.clock.now();
+        if record.pending_expires_at.is_none_or(|exp| now >= exp) {
+            return Err(ServerError::BadRequest {
+                code: "TOTP_ENROLLMENT_EXPIRED",
+                message:
+                    "pending TOTP enrollment has expired; re-authenticate with current password to enroll"
+                        .to_owned(),
             });
         }
 
@@ -432,7 +469,7 @@ impl TotpService {
         let matched_step = self.evaluate_code(record, username, code, now)?;
         let Some(time_step) = matched_step else {
             return Err(self
-                .handle_failed_totp_attempt(&record.user_id, now)
+                .handle_failed_totp_attempt(&record.user_id, record.enrollment_generation, now)
                 .await?);
         };
 
@@ -447,9 +484,17 @@ impl TotpService {
             return Err(ServerError::TotpReplayDetected);
         }
 
+        let confirm_session = confirm.then_some(session_id);
         match self
             .store
-            .record_totp_success(&record.user_id, time_step, confirm, now)
+            .record_totp_success(
+                &record.user_id,
+                record.enrollment_generation,
+                confirm_session,
+                time_step,
+                confirm,
+                now,
+            )
             .await?
         {
             TotpCommitOutcome::Accepted => {}
@@ -467,6 +512,40 @@ impl TotpService {
                     "TOTP verification rejected: locked out during commit"
                 );
                 return Err(ServerError::TotpRateLimited { retry_after_secs });
+            }
+            TotpCommitOutcome::EnrollmentChanged => {
+                tracing::warn!(
+                    user_id = %record.user_id,
+                    enrollment_generation = record.enrollment_generation,
+                    "TOTP verification rejected: enrollment superseded concurrently"
+                );
+                return Err(ServerError::Conflict {
+                    code: "TOTP_ENROLLMENT_SUPERSEDED",
+                    message: "TOTP enrollment was superseded by a newer enrollment; restart confirmation with the latest secret"
+                        .to_owned(),
+                });
+            }
+            TotpCommitOutcome::AlreadyConfirmed => {
+                return Err(ServerError::Conflict {
+                    code: "TOTP_ALREADY_ENROLLED",
+                    message: "TOTP MFA is already confirmed for this account".to_owned(),
+                });
+            }
+            TotpCommitOutcome::PendingSessionMismatch => {
+                return Err(ServerError::PolicyDenied {
+                    code: "TOTP_ENROLLMENT_SESSION_MISMATCH",
+                    message:
+                        "pending TOTP enrollment must be confirmed from the session that initiated it"
+                            .to_owned(),
+                });
+            }
+            TotpCommitOutcome::PendingExpired => {
+                return Err(ServerError::BadRequest {
+                    code: "TOTP_ENROLLMENT_EXPIRED",
+                    message:
+                        "pending TOTP enrollment has expired; re-authenticate with current password to enroll"
+                            .to_owned(),
+                });
             }
         }
 
@@ -507,12 +586,14 @@ impl TotpService {
     async fn handle_failed_totp_attempt(
         &self,
         user_id: &UserId,
+        expected_enrollment_generation: i64,
         now: DateTime<Utc>,
     ) -> Result<ServerError, ServerError> {
         let rl = self
             .store
             .record_totp_failure(
                 user_id,
+                expected_enrollment_generation,
                 now,
                 self.config.totp_max_attempts,
                 self.config.totp_rate_limit_window_secs,
@@ -534,6 +615,18 @@ impl TotpService {
                     "TOTP verification failed: invalid code"
                 );
                 ServerError::TotpInvalidCode
+            }
+            TotpRateLimitState::EnrollmentChanged => {
+                tracing::warn!(
+                    user_id = %user_id,
+                    expected_enrollment_generation,
+                    "TOTP failure ignored: enrollment generation superseded concurrently"
+                );
+                ServerError::Conflict {
+                    code: "TOTP_ENROLLMENT_SUPERSEDED",
+                    message: "TOTP enrollment was superseded by a newer enrollment; restart confirmation with the latest secret"
+                        .to_owned(),
+                }
             }
         })
     }
