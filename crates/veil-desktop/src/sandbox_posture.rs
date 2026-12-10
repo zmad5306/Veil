@@ -118,6 +118,37 @@ impl SandboxSecurityConfig {
 
         Ok(Self { enforcement })
     }
+
+    /// Returns `true` ONLY when adaptive fallback to `OsPipeSandboxExecutor` is
+    /// permitted for `phase`.
+    ///
+    /// Security invariant: once untrusted document bytes have been transmitted
+    /// (`WorkerFailurePhase::PostSubmissionDocumentProcessing`), retrying under
+    /// weaker isolation is unconditionally forbidden in ALL enforcement modes.
+    #[must_use]
+    pub const fn allows_adaptive_fallback(self, phase: WorkerFailurePhase) -> bool {
+        matches!(
+            (self.enforcement, phase),
+            (
+                SandboxEnforcementMode::PlatformAdaptive,
+                WorkerFailurePhase::PreSubmissionStartup
+            )
+        )
+    }
+}
+
+/// Lifecycle phase in which a sandboxed document worker failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerFailurePhase {
+    /// Failure occurred strictly before any untrusted document bytes were
+    /// transmitted to the worker (e.g., native OS sandbox spawn or pre-document
+    /// readiness probe failure).
+    PreSubmissionStartup,
+    /// Failure occurred at or after transmitting untrusted document bytes to
+    /// the worker (e.g., OOXML validation rejection, engine error, crash, OOM,
+    /// or timeout). MUST NEVER be retried with weaker isolation.
+    PostSubmissionDocumentProcessing,
 }
 
 /// Secret-free security posture snapshot returned by the `get_security_posture` Tauri IPC command.
@@ -237,6 +268,13 @@ impl SandboxPostureManager {
     #[must_use]
     pub const fn config(&self) -> SandboxSecurityConfig {
         self.config
+    }
+
+    /// Returns `true` ONLY when adaptive weaker-isolation fallback is permitted
+    /// for `phase` (`PlatformAdaptive` + `PreSubmissionStartup` exclusively).
+    #[must_use]
+    pub const fn allows_adaptive_fallback(&self, phase: WorkerFailurePhase) -> bool {
+        self.config.allows_adaptive_fallback(phase)
     }
 
     /// Returns the probed [`SandboxHostPosture`].
@@ -510,6 +548,50 @@ mod tests {
         assert_eq!(
             strict_dto.active_confinement_tier,
             SandboxConfinementTier::LinuxNamespaces
+        );
+    }
+
+    #[test]
+    fn allows_adaptive_fallback_permits_only_pre_submission_in_adaptive_mode() {
+        let adaptive_cfg = SandboxSecurityConfig {
+            enforcement: SandboxEnforcementMode::PlatformAdaptive,
+        };
+        let strict_cfg = SandboxSecurityConfig {
+            enforcement: SandboxEnforcementMode::StrictFailClosed,
+        };
+
+        assert!(adaptive_cfg.allows_adaptive_fallback(WorkerFailurePhase::PreSubmissionStartup));
+        assert!(
+            !adaptive_cfg
+                .allows_adaptive_fallback(WorkerFailurePhase::PostSubmissionDocumentProcessing)
+        );
+        assert!(!strict_cfg.allows_adaptive_fallback(WorkerFailurePhase::PreSubmissionStartup));
+        assert!(
+            !strict_cfg
+                .allows_adaptive_fallback(WorkerFailurePhase::PostSubmissionDocumentProcessing)
+        );
+
+        let fallback_exec: Arc<dyn SandboxExecutor> = Arc::new(OsPipeSandboxExecutor::new());
+        let adaptive_mgr = SandboxPostureManager::with_posture_and_executor(
+            adaptive_cfg,
+            sample_unavailable_posture(),
+            Some(Arc::clone(&fallback_exec)),
+        );
+        let strict_mgr = SandboxPostureManager::with_posture_and_executor(
+            strict_cfg,
+            sample_sandboxed_posture(),
+            Some(fallback_exec),
+        );
+
+        assert!(adaptive_mgr.allows_adaptive_fallback(WorkerFailurePhase::PreSubmissionStartup));
+        assert!(
+            !adaptive_mgr
+                .allows_adaptive_fallback(WorkerFailurePhase::PostSubmissionDocumentProcessing)
+        );
+        assert!(!strict_mgr.allows_adaptive_fallback(WorkerFailurePhase::PreSubmissionStartup));
+        assert!(
+            !strict_mgr
+                .allows_adaptive_fallback(WorkerFailurePhase::PostSubmissionDocumentProcessing)
         );
     }
 }

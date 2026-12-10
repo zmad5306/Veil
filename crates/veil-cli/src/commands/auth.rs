@@ -6,10 +6,11 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::client::{AccountSummaryDto, DeviceKeyDto};
+use crate::client::{AccountSummaryDto, DeviceKeyDto, VeilApiClient};
 use crate::commands::{CommandContext, sanitize_terminal_text};
 use crate::error::CliError;
 use crate::keystore::EncryptedDeviceKeystore;
+use crate::secret::SecretText;
 use crate::session::{LocalSession, SESSION_SCHEMA_VERSION, SessionStore};
 use crate::{LoginArgs, RegisterArgs};
 
@@ -263,14 +264,28 @@ async fn verify_login_totp(
         Ok(code) if !code.is_empty() => code,
         Ok(mut empty) => {
             empty.purge();
-            let _ = ctx.api.logout(&session.access_token).await;
+            let _ = revoke_remote_session(
+                &ctx.api,
+                (ctx.clock)(),
+                &session.access_token,
+                session.access_expires_at,
+                &session.refresh_token,
+            )
+            .await;
             session.purge();
             return Err(CliError::TotpCodeRequired(
                 "TOTP verification code must not be empty".to_owned(),
             ));
         }
         Err(err) => {
-            let _ = ctx.api.logout(&session.access_token).await;
+            let _ = revoke_remote_session(
+                &ctx.api,
+                (ctx.clock)(),
+                &session.access_token,
+                session.access_expires_at,
+                &session.refresh_token,
+            )
+            .await;
             session.purge();
             return Err(err);
         }
@@ -288,7 +303,14 @@ async fn verify_login_totp(
         }
         Err(err) => {
             // Fail closed: revoke the unverified server session and do not persist locally.
-            let _ = ctx.api.logout(&session.access_token).await;
+            let _ = revoke_remote_session(
+                &ctx.api,
+                (ctx.clock)(),
+                &session.access_token,
+                session.access_expires_at,
+                &session.refresh_token,
+            )
+            .await;
             session.purge();
             Err(err)
         }
@@ -327,42 +349,103 @@ fn render_login_output(ctx: &mut CommandContext<'_>, output: &LoginOutput) -> Re
     Ok(())
 }
 
+async fn revoke_remote_session(
+    api: &VeilApiClient,
+    now: DateTime<Utc>,
+    access_token: &SecretText,
+    access_expires_at: DateTime<Utc>,
+    refresh_token: &SecretText,
+) -> Result<(), CliError> {
+    if now < access_expires_at && !access_token.is_empty() {
+        match api.logout(access_token).await {
+            Ok(()) => return Ok(()),
+            Err(CliError::Server { status: 401, .. }) if !refresh_token.is_empty() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if refresh_token.is_empty() {
+        api.logout(access_token).await
+    } else {
+        api.logout_with_refresh(refresh_token).await
+    }
+}
+
 /// Executes `veil logout`.
 ///
-/// Revokes the active session on the Orchestration Server, zeroizes in-memory tokens,
-/// and overwrites + deletes the local session file.
+/// Revokes the active session on the Orchestration Server (falling back to
+/// refresh-token-authenticated revocation if the access token has expired),
+/// zeroizes in-memory tokens, and unconditionally overwrites + deletes the
+/// local session file while distinguishing confirmed server revocation from
+/// local-only sign-out.
 pub async fn logout(ctx: &mut CommandContext<'_>) -> Result<LogoutOutput, CliError> {
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let user_id = session.user_id.clone();
     let session_id = session.session_id;
+    let local_session_cleared = ctx.store.clear()?;
 
-    let api_res = ctx.api.logout(&session.access_token).await;
+    let api_res = revoke_remote_session(
+        &ctx.api,
+        (ctx.clock)(),
+        &session.access_token,
+        session.access_expires_at,
+        &session.refresh_token,
+    )
+    .await;
     session.purge();
 
     match api_res {
         Ok(()) => {
-            let local_session_cleared = ctx.store.clear()?;
             let output = LogoutOutput {
                 session_revoked: true,
                 local_session_cleared,
             };
-            tracing::info!(user_id = %user_id, session_id = %session_id, "logged out");
+            tracing::info!(
+                user_id = %user_id,
+                session_id = %session_id,
+                session_revoked = true,
+                "logged out"
+            );
 
             if ctx.json {
                 ctx.write_json(&output)?;
             } else {
-                writeln!(ctx.stdout, "Logged out and cleared local session.")?;
+                writeln!(
+                    ctx.stdout,
+                    "Logged out: server session revoked and local session cleared."
+                )?;
                 ctx.stdout.flush()?;
             }
             Ok(output)
         }
         Err(err) => {
-            // If the server reports the token is already unauthorized/revoked/expired,
-            // scrub the stale local session file anyway so tokens do not linger on disk.
-            if matches!(err, CliError::Server { status: 401, .. }) {
-                let _ = ctx.store.clear();
+            let output = LogoutOutput {
+                session_revoked: false,
+                local_session_cleared,
+            };
+            tracing::warn!(
+                user_id = %user_id,
+                session_id = %session_id,
+                session_revoked = false,
+                "local session cleared but server revocation could not be confirmed"
+            );
+
+            if ctx.json {
+                ctx.write_json(&output)?;
+            } else {
+                let err_text = err.to_string();
+                let safe_err = sanitize_terminal_text(&err_text);
+                writeln!(
+                    ctx.stdout,
+                    "Signed out locally (local session cleared), but server session revocation could not be confirmed."
+                )?;
+                ctx.stdout.flush()?;
+                writeln!(
+                    ctx.stderr,
+                    "warning: server session revocation failed ({safe_err}); local session was cleared."
+                )?;
+                ctx.stderr.flush()?;
             }
-            Err(err)
+            Ok(output)
         }
     }
 }
@@ -508,5 +591,21 @@ mod tests {
         .unwrap();
         ks2.save(&store.device_keystore_path(&dev2)).unwrap();
         assert_eq!(discover_unique_local_device_id(&store, "usr_alice"), None);
+    }
+
+    #[test]
+    fn sanitize_terminal_warning_escapes_ansi_control_and_bidi_sequences() {
+        assert_eq!(
+            sanitize_terminal_text("connection refused (timeout)"),
+            "connection refused (timeout)"
+        );
+        let hostile = "server error \x1b]0;pwn\x07 \x1b[31mred\x1b[0m \u{202E}rtl\nfake";
+        let sanitized = sanitize_terminal_text(hostile);
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\u{202E}'));
+        assert!(sanitized.contains("\\x1b"));
+        assert!(sanitized.contains("\\u{202e}"));
     }
 }

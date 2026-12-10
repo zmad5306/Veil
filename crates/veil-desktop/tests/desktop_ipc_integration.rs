@@ -113,6 +113,7 @@ struct DesktopTestHarness {
     sync_root: TempDir,
     work_dir: TempDir,
     gate: PathGate,
+    confirmed_logout_count: Arc<std::sync::atomic::AtomicUsize>,
     _server_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -151,12 +152,18 @@ impl DesktopTestHarness {
 
         let gate = PathGate::default();
         let gate_for_mw = gate.clone();
+        let confirmed_logout_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let logout_count_for_mw = Arc::clone(&confirmed_logout_count);
         let router =
             build_router(state).layer(middleware::from_fn(move |req: Request, next: Next| {
                 let gate = gate_for_mw.clone();
+                let logout_count = Arc::clone(&logout_count_for_mw);
                 async move {
                     let path = req.uri().path().to_owned();
                     let resp: Response = next.run(req).await;
+                    if path == "/v1/auth/logout" && resp.status() == StatusCode::NO_CONTENT {
+                        logout_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     gate.maybe_pause(&path).await;
                     resp
                 }
@@ -176,6 +183,7 @@ impl DesktopTestHarness {
             sync_root: tempfile::tempdir().unwrap(),
             work_dir: tempfile::tempdir().unwrap(),
             gate,
+            confirmed_logout_count,
             _server_handle: server_handle,
         }
     }
@@ -432,6 +440,7 @@ impl DesktopTestHarness {
                     sync_root: None,
                 },
                 sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::Required,
                 pinned_capability_key_fingerprint: pinned_fp,
                 kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
             },
@@ -1804,5 +1813,455 @@ async fn wave3_multi_tab_concurrent_mixed_documents_single_close_and_global_purg
     assert_eq!(
         desktop.session_state().status,
         SessionLifecycleStatus::Locked
+    );
+}
+
+#[tokio::test]
+async fn desktop_logout_revokes_via_refresh_token_after_access_expiry_and_reports_local_only_signout()
+ {
+    let harness = DesktopTestHarness::spawn().await;
+    let alice_cfg = harness.work_dir.path().join("alice-logout-cfg");
+    let email = "alice_desktop_logout@veil.test";
+    let password = "AliceDesktopLogout!2026";
+    let passphrase = "AliceDesktopKeystore!2026";
+
+    let (_user_id, totp_secret) = harness
+        .provision_user(&alice_cfg, email, password, "dev_logout_01", passphrase)
+        .await;
+    let desktop = Arc::new(harness.desktop_state(&alice_cfg, None, None));
+
+    // 1. Authenticate, then advance clock past access_token_ttl_secs (3600s) while keeping
+    //    refresh_token_ttl_secs (7200s) valid. Desktop logout must revoke remotely via refresh token.
+    harness.advance_totp_window();
+    let code1 = harness.generate_totp_code(&totp_secret);
+    let logged_in = desktop
+        .login(LoginRequest {
+            email: email.to_owned(),
+            password: SecretText::new(password),
+            totp_code: Some(SecretText::new(&code1)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(logged_in.status, SessionLifecycleStatus::Authenticated);
+
+    harness.clock.advance_secs(3601);
+    let out1 = desktop.logout().await.unwrap();
+    assert!(
+        out1.session_revoked,
+        "expired-access logout must revoke via refresh token"
+    );
+    assert!(out1.local_session_cleared);
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Unauthenticated
+    );
+
+    // 2. Authenticate again, advance past BOTH access and refresh TTLs (> 7200s):
+    //    local session is still cleared, and `session_revoked == false` reports local-only sign-out.
+    harness.advance_totp_window();
+    let code2 = harness.generate_totp_code(&totp_secret);
+    let logged_in2 = desktop
+        .login(LoginRequest {
+            email: email.to_owned(),
+            password: SecretText::new(password),
+            totp_code: Some(SecretText::new(&code2)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(logged_in2.status, SessionLifecycleStatus::Authenticated);
+
+    harness.clock.advance_secs(7201);
+    let out2 = desktop.logout().await.unwrap();
+    assert!(
+        !out2.session_revoked,
+        "expired refresh token cannot confirm remote revocation"
+    );
+    assert!(out2.local_session_cleared);
+    assert_eq!(
+        desktop.session_state().status,
+        SessionLifecycleStatus::Unauthenticated
+    );
+}
+
+#[tokio::test]
+async fn concurrent_login_vs_lock_logout_and_newer_login_never_resurrects_stale_session() {
+    let harness = DesktopTestHarness::spawn().await;
+    let alice_cfg = harness.work_dir.path().join("alice-race-cfg");
+    let email = "alice_login_race@veil.test";
+    let password = "AliceLoginRacePass!2026";
+    let passphrase = "AliceLoginRaceVault!2026";
+
+    let (_user_id, totp_secret) = harness
+        .provision_user(&alice_cfg, email, password, "dev_race_01", passphrase)
+        .await;
+    let desktop = Arc::new(harness.desktop_state(&alice_cfg, None, None));
+
+    // 1. In-flight login paused at /v1/auth/login while logout() runs concurrently ->
+    //    must abort with SessionLocked, stay Unauthenticated, and never resurrect session.
+    {
+        let (arrived, release) = harness.gate.arm("/v1/auth/login");
+        let desktop_bg = Arc::clone(&desktop);
+        let login_task = tokio::spawn(async move {
+            desktop_bg
+                .login(LoginRequest {
+                    email: email.to_owned(),
+                    password: SecretText::new(password),
+                    totp_code: None,
+                })
+                .await
+        });
+
+        arrived.notified().await;
+        let _ = desktop.logout().await.unwrap();
+        release.notify_one();
+
+        let err = login_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DesktopError::SessionLocked(_)));
+        assert_eq!(
+            desktop.session_state().status,
+            SessionLifecycleStatus::Unauthenticated
+        );
+    }
+
+    // 2. Establish authenticated session, then pause a second login at /v1/auth/login
+    //    while lock_session() fires -> session stays Locked and stale login fails closed.
+    {
+        harness.advance_totp_window();
+        let code = harness.generate_totp_code(&totp_secret);
+        let s = desktop
+            .login(LoginRequest {
+                email: email.to_owned(),
+                password: SecretText::new(password),
+                totp_code: Some(SecretText::new(&code)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(s.status, SessionLifecycleStatus::Authenticated);
+
+        let (arrived, release) = harness.gate.arm("/v1/auth/login");
+        let desktop_bg = Arc::clone(&desktop);
+        let login_task = tokio::spawn(async move {
+            desktop_bg
+                .login(LoginRequest {
+                    email: email.to_owned(),
+                    password: SecretText::new(password),
+                    totp_code: None,
+                })
+                .await
+        });
+
+        arrived.notified().await;
+        let lock_res = desktop.lock_session();
+        assert_eq!(lock_res.status, SessionLifecycleStatus::Locked);
+        release.notify_one();
+
+        let err = login_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DesktopError::SessionLocked(_)));
+        assert_eq!(
+            desktop.session_state().status,
+            SessionLifecycleStatus::Locked
+        );
+    }
+
+    // 3. Two overlapping logins (older paused, newer completes) -> newer wins and stays intact;
+    //    older fails closed without tearing down the newer session.
+    {
+        let (arrived, release) = harness.gate.arm("/v1/auth/login");
+        let desktop_old = Arc::clone(&desktop);
+        let old_login = tokio::spawn(async move {
+            desktop_old
+                .login(LoginRequest {
+                    email: email.to_owned(),
+                    password: SecretText::new(password),
+                    totp_code: None,
+                })
+                .await
+        });
+
+        arrived.notified().await;
+        harness.advance_totp_window();
+        let newer_code = harness.generate_totp_code(&totp_secret);
+        let newer_state = desktop
+            .login(LoginRequest {
+                email: email.to_owned(),
+                password: SecretText::new(password),
+                totp_code: Some(SecretText::new(&newer_code)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(newer_state.status, SessionLifecycleStatus::Authenticated);
+        let newer_sid = newer_state.session_id.unwrap();
+
+        release.notify_one();
+        let old_err = old_login.await.unwrap().unwrap_err();
+        assert!(matches!(old_err, DesktopError::SessionLocked(_)));
+
+        let after = desktop.session_state();
+        assert_eq!(after.status, SessionLifecycleStatus::Authenticated);
+        assert_eq!(after.session_id, Some(newer_sid));
+    }
+
+    // 4. In-flight login paused at /v1/auth/login while purge_all_for_app_exit() fires ->
+    //    aborts with SessionLocked, stays Unauthenticated, and revokes stale remote session.
+    {
+        let logouts_before = harness
+            .confirmed_logout_count
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (arrived, release) = harness.gate.arm("/v1/auth/login");
+        let desktop_bg = Arc::clone(&desktop);
+        let login_task = tokio::spawn(async move {
+            desktop_bg
+                .login(LoginRequest {
+                    email: email.to_owned(),
+                    password: SecretText::new(password),
+                    totp_code: None,
+                })
+                .await
+        });
+
+        arrived.notified().await;
+        let _ = desktop.purge_all_for_app_exit();
+        release.notify_one();
+
+        let err = login_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DesktopError::SessionLocked(_)));
+        assert_eq!(
+            desktop.session_state().status,
+            SessionLifecycleStatus::Unauthenticated
+        );
+        assert!(
+            harness
+                .confirmed_logout_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > logouts_before,
+            "stale in-flight login aborted by app exit must revoke its remote server session"
+        );
+    }
+
+    // 5. Inline TOTP login paused at /v1/auth/totp/verify while lock_session() fires ->
+    //    aborts with SessionLocked, stays Unauthenticated, and revokes stale remote session.
+    {
+        let logouts_before = harness
+            .confirmed_logout_count
+            .load(std::sync::atomic::Ordering::SeqCst);
+        harness.advance_totp_window();
+        let totp_code = harness.generate_totp_code(&totp_secret);
+        let (arrived, release) = harness.gate.arm("/v1/auth/totp/verify");
+        let desktop_bg = Arc::clone(&desktop);
+        let login_task = tokio::spawn(async move {
+            desktop_bg
+                .login(LoginRequest {
+                    email: email.to_owned(),
+                    password: SecretText::new(password),
+                    totp_code: Some(SecretText::new(&totp_code)),
+                })
+                .await
+        });
+
+        arrived.notified().await;
+        let _ = desktop.lock_session();
+        release.notify_one();
+
+        let err = login_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DesktopError::SessionLocked(_)));
+        assert_eq!(
+            desktop.session_state().status,
+            SessionLifecycleStatus::Unauthenticated
+        );
+        assert!(
+            harness
+                .confirmed_logout_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > logouts_before,
+            "stale inline-TOTP login must revoke its remote server session on abort"
+        );
+    }
+}
+
+#[test]
+fn desktop_keystore_unlock_required_enforces_pinning_on_both_vault_and_ephemeral_paths() {
+    use veil_crypto::memory::test_hooks::ScopedMemoryLockFailureGuard;
+
+    const CHILD_ENV: &str = "VEIL_TEST_DESKTOP_KEYSTORE_LOCK_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let harness = DesktopTestHarness::spawn().await;
+            let mut admin = harness.bootstrap_admin().await;
+            let alice_cfg = harness.work_dir.path().join("alice-pin-cfg");
+            let email = "alice_pinning@veil.test";
+            let password = "AlicePinningPass!2026";
+            let passphrase = "AlicePinningKeystore!2026";
+            let device_id = "dev_pinning_01";
+
+            let (alice_uid, totp_secret) = harness
+                .provision_user(&alice_cfg, email, password, device_id, passphrase)
+                .await;
+
+            harness.advance_totp_window();
+            let ws_code = harness.generate_totp_code(&totp_secret);
+            let mut ws_stdin = ScriptedSecretInput::from_stdin_lines([ws_code]);
+            let ws_out = harness
+                .run_cli(
+                    &alice_cfg,
+                    &[
+                        "workspace",
+                        "create",
+                        "--name",
+                        "Pinning Room",
+                        "--totp-stdin",
+                    ],
+                    &mut ws_stdin,
+                )
+                .await;
+            let ws_id = ws_out["workspace_id"].as_str().unwrap().to_owned();
+            harness
+                .assign_role(&mut admin, &ws_id, &alice_uid, "owner")
+                .await;
+
+            // Upload one encrypted document so open_document_session exercises ephemeral unlock.
+            let sample_path = harness.work_dir.path().join("pin_test.txt");
+            fs::write(&sample_path, b"PINNED_DOC_PLAINTEXT").unwrap();
+            harness.advance_totp_window();
+            let up_code = harness.generate_totp_code(&totp_secret);
+            let mut up_in = ScriptedSecretInput::from_stdin_lines([passphrase.to_owned(), up_code]);
+            let enc_out = harness
+                .run_cli(
+                    &alice_cfg,
+                    &[
+                        "encrypt",
+                        "--workspace-id",
+                        &ws_id,
+                        "--input",
+                        &sample_path.display().to_string(),
+                        "--virtual-path",
+                        "/Pin/Note.txt",
+                        "--passphrase-stdin",
+                        "--totp-stdin",
+                    ],
+                    &mut up_in,
+                )
+                .await;
+            let res_id = enc_out["resource_id"].as_str().unwrap().to_owned();
+
+            // 1. Default strict Required policy: BOTH unlock_vault() AND ephemeral open_document_session()
+            //    MUST fail closed with ipc_code == "memory_lock_failed" under OS pinning denial!
+            let strict_desktop = harness.desktop_state(&alice_cfg, None, None);
+            assert_eq!(
+                strict_desktop.app_status().keystore_memory_lock_policy,
+                "required"
+            );
+            harness.advance_totp_window();
+            let c1 = harness.generate_totp_code(&totp_secret);
+            strict_desktop
+                .login(LoginRequest {
+                    email: email.to_owned(),
+                    password: SecretText::new(password),
+                    totp_code: Some(SecretText::new(&c1)),
+                })
+                .await
+                .unwrap();
+
+            {
+                let _deny = ScopedMemoryLockFailureGuard::fail_immediately();
+                let vault_err = strict_desktop
+                    .unlock_vault(UnlockVaultRequest {
+                        device_id: Some(device_id.to_owned()),
+                        passphrase: SecretText::new(passphrase),
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(vault_err.ipc_code(), "memory_lock_failed");
+                assert!(!strict_desktop.session_state().vault_unlocked);
+            }
+
+            {
+                let _deny = ScopedMemoryLockFailureGuard::fail_immediately();
+                let doc_err = strict_desktop
+                    .open_document_session(OpenDocumentSessionRequest {
+                        workspace_id: ws_id.clone(),
+                        resource_id: res_id.clone(),
+                        device_id: Some(device_id.to_owned()),
+                        passphrase: Some(SecretText::new(passphrase)),
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(doc_err.ipc_code(), "memory_lock_failed");
+                assert_eq!(strict_desktop.open_document_session_count(), 0);
+            }
+
+            // 2. Explicit BestEffort opt-in succeeds on BOTH paths even when OS pinning is denied.
+            let best_effort_desktop = DesktopAppState::with_clock(
+                DesktopRuntimeConfig {
+                    server_url: harness.server_url.clone(),
+                    nextcloud_url: "http://127.0.0.1:8088".to_owned(),
+                    config_dir: alice_cfg.clone(),
+                    sync_root: Some(harness.sync_root.path().to_path_buf()),
+                    storage_backend: veil_desktop::StorageBackendConfig::NextcloudLocal {
+                        sync_root: None,
+                    },
+                    sandbox_enforcement: veil_sandbox::SandboxEnforcementMode::PlatformAdaptive,
+                    keystore_memory_lock_policy: veil_crypto::MemoryLockPolicy::BestEffort,
+                    pinned_capability_key_fingerprint: None,
+                    kdf_params: KdfParams::new(1024, 1, 1).unwrap(),
+                },
+                harness.cli_clock(),
+            )
+            .unwrap();
+            assert_eq!(
+                best_effort_desktop.app_status().keystore_memory_lock_policy,
+                "best_effort"
+            );
+            harness.advance_totp_window();
+            let c2 = harness.generate_totp_code(&totp_secret);
+            best_effort_desktop
+                .login(LoginRequest {
+                    email: email.to_owned(),
+                    password: SecretText::new(password),
+                    totp_code: Some(SecretText::new(&c2)),
+                })
+                .await
+                .unwrap();
+
+            {
+                let _deny = ScopedMemoryLockFailureGuard::fail_immediately();
+                let opened = best_effort_desktop
+                    .open_document_session(OpenDocumentSessionRequest {
+                        workspace_id: ws_id.clone(),
+                        resource_id: res_id.clone(),
+                        device_id: Some(device_id.to_owned()),
+                        passphrase: Some(SecretText::new(passphrase)),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(opened.resource_id, res_id);
+
+                let unlocked = best_effort_desktop
+                    .unlock_vault(UnlockVaultRequest {
+                        device_id: Some(device_id.to_owned()),
+                        passphrase: SecretText::new(passphrase),
+                    })
+                    .await
+                    .unwrap();
+                assert!(unlocked.vault_unlocked);
+            }
+        });
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(exe)
+        .env(CHILD_ENV, "1")
+        .arg("--exact")
+        .arg("desktop_keystore_unlock_required_enforces_pinning_on_both_vault_and_ephemeral_paths")
+        .arg("--nocapture")
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "isolated desktop keystore memory-lock child test failed: {status}"
     );
 }

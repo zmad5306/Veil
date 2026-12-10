@@ -913,6 +913,19 @@ impl VeilApiClient {
         Ok(())
     }
 
+    /// Revokes a session on the server via `POST /v1/auth/logout` authenticated by
+    /// its refresh token (used when the short-lived access token has expired).
+    pub async fn logout_with_refresh(&self, refresh_token: &SecretText) -> Result<(), CliError> {
+        let payload = RefreshTokenPayload {
+            refresh_token: refresh_token.expose_secret(),
+        };
+        let resp = self
+            .send_json(Method::POST, "/v1/auth/logout", None, None, &payload)
+            .await?;
+        ensure_success(resp).await?;
+        Ok(())
+    }
+
     /// Retrieves active session profile metadata via `GET /v1/auth/me`.
     pub async fn me(&self, access_token: &SecretText) -> Result<SessionProfileDto, CliError> {
         let resp = self

@@ -24,9 +24,17 @@ use crate::uno_guard::{
 /// correlated response before failing closed.
 const MAX_INTERLEAVED_EVENTS_PER_CALL: usize = 8192;
 
+/// Maximum cumulative decoded bytes across interleaved async event frames
+/// received while awaiting a single correlated response before failing closed.
+const MAX_INTERLEAVED_EVENT_BYTES_PER_CALL: usize = 8 * 1024 * 1024;
+
 /// Maximum total asynchronous [`LokCallbackEvent`] items retained inside
 /// [`LokWorkerClient`] across calls before evicting the oldest event.
 pub const MAX_PENDING_CLIENT_EVENTS: usize = 8192;
+
+/// Maximum cumulative decoded bytes retained across pending asynchronous
+/// [`LokCallbackEvent`] items inside [`LokWorkerClient`].
+pub const MAX_PENDING_CLIENT_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Returns a hardened [`SandboxPolicy`] sized for `veil-lok-worker` (32 MiB
 /// IPC frame cap, network disabled, clipboard disabled, swap disabled).
@@ -76,6 +84,7 @@ pub struct LokWorkerClient<T: LokPipeTransport = MemoryPipeChannel> {
     max_frame_bytes: usize,
     next_request_id: u64,
     pending_events: VecDeque<LokCallbackEvent>,
+    pending_event_bytes: usize,
 }
 
 impl<T: LokPipeTransport> fmt::Debug for LokWorkerClient<T> {
@@ -84,6 +93,7 @@ impl<T: LokPipeTransport> fmt::Debug for LokWorkerClient<T> {
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("next_request_id", &self.next_request_id)
             .field("pending_events", &self.pending_events.len())
+            .field("pending_event_bytes", &self.pending_event_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -140,6 +150,7 @@ impl<T: LokPipeTransport> LokWorkerClient<T> {
             max_frame_bytes,
             next_request_id: 1,
             pending_events: VecDeque::new(),
+            pending_event_bytes: 0,
         }
     }
 
@@ -149,8 +160,16 @@ impl<T: LokPipeTransport> LokWorkerClient<T> {
         self.transport
     }
 
+    /// Returns the estimated cumulative decoded byte footprint of currently
+    /// buffered asynchronous [`LokCallbackEvent`] items.
+    #[must_use]
+    pub const fn pending_event_bytes(&self) -> usize {
+        self.pending_event_bytes
+    }
+
     /// Drains all buffered asynchronous [`LokCallbackEvent`]s received so far.
     pub fn drain_events(&mut self) -> Vec<LokCallbackEvent> {
+        self.pending_event_bytes = 0;
         self.pending_events.drain(..).collect()
     }
 
@@ -388,11 +407,20 @@ impl<T: LokPipeTransport> LokWorkerClient<T> {
         let frame = encode_request_frame(&envelope, self.max_frame_bytes)?;
         self.transport.channel_mut().send_frame(&frame)?;
 
+        let mut interleaved_bytes: usize = 0;
         for _ in 0..=MAX_INTERLEAVED_EVENTS_PER_CALL {
             let incoming = self.transport.channel_mut().recv_frame()?;
             match decode_worker_message_frame(&incoming)? {
                 WorkerMessage::Event(event) => {
-                    self.push_pending_event(event);
+                    let event_bytes = event.estimated_decoded_bytes();
+                    interleaved_bytes = interleaved_bytes.saturating_add(event_bytes);
+                    if interleaved_bytes > MAX_INTERLEAVED_EVENT_BYTES_PER_CALL {
+                        return Err(LokError::Protocol(
+                            "exceeded maximum interleaved async event byte budget while waiting for response"
+                                .to_owned(),
+                        ));
+                    }
+                    self.push_pending_event(event)?;
                 }
                 WorkerMessage::Response(resp_env) => {
                     if resp_env.request_id != request_id {
@@ -411,11 +439,27 @@ impl<T: LokPipeTransport> LokWorkerClient<T> {
         ))
     }
 
-    fn push_pending_event(&mut self, event: LokCallbackEvent) {
-        if self.pending_events.len() >= MAX_PENDING_CLIENT_EVENTS {
-            let _ = self.pending_events.pop_front();
+    fn push_pending_event(&mut self, event: LokCallbackEvent) -> LokResult<()> {
+        let event_bytes = event.estimated_decoded_bytes();
+        if event_bytes > MAX_PENDING_CLIENT_EVENT_BYTES {
+            return Err(LokError::Protocol(
+                "single asynchronous callback event exceeds pending client byte budget".to_owned(),
+            ));
         }
+        while self.pending_events.len() >= MAX_PENDING_CLIENT_EVENTS
+            || self.pending_event_bytes.saturating_add(event_bytes) > MAX_PENDING_CLIENT_EVENT_BYTES
+        {
+            let Some(evicted) = self.pending_events.pop_front() else {
+                self.pending_event_bytes = 0;
+                break;
+            };
+            self.pending_event_bytes = self
+                .pending_event_bytes
+                .saturating_sub(evicted.estimated_decoded_bytes());
+        }
+        self.pending_event_bytes = self.pending_event_bytes.saturating_add(event_bytes);
         self.pending_events.push_back(event);
+        Ok(())
     }
 }
 
@@ -470,11 +514,12 @@ mod tests {
         for idx in 0..total {
             client.push_pending_event(LokCallbackEvent::CellAddress {
                 address: format!("A{}", idx + 1),
-            });
+            })?;
         }
 
         let drained = client.drain_events();
         assert_eq!(drained.len(), MAX_PENDING_CLIENT_EVENTS);
+        assert_eq!(client.pending_event_bytes(), 0);
         assert_eq!(
             drained.first(),
             Some(&LokCallbackEvent::CellAddress {
@@ -487,6 +532,100 @@ mod tests {
                 address: format!("A{total}"),
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_events_enforces_cumulative_byte_cap_and_reclaims_on_drain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = MemoryPipeConfig {
+            max_frame_bytes: LOK_IPC_MAX_FRAME_BYTES,
+            queue_depth: 16,
+            io_timeout: Duration::from_secs(5),
+        };
+        let pair = MemoryPipePair::new_os_pair(config)?;
+        let _worker_channel = pair.child;
+        let mut client = LokWorkerClient::new(pair.parent);
+
+        // Push 100 events of ~64 KiB each (~6.4 MiB total, exceeding 4 MiB byte cap
+        // while staying far below MAX_PENDING_CLIENT_EVENTS = 8192).
+        for idx in 0..100usize {
+            let payload = format!("{idx:04}:{}", "X".repeat(64 * 1024));
+            client.push_pending_event(LokCallbackEvent::StateChanged {
+                command: ".uno:State".to_owned(),
+                value: payload,
+            })?;
+            assert!(
+                client.pending_event_bytes() <= MAX_PENDING_CLIENT_EVENT_BYTES,
+                "pending_event_bytes {} exceeded cap {}",
+                client.pending_event_bytes(),
+                MAX_PENDING_CLIENT_EVENT_BYTES
+            );
+        }
+
+        let buffered_before_drain = client.pending_event_bytes();
+        assert!(buffered_before_drain > 0);
+        assert!(buffered_before_drain <= MAX_PENDING_CLIENT_EVENT_BYTES);
+
+        let drained = client.drain_events();
+        assert!(
+            drained.len() < 100,
+            "byte cap must evict oldest large events"
+        );
+        assert!(
+            matches!(
+                drained.last(),
+                Some(LokCallbackEvent::StateChanged { value, .. }) if value.starts_with("0099:")
+            ),
+            "most recent event must be retained after byte-budget eviction"
+        );
+        assert_eq!(client.pending_event_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn send_request_fails_closed_when_interleaved_callback_bytes_exceed_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::protocol::encode_worker_message_frame;
+
+        let config = MemoryPipeConfig {
+            max_frame_bytes: LOK_IPC_MAX_FRAME_BYTES,
+            queue_depth: 16,
+            io_timeout: Duration::from_secs(5),
+        };
+        let pair = MemoryPipePair::new_os_pair(config)?;
+        let mut child = pair.child;
+        let mut client = LokWorkerClient::new(pair.parent);
+
+        let worker = std::thread::spawn(move || {
+            let _req = child.recv_frame();
+            let big_event = LokCallbackEvent::StateChanged {
+                command: ".uno:Flood".to_owned(),
+                value: "A".repeat(128 * 1024),
+            };
+            let Ok(frame) = encode_worker_message_frame(
+                &WorkerMessage::Event(big_event),
+                LOK_IPC_MAX_FRAME_BYTES,
+            ) else {
+                return;
+            };
+            // Send > 8 MiB of interleaved events without ever sending a correlated response.
+            for _ in 0..80 {
+                if child.send_frame(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let err = client
+            .send_request(WorkerRequest::PollEvents)
+            .expect_err("interleaved callback flood must fail closed");
+        assert!(
+            matches!(err, LokError::Protocol(_)),
+            "expected Protocol error on interleaved callback byte flood, got {err:?}"
+        );
+        drop(client);
+        let _ = worker.join();
         Ok(())
     }
 }

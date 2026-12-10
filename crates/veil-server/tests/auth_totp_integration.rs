@@ -1028,6 +1028,323 @@ async fn no_passwords_totp_seeds_or_session_secrets_are_ever_logged() {
 }
 
 #[tokio::test]
+async fn refresh_token_logout_revokes_expired_access_session_and_fails_closed() {
+    let srv = TestServer::spawn().await;
+    let password = "RefreshLogoutStrongPass!2026";
+    let reg = srv
+        .register_user("refresh_logout@veil.test", password)
+        .await;
+    let user_id = reg["user_id"].as_str().unwrap().to_owned();
+
+    // 1. Empty-body Bearer logout remains 100% compatible.
+    let (s0_status, s0) = srv.login("refresh_logout@veil.test", password).await;
+    assert_eq!(s0_status, StatusCode::OK);
+    let s0_access = s0["access_token"].as_str().unwrap().to_owned();
+    let s0_refresh = s0["refresh_token"].as_str().unwrap().to_owned();
+    let bearer_out = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .bearer_auth(&s0_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer_out.status(), StatusCode::NO_CONTENT);
+    let s0_refresh_after = srv
+        .client
+        .post(srv.url("/v1/auth/refresh"))
+        .json(&json!({ "refresh_token": s0_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s0_refresh_after.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Expired access + valid refresh (no Bearer header) revokes session and step-up.
+    let (s1_status, s1) = srv.login("refresh_logout@veil.test", password).await;
+    assert_eq!(s1_status, StatusCode::OK);
+    let s1_access = s1["access_token"].as_str().unwrap().to_owned();
+    let s1_refresh = s1["refresh_token"].as_str().unwrap().to_owned();
+
+    // Advance past access_token_ttl_secs (120s) while staying within refresh_token_ttl_secs (600s).
+    srv.clock.advance_secs(121);
+    let me_expired = srv
+        .client
+        .get(srv.url("/v1/auth/me"))
+        .bearer_auth(&s1_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_expired.status(), StatusCode::UNAUTHORIZED);
+
+    // Bearer-only logout with expired access token fails closed with 401.
+    let bearer_expired_logout = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .bearer_auth(&s1_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer_expired_logout.status(), StatusCode::UNAUTHORIZED);
+
+    // Refresh-token-authenticated logout revokes the expired-access session with 204.
+    let refresh_logout = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .json(&json!({ "refresh_token": s1_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_logout.status(), StatusCode::NO_CONTENT);
+
+    // Subsequent refresh and re-logout must fail closed with 401 SESSION_REVOKED.
+    let refresh_after = srv
+        .client
+        .post(srv.url("/v1/auth/refresh"))
+        .json(&json!({ "refresh_token": s1_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_after.status(), StatusCode::UNAUTHORIZED);
+    let refresh_after_body: Value = refresh_after.json().await.unwrap();
+    assert_eq!(refresh_after_body["error"]["code"], "SESSION_REVOKED");
+
+    let repeat_logout = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .json(&json!({ "refresh_token": s1_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeat_logout.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Expired access + valid refresh for the SAME session revokes cleanly.
+    let (s2_status, s2) = srv.login("refresh_logout@veil.test", password).await;
+    assert_eq!(s2_status, StatusCode::OK);
+    let s2_access = s2["access_token"].as_str().unwrap().to_owned();
+    let s2_refresh = s2["refresh_token"].as_str().unwrap().to_owned();
+    srv.clock.advance_secs(121);
+    let dual_same = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .bearer_auth(&s2_access)
+        .json(&json!({ "refresh_token": s2_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dual_same.status(), StatusCode::NO_CONTENT);
+
+    // 4. Cross-session mismatch (Bearer from S3 + refresh_token from S4) fails closed
+    //    and revokes NEITHER session!
+    let (s3_status, s3) = srv.login("refresh_logout@veil.test", password).await;
+    assert_eq!(s3_status, StatusCode::OK);
+    let s3_access = s3["access_token"].as_str().unwrap().to_owned();
+    let (s4_status, s4) = srv.login("refresh_logout@veil.test", password).await;
+    assert_eq!(s4_status, StatusCode::OK);
+    let s4_access = s4["access_token"].as_str().unwrap().to_owned();
+    let s4_refresh = s4["refresh_token"].as_str().unwrap().to_owned();
+
+    let mismatch_valid = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .bearer_auth(&s3_access)
+        .json(&json!({ "refresh_token": s4_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch_valid.status(), StatusCode::UNAUTHORIZED);
+
+    // Both S3 and S4 MUST remain active.
+    assert_eq!(
+        srv.client
+            .get(srv.url("/v1/auth/me"))
+            .bearer_auth(&s3_access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        srv.client
+            .get(srv.url("/v1/auth/me"))
+            .bearer_auth(&s4_access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Also test revoked Bearer (S0) + valid refresh_token (S4) -> 401, S4 untouched.
+    let revoked_bearer_mismatch = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .bearer_auth(&s0_access)
+        .json(&json!({ "refresh_token": s4_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_bearer_mismatch.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        srv.client
+            .get(srv.url("/v1/auth/me"))
+            .bearer_auth(&s4_access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Also test malformed Authorization header even with valid refresh_token -> 401, S4 untouched.
+    let bad_auth = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .header(reqwest::header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+        .json(&json!({ "refresh_token": s4_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        srv.client
+            .get(srv.url("/v1/auth/me"))
+            .bearer_auth(&s4_access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Also test expired (unrevoked) Bearer (S3) + valid refresh_token from another session (S5)
+    // -> 401 and S5 remains active!
+    srv.clock.advance_secs(121);
+    let (s5_status, s5) = srv.login("refresh_logout@veil.test", password).await;
+    assert_eq!(s5_status, StatusCode::OK);
+    let s5_access = s5["access_token"].as_str().unwrap().to_owned();
+    let s5_refresh = s5["refresh_token"].as_str().unwrap().to_owned();
+    let expired_bearer_mismatch = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .bearer_auth(&s3_access)
+        .json(&json!({ "refresh_token": s5_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_bearer_mismatch.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        srv.client
+            .get(srv.url("/v1/auth/me"))
+            .bearer_auth(&s5_access)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 5. Fail-closed negative cases: missing creds, empty refresh, unknown refresh, bad JSON,
+    //    oversized body, and expired refresh token.
+    assert_eq!(
+        srv.client
+            .post(srv.url("/v1/auth/logout"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        srv.client
+            .post(srv.url("/v1/auth/logout"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        srv.client
+            .post(srv.url("/v1/auth/logout"))
+            .json(&json!({ "refresh_token": "   " }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        srv.client
+            .post(srv.url("/v1/auth/logout"))
+            .json(&json!({ "refresh_token": "nonexistent_refresh_token_12345" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        srv.client
+            .post(srv.url("/v1/auth/logout"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{not-valid-json")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let oversized_status = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body("x".repeat(8 * 1024))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(
+        oversized_status == StatusCode::PAYLOAD_TOO_LARGE
+            || oversized_status == StatusCode::BAD_REQUEST,
+        "unexpected oversized body status: {oversized_status}"
+    );
+
+    // Advance past refresh_token_ttl_secs (600s) -> expired refresh token rejected with 401.
+    srv.clock.advance_secs(601);
+    let expired_refresh = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .json(&json!({ "refresh_token": s4_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_refresh.status(), StatusCode::UNAUTHORIZED);
+    let expired_body: Value = expired_refresh.json().await.unwrap();
+    assert_eq!(expired_body["error"]["code"], "SESSION_EXPIRED");
+
+    // 6. Suspended/inactive account presenting a valid refresh token fails closed with 403.
+    let (s6_status, s6) = srv.login("refresh_logout@veil.test", password).await;
+    assert_eq!(s6_status, StatusCode::OK);
+    let s6_refresh = s6["refresh_token"].as_str().unwrap().to_owned();
+    let uid = UserId::new(user_id).unwrap();
+    srv.store
+        .set_account_status(&uid, AccountStatus::Suspended, srv.clock.now())
+        .await
+        .unwrap();
+    let suspended_logout = srv
+        .client
+        .post(srv.url("/v1/auth/logout"))
+        .json(&json!({ "refresh_token": s6_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suspended_logout.status(), StatusCode::FORBIDDEN);
+    let suspended_body: Value = suspended_logout.json().await.unwrap();
+    assert_eq!(suspended_body["error"]["code"], "ACCOUNT_SUSPENDED");
+}
+
+#[tokio::test]
 async fn auth_endpoints_enforce_per_source_rate_limit_with_429_and_window_reset() {
     let srv = TestServer::spawn_with_config(|cfg| {
         cfg.auth_rate_limit_max_requests = 2;

@@ -88,6 +88,15 @@
           }
         }
       },
+      "LogoutRequest": {
+        "type": "object",
+        "properties": {
+          "refresh_token": {
+            "type": "string",
+            "description": "Opaque session refresh token used to revoke the session when the access token is absent or expired."
+          }
+        }
+      },
       "CapabilityPublicKeyResponse": {
         "type": "object",
         "required": ["server_key_id", "algorithm", "public_key_b64", "fingerprint_sha256"],
@@ -797,11 +806,21 @@
     },
     "/v1/auth/logout": {
       "post": {
-        "summary": "Revoke current session and bound step-up assertions",
-        "security": [{ "bearerAuth": [] }],
+        "summary": "Revoke current session and bound step-up assertions using bearer access token or refresh token",
+        "security": [{ "bearerAuth": [] }, {}],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/LogoutRequest" }
+            }
+          }
+        },
         "responses": {
-          "204": { "description": "Logged out" },
-          "401": { "description": "Unauthenticated" }
+          "204": { "description": "Logged out and session revoked" },
+          "400": { "description": "Invalid logout payload" },
+          "401": { "description": "Unauthenticated or invalid/expired/revoked token" },
+          "403": { "description": "Account suspended or revoked" }
         }
       }
     },

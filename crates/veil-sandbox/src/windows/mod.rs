@@ -12,9 +12,10 @@ pub use appcontainer::{
     MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON, MITIGATION_HEAP_TERMINATE_ALWAYS_ON,
     MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON, MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON,
     MITIGATION_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON, MITIGATION_STRICT_HANDLE_CHECKS_ALWAYS_ON,
-    MITIGATION_WIN32K_SYSCALL_DISABLE_ALWAYS_ON, apply_owner_only_protected_dacl,
-    build_unicode_environment_block, build_windows_command_line, compute_mitigation_flags,
-    generate_appcontainer_profile_name, grant_all_app_packages_read_execute,
+    MITIGATION_WIN32K_SYSCALL_DISABLE_ALWAYS_ON, WindowsDaclSnapshot,
+    apply_owner_only_protected_dacl, build_unicode_environment_block, build_windows_command_line,
+    compute_mitigation_flags, current_process_user_sid_string, generate_appcontainer_profile_name,
+    grant_all_app_packages_read_execute, inspect_path_dacl,
     query_current_process_appcontainer_status,
 };
 #[cfg(target_os = "windows")]

@@ -206,6 +206,7 @@ impl DesktopError {
             Self::Transport(_) => "transport_error",
             Self::Io(_) => "io_error",
             Self::Serialization(_) => "serialization_error",
+            Self::Crypto(CryptoError::MemoryLockFailed(_)) => "memory_lock_failed",
             Self::Crypto(_) => "crypto_error",
             Self::Conflict(_) | Self::Storage(StorageError::Conflict { .. }) => "storage_conflict",
             Self::Storage(_) => "storage_error",

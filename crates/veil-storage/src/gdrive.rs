@@ -43,14 +43,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH,
-    LOCATION, RANGE, RETRY_AFTER,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, IF_MATCH,
+    IF_NONE_MATCH, LOCATION, RANGE, RETRY_AFTER,
 };
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
 
 use crate::mock::{DEFAULT_EVENT_CAPACITY, verify_write_condition};
 use crate::sync::{WorkspaceEventBroker, wake_all};
@@ -134,8 +135,8 @@ const JSON_CONTENT_TYPE: &str = "application/json; charset=UTF-8";
 /// `Debug` output. [`GoogleDriveStorageBackend`] never logs token values or
 /// `Authorization` headers.
 pub trait TokenProvider: Send + Sync {
-    /// Returns a currently valid OAuth 2.0 bearer access token.
-    fn access_token(&self) -> BoxFuture<'_, Result<String, StorageError>>;
+    /// Returns a currently valid OAuth 2.0 bearer access token wrapped in [`Zeroizing<String>`].
+    fn access_token(&self) -> BoxFuture<'_, Result<Zeroizing<String>, StorageError>>;
 
     /// Forces a token refresh after an HTTP `401 Unauthorized` response.
     ///
@@ -144,16 +145,16 @@ pub trait TokenProvider: Send + Sync {
     fn refresh_token<'a>(
         &'a self,
         rejected_token: &'a str,
-    ) -> BoxFuture<'a, Result<String, StorageError>>;
+    ) -> BoxFuture<'a, Result<Zeroizing<String>, StorageError>>;
 }
 
 /// Simple [`TokenProvider`] backed by a static bearer token (primarily for tests or
 /// short-lived CLI sessions with externally managed credentials).
 ///
-/// Redacts the token value in [`fmt::Debug`].
+/// Zeroizes its stored token on drop and redacts the token value in [`fmt::Debug`].
 #[derive(Clone)]
 pub struct StaticTokenProvider {
-    token: String,
+    token: Zeroizing<String>,
 }
 
 impl StaticTokenProvider {
@@ -161,7 +162,7 @@ impl StaticTokenProvider {
     #[must_use]
     pub fn new(token: impl Into<String>) -> Self {
         Self {
-            token: token.into(),
+            token: Zeroizing::new(token.into()),
         }
     }
 }
@@ -175,7 +176,7 @@ impl fmt::Debug for StaticTokenProvider {
 }
 
 impl TokenProvider for StaticTokenProvider {
-    fn access_token(&self) -> BoxFuture<'_, Result<String, StorageError>> {
+    fn access_token(&self) -> BoxFuture<'_, Result<Zeroizing<String>, StorageError>> {
         let token = self.token.clone();
         Box::pin(async move { Ok(token) })
     }
@@ -183,7 +184,7 @@ impl TokenProvider for StaticTokenProvider {
     fn refresh_token<'a>(
         &'a self,
         _rejected_token: &'a str,
-    ) -> BoxFuture<'a, Result<String, StorageError>> {
+    ) -> BoxFuture<'a, Result<Zeroizing<String>, StorageError>> {
         Box::pin(async {
             Err(StorageError::BackendUnavailable(
                 "static Google Drive bearer token cannot be refreshed".to_owned(),
@@ -1942,13 +1943,14 @@ impl GoogleDriveInner {
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
-        let mut token = self.token_provider.access_token().await?;
+        let mut token: Zeroizing<String> = self.token_provider.access_token().await?;
         let mut refreshed_after_401 = false;
         let mut backoff_attempt: u32 = 0;
 
         loop {
+            let auth_header = build_bearer_auth_header(&token)?;
             let response = build()
-                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header(AUTHORIZATION, auth_header)
                 .send()
                 .await
                 .map_err(|err| map_transport_error(&err))?;
@@ -3100,6 +3102,26 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+fn build_bearer_auth_header(token: &str) -> Result<HeaderValue, StorageError> {
+    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(StorageError::BackendUnavailable(
+            "Google Drive OAuth bearer token is empty or contains invalid header characters"
+                .to_owned(),
+        ));
+    }
+    let mut formatted = Zeroizing::new(String::with_capacity(7 + token.len()));
+    formatted.push_str("Bearer ");
+    formatted.push_str(token);
+    let mut header = HeaderValue::from_str(&formatted).map_err(|_| {
+        StorageError::BackendUnavailable(
+            "Google Drive OAuth bearer token could not be encoded as HTTP Authorization header"
+                .to_owned(),
+        )
+    })?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3335,5 +3357,41 @@ mod tests {
         assert_eq!(parse_range_header_end("bytes=0-1023"), Some(1023));
         assert_eq!(parse_range_header_end("bytes=0-0"), Some(0));
         assert_eq!(parse_range_header_end("invalid"), None);
+    }
+
+    #[test]
+    fn build_bearer_auth_header_marks_header_sensitive_and_rejects_invalid_tokens() {
+        let header = build_bearer_auth_header("ya29.top-secret-token").unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(header.to_str().unwrap(), "Bearer ya29.top-secret-token");
+        let debug_repr = format!("{header:?}");
+        assert!(
+            !debug_repr.contains("top-secret-token"),
+            "sensitive header Debug output leaked bearer token: {debug_repr}"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "tok with space",
+            "tok\r\nX-Inject: 1",
+            "tok\0nul",
+        ] {
+            let err = build_bearer_auth_header(invalid).unwrap_err();
+            assert!(matches!(err, StorageError::BackendUnavailable(_)));
+            assert!(
+                !err.to_string().contains("X-Inject"),
+                "error leaked rejected token content: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_token_provider_returns_zeroizing_token_and_redacts_debug() {
+        let provider = StaticTokenProvider::new("ya29.static-secret-999");
+        let debug_repr = format!("{provider:?}");
+        assert!(!debug_repr.contains("static-secret-999"));
+        let token: Zeroizing<String> = provider.access_token().await.unwrap();
+        assert_eq!(token.as_str(), "ya29.static-secret-999");
     }
 }
