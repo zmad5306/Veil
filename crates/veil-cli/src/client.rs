@@ -701,6 +701,12 @@ pub struct UserDevicePublicKeysResponseDto {
     pub user_id: String,
     /// Active registered device public keys for `user_id`.
     pub devices: Vec<UserDevicePublicKeyDto>,
+    /// Next pagination offset when additional active devices exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    /// Indicates whether the server truncated this page and more devices remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +800,8 @@ struct ShareResourceEnvelopesPayload<'a> {
 #[derive(Serialize)]
 struct AssignWorkspaceRolePayload<'a> {
     user_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_id: Option<&'a str>,
     role: &'a str,
 }
 
@@ -1099,9 +1107,54 @@ impl VeilApiClient {
         user_id: &UserId,
         role: &str,
     ) -> Result<(), CliError> {
+        self.assign_role_scoped(
+            access_token,
+            step_up_token,
+            workspace_id,
+            None,
+            user_id,
+            role,
+        )
+        .await
+    }
+
+    /// Assigns a resource-scoped RBAC role (`viewer` / `editor`) via
+    /// `POST /v1/policies/{workspace_id}/roles` with `resource_id` set
+    /// (global Admin or Workspace Owner/Admin with fresh TOTP step-up).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assign_resource_role(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        user_id: &UserId,
+        role: &str,
+    ) -> Result<(), CliError> {
+        self.assign_role_scoped(
+            access_token,
+            step_up_token,
+            workspace_id,
+            Some(resource_id),
+            user_id,
+            role,
+        )
+        .await
+    }
+
+    async fn assign_role_scoped(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        user_id: &UserId,
+        role: &str,
+    ) -> Result<(), CliError> {
         let path = format!("/v1/policies/{}/roles", workspace_id.as_str());
         let payload = AssignWorkspaceRolePayload {
             user_id: user_id.as_str(),
+            resource_id: resource_id.map(ResourceId::as_str),
             role,
         };
         let resp = self
@@ -1454,7 +1507,7 @@ impl VeilApiClient {
         parse_json_response(resp).await
     }
 
-    /// Fetches active registered X25519 device public keys for `target_user_id` via
+    /// Fetches active registered X25519/PQ device public keys for `target_user_id` via
     /// `GET /v1/users/{user_id}/devices/public-keys`.
     #[allow(clippy::too_many_arguments)]
     pub async fn get_user_device_public_keys(
@@ -1466,15 +1519,48 @@ impl VeilApiClient {
         resource_id: Option<&ResourceId>,
         caller_device_id: &DeviceId,
     ) -> Result<UserDevicePublicKeysResponseDto, CliError> {
+        self.get_user_device_public_keys_page(
+            access_token,
+            step_up_token,
+            target_user_id,
+            workspace_id,
+            resource_id,
+            caller_device_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Fetches a single paginated slice of active registered device public keys for
+    /// `target_user_id` via `GET /v1/users/{user_id}/devices/public-keys`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_user_device_public_keys_page(
+        &self,
+        access_token: &SecretText,
+        step_up_token: Option<&SecretText>,
+        target_user_id: &UserId,
+        workspace_id: &WorkspaceId,
+        resource_id: Option<&ResourceId>,
+        caller_device_id: &DeviceId,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> Result<UserDevicePublicKeysResponseDto, CliError> {
         let path = format!("/v1/users/{}/devices/public-keys", target_user_id.as_str());
         let headers = build_auth_headers(Some(access_token), step_up_token)?;
         let url = format!("{}{path}", self.base_url);
-        let mut query_pairs: Vec<(&str, &str)> = vec![
-            ("workspace_id", workspace_id.as_str()),
-            ("device_id", caller_device_id.as_str()),
+        let mut query_pairs: Vec<(&str, String)> = vec![
+            ("workspace_id", workspace_id.as_str().to_owned()),
+            ("device_id", caller_device_id.as_str().to_owned()),
         ];
         if let Some(res_id) = resource_id {
-            query_pairs.push(("resource_id", res_id.as_str()));
+            query_pairs.push(("resource_id", res_id.as_str().to_owned()));
+        }
+        if let Some(limit_val) = limit {
+            query_pairs.push(("limit", limit_val.to_string()));
+        }
+        if let Some(offset_val) = offset {
+            query_pairs.push(("offset", offset_val.to_string()));
         }
 
         let resp = self
@@ -1873,6 +1959,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assign_workspace_role_omits_resource_id_and_assign_resource_role_includes_it() {
+        use std::net::Ipv4Addr;
+        use std::sync::{Arc, Mutex};
+
+        use axum::http::{HeaderMap as AxumHeaderMap, StatusCode as AxumStatusCode};
+
+        type CapturedRoleRequest = (String, Option<String>, Option<String>, serde_json::Value);
+
+        let captured: Arc<Mutex<Vec<CapturedRoleRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let app = axum::Router::new().route(
+            "/v1/policies/{workspace_id}/roles",
+            axum::routing::post(
+                move |axum::extract::Path(ws_id): axum::extract::Path<String>,
+                      headers: AxumHeaderMap,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let captured_clone = Arc::clone(&captured_clone);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let step_up = headers
+                            .get(STEP_UP_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        captured_clone
+                            .lock()
+                            .unwrap()
+                            .push((ws_id, auth, step_up, body));
+                        (AxumStatusCode::CREATED, axum::Json(serde_json::json!({})))
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}")).unwrap();
+        let access_token = SecretText::new("access-token-test");
+        let step_up_token = SecretText::new("step-up-token-test");
+        let ws_id = WorkspaceId::new("ws_role_test").unwrap();
+        let res_id = ResourceId::new("res_doc_01").unwrap();
+        let user_id = UserId::new("usr_bob").unwrap();
+
+        client
+            .assign_workspace_role(
+                &access_token,
+                Some(&step_up_token),
+                &ws_id,
+                &user_id,
+                "editor",
+            )
+            .await
+            .unwrap();
+
+        client
+            .assign_resource_role(
+                &access_token,
+                Some(&step_up_token),
+                &ws_id,
+                &res_id,
+                &user_id,
+                "viewer",
+            )
+            .await
+            .unwrap();
+
+        server_handle.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+
+        assert_eq!(requests[0].0, "ws_role_test");
+        assert_eq!(requests[0].1.as_deref(), Some("Bearer access-token-test"));
+        assert_eq!(requests[0].2.as_deref(), Some("step-up-token-test"));
+        assert_eq!(
+            requests[0].3,
+            serde_json::json!({ "user_id": "usr_bob", "role": "editor" })
+        );
+        assert!(requests[0].3.get("resource_id").is_none());
+
+        assert_eq!(requests[1].0, "ws_role_test");
+        assert_eq!(requests[1].1.as_deref(), Some("Bearer access-token-test"));
+        assert_eq!(requests[1].2.as_deref(), Some("step-up-token-test"));
+        assert_eq!(
+            requests[1].3,
+            serde_json::json!({
+                "user_id": "usr_bob",
+                "resource_id": "res_doc_01",
+                "role": "viewer"
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn bounded_response_reader_enforces_caps_on_chunked_success_and_error_bodies() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -1984,5 +2173,105 @@ mod tests {
         ));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_user_device_public_keys_page_sends_pagination_params_and_deserializes_cursor() {
+        use std::collections::HashMap;
+        use std::net::Ipv4Addr;
+        use std::sync::{Arc, Mutex};
+
+        let seen_queries: Arc<Mutex<Vec<HashMap<String, String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_queries);
+
+        let app = axum::Router::new().route(
+            "/v1/users/{user_id}/devices/public-keys",
+            axum::routing::get(
+                move |axum::extract::Path(user_id): axum::extract::Path<String>,
+                      axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| {
+                    let seen_clone = Arc::clone(&seen_clone);
+                    async move {
+                        let offset = params
+                            .get("offset")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        seen_clone.lock().unwrap().push(params);
+                        if offset == 0 {
+                            axum::Json(serde_json::json!({
+                                "user_id": user_id,
+                                "devices": [],
+                                "next_offset": 2,
+                                "truncated": true
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "user_id": user_id,
+                                "devices": []
+                            }))
+                        }
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VeilApiClient::new(&format!("http://{addr}")).unwrap();
+        let access_token = SecretText::new("access-token");
+        let step_up_token = SecretText::new("step-up-token");
+        let ws_id = WorkspaceId::new("ws_page").unwrap();
+        let res_id = ResourceId::new("res_page").unwrap();
+        let target_user = UserId::new("usr_bob").unwrap();
+        let caller_dev = DeviceId::new("dev_alice").unwrap();
+
+        let page1 = client
+            .get_user_device_public_keys_page(
+                &access_token,
+                Some(&step_up_token),
+                &target_user,
+                &ws_id,
+                Some(&res_id),
+                &caller_dev,
+                Some(2),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1.next_offset, Some(2));
+        assert_eq!(page1.truncated, Some(true));
+
+        let page2 = client
+            .get_user_device_public_keys_page(
+                &access_token,
+                Some(&step_up_token),
+                &target_user,
+                &ws_id,
+                Some(&res_id),
+                &caller_dev,
+                Some(2),
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.next_offset, None);
+        assert_eq!(page2.truncated, None);
+
+        server_handle.abort();
+
+        let queries = seen_queries.lock().unwrap();
+        assert_eq!(queries.len(), 2);
+        assert_eq!(queries[0].get("limit").map(String::as_str), Some("2"));
+        assert_eq!(queries[0].get("offset").map(String::as_str), Some("0"));
+        assert_eq!(queries[1].get("limit").map(String::as_str), Some("2"));
+        assert_eq!(queries[1].get("offset").map(String::as_str), Some("2"));
     }
 }

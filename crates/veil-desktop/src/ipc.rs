@@ -173,6 +173,42 @@ pub struct SetWindowFullscreenRequest {
     pub fullscreen: bool,
 }
 
+/// Parameters for listing direct document grants and inherited workspace members.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListDocumentAccessRequest {
+    /// Opaque workspace identifier owning the document.
+    pub workspace_id: String,
+    /// Opaque resource identifier of the document.
+    pub resource_id: String,
+}
+
+/// Parameters for zero-knowledge sharing of a document with another user.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShareDocumentWithUserRequest {
+    /// Opaque workspace identifier owning the document.
+    pub workspace_id: String,
+    /// Opaque resource identifier of the document to share.
+    pub resource_id: String,
+    /// Recipient user identifier (`usr_...`).
+    pub recipient_user_id: String,
+    /// Resource-scoped permission level (`"viewer"` or `"editor"`).
+    pub role: String,
+    /// Optional explicit caller device identifier override (defaults to active unlocked device).
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+/// Parameters for revoking a user's direct document access and cascade-revoking envelopes.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RevokeDocumentAccessRequest {
+    /// Opaque workspace identifier owning the document.
+    pub workspace_id: String,
+    /// Opaque resource identifier of the document.
+    pub resource_id: String,
+    /// Recipient user identifier (`usr_...`) whose direct access will be revoked.
+    pub recipient_user_id: String,
+}
+
 // ---------------------------------------------------------------------------
 // Non-Secret IPC Response DTOs
 // ---------------------------------------------------------------------------
@@ -416,6 +452,73 @@ pub struct SessionPurgeEventDto {
     pub purged_document_sessions: usize,
     /// Number of registered secret containers scrubbed.
     pub purged_secret_targets: usize,
+}
+
+/// Non-secret role grant entry for direct document access or inherited workspace membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentAccessGrantDto {
+    /// Target user identifier (`usr_...`).
+    pub user_id: String,
+    /// Assigned role (`"viewer"`, `"editor"`, `"admin"`, or `"owner"`).
+    pub role: String,
+    /// User identifier that granted this role binding.
+    pub granted_by: String,
+    /// UTC timestamp when the role binding was granted.
+    pub granted_at: DateTime<Utc>,
+}
+
+/// Non-secret document access summary returned by `list_document_access`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentAccessListDto {
+    /// Opaque workspace identifier owning the document.
+    pub workspace_id: String,
+    /// Opaque resource identifier of the document.
+    pub resource_id: String,
+    /// Direct resource-scoped role grants (`resource_id == Some(target)`).
+    pub document_grants: Vec<DocumentAccessGrantDto>,
+    /// Inherited workspace-wide member roles (`resource_id == None`).
+    pub workspace_members: Vec<DocumentAccessGrantDto>,
+}
+
+/// Non-secret summary returned by `share_document_with_user`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareDocumentResponseDto {
+    /// Opaque workspace identifier owning the document.
+    pub workspace_id: String,
+    /// Opaque resource identifier of the shared document.
+    pub resource_id: String,
+    /// Recipient user identifier (`usr_...`).
+    pub recipient_user_id: String,
+    /// Assigned resource-scoped role (`"viewer"` or `"editor"`).
+    pub role: String,
+    /// Active key version shared with the recipient's devices.
+    pub key_version: u32,
+    /// Number of wrapped envelopes newly published to `veil-server`.
+    pub shared_envelopes: u64,
+    /// Count of active recipient devices wrapped with PQ-hybrid (`X25519 + ML-KEM-768`).
+    pub pq_protected_devices: usize,
+    /// Count of active recipient devices wrapped with classical `X25519`.
+    pub classical_devices: usize,
+}
+
+/// Non-secret summary returned by `revoke_document_access`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeDocumentAccessResponseDto {
+    /// Opaque workspace identifier owning the document.
+    pub workspace_id: String,
+    /// Opaque resource identifier of the document.
+    pub resource_id: String,
+    /// Recipient user identifier (`usr_...`) whose direct access was revoked.
+    pub recipient_user_id: String,
+    /// Whether an active resource-scoped role binding was revoked.
+    pub revoked: bool,
+    /// Number of active resource-scoped wrapped envelopes cascade-revoked.
+    pub revoked_envelopes: u64,
+    /// Whether the recipient still holds an active workspace-wide role inheriting access.
+    pub has_inherited_workspace_role: bool,
+    /// Active inherited workspace-level role if `has_inherited_workspace_role` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_workspace_role: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -726,6 +829,40 @@ pub async fn approve_window_close(
     Ok(())
 }
 
+/// Lists direct document-scoped role grants and inherited workspace-wide members.
+/// Requires an active authenticated session and fresh TOTP step-up verification.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn list_document_access(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: ListDocumentAccessRequest,
+) -> Result<DocumentAccessListDto, DesktopError> {
+    state.list_document_access(request).await
+}
+
+/// Shares a document with another user by unwrapping the active DEK strictly inside
+/// swap-pinned Rust memory, wrapping fresh per-device envelopes (PQ-hybrid or classical),
+/// assigning the resource-scoped role, and publishing the envelopes to `veil-server`.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn share_document_with_user(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: ShareDocumentWithUserRequest,
+) -> Result<ShareDocumentResponseDto, DesktopError> {
+    state.share_document_with_user(request).await
+}
+
+/// Revokes a user's direct document-scoped role and cascade-revokes their document envelopes,
+/// reporting whether the user retains an inherited workspace-wide role.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn revoke_document_access(
+    state: State<'_, Arc<DesktopAppState>>,
+    request: RevokeDocumentAccessRequest,
+) -> Result<RevokeDocumentAccessResponseDto, DesktopError> {
+    state.revoke_document_access(request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,5 +995,122 @@ mod tests {
             DesktopError::SessionLocked(_) | DesktopError::NotAuthenticated(_)
         ));
         assert!(validate_fullscreen_transition("main", false, &state).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn document_sharing_dtos_roundtrip_and_contain_no_secrets() {
+        let list_req: ListDocumentAccessRequest =
+            serde_json::from_str(r#"{"workspace_id":"ws_alpha","resource_id":"res_doc_1"}"#)
+                .expect("list request");
+        assert_eq!(list_req.workspace_id, "ws_alpha");
+        assert_eq!(list_req.resource_id, "res_doc_1");
+
+        let share_omitted: ShareDocumentWithUserRequest = serde_json::from_str(
+            r#"{"workspace_id":"ws_alpha","resource_id":"res_doc_1","recipient_user_id":"usr_bob","role":"viewer"}"#,
+        )
+        .expect("share omitted device");
+        assert!(share_omitted.device_id.is_none());
+
+        let share_null: ShareDocumentWithUserRequest = serde_json::from_str(
+            r#"{"workspace_id":"ws_alpha","resource_id":"res_doc_1","recipient_user_id":"usr_bob","role":"editor","device_id":null}"#,
+        )
+        .expect("share null device");
+        assert!(share_null.device_id.is_none());
+
+        let share_some: ShareDocumentWithUserRequest = serde_json::from_str(
+            r#"{"workspace_id":"ws_alpha","resource_id":"res_doc_1","recipient_user_id":"usr_bob","role":"editor","device_id":"dev_01"}"#,
+        )
+        .expect("share explicit device");
+        assert_eq!(share_some.device_id.as_deref(), Some("dev_01"));
+
+        let revoke_req: RevokeDocumentAccessRequest = serde_json::from_str(
+            r#"{"workspace_id":"ws_alpha","resource_id":"res_doc_1","recipient_user_id":"usr_bob"}"#,
+        )
+        .expect("revoke request");
+        assert_eq!(revoke_req.recipient_user_id, "usr_bob");
+
+        let granted_at = DateTime::<Utc>::from_timestamp(1_796_848_000, 0).expect("ts");
+        let access_list = DocumentAccessListDto {
+            workspace_id: "ws_alpha".to_owned(),
+            resource_id: "res_doc_1".to_owned(),
+            document_grants: vec![DocumentAccessGrantDto {
+                user_id: "usr_bob".to_owned(),
+                role: "viewer".to_owned(),
+                granted_by: "usr_alice".to_owned(),
+                granted_at,
+            }],
+            workspace_members: vec![DocumentAccessGrantDto {
+                user_id: "usr_alice".to_owned(),
+                role: "owner".to_owned(),
+                granted_by: "usr_alice".to_owned(),
+                granted_at,
+            }],
+        };
+        let access_json = serde_json::to_value(&access_list).expect("serialize access list");
+        let access_roundtrip: DocumentAccessListDto =
+            serde_json::from_value(access_json.clone()).expect("roundtrip access list");
+        assert_eq!(access_roundtrip, access_list);
+        assert!(access_json.get("access_token").is_none());
+        assert!(access_json.get("dek").is_none());
+
+        let share_resp = ShareDocumentResponseDto {
+            workspace_id: "ws_alpha".to_owned(),
+            resource_id: "res_doc_1".to_owned(),
+            recipient_user_id: "usr_bob".to_owned(),
+            role: "editor".to_owned(),
+            key_version: 2,
+            shared_envelopes: 2,
+            pq_protected_devices: 1,
+            classical_devices: 1,
+        };
+        let share_json = serde_json::to_value(&share_resp).expect("serialize share resp");
+        let share_roundtrip: ShareDocumentResponseDto =
+            serde_json::from_value(share_json).expect("roundtrip share resp");
+        assert_eq!(share_roundtrip, share_resp);
+
+        let revoke_without_inherited = RevokeDocumentAccessResponseDto {
+            workspace_id: "ws_alpha".to_owned(),
+            resource_id: "res_doc_1".to_owned(),
+            recipient_user_id: "usr_bob".to_owned(),
+            revoked: true,
+            revoked_envelopes: 2,
+            has_inherited_workspace_role: false,
+            inherited_workspace_role: None,
+        };
+        let revoke_without_json =
+            serde_json::to_value(&revoke_without_inherited).expect("serialize revoke no inherited");
+        assert!(
+            revoke_without_json
+                .get("inherited_workspace_role")
+                .is_none()
+        );
+        assert_eq!(
+            revoke_without_json["has_inherited_workspace_role"],
+            serde_json::json!(false)
+        );
+
+        let revoke_with_inherited = RevokeDocumentAccessResponseDto {
+            workspace_id: "ws_alpha".to_owned(),
+            resource_id: "res_doc_1".to_owned(),
+            recipient_user_id: "usr_carol".to_owned(),
+            revoked: true,
+            revoked_envelopes: 1,
+            has_inherited_workspace_role: true,
+            inherited_workspace_role: Some("viewer".to_owned()),
+        };
+        let revoke_with_json =
+            serde_json::to_value(&revoke_with_inherited).expect("serialize revoke inherited");
+        assert_eq!(
+            revoke_with_json["has_inherited_workspace_role"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            revoke_with_json["inherited_workspace_role"],
+            serde_json::json!("viewer")
+        );
+        let revoke_roundtrip: RevokeDocumentAccessResponseDto =
+            serde_json::from_value(revoke_with_json).expect("roundtrip revoke resp");
+        assert_eq!(revoke_roundtrip, revoke_with_inherited);
     }
 }
