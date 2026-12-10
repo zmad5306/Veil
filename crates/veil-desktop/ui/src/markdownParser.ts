@@ -141,11 +141,71 @@ const MAX_FRONTMATTER_FIELD_LEN = 256;
 const MAX_FRONTMATTER_EMOJI_LEN = 16;
 const MAX_BLOCK_DEPTH = 16;
 const MAX_INLINE_DEPTH = 12;
-const MAX_TABLE_COLUMNS = 64;
+export const MAX_TABLE_COLUMNS = 64;
+export const MAX_TABLE_ROWS = 2000;
+export const MAX_TABLE_CELLS = 20000;
+export const MAX_MARKDOWN_LINES = 50000;
+export const MAX_TOC_HEADINGS = 2048;
+const MAX_LIST_ITEMS = 4096;
 const MAX_BLOCKS = 16384;
+const MAX_INLINE_NODES = 65536;
+export const MAX_MARKDOWN_INPUT_CHARS = 4 * 1024 * 1024;
+const MAX_RENDERED_DOM_NODES = 50000;
 const MAX_REF_DEFS = 1024;
 const MAX_AUTOLINK_CHARS = 2048;
 const MAX_REF_KEY_CHARS = 512;
+export const MAX_REF_URL_CHARS = 2048;
+export const MAX_TOTAL_REF_DEF_CHARS = 128 * 1024;
+export const MAX_TOTAL_INLINE_URL_CHARS = 1024 * 1024;
+
+export function exceedsLineLimit(source: string, maxLines: number): boolean {
+  let lines = 1;
+  let pos = 0;
+  while (true) {
+    const nl = source.indexOf("\n", pos);
+    if (nl < 0) {
+      return false;
+    }
+    lines += 1;
+    if (lines > maxLines) {
+      return true;
+    }
+    pos = nl + 1;
+  }
+}
+
+export function exceedsByteLineLimit(
+  bytes: Uint8Array,
+  maxLines: number,
+): boolean {
+  let lines = 1;
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] === 0x0a) {
+      lines += 1;
+      if (lines > maxLines) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function createBudgetExceededMarkdownDocument(
+  reason = "Document exceeds safe Markdown rendering budget (size or line limit). Preview omitted to protect application stability.",
+): ParsedMarkdownDocument {
+  return {
+    frontmatter: null,
+    blocks: [
+      {
+        type: "paragraph",
+        startLine: 0,
+        children: [{ type: "text", value: reason }],
+      },
+    ],
+    headings: [],
+    blockedExternalCount: 0,
+  };
+}
 
 const DANGEROUS_SCHEMES = new Set([
   "javascript",
@@ -188,6 +248,12 @@ export function parseFrontmatter(raw: string): {
   bodyLines: string[];
   bodyStartLine: number;
 } {
+  if (
+    raw.length > MAX_MARKDOWN_INPUT_CHARS ||
+    exceedsLineLimit(raw, MAX_MARKDOWN_LINES)
+  ) {
+    return { frontmatter: null, bodyLines: [], bodyStartLine: 0 };
+  }
   const allLines = raw.split(/\r?\n/);
   if (allLines.length < 2 || allLines[0] !== "---") {
     return { frontmatter: null, bodyLines: allLines, bodyStartLine: 0 };
@@ -509,14 +575,31 @@ export function classifyMarkdownUrl(rawUrl: string): {
   return { kind: "internal_md", target: trimmed };
 }
 
+interface CachedRefLinkDef {
+  rawUrl: string;
+  classified: { kind: MarkdownLinkKind; target: string; fragment?: string };
+}
+
 interface ParseContext {
   seenSlugs: Map<string, number>;
   headings: WikiTocEntry[];
-  refLinks: Map<string, string>;
+  refLinks: Map<string, CachedRefLinkDef>;
   maxRefKeyLen: number;
+  totalRefDefChars: number;
+  inlineUrlChars: number;
+  tableCellCount: number;
   firstHeadingText?: string;
   blockedExternalCount: number;
   blockCount: number;
+  inlineNodeCount: number;
+}
+
+function tryConsumeInlineUrlChars(ctx: ParseContext, len: number): boolean {
+  if (ctx.inlineUrlChars + len > MAX_TOTAL_INLINE_URL_CHARS) {
+    return false;
+  }
+  ctx.inlineUrlChars += len;
+  return true;
 }
 
 function sanitizeCodeLanguage(info: string): string {
@@ -635,7 +718,7 @@ function parseRefLinkDef(line: string): { key: string; url: string } | null {
       url = rest;
     }
   }
-  return url ? { key: label, url } : null;
+  return url && url.length <= MAX_REF_URL_CHARS ? { key: label, url } : null;
 }
 
 function splitTableCells(line: string): string[] {
@@ -926,7 +1009,7 @@ function parseInlines(
   ctx: ParseContext,
   depth: number,
 ): MarkdownInlineNode[] {
-  if (depth >= MAX_INLINE_DEPTH) {
+  if (depth >= MAX_INLINE_DEPTH || ctx.inlineNodeCount >= MAX_INLINE_NODES) {
     return input ? [{ type: "text", value: input }] : [];
   }
 
@@ -951,6 +1034,10 @@ function parseInlines(
   const parenCache: { map: Map<number, number> | null } = { map: null };
 
   while (i < input.length) {
+    if (ctx.inlineNodeCount >= MAX_INLINE_NODES) {
+      pushTextNode(out, input.slice(i));
+      break;
+    }
     const ch = input[i] ?? "";
 
     // 1. Backslash escape
@@ -983,6 +1070,7 @@ function parseInlines(
         ) {
           code = code.slice(1, -1);
         }
+        ctx.inlineNodeCount += 1;
         out.push({ type: "inline_code", value: code });
         i = closeIdx + tickCount;
         continue;
@@ -1005,10 +1093,14 @@ function parseInlines(
               input.slice(altEnd + 2, urlEnd),
             );
             ctx.blockedExternalCount += 1;
+            ctx.inlineNodeCount += 1;
+            const boundedSrc = tryConsumeInlineUrlChars(ctx, rawSrc.length)
+              ? rawSrc
+              : "";
             out.push({
               type: "image_blocked",
               alt,
-              rawUrl: rawSrc,
+              rawUrl: boundedSrc,
               reason: "External/embedded media blocked by zero-knowledge policy",
             });
             i = urlEnd + 1;
@@ -1032,13 +1124,17 @@ function parseInlines(
               keySrc.length <= ctx.maxRefKeyLen
             ) {
               const lowerKey = keySrc.toLowerCase();
-              resolvedUrl = ctx.refLinks.get(lowerKey) ?? lowerKey;
+              resolvedUrl = ctx.refLinks.get(lowerKey)?.rawUrl ?? lowerKey;
             }
             ctx.blockedExternalCount += 1;
+            ctx.inlineNodeCount += 1;
+            const boundedUrl = tryConsumeInlineUrlChars(ctx, resolvedUrl.length)
+              ? resolvedUrl
+              : "";
             out.push({
               type: "image_blocked",
               alt,
-              rawUrl: resolvedUrl,
+              rawUrl: boundedUrl,
               reason: "External/embedded media blocked by zero-knowledge policy",
             });
             i = refEnd + 1;
@@ -1057,13 +1153,20 @@ function parseInlines(
               trimmedAlt.length <= ctx.maxRefKeyLen
             ) {
               const shortcutKey = trimmedAlt.toLowerCase();
-              const resolvedUrl = ctx.refLinks.get(shortcutKey);
-              if (resolvedUrl !== undefined) {
+              const cached = ctx.refLinks.get(shortcutKey);
+              if (cached !== undefined) {
                 ctx.blockedExternalCount += 1;
+                ctx.inlineNodeCount += 1;
+                const boundedUrl = tryConsumeInlineUrlChars(
+                  ctx,
+                  cached.rawUrl.length,
+                )
+                  ? cached.rawUrl
+                  : "";
                 out.push({
                   type: "image_blocked",
                   alt,
-                  rawUrl: resolvedUrl,
+                  rawUrl: boundedUrl,
                   reason:
                     "External/embedded media blocked by zero-knowledge policy",
                 });
@@ -1092,25 +1195,36 @@ function parseInlines(
             const customLabel =
               pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() : "";
             const classified = classifyMarkdownUrl(rawTarget);
+            ctx.inlineNodeCount += 1;
             if (
               classified.kind === "internal_md" ||
               classified.kind === "anchor"
             ) {
-              out.push({
-                type: "wikilink",
-                rawTarget,
-                targetPath:
-                  classified.kind === "anchor" ? "" : classified.target,
-                fragment: classified.fragment,
-                label: customLabel || rawTarget,
-              });
+              if (tryConsumeInlineUrlChars(ctx, rawTarget.length)) {
+                out.push({
+                  type: "wikilink",
+                  rawTarget,
+                  targetPath:
+                    classified.kind === "anchor" ? "" : classified.target,
+                  fragment: classified.fragment,
+                  label: customLabel || rawTarget,
+                });
+              } else {
+                out.push({ type: "text", value: customLabel || rawTarget });
+              }
             } else {
               ctx.blockedExternalCount += 1;
+              const boundedTarget = tryConsumeInlineUrlChars(
+                ctx,
+                rawTarget.length,
+              )
+                ? rawTarget
+                : "";
               out.push({
                 type: "link",
-                rawUrl: rawTarget,
+                rawUrl: boundedTarget,
                 kind: classified.kind,
-                target: rawTarget,
+                target: boundedTarget,
                 children: [{ type: "text", value: customLabel || rawTarget }],
               });
             }
@@ -1137,20 +1251,30 @@ function parseInlines(
               input.slice(labelEnd + 2, urlEnd),
             );
             const classified = classifyMarkdownUrl(rawUrl);
-            if (
+            const isBlocked =
               classified.kind === "blocked_external" ||
-              classified.kind === "blocked_dangerous"
-            ) {
+              classified.kind === "blocked_dangerous";
+            if (isBlocked) {
               ctx.blockedExternalCount += 1;
             }
-            out.push({
-              type: "link",
-              rawUrl,
-              kind: classified.kind,
-              target: classified.target,
-              fragment: classified.fragment,
-              children: parseInlines(labelRaw, ctx, depth + 1),
-            });
+            ctx.inlineNodeCount += 1;
+            const children = parseInlines(labelRaw, ctx, depth + 1);
+            const withinBudget = tryConsumeInlineUrlChars(
+              ctx,
+              rawUrl.length + classified.target.length,
+            );
+            if (!isBlocked && !withinBudget) {
+              out.push(...children);
+            } else {
+              out.push({
+                type: "link",
+                rawUrl: withinBudget ? rawUrl : "",
+                kind: classified.kind,
+                target: withinBudget ? classified.target : "",
+                fragment: classified.fragment,
+                children,
+              });
+            }
             i = urlEnd + 1;
             continue;
           }
@@ -1169,26 +1293,36 @@ function parseInlines(
               }
               if (keySrc.length > 0 && keySrc.length <= ctx.maxRefKeyLen) {
                 const key = keySrc.toLowerCase();
-                const resolvedUrl = ctx.refLinks.get(key);
-                if (resolvedUrl !== undefined) {
+                const cached = ctx.refLinks.get(key);
+                if (cached !== undefined) {
                   if (labelRaw === null) {
                     labelRaw = input.slice(i + 1, labelEnd);
                   }
-                  const classified = classifyMarkdownUrl(resolvedUrl);
-                  if (
+                  const classified = cached.classified;
+                  const isBlocked =
                     classified.kind === "blocked_external" ||
-                    classified.kind === "blocked_dangerous"
-                  ) {
+                    classified.kind === "blocked_dangerous";
+                  if (isBlocked) {
                     ctx.blockedExternalCount += 1;
                   }
-                  out.push({
-                    type: "link",
-                    rawUrl: resolvedUrl,
-                    kind: classified.kind,
-                    target: classified.target,
-                    fragment: classified.fragment,
-                    children: parseInlines(labelRaw, ctx, depth + 1),
-                  });
+                  ctx.inlineNodeCount += 1;
+                  const children = parseInlines(labelRaw, ctx, depth + 1);
+                  const withinBudget = tryConsumeInlineUrlChars(
+                    ctx,
+                    cached.rawUrl.length + classified.target.length,
+                  );
+                  if (!isBlocked && !withinBudget) {
+                    out.push(...children);
+                  } else {
+                    out.push({
+                      type: "link",
+                      rawUrl: withinBudget ? cached.rawUrl : "",
+                      kind: classified.kind,
+                      target: withinBudget ? classified.target : "",
+                      fragment: classified.fragment,
+                      children,
+                    });
+                  }
                   i = refEnd + 1;
                   continue;
                 }
@@ -1213,14 +1347,19 @@ function parseInlines(
             if (failClosed || extractScheme(normalized) !== null) {
               const classified = classifyMarkdownUrl(candidate);
               ctx.blockedExternalCount += 1;
+              ctx.inlineNodeCount += 1;
+              const withinBudget = tryConsumeInlineUrlChars(
+                ctx,
+                candidate.length,
+              );
               out.push({
                 type: "link",
-                rawUrl: candidate,
+                rawUrl: withinBudget ? candidate : "",
                 kind:
                   classified.kind === "blocked_dangerous"
                     ? "blocked_dangerous"
                     : "blocked_external",
-                target: candidate,
+                target: withinBudget ? candidate : "",
                 children: [{ type: "text", value: candidate }],
               });
               i = gtIdx + 1;
@@ -1242,6 +1381,7 @@ function parseInlines(
           ? nextDStar.findFrom(input, i + 2, delim)
           : nextDUnder.findFrom(input, i + 2, delim);
       if (endIdx > i + 2) {
+        ctx.inlineNodeCount += 1;
         out.push({
           type: "strong",
           children: parseInlines(input.slice(i + 2, endIdx), ctx, depth + 1),
@@ -1255,6 +1395,7 @@ function parseInlines(
     if (ch === "~" && input[i + 1] === "~") {
       const endIdx = nextDTilde.findFrom(input, i + 2, "~~");
       if (endIdx > i + 2) {
+        ctx.inlineNodeCount += 1;
         out.push({
           type: "strikethrough",
           children: parseInlines(input.slice(i + 2, endIdx), ctx, depth + 1),
@@ -1278,6 +1419,7 @@ function parseInlines(
           input[endIdx - 1] !== " "
         ) {
           const inner = input.slice(i + 1, endIdx);
+          ctx.inlineNodeCount += 1;
           out.push({
             type: "emphasis",
             children: parseInlines(inner, ctx, depth + 1),
@@ -1290,6 +1432,7 @@ function parseInlines(
 
     // 10. Hard line break
     if (ch === "\n") {
+      ctx.inlineNodeCount += 1;
       out.push({ type: "line_break" });
       i += 1;
       continue;
@@ -1437,12 +1580,14 @@ function parseBlocks(
         ) {
           ctx.firstHeadingText = plainText.trim();
         }
-        ctx.headings.push({
-          depth: heading.depth,
-          id,
-          text: plainText,
-          sourceLine: lineNo,
-        });
+        if (ctx.headings.length < MAX_TOC_HEADINGS) {
+          ctx.headings.push({
+            depth: heading.depth,
+            id,
+            text: plainText,
+            sourceLine: lineNo,
+          });
+        }
         ctx.blockCount += 1;
         blocks.push({
           type: "heading",
@@ -1527,36 +1672,59 @@ function parseBlocks(
         const firstMarker = tableAlignments ? null : parseListMarker(line);
 
         if (tableAlignments) {
-          // 6. GFM Pipe Table
+          // 6. GFM Pipe Table (bounded by cumulative MAX_TABLE_CELLS across all tables)
           const colCount = tableAlignments.length;
-          const rawHeaders = splitTableCells(line);
-          const headers: MarkdownInlineNode[][] = [];
-          for (let c = 0; c < colCount; c += 1) {
-            headers.push(parseInlines(rawHeaders[c] ?? "", ctx, 0));
-          }
-          i += 2;
-          const rows: MarkdownInlineNode[][][] = [];
-          while (i < lines.length) {
-            const rowText = lines[i]?.text ?? "";
-            if (!rowText.trim() || !rowText.includes("|")) {
-              break;
+          if (ctx.tableCellCount + colCount > MAX_TABLE_CELLS) {
+            i += 2;
+            while (i < lines.length) {
+              const rowText = lines[i]?.text ?? "";
+              if (!rowText.trim() || !rowText.includes("|")) {
+                break;
+              }
+              i += 1;
             }
-            const rawCells = splitTableCells(rowText);
-            const row: MarkdownInlineNode[][] = [];
+          } else {
+            ctx.tableCellCount += colCount;
+            const rawHeaders = splitTableCells(line);
+            const headers: MarkdownInlineNode[][] = [];
             for (let c = 0; c < colCount; c += 1) {
-              row.push(parseInlines(rawCells[c] ?? "", ctx, 0));
+              headers.push(parseInlines(rawHeaders[c] ?? "", ctx, 0));
             }
-            rows.push(row);
-            i += 1;
+            i += 2;
+            const rows: MarkdownInlineNode[][][] = [];
+            while (i < lines.length && rows.length < MAX_TABLE_ROWS) {
+              const rowText = lines[i]?.text ?? "";
+              if (!rowText.trim() || !rowText.includes("|")) {
+                break;
+              }
+              if (ctx.tableCellCount + colCount > MAX_TABLE_CELLS) {
+                break;
+              }
+              ctx.tableCellCount += colCount;
+              const rawCells = splitTableCells(rowText);
+              const row: MarkdownInlineNode[][] = [];
+              for (let c = 0; c < colCount; c += 1) {
+                row.push(parseInlines(rawCells[c] ?? "", ctx, 0));
+              }
+              rows.push(row);
+              i += 1;
+            }
+            while (i < lines.length) {
+              const rowText = lines[i]?.text ?? "";
+              if (!rowText.trim() || !rowText.includes("|")) {
+                break;
+              }
+              i += 1;
+            }
+            ctx.blockCount += 1;
+            blocks.push({
+              type: "table",
+              alignments: tableAlignments,
+              headers,
+              rows,
+              startLine: lineNo,
+            });
           }
-          ctx.blockCount += 1;
-          blocks.push({
-            type: "table",
-            alignments: tableAlignments,
-            headers,
-            rows,
-            startLine: lineNo,
-          });
         } else if (firstMarker) {
           // 7. Ordered / Unordered List + Task Checklists
           const baseIndent = firstMarker.indent;
@@ -1564,7 +1732,7 @@ function parseBlocks(
           const start = firstMarker.start;
           const items: MarkdownListItem[] = [];
 
-          while (i < lines.length) {
+          while (i < lines.length && items.length < MAX_LIST_ITEMS) {
             const itemEntry = lines[i];
             if (!itemEntry) {
               break;
@@ -1676,6 +1844,12 @@ function parseBlocks(
 }
 
 export function parseMarkdownDocument(raw: string): ParsedMarkdownDocument {
+  if (
+    raw.length > MAX_MARKDOWN_INPUT_CHARS ||
+    exceedsLineLimit(raw, MAX_MARKDOWN_LINES)
+  ) {
+    return createBudgetExceededMarkdownDocument();
+  }
   const { frontmatter, bodyLines, bodyStartLine } = parseFrontmatter(raw);
   const indexed: IndexedLine[] = bodyLines.map((text, idx) => ({
     lineNo: bodyStartLine + idx,
@@ -1687,11 +1861,16 @@ export function parseMarkdownDocument(raw: string): ParsedMarkdownDocument {
     headings: [],
     refLinks: new Map(),
     maxRefKeyLen: 0,
+    totalRefDefChars: 0,
+    inlineUrlChars: 0,
+    tableCellCount: 0,
     blockedExternalCount: 0,
     blockCount: 0,
+    inlineNodeCount: 0,
   };
 
-  // Pre-pass: collect reference link definitions outside fenced code blocks.
+  // Pre-pass: collect reference link definitions outside fenced code blocks,
+  // classifying each definition ONCE and enforcing cumulative definition char caps.
   let activeFence: { marker: string; count: number } | null = null;
   for (const entry of indexed) {
     if (activeFence) {
@@ -1708,9 +1887,16 @@ export function parseMarkdownDocument(raw: string): ParsedMarkdownDocument {
     if (ctx.refLinks.size < MAX_REF_DEFS) {
       const def = parseRefLinkDef(entry.text);
       if (def && !ctx.refLinks.has(def.key)) {
-        ctx.refLinks.set(def.key, def.url);
-        if (def.key.length > ctx.maxRefKeyLen) {
-          ctx.maxRefKeyLen = def.key.length;
+        const entryChars = def.key.length + def.url.length;
+        if (ctx.totalRefDefChars + entryChars <= MAX_TOTAL_REF_DEF_CHARS) {
+          ctx.refLinks.set(def.key, {
+            rawUrl: def.url,
+            classified: classifyMarkdownUrl(def.url),
+          });
+          ctx.totalRefDefChars += entryChars;
+          if (def.key.length > ctx.maxRefKeyLen) {
+            ctx.maxRefKeyLen = def.key.length;
+          }
         }
       }
     }
@@ -1765,7 +1951,12 @@ export function toggleTaskCheckboxAtLine(
   rawMarkdown: string,
   sourceLine: number,
 ): string | null {
-  if (!Number.isInteger(sourceLine) || sourceLine < 0) {
+  if (
+    !Number.isInteger(sourceLine) ||
+    sourceLine < 0 ||
+    rawMarkdown.length > MAX_MARKDOWN_INPUT_CHARS ||
+    exceedsLineLimit(rawMarkdown, MAX_MARKDOWN_LINES)
+  ) {
     return null;
   }
   const hasCrlf = rawMarkdown.includes("\r\n");
@@ -1796,31 +1987,49 @@ export function toggleTaskCheckboxAtLine(
   return lines.join(separator);
 }
 
+interface RenderDomBudget {
+  remaining: number;
+  truncated: boolean;
+}
+
+function consumeDomNode(budget: RenderDomBudget): boolean {
+  if (budget.remaining <= 0) {
+    budget.truncated = true;
+    return false;
+  }
+  budget.remaining -= 1;
+  return true;
+}
+
 function renderInlineNodes(
   nodes: MarkdownInlineNode[],
   parent: HTMLElement,
   callbacks: MarkdownRenderCallbacks,
+  budget: RenderDomBudget,
 ): void {
   for (const node of nodes) {
+    if (!consumeDomNode(budget)) {
+      return;
+    }
     switch (node.type) {
       case "text":
         parent.appendChild(document.createTextNode(node.value));
         break;
       case "strong": {
         const strong = document.createElement("strong");
-        renderInlineNodes(node.children, strong, callbacks);
+        renderInlineNodes(node.children, strong, callbacks, budget);
         parent.appendChild(strong);
         break;
       }
       case "emphasis": {
         const em = document.createElement("em");
-        renderInlineNodes(node.children, em, callbacks);
+        renderInlineNodes(node.children, em, callbacks, budget);
         parent.appendChild(em);
         break;
       }
       case "strikethrough": {
         const del = document.createElement("del");
-        renderInlineNodes(node.children, del, callbacks);
+        renderInlineNodes(node.children, del, callbacks, budget);
         parent.appendChild(del);
         break;
       }
@@ -1840,7 +2049,7 @@ function renderInlineNodes(
           btn.type = "button";
           btn.className = "wiki-anchor-link";
           btn.setAttribute("data-wiki-anchor-target", node.target);
-          renderInlineNodes(node.children, btn, callbacks);
+          renderInlineNodes(node.children, btn, callbacks, budget);
           btn.addEventListener("click", () => {
             callbacks.onAnchorClick?.(node.target);
           });
@@ -1850,7 +2059,7 @@ function renderInlineNodes(
           btn.type = "button";
           btn.className = "wiki-link-btn";
           btn.setAttribute("data-wiki-link-target", node.target);
-          renderInlineNodes(node.children, btn, callbacks);
+          renderInlineNodes(node.children, btn, callbacks, budget);
           btn.addEventListener("click", () => {
             callbacks.onInternalLinkClick?.(node.target, node.fragment);
           });
@@ -1860,7 +2069,7 @@ function renderInlineNodes(
           wrap.className = "wiki-link-blocked";
           wrap.setAttribute("data-wiki-link-blocked", node.kind);
           const labelSpan = document.createElement("span");
-          renderInlineNodes(node.children, labelSpan, callbacks);
+          renderInlineNodes(node.children, labelSpan, callbacks, budget);
           wrap.appendChild(labelSpan);
           const badge = document.createElement("span");
           badge.className = "wiki-blocked-badge";
@@ -1910,8 +2119,12 @@ function renderBlockNodes(
   blocks: MarkdownBlockNode[],
   container: HTMLElement,
   callbacks: MarkdownRenderCallbacks,
+  budget: RenderDomBudget,
 ): void {
   for (const block of blocks) {
+    if (!consumeDomNode(budget)) {
+      return;
+    }
     switch (block.type) {
       case "heading": {
         const tag = `h${block.depth}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
@@ -1919,14 +2132,14 @@ function renderBlockNodes(
         h.className = `wiki-heading wiki-heading-${block.depth}`;
         h.id = `wiki-heading-${block.id}`;
         h.setAttribute("data-wiki-heading-id", block.id);
-        renderInlineNodes(block.children, h, callbacks);
+        renderInlineNodes(block.children, h, callbacks, budget);
         container.appendChild(h);
         break;
       }
       case "paragraph": {
         const p = document.createElement("p");
         p.className = "wiki-paragraph";
-        renderInlineNodes(block.children, p, callbacks);
+        renderInlineNodes(block.children, p, callbacks, budget);
         container.appendChild(p);
         break;
       }
@@ -1954,7 +2167,7 @@ function renderBlockNodes(
       case "blockquote": {
         const bq = document.createElement("blockquote");
         bq.className = "wiki-blockquote";
-        renderBlockNodes(block.children, bq, callbacks);
+        renderBlockNodes(block.children, bq, callbacks, budget);
         container.appendChild(bq);
         break;
       }
@@ -1968,7 +2181,7 @@ function renderBlockNodes(
         aside.appendChild(header);
         const body = document.createElement("div");
         body.className = "wiki-callout-body";
-        renderBlockNodes(block.children, body, callbacks);
+        renderBlockNodes(block.children, body, callbacks, budget);
         aside.appendChild(body);
         container.appendChild(aside);
         break;
@@ -1980,6 +2193,9 @@ function renderBlockNodes(
           listEl.setAttribute("start", String(block.start));
         }
         for (const item of block.items) {
+          if (!consumeDomNode(budget)) {
+            break;
+          }
           const li = document.createElement("li");
           if (item.checked !== null) {
             li.className = item.checked
@@ -2006,20 +2222,25 @@ function renderBlockNodes(
             contentWrap.className = "wiki-task-text";
             const firstBlock = item.children[0];
             if (firstBlock && firstBlock.type === "paragraph") {
-              renderInlineNodes(firstBlock.children, contentWrap, callbacks);
+              renderInlineNodes(
+                firstBlock.children,
+                contentWrap,
+                callbacks,
+                budget,
+              );
               label.appendChild(contentWrap);
               li.appendChild(label);
               if (item.children.length > 1) {
-                renderBlockNodes(item.children.slice(1), li, callbacks);
+                renderBlockNodes(item.children.slice(1), li, callbacks, budget);
               }
             } else {
               label.appendChild(contentWrap);
               li.appendChild(label);
-              renderBlockNodes(item.children, li, callbacks);
+              renderBlockNodes(item.children, li, callbacks, budget);
             }
           } else {
             li.className = "wiki-list-item";
-            renderBlockNodes(item.children, li, callbacks);
+            renderBlockNodes(item.children, li, callbacks, budget);
           }
           listEl.appendChild(li);
         }
@@ -2035,12 +2256,15 @@ function renderBlockNodes(
         const thead = document.createElement("thead");
         const headTr = document.createElement("tr");
         for (let c = 0; c < block.headers.length; c += 1) {
+          if (!consumeDomNode(budget)) {
+            break;
+          }
           const th = document.createElement("th");
           const align = block.alignments[c] ?? null;
           if (align) {
             th.className = `wiki-align-${align}`;
           }
-          renderInlineNodes(block.headers[c] ?? [], th, callbacks);
+          renderInlineNodes(block.headers[c] ?? [], th, callbacks, budget);
           headTr.appendChild(th);
         }
         thead.appendChild(headTr);
@@ -2048,14 +2272,20 @@ function renderBlockNodes(
 
         const tbody = document.createElement("tbody");
         for (const row of block.rows) {
+          if (!consumeDomNode(budget)) {
+            break;
+          }
           const tr = document.createElement("tr");
           for (let c = 0; c < block.headers.length; c += 1) {
+            if (!consumeDomNode(budget)) {
+              break;
+            }
             const td = document.createElement("td");
             const align = block.alignments[c] ?? null;
             if (align) {
               td.className = `wiki-align-${align}`;
             }
-            renderInlineNodes(row[c] ?? [], td, callbacks);
+            renderInlineNodes(row[c] ?? [], td, callbacks, budget);
             tr.appendChild(td);
           }
           tbody.appendChild(tr);
@@ -2081,6 +2311,17 @@ export function renderMarkdownAstToDom(
 ): HTMLElement {
   const root = document.createElement("div");
   root.className = "wiki-rendered-body";
-  renderBlockNodes(doc.blocks, root, callbacks);
+  const budget: RenderDomBudget = {
+    remaining: MAX_RENDERED_DOM_NODES,
+    truncated: false,
+  };
+  renderBlockNodes(doc.blocks, root, callbacks, budget);
+  if (budget.truncated) {
+    const notice = document.createElement("p");
+    notice.className = "wiki-render-truncated-notice";
+    notice.textContent =
+      "Document preview truncated for browser safety after reaching the maximum rendered node budget.";
+    root.appendChild(notice);
+  }
   return root;
 }

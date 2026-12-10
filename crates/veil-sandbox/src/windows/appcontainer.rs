@@ -698,7 +698,7 @@ pub fn apply_owner_only_protected_dacl(_path: &Path) -> Result<(), SandboxError>
 }
 
 /// Applies the same inheritance-protected owner-only DACL directly to an already-open Windows
-/// `std::fs::File` handle via `SetSecurityInfo`, eliminating path-based TOCTOU races.
+/// [`std::fs::File`] handle via `SetSecurityInfo`, eliminating path-based TOCTOU races.
 ///
 /// The handle must have been opened with `READ_CONTROL | WRITE_DAC` access (plus
 /// `FILE_GENERIC_READ` when `is_dir` is `true` so `SetSecurityInfo` can propagate inheritable
@@ -742,7 +742,6 @@ pub fn current_process_user_sid_string() -> Result<String, SandboxError> {
         "current_process_user_sid_string requires target_os = \"windows\"".to_owned(),
     ))
 }
-
 /// Active Windows `AppContainer` child process handle (re-exported on Windows targets).
 #[cfg(target_os = "windows")]
 pub use win32_appcontainer::AppContainerProcess;
@@ -2973,6 +2972,46 @@ mod win32_appcontainer {
         }
         Ok(String::from_utf16_lossy(&units))
     }
+
+    #[cfg(test)]
+    #[allow(unsafe_code)]
+    pub(super) fn query_path_dacl_is_protected(path: &Path) -> Result<bool, SandboxError> {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorControl, SE_DACL_PROTECTED};
+
+        let path_wide = encode_os_str_wide_nul(path.as_os_str());
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `path_wide` is NUL-terminated; `sd` is freed by `LocalFreeGuard`.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut dacl,
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        let _guard = LocalFreeGuard { ptr: sd };
+        if rc != ERROR_SUCCESS || sd.is_null() || dacl.is_null() {
+            return Err(SandboxError::SpawnFailed(format!(
+                "GetNamedSecurityInfoW failed with Win32 error {rc}"
+            )));
+        }
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        // SAFETY: `sd` is a valid security descriptor owned by `_guard`.
+        let ok = unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) };
+        if ok == 0 {
+            return Err(SandboxError::SpawnFailed(format!(
+                "GetSecurityDescriptorControl failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok((control & SE_DACL_PROTECTED) != 0)
+    }
 }
 
 #[cfg(test)]
@@ -3076,5 +3115,76 @@ mod tests {
         assert_eq!(a.len(), "veil_ac_".len() + 16);
         assert!(a["veil_ac_".len()..].chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn apply_owner_only_protected_dacl_returns_unsupported_on_non_windows() {
+        let err = apply_owner_only_protected_dacl(Path::new("/tmp/veil-test")).unwrap_err();
+        assert!(matches!(err, SandboxError::UnsupportedPlatform(_)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn apply_owner_only_protected_dacl_sets_protected_flag_on_dir_and_file() {
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
+        };
+
+        let unique = format!(
+            "veil-owner-dacl-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let file_path = dir.join("session.json");
+        std::fs::write(&file_path, b"{}").expect("create temp test file");
+
+        apply_owner_only_protected_dacl(&dir).expect("apply protected DACL on dir");
+        apply_owner_only_protected_dacl(&file_path).expect("apply protected DACL on file");
+
+        let handle_file_path = dir.join("handle-created.json");
+        let mut handle_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+            .open(&handle_file_path)
+            .expect("create file handle for handle-based protected DACL");
+        apply_owner_only_protected_dacl_handle(&handle_file, false)
+            .expect("apply protected DACL on open file handle");
+        handle_file
+            .write_all(b"{\"ok\":true}")
+            .expect("write handle-hardened file");
+        drop(handle_file);
+
+        assert!(
+            win32_appcontainer::query_path_dacl_is_protected(&dir).expect("query dir DACL control")
+        );
+        assert!(
+            win32_appcontainer::query_path_dacl_is_protected(&file_path)
+                .expect("query file DACL control")
+        );
+        assert!(
+            win32_appcontainer::query_path_dacl_is_protected(&handle_file_path)
+                .expect("query handle-hardened file DACL control")
+        );
+        // Owner can still read and remove the hardened files and directory.
+        assert_eq!(
+            std::fs::read(&file_path).expect("read hardened file"),
+            b"{}"
+        );
+        assert_eq!(
+            std::fs::read(&handle_file_path).expect("read handle-hardened file"),
+            b"{\"ok\":true}"
+        );
+        let _ = std::fs::remove_file(&handle_file_path);
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

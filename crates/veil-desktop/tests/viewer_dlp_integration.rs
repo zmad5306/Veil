@@ -91,10 +91,11 @@ const SAMPLE_PNG_BYTES: &[u8] = &[
     0x42, 0x60, 0x82,
 ];
 
-/// Minimal valid JPEG payload (SOI + APP0 JFIF + EOI).
+/// Minimal valid 1x1 JPEG payload (SOI + APP0 JFIF + DQT + SOF0 + EOI).
 const SAMPLE_JPEG_BYTES: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
-    0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x10, 0xFF, 0xD9,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x10, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00,
+    0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9,
 ];
 
 /// Minimal valid lossless WebP payload (`RIFF....WEBPVP8L...`).
@@ -277,7 +278,10 @@ impl ViewerTestHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "6b".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x6b; 32]);
         config.using_dev_totp_key = false;
@@ -412,6 +416,7 @@ impl ViewerTestHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(&access_token)
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()
@@ -511,6 +516,7 @@ impl ViewerTestHarness {
             .http
             .post(self.url("/v1/auth/totp/enroll"))
             .bearer_auth(sess.access_token.expose_secret())
+            .json(&json!({ "current_password": password }))
             .send()
             .await
             .unwrap()

@@ -50,6 +50,72 @@ const MAX_ZOOM = 4.0;
 const ZOOM_STEP = 0.25;
 const DEFAULT_IMAGE_CANVAS_WIDTH = 960;
 const DEFAULT_IMAGE_CANVAS_HEIGHT = 460;
+export const MAX_VIEWER_CANVAS_SIDE_PX = 8192;
+export const MAX_VIEWER_CANVAS_PIXELS = 32 * 1024 * 1024;
+export const MAX_VIEWER_IMAGE_SIDE_PX = 16384;
+export const MAX_VIEWER_IMAGE_PIXELS = 64 * 1024 * 1024;
+export const MAX_PDF_EMBEDDED_IMAGE_PIXELS = 16 * 1024 * 1024;
+export const MAX_PDF_PAGES = 10_000;
+
+export function clampViewerCanvasDimensions(
+  width: number,
+  height: number,
+): { width: number; height: number; scaleFactor: number } {
+  const safeW = Number.isFinite(width) && width > 0 ? width : 1;
+  const safeH = Number.isFinite(height) && height > 0 ? height : 1;
+  let factor = 1.0;
+  if (safeW > MAX_VIEWER_CANVAS_SIDE_PX) {
+    factor = Math.min(factor, MAX_VIEWER_CANVAS_SIDE_PX / safeW);
+  }
+  if (safeH > MAX_VIEWER_CANVAS_SIDE_PX) {
+    factor = Math.min(factor, MAX_VIEWER_CANVAS_SIDE_PX / safeH);
+  }
+  const scaledPixels = safeW * factor * (safeH * factor);
+  if (scaledPixels > MAX_VIEWER_CANVAS_PIXELS) {
+    factor *= Math.sqrt(MAX_VIEWER_CANVAS_PIXELS / scaledPixels);
+  }
+  const outW = Math.min(
+    MAX_VIEWER_CANVAS_SIDE_PX,
+    Math.max(1, Math.floor(safeW * factor)),
+  );
+  let outH = Math.min(
+    MAX_VIEWER_CANVAS_SIDE_PX,
+    Math.max(1, Math.floor(safeH * factor)),
+  );
+  if (outW * outH > MAX_VIEWER_CANVAS_PIXELS) {
+    outH = Math.max(1, Math.floor(MAX_VIEWER_CANVAS_PIXELS / outW));
+  }
+  return { width: outW, height: outH, scaleFactor: factor };
+}
+
+export function computeBoundedPdfRenderPlan(
+  rawViewportWidth: number,
+  rawViewportHeight: number,
+  requestedScale: number,
+): { scale: number; width: number; height: number } {
+  if (
+    !Number.isFinite(rawViewportWidth) ||
+    !Number.isFinite(rawViewportHeight) ||
+    rawViewportWidth <= 0 ||
+    rawViewportHeight <= 0 ||
+    !Number.isFinite(requestedScale) ||
+    requestedScale <= 0
+  ) {
+    throw new Error("PDF page dimensions are invalid");
+  }
+  const clamped = clampViewerCanvasDimensions(
+    rawViewportWidth,
+    rawViewportHeight,
+  );
+  const scale =
+    clamped.scaleFactor < 1.0
+      ? requestedScale * clamped.scaleFactor
+      : requestedScale;
+  if (!Number.isFinite(scale) || scale <= 0) {
+    throw new Error("PDF page dimensions exceed safe rendering limits");
+  }
+  return { scale, width: clamped.width, height: clamped.height };
+}
 
 const WEBGL2_VERTEX_SHADER_SRC = `#version 300 es
 precision highp float;
@@ -317,6 +383,7 @@ export interface ViewerIpcClient {
   closeViewOnlyDocument(
     request: ViewOnlyDocumentRequest,
   ): Promise<CloseViewOnlyDocumentResponseDto>;
+  pdfGetDocument?: typeof pdfjsLib.getDocument;
 }
 
 const DEFAULT_VIEWER_IPC: ViewerIpcClient = {
@@ -1174,13 +1241,15 @@ export class SecureViewerController {
     this.unregisterPdfWorkerObserver?.();
     this.unregisterPdfWorkerObserver = unregisterObserver;
 
-    const loadingTask = pdfjsLib.getDocument({
+    const getPdfDoc = this.ipc.pdfGetDocument ?? pdfjsLib.getDocument;
+    const loadingTask = getPdfDoc({
       data: workerCopy,
       worker: pdfWorker,
       isEvalSupported: false,
       useSystemFonts: false,
       disableFontFace: true,
       useWorkerFetch: false,
+      maxImageSize: MAX_PDF_EMBEDDED_IMAGE_PIXELS,
       StandardFontDataFactory: OfflineStandardFontDataFactory,
       stopAtErrors: false,
     });
@@ -1256,10 +1325,43 @@ export class SecureViewerController {
       return;
     }
 
+    if (
+      !Number.isInteger(doc.numPages) ||
+      doc.numPages < 1 ||
+      doc.numPages > MAX_PDF_PAGES
+    ) {
+      unregisterObserver();
+      if (this.unregisterPdfWorkerObserver === unregisterObserver) {
+        this.unregisterPdfWorkerObserver = null;
+      }
+      try {
+        await doc.destroy();
+      } catch {
+        // Ignore already-destroyed PDFDocumentProxy.
+      }
+      if (this.activePdfWorker === pdfWorker) {
+        this.activePdfWorker = null;
+      }
+      try {
+        pdfWorker.destroy();
+      } catch {
+        // Ignore already-destroyed PDFWorker.
+      }
+      sessionScrubber.zeroizeAndUntrackBuffer(workerCopy);
+      for (const buf of loadWorkerBuffers) {
+        if (this.ownedWorkerBuffers.delete(buf)) {
+          releaseSharedPdfWorkerBuffer(buf);
+        }
+      }
+      throw new Error(
+        `PDF document page count exceeds safety limit (${MAX_PDF_PAGES})`,
+      );
+    }
+
     this.pdfDoc = doc;
     sessionScrubber.trackPdfDocument(doc);
     sessionScrubber.trackCanvas2d(this.pdfCanvasEl);
-    this.totalPages = Math.max(doc.numPages, 1);
+    this.totalPages = doc.numPages;
     this.currentPage = 1;
 
     this.stageEl.classList.remove("viewer-stage-image");
@@ -1300,10 +1402,24 @@ export class SecureViewerController {
     }
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const viewport = page.getViewport({ scale: this.zoom * dpr });
+    const requestedScale = this.zoom * dpr;
+    const rawViewport = page.getViewport({ scale: requestedScale });
+    const renderPlan = computeBoundedPdfRenderPlan(
+      rawViewport.width,
+      rawViewport.height,
+      requestedScale,
+    );
+    const viewport =
+      renderPlan.scale !== requestedScale
+        ? page.getViewport({ scale: renderPlan.scale })
+        : rawViewport;
+    const finalCanvasDims = clampViewerCanvasDimensions(
+      viewport.width,
+      viewport.height,
+    );
 
-    this.pdfCanvasEl.width = Math.max(1, Math.floor(viewport.width));
-    this.pdfCanvasEl.height = Math.max(1, Math.floor(viewport.height));
+    this.pdfCanvasEl.width = finalCanvasDims.width;
+    this.pdfCanvasEl.height = finalCanvasDims.height;
 
     const ctx = this.pdfCanvasEl.getContext("2d");
     if (!ctx) {
@@ -1374,19 +1490,34 @@ export class SecureViewerController {
     }
 
     try {
+      if (
+        !Number.isFinite(bitmap.width) ||
+        !Number.isFinite(bitmap.height) ||
+        bitmap.width <= 0 ||
+        bitmap.height <= 0 ||
+        bitmap.width > MAX_VIEWER_IMAGE_SIDE_PX ||
+        bitmap.height > MAX_VIEWER_IMAGE_SIDE_PX ||
+        bitmap.width * bitmap.height > MAX_VIEWER_IMAGE_PIXELS
+      ) {
+        throw new Error(
+          `Image dimensions (${bitmap.width}×${bitmap.height}) exceed viewer safety limits.`,
+        );
+      }
+
       this.stageEl.classList.add("viewer-stage-image");
       this.pdfCanvasEl.classList.add("viewer-canvas-hidden");
       this.imageCanvasEl.classList.remove("viewer-canvas-hidden");
 
       const stageRect = this.stageEl.getBoundingClientRect();
-      const canvasW = Math.max(
-        320,
-        Math.floor(stageRect.width || DEFAULT_IMAGE_CANVAS_WIDTH),
+      const clampedStage = clampViewerCanvasDimensions(
+        Math.max(320, Math.floor(stageRect.width || DEFAULT_IMAGE_CANVAS_WIDTH)),
+        Math.max(
+          320,
+          Math.floor(stageRect.height || DEFAULT_IMAGE_CANVAS_HEIGHT),
+        ),
       );
-      const canvasH = Math.max(
-        320,
-        Math.floor(stageRect.height || DEFAULT_IMAGE_CANVAS_HEIGHT),
-      );
+      const canvasW = clampedStage.width;
+      const canvasH = clampedStage.height;
       this.imageCanvasEl.width = canvasW;
       this.imageCanvasEl.height = canvasH;
 
@@ -1552,13 +1683,25 @@ export class SecureViewerController {
     sessionScrubber: ViewerMemoryScrubber,
   ): Canvas2dImagePipeline {
     const backingCanvas = document.createElement("canvas");
-    backingCanvas.width = Math.max(1, bitmap.width);
-    backingCanvas.height = Math.max(1, bitmap.height);
+    const clampedBacking = clampViewerCanvasDimensions(
+      bitmap.width,
+      bitmap.height,
+    );
+    backingCanvas.width = clampedBacking.width;
+    backingCanvas.height = clampedBacking.height;
     const backingCtx = backingCanvas.getContext("2d");
     if (!backingCtx) {
-      throw new Error("Failed to acquire Canvas2D fallback context for image rendering");
+      throw new Error(
+        "Failed to acquire Canvas2D fallback context for image rendering",
+      );
     }
-    backingCtx.drawImage(bitmap, 0, 0);
+    backingCtx.drawImage(
+      bitmap,
+      0,
+      0,
+      clampedBacking.width,
+      clampedBacking.height,
+    );
 
     sessionScrubber.trackCanvas2d(backingCanvas);
     sessionScrubber.trackCanvas2d(this.imageCanvasEl);
@@ -1566,8 +1709,8 @@ export class SecureViewerController {
     return {
       kind: "canvas2d",
       backingCanvas,
-      imageWidth: bitmap.width,
-      imageHeight: bitmap.height,
+      imageWidth: clampedBacking.width,
+      imageHeight: clampedBacking.height,
     };
   }
 

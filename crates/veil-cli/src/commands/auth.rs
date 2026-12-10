@@ -7,7 +7,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::client::{AccountSummaryDto, DeviceKeyDto, VeilApiClient};
-use crate::commands::CommandContext;
+use crate::commands::{CommandContext, sanitize_terminal_text};
 use crate::error::CliError;
 use crate::keystore::EncryptedDeviceKeystore;
 use crate::secret::SecretText;
@@ -106,10 +106,26 @@ pub async fn register(
         ctx.write_json(&summary)?;
     } else {
         writeln!(ctx.stdout, "Registered account:")?;
-        writeln!(ctx.stdout, "  user_id:  {}", summary.user_id)?;
-        writeln!(ctx.stdout, "  email:    {}", summary.username)?;
-        writeln!(ctx.stdout, "  role:     {}", summary.role)?;
-        writeln!(ctx.stdout, "  status:   {}", summary.status)?;
+        writeln!(
+            ctx.stdout,
+            "  user_id:  {}",
+            sanitize_terminal_text(&summary.user_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  email:    {}",
+            sanitize_terminal_text(&summary.username)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  role:     {}",
+            sanitize_terminal_text(&summary.role)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  status:   {}",
+            sanitize_terminal_text(&summary.status)
+        )?;
         writeln!(ctx.stdout, "  created:  {}", summary.created_at)?;
         ctx.stdout.flush()?;
     }
@@ -307,10 +323,22 @@ fn render_login_output(ctx: &mut CommandContext<'_>, output: &LoginOutput) -> Re
     }
 
     writeln!(ctx.stdout, "Authenticated session:")?;
-    writeln!(ctx.stdout, "  user_id:       {}", output.user_id)?;
-    writeln!(ctx.stdout, "  email:         {}", output.username)?;
+    writeln!(
+        ctx.stdout,
+        "  user_id:       {}",
+        sanitize_terminal_text(&output.user_id)
+    )?;
+    writeln!(
+        ctx.stdout,
+        "  email:         {}",
+        sanitize_terminal_text(&output.username)
+    )?;
     writeln!(ctx.stdout, "  session_id:    {}", output.session_id)?;
-    writeln!(ctx.stdout, "  role:          {}", output.role)?;
+    writeln!(
+        ctx.stdout,
+        "  role:          {}",
+        sanitize_terminal_text(&output.role)
+    )?;
     writeln!(ctx.stdout, "  totp_enrolled: {}", output.totp_enrolled)?;
     writeln!(ctx.stdout, "  totp_verified: {}", output.totp_verified)?;
     writeln!(ctx.stdout, "  expires_at:    {}", output.access_expires_at)?;
@@ -405,7 +433,7 @@ pub async fn logout(ctx: &mut CommandContext<'_>) -> Result<LogoutOutput, CliErr
                 ctx.write_json(&output)?;
             } else {
                 let err_text = err.to_string();
-                let safe_err = sanitize_terminal_warning(&err_text);
+                let safe_err = sanitize_terminal_text(&err_text);
                 writeln!(
                     ctx.stdout,
                     "Signed out locally (local session cleared), but server session revocation could not be confirmed."
@@ -420,40 +448,6 @@ pub async fn logout(ctx: &mut CommandContext<'_>) -> Result<LogoutOutput, CliErr
             Ok(output)
         }
     }
-}
-
-fn is_unsafe_terminal_warning_char(ch: char) -> bool {
-    let cp = ch as u32;
-    cp <= 0x1F
-        || cp == 0x7F
-        || (0x80..=0x9F).contains(&cp)
-        || matches!(
-            cp,
-            0x200E
-                | 0x200F
-                | 0x202A..=0x202E
-                | 0x2066..=0x2069
-                | 0x061C
-                | 0x2028
-                | 0x2029
-        )
-}
-
-fn sanitize_terminal_warning(raw: &str) -> std::borrow::Cow<'_, str> {
-    use std::fmt::Write as _;
-
-    if !raw.chars().any(is_unsafe_terminal_warning_char) {
-        return std::borrow::Cow::Borrowed(raw);
-    }
-    let mut escaped = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if is_unsafe_terminal_warning_char(ch) {
-            let _ = write!(escaped, "\\u{{{:04X}}}", ch as u32);
-        } else {
-            escaped.push(ch);
-        }
-    }
-    std::borrow::Cow::Owned(escaped)
 }
 
 /// Executes `veil whoami`.
@@ -496,10 +490,26 @@ pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliErr
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Active Veil account:")?;
-        writeln!(ctx.stdout, "  server:        {}", output.server_url)?;
-        writeln!(ctx.stdout, "  user_id:       {}", output.user_id)?;
-        writeln!(ctx.stdout, "  email:         {}", output.username)?;
-        writeln!(ctx.stdout, "  role:          {}", output.role)?;
+        writeln!(
+            ctx.stdout,
+            "  server:        {}",
+            sanitize_terminal_text(&output.server_url)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  user_id:       {}",
+            sanitize_terminal_text(&output.user_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  email:         {}",
+            sanitize_terminal_text(&output.username)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  role:          {}",
+            sanitize_terminal_text(&output.role)
+        )?;
         writeln!(ctx.stdout, "  session_id:    {}", output.session_id)?;
         writeln!(ctx.stdout, "  expires_at:    {}", output.expires_at)?;
         writeln!(ctx.stdout, "  totp_enrolled: {}", output.totp_enrolled)?;
@@ -510,7 +520,7 @@ pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliErr
         writeln!(
             ctx.stdout,
             "  active_device: {}",
-            output.active_device_id.as_deref().unwrap_or("<none>")
+            sanitize_terminal_text(output.active_device_id.as_deref().unwrap_or("<none>"))
         )?;
         writeln!(ctx.stdout, "  devices ({}):", output.devices.len())?;
         for dev in &output.devices {
@@ -522,7 +532,10 @@ pub async fn whoami(ctx: &mut CommandContext<'_>) -> Result<WhoamiOutput, CliErr
             writeln!(
                 ctx.stdout,
                 "    - {} ({}, {}, {}){marker}",
-                dev.device_id, dev.algorithm, dev.trust_posture, dev.status
+                sanitize_terminal_text(&dev.device_id),
+                sanitize_terminal_text(&dev.algorithm),
+                sanitize_terminal_text(&dev.trust_posture),
+                sanitize_terminal_text(&dev.status)
             )?;
         }
         ctx.stdout.flush()?;
@@ -583,16 +596,16 @@ mod tests {
     #[test]
     fn sanitize_terminal_warning_escapes_ansi_control_and_bidi_sequences() {
         assert_eq!(
-            sanitize_terminal_warning("connection refused (timeout)"),
+            sanitize_terminal_text("connection refused (timeout)"),
             "connection refused (timeout)"
         );
         let hostile = "server error \x1b]0;pwn\x07 \x1b[31mred\x1b[0m \u{202E}rtl\nfake";
-        let sanitized = sanitize_terminal_warning(hostile);
+        let sanitized = sanitize_terminal_text(hostile);
         assert!(!sanitized.contains('\x1b'));
         assert!(!sanitized.contains('\x07'));
         assert!(!sanitized.contains('\n'));
         assert!(!sanitized.contains('\u{202E}'));
-        assert!(sanitized.contains("\\u{001B}"));
-        assert!(sanitized.contains("\\u{202E}"));
+        assert!(sanitized.contains("\\x1b"));
+        assert!(sanitized.contains("\\u{202e}"));
     }
 }

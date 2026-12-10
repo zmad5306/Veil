@@ -13,8 +13,8 @@
 //!   expiry, and single-use anti-replay nonce before using any key material.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Cursor;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Cursor, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -32,11 +32,13 @@ use veil_storage::{
     WriteCondition,
 };
 
-use crate::capability::CapabilityAccessMode;
+use crate::capability::{CapabilityAccessMode, is_editable_probe_fallback_code};
 use crate::client::WrappedEnvelopeInputDto;
 use crate::commands::{
-    CommandContext, ensure_step_up, ephemeral_retrieve_verified, open_mounted_storage,
-    resolve_device_id, sync_pending_workspace_manifest_envelope, unlock_device_keypair,
+    CommandContext, MAX_DOCUMENT_BLOB_BYTES, MAX_MANIFEST_BLOB_BYTES, ensure_step_up,
+    ephemeral_retrieve_best_available, ephemeral_retrieve_verified, open_mounted_storage,
+    resolve_device_id, sanitize_terminal_text, sync_pending_workspace_manifest_envelope,
+    unlock_device_keypair,
 };
 use crate::envelope_codec::{
     PreUnlockedWorkspaceKey, RecipientDevicePublicKey, WORKSPACE_MANIFEST_AAD_CONTEXT,
@@ -47,8 +49,22 @@ use crate::envelope_codec::{
 };
 use crate::error::CliError;
 use crate::keystore::UnlockedDeviceKeypair;
-use crate::session::write_secure_file_atomic;
+use crate::session::{
+    is_symlink_or_reparse, open_dir_nofollow, secure_remove_file, validate_normal_file_name,
+    verify_dir_identity,
+};
 use crate::{EncryptArgs, ListArgs, OpenArgs, ShareArgs, UpdateArgs};
+
+#[cfg(windows)]
+const WIN_GENERIC_WRITE: u32 = 0x4000_0000;
+#[cfg(windows)]
+const WIN_READ_CONTROL: u32 = 0x0002_0000;
+#[cfg(windows)]
+const WIN_WRITE_DAC: u32 = 0x0004_0000;
+#[cfg(windows)]
+const WIN_FILE_READ_ATTRIBUTES: u32 = 0x0080;
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Maximum optimistic-concurrency retry attempts for read-modify-write updates
 /// against the encrypted workspace manifest blob.
@@ -280,14 +296,7 @@ pub async fn encrypt(
         )));
     }
 
-    let input_meta = fs::metadata(&args.input)?;
-    if !input_meta.is_file() {
-        return Err(CliError::InvalidInput(format!(
-            "input path `{}` must be a regular file",
-            args.input.display()
-        )));
-    }
-    let plaintext_len = input_meta.len();
+    let (input_file, plaintext_len) = open_regular_input_file_nofollow(&args.input)?;
     let mime_hint = args
         .mime_type
         .clone()
@@ -305,6 +314,8 @@ pub async fn encrypt(
         ctx,
         &mut session,
         args,
+        input_file,
+        plaintext_len,
         &crypto_ws_id,
         &core_ws_id,
         &resource_id,
@@ -322,6 +333,8 @@ async fn encrypt_inner(
     ctx: &mut CommandContext<'_>,
     session: &mut crate::session::LocalSession,
     args: &EncryptArgs,
+    input_file: File,
+    plaintext_len: u64,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     core_ws_id: &WorkspaceId,
     resource_id: &ResourceId,
@@ -392,8 +405,9 @@ async fn encrypt_inner(
     let blob_id = BlobId::new(blob_name.as_str())?;
     let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
 
-    // Stream plaintext directly from the input file into AEAD ciphertext (zero temp plaintext files).
-    let input_file = File::open(&args.input)?;
+    // Stream plaintext directly from the already-opened validated handle into AEAD ciphertext
+    // (zero re-open TOCTOU, zero symlink follow, zero temp plaintext files).
+    let exact_reader = ExactLengthReader::new(input_file, plaintext_len);
     let mut ciphertext = Vec::new();
     doc_meta_handle.with_lock(|meta| {
         dek_key_handle.with_lock(|key| {
@@ -405,7 +419,7 @@ async fn encrypt_inner(
                 key,
                 resource_id.as_str().as_bytes(),
                 DEFAULT_CHUNK_SIZE,
-                input_file,
+                exact_reader,
                 &mut ciphertext,
             )
         })
@@ -470,8 +484,8 @@ async fn encrypt_inner(
     dek_buf_handle.purge_now();
     doc_meta_handle.purge_now();
 
-    // Atomically write encrypted blob to NextcloudSyncBackend.
-    backend
+    // Atomically write encrypted blob to blind storage.
+    let new_blob_meta = backend
         .put_blob_atomic(
             &blob_addr,
             BlobStream::from_bytes(ciphertext),
@@ -479,7 +493,8 @@ async fn encrypt_inner(
         )
         .await?;
 
-    // Publish wrapped DEK (O(1) WKEK-wrapped or restricted per-device) to veil-server; roll back blob on failure.
+    // Publish wrapped DEK (O(1) WKEK-wrapped or restricted per-device) to veil-server;
+    // delete staged blob ONLY on definitive server rejection.
     let create_res = if let Some(ref wwd) = workspace_wrapped_dek {
         ctx.api
             .create_workspace_wrapped_resource(
@@ -516,7 +531,18 @@ async fn encrypt_inner(
             if let Some(mctx) = manifest_ctx {
                 mctx.purge_now();
             }
-            let _ = backend.delete_blob(&blob_addr, None).await;
+            if err.is_definitive_server_rejection() {
+                let _ = backend
+                    .delete_blob(&blob_addr, Some(&new_blob_meta.version))
+                    .await;
+            } else {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %resource_id,
+                    opaque_blob_id = %blob_name,
+                    "retaining staged ciphertext blob because server create outcome was ambiguous"
+                );
+            }
             return Err(err);
         }
     };
@@ -579,12 +605,32 @@ async fn encrypt_inner(
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Encrypted document:")?;
-        writeln!(ctx.stdout, "  workspace_id:     {}", output.workspace_id)?;
-        writeln!(ctx.stdout, "  resource_id:      {}", output.resource_id)?;
-        writeln!(ctx.stdout, "  opaque_blob_id:   {}", output.opaque_blob_id)?;
-        writeln!(ctx.stdout, "  cipher_suite:     {}", output.cipher_suite)?;
+        writeln!(
+            ctx.stdout,
+            "  workspace_id:     {}",
+            sanitize_terminal_text(&output.workspace_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  resource_id:      {}",
+            sanitize_terminal_text(&output.resource_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  opaque_blob_id:   {}",
+            sanitize_terminal_text(&output.opaque_blob_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  cipher_suite:     {}",
+            sanitize_terminal_text(&output.cipher_suite)
+        )?;
         writeln!(ctx.stdout, "  key_version:      {}", output.key_version)?;
-        writeln!(ctx.stdout, "  wrapping_mode:    {}", output.wrapping_mode)?;
+        writeln!(
+            ctx.stdout,
+            "  wrapping_mode:    {}",
+            sanitize_terminal_text(&output.wrapping_mode)
+        )?;
         if let Some(wk_ver) = output.wk_version {
             writeln!(ctx.stdout, "  wk_version:       {wk_ver}")?;
         }
@@ -643,7 +689,7 @@ async fn list_inner(
     // Policy-checked ephemeral retrieval + pinned Ed25519 signature & expiry verification.
     let manifest_res_id = ResourceId::new(WORKSPACE_MANIFEST_RESOURCE_ID)?;
     let retrieved =
-        ephemeral_retrieve_verified(ctx, session, core_ws_id, &manifest_res_id, &device_id, None)
+        ephemeral_retrieve_best_available(ctx, session, core_ws_id, &manifest_res_id, &device_id)
             .await?;
 
     let access_mode = retrieved.capability_claim.claims.access_mode;
@@ -693,7 +739,11 @@ async fn list_inner(
     // Fetch & decrypt ONLY the workspace manifest blob — NEVER any document blob!
     let manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
     let manifest_addr = BlobAddress::new(storage_ws_id, manifest_blob_id);
-    let (manifest_bytes, _) = backend.get_blob(&manifest_addr).await?.into_bytes().await?;
+    let (manifest_bytes, _) = backend
+        .get_blob(&manifest_addr)
+        .await?
+        .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
+        .await?;
     let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
     let manifest = wkek_handle.with_lock(|key| {
         encrypted_manifest.open(crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
@@ -776,7 +826,10 @@ async fn list_inner(
         writeln!(
             ctx.stdout,
             "Workspace `{}` ({}, rev {}, mode: {}):",
-            output.display_name, output.workspace_id, output.manifest_revision, output.access_mode
+            sanitize_terminal_text(&output.display_name),
+            sanitize_terminal_text(&output.workspace_id),
+            output.manifest_revision,
+            output.access_mode
         )?;
         if output.entries.is_empty() {
             writeln!(ctx.stdout, "  (empty)")?;
@@ -786,12 +839,12 @@ async fn list_inner(
                 writeln!(
                     ctx.stdout,
                     "  - {} | res={} | blob={} | {}B | {} | {}",
-                    entry.virtual_path,
-                    res_label,
-                    entry.opaque_blob_id,
+                    sanitize_terminal_text(&entry.virtual_path),
+                    sanitize_terminal_text(res_label),
+                    sanitize_terminal_text(&entry.opaque_blob_id),
                     entry.size_bytes,
-                    entry.hydration,
-                    entry.sync_status,
+                    sanitize_terminal_text(&entry.hydration),
+                    sanitize_terminal_text(&entry.sync_status),
                 )?;
             }
         }
@@ -818,10 +871,19 @@ pub async fn open(ctx: &mut CommandContext<'_>, args: &OpenArgs) -> Result<OpenO
     let core_ws_id = WorkspaceId::new(crypto_ws_id.as_str())?;
     let resource_id = ResourceId::new(&args.resource_id)?;
 
-    if let Some(output_path) = &args.output
-        && let Some(sync_root) = ctx.effective_local_sync_root()
-    {
-        ensure_path_outside_sync_root(output_path, sync_root)?;
+    if let Some(output_path) = &args.output {
+        let _ = validate_normal_file_name(output_path)?;
+        if let Ok(meta) = fs::symlink_metadata(output_path)
+            && (is_symlink_or_reparse(&meta) || !meta.file_type().is_file())
+        {
+            return Err(CliError::InvalidInput(format!(
+                "refusing to write plaintext --output to symbolic link or non-regular file `{}`",
+                output_path.display()
+            )));
+        }
+        if let Some(sync_root) = ctx.effective_local_sync_root() {
+            ensure_path_outside_sync_root(output_path, sync_root)?;
+        }
     }
 
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
@@ -853,9 +915,38 @@ async fn open_inner(
     ensure_step_up(ctx, session, args.totp_stdin).await?;
 
     // Ephemeral retrieval + strict pinned Ed25519 SignedCapabilityClaim verification.
-    let retrieved =
-        ephemeral_retrieve_verified(ctx, session, core_ws_id, resource_id, &device_id, None)
-            .await?;
+    // Exporting plaintext via `--output` strictly requires `Editable` authorization
+    // (zero fallback, zero envelopes released on edit denial).
+    let retrieved = if args.output.is_some() {
+        match ephemeral_retrieve_verified(
+            ctx,
+            session,
+            core_ws_id,
+            resource_id,
+            &device_id,
+            Some(CapabilityAccessMode::Editable),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(CliError::Server {
+                status: 403,
+                ref code,
+                ..
+            }) if is_editable_probe_fallback_code(code) => {
+                keypair_handle.purge_now();
+                return Err(CliError::CapabilityDenied(format!(
+                    "server denied editable capability ({code}); exporting decrypted plaintext via --output is forbidden"
+                )));
+            }
+            Err(err) => {
+                keypair_handle.purge_now();
+                return Err(err);
+            }
+        }
+    } else {
+        ephemeral_retrieve_best_available(ctx, session, core_ws_id, resource_id, &device_id).await?
+    };
 
     let claim = &retrieved.capability_claim.claims;
     if args.output.is_some() && claim.access_mode == CapabilityAccessMode::ViewOnly {
@@ -899,7 +990,11 @@ async fn open_inner(
     let blob_id = BlobId::new(blob_name.as_str())?;
     let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
 
-    let (ciphertext_bytes, _) = backend.get_blob(&blob_addr).await?.into_bytes().await?;
+    let (ciphertext_bytes, _) = backend
+        .get_blob(&blob_addr)
+        .await?
+        .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
+        .await?;
     let sealed = SealedBlob {
         workspace_id: crypto_ws_id.clone(),
         blob_name,
@@ -913,6 +1008,7 @@ async fn open_inner(
 
     let doc_meta_handle = ctx.registry.register_secret(doc_meta);
     let plaintext_handle = ctx.registry.register_secret(plaintext);
+    let sync_root_opt = ctx.effective_local_sync_root().map(Path::to_path_buf);
 
     let (plaintext_bytes, plaintext_sha256, written_output_path) =
         plaintext_handle.with_lock(|pt| {
@@ -920,7 +1016,7 @@ async fn open_inner(
             let digest = hex::encode(Sha256::digest(slice));
             let len = u64::try_from(slice.len()).unwrap_or(u64::MAX);
             let written = if let Some(out_path) = &args.output {
-                write_secure_file_atomic(out_path, slice)?;
+                write_plaintext_export_anchored(out_path, sync_root_opt.as_deref(), slice)?;
                 Some(out_path.display().to_string())
             } else {
                 None
@@ -971,27 +1067,47 @@ async fn open_inner(
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Opened document (in-memory verified):")?;
-        writeln!(ctx.stdout, "  workspace_id:       {}", output.workspace_id)?;
-        writeln!(ctx.stdout, "  resource_id:        {}", output.resource_id)?;
+        writeln!(
+            ctx.stdout,
+            "  workspace_id:       {}",
+            sanitize_terminal_text(&output.workspace_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  resource_id:        {}",
+            sanitize_terminal_text(&output.resource_id)
+        )?;
         writeln!(
             ctx.stdout,
             "  opaque_blob_id:     {}",
-            output.opaque_blob_id
+            sanitize_terminal_text(&output.opaque_blob_id)
         )?;
-        writeln!(ctx.stdout, "  virtual_path:       {}", output.virtual_path)?;
+        writeln!(
+            ctx.stdout,
+            "  virtual_path:       {}",
+            sanitize_terminal_text(&output.virtual_path)
+        )?;
         writeln!(
             ctx.stdout,
             "  original_filename:  {}",
-            output.original_filename
+            sanitize_terminal_text(&output.original_filename)
         )?;
-        writeln!(ctx.stdout, "  mime_hint:          {}", output.mime_hint)?;
+        writeln!(
+            ctx.stdout,
+            "  mime_hint:          {}",
+            sanitize_terminal_text(&output.mime_hint)
+        )?;
         writeln!(
             ctx.stdout,
             "  document_version:   {}",
             output.document_version
         )?;
         writeln!(ctx.stdout, "  key_version:        {}", output.key_version)?;
-        writeln!(ctx.stdout, "  cipher_suite:       {}", output.cipher_suite)?;
+        writeln!(
+            ctx.stdout,
+            "  cipher_suite:       {}",
+            sanitize_terminal_text(&output.cipher_suite)
+        )?;
         writeln!(ctx.stdout, "  access_mode:        {}", output.access_mode)?;
         writeln!(
             ctx.stdout,
@@ -1009,7 +1125,11 @@ async fn open_inner(
             output.plaintext_sha256
         )?;
         if let Some(out) = &output.written_output_path {
-            writeln!(ctx.stdout, "  written_output:     {out}")?;
+            writeln!(
+                ctx.stdout,
+                "  written_output:     {}",
+                sanitize_terminal_text(out)
+            )?;
         }
         ctx.stdout.flush()?;
     }
@@ -1048,20 +1168,14 @@ pub async fn update(
         )));
     }
 
-    let input_meta = fs::metadata(&args.input)?;
-    if !input_meta.is_file() {
-        return Err(CliError::InvalidInput(format!(
-            "input path `{}` must be a regular file",
-            args.input.display()
-        )));
-    }
-    let new_plaintext_len = input_meta.len();
+    let (input_file, new_plaintext_len) = open_regular_input_file_nofollow(&args.input)?;
 
     let mut session = ctx.store.load_for_server(ctx.api.base_url())?;
     let res = update_inner(
         ctx,
         &mut session,
         args,
+        input_file,
         &crypto_ws_id,
         &core_ws_id,
         &resource_id,
@@ -1073,11 +1187,12 @@ pub async fn update(
     res
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn update_inner(
     ctx: &mut CommandContext<'_>,
     session: &mut crate::session::LocalSession,
     args: &UpdateArgs,
+    input_file: File,
     crypto_ws_id: &veil_crypto::WorkspaceId,
     core_ws_id: &WorkspaceId,
     resource_id: &ResourceId,
@@ -1178,8 +1293,11 @@ async fn update_inner(
     let new_cipher: CipherSuite = args.cipher.map_or(existing_cipher, Into::into);
 
     // Fetch existing blob to capture its VersionToken and decrypt ONLY its DocumentMetadata header.
-    let (previous_blob_bytes, previous_blob_meta) =
-        backend.get_blob(&old_blob_addr).await?.into_bytes().await?;
+    let (previous_blob_bytes, previous_blob_meta) = backend
+        .get_blob(&old_blob_addr)
+        .await?
+        .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
+        .await?;
     let mut doc_meta = old_dek_handle.with_lock(|old_key| {
         decrypt_sealed_blob_metadata(
             crypto_ws_id,
@@ -1243,8 +1361,9 @@ async fn update_inner(
     let new_blob_id = BlobId::new(new_blob_name.as_str())?;
     let new_blob_addr = BlobAddress::new(storage_ws_id, new_blob_id);
 
-    // Seal updated DocumentMetadata + new plaintext stream bound to new_blob_name.
-    let input_file = File::open(&args.input)?;
+    // Seal updated DocumentMetadata + new plaintext stream directly from the already-opened
+    // validated handle (zero re-open TOCTOU, zero symlink follow).
+    let exact_reader = ExactLengthReader::new(input_file, new_plaintext_len);
     let mut rotated_ciphertext = Vec::new();
     doc_meta_handle.with_lock(|meta| {
         new_dek_key_handle.with_lock(|key| {
@@ -1256,7 +1375,7 @@ async fn update_inner(
                 key,
                 resource_id.as_str().as_bytes(),
                 DEFAULT_CHUNK_SIZE,
-                input_file,
+                exact_reader,
                 &mut rotated_ciphertext,
             )
         })
@@ -1323,7 +1442,7 @@ async fn update_inner(
     doc_meta_handle.purge_now();
 
     // Step 1: Write new ciphertext blob atomically under fresh opaque ID (old blob untouched).
-    backend
+    let new_blob_meta = backend
         .put_blob_atomic(
             &new_blob_addr,
             BlobStream::from_bytes(rotated_ciphertext),
@@ -1331,7 +1450,9 @@ async fn update_inner(
         )
         .await?;
 
-    // Step 2: Commit rotation + new_blob_id on veil-server; on failure clean up uncommitted new blob.
+    // Step 2: Commit rotation + new_blob_id on veil-server; delete staged blob ONLY on
+    // definitive server rejection so an ambiguous network/5xx/408/429 error can never
+    // destroy ciphertext that veil-server already committed.
     let rotate_res = if let Some(ref wwd) = rotated_workspace_dek {
         ctx.api
             .rotate_workspace_wrapped_dek(
@@ -1368,7 +1489,18 @@ async fn update_inner(
             if let Some(mctx) = manifest_ctx {
                 mctx.purge_now();
             }
-            let _ = backend.delete_blob(&new_blob_addr, None).await;
+            if err.is_definitive_server_rejection() {
+                let _ = backend
+                    .delete_blob(&new_blob_addr, Some(&new_blob_meta.version))
+                    .await;
+            } else {
+                tracing::warn!(
+                    workspace_id = %core_ws_id,
+                    resource_id = %resource_id,
+                    opaque_blob_id = %new_blob_name,
+                    "retaining staged ciphertext blob because server rotation outcome was ambiguous"
+                );
+            }
             return Err(err);
         }
     };
@@ -1433,19 +1565,32 @@ async fn update_inner(
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Updated document with key/nonce rotation:")?;
-        writeln!(ctx.stdout, "  workspace_id:    {}", output.workspace_id)?;
-        writeln!(ctx.stdout, "  resource_id:     {}", output.resource_id)?;
+        writeln!(
+            ctx.stdout,
+            "  workspace_id:    {}",
+            sanitize_terminal_text(&output.workspace_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  resource_id:     {}",
+            sanitize_terminal_text(&output.resource_id)
+        )?;
         writeln!(
             ctx.stdout,
             "  opaque_blob_id:  {} -> {}",
-            output.previous_opaque_blob_id, output.opaque_blob_id
+            sanitize_terminal_text(&output.previous_opaque_blob_id),
+            sanitize_terminal_text(&output.opaque_blob_id)
         )?;
         writeln!(
             ctx.stdout,
             "  key_version:     {} -> {}",
             output.previous_key_version, output.new_key_version
         )?;
-        writeln!(ctx.stdout, "  cipher_suite:    {}", output.cipher_suite)?;
+        writeln!(
+            ctx.stdout,
+            "  cipher_suite:    {}",
+            sanitize_terminal_text(&output.cipher_suite)
+        )?;
         writeln!(
             ctx.stdout,
             "  ciphertext_size: {}B",
@@ -1681,12 +1826,20 @@ async fn share_inner(
         ctx.write_json(&output)?;
     } else {
         writeln!(ctx.stdout, "Shared resource key envelopes:")?;
-        writeln!(ctx.stdout, "  workspace_id:     {}", output.workspace_id)?;
-        writeln!(ctx.stdout, "  resource_id:      {}", output.resource_id)?;
+        writeln!(
+            ctx.stdout,
+            "  workspace_id:     {}",
+            sanitize_terminal_text(&output.workspace_id)
+        )?;
+        writeln!(
+            ctx.stdout,
+            "  resource_id:      {}",
+            sanitize_terminal_text(&output.resource_id)
+        )?;
         writeln!(
             ctx.stdout,
             "  recipient_user:   {}",
-            output.recipient_user_id
+            sanitize_terminal_text(&output.recipient_user_id)
         )?;
         writeln!(ctx.stdout, "  key_version:      {}", output.key_version)?;
         writeln!(
@@ -2138,7 +2291,7 @@ async fn read_tracked_collaborators(
     let (manifest_bytes, _) = backend
         .get_blob(&mctx.manifest_addr)
         .await?
-        .into_bytes()
+        .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
         .await?;
     let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
     let manifest = mctx
@@ -2170,7 +2323,7 @@ where
         let (manifest_bytes, manifest_meta) = backend
             .get_blob(&mctx.manifest_addr)
             .await?
-            .into_bytes()
+            .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
             .await?;
         let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
         let manifest = mctx
@@ -2349,6 +2502,345 @@ async fn collect_target_device_pubkeys(
     Ok((recipients, surviving_collaborators))
 }
 
+/// Conservative framing-overhead budget reserved for the encrypted blob envelope,
+/// AEAD stream header, and per-chunk authentication tags (`DEFAULT_CHUNK_SIZE = 64 KiB`
+/// over 256 MiB yields <= 4096 chunks * 21 B = ~86 KiB plus encrypted metadata).
+const DOCUMENT_BLOB_FRAMING_RESERVE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum plaintext file size permitted by `veil encrypt` and `veil update` so that
+/// the resulting sealed blob never exceeds `MAX_DOCUMENT_BLOB_BYTES` (256 MiB) and
+/// cannot cause unbounded client RAM OOM or unreadable uploads.
+const MAX_DOCUMENT_PLAINTEXT_BYTES: u64 =
+    (MAX_DOCUMENT_BLOB_BYTES as u64).saturating_sub(DOCUMENT_BLOB_FRAMING_RESERVE_BYTES);
+
+/// Opens an input file exactly once without following symlinks or reparse points,
+/// validates that the open handle refers to a regular file within the plaintext size
+/// ceiling, and returns `(File, byte_len)` strictly from that handle's metadata.
+fn open_regular_input_file_nofollow(path: &Path) -> Result<(File, u64), CliError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CliError::InvalidInput(format!(
+                "input path `{}` must be a regular file (symbolic links are not permitted)",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let meta = file.metadata()?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return Err(CliError::InvalidInput(format!(
+            "input path `{}` must be a regular file (symlinks and special files are not permitted)",
+            path.display()
+        )));
+    }
+    let len = meta.len();
+    if len > MAX_DOCUMENT_PLAINTEXT_BYTES {
+        return Err(CliError::InvalidInput(format!(
+            "input file `{}` is {} bytes, exceeding the maximum supported plaintext size of {} bytes",
+            path.display(),
+            len,
+            MAX_DOCUMENT_PLAINTEXT_BYTES
+        )));
+    }
+
+    Ok((file, len))
+}
+
+/// Reader wrapper enforcing that an already-open input handle yields the exact byte length
+/// previously recorded in `DocumentMetadata::plaintext_bytes` (detecting concurrent truncation
+/// or growth without re-opening by path).
+struct ExactLengthReader<R> {
+    inner: R,
+    expected: u64,
+    read_so_far: u64,
+}
+
+impl<R> ExactLengthReader<R> {
+    const fn new(inner: R, expected: u64) -> Self {
+        Self {
+            inner,
+            expected,
+            read_so_far: 0,
+        }
+    }
+}
+
+impl<R: io::Read> io::Read for ExactLengthReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            if self.read_so_far != self.expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "input file shrank during encryption (expected {} bytes, read {})",
+                        self.expected, self.read_so_far
+                    ),
+                ));
+            }
+            return Ok(0);
+        }
+        let n_u64 = u64::try_from(n)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "read length overflow"))?;
+        self.read_so_far = self.read_so_far.checked_add(n_u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "input byte count overflow")
+        })?;
+        if self.read_so_far > self.expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "input file grew beyond expected {} bytes during encryption",
+                    self.expected
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Handle-anchored atomic plaintext export writer that creates missing parent directories
+/// safely outside `sync_root`, pins the verified parent directory handle, enforces owner-only
+/// permissions/ACL on the temporary file BEFORE writing plaintext bytes, and re-verifies
+/// parent identity and sync-root exclusion immediately prior to rename.
+#[allow(clippy::too_many_lines)]
+fn write_plaintext_export_anchored(
+    out_path: &Path,
+    sync_root: Option<&Path>,
+    contents: &[u8],
+) -> Result<(), CliError> {
+    let file_name = validate_normal_file_name(out_path)?;
+    let raw_parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let resolved_sync_initial = match sync_root {
+        Some(sr) => Some(resolve_path_with_symlinks(sr, 0)?),
+        None => None,
+    };
+
+    let abs_parent = if raw_parent.is_absolute() {
+        raw_parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(raw_parent)
+    };
+
+    // Walk parent components carefully: follow benign OS symlinks (e.g. macOS /var -> /private/var),
+    // reject any resolved ancestor inside sync_root, and create missing subdirectories with 0o700
+    // without altering permissions on pre-existing shared directories like /tmp or ~/Downloads.
+    let mut cur = PathBuf::new();
+    for comp in abs_parent.components() {
+        match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if cur.exists() {
+                    cur = fs::canonicalize(&cur)?;
+                }
+                let _ = cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if let Ok(canon) = fs::canonicalize(&cur) {
+                            cur = canon;
+                        } else if meta.file_type().is_symlink() {
+                            return Err(CliError::InvalidInput(format!(
+                                "refusing to export plaintext through dangling symlink `{}`",
+                                cur.display()
+                            )));
+                        }
+                        if let Some(ref sync_dir) = resolved_sync_initial
+                            && (cur == *sync_dir || cur.starts_with(sync_dir))
+                        {
+                            return Err(CliError::InvalidInput(
+                                "refusing to write plaintext --output inside the Nextcloud sync directory"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        if let Some(ref sync_dir) = resolved_sync_initial
+                            && (cur == *sync_dir || cur.starts_with(sync_dir))
+                        {
+                            return Err(CliError::InvalidInput(
+                                "refusing to create plaintext --output directory inside the Nextcloud sync directory"
+                                    .to_owned(),
+                            ));
+                        }
+                        let mut builder = DirBuilder::new();
+                        builder.recursive(false);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::DirBuilderExt as _;
+                            builder.mode(0o700);
+                        }
+                        builder.create(&cur)?;
+                        cur = fs::canonicalize(&cur)?;
+                    }
+                    Err(err) => return Err(CliError::Io(err)),
+                }
+            }
+        }
+    }
+
+    let canonical_parent = fs::canonicalize(&cur)?;
+    let parent_handle = open_dir_nofollow(&canonical_parent)?;
+    let parent_meta = parent_handle.metadata()?;
+    if is_symlink_or_reparse(&parent_meta) || !parent_meta.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "plaintext export parent `{}` is not a real directory",
+            canonical_parent.display()
+        )));
+    }
+
+    if let Some(sr) = sync_root {
+        assert_canonical_dir_outside_sync_root(&canonical_parent, &parent_handle, sr)?;
+    }
+
+    let final_path = canonical_parent.join(&file_name);
+    match fs::symlink_metadata(&final_path) {
+        Ok(meta) if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() => {
+            return Err(CliError::InvalidInput(format!(
+                "refusing to overwrite symbolic link or non-regular file `{}`",
+                final_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CliError::Io(err)),
+    }
+
+    let tmp_name = format!(".veil-export-{}.part", Uuid::new_v4().simple());
+    let tmp_path = canonical_parent.join(tmp_name);
+
+    let export_res = (|| -> Result<(), CliError> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.access_mode(
+                WIN_GENERIC_WRITE | WIN_READ_CONTROL | WIN_WRITE_DAC | WIN_FILE_READ_ATTRIBUTES,
+            )
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+
+        let mut tmp_file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            tmp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            veil_sandbox::windows::apply_owner_only_protected_dacl_handle(&tmp_file, false)
+                .map_err(|err| {
+                    CliError::Config(format!(
+                        "failed to apply owner-only Windows ACL to plaintext export file: {err}"
+                    ))
+                })?;
+        }
+
+        tmp_file.write_all(contents)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+
+        verify_dir_identity(&canonical_parent, &parent_handle, &canonical_parent)?;
+        if let Some(sr) = sync_root {
+            assert_canonical_dir_outside_sync_root(&canonical_parent, &parent_handle, sr)?;
+        }
+        match fs::symlink_metadata(&final_path) {
+            Ok(meta) if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() => {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing to overwrite symbolic link or non-regular file `{}`",
+                    final_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CliError::Io(err)),
+        }
+
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+
+    if export_res.is_err() {
+        let _ = secure_remove_file(&tmp_path);
+    }
+
+    export_res
+}
+
+fn assert_canonical_dir_outside_sync_root(
+    canonical_parent: &Path,
+    parent_handle: &File,
+    sync_root: &Path,
+) -> Result<(), CliError> {
+    let resolved_sync = resolve_path_with_symlinks(sync_root, 0)?;
+    if canonical_parent == resolved_sync || canonical_parent.starts_with(&resolved_sync) {
+        return Err(CliError::InvalidInput(
+            "refusing to write plaintext --output inside the Nextcloud sync directory".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(sync_meta) = fs::metadata(&resolved_sync) {
+            let sync_id = (sync_meta.dev(), sync_meta.ino());
+            let handle_meta = parent_handle.metadata()?;
+            if (handle_meta.dev(), handle_meta.ino()) == sync_id {
+                return Err(CliError::InvalidInput(
+                    "refusing to write plaintext --output inside the Nextcloud sync directory"
+                        .to_owned(),
+                ));
+            }
+            for ancestor in canonical_parent.ancestors() {
+                if let Ok(anc_meta) = fs::metadata(ancestor)
+                    && (anc_meta.dev(), anc_meta.ino()) == sync_id
+                {
+                    return Err(CliError::InvalidInput(
+                        "refusing to write plaintext --output inside the Nextcloud sync directory"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent_handle;
+    }
+    Ok(())
+}
+
 /// Ensures `output_path` cannot resolve inside `sync_root`, walking existing ancestors
 /// and following symlinks (including symlinks followed by non-existent subdirectories
 /// and dangling symlinks pointing into `sync_root`).
@@ -2436,6 +2928,8 @@ fn guess_mime_hint(virtual_path: &str, input_path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use tempfile::tempdir;
     use veil_crypto::PurgeRegistry;
     use veil_storage::{NextcloudSyncBackend, NextcloudSyncConfig};
@@ -2617,7 +3111,7 @@ mod tests {
             .get_blob(&manifest_addr)
             .await
             .unwrap()
-            .into_bytes()
+            .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
             .await
             .unwrap();
         let final_enc = EncryptedWorkspaceManifest::from_bytes(&final_bytes).unwrap();
@@ -2634,5 +3128,131 @@ mod tests {
             final_manifest.entries.get("/Docs/retry_b.txt"),
             Some(&retried_blob)
         );
+    }
+
+    #[test]
+    fn open_regular_input_file_nofollow_rejects_directories_and_reads_original_after_swap() {
+        let tmp = tempdir().unwrap();
+        let dir_path = tmp.path().join("subdir");
+        fs::create_dir(&dir_path).unwrap();
+        assert!(open_regular_input_file_nofollow(&dir_path).is_err());
+
+        let file_path = tmp.path().join("input.txt");
+        fs::write(&file_path, b"original-secret-bytes").unwrap();
+        let (file, len) = open_regular_input_file_nofollow(&file_path).unwrap();
+        assert_eq!(len, 21);
+
+        // Even if the path on disk is replaced after open, the pinned handle streams ONLY
+        // the originally validated file's exact bytes (zero TOCTOU re-open).
+        #[cfg(unix)]
+        {
+            fs::remove_file(&file_path).unwrap();
+            fs::write(&file_path, b"ATTACKER-SWAPPED-CONTENT").unwrap();
+        }
+        let mut reader = ExactLengthReader::new(file, len);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"original-secret-bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_input_file_nofollow_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("real.txt");
+        fs::write(&target, b"real").unwrap();
+        let link = tmp.path().join("link.txt");
+        symlink(&target, &link).unwrap();
+
+        let err = open_regular_input_file_nofollow(&link).unwrap_err();
+        assert!(matches!(err, CliError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn exact_length_reader_detects_concurrent_shrink_growth_and_allows_empty_file() {
+        let mut empty = ExactLengthReader::new(Cursor::new(Vec::<u8>::new()), 0);
+        let mut buf = Vec::new();
+        empty.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, Vec::<u8>::new());
+
+        let mut exact = ExactLengthReader::new(Cursor::new(b"abcd".to_vec()), 4);
+        assert_eq!(exact.read(&mut []).unwrap(), 0);
+        let mut exact_out = Vec::new();
+        exact.read_to_end(&mut exact_out).unwrap();
+        assert_eq!(exact_out, b"abcd");
+
+        let mut shrank = ExactLengthReader::new(Cursor::new(b"abc".to_vec()), 4);
+        let err = shrank.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut grew = ExactLengthReader::new(Cursor::new(b"abcde".to_vec()), 4);
+        let err = grew.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn open_regular_input_file_nofollow_rejects_plaintext_exceeding_max_document_ceiling() {
+        let tmp = tempdir().unwrap();
+        let oversized = tmp.path().join("too_large.bin");
+        let file = File::create(&oversized).unwrap();
+        file.set_len(MAX_DOCUMENT_PLAINTEXT_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = open_regular_input_file_nofollow(&oversized).unwrap_err();
+        assert!(
+            matches!(err, CliError::InvalidInput(ref msg) if msg.contains("exceeding the maximum supported plaintext size")),
+            "expected InvalidInput size ceiling rejection, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_plaintext_export_anchored_rejects_symlink_target_and_sync_root_escape() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempdir().unwrap();
+        let sync_root = tmp.path().join("sync");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&sync_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Refuses writing inside sync_root directly.
+        let inside_sync = sync_root.join("leak.txt");
+        assert!(matches!(
+            write_plaintext_export_anchored(&inside_sync, Some(&sync_root), b"secret"),
+            Err(CliError::InvalidInput(_))
+        ));
+
+        // Refuses writing through symlinked subdir pointing into sync_root.
+        let link_dir = outside.join("link_to_sync");
+        symlink(&sync_root, &link_dir).unwrap();
+        assert!(matches!(
+            write_plaintext_export_anchored(
+                &link_dir.join("sub/leak.txt"),
+                Some(&sync_root),
+                b"secret"
+            ),
+            Err(CliError::InvalidInput(_))
+        ));
+
+        // Refuses overwriting an existing symlink target and preserves sentinel contents.
+        let sentinel = outside.join("sentinel.txt");
+        fs::write(&sentinel, b"DO_NOT_OVERWRITE").unwrap();
+        let link_target = outside.join("out.txt");
+        symlink(&sentinel, &link_target).unwrap();
+        assert!(matches!(
+            write_plaintext_export_anchored(&link_target, Some(&sync_root), b"new"),
+            Err(CliError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_OVERWRITE");
+
+        // Succeeds atomically with 0o600 outside sync_root.
+        let safe_out = outside.join("exports").join("plain.txt");
+        write_plaintext_export_anchored(&safe_out, Some(&sync_root), b"clean-export").unwrap();
+        assert_eq!(fs::read(&safe_out).unwrap(), b"clean-export");
+        let mode = fs::metadata(&safe_out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

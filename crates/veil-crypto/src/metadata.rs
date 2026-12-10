@@ -75,6 +75,29 @@ pub const OPAQUE_BLOB_PREFIX: &str = "blob_";
 /// Maximum byte length of an [`OpaqueBlobName`] (matches `veil-storage` `MAX_BLOB_ID_LEN`).
 pub const MAX_OPAQUE_BLOB_NAME_LEN: usize = 128;
 
+/// Maximum UTF-8 byte length of a normalized document `virtual_path`.
+pub const MAX_VIRTUAL_PATH_BYTES: usize = 4096;
+
+/// Maximum number of `/`-separated segments in a document `virtual_path`.
+pub const MAX_VIRTUAL_PATH_SEGMENTS: usize = 64;
+
+/// Maximum UTF-8 byte length of any single segment in a `virtual_path`.
+pub const MAX_VIRTUAL_PATH_SEGMENT_BYTES: usize = 255;
+
+/// Maximum UTF-8 byte length of `DocumentMetadata::original_filename`.
+pub const MAX_ORIGINAL_FILENAME_BYTES: usize = 255;
+
+/// Maximum number of document entries permitted in a single [`WorkspaceManifest`].
+pub const MAX_WORKSPACE_MANIFEST_ENTRIES: usize = 10_000;
+
+/// Maximum number of custom key/value attributes permitted in [`DocumentMetadata`].
+pub const MAX_CUSTOM_ATTRIBUTES: usize = 256;
+
+/// Maximum number of custom key/value attributes permitted in [`WorkspaceManifest`]
+/// (accommodates per-entry resource/share bindings plus workspace-level attributes).
+pub const MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES: usize =
+    MAX_WORKSPACE_MANIFEST_ENTRIES * 2 + MAX_CUSTOM_ATTRIBUTES;
+
 /// Block-padding quantum (256 bytes) applied to serialized metadata prior to encryption
 /// to conceal exact filename and virtual-path lengths.
 const METADATA_PADDING_BLOCK: usize = 256;
@@ -757,6 +780,11 @@ impl DocumentMetadata {
                 "modified_at timestamp precedes created_at".to_owned(),
             ));
         }
+        if self.custom_attributes.len() > MAX_CUSTOM_ATTRIBUTES {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "document metadata custom_attributes exceeds maximum ({MAX_CUSTOM_ATTRIBUTES})"
+            )));
+        }
         for (k, v) in &self.custom_attributes {
             if k.is_empty() || k.contains('\0') || v.contains('\0') {
                 return Err(CryptoError::InvalidMetadata(
@@ -1089,6 +1117,18 @@ impl WorkspaceManifest {
                 "workspace manifest modified_at timestamp precedes created_at".to_owned(),
             ));
         }
+        if self.entries.len() > MAX_WORKSPACE_MANIFEST_ENTRIES {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "workspace manifest entries count ({}) exceeds maximum ({MAX_WORKSPACE_MANIFEST_ENTRIES})",
+                self.entries.len()
+            )));
+        }
+        if self.custom_attributes.len() > MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "workspace manifest custom_attributes count ({}) exceeds maximum ({MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES})",
+                self.custom_attributes.len()
+            )));
+        }
         for virtual_path in self.entries.keys() {
             validate_virtual_path(virtual_path)?;
         }
@@ -1132,6 +1172,12 @@ impl WorkspaceManifest {
     ) -> Result<(), CryptoError> {
         let path = virtual_path.into();
         validate_virtual_path(&path)?;
+        if !self.entries.contains_key(&path) && self.entries.len() >= MAX_WORKSPACE_MANIFEST_ENTRIES
+        {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "workspace manifest entries exceed maximum ({MAX_WORKSPACE_MANIFEST_ENTRIES})"
+            )));
+        }
         self.entries.insert(path, blob_name);
         Ok(())
     }
@@ -1869,7 +1915,15 @@ fn decode_metadata_binary(mut cursor: &[u8]) -> Result<DocumentMetadata, CryptoE
     };
 
     let attr_count = read_u32_be(&mut cursor)?;
-    for _ in 0..attr_count {
+    let attr_count_usize = usize::try_from(attr_count).map_err(|_| {
+        CryptoError::MalformedStream("document metadata attr_count overflows usize".to_owned())
+    })?;
+    if attr_count_usize > MAX_CUSTOM_ATTRIBUTES {
+        return Err(CryptoError::MalformedStream(format!(
+            "document metadata custom attribute count ({attr_count_usize}) exceeds maximum ({MAX_CUSTOM_ATTRIBUTES})"
+        )));
+    }
+    for _ in 0..attr_count_usize {
         let mut key = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
         let val = read_len_prefixed_string(&mut cursor)?;
         let owned_key = core::mem::take(&mut *key);
@@ -2188,6 +2242,7 @@ fn serialize_and_pad_workspace_manifest(
     Ok(padded)
 }
 
+#[allow(clippy::too_many_lines)]
 fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManifest, CryptoError> {
     let ver = read_exact_slice(&mut cursor, 1)?[0];
     if ver != INNER_WORKSPACE_MANIFEST_VERSION_V1 && ver != INNER_WORKSPACE_MANIFEST_VERSION_V2 {
@@ -2218,8 +2273,17 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
     manifest.modified_at = read_timestamp_utc(&mut cursor)?;
 
     let entry_count = read_u32_be(&mut cursor)?;
-    for _ in 0..entry_count {
+    let entry_count_usize = usize::try_from(entry_count).map_err(|_| {
+        CryptoError::MalformedStream("workspace manifest entry_count overflows usize".to_owned())
+    })?;
+    if entry_count_usize > MAX_WORKSPACE_MANIFEST_ENTRIES {
+        return Err(CryptoError::MalformedStream(format!(
+            "workspace manifest entry count ({entry_count_usize}) exceeds maximum ({MAX_WORKSPACE_MANIFEST_ENTRIES})"
+        )));
+    }
+    for _ in 0..entry_count_usize {
         let mut virtual_path = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
+        validate_virtual_path(&virtual_path)?;
         let raw_blob = read_len_prefixed_string(&mut cursor)?;
         let blob_name = OpaqueBlobName::parse(raw_blob)?;
         let owned_path = core::mem::take(&mut *virtual_path);
@@ -2232,7 +2296,15 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
     }
 
     let attr_count = read_u32_be(&mut cursor)?;
-    for _ in 0..attr_count {
+    let attr_count_usize = usize::try_from(attr_count).map_err(|_| {
+        CryptoError::MalformedStream("workspace manifest attr_count overflows usize".to_owned())
+    })?;
+    if attr_count_usize > MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES {
+        return Err(CryptoError::MalformedStream(format!(
+            "workspace manifest custom attribute count ({attr_count_usize}) exceeds maximum ({MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES})"
+        )));
+    }
+    for _ in 0..attr_count_usize {
         let mut key = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
         let val = read_len_prefixed_string(&mut cursor)?;
         let owned_key = core::mem::take(&mut *key);
@@ -2422,6 +2494,12 @@ fn validate_filename(filename: &str) -> Result<(), CryptoError> {
             "original_filename must be non-empty and not `.` or `..`".to_owned(),
         ));
     }
+    if filename.len() > MAX_ORIGINAL_FILENAME_BYTES {
+        return Err(CryptoError::InvalidMetadata(format!(
+            "original_filename length ({}) exceeds maximum ({MAX_ORIGINAL_FILENAME_BYTES} bytes)",
+            filename.len()
+        )));
+    }
     if filename
         .chars()
         .any(|ch| ch == '\0' || ch == '/' || ch == '\\')
@@ -2439,16 +2517,35 @@ fn validate_virtual_path(path: &str) -> Result<(), CryptoError> {
             "virtual_path must start with `/` and include a document name".to_owned(),
         ));
     }
+    if path.len() > MAX_VIRTUAL_PATH_BYTES {
+        return Err(CryptoError::InvalidMetadata(format!(
+            "virtual_path length ({}) exceeds maximum ({MAX_VIRTUAL_PATH_BYTES} bytes)",
+            path.len()
+        )));
+    }
     if path.ends_with('/') || path.contains('\0') || path.contains('\\') {
         return Err(CryptoError::InvalidMetadata(
             "virtual_path must not contain backslashes, NUL bytes, or trailing `/`".to_owned(),
         ));
     }
+    let mut segment_count = 0_usize;
     for segment in path[1..].split('/') {
+        segment_count = segment_count.saturating_add(1);
+        if segment_count > MAX_VIRTUAL_PATH_SEGMENTS {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "virtual_path segment count exceeds maximum ({MAX_VIRTUAL_PATH_SEGMENTS})"
+            )));
+        }
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(CryptoError::InvalidMetadata(
                 "virtual_path must not contain empty, `.`, or `..` segments".to_owned(),
             ));
+        }
+        if segment.len() > MAX_VIRTUAL_PATH_SEGMENT_BYTES {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "virtual_path segment length ({}) exceeds maximum ({MAX_VIRTUAL_PATH_SEGMENT_BYTES} bytes)",
+                segment.len()
+            )));
         }
     }
     Ok(())
@@ -3356,5 +3453,106 @@ mod tests {
         opened.purge();
         assert!(opened.is_purged());
         assert_eq!(opened.key_chain.len(), 0);
+    }
+
+    #[test]
+    fn virtual_path_rejects_excessive_length_segments_and_segment_bytes() {
+        // Exact segment count boundary accepted; +1 rejected.
+        let max_segs_path = format!(
+            "/{}",
+            (0..MAX_VIRTUAL_PATH_SEGMENTS)
+                .map(|i| format!("s{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        assert!(validate_virtual_path(&max_segs_path).is_ok());
+
+        let too_many_segs = format!("{max_segs_path}/extra");
+        assert!(matches!(
+            validate_virtual_path(&too_many_segs),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        // Exact segment byte length accepted; +1 rejected.
+        let max_seg = "a".repeat(MAX_VIRTUAL_PATH_SEGMENT_BYTES);
+        assert!(validate_virtual_path(&format!("/{max_seg}")).is_ok());
+        assert!(validate_filename(&max_seg).is_ok());
+
+        let over_seg = "a".repeat(MAX_VIRTUAL_PATH_SEGMENT_BYTES + 1);
+        assert!(matches!(
+            validate_virtual_path(&format!("/{over_seg}")),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+        assert!(matches!(
+            validate_filename(&over_seg),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        // Total virtual_path byte ceiling: 20 segments of 210 bytes = 4220 > 4096 -> rejected.
+        let long_path = format!(
+            "/{}",
+            (0..20)
+                .map(|_| "x".repeat(210))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        assert!(long_path.len() > MAX_VIRTUAL_PATH_BYTES);
+        assert!(matches!(
+            validate_virtual_path(&long_path),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn workspace_manifest_rejects_excessive_entries_and_custom_attributes_on_validate_and_decode() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+
+        // Forged binary workspace manifest claiming MAX_WORKSPACE_MANIFEST_ENTRIES + 1 fails
+        // immediately before allocating entries.
+        let mut forged = Vec::new();
+        forged.push(INNER_WORKSPACE_MANIFEST_VERSION_V1);
+        let ws_bytes = ws_id.as_str().as_bytes();
+        forged.extend_from_slice(&u32::try_from(ws_bytes.len()).unwrap().to_be_bytes());
+        forged.extend_from_slice(ws_bytes);
+        let name = b"Forged";
+        forged.extend_from_slice(&u32::try_from(name.len()).unwrap().to_be_bytes());
+        forged.extend_from_slice(name);
+        forged.extend_from_slice(&1u64.to_be_bytes()); // revision
+        forged.extend_from_slice(&now.timestamp().to_be_bytes());
+        forged.extend_from_slice(&now.timestamp_subsec_nanos().to_be_bytes());
+        forged.extend_from_slice(&now.timestamp().to_be_bytes());
+        forged.extend_from_slice(&now.timestamp_subsec_nanos().to_be_bytes());
+        forged.extend_from_slice(
+            &u32::try_from(MAX_WORKSPACE_MANIFEST_ENTRIES + 1)
+                .unwrap()
+                .to_be_bytes(),
+        );
+        let err = decode_workspace_manifest_binary(&forged).unwrap_err();
+        assert!(matches!(err, CryptoError::MalformedStream(ref m) if m.contains("entry count")));
+
+        // Forged binary workspace manifest claiming 0 entries and MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES + 1 fails immediately.
+        let mut forged_attrs = forged[..forged.len() - 4].to_vec();
+        forged_attrs.extend_from_slice(&0u32.to_be_bytes());
+        forged_attrs.extend_from_slice(
+            &u32::try_from(MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES + 1)
+                .unwrap()
+                .to_be_bytes(),
+        );
+        let err = decode_workspace_manifest_binary(&forged_attrs).unwrap_err();
+        assert!(
+            matches!(err, CryptoError::MalformedStream(ref m) if m.contains("custom attribute count"))
+        );
+
+        // `record_entry` enforces MAX_WORKSPACE_MANIFEST_ENTRIES.
+        let mut manifest = WorkspaceManifest::new(ws_id, "Bounded", 1, now, now).unwrap();
+        let blob = OpaqueBlobName::random();
+        for i in 0..MAX_WORKSPACE_MANIFEST_ENTRIES {
+            manifest.entries.insert(format!("/d/{i}"), blob.clone());
+        }
+        assert!(matches!(
+            manifest.record_entry("/d/overflow", blob),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
     }
 }

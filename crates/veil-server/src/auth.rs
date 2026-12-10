@@ -3,6 +3,8 @@
 
 use core::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use argon2::password_hash::SaltString;
 use argon2::password_hash::rand_core::OsRng as ArgonOsRng;
@@ -12,6 +14,7 @@ use argon2::{
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use uuid::Uuid;
 use veil_core::UserId;
 
@@ -19,7 +22,8 @@ use crate::config::{Argon2Config, ServerConfig};
 use crate::error::ServerError;
 use crate::secret::{SecretString, generate_opaque_token, hash_token};
 use crate::store::{
-    AccountRecord, Clock, IdentityStore, SessionRecord, SessionRotation, StatusTransitionResult,
+    AccountRecord, Clock, IdentityStore, PasswordRotation, SessionCreationLimits, SessionRecord,
+    SessionRotation, StatusTransitionResult,
 };
 
 /// Minimum allowed plaintext password length.
@@ -197,12 +201,32 @@ pub struct CredentialRotationResult {
     pub revoked_other_sessions: u64,
 }
 
+struct QueueWaiterGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for QueueWaiterGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn argon2_busy_error() -> ServerError {
+    ServerError::TooManyRequests {
+        code: "AUTH_BUSY",
+        message: "authentication service is temporarily saturated; retry shortly".to_owned(),
+        retry_after_secs: 1,
+    }
+}
+
 /// Native identity and session management service.
 pub struct AuthService {
     config: Arc<ServerConfig>,
     store: Arc<dyn IdentityStore>,
     clock: Arc<dyn Clock>,
     dummy_hash: String,
+    argon2_semaphore: Arc<Semaphore>,
+    argon2_queued_waiters: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for AuthService {
@@ -212,28 +236,155 @@ impl fmt::Debug for AuthService {
             .field("store", &self.store)
             .field("clock", &self.clock)
             .field("dummy_hash", &"[REDACTED]")
+            .field(
+                "argon2_available_permits",
+                &self.argon2_semaphore.available_permits(),
+            )
+            .field(
+                "argon2_queued_waiters",
+                &self.argon2_queued_waiters.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
 
 impl AuthService {
-    /// Constructs a new [`AuthService`] with a precomputed dummy Argon2id hash
-    /// for constant-work rejection of unknown usernames.
+    /// Constructs a new [`AuthService`] with a precomputed dummy `Argon2id` hash
+    /// for constant-work rejection of unknown usernames and a bounded `Argon2id`
+    /// concurrency admission semaphore.
     pub fn new(
         config: Arc<ServerConfig>,
         store: Arc<dyn IdentityStore>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ServerError> {
         let dummy_hash = hash_password_argon2id("veil_dummy_timing_pad_password!", config.argon2)?;
+        let permits = config.argon2_max_concurrency.max(1);
         Ok(Self {
             config,
             store,
             clock,
             dummy_hash,
+            argon2_semaphore: Arc::new(Semaphore::new(permits)),
+            argon2_queued_waiters: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    /// Registers a new user account with a per-user salted Argon2id password hash.
+    #[cfg(test)]
+    pub(crate) fn argon2_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.argon2_semaphore)
+    }
+
+    async fn acquire_argon2_permit(&self) -> Result<OwnedSemaphorePermit, ServerError> {
+        match Arc::clone(&self.argon2_semaphore).try_acquire_owned() {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::Closed) => {
+                return Err(ServerError::Internal(
+                    "Argon2 admission semaphore closed".to_owned(),
+                ));
+            }
+            Err(TryAcquireError::NoPermits) => {}
+        }
+
+        let max_waiters = self.config.argon2_max_queue_waiters;
+        let wait_ms = self.config.argon2_queue_wait_ms;
+        if max_waiters == 0 || wait_ms == 0 {
+            return Err(argon2_busy_error());
+        }
+
+        // Atomically reserve a bounded waiter slot to prevent unbounded queue heap growth.
+        loop {
+            let current = self.argon2_queued_waiters.load(Ordering::Acquire);
+            if current >= max_waiters {
+                return Err(argon2_busy_error());
+            }
+            if self
+                .argon2_queued_waiters
+                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        let _waiter_guard = QueueWaiterGuard {
+            counter: Arc::clone(&self.argon2_queued_waiters),
+        };
+
+        match tokio::time::timeout(
+            Duration::from_millis(wait_ms),
+            Arc::clone(&self.argon2_semaphore).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(ServerError::Internal(
+                "Argon2 admission semaphore closed".to_owned(),
+            )),
+            Err(_) => Err(argon2_busy_error()),
+        }
+    }
+
+    async fn run_argon2_blocking<T, F>(
+        &self,
+        op_name: &'static str,
+        work: F,
+    ) -> Result<T, ServerError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, ServerError> + Send + 'static,
+    {
+        let permit = self.acquire_argon2_permit().await?;
+        tokio::task::spawn_blocking(move || {
+            // Keep the concurrency permit alive until the blocking Argon2id computation
+            // finishes, even if the caller's HTTP future is dropped/cancelled mid-flight.
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("{op_name} worker failed: {err}")))?
+    }
+
+    /// Verifies the authenticated caller's current password via `Argon2id` under
+    /// admission control before allowing sensitive first-factor actions such as
+    /// initiating TOTP MFA enrollment, returning the account's observed
+    /// `credentials_version` so callers can guard downstream writes atomically.
+    pub async fn verify_current_password(
+        &self,
+        user_id: &UserId,
+        current_password: &SecretString,
+    ) -> Result<i64, ServerError> {
+        let raw = current_password.expose_secret();
+        if raw.is_empty() || raw.len() > MAX_PASSWORD_LEN {
+            return Err(ServerError::InvalidCredentials);
+        }
+
+        let account = self
+            .store
+            .find_account_by_id(user_id)
+            .await?
+            .ok_or(ServerError::SessionInvalid)?;
+
+        if account.status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive {
+                status: account.status,
+            });
+        }
+
+        let credentials_version = account.credentials_version;
+        let stored_hash = account.password_hash;
+        let current_clone = current_password.clone();
+        let verified = self
+            .run_argon2_blocking("password verify", move || {
+                verify_password_argon2id(current_clone.expose_secret(), &stored_hash)
+            })
+            .await?;
+
+        if !verified {
+            return Err(ServerError::InvalidCredentials);
+        }
+        Ok(credentials_version)
+    }
+
+    /// Registers a new user account with a per-user salted `Argon2id` password hash.
     pub async fn register(
         &self,
         username: &str,
@@ -245,11 +396,11 @@ impl AuthService {
 
         let password_clone = password.clone();
         let argon2_cfg = self.config.argon2;
-        let password_hash = tokio::task::spawn_blocking(move || {
-            hash_password_argon2id(password_clone.expose_secret(), argon2_cfg)
-        })
-        .await
-        .map_err(|err| ServerError::Internal(format!("password hashing worker failed: {err}")))??;
+        let password_hash = self
+            .run_argon2_blocking("password hashing", move || {
+                hash_password_argon2id(password_clone.expose_secret(), argon2_cfg)
+            })
+            .await?;
 
         let now = self.clock.now();
         let user_id = UserId::new(format!("usr_{}", Uuid::new_v4().simple()))?;
@@ -286,11 +437,11 @@ impl AuthService {
 
         let password_clone = password.clone();
         let argon2_cfg = self.config.argon2;
-        let password_hash = tokio::task::spawn_blocking(move || {
-            hash_password_argon2id(password_clone.expose_secret(), argon2_cfg)
-        })
-        .await
-        .map_err(|err| ServerError::Internal(format!("password hashing worker failed: {err}")))??;
+        let password_hash = self
+            .run_argon2_blocking("password hashing", move || {
+                hash_password_argon2id(password_clone.expose_secret(), argon2_cfg)
+            })
+            .await?;
 
         let now = self.clock.now();
         let user_id = UserId::new(format!("usr_{}", Uuid::new_v4().simple()))?;
@@ -335,11 +486,11 @@ impl AuthService {
         };
 
         let password_clone = password.clone();
-        let verified = tokio::task::spawn_blocking(move || {
-            verify_password_argon2id(password_clone.expose_secret(), &stored_hash)
-        })
-        .await
-        .map_err(|err| ServerError::Internal(format!("password verify worker failed: {err}")))??;
+        let verified = self
+            .run_argon2_blocking("password verify", move || {
+                verify_password_argon2id(password_clone.expose_secret(), &stored_hash)
+            })
+            .await?;
 
         let Some(account) = account_opt else {
             return Err(ServerError::InvalidCredentials);
@@ -379,7 +530,16 @@ impl AuthService {
             created_at: now,
             last_refreshed_at: None,
         };
-        self.store.create_session(session).await?;
+        self.store
+            .create_session(
+                session,
+                account.credentials_version,
+                SessionCreationLimits {
+                    max_active_per_user: self.config.max_active_sessions_per_user,
+                    max_retained_per_user: self.config.max_retained_sessions_per_user,
+                },
+            )
+            .await?;
 
         let totp_enrolled = self
             .store
@@ -651,14 +811,21 @@ impl AuthService {
         }
     }
 
-    /// Verifies the current password, rotates to a new Argon2id hash with a
-    /// fresh random per-user salt, and revokes all other active sessions.
+    /// Verifies the current password, rotates to a new `Argon2id` hash with a
+    /// fresh random per-user salt under atomic `credentials_version` + live
+    /// confirmed-TOTP step-up guards, and revokes all other active sessions.
     pub async fn rotate_credentials(
         &self,
         claims: &SessionClaims,
         current_password: &SecretString,
         new_password: &SecretString,
+        step_up_assertion_id: Option<Uuid>,
     ) -> Result<CredentialRotationResult, ServerError> {
+        let raw_current = current_password.expose_secret();
+        if raw_current.is_empty() || raw_current.len() > MAX_PASSWORD_LEN {
+            return Err(ServerError::InvalidCredentials);
+        }
+
         validate_password_policy(new_password.expose_secret())?;
 
         if current_password == new_password {
@@ -674,13 +841,19 @@ impl AuthService {
             .await?
             .ok_or_else(|| ServerError::NotFound("account not found".to_owned()))?;
 
+        if account.status != AccountStatus::Active {
+            return Err(ServerError::AccountInactive {
+                status: account.status,
+            });
+        }
+
         let stored_hash = account.password_hash.clone();
         let current_clone = current_password.clone();
-        let verified = tokio::task::spawn_blocking(move || {
-            verify_password_argon2id(current_clone.expose_secret(), &stored_hash)
-        })
-        .await
-        .map_err(|err| ServerError::Internal(format!("password verify worker failed: {err}")))??;
+        let verified = self
+            .run_argon2_blocking("password verify", move || {
+                verify_password_argon2id(current_clone.expose_secret(), &stored_hash)
+            })
+            .await?;
 
         if !verified {
             return Err(ServerError::InvalidCredentials);
@@ -688,16 +861,23 @@ impl AuthService {
 
         let new_clone = new_password.clone();
         let argon2_cfg = self.config.argon2;
-        let new_hash = tokio::task::spawn_blocking(move || {
-            hash_password_argon2id(new_clone.expose_secret(), argon2_cfg)
-        })
-        .await
-        .map_err(|err| ServerError::Internal(format!("password hashing worker failed: {err}")))??;
+        let new_hash = self
+            .run_argon2_blocking("password hashing", move || {
+                hash_password_argon2id(new_clone.expose_secret(), argon2_cfg)
+            })
+            .await?;
 
         let now = self.clock.now();
         let (credentials_version, revoked_other_sessions) = self
             .store
-            .rotate_password_hash(&claims.user_id, new_hash, claims.session_id, now)
+            .rotate_password_hash(PasswordRotation {
+                user_id: claims.user_id.clone(),
+                expected_credentials_version: account.credentials_version,
+                new_password_hash: new_hash,
+                keep_session_id: claims.session_id,
+                step_up_assertion_id,
+                now,
+            })
             .await?;
 
         tracing::info!(
@@ -842,5 +1022,200 @@ mod tests {
         assert!(!debug_str.contains("super_secret_access_token_xyz"));
         assert!(!debug_str.contains("super_secret_refresh_token_abc"));
         assert!(debug_str.contains("REDACTED"));
+    }
+
+    #[tokio::test]
+    async fn argon2_admission_semaphore_rejects_with_429_when_saturated_and_recovers() {
+        use crate::store::{InMemoryIdentityStore, TestClock};
+
+        let mut cfg = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5a".repeat(32))
+        })
+        .unwrap();
+        cfg.argon2 = Argon2Config::fast_for_tests();
+        cfg.argon2_max_concurrency = 1;
+        cfg.argon2_max_queue_waiters = 0;
+        cfg.argon2_queue_wait_ms = 0;
+
+        let store = Arc::new(InMemoryIdentityStore::new());
+        let clock = Arc::new(TestClock::new(Utc::now()));
+        let auth = AuthService::new(Arc::new(cfg), store, clock).unwrap();
+
+        let pw = SecretString::new("VeryStrongPassword!123");
+        let registered = auth
+            .register("sat_user@veil.test", &pw, AccountRole::User)
+            .await
+            .unwrap();
+        let user_id = UserId::new(registered.user_id).unwrap();
+
+        // Hold the sole semaphore permit to deterministically saturate Argon2id admission.
+        let held_permit = Arc::clone(&auth.argon2_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+
+        let reg_err = auth
+            .register("sat_user_2@veil.test", &pw, AccountRole::User)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            reg_err,
+            ServerError::TooManyRequests {
+                code: "AUTH_BUSY",
+                retry_after_secs: 1,
+                ..
+            }
+        ));
+
+        let login_err = auth.login("sat_user@veil.test", &pw).await.unwrap_err();
+        assert!(matches!(
+            login_err,
+            ServerError::TooManyRequests {
+                code: "AUTH_BUSY",
+                retry_after_secs: 1,
+                ..
+            }
+        ));
+
+        // Unknown-user login also respects the concurrency cap before running dummy verification.
+        let unknown_busy = auth.login("unknown_user@veil.test", &pw).await.unwrap_err();
+        assert!(matches!(
+            unknown_busy,
+            ServerError::TooManyRequests {
+                code: "AUTH_BUSY",
+                retry_after_secs: 1,
+                ..
+            }
+        ));
+
+        let verify_err = auth
+            .verify_current_password(&user_id, &pw)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            verify_err,
+            ServerError::TooManyRequests {
+                code: "AUTH_BUSY",
+                retry_after_secs: 1,
+                ..
+            }
+        ));
+
+        // Release permit -> admitted requests succeed and unknown user fails with InvalidCredentials.
+        drop(held_permit);
+        auth.verify_current_password(&user_id, &pw).await.unwrap();
+        assert!(matches!(
+            auth.login("unknown_user@veil.test", &pw).await,
+            Err(ServerError::InvalidCredentials)
+        ));
+    }
+
+    #[tokio::test]
+    async fn argon2_bounded_waiter_queue_rejects_overflow_immediately() {
+        use crate::store::{InMemoryIdentityStore, TestClock};
+
+        let mut cfg = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5a".repeat(32))
+        })
+        .unwrap();
+        cfg.argon2 = Argon2Config::fast_for_tests();
+        cfg.argon2_max_concurrency = 1;
+        cfg.argon2_max_queue_waiters = 1;
+        cfg.argon2_queue_wait_ms = 5_000;
+
+        let store = Arc::new(InMemoryIdentityStore::new());
+        let clock = Arc::new(TestClock::new(Utc::now()));
+        let auth = Arc::new(AuthService::new(Arc::new(cfg), store, clock).unwrap());
+
+        let held_permit = Arc::clone(&auth.argon2_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+
+        // Spawn 1 waiter to occupy the sole waiter slot.
+        let auth_waiter = Arc::clone(&auth);
+        let waiter_task = tokio::spawn(async move {
+            let pw = SecretString::new("WaiterStrongPass!123");
+            auth_waiter.login("missing@veil.test", &pw).await
+        });
+
+        // Wait briefly until the waiter increments argon2_queued_waiters.
+        for _ in 0..50 {
+            if auth.argon2_queued_waiters.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(auth.argon2_queued_waiters.load(Ordering::Acquire), 1);
+
+        // Second waiter MUST immediately fail fast with 429 AUTH_BUSY (not wait 5 seconds).
+        let overflow_err = auth
+            .login(
+                "missing2@veil.test",
+                &SecretString::new("OverflowStrongPass!1"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            overflow_err,
+            ServerError::TooManyRequests {
+                code: "AUTH_BUSY",
+                retry_after_secs: 1,
+                ..
+            }
+        ));
+
+        // Release permit so waiter completes cleanly and releases its waiter counter.
+        drop(held_permit);
+        assert!(matches!(
+            waiter_task.await.unwrap(),
+            Err(ServerError::InvalidCredentials)
+        ));
+        assert_eq!(auth.argon2_queued_waiters.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn rotate_credentials_rejects_empty_and_oversized_current_password_before_argon2() {
+        use crate::store::{InMemoryIdentityStore, TestClock};
+
+        let mut cfg = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5a".repeat(32))
+        })
+        .unwrap();
+        cfg.argon2 = Argon2Config::fast_for_tests();
+        cfg.argon2_max_concurrency = 1;
+        cfg.argon2_max_queue_waiters = 0;
+        cfg.argon2_queue_wait_ms = 0;
+
+        let store = Arc::new(InMemoryIdentityStore::new());
+        let clock = Arc::new(TestClock::new(Utc::now()));
+        let auth = AuthService::new(Arc::new(cfg), store, clock).unwrap();
+
+        let pw = SecretString::new("RotateLenStrongPass!1");
+        auth.register("rot_len@veil.test", &pw, AccountRole::User)
+            .await
+            .unwrap();
+        let issued = auth.login("rot_len@veil.test", &pw).await.unwrap();
+        let claims = auth
+            .authenticate_access_token(&issued.access_token)
+            .await
+            .unwrap();
+
+        // Hold the sole Argon2id permit so any Argon2id call would return 429 AUTH_BUSY instead.
+        let _held_permit = Arc::clone(&auth.argon2_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+
+        let new_pw = SecretString::new("RotateLenNewStrongPass!2");
+        let empty_err = auth
+            .rotate_credentials(&claims, &SecretString::new(""), &new_pw, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_err, ServerError::InvalidCredentials));
+
+        let oversized_current = SecretString::new("A".repeat(MAX_PASSWORD_LEN + 1));
+        let oversized_err = auth
+            .rotate_credentials(&claims, &oversized_current, &new_pw, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(oversized_err, ServerError::InvalidCredentials));
     }
 }

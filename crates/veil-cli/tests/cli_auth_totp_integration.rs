@@ -135,7 +135,10 @@ impl TestHarness {
         let key_vault = Arc::new(InMemoryKeyVaultStore::new());
         let audit_store = Arc::new(InMemoryAuditStore::new());
 
-        let mut config = ServerConfig::from_lookup(|_| None).unwrap();
+        let mut config = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "5a".repeat(32))
+        })
+        .unwrap();
         config.argon2 = Argon2Config::fast_for_tests();
         config.totp_encryption_key = SecretBytes32::new([0x5a; 32]);
         config.using_dev_totp_key = false;
@@ -333,12 +336,18 @@ async fn end_to_end_register_login_totp_device_enroll_whoami_and_zero_leakage() 
     let access_token = initial_session.access_token.expose_secret().to_owned();
     let refresh_token = initial_session.refresh_token.expose_secret().to_owned();
 
-    // 3. Initiate TOTP enrollment.
+    // 3. Initiate TOTP enrollment (requires fresh primary-factor password).
+    let mut enroll_in = ScriptedSecretInput::from_stdin_lines([password]);
     let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
     let enroll_out = harness
-        .run(&["--json", "totp", "enroll"], &mut empty_in)
+        .run(
+            &["--json", "totp", "enroll", "--password-stdin"],
+            &mut enroll_in,
+        )
         .await
         .unwrap();
+    assert!(!enroll_out.stdout.contains(password));
+    assert!(!enroll_out.stderr.contains(password));
     let enroll_json = enroll_out.json();
     let otpauth_uri = enroll_json["otpauth_uri"].as_str().unwrap().to_owned();
     let secret_base32 = enroll_json["secret_base32"].as_str().unwrap().to_owned();
@@ -641,9 +650,13 @@ async fn rejects_missing_wrong_and_replayed_totp_during_login_step_up_and_device
         .await
         .unwrap();
 
+    let mut enroll_in = ScriptedSecretInput::from_stdin_lines([password]);
     let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
     let enroll_out = harness
-        .run(&["--json", "totp", "enroll"], &mut empty_in)
+        .run(
+            &["--json", "totp", "enroll", "--password-stdin"],
+            &mut enroll_in,
+        )
         .await
         .unwrap();
     let secret_base32 = enroll_out.json()["secret_base32"]
@@ -1023,16 +1036,18 @@ async fn binary_subprocess_end_to_end_via_stdin_pipes() {
     assert!(ok, "login failed: {err}");
     assert!(!out.contains(password) && !err.contains(password));
 
-    // TOTP enroll
+    // TOTP enroll (requires current password via --password-stdin)
     let (ok, out, err) = exec_bin(
         bin,
         &harness.server_url,
         &config_dir,
-        &["totp", "enroll"],
-        None,
+        &["totp", "enroll", "--password-stdin"],
+        Some(&format!("{password}\n")),
     )
     .await;
     assert!(ok, "totp enroll failed: {err}");
+    assert!(!out.contains(password));
+    assert!(!err.contains(password));
     let enroll_val: Value = serde_json::from_str(&out).unwrap();
     let secret_b32 = enroll_val["secret_base32"].as_str().unwrap();
 
@@ -1111,9 +1126,10 @@ async fn human_readable_flow_and_device_revoke_leaks_zero_secrets() {
     let access_token = session.access_token.expose_secret().to_owned();
     let refresh_token = session.refresh_token.expose_secret().to_owned();
 
+    let mut enroll_in = ScriptedSecretInput::from_stdin_lines([password]);
     let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
     let enroll_out = harness
-        .run(&["totp", "enroll"], &mut empty_in)
+        .run(&["totp", "enroll", "--password-stdin"], &mut enroll_in)
         .await
         .unwrap();
     assert!(enroll_out.stdout.contains("otpauth_uri:"));
@@ -1390,9 +1406,13 @@ async fn interactive_device_enroll_and_revoke_refresh_expired_and_missing_step_u
         .await
         .unwrap();
 
+    let mut enroll_in = ScriptedSecretInput::from_stdin_lines([password]);
     let mut empty_in = ScriptedSecretInput::from_stdin_lines(Vec::<String>::new());
     let enroll_out = harness
-        .run(&["--json", "totp", "enroll"], &mut empty_in)
+        .run(
+            &["--json", "totp", "enroll", "--password-stdin"],
+            &mut enroll_in,
+        )
         .await
         .unwrap();
     let secret_base32 = enroll_out.json()["secret_base32"]
@@ -1553,4 +1573,82 @@ async fn logout_revokes_via_refresh_token_after_access_expiry_and_reports_local_
         .unwrap();
     assert_eq!(json_out.json()["session_revoked"], false);
     assert_eq!(json_out.json()["local_session_cleared"], true);
+}
+
+#[tokio::test]
+async fn totp_enroll_cli_rejects_wrong_password_and_accepts_interactive_hidden_prompt() {
+    let harness = TestHarness::spawn().await;
+    let password = "TotpCliPrimaryAuth!2026";
+
+    let mut reg_in = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &[
+                "--json",
+                "register",
+                "--email",
+                "totp_cli_pw@veil.test",
+                "--password-stdin",
+            ],
+            &mut reg_in,
+        )
+        .await
+        .unwrap();
+
+    let mut login_in = ScriptedSecretInput::from_stdin_lines([password]);
+    harness
+        .run(
+            &[
+                "--json",
+                "login",
+                "--email",
+                "totp_cli_pw@veil.test",
+                "--password-stdin",
+            ],
+            &mut login_in,
+        )
+        .await
+        .unwrap();
+
+    // 1. Wrong password via --password-stdin fails with server 401 INVALID_CREDENTIALS.
+    let mut wrong_in = ScriptedSecretInput::from_stdin_lines(["WrongAccountPass!999"]);
+    let wrong_err = harness
+        .run(
+            &["--json", "totp", "enroll", "--password-stdin"],
+            &mut wrong_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            wrong_err,
+            CliError::Server {
+                status: 401,
+                ref code,
+                ..
+            } if code == "INVALID_CREDENTIALS"
+        ),
+        "expected 401 INVALID_CREDENTIALS, got {wrong_err:?}"
+    );
+
+    // 2. Empty stdin password fails closed locally with InvalidInput.
+    let mut blank_in = ScriptedSecretInput::from_stdin_lines([""]);
+    let blank_err = harness
+        .run(
+            &["--json", "totp", "enroll", "--password-stdin"],
+            &mut blank_in,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(blank_err, CliError::InvalidInput(_)));
+
+    // 3. Interactive hidden prompt succeeds without --password-stdin.
+    let mut interactive_in = ScriptedSecretInput::from_interactive_lines([password]);
+    let ok_out = harness
+        .run(&["--json", "totp", "enroll"], &mut interactive_in)
+        .await
+        .unwrap();
+    assert!(ok_out.json()["secret_base32"].as_str().is_some());
+    assert!(!ok_out.stdout.contains(password));
+    assert!(!ok_out.stderr.contains(password));
 }

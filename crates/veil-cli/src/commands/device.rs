@@ -5,7 +5,7 @@ use serde::Serialize;
 use veil_core::{DeviceId, UserId};
 
 use crate::client::{DeviceKeyDto, DeviceRevokeDto};
-use crate::commands::CommandContext;
+use crate::commands::{CommandContext, sanitize_terminal_text};
 use crate::error::CliError;
 use crate::keystore::EncryptedDeviceKeystore;
 use crate::{DeviceEnrollArgs, DeviceRevokeArgs};
@@ -287,12 +287,36 @@ fn render_device_enroll_output(
     }
 
     writeln!(ctx.stdout, "Enrolled device:")?;
-    writeln!(ctx.stdout, "  device_id:     {}", output.device_id)?;
-    writeln!(ctx.stdout, "  user_id:       {}", output.user_id)?;
-    writeln!(ctx.stdout, "  algorithm:     {}", output.algorithm)?;
-    writeln!(ctx.stdout, "  trust_posture: {}", output.trust_posture)?;
-    writeln!(ctx.stdout, "  status:        {}", output.status)?;
-    writeln!(ctx.stdout, "  public_key:    {}", output.public_key_b64)?;
+    writeln!(
+        ctx.stdout,
+        "  device_id:     {}",
+        sanitize_terminal_text(&output.device_id)
+    )?;
+    writeln!(
+        ctx.stdout,
+        "  user_id:       {}",
+        sanitize_terminal_text(&output.user_id)
+    )?;
+    writeln!(
+        ctx.stdout,
+        "  algorithm:     {}",
+        sanitize_terminal_text(&output.algorithm)
+    )?;
+    writeln!(
+        ctx.stdout,
+        "  trust_posture: {}",
+        sanitize_terminal_text(&output.trust_posture)
+    )?;
+    writeln!(
+        ctx.stdout,
+        "  status:        {}",
+        sanitize_terminal_text(&output.status)
+    )?;
+    writeln!(
+        ctx.stdout,
+        "  public_key:    {}",
+        sanitize_terminal_text(&output.public_key_b64)
+    )?;
     if output.public_key_mlkem768_b64.is_some() {
         writeln!(
             ctx.stdout,
@@ -300,9 +324,17 @@ fn render_device_enroll_output(
         )?;
     }
     if let Some(label) = &output.label {
-        writeln!(ctx.stdout, "  label:         {label}")?;
+        writeln!(
+            ctx.stdout,
+            "  label:         {}",
+            sanitize_terminal_text(label)
+        )?;
     }
-    writeln!(ctx.stdout, "  keystore:      {}", output.keystore_path)?;
+    writeln!(
+        ctx.stdout,
+        "  keystore:      {}",
+        sanitize_terminal_text(&output.keystore_path)
+    )?;
     ctx.stdout.flush()?;
     Ok(())
 }
@@ -336,7 +368,10 @@ pub async fn list(ctx: &mut CommandContext<'_>) -> Result<DeviceListOutput, CliE
             writeln!(
                 ctx.stdout,
                 "  - {} | {} | {} | {}{marker}",
-                dev.device_id, dev.algorithm, dev.trust_posture, dev.status
+                sanitize_terminal_text(&dev.device_id),
+                sanitize_terminal_text(&dev.algorithm),
+                sanitize_terminal_text(&dev.trust_posture),
+                sanitize_terminal_text(&dev.status)
             )?;
         }
         ctx.stdout.flush()?;
@@ -389,7 +424,9 @@ pub async fn revoke(
         writeln!(
             ctx.stdout,
             "Revoked device `{}` (status: {}, revoked_envelopes: {}).",
-            revoked.device_id, revoked.status, revoked.revoked_envelopes
+            sanitize_terminal_text(&revoked.device_id),
+            sanitize_terminal_text(&revoked.status),
+            revoked.revoked_envelopes
         )?;
         ctx.stdout.flush()?;
     }

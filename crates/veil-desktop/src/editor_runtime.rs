@@ -47,7 +47,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::DesktopError;
 use crate::ooxml::{
-    self, MAX_XLSX_COLS, MAX_XLSX_ROWS, MAX_XLSX_TOTAL_CELLS, MAX_ZIP_ENTRIES, OoxmlPatchHint,
+    self, MAX_DOCX_PARAGRAPHS, MAX_PPTX_SLIDES, MAX_XLSX_COLS, MAX_XLSX_ROWS, MAX_XLSX_SHEETS,
+    MAX_XLSX_TOTAL_CELLS, MAX_XLSX_TOTAL_ROWS, MAX_ZIP_ENTRIES, OoxmlPatchHint,
 };
 use crate::sandbox_posture::{SandboxPostureManager, SandboxSecurityConfig};
 use crate::state::DesktopAppState;
@@ -4059,6 +4060,11 @@ fn apply_docx_edit(
 ) -> Result<(), DesktopError> {
     match op {
         EditorEditOperation::SetDocxParagraphs { paragraphs } => {
+            if paragraphs.len() > MAX_DOCX_PARAGRAPHS {
+                return Err(DesktopError::InvalidInput(format!(
+                    "docx document exceeds maximum paragraph count ({MAX_DOCX_PARAGRAPHS})"
+                )));
+            }
             doc.zeroize_contents();
             doc.paragraphs = std::mem::take(paragraphs);
             Ok(())
@@ -4076,6 +4082,11 @@ fn apply_docx_edit(
             Ok(())
         }
         EditorEditOperation::AppendDocxParagraph { text } => {
+            if doc.paragraphs.len() >= MAX_DOCX_PARAGRAPHS {
+                return Err(DesktopError::InvalidInput(format!(
+                    "docx document exceeds maximum paragraph count ({MAX_DOCX_PARAGRAPHS})"
+                )));
+            }
             doc.paragraphs.push(std::mem::take(text));
             Ok(())
         }
@@ -4114,6 +4125,7 @@ fn apply_xlsx_edit(
                     "xlsx cell coordinates exceed supported in-memory grid bounds".to_owned(),
                 ));
             }
+            let existing_total_rows: usize = wb.sheets.iter().map(|s| s.rows.len()).sum();
             let existing_total_cells: usize = wb
                 .sheets
                 .iter()
@@ -4126,6 +4138,12 @@ fn apply_xlsx_edit(
                     wb.sheets.len()
                 )));
             };
+            let added_rows = (row_idx + 1).saturating_sub(sheet.rows.len());
+            if existing_total_rows.saturating_add(added_rows) > MAX_XLSX_TOTAL_ROWS {
+                return Err(DesktopError::InvalidInput(format!(
+                    "xlsx workbook exceeds maximum in-memory row budget ({MAX_XLSX_TOTAL_ROWS})"
+                )));
+            }
             let existing_row_len = sheet.rows.get(row_idx).map_or(0, Vec::len);
             let added_cells = (col_idx + 1).saturating_sub(existing_row_len);
             if existing_total_cells.saturating_add(added_cells) > MAX_XLSX_TOTAL_CELLS {
@@ -4145,9 +4163,27 @@ fn apply_xlsx_edit(
             Ok(())
         }
         EditorEditOperation::AddXlsxSheet { name } => {
-            if wb.sheets.len() >= MAX_OOXML_PARTS_PER_ARCHIVE {
+            let max_sheets = MAX_XLSX_SHEETS.min(MAX_OOXML_PARTS_PER_ARCHIVE);
+            if wb.sheets.len() >= max_sheets {
                 return Err(DesktopError::InvalidInput(format!(
-                    "xlsx workbook exceeds maximum worksheet count ({MAX_OOXML_PARTS_PER_ARCHIVE})"
+                    "xlsx workbook exceeds maximum worksheet count ({max_sheets})"
+                )));
+            }
+            let existing_total_rows: usize = wb.sheets.iter().map(|s| s.rows.len()).sum();
+            if existing_total_rows.saturating_add(1) > MAX_XLSX_TOTAL_ROWS {
+                return Err(DesktopError::InvalidInput(format!(
+                    "xlsx workbook exceeds maximum in-memory row budget ({MAX_XLSX_TOTAL_ROWS})"
+                )));
+            }
+            let existing_total_cells: usize = wb
+                .sheets
+                .iter()
+                .flat_map(|s| s.rows.iter())
+                .map(Vec::len)
+                .sum();
+            if existing_total_cells.saturating_add(1) > MAX_XLSX_TOTAL_CELLS {
+                return Err(DesktopError::InvalidInput(format!(
+                    "xlsx workbook exceeds maximum in-memory cell budget ({MAX_XLSX_TOTAL_CELLS})"
                 )));
             }
             let trimmed = name.trim();
@@ -4189,9 +4225,10 @@ fn apply_pptx_edit(
             Ok(())
         }
         EditorEditOperation::AddPptxSlide { title, body } => {
-            if deck.slides.len() >= MAX_OOXML_PARTS_PER_ARCHIVE {
+            let max_slides = MAX_PPTX_SLIDES.min(MAX_OOXML_PARTS_PER_ARCHIVE);
+            if deck.slides.len() >= max_slides {
                 return Err(DesktopError::InvalidInput(format!(
-                    "pptx deck exceeds maximum slide count ({MAX_OOXML_PARTS_PER_ARCHIVE})"
+                    "pptx deck exceeds maximum slide count ({max_slides})"
                 )));
             }
             deck.slides.push(PptxSlide {
@@ -4893,6 +4930,66 @@ mod tests {
                 EditorEditOperation::AddPptxSlide {
                     title: "Overflow".to_owned(),
                     body: String::new(),
+                }
+            ),
+            Err(DesktopError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn live_edit_operations_enforce_ooxml_structural_cap_parity() {
+        // Live edit parity with ooxml.rs structural limits (MAX_XLSX_SHEETS, MAX_XLSX_TOTAL_ROWS, MAX_DOCX_PARAGRAPHS)
+        let mut xlsx_sheet_cap = EditableDocumentContent::Xlsx(XlsxDocument {
+            sheets: (0..MAX_XLSX_SHEETS)
+                .map(|i| XlsxSheet {
+                    name: format!("S{i}"),
+                    rows: Vec::new(),
+                })
+                .collect(),
+        });
+        assert!(matches!(
+            apply_edit_operation(
+                &mut xlsx_sheet_cap,
+                EditorEditOperation::AddXlsxSheet {
+                    name: "Over128".to_owned()
+                }
+            ),
+            Err(DesktopError::InvalidInput(_))
+        ));
+
+        let mut xlsx_row_cap = EditableDocumentContent::Xlsx(XlsxDocument {
+            sheets: (0..6)
+                .map(|i| XlsxSheet {
+                    name: format!("R{i}"),
+                    rows: if i < 5 {
+                        vec![Vec::new(); MAX_XLSX_ROWS]
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect(),
+        });
+        assert!(matches!(
+            apply_edit_operation(
+                &mut xlsx_row_cap,
+                EditorEditOperation::SetXlsxCell {
+                    sheet_index: 5,
+                    row: 0,
+                    col: 0,
+                    value: "x".to_owned(),
+                }
+            ),
+            Err(DesktopError::InvalidInput(_))
+        ));
+
+        let mut docx_para_cap = EditableDocumentContent::Docx(DocxDocument {
+            paragraphs: vec![String::new(); MAX_DOCX_PARAGRAPHS],
+        });
+        assert!(matches!(
+            apply_edit_operation(
+                &mut docx_para_cap,
+                EditorEditOperation::AppendDocxParagraph {
+                    text: "overflow".to_owned()
                 }
             ),
             Err(DesktopError::InvalidInput(_))

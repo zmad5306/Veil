@@ -45,6 +45,54 @@ pub const DEFAULT_CAPABILITY_CLAIM_TTL_SECS: i64 = 300;
 /// Default ephemeral key-exchange retrieval session lifetime (60 seconds).
 pub const DEFAULT_EXCHANGE_SESSION_TTL_SECS: i64 = 60;
 
+/// Default maximum concurrent `Argon2id` hash/verify worker operations.
+pub const DEFAULT_ARGON2_MAX_CONCURRENCY: usize = 4;
+
+/// Default maximum requests permitted to wait in the `Argon2id` admission queue
+/// before failing fast with HTTP `429 Too Many Requests`.
+pub const DEFAULT_ARGON2_MAX_QUEUE_WAITERS: usize = 16;
+
+/// Default maximum wait time in milliseconds for an `Argon2id` semaphore permit.
+pub const DEFAULT_ARGON2_QUEUE_WAIT_MS: u64 = 250;
+
+/// Default per-source rate-limit ceiling for password-verifying authentication
+/// endpoints (`/v1/auth/login`, `/v1/auth/register`, `/v1/admin/bootstrap`,
+/// `/v1/auth/rotate-credentials`, `/v1/auth/totp/enroll`) per window.
+pub const DEFAULT_AUTH_RATE_LIMIT_MAX_REQUESTS: u32 = 30;
+
+/// Default per-source authentication rate-limit window duration in seconds.
+pub const DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECS: i64 = 60;
+
+/// Maximum permitted duration in seconds (365 days) for configured TTL and
+/// rate-limit window environment variables so `chrono::TimeDelta` and
+/// `DateTime<Utc>` arithmetic cannot overflow or panic at runtime.
+pub const MAX_CONFIG_DURATION_SECS: i64 = 365 * 86_400;
+
+/// Default pending TOTP enrollment confirmation deadline in seconds (10 minutes).
+pub const DEFAULT_TOTP_PENDING_ENROLLMENT_TTL_SECS: i64 = 600;
+
+/// Default maximum concurrent active (unrevoked, unexpired) sessions per user.
+pub const DEFAULT_MAX_ACTIVE_SESSIONS_PER_USER: usize = 16;
+
+/// Default maximum total retained session rows (active + inactive) per user.
+pub const DEFAULT_MAX_RETAINED_SESSIONS_PER_USER: usize = 64;
+
+/// Default maximum registered device keys permitted per user account.
+pub const DEFAULT_MAX_DEVICES_PER_USER: usize = 64;
+
+/// Default maximum tracked ephemeral key-exchange sessions across the store.
+pub const DEFAULT_MAX_EXCHANGE_SESSIONS: usize = crate::capability::MAX_CACHED_EXCHANGE_SESSIONS;
+
+/// Default maximum concurrent active ephemeral key-exchange sessions per user.
+pub const DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER: usize =
+    crate::capability::DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER;
+
+/// Default per-principal burst of denied-request audit events per window before throttling.
+pub const DEFAULT_AUDIT_DENIAL_BURST: u32 = 10;
+
+/// Default denied-request audit throttle window duration in seconds.
+pub const DEFAULT_AUDIT_DENIAL_WINDOW_SECS: i64 = 60;
+
 /// OWASP-aligned memory-hard Argon2id parameters for password hashing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Config {
@@ -178,8 +226,34 @@ pub struct ServerConfig {
     /// HTTP `400 PQ_HYBRID_KEM_REQUIRED`. Defaults to `false` for backward-compatible rolling
     /// migration.
     pub require_pq_hybrid_kem: bool,
-    /// Memory-hard Argon2id parameters for password hashing.
+    /// Memory-hard `Argon2id` parameters for password hashing.
     pub argon2: Argon2Config,
+    /// Maximum concurrent `Argon2id` hash/verify operations (`VEIL_ARGON2_MAX_CONCURRENCY`).
+    pub argon2_max_concurrency: usize,
+    /// Maximum waiters permitted in the `Argon2id` admission queue (`VEIL_ARGON2_MAX_QUEUE_WAITERS`).
+    pub argon2_max_queue_waiters: usize,
+    /// Maximum wait duration in milliseconds for an `Argon2id` permit (`VEIL_ARGON2_QUEUE_WAIT_MS`).
+    pub argon2_queue_wait_ms: u64,
+    /// Per-source authentication rate limit per window (`VEIL_AUTH_RATE_LIMIT_MAX_REQUESTS`).
+    pub auth_rate_limit_max_requests: u32,
+    /// Per-source authentication rate-limit window in seconds (`VEIL_AUTH_RATE_LIMIT_WINDOW_SECS`).
+    pub auth_rate_limit_window_secs: i64,
+    /// Pending TOTP enrollment confirmation TTL in seconds (`VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS`).
+    pub totp_pending_enrollment_ttl_secs: i64,
+    /// Maximum active (unrevoked, unexpired) sessions per user (`VEIL_MAX_ACTIVE_SESSIONS_PER_USER`).
+    pub max_active_sessions_per_user: usize,
+    /// Maximum retained session rows per user (`VEIL_MAX_RETAINED_SESSIONS_PER_USER`).
+    pub max_retained_sessions_per_user: usize,
+    /// Maximum registered device keys per user (`VEIL_MAX_DEVICES_PER_USER`).
+    pub max_devices_per_user: usize,
+    /// Maximum tracked ephemeral exchange sessions (`VEIL_MAX_EXCHANGE_SESSIONS`).
+    pub max_exchange_sessions: usize,
+    /// Maximum concurrent active ephemeral exchange sessions per user (`VEIL_MAX_EXCHANGE_SESSIONS_PER_USER`).
+    pub max_exchange_sessions_per_user: usize,
+    /// Per-principal denied-request audit burst before throttling (`VEIL_AUDIT_DENIAL_BURST`).
+    pub audit_denial_burst: u32,
+    /// Per-principal denied-request audit throttle window in seconds (`VEIL_AUDIT_DENIAL_WINDOW_SECS`).
+    pub audit_denial_window_secs: i64,
 }
 
 impl ServerConfig {
@@ -205,21 +279,38 @@ impl ServerConfig {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_DEV_DATABASE_URL.to_owned());
 
+        let allow_insecure_dev_defaults = parse_bool_flag(
+            "VEIL_ALLOW_INSECURE_DEV_DEFAULTS",
+            lookup("VEIL_ALLOW_INSECURE_DEV_DEFAULTS").as_deref(),
+        )?;
+
+        let dev_default_totp_key = parse_hex_key32(
+            "DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX",
+            DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX,
+        )?;
+        let zero_totp_key = SecretBytes32::new([0u8; 32]);
+
         let (totp_encryption_key, using_dev_totp_key) = if let Some(raw_hex) =
             lookup("VEIL_TOTP_ENCRYPTION_KEY").filter(|v| !v.trim().is_empty())
         {
-            (
-                parse_hex_key32("VEIL_TOTP_ENCRYPTION_KEY", &raw_hex)?,
-                false,
-            )
+            let parsed = parse_hex_key32("VEIL_TOTP_ENCRYPTION_KEY", &raw_hex)?;
+            let is_insecure_key = parsed == zero_totp_key || parsed == dev_default_totp_key;
+            if is_insecure_key && !allow_insecure_dev_defaults {
+                return Err(CoreError::InvalidConfig(
+                    "VEIL_TOTP_ENCRYPTION_KEY must not be all-zero or the public development default key \
+                     (set VEIL_ALLOW_INSECURE_DEV_DEFAULTS=true only for isolated local development)"
+                        .to_owned(),
+                ));
+            }
+            (parsed, is_insecure_key)
+        } else if allow_insecure_dev_defaults {
+            (dev_default_totp_key, true)
         } else {
-            (
-                parse_hex_key32(
-                    "DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX",
-                    DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX,
-                )?,
-                true,
-            )
+            return Err(CoreError::InvalidConfig(
+                "VEIL_TOTP_ENCRYPTION_KEY must be set to a 64-hex-char (256-bit) key \
+                 (or set VEIL_ALLOW_INSECURE_DEV_DEFAULTS=true for isolated local development only)"
+                    .to_owned(),
+            ));
         };
 
         let totp_issuer = lookup("VEIL_TOTP_ISSUER")
@@ -289,6 +380,79 @@ impl ServerConfig {
             lookup("VEIL_REQUIRE_PQ_HYBRID_KEM").as_deref(),
         )?;
 
+        let argon2_max_concurrency = parse_positive_usize(
+            "VEIL_ARGON2_MAX_CONCURRENCY",
+            lookup("VEIL_ARGON2_MAX_CONCURRENCY").as_deref(),
+            DEFAULT_ARGON2_MAX_CONCURRENCY,
+        )?;
+        let argon2_max_queue_waiters = parse_non_negative_usize(
+            "VEIL_ARGON2_MAX_QUEUE_WAITERS",
+            lookup("VEIL_ARGON2_MAX_QUEUE_WAITERS").as_deref(),
+            DEFAULT_ARGON2_MAX_QUEUE_WAITERS,
+        )?;
+        let argon2_queue_wait_ms = parse_non_negative_u64(
+            "VEIL_ARGON2_QUEUE_WAIT_MS",
+            lookup("VEIL_ARGON2_QUEUE_WAIT_MS").as_deref(),
+            DEFAULT_ARGON2_QUEUE_WAIT_MS,
+        )?;
+        let auth_rate_limit_max_requests = parse_positive_u32(
+            "VEIL_AUTH_RATE_LIMIT_MAX_REQUESTS",
+            lookup("VEIL_AUTH_RATE_LIMIT_MAX_REQUESTS").as_deref(),
+            DEFAULT_AUTH_RATE_LIMIT_MAX_REQUESTS,
+        )?;
+        let auth_rate_limit_window_secs = parse_positive_i64(
+            "VEIL_AUTH_RATE_LIMIT_WINDOW_SECS",
+            lookup("VEIL_AUTH_RATE_LIMIT_WINDOW_SECS").as_deref(),
+            DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECS,
+        )?;
+        let totp_pending_enrollment_ttl_secs = parse_positive_i64(
+            "VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS",
+            lookup("VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS").as_deref(),
+            DEFAULT_TOTP_PENDING_ENROLLMENT_TTL_SECS,
+        )?;
+        let max_active_sessions_per_user = parse_positive_usize(
+            "VEIL_MAX_ACTIVE_SESSIONS_PER_USER",
+            lookup("VEIL_MAX_ACTIVE_SESSIONS_PER_USER").as_deref(),
+            DEFAULT_MAX_ACTIVE_SESSIONS_PER_USER,
+        )?;
+        let max_retained_sessions_per_user = parse_positive_usize(
+            "VEIL_MAX_RETAINED_SESSIONS_PER_USER",
+            lookup("VEIL_MAX_RETAINED_SESSIONS_PER_USER").as_deref(),
+            DEFAULT_MAX_RETAINED_SESSIONS_PER_USER,
+        )?;
+        if max_retained_sessions_per_user < max_active_sessions_per_user {
+            return Err(CoreError::InvalidConfig(
+                "VEIL_MAX_RETAINED_SESSIONS_PER_USER must be >= VEIL_MAX_ACTIVE_SESSIONS_PER_USER"
+                    .to_owned(),
+            ));
+        }
+        let max_devices_per_user = parse_positive_usize(
+            "VEIL_MAX_DEVICES_PER_USER",
+            lookup("VEIL_MAX_DEVICES_PER_USER").as_deref(),
+            DEFAULT_MAX_DEVICES_PER_USER,
+        )?;
+        let max_exchange_sessions = parse_positive_usize(
+            "VEIL_MAX_EXCHANGE_SESSIONS",
+            lookup("VEIL_MAX_EXCHANGE_SESSIONS").as_deref(),
+            DEFAULT_MAX_EXCHANGE_SESSIONS,
+        )?;
+        let max_exchange_sessions_per_user = parse_positive_usize(
+            "VEIL_MAX_EXCHANGE_SESSIONS_PER_USER",
+            lookup("VEIL_MAX_EXCHANGE_SESSIONS_PER_USER").as_deref(),
+            DEFAULT_MAX_EXCHANGE_SESSIONS_PER_USER.min(max_exchange_sessions),
+        )?
+        .min(max_exchange_sessions);
+        let audit_denial_burst = parse_positive_u32(
+            "VEIL_AUDIT_DENIAL_BURST",
+            lookup("VEIL_AUDIT_DENIAL_BURST").as_deref(),
+            DEFAULT_AUDIT_DENIAL_BURST,
+        )?;
+        let audit_denial_window_secs = parse_positive_i64(
+            "VEIL_AUDIT_DENIAL_WINDOW_SECS",
+            lookup("VEIL_AUDIT_DENIAL_WINDOW_SECS").as_deref(),
+            DEFAULT_AUDIT_DENIAL_WINDOW_SECS,
+        )?;
+
         Ok(Self {
             bind_addr,
             database_url,
@@ -309,6 +473,19 @@ impl ServerConfig {
             exchange_session_ttl_secs,
             require_pq_hybrid_kem,
             argon2: Argon2Config::default(),
+            argon2_max_concurrency,
+            argon2_max_queue_waiters,
+            argon2_queue_wait_ms,
+            auth_rate_limit_max_requests,
+            auth_rate_limit_window_secs,
+            totp_pending_enrollment_ttl_secs,
+            max_active_sessions_per_user,
+            max_retained_sessions_per_user,
+            max_devices_per_user,
+            max_exchange_sessions,
+            max_exchange_sessions_per_user,
+            audit_denial_burst,
+            audit_denial_window_secs,
         })
     }
 
@@ -384,6 +561,11 @@ fn parse_positive_i64(name: &str, raw: Option<&str>, default: i64) -> Result<i64
             "{name} must be a positive integer"
         )));
     }
+    if parsed > MAX_CONFIG_DURATION_SECS || chrono::TimeDelta::try_seconds(parsed).is_none() {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must not exceed {MAX_CONFIG_DURATION_SECS} seconds"
+        )));
+    }
     Ok(parsed)
 }
 
@@ -400,6 +582,43 @@ fn parse_positive_u32(name: &str, raw: Option<&str>, default: u32) -> Result<u32
         )));
     }
     Ok(parsed)
+}
+
+fn parse_positive_usize(name: &str, raw: Option<&str>, default: usize) -> Result<usize, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(default);
+    };
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))?;
+    if parsed == 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "{name} must be a positive integer"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_non_negative_usize(
+    name: &str,
+    raw: Option<&str>,
+    default: usize,
+) -> Result<usize, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(default);
+    };
+    value
+        .parse::<usize>()
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))
+}
+
+fn parse_non_negative_u64(name: &str, raw: Option<&str>, default: u64) -> Result<u64, CoreError> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(default);
+    };
+    value
+        .parse::<u64>()
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid {name} `{value}`: {err}")))
 }
 
 fn default_trusted_proxy_cidrs() -> Vec<IpCidr> {
@@ -475,6 +694,37 @@ impl fmt::Debug for ServerConfig {
             .field("exchange_session_ttl_secs", &self.exchange_session_ttl_secs)
             .field("require_pq_hybrid_kem", &self.require_pq_hybrid_kem)
             .field("argon2", &self.argon2)
+            .field("argon2_max_concurrency", &self.argon2_max_concurrency)
+            .field("argon2_max_queue_waiters", &self.argon2_max_queue_waiters)
+            .field("argon2_queue_wait_ms", &self.argon2_queue_wait_ms)
+            .field(
+                "auth_rate_limit_max_requests",
+                &self.auth_rate_limit_max_requests,
+            )
+            .field(
+                "auth_rate_limit_window_secs",
+                &self.auth_rate_limit_window_secs,
+            )
+            .field(
+                "totp_pending_enrollment_ttl_secs",
+                &self.totp_pending_enrollment_ttl_secs,
+            )
+            .field(
+                "max_active_sessions_per_user",
+                &self.max_active_sessions_per_user,
+            )
+            .field(
+                "max_retained_sessions_per_user",
+                &self.max_retained_sessions_per_user,
+            )
+            .field("max_devices_per_user", &self.max_devices_per_user)
+            .field("max_exchange_sessions", &self.max_exchange_sessions)
+            .field(
+                "max_exchange_sessions_per_user",
+                &self.max_exchange_sessions_per_user,
+            )
+            .field("audit_denial_burst", &self.audit_denial_burst)
+            .field("audit_denial_window_secs", &self.audit_denial_window_secs)
             .finish()
     }
 }
@@ -483,12 +733,195 @@ impl fmt::Debug for ServerConfig {
 mod tests {
     use super::*;
 
+    fn test_totp_key_hex() -> String {
+        "5a".repeat(32)
+    }
+
+    fn from_lookup_with_test_key<F>(mut extra: F) -> Result<ServerConfig, CoreError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        ServerConfig::from_lookup(|key| {
+            if let Some(val) = extra(key) {
+                return Some(val);
+            }
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(test_totp_key_hex)
+        })
+    }
+
+    #[test]
+    fn totp_encryption_key_fails_closed_unless_key_or_explicit_dev_opt_in_set() {
+        // Missing key without dev opt-in must fail closed.
+        let missing = ServerConfig::from_lookup(|_| None);
+        assert!(matches!(missing, Err(CoreError::InvalidConfig(_))));
+
+        // Whitespace-only key without dev opt-in must fail closed.
+        let blank = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_TOTP_ENCRYPTION_KEY").then(|| "   ".to_owned())
+        });
+        assert!(matches!(blank, Err(CoreError::InvalidConfig(_))));
+
+        // Explicit false dev opt-in without key must fail closed.
+        let explicit_false = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_ALLOW_INSECURE_DEV_DEFAULTS").then(|| "false".to_owned())
+        });
+        assert!(matches!(explicit_false, Err(CoreError::InvalidConfig(_))));
+
+        // Invalid boolean flag must fail closed.
+        let invalid_flag = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_ALLOW_INSECURE_DEV_DEFAULTS").then(|| "maybe".to_owned())
+        });
+        assert!(matches!(invalid_flag, Err(CoreError::InvalidConfig(_))));
+
+        // Explicit opt-in allows dev fallback key and marks using_dev_totp_key = true.
+        let dev_opt_in = ServerConfig::from_lookup(|key| {
+            (key == "VEIL_ALLOW_INSECURE_DEV_DEFAULTS").then(|| "true".to_owned())
+        })
+        .unwrap();
+        assert!(dev_opt_in.using_dev_totp_key);
+
+        // Explicit valid 64-hex key succeeds without dev opt-in and takes precedence over it.
+        let explicit_key = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some("aa".repeat(32)),
+            "VEIL_ALLOW_INSECURE_DEV_DEFAULTS" => Some("true".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!explicit_key.using_dev_totp_key);
+
+        // Malformed explicit key MUST STILL fail closed even when dev opt-in is true!
+        let malformed_with_dev_flag = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some("deadbeef".to_owned()),
+            "VEIL_ALLOW_INSECURE_DEV_DEFAULTS" => Some("true".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            malformed_with_dev_flag,
+            Err(CoreError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn argon2_admission_retention_and_audit_throttle_config_parses_defaults_and_rejects_invalid() {
+        let cfg = from_lookup_with_test_key(|_| None).unwrap();
+        assert_eq!(cfg.argon2_max_concurrency, DEFAULT_ARGON2_MAX_CONCURRENCY);
+        assert_eq!(
+            cfg.argon2_max_queue_waiters,
+            DEFAULT_ARGON2_MAX_QUEUE_WAITERS
+        );
+        assert_eq!(cfg.argon2_queue_wait_ms, DEFAULT_ARGON2_QUEUE_WAIT_MS);
+        assert_eq!(
+            cfg.auth_rate_limit_max_requests,
+            DEFAULT_AUTH_RATE_LIMIT_MAX_REQUESTS
+        );
+        assert_eq!(
+            cfg.auth_rate_limit_window_secs,
+            DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECS
+        );
+        assert_eq!(
+            cfg.totp_pending_enrollment_ttl_secs,
+            DEFAULT_TOTP_PENDING_ENROLLMENT_TTL_SECS
+        );
+        assert_eq!(
+            cfg.max_active_sessions_per_user,
+            DEFAULT_MAX_ACTIVE_SESSIONS_PER_USER
+        );
+        assert_eq!(
+            cfg.max_retained_sessions_per_user,
+            DEFAULT_MAX_RETAINED_SESSIONS_PER_USER
+        );
+        assert_eq!(cfg.max_devices_per_user, DEFAULT_MAX_DEVICES_PER_USER);
+        assert_eq!(cfg.max_exchange_sessions, DEFAULT_MAX_EXCHANGE_SESSIONS);
+        assert_eq!(cfg.audit_denial_burst, DEFAULT_AUDIT_DENIAL_BURST);
+        assert_eq!(
+            cfg.audit_denial_window_secs,
+            DEFAULT_AUDIT_DENIAL_WINDOW_SECS
+        );
+
+        // Zero waiters and zero wait timeout are explicitly allowed for immediate try_acquire mode.
+        let zero_queue = from_lookup_with_test_key(|key| match key {
+            "VEIL_ARGON2_MAX_QUEUE_WAITERS" | "VEIL_ARGON2_QUEUE_WAIT_MS" => Some("0".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(zero_queue.argon2_max_queue_waiters, 0);
+        assert_eq!(zero_queue.argon2_queue_wait_ms, 0);
+
+        // Zero must be rejected for strictly positive limits.
+        for positive_env in [
+            "VEIL_ARGON2_MAX_CONCURRENCY",
+            "VEIL_AUTH_RATE_LIMIT_MAX_REQUESTS",
+            "VEIL_AUTH_RATE_LIMIT_WINDOW_SECS",
+            "VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS",
+            "VEIL_MAX_ACTIVE_SESSIONS_PER_USER",
+            "VEIL_MAX_RETAINED_SESSIONS_PER_USER",
+            "VEIL_MAX_DEVICES_PER_USER",
+            "VEIL_MAX_EXCHANGE_SESSIONS",
+            "VEIL_AUDIT_DENIAL_BURST",
+            "VEIL_AUDIT_DENIAL_WINDOW_SECS",
+        ] {
+            let err =
+                from_lookup_with_test_key(|key| (key == positive_env).then(|| "0".to_owned()))
+                    .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidConfig(_)),
+                "{positive_env}=0 must fail closed"
+            );
+        }
+
+        // max_retained < max_active must fail closed.
+        let bad_retention = from_lookup_with_test_key(|key| match key {
+            "VEIL_MAX_ACTIVE_SESSIONS_PER_USER" => Some("10".to_owned()),
+            "VEIL_MAX_RETAINED_SESSIONS_PER_USER" => Some("5".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(bad_retention, Err(CoreError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn duration_env_vars_reject_overflowing_and_excessive_values_fail_closed() {
+        let max_valid = MAX_CONFIG_DURATION_SECS.to_string();
+        let over_max = (MAX_CONFIG_DURATION_SECS + 1).to_string();
+        let i64_max = i64::MAX.to_string();
+
+        // Exact upper bound is accepted and never panics chrono::TimeDelta::seconds.
+        let at_max = from_lookup_with_test_key(|key| {
+            (key == "VEIL_AUTH_RATE_LIMIT_WINDOW_SECS").then(|| max_valid.clone())
+        })
+        .unwrap();
+        assert_eq!(at_max.auth_rate_limit_window_secs, MAX_CONFIG_DURATION_SECS);
+        assert!(chrono::TimeDelta::try_seconds(at_max.auth_rate_limit_window_secs).is_some());
+
+        // i64::MAX and MAX_CONFIG_DURATION_SECS + 1 fail closed for every positive-i64 duration var.
+        for duration_env in [
+            "VEIL_ACCESS_TOKEN_TTL_SECS",
+            "VEIL_REFRESH_TOKEN_TTL_SECS",
+            "VEIL_STEP_UP_TTL_SECS",
+            "VEIL_TOTP_RATE_LIMIT_WINDOW_SECS",
+            "VEIL_CAPABILITY_CLAIM_TTL_SECS",
+            "VEIL_EXCHANGE_SESSION_TTL_SECS",
+            "VEIL_AUTH_RATE_LIMIT_WINDOW_SECS",
+            "VEIL_TOTP_PENDING_ENROLLMENT_TTL_SECS",
+            "VEIL_AUDIT_DENIAL_WINDOW_SECS",
+        ] {
+            for bad_val in [&over_max, &i64_max] {
+                let err =
+                    from_lookup_with_test_key(|key| (key == duration_env).then(|| bad_val.clone()))
+                        .unwrap_err();
+                assert!(
+                    matches!(err, CoreError::InvalidConfig(_)),
+                    "{duration_env}={bad_val} must fail closed"
+                );
+            }
+        }
+    }
+
     #[test]
     fn require_pq_hybrid_kem_defaults_false_and_parses_true() {
-        let default_cfg = ServerConfig::from_lookup(|_| None).unwrap();
+        let default_cfg = from_lookup_with_test_key(|_| None).unwrap();
         assert!(!default_cfg.require_pq_hybrid_kem);
 
-        let pq_cfg = ServerConfig::from_lookup(|key| match key {
+        let pq_cfg = from_lookup_with_test_key(|key| match key {
             "VEIL_REQUIRE_PQ_HYBRID_KEM" => Some("true".to_owned()),
             _ => None,
         })
@@ -496,7 +929,7 @@ mod tests {
         assert!(pq_cfg.require_pq_hybrid_kem);
         assert!(format!("{pq_cfg:?}").contains("require_pq_hybrid_kem: true"));
 
-        let bad_cfg = ServerConfig::from_lookup(|key| match key {
+        let bad_cfg = from_lookup_with_test_key(|key| match key {
             "VEIL_REQUIRE_PQ_HYBRID_KEM" => Some("maybe".to_owned()),
             _ => None,
         });
@@ -530,7 +963,7 @@ mod tests {
 
     #[test]
     fn server_config_rejects_malformed_bind_addr() {
-        let err = ServerConfig::from_lookup(|key| {
+        let err = from_lookup_with_test_key(|key| {
             (key == "VEIL_SERVER_BIND").then(|| "not-a-socket-addr".to_owned())
         })
         .unwrap_err();
@@ -539,7 +972,7 @@ mod tests {
 
     #[test]
     fn server_config_rejects_partial_tls_and_short_totp_key() {
-        let partial_tls = ServerConfig::from_lookup(|key| {
+        let partial_tls = from_lookup_with_test_key(|key| {
             (key == "VEIL_TLS_CERT_PATH").then(|| "/tmp/cert.pem".to_owned())
         });
         assert!(matches!(partial_tls, Err(CoreError::InvalidConfig(_))));
@@ -552,7 +985,7 @@ mod tests {
 
     #[test]
     fn server_config_fails_closed_when_in_process_tls_paths_are_configured() {
-        let cfg = ServerConfig::from_lookup(|key| match key {
+        let cfg = from_lookup_with_test_key(|key| match key {
             "VEIL_TLS_CERT_PATH" => Some("/nonexistent/cert.pem".to_owned()),
             "VEIL_TLS_KEY_PATH" => Some("/nonexistent/key.pem".to_owned()),
             _ => None,
@@ -566,7 +999,7 @@ mod tests {
 
     #[test]
     fn server_config_parses_trusted_proxy_cidrs_and_rejects_invalid_entries() {
-        let default_cfg = ServerConfig::from_lookup(|_| None).unwrap();
+        let default_cfg = from_lookup_with_test_key(|_| None).unwrap();
         assert_eq!(default_cfg.trusted_proxy_cidrs.len(), 2);
         assert!(
             default_cfg
@@ -581,7 +1014,7 @@ mod tests {
                 .any(|c| c.contains(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)))
         );
 
-        let multi_cfg = ServerConfig::from_lookup(|key| {
+        let multi_cfg = from_lookup_with_test_key(|key| {
             (key == "VEIL_TRUSTED_PROXY_CIDRS")
                 .then(|| "127.0.0.1/32, 10.20.0.0/16, fd00::/8".to_owned())
         })
@@ -603,7 +1036,7 @@ mod tests {
             "::/0",
             "127.0.0.1/32, 0.0.0.0/0",
         ] {
-            let err = ServerConfig::from_lookup(|key| {
+            let err = from_lookup_with_test_key(|key| {
                 (key == "VEIL_TRUSTED_PROXY_CIDRS").then(|| bad.to_owned())
             })
             .unwrap_err();
@@ -612,5 +1045,43 @@ mod tests {
                 "invalid VEIL_TRUSTED_PROXY_CIDRS `{bad}` must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn server_config_rejects_all_zero_and_public_dev_totp_keys_without_opt_in() {
+        let zero_hex = "00".repeat(32);
+
+        // All-zero key rejected when VEIL_ALLOW_INSECURE_DEV_DEFAULTS is unset or false.
+        let err_zero = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some(zero_hex.clone()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_zero, CoreError::InvalidConfig(_)));
+
+        // Public DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX rejected when opt-in is unset.
+        let err_dev = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some(DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX.to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err_dev, CoreError::InvalidConfig(_)));
+
+        // Allowed only with explicit VEIL_ALLOW_INSECURE_DEV_DEFAULTS=true and flagged as dev key.
+        let dev_ok = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some(DEFAULT_DEV_TOTP_ENCRYPTION_KEY_HEX.to_owned()),
+            "VEIL_ALLOW_INSECURE_DEV_DEFAULTS" => Some("true".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(dev_ok.using_dev_totp_key);
+
+        let zero_ok = ServerConfig::from_lookup(|key| match key {
+            "VEIL_TOTP_ENCRYPTION_KEY" => Some(zero_hex.clone()),
+            "VEIL_ALLOW_INSECURE_DEV_DEFAULTS" => Some("true".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(zero_ok.using_dev_totp_key);
     }
 }
