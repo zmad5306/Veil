@@ -2748,7 +2748,7 @@ pub(crate) async fn read_tracked_collaborators(
     let (manifest_bytes, _) = backend
         .get_blob(&mctx.manifest_addr)
         .await?
-        .into_bytes()
+        .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
         .await?;
     let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
     let manifest = mctx
@@ -2775,7 +2775,7 @@ where
         let (manifest_bytes, manifest_meta) = backend
             .get_blob(&mctx.manifest_addr)
             .await?
-            .into_bytes()
+            .into_bytes_bounded(crate::state::MAX_MANIFEST_BLOB_BYTES)
             .await?;
         let encrypted = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
         let manifest = mctx

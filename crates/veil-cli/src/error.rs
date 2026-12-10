@@ -87,4 +87,61 @@ impl CliError {
             _ => None,
         }
     }
+
+    /// Returns `true` ONLY when `self` proves `veil-server` definitively rejected a
+    /// write/rotation before committing it (deterministic `4xx` other than `408`/`429`).
+    ///
+    /// Ambiguous outcomes (transport/timeout/disconnect, `5xx`, `408`, `429`, response
+    /// parse/size errors) return `false` so callers NEVER delete newly staged ciphertext
+    /// that the server may have already committed.
+    #[must_use]
+    pub const fn is_definitive_server_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::Server { status, .. }
+                if *status >= 400 && *status <= 499 && *status != 408 && *status != 429
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_definitive_server_rejection_classifies_all_error_variants() {
+        for status in [400_u16, 401, 403, 404, 409, 412, 422] {
+            let err = CliError::Server {
+                status,
+                code: "ERR".to_owned(),
+                message: "rejected".to_owned(),
+                retry_after_seconds: None,
+            };
+            assert!(
+                err.is_definitive_server_rejection(),
+                "expected status {status} to be definitive rejection"
+            );
+        }
+
+        for status in [408_u16, 429, 500, 502, 503, 504] {
+            let err = CliError::Server {
+                status,
+                code: "ERR".to_owned(),
+                message: "ambiguous".to_owned(),
+                retry_after_seconds: None,
+            };
+            assert!(
+                !err.is_definitive_server_rejection(),
+                "expected status {status} to be ambiguous"
+            );
+        }
+
+        assert!(!CliError::Transport("timeout".to_owned()).is_definitive_server_rejection());
+        assert!(!CliError::Serialization("bad json".to_owned()).is_definitive_server_rejection());
+        assert!(!CliError::Io(std::io::Error::other("io")).is_definitive_server_rejection());
+        assert!(
+            !CliError::Storage(StorageError::BackendUnavailable("down".to_owned()))
+                .is_definitive_server_rejection()
+        );
+    }
 }

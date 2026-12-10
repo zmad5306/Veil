@@ -60,6 +60,13 @@ use crate::{
     SyncEventStream, SyncState, VersionToken, WorkspaceId, WriteCondition,
 };
 
+use crate::http_bounds::{
+    BoundedErrorBody, MAX_STORAGE_CONTROL_BODY_BYTES, MAX_STORAGE_ERROR_BODY_BYTES,
+    MAX_STORAGE_LIST_ITEMS, MAX_STORAGE_LIST_PAGE_BYTES, MAX_STORAGE_LIST_PAGES,
+    MAX_STORAGE_LIST_TOTAL_BYTES, read_error_body_bounded, read_json_bounded,
+    sanitize_reqwest_error_url,
+};
+
 /// Default Google Drive API v3 REST base URL.
 pub const GOOGLE_DRIVE_API_BASE_URL: &str = "https://www.googleapis.com/drive/v3";
 
@@ -80,6 +87,19 @@ pub const DEFAULT_UPLOAD_CHUNK_SIZE: usize = GOOGLE_DRIVE_RESUMABLE_CHUNK_GRANUL
 
 /// Default page size for paginated `files.list` and `changes.list` queries.
 pub const DEFAULT_LIST_PAGE_SIZE: u32 = 100;
+
+/// Maximum paginated `files.list` pages fetched in a single lookup or workspace listing.
+pub const MAX_GDRIVE_LIST_PAGES: usize = MAX_STORAGE_LIST_PAGES;
+
+/// Maximum items inspected in a single targeted folder or blob lookup.
+const MAX_GDRIVE_LOOKUP_ITEMS: usize = 4_096;
+
+/// Maximum `changes.list` pages fetched during a single background watcher poll tick
+/// before yielding with the saved resumable cursor.
+pub const MAX_GDRIVE_CHANGE_PAGES_PER_POLL: usize = 16;
+
+/// Maximum cumulative change entries processed during a single watcher poll tick before yielding.
+const MAX_GDRIVE_CHANGE_ITEMS_PER_POLL: usize = 10_000;
 
 /// Default interval between `changes.list` polls in [`StorageBackend::watch_sync_state`].
 pub const DEFAULT_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -507,8 +527,6 @@ struct DriveErrorEnvelope {
 #[derive(Debug, Deserialize)]
 struct DriveErrorBody {
     #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
     errors: Vec<DriveErrorDetail>,
 }
 
@@ -842,9 +860,19 @@ impl GoogleDriveStorageBackend {
         let mut results = Vec::new();
         let mut page_token: Option<String> = None;
         let mut seen_tokens = BTreeSet::new();
+        let mut pages = 0_usize;
+        let mut inspected_items = 0_usize;
+        let mut cumulative_bytes = 0_usize;
 
         loop {
-            let page = self
+            if pages >= MAX_GDRIVE_LIST_PAGES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive folder lookup exceeded maximum page limit ({MAX_GDRIVE_LIST_PAGES})"
+                )));
+            }
+            pages += 1;
+
+            let (page, page_bytes) = self
                 .inner
                 .list_files_page(
                     &query,
@@ -853,6 +881,18 @@ impl GoogleDriveStorageBackend {
                     Some("createdTime,id"),
                 )
                 .await?;
+            cumulative_bytes = cumulative_bytes.saturating_add(page_bytes);
+            if cumulative_bytes > MAX_STORAGE_LIST_TOTAL_BYTES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive folder lookup exceeded cumulative byte budget ({MAX_STORAGE_LIST_TOTAL_BYTES})"
+                )));
+            }
+            inspected_items = inspected_items.saturating_add(page.files.len());
+            if inspected_items > MAX_GDRIVE_LOOKUP_ITEMS {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive folder lookup exceeded maximum item limit ({MAX_GDRIVE_LOOKUP_ITEMS})"
+                )));
+            }
             for file in page.files {
                 if !file.trashed.unwrap_or(false) && file.name == folder_name {
                     results.push(file);
@@ -883,8 +923,8 @@ impl GoogleDriveStorageBackend {
         let _folder_guard = self.inner.folder_lock.lock().await;
 
         let existing = self.find_matching_folders(parent_id, folder_name).await?;
-        if !existing.is_empty() {
-            return Ok(select_canonical_file(&existing).id.clone());
+        if let Some(winner) = select_canonical_file(&existing) {
+            return Ok(winner.id.clone());
         }
 
         if !self.inner.config.create_missing_folders {
@@ -935,12 +975,12 @@ impl GoogleDriveStorageBackend {
         // duplicate folder concurrently, deterministically converge on the earliest canonical
         // folder and delete our newly created empty duplicate.
         let siblings = self.find_matching_folders(parent_id, folder_name).await?;
-        if siblings.len() > 1 {
-            let winner = select_canonical_file(&siblings);
-            if winner.id != created.id {
-                self.best_effort_delete_file_by_id(&created.id).await;
-                return Ok(winner.id.clone());
-            }
+        if siblings.len() > 1
+            && let Some(winner) = select_canonical_file(&siblings)
+            && winner.id != created.id
+        {
+            self.best_effort_delete_file_by_id(&created.id).await;
+            return Ok(winner.id.clone());
         }
         Ok(created.id)
     }
@@ -959,9 +999,19 @@ impl GoogleDriveStorageBackend {
         let mut results = Vec::new();
         let mut page_token: Option<String> = None;
         let mut seen_tokens = BTreeSet::new();
+        let mut pages = 0_usize;
+        let mut inspected_items = 0_usize;
+        let mut cumulative_bytes = 0_usize;
 
         loop {
-            let page = self
+            if pages >= MAX_GDRIVE_LIST_PAGES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive blob lookup exceeded maximum page limit ({MAX_GDRIVE_LIST_PAGES})"
+                )));
+            }
+            pages += 1;
+
+            let (page, page_bytes) = self
                 .inner
                 .list_files_page(
                     &query,
@@ -970,6 +1020,18 @@ impl GoogleDriveStorageBackend {
                     None,
                 )
                 .await?;
+            cumulative_bytes = cumulative_bytes.saturating_add(page_bytes);
+            if cumulative_bytes > MAX_STORAGE_LIST_TOTAL_BYTES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive blob lookup exceeded cumulative byte budget ({MAX_STORAGE_LIST_TOTAL_BYTES})"
+                )));
+            }
+            inspected_items = inspected_items.saturating_add(page.files.len());
+            if inspected_items > MAX_GDRIVE_LOOKUP_ITEMS {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive blob lookup exceeded maximum item limit ({MAX_GDRIVE_LOOKUP_ITEMS})"
+                )));
+            }
             for file in page.files {
                 if !file.trashed.unwrap_or(false) && file.name == blob_id.as_str() {
                     results.push(file);
@@ -1049,8 +1111,8 @@ impl GoogleDriveStorageBackend {
             return Ok(None);
         }
         if files.len() > 1 {
-            let winner = select_canonical_file(&files);
-            let actual = extract_version_token(winner).ok();
+            let actual =
+                select_canonical_file(&files).and_then(|winner| extract_version_token(winner).ok());
             mounted.emit_event(
                 Some(address.blob_id.clone()),
                 SyncState::Conflict,
@@ -1420,7 +1482,7 @@ impl GoogleDriveStorageBackend {
             .find_blob_files(&mounted.folder_id, &address.blob_id)
             .await
             .ok()?;
-        let winner = select_canonical_file(&files);
+        let winner = select_canonical_file(&files)?;
         extract_version_token(winner).ok()
     }
 
@@ -1499,9 +1561,20 @@ impl GoogleDriveStorageBackend {
         let mut grouped: BTreeMap<BlobId, Vec<DriveFile>> = BTreeMap::new();
         let mut page_token: Option<String> = None;
         let mut seen_tokens = BTreeSet::new();
+        let mut pages = 0_usize;
+        let mut inspected_items = 0_usize;
+        let mut cumulative_bytes = 0_usize;
 
         loop {
-            let page = self
+            if pages >= MAX_GDRIVE_LIST_PAGES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive files.list exceeded maximum page limit ({MAX_GDRIVE_LIST_PAGES}) for workspace `{}`",
+                    mounted.workspace_id
+                )));
+            }
+            pages += 1;
+
+            let (page, page_bytes) = self
                 .inner
                 .list_files_page(
                     &query,
@@ -1510,6 +1583,20 @@ impl GoogleDriveStorageBackend {
                     None,
                 )
                 .await?;
+            cumulative_bytes = cumulative_bytes.saturating_add(page_bytes);
+            if cumulative_bytes > MAX_STORAGE_LIST_TOTAL_BYTES {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive files.list exceeded cumulative byte budget ({MAX_STORAGE_LIST_TOTAL_BYTES}) for workspace `{}`",
+                    mounted.workspace_id
+                )));
+            }
+            inspected_items = inspected_items.saturating_add(page.files.len());
+            if inspected_items > MAX_STORAGE_LIST_ITEMS {
+                return Err(StorageError::BackendUnavailable(format!(
+                    "Google Drive files.list exceeded maximum item limit ({MAX_STORAGE_LIST_ITEMS}) for workspace `{}`",
+                    mounted.workspace_id
+                )));
+            }
             for file in page.files {
                 if file.trashed.unwrap_or(false)
                     || file.mime_type.as_deref() == Some(GOOGLE_DRIVE_FOLDER_MIME_TYPE)
@@ -1537,7 +1624,9 @@ impl GoogleDriveStorageBackend {
 
         let mut results = Vec::with_capacity(grouped.len());
         for (_, files) in grouped {
-            let canonical = select_canonical_file(&files).clone();
+            let Some(canonical) = select_canonical_file(&files).cloned() else {
+                continue;
+            };
             let metadata = drive_file_to_metadata(&mounted.workspace_id, &canonical)?;
             results.push((canonical, metadata));
         }
@@ -1554,8 +1643,8 @@ impl GoogleDriveStorageBackend {
             .find_blob_files(&mounted.folder_id, &address.blob_id)
             .await?;
         if existing_files.len() > 1 {
-            let winner = select_canonical_file(&existing_files);
-            let actual = extract_version_token(winner).ok();
+            let actual = select_canonical_file(&existing_files)
+                .and_then(|winner| extract_version_token(winner).ok());
             let expected = match condition {
                 WriteCondition::IfMatch(tok) => Some(tok.clone()),
                 WriteCondition::Any | WriteCondition::IfNotExists => None,
@@ -1672,27 +1761,27 @@ impl GoogleDriveStorageBackend {
         let siblings = self
             .find_blob_files(&mounted.folder_id, &address.blob_id)
             .await?;
-        if siblings.len() > 1 {
-            let winner = select_canonical_file(&siblings);
-            if winner.id != created_file.id {
-                self.best_effort_delete_file_by_id(&created_file.id).await;
-                if matches!(condition, WriteCondition::IfNotExists) {
-                    let winner_version = extract_version_token(winner).ok();
-                    mounted.emit_event(
-                        Some(address.blob_id.clone()),
-                        SyncState::Conflict,
-                        winner_version.clone(),
-                        Some(ConflictDetail::new(None, winner_version.clone())),
-                    );
-                    return Err(StorageError::Conflict {
-                        workspace_id: address.workspace_id.as_str().to_owned(),
-                        blob_id: address.blob_id.as_str().to_owned(),
-                        expected: None,
-                        actual: winner_version.map(VersionToken::into_inner),
-                    });
-                }
-                return Ok((winner.clone(), true));
+        if siblings.len() > 1
+            && let Some(winner) = select_canonical_file(&siblings)
+            && winner.id != created_file.id
+        {
+            self.best_effort_delete_file_by_id(&created_file.id).await;
+            if matches!(condition, WriteCondition::IfNotExists) {
+                let winner_version = extract_version_token(winner).ok();
+                mounted.emit_event(
+                    Some(address.blob_id.clone()),
+                    SyncState::Conflict,
+                    winner_version.clone(),
+                    Some(ConflictDetail::new(None, winner_version.clone())),
+                );
+                return Err(StorageError::Conflict {
+                    workspace_id: address.workspace_id.as_str().to_owned(),
+                    blob_id: address.blob_id.as_str().to_owned(),
+                    expected: None,
+                    actual: winner_version.map(VersionToken::into_inner),
+                });
             }
+            return Ok((winner.clone(), true));
         }
         Ok((created_file, false))
     }
@@ -1761,7 +1850,7 @@ impl GoogleDriveInner {
         page_token: Option<&str>,
         page_size: u32,
         order_by: Option<&str>,
-    ) -> Result<DriveFileList, StorageError> {
+    ) -> Result<(DriveFileList, usize), StorageError> {
         let url = format!("{}/files", self.config.api_base_url.trim_end_matches('/'));
         let response = self
             .execute_with_auth_and_retry(|| {
@@ -1785,7 +1874,7 @@ impl GoogleDriveInner {
         if !status.is_success() {
             return Err(map_http_error(status, response, None, None).await);
         }
-        parse_json_response(response, "files.list").await
+        parse_json_response_bounded(response, MAX_STORAGE_LIST_PAGE_BYTES, "files.list").await
     }
 
     async fn fetch_start_page_token(&self) -> Result<String, StorageError> {
@@ -1815,7 +1904,10 @@ impl GoogleDriveInner {
         Ok(parsed.start_page_token)
     }
 
-    async fn list_changes_page(&self, page_token: &str) -> Result<DriveChangeList, StorageError> {
+    async fn list_changes_page(
+        &self,
+        page_token: &str,
+    ) -> Result<(DriveChangeList, usize), StorageError> {
         let url = format!("{}/changes", self.config.api_base_url.trim_end_matches('/'));
         let response = self
             .execute_with_auth_and_retry(|| {
@@ -1837,7 +1929,7 @@ impl GoogleDriveInner {
         if !status.is_success() {
             return Err(map_http_error(status, response, None, None).await);
         }
-        parse_json_response(response, "changes.list").await
+        parse_json_response_bounded(response, MAX_STORAGE_LIST_PAGE_BYTES, "changes.list").await
     }
 
     /// Executes an authenticated Google Drive HTTP request with:
@@ -1908,11 +2000,10 @@ impl GoogleDriveInner {
                 && backoff_attempt < self.config.max_rate_limit_retries
             {
                 let retry_after = parse_retry_after_header(&response, self.config.max_backoff);
-                let body_bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|err| map_transport_error(&err))?;
-                if is_drive_rate_limit_error(&body_bytes) {
+                let bounded = read_error_body_bounded(response, MAX_STORAGE_ERROR_BODY_BYTES).await;
+                if let BoundedErrorBody::Complete(ref body_bytes) = bounded
+                    && is_drive_rate_limit_error(body_bytes)
+                {
                     let delay = retry_after.unwrap_or_else(|| {
                         exponential_backoff(
                             backoff_attempt,
@@ -1929,8 +2020,11 @@ impl GoogleDriveInner {
                     tokio::time::sleep(delay).await;
                     continue;
                 }
-                let detail = extract_drive_error_message(&body_bytes)
-                    .unwrap_or_else(|| "forbidden".to_owned());
+                let body_slice = match &bounded {
+                    BoundedErrorBody::Complete(bytes) => Some(bytes.as_slice()),
+                    BoundedErrorBody::OversizedOrUnavailable => None,
+                };
+                let detail = sanitized_drive_error_detail(StatusCode::FORBIDDEN, body_slice);
                 return Err(StorageError::BackendUnavailable(format!(
                     "Google Drive HTTP 403: {detail}"
                 )));
@@ -2312,9 +2406,16 @@ async fn poll_workspace_changes_once(inner: &GoogleDriveInner, mounted: &Mounted
 
     let mut seen_tokens = BTreeSet::new();
     seen_tokens.insert(page_token.clone());
+    let mut pages_fetched = 0_usize;
+    let mut changes_processed = 0_usize;
+    let mut cumulative_bytes = 0_usize;
     loop {
         match inner.list_changes_page(&page_token).await {
-            Ok(page) => {
+            Ok((page, page_bytes)) => {
+                pages_fetched = pages_fetched.saturating_add(1);
+                cumulative_bytes = cumulative_bytes.saturating_add(page_bytes);
+                changes_processed = changes_processed.saturating_add(page.changes.len());
+
                 // Recover from Offline posture on successful Drive API response.
                 let was_offline = {
                     let mut cache = mounted
@@ -2346,13 +2447,25 @@ async fn poll_workspace_changes_once(inner: &GoogleDriveInner, mounted: &Mounted
                         );
                         break;
                     }
-                    // Persist per-page progress so mid-poll errors resume at `next`
-                    // rather than replaying already-processed pages.
+                    // Persist per-page progress so mid-poll errors or per-poll budget yields
+                    // resume cleanly at `next` without replaying already-processed pages.
                     mounted
                         .cache
                         .write()
                         .unwrap_or_else(PoisonError::into_inner)
                         .change_page_token = Some(next.clone());
+                    if pages_fetched >= MAX_GDRIVE_CHANGE_PAGES_PER_POLL
+                        || changes_processed >= MAX_GDRIVE_CHANGE_ITEMS_PER_POLL
+                        || cumulative_bytes >= MAX_STORAGE_LIST_TOTAL_BYTES
+                    {
+                        debug!(
+                            workspace_id = %mounted.workspace_id,
+                            pages_fetched,
+                            changes_processed,
+                            "Google Drive changes.list reached per-poll budget; yielding with saved resumable cursor"
+                        );
+                        break;
+                    }
                     page_token = next;
                 } else {
                     if let Some(new_start) = page.new_start_page_token.filter(|t| !t.is_empty()) {
@@ -2606,15 +2719,12 @@ impl AsyncByteStream for ReqwestResponseStream {
     }
 }
 
-fn select_canonical_file(files: &[DriveFile]) -> &DriveFile {
-    files
-        .iter()
-        .min_by(|a, b| {
-            let key_a = (a.created_time.as_deref().unwrap_or("~"), a.id.as_str());
-            let key_b = (b.created_time.as_deref().unwrap_or("~"), b.id.as_str());
-            key_a.cmp(&key_b)
-        })
-        .unwrap_or(&files[0])
+fn select_canonical_file(files: &[DriveFile]) -> Option<&DriveFile> {
+    files.iter().min_by(|a, b| {
+        let key_a = (a.created_time.as_deref().unwrap_or("~"), a.id.as_str());
+        let key_b = (b.created_time.as_deref().unwrap_or("~"), b.id.as_str());
+        key_a.cmp(&key_b)
+    })
 }
 
 fn validate_base_urls(config: &GoogleDriveConfig) -> Result<(), StorageError> {
@@ -2867,24 +2977,72 @@ fn is_drive_rate_limit_error(body: &[u8]) -> bool {
     })
 }
 
-fn extract_drive_error_message(body: &[u8]) -> Option<String> {
-    let envelope = serde_json::from_slice::<DriveErrorEnvelope>(body).ok()?;
-    envelope.error?.message
+/// Maps Google Drive HTTP status codes and allowlisted error `reason` tokens to fixed
+/// static diagnostics so raw provider error messages or bodies never leak into `StorageError`,
+/// tracing logs, or `WebView` sync DTOs.
+fn sanitized_drive_error_detail(status: StatusCode, body: Option<&[u8]>) -> &'static str {
+    if let Some(bytes) = body
+        && let Ok(envelope) = serde_json::from_slice::<DriveErrorEnvelope>(bytes)
+        && let Some(err_body) = envelope.error
+    {
+        for detail in &err_body.errors {
+            if let Some(reason) = detail.reason.as_deref() {
+                let mapped = match reason {
+                    "rateLimitExceeded" | "userRateLimitExceeded" | "sharingRateLimitExceeded" => {
+                        Some("rate limit exceeded")
+                    }
+                    "quotaExceeded" | "storageQuotaExceeded" => Some("storage quota exceeded"),
+                    "insufficientFilePermissions"
+                    | "forbidden"
+                    | "appNotAuthorizedToFile"
+                    | "cannotModifyInheritedTeamDrivePermission"
+                    | "domainPolicy" => Some("insufficient permissions"),
+                    "authError" => Some("authentication failed"),
+                    "notFound" => Some("resource not found"),
+                    "alreadyExists" => Some("resource already exists"),
+                    "conditionNotMet" => Some("precondition failed"),
+                    "backendError" | "internalError" => Some("backend service error"),
+                    "badRequest" | "invalid" => Some("invalid request"),
+                    _ => None,
+                };
+                if let Some(label) = mapped {
+                    return label;
+                }
+            }
+        }
+    }
+
+    match status {
+        StatusCode::BAD_REQUEST => "bad request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not found",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PRECONDITION_FAILED => "precondition failed",
+        StatusCode::TOO_MANY_REQUESTS => "too many requests",
+        StatusCode::INTERNAL_SERVER_ERROR
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::GATEWAY_TIMEOUT => "service error",
+        _ => "unexpected response",
+    }
 }
 
 async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     response: Response,
     operation: &str,
 ) -> Result<T, StorageError> {
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| map_transport_error(&err))?;
-    serde_json::from_slice(&bytes).map_err(|err| {
-        StorageError::BackendUnavailable(format!(
-            "failed parsing Google Drive {operation} JSON response: {err}"
-        ))
-    })
+    let (parsed, _) =
+        parse_json_response_bounded(response, MAX_STORAGE_CONTROL_BODY_BYTES, operation).await?;
+    Ok(parsed)
+}
+
+async fn parse_json_response_bounded<T: for<'de> Deserialize<'de>>(
+    response: Response,
+    max_bytes: usize,
+    operation: &str,
+) -> Result<(T, usize), StorageError> {
+    read_json_bounded(response, max_bytes, &format!("Google Drive {operation}")).await
 }
 
 async fn map_http_error(
@@ -2909,21 +3067,21 @@ async fn map_http_error(
         };
     }
 
-    let body = response.bytes().await.unwrap_or_default();
-    let detail = extract_drive_error_message(&body).unwrap_or_else(|| {
-        status
-            .canonical_reason()
-            .unwrap_or("unexpected status")
-            .to_owned()
-    });
+    let bounded = read_error_body_bounded(response, MAX_STORAGE_ERROR_BODY_BYTES).await;
+    let body_slice = match &bounded {
+        BoundedErrorBody::Complete(bytes) => Some(bytes.as_slice()),
+        BoundedErrorBody::OversizedOrUnavailable => None,
+    };
+    let detail = sanitized_drive_error_detail(status, body_slice);
     StorageError::BackendUnavailable(format!("Google Drive HTTP {}: {detail}", status.as_u16()))
 }
 
 fn map_transport_error(err: &reqwest::Error) -> StorageError {
+    let sanitized = sanitize_reqwest_error_url(err);
     if err.is_connect() || err.is_timeout() {
-        StorageError::Offline(format!("Google Drive unreachable: {err}"))
+        StorageError::Offline(format!("Google Drive unreachable: {sanitized}"))
     } else {
-        StorageError::Io(format!("Google Drive transport error: {err}"))
+        StorageError::Io(format!("Google Drive transport error: {sanitized}"))
     }
 }
 
@@ -3120,6 +3278,56 @@ mod tests {
         assert!(
             resolve_location_url(local_base, "http://127.0.0.1:9001/upload/session/1").is_err()
         );
+    }
+
+    #[test]
+    fn select_canonical_file_returns_none_for_empty_slice_and_earliest_otherwise() {
+        assert!(select_canonical_file(&[]).is_none());
+
+        let newer = DriveFile {
+            id: "f2".to_owned(),
+            name: "blob_a".to_owned(),
+            size: None,
+            mime_type: None,
+            head_revision_id: None,
+            version: None,
+            created_time: Some("2026-12-09T02:00:00Z".to_owned()),
+            modified_time: None,
+            trashed: None,
+            parents: Vec::new(),
+        };
+        let older = DriveFile {
+            id: "f1".to_owned(),
+            name: "blob_a".to_owned(),
+            size: None,
+            mime_type: None,
+            head_revision_id: None,
+            version: None,
+            created_time: Some("2026-12-09T01:00:00Z".to_owned()),
+            modified_time: None,
+            trashed: None,
+            parents: Vec::new(),
+        };
+        assert_eq!(select_canonical_file(&[newer, older]).unwrap().id, "f1");
+    }
+
+    #[test]
+    fn sanitized_drive_error_detail_never_leaks_raw_provider_messages() {
+        let secret_body = br#"{"error":{"message":"RAW_PROVIDER_SECRET_XYZ","errors":[{"reason":"insufficientFilePermissions"}]}}"#;
+        let detail = sanitized_drive_error_detail(StatusCode::FORBIDDEN, Some(secret_body));
+        assert_eq!(detail, "insufficient permissions");
+        assert!(!detail.contains("RAW_PROVIDER_SECRET_XYZ"));
+
+        let unknown_reason = br#"{"error":{"message":"INTERNAL_STACK_TRACE","errors":[{"reason":"customInternalReason"}]}}"#;
+        let detail_500 =
+            sanitized_drive_error_detail(StatusCode::INTERNAL_SERVER_ERROR, Some(unknown_reason));
+        assert_eq!(detail_500, "service error");
+        assert!(!detail_500.contains("INTERNAL_STACK_TRACE"));
+
+        let raw_html = b"<html><body>RAW_SECRET_HTML</body></html>";
+        let detail_400 = sanitized_drive_error_detail(StatusCode::BAD_REQUEST, Some(raw_html));
+        assert_eq!(detail_400, "bad request");
+        assert!(!detail_400.contains("RAW_SECRET_HTML"));
     }
 
     #[test]

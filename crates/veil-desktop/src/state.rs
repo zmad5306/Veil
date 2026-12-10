@@ -96,6 +96,15 @@ pub struct PurgeSummary {
     pub purged_secret_targets: usize,
 }
 
+/// Maximum ciphertext byte size downloaded for an encrypted workspace manifest blob.
+/// Matches `veil-crypto`'s 8 MiB encrypted manifest ceiling plus framing overhead.
+pub(crate) const MAX_MANIFEST_BLOB_BYTES: usize = 8 * 1024 * 1024 + 64 * 1024;
+
+/// Maximum ciphertext byte size downloaded for a single encrypted document blob.
+/// Covers the 128 MiB view-only payload ceiling (`MAX_VIEW_ONLY_PAYLOAD_BYTES`) plus
+/// AEAD chunk tags and encrypted metadata framing overhead.
+pub(crate) const MAX_DOCUMENT_BLOB_BYTES: usize = 132 * 1024 * 1024;
+
 /// Non-secret local opaque workspace discovery record (never stores plaintext names).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDiscoveredWorkspace {
@@ -3099,7 +3108,11 @@ impl DesktopAppState {
 
         let manifest_blob_id = BlobId::new(&retrieved.current_blob_id)?;
         let manifest_addr = BlobAddress::new(storage_ws_id, manifest_blob_id);
-        let (manifest_bytes, _) = backend.get_blob(&manifest_addr).await?.into_bytes().await?;
+        let (manifest_bytes, _) = backend
+            .get_blob(&manifest_addr)
+            .await?
+            .into_bytes_bounded(MAX_MANIFEST_BLOB_BYTES)
+            .await?;
         let encrypted_manifest = EncryptedWorkspaceManifest::from_bytes(&manifest_bytes)?;
         let manifest = wkek_handle.with_lock(|key| {
             encrypted_manifest.open(&crypto_ws_id, key, WORKSPACE_MANIFEST_AAD_CONTEXT)
@@ -3358,8 +3371,11 @@ impl DesktopAppState {
         let blob_id = BlobId::new(blob_name.as_str())?;
         let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
 
-        let (ciphertext_bytes, blob_meta) =
-            backend.get_blob(&blob_addr).await?.into_bytes().await?;
+        let (ciphertext_bytes, blob_meta) = backend
+            .get_blob(&blob_addr)
+            .await?
+            .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
+            .await?;
         let sealed = SealedBlob {
             workspace_id: crypto_ws_id,
             blob_name,

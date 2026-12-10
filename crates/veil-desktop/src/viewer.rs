@@ -40,6 +40,28 @@ use crate::state::DesktopAppState;
 /// unbounded `WebView` memory exhaustion from malformed blobs.
 pub const MAX_VIEW_ONLY_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
+/// Maximum permitted width or height (in pixels) for view-only raster images.
+pub const MAX_VIEW_ONLY_IMAGE_DIMENSION: u32 = 16_384;
+
+/// Maximum permitted decoded pixel count (`width * height`) for view-only raster images
+/// (64 MP ≈ 256 MiB RGBA).
+pub const MAX_VIEW_ONLY_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Maximum JPEG marker segments scanned before failing closed on malformed/adversarial headers.
+const MAX_JPEG_HEADER_MARKERS: usize = 4_096;
+
+/// Maximum WebP RIFF subchunks inspected under a `VP8X` container before failing closed.
+const MAX_WEBP_SUBCHUNKS: usize = 64;
+
+/// Verified non-zero pixel dimensions parsed from a raster image header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageDimensions {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+}
+
 /// Strictly supported view-only document formats rendered inside the hardened `WebView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -259,8 +281,357 @@ pub fn detect_magic_format(bytes: &[u8]) -> Result<ViewOnlyFormat, DesktopError>
     ))
 }
 
-/// Enforces size bounds (`max_bytes`), extension/MIME agreement, and binary magic-byte
-/// verification before any decrypted payload may cross the raw binary view-only IPC channel.
+/// Validates parsed raster image dimensions against non-zero, maximum side length
+/// ([`MAX_VIEW_ONLY_IMAGE_DIMENSION`]), and maximum decoded pixel area
+/// ([`MAX_VIEW_ONLY_IMAGE_PIXELS`]) safety ceilings.
+pub fn validate_image_dimensions(width: u32, height: u32) -> Result<ImageDimensions, DesktopError> {
+    if width == 0 || height == 0 {
+        return Err(DesktopError::InvalidInput(
+            "view-only raster image declares zero width or height".to_owned(),
+        ));
+    }
+    if width > MAX_VIEW_ONLY_IMAGE_DIMENSION || height > MAX_VIEW_ONLY_IMAGE_DIMENSION {
+        return Err(DesktopError::InvalidInput(format!(
+            "view-only raster image dimensions ({width}x{height}) exceed maximum side limit ({MAX_VIEW_ONLY_IMAGE_DIMENSION} px)"
+        )));
+    }
+    let total_pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| {
+            DesktopError::InvalidInput("view-only raster image pixel count overflow".to_owned())
+        })?;
+    if total_pixels > MAX_VIEW_ONLY_IMAGE_PIXELS {
+        return Err(DesktopError::InvalidInput(format!(
+            "view-only raster image pixel count ({total_pixels}) exceeds maximum safety budget ({MAX_VIEW_ONLY_IMAGE_PIXELS} pixels)"
+        )));
+    }
+    Ok(ImageDimensions { width, height })
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize) -> Result<u16, DesktopError> {
+    let slice = bytes
+        .get(offset..offset.saturating_add(2))
+        .ok_or_else(|| DesktopError::InvalidInput("truncated binary image header".to_owned()))?;
+    Ok(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, DesktopError> {
+    let slice = bytes
+        .get(offset..offset.saturating_add(2))
+        .ok_or_else(|| DesktopError::InvalidInput("truncated binary image header".to_owned()))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Result<u32, DesktopError> {
+    let slice = bytes
+        .get(offset..offset.saturating_add(4))
+        .ok_or_else(|| DesktopError::InvalidInput("truncated binary image header".to_owned()))?;
+    Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, DesktopError> {
+    let slice = bytes
+        .get(offset..offset.saturating_add(4))
+        .ok_or_else(|| DesktopError::InvalidInput("truncated binary image header".to_owned()))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u24_le(bytes: &[u8], offset: usize) -> Result<u32, DesktopError> {
+    let slice = bytes
+        .get(offset..offset.saturating_add(3))
+        .ok_or_else(|| DesktopError::InvalidInput("truncated binary WebP header".to_owned()))?;
+    Ok(u32::from(slice[0]) | (u32::from(slice[1]) << 8) | (u32::from(slice[2]) << 16))
+}
+
+/// Parses and validates PNG `IHDR` pixel dimensions without decoding pixel data.
+pub fn parse_png_dimensions(bytes: &[u8]) -> Result<ImageDimensions, DesktopError> {
+    if bytes.len() < 24
+        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.get(12..16) != Some(b"IHDR".as_slice())
+    {
+        return Err(DesktopError::InvalidInput(
+            "malformed PNG header (missing signature or IHDR chunk)".to_owned(),
+        ));
+    }
+    let ihdr_len = read_u32_be(bytes, 8)?;
+    if ihdr_len != 13 {
+        return Err(DesktopError::InvalidInput(format!(
+            "invalid PNG IHDR chunk length ({ihdr_len}, expected 13)"
+        )));
+    }
+    let width = read_u32_be(bytes, 16)?;
+    let height = read_u32_be(bytes, 20)?;
+    validate_image_dimensions(width, height)
+}
+
+/// Parses and validates JPEG Start-Of-Frame (`SOF0..SOF15`) pixel dimensions without
+/// decoding scan data, bounding header marker iterations against adversarial payloads.
+pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Result<ImageDimensions, DesktopError> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err(DesktopError::InvalidInput(
+            "malformed JPEG payload (missing SOI marker)".to_owned(),
+        ));
+    }
+
+    let mut pos = 2_usize;
+    let mut markers_seen = 0_usize;
+
+    while pos < bytes.len() {
+        if markers_seen >= MAX_JPEG_HEADER_MARKERS {
+            return Err(DesktopError::InvalidInput(format!(
+                "JPEG header exceeds maximum marker segment limit ({MAX_JPEG_HEADER_MARKERS})"
+            )));
+        }
+        markers_seen += 1;
+
+        if bytes[pos] != 0xFF {
+            return Err(DesktopError::InvalidInput(
+                "malformed JPEG marker stream".to_owned(),
+            ));
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        let Some(&marker) = bytes.get(pos) else {
+            return Err(DesktopError::InvalidInput(
+                "truncated JPEG marker stream".to_owned(),
+            ));
+        };
+        pos += 1;
+
+        match marker {
+            0x00 => {
+                return Err(DesktopError::InvalidInput(
+                    "unexpected byte-stuffed 0x00 in JPEG header".to_owned(),
+                ));
+            }
+            0xD8 => {
+                return Err(DesktopError::InvalidInput(
+                    "unexpected nested JPEG SOI marker".to_owned(),
+                ));
+            }
+            0xD9 | 0xDA => {
+                return Err(DesktopError::InvalidInput(
+                    "JPEG payload missing Start-Of-Frame (SOF) dimension header before scan/EOI"
+                        .to_owned(),
+                ));
+            }
+            0x01 | 0xD0..=0xD7 => {
+                // Standalone restart/TEM markers have no length payload.
+            }
+            _ => {
+                let seg_len = usize::from(read_u16_be(bytes, pos)?);
+                if seg_len < 2 {
+                    return Err(DesktopError::InvalidInput(
+                        "invalid JPEG marker segment length (< 2)".to_owned(),
+                    ));
+                }
+                let next_pos = pos.checked_add(seg_len).ok_or_else(|| {
+                    DesktopError::InvalidInput("JPEG marker segment offset overflow".to_owned())
+                })?;
+                if next_pos > bytes.len() {
+                    return Err(DesktopError::InvalidInput(
+                        "truncated JPEG marker segment".to_owned(),
+                    ));
+                }
+
+                // SOF markers exclude 0xC4 (DHT), 0xC8 (JPG), and 0xCC (DAC).
+                let is_sof = matches!(
+                    marker,
+                    0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                );
+                if is_sof {
+                    if seg_len < 7 {
+                        return Err(DesktopError::InvalidInput(
+                            "truncated JPEG SOF dimension segment".to_owned(),
+                        ));
+                    }
+                    let height = u32::from(read_u16_be(bytes, pos + 3)?);
+                    let width = u32::from(read_u16_be(bytes, pos + 5)?);
+                    return validate_image_dimensions(width, height);
+                }
+
+                pos = next_pos;
+            }
+        }
+    }
+
+    Err(DesktopError::InvalidInput(
+        "JPEG payload missing Start-Of-Frame (SOF) dimension header".to_owned(),
+    ))
+}
+
+fn parse_webp_vp8_payload(payload: &[u8]) -> Result<ImageDimensions, DesktopError> {
+    if payload.len() < 10 {
+        return Err(DesktopError::InvalidInput(
+            "truncated WebP VP8 frame header".to_owned(),
+        ));
+    }
+    if (payload[0] & 0x01) != 0 {
+        return Err(DesktopError::InvalidInput(
+            "WebP VP8 payload must begin with a keyframe".to_owned(),
+        ));
+    }
+    if payload.get(3..6) != Some([0x9D, 0x01, 0x2A].as_slice()) {
+        return Err(DesktopError::InvalidInput(
+            "invalid WebP VP8 start code".to_owned(),
+        ));
+    }
+    let width = u32::from(read_u16_le(payload, 6)? & 0x3FFF);
+    let height = u32::from(read_u16_le(payload, 8)? & 0x3FFF);
+    validate_image_dimensions(width, height)
+}
+
+fn parse_webp_vp8l_payload(payload: &[u8]) -> Result<ImageDimensions, DesktopError> {
+    if payload.len() < 5 || payload[0] != 0x2F {
+        return Err(DesktopError::InvalidInput(
+            "invalid or truncated WebP VP8L lossless header".to_owned(),
+        ));
+    }
+    let bits = read_u32_le(payload, 1)?;
+    let width = (bits & 0x3FFF).saturating_add(1);
+    let height = ((bits >> 14) & 0x3FFF).saturating_add(1);
+    validate_image_dimensions(width, height)
+}
+
+/// Parses and validates WebP (`VP8 `, `VP8L`, and `VP8X` + subchunks) pixel dimensions
+/// without decoding pixel data.
+#[allow(clippy::too_many_lines)]
+pub fn parse_webp_dimensions(bytes: &[u8]) -> Result<ImageDimensions, DesktopError> {
+    if bytes.len() < 20
+        || bytes.get(0..4) != Some(b"RIFF".as_slice())
+        || bytes.get(8..12) != Some(b"WEBP".as_slice())
+    {
+        return Err(DesktopError::InvalidInput(
+            "malformed WebP RIFF header".to_owned(),
+        ));
+    }
+
+    let chunk_tag = bytes
+        .get(12..16)
+        .ok_or_else(|| DesktopError::InvalidInput("truncated WebP chunk tag".to_owned()))?;
+    let chunk_size = usize::try_from(read_u32_le(bytes, 16)?)
+        .map_err(|_| DesktopError::InvalidInput("WebP chunk size overflow".to_owned()))?;
+
+    match chunk_tag {
+        b"VP8 " => {
+            if chunk_size < 10 || bytes.len() < 30 {
+                return Err(DesktopError::InvalidInput(
+                    "truncated WebP VP8 chunk".to_owned(),
+                ));
+            }
+            let payload = bytes
+                .get(20..30)
+                .ok_or_else(|| DesktopError::InvalidInput("truncated WebP VP8 chunk".to_owned()))?;
+            parse_webp_vp8_payload(payload)
+        }
+        b"VP8L" => {
+            if chunk_size < 5 || bytes.len() < 25 {
+                return Err(DesktopError::InvalidInput(
+                    "truncated WebP VP8L chunk".to_owned(),
+                ));
+            }
+            let payload = bytes.get(20..25).ok_or_else(|| {
+                DesktopError::InvalidInput("truncated WebP VP8L chunk".to_owned())
+            })?;
+            parse_webp_vp8l_payload(payload)
+        }
+        b"VP8X" => {
+            if chunk_size != 10
+                || 20_usize
+                    .checked_add(chunk_size)
+                    .is_none_or(|end| end > bytes.len())
+            {
+                return Err(DesktopError::InvalidInput(
+                    "invalid or truncated WebP VP8X chunk".to_owned(),
+                ));
+            }
+            let w_minus_1 = read_u24_le(bytes, 24)?;
+            let h_minus_1 = read_u24_le(bytes, 27)?;
+            let width = w_minus_1
+                .checked_add(1)
+                .ok_or_else(|| DesktopError::InvalidInput("WebP VP8X width overflow".to_owned()))?;
+            let height = h_minus_1.checked_add(1).ok_or_else(|| {
+                DesktopError::InvalidInput("WebP VP8X height overflow".to_owned())
+            })?;
+            let canvas_dims = validate_image_dimensions(width, height)?;
+
+            // Defense-in-depth: inspect subsequent RIFF subchunks (up to MAX_WEBP_SUBCHUNKS)
+            // so a VP8X container with a small canvas cannot hide an oversized VP8/VP8L/ANMF frame.
+            let padded_vp8x = chunk_size
+                .checked_add(chunk_size & 1)
+                .and_then(|n| 20_usize.checked_add(n))
+                .ok_or_else(|| {
+                    DesktopError::InvalidInput("WebP VP8X subchunk offset overflow".to_owned())
+                })?;
+            let mut pos = padded_vp8x;
+            let mut subchunks = 0_usize;
+            while pos < bytes.len() {
+                if subchunks >= MAX_WEBP_SUBCHUNKS {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "WebP container exceeds maximum subchunk count ({MAX_WEBP_SUBCHUNKS})"
+                    )));
+                }
+                subchunks += 1;
+                if pos
+                    .checked_add(8)
+                    .is_none_or(|hdr_end| hdr_end > bytes.len())
+                {
+                    break;
+                }
+                let tag = &bytes[pos..pos + 4];
+                let sub_size = usize::try_from(read_u32_le(bytes, pos + 4)?).map_err(|_| {
+                    DesktopError::InvalidInput("WebP subchunk size overflow".to_owned())
+                })?;
+                let data_start = pos + 8;
+                let data_end = data_start.checked_add(sub_size).ok_or_else(|| {
+                    DesktopError::InvalidInput("WebP subchunk end overflow".to_owned())
+                })?;
+                if data_end > bytes.len() {
+                    return Err(DesktopError::InvalidInput(
+                        "truncated WebP subchunk payload".to_owned(),
+                    ));
+                }
+                let sub_payload = &bytes[data_start..data_end];
+                match tag {
+                    b"VP8 " => {
+                        let _ = parse_webp_vp8_payload(sub_payload)?;
+                    }
+                    b"VP8L" => {
+                        let _ = parse_webp_vp8l_payload(sub_payload)?;
+                    }
+                    b"ANMF" => {
+                        if sub_payload.len() < 16 {
+                            return Err(DesktopError::InvalidInput(
+                                "truncated WebP ANMF frame header".to_owned(),
+                            ));
+                        }
+                        let fw = read_u24_le(sub_payload, 6)?.checked_add(1).ok_or_else(|| {
+                            DesktopError::InvalidInput("WebP ANMF width overflow".to_owned())
+                        })?;
+                        let fh = read_u24_le(sub_payload, 9)?.checked_add(1).ok_or_else(|| {
+                            DesktopError::InvalidInput("WebP ANMF height overflow".to_owned())
+                        })?;
+                        let _ = validate_image_dimensions(fw, fh)?;
+                    }
+                    _ => {}
+                }
+                pos = data_end.checked_add(sub_size & 1).ok_or_else(|| {
+                    DesktopError::InvalidInput("WebP subchunk padding overflow".to_owned())
+                })?;
+            }
+
+            Ok(canvas_dims)
+        }
+        _ => Err(DesktopError::InvalidInput(
+            "unsupported WebP bitstream chunk".to_owned(),
+        )),
+    }
+}
+
+/// Enforces size bounds (`max_bytes`), extension/MIME agreement, binary magic-byte
+/// verification, and raster image dimension/pixel safety ceilings before any decrypted
+/// payload may cross the raw binary view-only IPC channel.
 pub fn validate_view_only_payload_with_limit(
     virtual_path: &str,
     original_filename: &str,
@@ -308,6 +679,19 @@ pub fn validate_view_only_payload_with_limit(
             magic_format.canonical_mime(),
             meta_format.canonical_mime(),
         )));
+    }
+
+    match magic_format {
+        ViewOnlyFormat::Png => {
+            let _ = parse_png_dimensions(bytes)?;
+        }
+        ViewOnlyFormat::Jpeg => {
+            let _ = parse_jpeg_dimensions(bytes)?;
+        }
+        ViewOnlyFormat::Webp => {
+            let _ = parse_webp_dimensions(bytes)?;
+        }
+        ViewOnlyFormat::Pdf | ViewOnlyFormat::Markdown => {}
     }
 
     Ok(magic_format)
@@ -907,9 +1291,11 @@ mod tests {
         0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
     ];
     const SAMPLE_JPEG: &[u8] = &[
-        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0xFF, 0xD9,
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01,
+        0x01, 0x11, 0x00, 0xFF, 0xD9,
     ];
-    const SAMPLE_WEBP: &[u8] = b"RIFF\x14\x00\x00\x00WEBPVP8L\x08\x00\x00\x00\x2f\x00\x00\x00";
+    const SAMPLE_WEBP: &[u8] = b"RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00";
 
     #[test]
     fn validates_all_supported_formats_and_magic_headers() {
@@ -1241,5 +1627,150 @@ mod tests {
                 "expected virtual_path `{path:?}` with filename `{name}` to be rejected, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rejects_oversized_png_jpeg_and_webp_raster_dimensions_before_ipc() {
+        // PNG helper builder
+        let make_png = |ihdr_len: u32, w: u32, h: u32| -> Vec<u8> {
+            let mut out = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+            out.extend_from_slice(&ihdr_len.to_be_bytes());
+            out.extend_from_slice(b"IHDR");
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+            out
+        };
+
+        assert!(
+            validate_view_only_payload("/i/a.png", "a.png", "image/png", &make_png(13, 16_385, 1))
+                .is_err()
+        );
+        assert!(
+            validate_view_only_payload(
+                "/i/a.png",
+                "a.png",
+                "image/png",
+                &make_png(13, 10_000, 10_000)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_view_only_payload("/i/a.png", "a.png", "image/png", &make_png(13, 0, 100))
+                .is_err()
+        );
+        assert!(
+            validate_view_only_payload("/i/a.png", "a.png", "image/png", &make_png(12, 100, 100))
+                .is_err()
+        );
+        assert_eq!(
+            validate_view_only_payload(
+                "/i/a.png",
+                "a.png",
+                "image/png",
+                &make_png(13, 8_000, 8_000)
+            )
+            .unwrap(),
+            ViewOnlyFormat::Png
+        );
+
+        // JPEG helper builder with optional DHT (0xC4) skipped properly before SOF
+        let make_jpeg = |sof_marker: u8, w: u16, h: u16, include_dht: bool| -> Vec<u8> {
+            let mut out = vec![0xFF, 0xD8];
+            if include_dht {
+                // DHT segment containing 0xFFFF bytes that must NOT be misread as SOF dimensions
+                out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x07, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+            }
+            out.extend_from_slice(&[0xFF, sof_marker, 0x00, 0x0B, 0x08]);
+            out.extend_from_slice(&h.to_be_bytes());
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+            out
+        };
+
+        assert!(
+            validate_view_only_payload(
+                "/i/a.jpg",
+                "a.jpg",
+                "image/jpeg",
+                &make_jpeg(0xC0, 16_385, 1, false)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_view_only_payload(
+                "/i/a.jpg",
+                "a.jpg",
+                "image/jpeg",
+                &make_jpeg(0xC2, 9_000, 9_000, true)
+            )
+            .is_err()
+        );
+        // Missing SOF before EOI rejected
+        let no_sof = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
+        assert!(validate_view_only_payload("/i/a.jpg", "a.jpg", "image/jpeg", &no_sof).is_err());
+        // Valid 1x1 JPEG with preceding DHT passes!
+        assert_eq!(
+            validate_view_only_payload(
+                "/i/a.jpg",
+                "a.jpg",
+                "image/jpeg",
+                &make_jpeg(0xC0, 1, 1, true)
+            )
+            .unwrap(),
+            ViewOnlyFormat::Jpeg
+        );
+
+        // WebP VP8L 16384x16384 = 256 MP (> 64 MP) in 25 bytes rejected!
+        let vp8l_bits: u32 = 0x3FFF | (0x3FFF << 14);
+        let mut vp8l_bomb =
+            Vec::from(b"RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f".as_slice());
+        vp8l_bomb.extend_from_slice(&vp8l_bits.to_le_bytes());
+        assert!(
+            validate_view_only_payload("/i/a.webp", "a.webp", "image/webp", &vp8l_bomb).is_err()
+        );
+
+        // WebP VP8X 100,000x100,000 in 30 bytes rejected!
+        let mut extended_webp_bomb =
+            Vec::from(b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00".as_slice());
+        let dim_m1: u32 = 99_999;
+        extended_webp_bomb.extend_from_slice(&dim_m1.to_le_bytes()[..3]);
+        extended_webp_bomb.extend_from_slice(&dim_m1.to_le_bytes()[..3]);
+        assert!(
+            validate_view_only_payload("/i/a.webp", "a.webp", "image/webp", &extended_webp_bomb)
+                .is_err()
+        );
+
+        // WebP VP8 lossy 10000x10000 (100 MP > 64 MP) rejected; 100x100 accepted!
+        let make_vp8 = |w: u16, h: u16| -> Vec<u8> {
+            let mut out = Vec::from(b"RIFF\x16\x00\x00\x00WEBPVP8 \x0a\x00\x00\x00".as_slice());
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A]);
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out
+        };
+        assert!(
+            validate_view_only_payload(
+                "/i/a.webp",
+                "a.webp",
+                "image/webp",
+                &make_vp8(10_000, 10_000)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_view_only_payload("/i/a.webp", "a.webp", "image/webp", &make_vp8(100, 100))
+                .unwrap(),
+            ViewOnlyFormat::Webp
+        );
+
+        // Forged WebP VP8X with chunk_size != 10 (trying to skip subsequent ANMF subchunks) rejected!
+        let mut forged_vp8x =
+            Vec::from(b"RIFF\x30\x00\x00\x00WEBPVP8X\xe8\x03\x00\x00\x00\x00\x00\x00".as_slice());
+        // Valid 1x1 canvas dims (w-1=0, h-1=0)
+        forged_vp8x.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert!(
+            validate_view_only_payload("/i/a.webp", "a.webp", "image/webp", &forged_vp8x).is_err()
+        );
     }
 }

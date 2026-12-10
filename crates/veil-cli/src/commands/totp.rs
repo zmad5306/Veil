@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::commands::CommandContext;
+use crate::commands::{CommandContext, sanitize_terminal_text};
 use crate::error::CliError;
 use crate::secret::SecretText;
 use crate::{TotpCodeArgs, TotpEnrollArgs};
@@ -98,12 +98,22 @@ pub async fn enroll(ctx: &mut CommandContext<'_>, args: &TotpEnrollArgs) -> Resu
                 ctx.stdout,
                 "TOTP MFA enrollment initialized (shown once — add to your authenticator app):"
             )?;
-            writeln!(ctx.stdout, "  issuer:      {}", payload.issuer)?;
-            writeln!(ctx.stdout, "  account:     {}", payload.account_name)?;
+            writeln!(
+                ctx.stdout,
+                "  issuer:      {}",
+                sanitize_terminal_text(&payload.issuer)
+            )?;
+            writeln!(
+                ctx.stdout,
+                "  account:     {}",
+                sanitize_terminal_text(&payload.account_name)
+            )?;
             writeln!(
                 ctx.stdout,
                 "  parameters:  {} digits, {}s period, {}",
-                payload.digits, payload.period_seconds, payload.algorithm
+                payload.digits,
+                payload.period_seconds,
+                sanitize_terminal_text(&payload.algorithm)
             )?;
             writeln!(
                 ctx.stdout,

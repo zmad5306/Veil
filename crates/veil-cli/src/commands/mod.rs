@@ -30,8 +30,61 @@ use crate::secret::SecretInput;
 use crate::session::{LocalSession, SessionStore};
 use crate::workspace_state::WorkspaceStateStore;
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
 /// Clock callback providing the current UTC timestamp for capability expiry and step-up checks.
 pub type CliClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// Maximum encrypted workspace manifest blob size read into memory (8 MiB + 1 KiB framing slack,
+/// aligned with `veil_crypto::EncryptedWorkspaceManifest`'s 8 MiB wire ceiling).
+pub const MAX_MANIFEST_BLOB_BYTES: usize = 8 * 1024 * 1024 + 1024;
+
+/// Maximum encrypted document ciphertext blob size read into memory by CLI operations (256 MiB).
+pub const MAX_DOCUMENT_BLOB_BYTES: usize = 256 * 1024 * 1024;
+
+/// Returns `true` when `ch` is an unsafe terminal control, ANSI escape initiator,
+/// Unicode line/paragraph separator, or bidirectional formatting control character.
+const fn is_unsafe_terminal_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Escapes ANSI/C0/DEL/C1 control characters, Unicode line/paragraph separators, and
+/// bidirectional formatting controls for safe human-readable CLI terminal output.
+///
+/// Never mutates stored values or `--json` output; returns `Cow::Borrowed` untouched when
+/// all characters are already terminal-safe (including normal ASCII, Windows paths, and
+/// ordinary Unicode such as CJK, accented scripts, Cyrillic, and emoji).
+#[must_use]
+pub fn sanitize_terminal_text(raw: &str) -> Cow<'_, str> {
+    if !raw.chars().any(is_unsafe_terminal_char) {
+        return Cow::Borrowed(raw);
+    }
+
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_unsafe_terminal_char(ch) {
+            let code = u32::from(ch);
+            if code <= 0xFF {
+                let _ = write!(&mut escaped, "\\x{code:02x}");
+            } else {
+                let _ = write!(&mut escaped, "\\u{{{code:04x}}}");
+            }
+        } else {
+            escaped.push(ch);
+        }
+    }
+    Cow::Owned(escaped)
+}
 
 /// Execution context shared across all CLI subcommands.
 ///
@@ -421,5 +474,41 @@ pub(crate) async fn sync_pending_workspace_manifest_envelope(
             Ok(true)
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_text_escapes_ansi_c0_del_c1_bidi_and_preserves_unicode() {
+        // Fast-path: ordinary ASCII, Windows paths, and Unicode return Borrowed untouched.
+        for safe in [
+            "plain/path/doc.pdf",
+            r"C:\Users\alice\Documents\report.docx",
+            "日本語ドキュメント_résumé_кириллица.md",
+        ] {
+            let out = sanitize_terminal_text(safe);
+            assert!(matches!(out, Cow::Borrowed(_)));
+            assert_eq!(out, safe);
+        }
+
+        // ANSI CSI, OSC, C0, DEL, C1, line separators, and BiDi overrides/isolates are escaped.
+        let hostile = "\x1b[31mred\x1b]0;title\x07\r\n\t\x00\x7f\u{009b}2J\u{202e}fdp.exe\u{2066}iso\u{2069}\u{061c}\u{200e}\u{200f}\u{2028}\u{2029}";
+        let out = sanitize_terminal_text(hostile);
+        assert!(matches!(out, Cow::Owned(_)));
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\x07'));
+        assert!(!out.contains('\r'));
+        assert!(!out.contains('\n'));
+        assert!(!out.contains('\u{009b}'));
+        assert!(!out.contains('\u{202e}'));
+        assert!(!out.contains('\u{2066}'));
+        assert!(!out.contains('\u{061c}'));
+        assert!(out.contains("\\x1b[31mred\\x1b]0;title\\x07\\x0d\\x0a\\x09\\x00\\x7f\\x9b2J"));
+        assert!(out.contains(
+            "\\u{202e}fdp.exe\\u{2066}iso\\u{2069}\\u{061c}\\u{200e}\\u{200f}\\u{2028}\\u{2029}"
+        ));
     }
 }
