@@ -15,9 +15,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createFileTypeIcon, createNavIcon } from "./icons.ts";
-import type {
-  CapabilityAccessMode,
-  SessionStateDto,
+import {
+  createOfficeDocument,
+  uploadWorkspaceFiles,
+  type CapabilityAccessMode,
+  type CreatedDocumentDto,
+  type OfficeDocumentFormat,
+  type SessionStateDto,
+  type UploadWorkspaceFilesResponseDto,
 } from "./ipc.ts";
 import {
   isJitAuthCancelledError,
@@ -753,15 +758,14 @@ export class WorkspaceBrowserController {
     const uploadBtn = el("button", "btn btn-secondary hub-upload-btn");
     uploadBtn.type = "button";
     uploadBtn.disabled = this.host.isBusy();
+    uploadBtn.setAttribute("data-hub-upload", "true");
     uploadBtn.appendChild(createNavIcon("upload", "hub-btn-icon"));
     uploadBtn.appendChild(el("span", undefined, "Upload"));
     uploadBtn.addEventListener("click", () => {
       this.newMenuOpen = false;
+      this.openContextMenuKey = null;
       this.updateNewMenuDom();
-      this.notifyToast(
-        "Add files to your connected sync folder to encrypt and sync them automatically.",
-        "info",
-      );
+      void this.handleUploadFiles();
     });
     actions.appendChild(uploadBtn);
 
@@ -941,6 +945,7 @@ export class WorkspaceBrowserController {
     for (const item of items) {
       const menuBtn = el("button", "hub-menu-item");
       menuBtn.type = "button";
+      menuBtn.disabled = this.host.isBusy();
       menuBtn.setAttribute("role", "menuitem");
       menuBtn.setAttribute("data-new-item", item.id);
       menuBtn.appendChild(createFileTypeIcon(item.icon, "veil-file-icon-sm"));
@@ -960,6 +965,9 @@ export class WorkspaceBrowserController {
   private handleNewItemChoice(
     choice: "folder" | "docx" | "xlsx" | "pptx" | "wiki",
   ): void {
+    if (this.host.isBusy()) {
+      return;
+    }
     if (choice === "wiki") {
       if (!this.tree) {
         this.notifyToast(
@@ -998,16 +1006,34 @@ export class WorkspaceBrowserController {
       return;
     }
 
-    const kindLabel =
-      choice === "docx"
-        ? "Word document (.docx)"
-        : choice === "xlsx"
-          ? "Spreadsheet (.xlsx)"
-          : "Presentation (.pptx)";
-    this.notifyToast(
-      `Creating blank ${kindLabel} files directly in Veil is coming soon.`,
-      "info",
-    );
+    const format: OfficeDocumentFormat = choice;
+    const singularLabel =
+      format === "docx"
+        ? "document"
+        : format === "xlsx"
+          ? "spreadsheet"
+          : "presentation";
+    const pluralLabel =
+      format === "docx"
+        ? "documents"
+        : format === "xlsx"
+          ? "spreadsheets"
+          : "presentations";
+    if (!this.tree) {
+      this.notifyToast(
+        `Open a workspace first to create a new ${singularLabel}.`,
+        "warning",
+      );
+      return;
+    }
+    if (this.tree.access_mode !== "editable") {
+      this.notifyToast(
+        `This workspace is view only. New ${pluralLabel} require edit access.`,
+        "warning",
+      );
+      return;
+    }
+    this.openNewOfficeDocumentModal(this.tree, format);
   }
 
   private openNewWikiPageModal(tree: WorkspaceTreeDto): void {
@@ -1026,6 +1052,46 @@ export class WorkspaceBrowserController {
     this.notifyToast("Open a workspace to create a new Wiki page.", "info");
   }
 
+  private openNewOfficeDocumentModal(
+    tree: WorkspaceTreeDto,
+    format: OfficeDocumentFormat,
+  ): void {
+    const expectedWorkspaceId = tree.workspace_id;
+    const expectedFolderPath = normalizeFolderPath(this.currentFolderPath);
+    const folderLabel =
+      expectedFolderPath === "/" ? tree.display_name : expectedFolderPath;
+    if (this.host.openContextualModal) {
+      this.host.openContextualModal({
+        kind: "new_office_document",
+        format,
+        folderLabel,
+        onConfirm: async (rawTitle) => {
+          if (
+            this.host.isBusy() ||
+            !this.tree ||
+            this.tree.workspace_id !== expectedWorkspaceId ||
+            this.tree.access_mode !== "editable"
+          ) {
+            return;
+          }
+          const trimmed = rawTitle.trim();
+          if (!trimmed) {
+            this.notifyToast("Enter a name for the new document.", "warning");
+            return;
+          }
+          await this.handleCreateOfficeDocument(
+            expectedWorkspaceId,
+            expectedFolderPath,
+            trimmed,
+            format,
+          );
+        },
+      });
+      return;
+    }
+    this.notifyToast("Open a workspace to create a new document.", "info");
+  }
+
   private openNewFolderModal(tree: WorkspaceTreeDto): void {
     const folderLabel =
       this.currentFolderPath === "/" ? tree.display_name : this.currentFolderPath;
@@ -1040,6 +1106,305 @@ export class WorkspaceBrowserController {
       return;
     }
     this.notifyToast("Open a workspace to create a new folder.", "info");
+  }
+
+  public async handleUploadFiles(): Promise<void> {
+    if (this.host.isBusy()) {
+      return;
+    }
+    if (!this.tree) {
+      this.notifyToast("Open a workspace first to upload files.", "warning");
+      return;
+    }
+    if (this.tree.access_mode !== "editable") {
+      this.notifyToast(
+        "This workspace is view only. Uploading files requires edit access.",
+        "warning",
+      );
+      return;
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+
+    const workspaceId = this.tree.workspace_id;
+    const folderPath = normalizeFolderPath(this.currentFolderPath);
+    const deviceId = this.getActiveDeviceId();
+    let result: UploadWorkspaceFilesResponseDto | null = null;
+    let initialSessionId: string | undefined;
+
+    await this.host.runAction(async () => {
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      const sess = this.host.getSession();
+      if (!sess || sess.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
+      initialSessionId = sess.session_id;
+      const pinnedSessionId = initialSessionId;
+      const dispatchUpload = () =>
+        uploadWorkspaceFiles({
+          workspace_id: workspaceId,
+          folder_path: folderPath,
+          device_id: deviceId,
+          expected_session_id: pinnedSessionId,
+        });
+      try {
+        result = this.host.runWithJitAuth
+          ? await this.host.runWithJitAuth(
+              {
+                actionContext: "upload files",
+                requiresVault: true,
+                requiresStepUp: true,
+                deviceId,
+              },
+              dispatchUpload,
+            )
+          : await dispatchUpload();
+      } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
+        throw err;
+      }
+    });
+
+    const uploadResult = result as UploadWorkspaceFilesResponseDto | null;
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+    if (initialSessionId !== undefined) {
+      const postSession = this.host.getSession();
+      if (
+        !postSession ||
+        postSession.status !== "authenticated" ||
+        postSession.session_id !== initialSessionId
+      ) {
+        this.purgeUiState(true);
+        this.host.requestRender();
+        return;
+      }
+    }
+    if (!uploadResult || uploadResult.cancelled) {
+      return;
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return;
+    }
+
+    const uploaded = uploadResult.uploaded ?? [];
+    const failed = uploadResult.failed ?? [];
+    if (uploaded.length === 0 && failed.length === 0) {
+      return;
+    }
+
+    const formatFailureSummary = (): string => {
+      const shown = failed
+        .slice(0, 2)
+        .map((item) => `‘${item.filename}’: ${item.reason}`)
+        .join("; ");
+      return failed.length > 2 ? `${shown}; …` : shown;
+    };
+
+    if (uploaded.length > 0 && failed.length === 0) {
+      this.notifyToast(
+        `Uploaded and encrypted ${uploaded.length} ${uploaded.length === 1 ? "file" : "files"}.`,
+        "success",
+      );
+      await this.handleBrowseWorkspace(workspaceId, deviceId, undefined, {
+        preserveFolderPath: true,
+        suppressOpenToast: true,
+      });
+      return;
+    }
+
+    if (uploaded.length > 0 && failed.length > 0) {
+      this.notifyToast(
+        `Uploaded and encrypted ${uploaded.length} ${uploaded.length === 1 ? "file" : "files"}; ${failed.length} failed (${formatFailureSummary()}).`,
+        "warning",
+      );
+      await this.handleBrowseWorkspace(workspaceId, deviceId, undefined, {
+        preserveFolderPath: true,
+        suppressOpenToast: true,
+      });
+      return;
+    }
+
+    const firstFailure = failed[0];
+    if (failed.length === 1 && firstFailure) {
+      this.notifyToast(
+        `Could not upload ‘${firstFailure.filename}’: ${firstFailure.reason}`,
+        "error",
+      );
+    } else {
+      this.notifyToast(
+        `Could not upload ${failed.length} files (${formatFailureSummary()}).`,
+        "error",
+      );
+    }
+  }
+
+  public async createOfficeDocumentInCurrentFolder(
+    format: OfficeDocumentFormat,
+    rawTitle: string,
+  ): Promise<void> {
+    if (this.host.isBusy()) {
+      return;
+    }
+    if (!this.tree) {
+      return;
+    }
+    if (this.tree.access_mode !== "editable") {
+      this.notifyToast(
+        "This workspace is view only. Creating documents requires edit access.",
+        "warning",
+      );
+      return;
+    }
+    const trimmed = rawTitle.trim();
+    if (!trimmed) {
+      this.notifyToast("Enter a name for the new document.", "warning");
+      return;
+    }
+    await this.handleCreateOfficeDocument(
+      this.tree.workspace_id,
+      normalizeFolderPath(this.currentFolderPath),
+      trimmed,
+      format,
+    );
+  }
+
+  private async handleCreateOfficeDocument(
+    workspaceId: string,
+    folderPath: string,
+    title: string,
+    format: OfficeDocumentFormat,
+  ): Promise<void> {
+    if (this.host.isBusy()) {
+      return;
+    }
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+    const deviceId = this.getActiveDeviceId();
+    let created: CreatedDocumentDto | null = null;
+    let initialSessionId: string | undefined;
+
+    await this.host.runAction(async () => {
+      if (this.host.isDisplayProtectionBlocked?.()) {
+        this.purgeUiState(false);
+        return;
+      }
+      const sess = this.host.getSession();
+      if (!sess || sess.status !== "authenticated") {
+        this.purgeUiState(true);
+        return;
+      }
+      initialSessionId = sess.session_id;
+      const pinnedSessionId = initialSessionId;
+      const dispatchCreate = () =>
+        createOfficeDocument({
+          workspace_id: workspaceId,
+          folder_path: folderPath,
+          title,
+          format,
+          device_id: deviceId,
+          expected_session_id: pinnedSessionId,
+        });
+      try {
+        created = this.host.runWithJitAuth
+          ? await this.host.runWithJitAuth(
+              {
+                actionContext: `create ‘${title}’`,
+                requiresVault: true,
+                requiresStepUp: true,
+                deviceId,
+              },
+              dispatchCreate,
+            )
+          : await dispatchCreate();
+      } catch (err) {
+        if (isJitAuthCancelledError(err)) {
+          return;
+        }
+        throw err;
+      }
+    });
+
+    const createdDoc = created as CreatedDocumentDto | null;
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+    if (initialSessionId !== undefined) {
+      const postSession = this.host.getSession();
+      if (
+        !postSession ||
+        postSession.status !== "authenticated" ||
+        postSession.session_id !== initialSessionId
+      ) {
+        this.purgeUiState(true);
+        this.host.requestRender();
+        return;
+      }
+    }
+    if (!createdDoc) {
+      return;
+    }
+    if (!this.tree || this.tree.workspace_id !== workspaceId) {
+      return;
+    }
+
+    this.notifyToast(`Created ‘${createdDoc.filename}’.`, "success");
+    const reloaded = await this.handleBrowseWorkspace(
+      workspaceId,
+      deviceId,
+      undefined,
+      {
+        preserveFolderPath: true,
+        suppressOpenToast: true,
+      },
+    );
+    if (this.host.isDisplayProtectionBlocked?.()) {
+      this.purgeUiState(false);
+      this.host.requestRender();
+      return;
+    }
+    const postReloadSession = this.host.getSession();
+    if (
+      !postReloadSession ||
+      postReloadSession.status !== "authenticated" ||
+      postReloadSession.session_id !== initialSessionId
+    ) {
+      this.purgeUiState(true);
+      this.host.requestRender();
+      return;
+    }
+    if (!reloaded || this.tree?.workspace_id !== workspaceId) {
+      return;
+    }
+    const effectivePermission: EffectivePermission =
+      this.tree.access_mode === "editable" ? "edit" : "view_only";
+    await this.host.onOpenDocument(
+      createdDoc.workspace_id,
+      createdDoc.resource_id,
+      deviceId,
+      undefined,
+      {
+        effectivePermission,
+        filename: createdDoc.filename,
+      },
+    );
   }
 
   public async createWikiPageInCurrentFolder(rawTitle: string): Promise<void> {
@@ -2264,6 +2629,7 @@ export class WorkspaceBrowserController {
     workspaceId: string,
     deviceId: string | undefined,
     passphrase?: string,
+    options?: { preserveFolderPath?: boolean; suppressOpenToast?: boolean },
   ): Promise<boolean> {
     const preSession = this.host.getSession();
     if (!preSession || preSession.status !== "authenticated") {
@@ -2292,6 +2658,7 @@ export class WorkspaceBrowserController {
       }
       const expectedSessionId = initialSession.session_id;
       const previousWs = this.tree?.workspace_id;
+      const priorFolderPath = this.currentFolderPath;
       const hadForeignOpenDocs =
         initialSession.open_document_sessions.some(
           (doc) => doc.workspace_id !== workspaceId,
@@ -2362,7 +2729,10 @@ export class WorkspaceBrowserController {
       this.tree = tree;
       this.workspaceIdInput = tree.workspace_id;
       this.manualWorkspaceIdInput = "";
-      this.currentFolderPath = "/";
+      this.currentFolderPath =
+        options?.preserveFolderPath && previousWs === workspaceId
+          ? priorFolderPath
+          : "/";
       this.selectedItemKey = null;
       this.openContextMenuKey = null;
       this.host.onTreeUpdated?.(tree);
@@ -2385,11 +2755,13 @@ export class WorkspaceBrowserController {
         return;
       }
 
-      const closedNote =
-        tree.purged_previous_document_sessions > 0
-          ? ` Closed ${tree.purged_previous_document_sessions} document${tree.purged_previous_document_sessions === 1 ? "" : "s"} from the previous workspace.`
-          : "";
-      this.notifyToast(`Opened ‘${tree.display_name}’.${closedNote}`, "info");
+      if (!options?.suppressOpenToast) {
+        const closedNote =
+          tree.purged_previous_document_sessions > 0
+            ? ` Closed ${tree.purged_previous_document_sessions} document${tree.purged_previous_document_sessions === 1 ? "" : "s"} from the previous workspace.`
+            : "";
+        this.notifyToast(`Opened ‘${tree.display_name}’.${closedNote}`, "info");
+      }
       loaded = true;
     });
     return loaded;

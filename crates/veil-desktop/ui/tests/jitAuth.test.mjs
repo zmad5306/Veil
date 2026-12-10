@@ -737,6 +737,20 @@ test("[#149] Contextual CRUD Modals, ToastManager, error classifiers, and Cmd/Ct
     findAll(modal, (n) => n.tagName === "FORM")[0].dispatch("submit");
     assert.deepEqual(events[2], ["delete", "Old_Notes.md"]);
 
+    ctrl.open({
+      kind: "new_office_document",
+      format: "xlsx",
+      folderLabel: "Board Room",
+      onConfirm: (title) => events.push(["new_office_document", title]),
+    });
+    modal = ctrl.renderModal();
+    assert.ok(collectText(modal).includes("New Spreadsheet"));
+    assert.equal(findAll(modal, (n) => n.type === "password").length, 0);
+    findAll(modal, (n) => n.name === "office_document_title")[0].value = "Q4 Model";
+    findAll(modal, (n) => n.tagName === "FORM")[0].dispatch("submit");
+    assert.deepEqual(events[3], ["new_office_document", "Q4 Model"]);
+    assert.equal(ctrl.isOpen(), false);
+
     // 2. ToastManager auto-dismiss + clearAll
     const host = new MockNode("div");
     const toasts = new ToastManager(30);

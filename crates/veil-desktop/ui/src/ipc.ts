@@ -205,6 +205,65 @@ export interface CloseDocumentSessionResponseDto {
   remaining_open_sessions: number;
 }
 
+export type OfficeDocumentFormat = "docx" | "xlsx" | "pptx";
+
+export interface UploadWorkspaceFilesRequest {
+  workspace_id: string;
+  folder_path: string;
+  device_id?: string;
+  expected_session_id?: string;
+}
+
+export interface UploadedDocumentDto {
+  workspace_id: string;
+  resource_id: string;
+  virtual_path: string;
+  filename: string;
+  opaque_blob_id: string;
+  mime_type: string;
+  plaintext_bytes: number;
+  ciphertext_bytes: number;
+  manifest_revision: number;
+  key_wrapping_mode?: string;
+  wk_version?: number;
+}
+
+export interface UploadFailureDto {
+  filename: string;
+  code: string;
+  reason: string;
+}
+
+export interface UploadWorkspaceFilesResponseDto {
+  workspace_id: string;
+  folder_path: string;
+  cancelled: boolean;
+  uploaded: UploadedDocumentDto[];
+  failed: UploadFailureDto[];
+}
+
+export interface CreateOfficeDocumentRequest {
+  workspace_id: string;
+  folder_path: string;
+  title: string;
+  format: OfficeDocumentFormat;
+  device_id?: string;
+  expected_session_id?: string;
+}
+
+export interface CreatedDocumentDto {
+  workspace_id: string;
+  resource_id: string;
+  virtual_path: string;
+  filename: string;
+  opaque_blob_id: string;
+  mime_type: string;
+  ciphertext_bytes: number;
+  manifest_revision: number;
+  key_wrapping_mode?: string;
+  wk_version?: number;
+}
+
 export type DocumentShareRole = "viewer" | "editor";
 
 export interface DocumentAccessGrantDto {
@@ -365,6 +424,20 @@ export function closeDocumentSession(
   return invoke<CloseDocumentSessionResponseDto>("close_document_session", {
     request,
   });
+}
+
+export function uploadWorkspaceFiles(
+  request: UploadWorkspaceFilesRequest,
+): Promise<UploadWorkspaceFilesResponseDto> {
+  return invoke<UploadWorkspaceFilesResponseDto>("upload_workspace_files", {
+    request,
+  });
+}
+
+export function createOfficeDocument(
+  request: CreateOfficeDocumentRequest,
+): Promise<CreatedDocumentDto> {
+  return invoke<CreatedDocumentDto>("create_office_document", { request });
 }
 
 export function listDocumentAccess(

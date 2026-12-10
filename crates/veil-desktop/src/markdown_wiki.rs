@@ -3793,26 +3793,18 @@ async fn read_decrypted_manifest_snapshot(
     Ok(cloned)
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn wiki_create_page_inner(
     state: &DesktopAppState,
     request: CreateWikiPageRequest,
 ) -> Result<CreateWikiPageResponseDto, DesktopError> {
     let op_registry = PurgeRegistry::new();
     let _purge_guard = ScopedPurgeGuard::new(op_registry.clone());
-
-    let passphrase_handle = request.passphrase.map(|pw| op_registry.register_secret(pw));
     let content_handle = op_registry.register_secret(request.initial_content);
 
-    // 1. Validate inputs fail-closed before touching keys/network/storage.
+    // 1. Validate wiki-specific path & UTF-8 / NUL constraints fail-closed before touching
+    //    keys, network, or storage.
     let virtual_path = validate_and_normalize_wiki_path(&request.virtual_path)?;
-    let core_ws_id = WorkspaceId::new(&request.workspace_id)?;
-    let storage_ws_id = core_ws_id.to_storage_id()?;
-    let crypto_ws_id = core_ws_id.to_crypto_id()?;
-    let cipher_suite = parse_optional_cipher_suite(request.cipher_suite.as_deref())?
-        .unwrap_or(CipherSuite::Aes256Gcm);
-
-    let initial_len = content_handle.with_lock(|c| {
+    let plaintext = content_handle.with_lock(|c| {
         let bytes = c.expose_secret().as_bytes();
         if bytes.len() > DEFAULT_MAX_EDITOR_DOCUMENT_BYTES {
             return Err(DesktopError::InvalidInput(format!(
@@ -3824,349 +3816,74 @@ pub async fn wiki_create_page_inner(
                 "markdown content cannot contain NUL bytes".to_owned(),
             ));
         }
-        Ok::<usize, DesktopError>(bytes.len())
+        let mut owned = Zeroizing::new(bytes.to_vec());
+        let buf = veil_crypto::SecretBuffer::from_vec(
+            std::mem::take(&mut *owned),
+            MemoryLockPolicy::NoLock,
+        )?;
+        Ok::<veil_crypto::SecretBuffer, DesktopError>(buf)
     })?;
+    content_handle.purge_now();
 
-    let initial_display_guard = state.current_display_protection_manager_and_epoch()?;
-    let (session_handle, active_session_id, initial_switch_epoch, initial_display_purge_epoch) =
-        state.clone_non_expired_authenticated_session(request.expected_session_id, &op_registry)?;
-
-    // 2. Acquire unlocked local device keypair and immediately scrub passphrase.
-    let (device_id, resolved_keypair) = state.resolve_and_unlock_device_keypair(
-        &session_handle,
-        active_session_id,
-        request.device_id.as_deref(),
-        passphrase_handle.as_ref(),
-        &op_registry,
-    )?;
-    if let Some(pw_handle) = passphrase_handle {
-        pw_handle.purge_now();
-    }
-
-    // 3. Enforce server-signed `Editable` capability on workspace manifest BEFORE any storage write!
-    state.verify_workspace_mutation_continuity(
-        active_session_id,
-        initial_switch_epoch,
-        initial_display_purge_epoch,
-        initial_display_guard.as_ref(),
-    )?;
-    if resolved_keypair.handle().is_purged() {
-        return Err(DesktopError::SessionLocked(
-            "desktop session locked while creating wiki page".to_owned(),
-        ));
-    }
-    let Some(mctx) = unlock_manifest_with_mode(
-        state,
-        &op_registry,
-        &session_handle,
-        &core_ws_id,
-        &storage_ws_id,
-        &device_id,
-        resolved_keypair.handle(),
-        Some(CapabilityAccessMode::Editable),
-    )
-    .await?
-    else {
-        resolved_keypair.release_if_ephemeral();
-        return Err(DesktopError::Config(
-            "workspace manifest not initialized on server".to_owned(),
-        ));
-    };
-    resolved_keypair.release_if_ephemeral();
-
-    state.verify_workspace_mutation_continuity(
-        active_session_id,
-        initial_switch_epoch,
-        initial_display_purge_epoch,
-        initial_display_guard.as_ref(),
-    )?;
-    let backend = state.resolve_mounted_storage_backend(&core_ws_id).await?;
-
-    // 4. Fail-fast collision check on decrypted WorkspaceManifest.
-    let snapshot =
-        read_decrypted_manifest_snapshot(backend.as_ref(), &op_registry, &crypto_ws_id, &mctx)
-            .await?;
-    let snapshot_handle = op_registry.register_secret(snapshot);
-    snapshot_handle.with_lock(|m| {
-        if manifest_has_case_insensitive_path(m, &virtual_path)
-            || manifest_has_file_prefix_collision(m, &virtual_path)
-        {
-            return Err(DesktopError::Conflict(
-                "a wiki page or conflicting path already exists at the target location".to_owned(),
-            ));
-        }
-        Ok(())
-    })?;
-    snapshot_handle.purge_now();
-
-    // 5. Default to O(1) team-pool `WKEK -> DEK` wrapping (zero collaborator fan-out!).
-    //    Use per-device X25519 envelopes ONLY when `restricted: true` or explicit collaborators are requested.
-    let use_restricted = request.restricted || !request.additional_recipient_users.is_empty();
-    let (recipients, surviving_collaborators) = if use_restricted {
-        let empty_tracked = BTreeSet::new();
-        collect_target_device_pubkeys_with_guard(
-            state,
-            &session_handle,
-            &core_ws_id,
-            None,
-            &device_id,
-            &request.additional_recipient_users,
-            &empty_tracked,
-            || {
-                state.verify_workspace_mutation_continuity(
-                    active_session_id,
-                    initial_switch_epoch,
-                    initial_display_purge_epoch,
-                    initial_display_guard.as_ref(),
-                )
-            },
-        )
-        .await?
-    } else {
-        (Vec::new(), BTreeSet::new())
-    };
-
-    // 6. Generate fresh 256-bit DEK + random opaque blob name + seal strictly in memory.
-    let resource_id = ResourceId::new(format!("res_{}", Uuid::new_v4()))?;
-    let blob_name = OpaqueBlobName::random();
-    let blob_id = BlobId::new(blob_name.as_str())?;
-    let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
-    let dek_buf = generate_symmetric_key(MemoryLockPolicy::BestEffort)?;
-    let dek_key = PayloadKey::from_secret_buffer(dek_buf.try_clone()?)?;
-    let dek_buf_handle = op_registry.register_secret(dek_buf);
-    let dek_key_handle = op_registry.register_secret(dek_key);
-
-    let now = state.now();
     let original_filename = virtual_path
         .rsplit('/')
         .next()
         .unwrap_or("Page.md")
         .to_owned();
-    let mut doc_meta = DocumentMetadata::new(
-        original_filename,
-        virtual_path.clone(),
-        "text/markdown".to_owned(),
-        1,
-        now,
-        now,
-    )?;
-    doc_meta.plaintext_size = Some(u64::try_from(initial_len).unwrap_or(u64::MAX));
-    let meta_handle = op_registry.register_secret(doc_meta);
 
-    let mut ciphertext = Vec::new();
-    content_handle.with_lock(|pt| {
-        meta_handle.with_lock(|meta| {
-            dek_key_handle.with_lock(|key| {
-                seal_blob_stream(
-                    &crypto_ws_id,
-                    &blob_name,
-                    meta,
-                    cipher_suite,
-                    key,
-                    resource_id.as_str().as_bytes(),
-                    DEFAULT_CHUNK_SIZE,
-                    Cursor::new(pt.expose_secret().as_bytes()),
-                    &mut ciphertext,
-                )
-            })
-        })
-    })?;
-    content_handle.purge_now();
-    meta_handle.purge_now();
-    dek_key_handle.purge_now();
-
-    let (wrapped_envelopes, workspace_wrapped_dek, key_wrapping_mode, wrapped_wk_version) =
-        if use_restricted {
-            let mut envelopes = Vec::with_capacity(recipients.len());
-            for (uid, dev_id, pk) in &recipients {
-                let env = dek_buf_handle.with_lock(|dek| {
-                    wrap_file_dek_for_server(
-                        dek,
-                        core_ws_id.as_str(),
-                        resource_id.as_str(),
-                        uid,
-                        dev_id,
-                        cipher_suite,
-                        1,
-                        pk,
-                        false,
-                    )
-                })?;
-                envelopes.push(env);
-            }
-            (
-                envelopes,
-                None,
-                "restricted_device_envelopes".to_owned(),
-                None,
-            )
-        } else {
-            let wwd = dek_buf_handle.with_lock(|dek| {
-                mctx.wkek_buf_handle.with_lock(|wkek| {
-                    wrap_dek_with_workspace_key_for_server(
-                        dek,
-                        wkek,
-                        core_ws_id.as_str(),
-                        resource_id.as_str(),
-                        mctx.manifest_cipher,
-                        cipher_suite,
-                        mctx.wk_version,
-                        1,
-                    )
-                })
-            })?;
-            (
-                Vec::new(),
-                Some(wwd),
-                "workspace_wrapped".to_owned(),
-                Some(mctx.wk_version),
-            )
-        };
-    dek_buf_handle.purge_now();
-
-    // 7. Commit opaque blob (`IfNotExists`) -> register server wrapped DEK -> update manifest (`IfMatch` retry).
-    state.verify_workspace_mutation_continuity(
-        active_session_id,
-        initial_switch_epoch,
-        initial_display_purge_epoch,
-        initial_display_guard.as_ref(),
-    )?;
-    let committed_meta = backend
-        .put_blob_atomic(
-            &blob_addr,
-            BlobStream::from_bytes(ciphertext),
-            WriteCondition::IfNotExists,
-        )
-        .await?;
-
-    if let Err(err) = state.verify_workspace_mutation_continuity(
-        active_session_id,
-        initial_switch_epoch,
-        initial_display_purge_epoch,
-        initial_display_guard.as_ref(),
-    ) {
-        rollback_uncommitted_blob(
-            backend.as_ref(),
-            &blob_addr,
-            &committed_meta.version,
-            Some(&mctx),
-        )
-        .await;
-        return Err(err);
-    }
-
-    let create_env_res = {
-        let session_snapshot = session_handle.with_lock(|s| s.clone());
-        let res = if let Some(ref wwd) = workspace_wrapped_dek {
-            state
-                .api_client()
-                .create_workspace_wrapped_resource(
-                    &session_snapshot.access_token,
-                    session_snapshot.step_up_token.as_ref(),
-                    &core_ws_id,
-                    &resource_id,
-                    blob_name.as_str(),
-                    1,
-                    &[],
-                    &device_id,
-                    wwd,
-                )
-                .await
-        } else {
-            state
-                .api_client()
-                .create_resource_envelopes(
-                    &session_snapshot.access_token,
-                    session_snapshot.step_up_token.as_ref(),
-                    &core_ws_id,
-                    &resource_id,
-                    blob_name.as_str(),
-                    1,
-                    &[],
-                    &device_id,
-                    &wrapped_envelopes,
-                )
-                .await
-        };
-        drop(session_snapshot);
-        res
-    };
-    if let Err(err) = create_env_res {
-        rollback_uncommitted_blob(
-            backend.as_ref(),
-            &blob_addr,
-            &committed_meta.version,
-            Some(&mctx),
-        )
-        .await;
-        return Err(err.into());
-    }
-
-    let manifest_rev_res = update_workspace_manifest_with_retry(
-        backend.as_ref(),
-        &op_registry,
-        &crypto_ws_id,
-        &mctx,
-        now,
-        |manifest| {
-            if manifest_has_case_insensitive_path(manifest, &virtual_path)
-                || manifest_has_file_prefix_collision(manifest, &virtual_path)
-            {
-                return Err(DesktopError::Conflict(
-                    "a wiki page or conflicting path already exists at the target location"
-                        .to_owned(),
-                ));
-            }
-            manifest.record_entry(&virtual_path, blob_name.clone())?;
-            manifest.custom_attributes.insert(
-                manifest_resource_attr_key(&virtual_path),
-                resource_id.as_str().to_owned(),
-            );
-            if use_restricted && !surviving_collaborators.is_empty() {
-                set_manifest_shares(manifest, resource_id.as_str(), &surviving_collaborators);
-            }
-            Ok(())
+    // 2. Execute the shared zero-knowledge document creation pipeline.
+    let prepared = crate::document_create::PreparedWorkspaceCreateSession::prepare(
+        state,
+        crate::document_create::WorkspaceCreateSessionParams {
+            workspace_id: request.workspace_id,
+            passphrase: request.passphrase,
+            device_id: request.device_id,
+            expected_session_id: request.expected_session_id,
+            cipher_suite: request.cipher_suite,
+            restricted: request.restricted,
+            additional_recipient_users: request.additional_recipient_users,
         },
     )
-    .await;
+    .await?;
 
-    let manifest_revision = match manifest_rev_res {
-        Ok(rev) => rev,
-        Err(err) => {
-            rollback_uncommitted_blob(
-                backend.as_ref(),
-                &blob_addr,
-                &committed_meta.version,
-                Some(&mctx),
-            )
-            .await;
-            return Err(err);
-        }
-    };
-    mctx.purge_now();
+    let record = prepared
+        .create_document(
+            state,
+            crate::document_create::CreateDocumentInput {
+                virtual_path,
+                filename: original_filename,
+                mime_type: "text/markdown".to_owned(),
+                plaintext,
+                max_plaintext_bytes: DEFAULT_MAX_EDITOR_DOCUMENT_BYTES,
+                conflict_message:
+                    "a wiki page or conflicting path already exists at the target location",
+            },
+        )
+        .await?;
+    prepared.purge_now();
 
     tracing::info!(
-        workspace_id = %core_ws_id.as_str(),
-        resource_id = %resource_id.as_str(),
-        opaque_blob_id = %blob_name.as_str(),
-        manifest_revision = manifest_revision,
-        key_wrapping_mode = %key_wrapping_mode,
-        wk_version = ?wrapped_wk_version,
+        workspace_id = %record.workspace_id,
+        resource_id = %record.resource_id,
+        opaque_blob_id = %record.opaque_blob_id,
+        manifest_revision = record.manifest_revision,
+        key_wrapping_mode = %record.key_wrapping_mode,
+        wk_version = ?record.wk_version,
         "created encrypted Collectives wiki page"
     );
 
     Ok(CreateWikiPageResponseDto {
-        workspace_id: core_ws_id.as_str().to_owned(),
-        resource_id: resource_id.as_str().to_owned(),
-        virtual_path,
-        opaque_blob_id: blob_name.as_str().to_owned(),
-        manifest_revision,
+        workspace_id: record.workspace_id,
+        resource_id: record.resource_id,
+        virtual_path: record.virtual_path,
+        opaque_blob_id: record.opaque_blob_id,
+        manifest_revision: record.manifest_revision,
         promoted_from: None,
         promoted_to: None,
         promoted_resource_id: None,
         closed_stale_sessions: 0,
-        key_wrapping_mode: Some(key_wrapping_mode),
-        wk_version: wrapped_wk_version,
+        key_wrapping_mode: Some(record.key_wrapping_mode),
+        wk_version: record.wk_version,
     })
 }
 

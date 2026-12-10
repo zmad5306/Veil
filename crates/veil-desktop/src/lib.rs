@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod display_protection;
+pub mod document_create;
 pub mod editor_io;
 pub mod editor_runtime;
 pub mod error;
@@ -44,6 +45,16 @@ pub use crate::display_protection::{
     DisplayProtectionManager, DisplayProtectionSnapshotDto, ENV_DISPLAY_CAPTURE_ENFORCEMENT,
     ENV_DISPLAY_CAPTURE_MODE, EVENT_DISPLAY_PROTECTION_STATUS, WindowDisplayProtectionDto,
     handle_display_protection_loss,
+};
+pub use crate::document_create::{
+    CreateOfficeDocumentRequest, CreatedDocumentDto, MAX_DOCUMENT_BLOB_BYTES,
+    MAX_DOCUMENT_BLOB_FRAMING_OVERHEAD_BYTES, MAX_DOCUMENT_SEGMENT_BYTES,
+    MAX_UPLOAD_PLAINTEXT_BYTES, OfficeDocumentFormat, UploadFailureDto, UploadFilesResultDto,
+    UploadWorkspaceFilesRequest, UploadedDocumentDto, create_office_document_inner,
+    infer_document_mime_type, is_reserved_manifest_name, join_folder_and_filename,
+    normalize_office_filename, normalize_target_folder_path,
+    upload_workspace_files_from_paths_inner, upload_workspace_files_from_paths_with_limit_inner,
+    upload_workspace_files_with_picker_inner, validate_document_filename,
 };
 pub use crate::editor_io::{
     ChannelPurgeObserver, DEFAULT_ANONYMOUS_PIPE_TIMEOUT, EditorIoChannelMetricsDto,
@@ -292,6 +303,9 @@ pub fn build_app_with_display_protection(
             markdown_wiki::wiki_create_page,
             markdown_wiki::wiki_create_subpage,
             markdown_wiki::wiki_parse_active_document,
+            // Native file upload & blank Office document creation (#176)
+            document_create::upload_workspace_files,
+            document_create::create_office_document,
             // Sandboxed LibreOfficeKit WYSIWYG Office bridge (#97)
             lok_bridge::lok_runtime_status,
             lok_bridge::lok_open_document,
