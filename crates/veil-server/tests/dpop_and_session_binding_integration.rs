@@ -2323,14 +2323,14 @@ async fn phase2_ratchet_blocks_malformed_pct_query_on_revoked_v3_and_duplicate_d
         );
     }
 
-    // 3. Oversized (> 2 MiB) payloads on `/v1/auth/refresh` and `/v1/auth/rotate-credentials`
-    // uniformly return JSON `413 PAYLOAD_TOO_LARGE`.
-    let oversized = vec![b'a'; 2 * 1024 * 1024 + 64];
+    // 3. Oversized payloads on `/v1/auth/refresh` (> 4 KiB) and `/v1/auth/rotate-credentials`
+    // (> 2 MiB) uniformly return JSON `413 PAYLOAD_TOO_LARGE`.
+    let oversized_refresh = vec![b'a'; 4 * 1024 + 64];
     let refresh_413 = srv
         .client
         .post(srv.url("/v1/auth/refresh"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(oversized.clone())
+        .body(oversized_refresh)
         .send()
         .await
         .unwrap();
@@ -2340,13 +2340,14 @@ async fn phase2_ratchet_blocks_malformed_pct_query_on_revoked_v3_and_duplicate_d
         "PAYLOAD_TOO_LARGE"
     );
 
+    let oversized_rotate = vec![b'a'; 2 * 1024 * 1024 + 64];
     let rotate_413 = srv
         .client
         .post(srv.url("/v1/auth/rotate-credentials"))
         .bearer_auth(&unbound.access_token)
         .header(STEP_UP_HEADER, &unbound_su)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(oversized)
+        .body(oversized_rotate)
         .send()
         .await
         .unwrap();
