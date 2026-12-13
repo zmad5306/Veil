@@ -26,13 +26,15 @@ use fips203::traits::{KeyGen as _, SerDes as _};
 use sha2::{Digest, Sha256};
 use veil_crypto::{
     BlobNamingKey, ChunkDecryptor, ChunkEncryptor, CipherSuite, ClientKeyPair, CryptoError,
-    DocumentMetadata, EncryptedWorkspaceManifest, FileKeyEnvelope, HEADER_LEN, HybridClientKeyPair,
+    DocumentMetadata, DraftDeviceKeyPair, DraftEditorKind, DraftMetadata, DraftRecipientPublicKey,
+    DraftScope, EncryptedWorkspaceManifest, FileKeyEnvelope, HEADER_LEN, HybridClientKeyPair,
     KEY_LEN, KdfParams, KeyWrapAlgorithm, MemoryLockPolicy, MlKem768SecretSeed, OpaqueBlobName,
-    PayloadKey, PurgeReason, PurgeRegistry, SealedBlob, SecretBuffer, SignalPurgeGuard,
-    WorkspaceFileKeyEnvelope, WorkspaceId, WorkspaceKeyEnvelope, WorkspaceManifest,
-    WorkspaceWrappedDek, WrappedWorkspaceKeyLink, X25519SecretKey, ZeroizingPlaintext,
-    decrypt_bytes, encrypt_bytes_chunked, encrypt_stream, record_termination_signal,
-    resolve_workspace_key_version, rotate_stream,
+    PayloadKey, PurgeReason, PurgeRegistry, SealedBlob, SealedDraft, SecretBuffer,
+    SignalPurgeGuard, WorkspaceFileKeyEnvelope, WorkspaceId, WorkspaceKeyEnvelope,
+    WorkspaceManifest, WorkspaceWrappedDek, WrappedWorkspaceKeyLink, X25519SecretKey,
+    ZeroizingPlaintext, decrypt_bytes, encrypt_bytes_chunked, encrypt_stream,
+    record_termination_signal, resolve_workspace_key_version, rotate_stream,
+    unwrap_key_hybrid_with_policy,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -1618,6 +1620,353 @@ fn scenario_hybrid_pq_kem_scrubbing(
     Ok(())
 }
 
+/// Scenario 8 (Story #188): Post-Quantum Hybrid `SealedDraft` seal/open lifecycle,
+/// real CSPRNG per-snapshot DEK scrubbing, metadata + multi-chunk plaintext scrubbing,
+/// tamper/downgrade failure paths, `PurgeRegistry::on_file_close()`, and zero-residual
+/// `/proc/self/mem` + Valgrind verification.
+#[allow(clippy::too_many_lines)]
+fn scenario_sealed_draft_pq_hybrid_scrubbing(
+    policy: MemoryLockPolicy,
+    scan_memory: bool,
+) -> Result<(), VerificationFailure> {
+    println!(
+        "[Scenario 8] Post-Quantum Hybrid SealedDraft seal/open, CSPRNG DEK & metadata scrubbing"
+    );
+
+    let mlkem_d_sentinel = MaskedSentinel::binary_32(
+        "draft_mlkem768_seed_d",
+        b"veil-s188-s8-mlkem768-seed-d",
+        0x43,
+    );
+    let mlkem_reject_z_sentinel = MaskedSentinel::binary_32(
+        "draft_mlkem768_seed_z",
+        b"veil-s188-s8-mlkem768-seed-z",
+        0x59,
+    );
+    let (mlkem_dk_head_sentinel, mlkem_dk_mid_sentinel) =
+        derive_mlkem_dk_slice_sentinels(&mlkem_d_sentinel, &mlkem_reject_z_sentinel);
+    let x25519_sk_sentinel =
+        MaskedSentinel::binary_32("draft_x25519_sk", b"veil-s188-s8-x25519-sk", 0x6D);
+    let pt_small_sentinel =
+        MaskedSentinel::binary_32("draft_pt_small", b"veil-s188-s8-pt-small-32k", 0x7E);
+    let pt_large_sentinel =
+        MaskedSentinel::binary_32("draft_pt_large", b"veil-s188-s8-pt-large-160k", 0x8F);
+    let filename_sentinel = MaskedSentinel::ascii_token(
+        "draft_filename",
+        b"veil-s188-s8-filename",
+        "draft_sec_",
+        ".docx",
+        0x35,
+    );
+    let vpath_sentinel = MaskedSentinel::ascii_token(
+        "draft_vpath",
+        b"veil-s188-s8-vpath",
+        "/Confidential/Drafts/doc_",
+        ".docx",
+        0x2B,
+    );
+
+    let scope = DraftScope::new("usr_s8_draft", "dev_s8_pq", "ws_s8_draft", "res_s8_doc")
+        .map_err(|e| format!("DraftScope::new failed: {e}"))?;
+    let now = Utc::now();
+
+    let (aes_wire, chacha_wire, classical_wire, aes_dek_sentinel, chacha_dek_sentinel) = {
+        let seal_registry = PurgeRegistry::new();
+        let seed_buf = MaskedSentinel::materialize_pair_secret(
+            &mlkem_d_sentinel,
+            &mlkem_reject_z_sentinel,
+            policy,
+        )?;
+        let x25519_buf = x25519_sk_sentinel.materialize_secret(policy)?;
+        let kp = HybridClientKeyPair::from_secret_keys(
+            X25519SecretKey::from_secret_buffer(x25519_buf)
+                .map_err(|e| format!("X25519SecretKey::from_secret_buffer failed: {e}"))?,
+            MlKem768SecretSeed::from_secret_buffer(seed_buf)
+                .map_err(|e| format!("MlKem768SecretSeed::from_secret_buffer failed: {e}"))?,
+        )
+        .map_err(|e| format!("HybridClientKeyPair::from_secret_keys failed: {e}"))?;
+
+        // 32 KiB payload (below glibc MMAP_THRESHOLD -> lives in [heap]) for AES-256-GCM.
+        let pt_small =
+            pt_small_sentinel.materialize_tiled_secret(32 * 1024, MemoryLockPolicy::NoLock)?;
+        let meta_small = DraftMetadata::for_plaintext(
+            vpath_sentinel.materialize_string()?,
+            filename_sentinel.materialize_string()?,
+            DraftEditorKind::RichOffice,
+            Some("blob_s8_base_01".to_owned()),
+            3,
+            2,
+            now,
+            &pt_small,
+        )
+        .map_err(|e| format!("DraftMetadata::for_plaintext (small) failed: {e}"))?;
+
+        let aes_draft = SealedDraft::seal(
+            &scope,
+            &meta_small,
+            &pt_small,
+            DraftRecipientPublicKey::Hybrid(kp.public_key()),
+            CipherSuite::Aes256Gcm,
+            now,
+            policy,
+            &seal_registry,
+        )
+        .map_err(|e| format!("SealedDraft::seal (AES) failed: {e}"))?;
+
+        // Capture the real CSPRNG DEK strictly in XOR-masked form to assert 0 residual bytes.
+        let aes_dek_sentinel = {
+            let dek_raw = unwrap_key_hybrid_with_policy(
+                aes_draft.wrapped_dek(),
+                &kp,
+                &aes_draft.dek_wrap_aad(),
+                policy,
+            )
+            .map_err(|e| format!("unwrap_key_hybrid_with_policy (AES DEK capture) failed: {e}"))?;
+            MaskedSentinel::from_raw_masked("draft_aes_csprng_dek", dek_raw.as_slice(), 0xD1)
+        };
+
+        // 160 KiB multi-chunk payload for ChaCha20-Poly1305.
+        let pt_large =
+            pt_large_sentinel.materialize_tiled_secret(160 * 1024, MemoryLockPolicy::NoLock)?;
+        let meta_large = DraftMetadata::for_plaintext(
+            vpath_sentinel.materialize_string()?,
+            filename_sentinel.materialize_string()?,
+            DraftEditorKind::MarkdownWiki,
+            None,
+            0,
+            1,
+            now,
+            &pt_large,
+        )
+        .map_err(|e| format!("DraftMetadata::for_plaintext (large) failed: {e}"))?;
+
+        let chacha_draft = SealedDraft::seal(
+            &scope,
+            &meta_large,
+            &pt_large,
+            DraftRecipientPublicKey::Hybrid(kp.public_key()),
+            CipherSuite::ChaCha20Poly1305,
+            now,
+            policy,
+            &seal_registry,
+        )
+        .map_err(|e| format!("SealedDraft::seal (ChaCha20) failed: {e}"))?;
+
+        let chacha_dek_sentinel = {
+            let dek_raw = unwrap_key_hybrid_with_policy(
+                chacha_draft.wrapped_dek(),
+                &kp,
+                &chacha_draft.dek_wrap_aad(),
+                policy,
+            )
+            .map_err(|e| {
+                format!("unwrap_key_hybrid_with_policy (ChaCha20 DEK capture) failed: {e}")
+            })?;
+            MaskedSentinel::from_raw_masked("draft_chacha_csprng_dek", dek_raw.as_slice(), 0xE2)
+        };
+
+        // Also build a classical legacy draft wrapped to the hybrid key's X25519 component
+        // to verify anti-downgrade rejection on open.
+        let classical_draft = SealedDraft::seal(
+            &scope,
+            &meta_small,
+            &pt_small,
+            DraftRecipientPublicKey::ClassicalLegacyV1(&kp.public_key().x25519),
+            CipherSuite::Aes256Gcm,
+            now,
+            policy,
+            &seal_registry,
+        )
+        .map_err(|e| format!("SealedDraft::seal (classical anti-downgrade fixture) failed: {e}"))?;
+
+        let aes_wire = aes_draft
+            .to_bytes()
+            .map_err(|e| format!("SealedDraft::to_bytes (AES) failed: {e}"))?;
+        let chacha_wire = chacha_draft
+            .to_bytes()
+            .map_err(|e| format!("SealedDraft::to_bytes (ChaCha20) failed: {e}"))?;
+        let classical_wire = classical_draft
+            .to_bytes()
+            .map_err(|e| format!("SealedDraft::to_bytes (classical) failed: {e}"))?;
+
+        (
+            aes_wire,
+            chacha_wire,
+            classical_wire,
+            aes_dek_sentinel,
+            chacha_dek_sentinel,
+        )
+    };
+
+    let all_sentinels: [&MaskedSentinel; 11] = [
+        &mlkem_d_sentinel,
+        &mlkem_reject_z_sentinel,
+        &mlkem_dk_head_sentinel,
+        &mlkem_dk_mid_sentinel,
+        &x25519_sk_sentinel,
+        &pt_small_sentinel,
+        &pt_large_sentinel,
+        &filename_sentinel,
+        &vpath_sentinel,
+        &aes_dek_sentinel,
+        &chacha_dek_sentinel,
+    ];
+
+    if scan_memory {
+        std::hint::black_box(&aes_wire);
+        std::hint::black_box(&chacha_wire);
+        assert_zero_residual("scenario-8-post-seal-wire-live", &all_sentinels)?;
+    }
+
+    let registry = PurgeRegistry::new();
+    {
+        let seed_buf = MaskedSentinel::materialize_pair_secret(
+            &mlkem_d_sentinel,
+            &mlkem_reject_z_sentinel,
+            policy,
+        )?;
+        let x25519_buf = x25519_sk_sentinel.materialize_secret(policy)?;
+        let kp = HybridClientKeyPair::from_secret_keys(
+            X25519SecretKey::from_secret_buffer(x25519_buf)
+                .map_err(|e| format!("X25519SecretKey::from_secret_buffer failed: {e}"))?,
+            MlKem768SecretSeed::from_secret_buffer(seed_buf)
+                .map_err(|e| format!("MlKem768SecretSeed::from_secret_buffer failed: {e}"))?,
+        )
+        .map_err(|e| format!("HybridClientKeyPair::from_secret_keys failed: {e}"))?;
+
+        let decoded_aes = SealedDraft::from_bytes(&aes_wire)
+            .map_err(|e| format!("SealedDraft::from_bytes (AES) failed: {e}"))?;
+        let decoded_chacha = SealedDraft::from_bytes(&chacha_wire)
+            .map_err(|e| format!("SealedDraft::from_bytes (ChaCha20) failed: {e}"))?;
+        let decoded_classical = SealedDraft::from_bytes(&classical_wire)
+            .map_err(|e| format!("SealedDraft::from_bytes (classical) failed: {e}"))?;
+
+        let opened_aes = decoded_aes
+            .open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry)
+            .map_err(|e| format!("SealedDraft::open (AES) failed: {e}"))?;
+        let opened_chacha = decoded_chacha
+            .open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry)
+            .map_err(|e| format!("SealedDraft::open (ChaCha20) failed: {e}"))?;
+
+        if opened_aes.plaintext.policy() != MemoryLockPolicy::NoLock
+            || opened_chacha.plaintext.policy() != MemoryLockPolicy::NoLock
+        {
+            return Err(VerificationFailure::HarnessError(
+                "Scenario 8 opened draft plaintexts did not use bulk MemoryLockPolicy::NoLock"
+                    .to_owned(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if !(opened_aes.plaintext.is_core_dump_excluded()
+            && opened_chacha.plaintext.is_core_dump_excluded())
+        {
+            return Err(VerificationFailure::HarnessError(
+                "Scenario 8 opened draft plaintexts were not core-dump excluded on Linux"
+                    .to_owned(),
+            ));
+        }
+
+        // Exercise 1-bit tamper on encrypted body -> AuthenticationFailed.
+        let mut tampered_body_wire = aes_wire.clone();
+        if let Some(last) = tampered_body_wire.last_mut() {
+            *last ^= 0x01;
+        }
+        let tampered_body_draft = SealedDraft::from_bytes(&tampered_body_wire)
+            .map_err(|e| format!("SealedDraft::from_bytes (tampered body) failed: {e}"))?;
+        let body_tamper_res =
+            tampered_body_draft.open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry);
+        if body_tamper_res.err() != Some(CryptoError::AuthenticationFailed) {
+            return Err(VerificationFailure::HarnessError(
+                "expected AuthenticationFailed on 1-bit draft body tamper".to_owned(),
+            ));
+        }
+
+        // Exercise 1-bit tamper on ML-KEM-768 ciphertext -> AuthenticationFailed.
+        let mut tampered_kem_wire = chacha_wire.clone();
+        // Header (~147B) + wrap prefix (38B) => byte 300 is strictly inside ML-KEM-768 ciphertext.
+        if let Some(byte) = tampered_kem_wire.get_mut(300) {
+            *byte ^= 0x01;
+        }
+        let tampered_kem_draft = SealedDraft::from_bytes(&tampered_kem_wire)
+            .map_err(|e| format!("SealedDraft::from_bytes (tampered KEM) failed: {e}"))?;
+        let kem_tamper_res =
+            tampered_kem_draft.open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry);
+        if kem_tamper_res.err() != Some(CryptoError::AuthenticationFailed) {
+            return Err(VerificationFailure::HarnessError(
+                "expected AuthenticationFailed on 1-bit draft KEM ciphertext tamper".to_owned(),
+            ));
+        }
+
+        // Exercise anti-downgrade: hybrid device keypair must reject classical draft.
+        let downgrade_res =
+            decoded_classical.open(&scope, DraftDeviceKeyPair::Hybrid(&kp), &registry);
+        if !matches!(downgrade_res, Err(CryptoError::EnvelopeValidationFailed(_))) {
+            return Err(VerificationFailure::HarnessError(
+                "expected EnvelopeValidationFailed when opening classical draft with hybrid keypair"
+                    .to_owned(),
+            ));
+        }
+
+        if scan_memory {
+            // While OpenedDraft is live: per-snapshot CSPRNG DEKs and expanded ML-KEM DecapsKey
+            // MUST already be scrubbed (0 residual bytes)!
+            assert_zero_residual(
+                "scenario-8-live-ephemeral-dek-and-dk-scrubbed",
+                &[
+                    &aes_dek_sentinel,
+                    &chacha_dek_sentinel,
+                    &mlkem_dk_head_sentinel,
+                    &mlkem_dk_mid_sentinel,
+                ],
+            )?;
+            // Live secrets MUST be positively detected in process memory.
+            assert_positive_control(
+                "scenario-8-live-opened-drafts",
+                &[
+                    &mlkem_d_sentinel,
+                    &mlkem_reject_z_sentinel,
+                    &x25519_sk_sentinel,
+                    &pt_small_sentinel,
+                    &pt_large_sentinel,
+                    &filename_sentinel,
+                    &vpath_sentinel,
+                ],
+            )?;
+        }
+
+        let h_kp = registry.register_secret(kp);
+        let h_aes = registry.register_secret(opened_aes);
+        let h_chacha = registry.register_secret(opened_chacha);
+        let report = registry.on_file_close();
+        if report.purged_targets != 3 {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected 3 purged targets in scenario 8, got {}",
+                report.purged_targets
+            )));
+        }
+        if !(h_kp.is_purged() && h_aes.is_purged() && h_chacha.is_purged()) {
+            return Err(VerificationFailure::HarnessError(
+                "expected all scenario 8 handles to report is_purged() == true".to_owned(),
+            ));
+        }
+        let post_purge_read = h_aes.with_lock(|d| d.plaintext.try_as_slice().map(<[u8]>::len));
+        if post_purge_read != Err(CryptoError::SecretPurged) {
+            return Err(VerificationFailure::HarnessError(format!(
+                "expected SecretPurged after purge in scenario 8, got {post_purge_read:?}"
+            )));
+        }
+    }
+
+    if scan_memory {
+        std::hint::black_box(&aes_wire);
+        std::hint::black_box(&chacha_wire);
+        std::hint::black_box(&classical_wire);
+        assert_zero_residual("scenario-8-post-close", &all_sentinels)?;
+    }
+
+    Ok(())
+}
+
 fn parse_args() -> Result<RunMode, String> {
     let mut mode = RunMode::FullScan;
     for arg in std::env::args().skip(1) {
@@ -1648,7 +1997,8 @@ fn run(mode: RunMode) -> Result<(), VerificationFailure> {
             scenario_signal_and_termination_guards(policy, true)?;
             scenario_wkek_chain_and_wrapped_dek(policy, true)?;
             scenario_hybrid_pq_kem_scrubbing(policy, true)?;
-            println!("=== ALL 7 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
+            scenario_sealed_draft_pq_hybrid_scrubbing(policy, true)?;
+            println!("=== ALL 8 MEMORY-SCRUBBING SCENARIOS PASSED (0 residual secret bytes) ===");
             Ok(())
         }
         RunMode::Valgrind => {
@@ -1663,7 +2013,8 @@ fn run(mode: RunMode) -> Result<(), VerificationFailure> {
             scenario_signal_and_termination_guards(policy, false)?;
             scenario_wkek_chain_and_wrapped_dek(policy, false)?;
             scenario_hybrid_pq_kem_scrubbing(policy, false)?;
-            println!("=== ALL 7 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
+            scenario_sealed_draft_pq_hybrid_scrubbing(policy, false)?;
+            println!("=== ALL 8 VALGRIND LIFECYCLE SCENARIOS COMPLETED CLEANLY ===");
             Ok(())
         }
     }
