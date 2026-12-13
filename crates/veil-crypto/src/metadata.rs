@@ -63,6 +63,12 @@ pub const SEALED_BLOB_MAGIC: [u8; 4] = *b"VBLB";
 /// Current wire format version for [`SealedBlob`] objects.
 pub const SEALED_BLOB_VERSION: u16 = 1;
 
+/// Custom-attribute key prefix mapping a canonical virtual path to an opaque server resource ID.
+pub const MANIFEST_RESOURCE_ATTR_PREFIX: &str = "res:";
+
+/// Custom-attribute key prefix mapping an opaque server resource ID to comma-separated collaborator IDs.
+pub const MANIFEST_SHARES_ATTR_PREFIX: &str = "shares:";
+
 /// Mandatory prefix on every [`WorkspaceId`].
 pub const OPAQUE_WORKSPACE_PREFIX: &str = "ws_";
 
@@ -89,6 +95,15 @@ pub const MAX_ORIGINAL_FILENAME_BYTES: usize = 255;
 
 /// Maximum number of document entries permitted in a single [`WorkspaceManifest`].
 pub const MAX_WORKSPACE_MANIFEST_ENTRIES: usize = 10_000;
+
+/// Maximum number of explicit folder paths permitted in a single [`WorkspaceManifest`].
+pub const MAX_WORKSPACE_MANIFEST_FOLDERS: usize = 10_000;
+
+/// Maximum number of `/`-separated segments in an explicit folder path.
+pub const MAX_FOLDER_PATH_SEGMENTS: usize = 64;
+
+/// Maximum UTF-8 byte length of any single segment in a folder path or renamed item name.
+pub const MAX_FOLDER_SEGMENT_BYTES: usize = 200;
 
 /// Maximum number of custom key/value attributes permitted in [`DocumentMetadata`].
 pub const MAX_CUSTOM_ATTRIBUTES: usize = 256;
@@ -1047,6 +1062,280 @@ impl EncryptedMetadata {
     }
 }
 
+type PathRewritePairs = Vec<(String, String)>;
+
+/// Kind of workspace manifest item targeted by a rename, move, or delete mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestItemKind {
+    /// A workspace folder (explicit in `folders` or implicit ancestor of `entries`).
+    Folder,
+    /// A workspace document entry in `entries`.
+    File,
+}
+
+/// Result of adding an explicit folder (and any missing intermediate ancestors) to a [`WorkspaceManifest`].
+///
+/// Redacts decrypted folder paths in [`fmt::Debug`] and zeroizes all path strings on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManifestFolderAddResult {
+    /// Canonical path of the newly created folder.
+    pub folder_path: String,
+    /// Explicit folder paths inserted into `WorkspaceManifest::folders`, in deterministic top-down order.
+    pub created_folders: Vec<String>,
+}
+
+impl fmt::Debug for ManifestFolderAddResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestFolderAddResult")
+            .field("folder_path", &"<REDACTED>")
+            .field("created_folder_count", &self.created_folders.len())
+            .finish()
+    }
+}
+
+impl Zeroize for ManifestFolderAddResult {
+    fn zeroize(&mut self) {
+        self.folder_path.zeroize();
+        for folder in &mut self.created_folders {
+            folder.zeroize();
+        }
+        self.created_folders.clear();
+    }
+}
+
+impl Drop for ManifestFolderAddResult {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ManifestFolderAddResult {}
+
+/// Result of atomically renaming a file or folder subtree inside a [`WorkspaceManifest`].
+///
+/// Redacts decrypted paths in [`fmt::Debug`] and zeroizes all path strings on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManifestRenameResult {
+    /// Original canonical path of the renamed file or folder.
+    pub old_path: String,
+    /// New canonical path of the renamed file or folder.
+    pub new_path: String,
+    /// `(old_path, new_path)` pairs for every affected file entry.
+    pub renamed_files: Vec<(String, String)>,
+    /// `(old_path, new_path)` pairs for every affected folder (explicit or implicit).
+    pub renamed_folders: Vec<(String, String)>,
+}
+
+impl fmt::Debug for ManifestRenameResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestRenameResult")
+            .field("old_path", &"<REDACTED>")
+            .field("new_path", &"<REDACTED>")
+            .field("renamed_file_count", &self.renamed_files.len())
+            .field("renamed_folder_count", &self.renamed_folders.len())
+            .finish()
+    }
+}
+
+impl Zeroize for ManifestRenameResult {
+    fn zeroize(&mut self) {
+        self.old_path.zeroize();
+        self.new_path.zeroize();
+        for (old_p, new_p) in &mut self.renamed_files {
+            old_p.zeroize();
+            new_p.zeroize();
+        }
+        self.renamed_files.clear();
+        for (old_p, new_p) in &mut self.renamed_folders {
+            old_p.zeroize();
+            new_p.zeroize();
+        }
+        self.renamed_folders.clear();
+    }
+}
+
+impl Drop for ManifestRenameResult {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ManifestRenameResult {}
+
+/// Result of atomically moving a file or folder subtree inside a [`WorkspaceManifest`].
+///
+/// Redacts decrypted paths in [`fmt::Debug`] and zeroizes all path strings on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManifestMoveResult {
+    /// Original canonical path of the moved file or folder.
+    pub source_path: String,
+    /// Final canonical path of the moved file or folder under its new parent.
+    pub destination_path: String,
+    /// `(old_path, new_path)` pairs for every affected file entry.
+    pub moved_files: Vec<(String, String)>,
+    /// `(old_path, new_path)` pairs for every affected folder (explicit or implicit).
+    pub moved_folders: Vec<(String, String)>,
+}
+
+impl fmt::Debug for ManifestMoveResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestMoveResult")
+            .field("source_path", &"<REDACTED>")
+            .field("destination_path", &"<REDACTED>")
+            .field("moved_file_count", &self.moved_files.len())
+            .field("moved_folder_count", &self.moved_folders.len())
+            .finish()
+    }
+}
+
+impl Zeroize for ManifestMoveResult {
+    fn zeroize(&mut self) {
+        self.source_path.zeroize();
+        self.destination_path.zeroize();
+        for (old_p, new_p) in &mut self.moved_files {
+            old_p.zeroize();
+            new_p.zeroize();
+        }
+        self.moved_files.clear();
+        for (old_p, new_p) in &mut self.moved_folders {
+            old_p.zeroize();
+            new_p.zeroize();
+        }
+        self.moved_folders.clear();
+    }
+}
+
+impl Drop for ManifestMoveResult {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ManifestMoveResult {}
+
+/// Result of atomically deleting a file or folder subtree from a [`WorkspaceManifest`].
+///
+/// Redacts decrypted paths in [`fmt::Debug`] and zeroizes all path strings on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManifestDeleteResult {
+    /// Canonical path of the deleted file or folder.
+    pub deleted_path: String,
+    /// `(virtual_path, blob_name)` pairs for every removed file entry.
+    pub deleted_files: Vec<(String, OpaqueBlobName)>,
+    /// Canonical paths of all removed folders (target plus descendants, in deterministic order).
+    pub deleted_folders: Vec<String>,
+    /// Deduplicated opaque blobs no longer referenced by any remaining manifest entry.
+    pub unreferenced_blobs: Vec<OpaqueBlobName>,
+}
+
+impl fmt::Debug for ManifestDeleteResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestDeleteResult")
+            .field("deleted_path", &"<REDACTED>")
+            .field("deleted_file_count", &self.deleted_files.len())
+            .field("deleted_folder_count", &self.deleted_folders.len())
+            .field("unreferenced_blob_count", &self.unreferenced_blobs.len())
+            .finish()
+    }
+}
+
+impl Zeroize for ManifestDeleteResult {
+    fn zeroize(&mut self) {
+        self.deleted_path.zeroize();
+        for (path, _) in &mut self.deleted_files {
+            path.zeroize();
+        }
+        self.deleted_files.clear();
+        for folder in &mut self.deleted_folders {
+            folder.zeroize();
+        }
+        self.deleted_folders.clear();
+        self.unreferenced_blobs.clear();
+    }
+}
+
+impl Drop for ManifestDeleteResult {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ManifestDeleteResult {}
+
+/// Typed, zero-leakage error returned by [`WorkspaceManifest`] folder and item mutation helpers.
+///
+/// Neither [`fmt::Display`] nor [`fmt::Debug`] ever includes decrypted folder names or paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestMutationError {
+    /// Provided path or segment failed canonical or safety validation.
+    InvalidPath,
+    /// Target file, folder, or destination folder does not exist in the manifest.
+    NotFound,
+    /// Target folder already exists (explicitly or implicitly) or rename is an exact no-op.
+    AlreadyExists,
+    /// Target path collides with an existing file or folder (exact or ASCII case-insensitive).
+    Conflict,
+    /// Resulting folder or file hierarchy depth exceeds the maximum allowed depth.
+    DepthExceeded,
+    /// Adding explicit folders would exceed [`MAX_WORKSPACE_MANIFEST_FOLDERS`].
+    FolderCountExceeded,
+    /// Move destination is invalid (e.g., current parent, file target, or self/descendant cycle).
+    InvalidMoveTarget,
+    /// Non-recursive delete attempted on a folder that still contains files or subfolders.
+    FolderNotEmpty {
+        /// Total descendant file count inside the folder.
+        child_file_count: usize,
+        /// Total descendant folder count (explicit + implicit union) inside the folder.
+        child_folder_count: usize,
+        /// Number of descendant files carrying explicit per-document sharing restrictions (`shares:<res_id>`).
+        restricted_file_count: usize,
+    },
+    /// Staged manifest failed structural validation before commit.
+    ValidationFailed,
+}
+
+impl fmt::Display for ManifestMutationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath => f.write_str("invalid folder or item path"),
+            Self::NotFound => f.write_str("target item not found"),
+            Self::AlreadyExists => f.write_str("target folder or item already exists"),
+            Self::Conflict => f.write_str("path collides with an existing file or folder"),
+            Self::DepthExceeded => {
+                f.write_str("folder hierarchy depth exceeds maximum allowed depth")
+            }
+            Self::FolderCountExceeded => {
+                f.write_str("workspace folder count exceeds maximum allowed limit")
+            }
+            Self::InvalidMoveTarget => f.write_str("invalid move destination"),
+            Self::FolderNotEmpty { .. } => f.write_str("folder is not empty"),
+            Self::ValidationFailed => f.write_str("manifest validation failed"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestMutationError {}
+
+/// Unvalidated wire representation used solely by `serde::Deserialize` so every JSON
+/// deserialization of [`WorkspaceManifest`] is enforced through [`WorkspaceManifest::validate`].
+#[derive(Deserialize)]
+struct WorkspaceManifestWire {
+    workspace_id: WorkspaceId,
+    display_name: String,
+    revision: u64,
+    created_at: DateTime<Utc>,
+    modified_at: DateTime<Utc>,
+    #[serde(default)]
+    entries: BTreeMap<String, OpaqueBlobName>,
+    #[serde(default)]
+    folders: BTreeSet<String>,
+    #[serde(default)]
+    custom_attributes: BTreeMap<String, String>,
+    #[serde(default)]
+    key_chain: Vec<WrappedWorkspaceKeyLink>,
+}
+
 /// Client-side plaintext workspace manifest mapping virtual document paths to opaque
 /// [`OpaqueBlobName`] identifiers within a single workspace partition.
 ///
@@ -1054,6 +1343,7 @@ impl EncryptedMetadata {
 /// Automatically zeroizes sensitive strings and virtual-path mappings when dropped, and
 /// redacts plaintext workspace names and entries in [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "WorkspaceManifestWire")]
 pub struct WorkspaceManifest {
     /// Opaque workspace identifier that owns this manifest.
     pub workspace_id: WorkspaceId,
@@ -1068,12 +1358,35 @@ pub struct WorkspaceManifest {
     /// Client-side mapping from normalized virtual paths to opaque blob identifiers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub entries: BTreeMap<String, OpaqueBlobName>,
+    /// Client-side set of explicit normalized folder paths (leading `/`, no trailing `/`, never `"/"`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub folders: BTreeSet<String>,
     /// Optional client-only key/value workspace attributes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_attributes: BTreeMap<String, String>,
     /// Authenticated historical `WKEK` key chain links (`WKEK(v+1)` wrapping `WKEK(v)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_chain: Vec<WrappedWorkspaceKeyLink>,
+}
+
+impl TryFrom<WorkspaceManifestWire> for WorkspaceManifest {
+    type Error = CryptoError;
+
+    fn try_from(wire: WorkspaceManifestWire) -> Result<Self, Self::Error> {
+        let manifest = Self {
+            workspace_id: wire.workspace_id,
+            display_name: wire.display_name,
+            revision: wire.revision,
+            created_at: wire.created_at,
+            modified_at: wire.modified_at,
+            entries: wire.entries,
+            folders: wire.folders,
+            custom_attributes: wire.custom_attributes,
+            key_chain: wire.key_chain,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
 }
 
 impl WorkspaceManifest {
@@ -1092,6 +1405,7 @@ impl WorkspaceManifest {
             created_at,
             modified_at,
             entries: BTreeMap::new(),
+            folders: BTreeSet::new(),
             custom_attributes: BTreeMap::new(),
             key_chain: Vec::new(),
         };
@@ -1123,15 +1437,21 @@ impl WorkspaceManifest {
                 self.entries.len()
             )));
         }
+        if self.folders.len() > MAX_WORKSPACE_MANIFEST_FOLDERS {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "workspace manifest folders count ({}) exceeds maximum ({MAX_WORKSPACE_MANIFEST_FOLDERS})",
+                self.folders.len()
+            )));
+        }
         if self.custom_attributes.len() > MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES {
             return Err(CryptoError::InvalidMetadata(format!(
                 "workspace manifest custom_attributes count ({}) exceeds maximum ({MAX_WORKSPACE_MANIFEST_CUSTOM_ATTRIBUTES})",
                 self.custom_attributes.len()
             )));
         }
-        for virtual_path in self.entries.keys() {
-            validate_virtual_path(virtual_path)?;
-        }
+
+        self.validate_entries_and_folders()?;
+
         for (k, v) in &self.custom_attributes {
             if k.is_empty() || k.contains('\0') || v.contains('\0') {
                 return Err(CryptoError::InvalidMetadata(
@@ -1164,6 +1484,77 @@ impl WorkspaceManifest {
         Ok(())
     }
 
+    fn validate_entries_and_folders(&self) -> Result<(), CryptoError> {
+        let mut entries_ci = BTreeSet::new();
+        for virtual_path in self.entries.keys() {
+            validate_virtual_path(virtual_path)?;
+            entries_ci.insert(virtual_path.to_ascii_lowercase());
+        }
+
+        let mut folders_ci: BTreeMap<String, &str> = BTreeMap::new();
+        for folder_path in &self.folders {
+            validate_folder_path(folder_path)?;
+            let folder_lower = folder_path.to_ascii_lowercase();
+            if let Some(existing) = folders_ci.get(&folder_lower) {
+                if *existing != folder_path.as_str() {
+                    return Err(CryptoError::InvalidMetadata(
+                        "workspace manifest contains duplicate folders differing only by ASCII case"
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                folders_ci.insert(folder_lower.clone(), folder_path.as_str());
+            }
+            if entries_ci.contains(&folder_lower) {
+                return Err(CryptoError::InvalidMetadata(
+                    "workspace manifest contains a file and folder sharing the same path"
+                        .to_owned(),
+                ));
+            }
+            for ancestor in strict_ancestors(folder_path) {
+                let ancestor_lower = ancestor.to_ascii_lowercase();
+                if entries_ci.contains(&ancestor_lower) {
+                    return Err(CryptoError::InvalidMetadata(
+                        "workspace manifest contains a file path acting as a folder ancestor"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(existing) = folders_ci.get(&ancestor_lower) {
+                    if *existing != ancestor {
+                        return Err(CryptoError::InvalidMetadata(
+                            "workspace manifest contains folder ancestors differing only by ASCII case"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    folders_ci.insert(ancestor_lower, ancestor);
+                }
+            }
+        }
+
+        for virtual_path in self.entries.keys() {
+            for ancestor in strict_ancestors(virtual_path) {
+                let ancestor_lower = ancestor.to_ascii_lowercase();
+                if self.entries.contains_key(ancestor) || entries_ci.contains(&ancestor_lower) {
+                    return Err(CryptoError::InvalidMetadata(
+                        "workspace manifest contains a file path acting as a folder ancestor"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(explicit_folder) = folders_ci.get(&ancestor_lower)
+                    && *explicit_folder != ancestor
+                {
+                    return Err(CryptoError::InvalidMetadata(
+                        "workspace manifest contains a folder colliding by ASCII case with an entry ancestor"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Inserts or updates a virtual-path entry in this workspace manifest.
     pub fn record_entry(
         &mut self,
@@ -1178,8 +1569,607 @@ impl WorkspaceManifest {
                 "workspace manifest entries exceed maximum ({MAX_WORKSPACE_MANIFEST_ENTRIES})"
             )));
         }
+        let path_lower = path.to_ascii_lowercase();
+        let path_prefix_lower = format!("{path_lower}/");
+        for folder in &self.folders {
+            let folder_lower = folder.to_ascii_lowercase();
+            if folder_lower == path_lower || folder_lower.starts_with(&path_prefix_lower) {
+                return Err(CryptoError::InvalidMetadata(
+                    "workspace manifest entry collides with an existing folder path".to_owned(),
+                ));
+            }
+        }
+        for existing in self.entries.keys() {
+            if existing == &path {
+                continue;
+            }
+            let existing_lower = existing.to_ascii_lowercase();
+            if existing_lower.starts_with(&path_prefix_lower) {
+                return Err(CryptoError::InvalidMetadata(
+                    "workspace manifest entry would act as an ancestor of an existing file"
+                        .to_owned(),
+                ));
+            }
+        }
+        for ancestor in strict_ancestors(&path) {
+            if self
+                .entries
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(ancestor))
+            {
+                return Err(CryptoError::InvalidMetadata(
+                    "workspace manifest entry ancestor collides with an existing file".to_owned(),
+                ));
+            }
+            for folder in &self.folders {
+                if (folder.eq_ignore_ascii_case(ancestor) && folder != ancestor)
+                    || strict_ancestors(folder)
+                        .into_iter()
+                        .any(|fa| fa.eq_ignore_ascii_case(ancestor) && fa != ancestor)
+                {
+                    return Err(CryptoError::InvalidMetadata(
+                        "workspace manifest entry ancestor collides by ASCII case with an explicit folder"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
         self.entries.insert(path, blob_name);
         Ok(())
+    }
+
+    /// Collects all existing folder paths (explicit entries in `self.folders`, their ancestors,
+    /// and all implicit ancestor directories derived from `self.entries`).
+    fn collect_all_folders(&self) -> BTreeSet<String> {
+        let mut all = BTreeSet::new();
+        for folder in &self.folders {
+            all.insert(folder.clone());
+            for ancestor in strict_ancestors(folder) {
+                all.insert(ancestor.to_owned());
+            }
+        }
+        for entry_path in self.entries.keys() {
+            for ancestor in strict_ancestors(entry_path) {
+                all.insert(ancestor.to_owned());
+            }
+        }
+        all
+    }
+
+    /// Atomically adds `canonical_folder_path` and any missing intermediate ancestor folders to
+    /// `self.folders`.
+    ///
+    /// Rejects existing folders (explicit or implicit, exact or ASCII case-insensitive) with
+    /// [`ManifestMutationError::AlreadyExists`], and collisions with existing files (or
+    /// case-mismatched ancestor folders) with [`ManifestMutationError::Conflict`].
+    pub fn add_folder(
+        &mut self,
+        canonical_folder_path: &str,
+    ) -> Result<ManifestFolderAddResult, ManifestMutationError> {
+        validate_folder_path_for_mutation(canonical_folder_path)?;
+
+        let all_folders = self.collect_all_folders();
+        if all_folders
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(canonical_folder_path))
+        {
+            return Err(ManifestMutationError::AlreadyExists);
+        }
+
+        let prefixes = ancestors_inclusive(canonical_folder_path);
+        for prefix in &prefixes {
+            if self
+                .entries
+                .keys()
+                .any(|entry| entry.eq_ignore_ascii_case(prefix))
+            {
+                return Err(ManifestMutationError::Conflict);
+            }
+        }
+        for ancestor in strict_ancestors(canonical_folder_path) {
+            if all_folders
+                .iter()
+                .any(|existing| existing != ancestor && existing.eq_ignore_ascii_case(ancestor))
+            {
+                return Err(ManifestMutationError::Conflict);
+            }
+        }
+
+        let mut staged = self.clone();
+        let mut created_folders = Vec::new();
+        for prefix in prefixes {
+            if !staged.folders.contains(prefix) {
+                if staged.folders.len() >= MAX_WORKSPACE_MANIFEST_FOLDERS {
+                    return Err(ManifestMutationError::FolderCountExceeded);
+                }
+                let owned = prefix.to_owned();
+                staged.folders.insert(owned.clone());
+                created_folders.push(owned);
+            }
+        }
+
+        staged
+            .validate()
+            .map_err(|_| ManifestMutationError::ValidationFailed)?;
+        *self = staged;
+
+        Ok(ManifestFolderAddResult {
+            folder_path: canonical_folder_path.to_owned(),
+            created_folders,
+        })
+    }
+
+    /// Atomically renames a file or folder (and all descendant folders/entries) in place.
+    ///
+    /// Supports both explicit and implicit folders, enforces ASCII case-insensitive collision
+    /// safety while excluding the renamed item/subtree itself (allowing case-only renames such as
+    /// `/reports` -> `/Reports`), rejects exact no-ops, and leaves `self` untouched on any error.
+    pub fn rename_item(
+        &mut self,
+        kind: ManifestItemKind,
+        current_path: &str,
+        new_name: &str,
+    ) -> Result<ManifestRenameResult, ManifestMutationError> {
+        validate_folder_segment(new_name).map_err(|_| ManifestMutationError::InvalidPath)?;
+        validate_existing_item_path(current_path)?;
+
+        let new_path = match parent_folder(current_path) {
+            Some(parent) => format!("{parent}/{new_name}"),
+            None => format!("/{new_name}"),
+        };
+
+        let all_folders = self.collect_all_folders();
+        self.ensure_item_exists(kind, current_path, &all_folders)?;
+
+        if current_path == new_path {
+            return Err(ManifestMutationError::AlreadyExists);
+        }
+
+        let mut staged = self.clone();
+        let (renamed_files, renamed_folders) = match kind {
+            ManifestItemKind::File => {
+                staged.relocate_file_staged(current_path, &new_path, &all_folders)?
+            }
+            ManifestItemKind::Folder => {
+                staged.rewrite_folder_subtree_staged(current_path, &new_path, &all_folders)?
+            }
+        };
+
+        staged
+            .validate()
+            .map_err(|_| ManifestMutationError::ValidationFailed)?;
+        *self = staged;
+
+        Ok(ManifestRenameResult {
+            old_path: current_path.to_owned(),
+            new_path,
+            renamed_files,
+            renamed_folders,
+        })
+    }
+
+    /// Atomically moves a file or folder subtree under `destination_folder_path` (`"/"` or an
+    /// existing explicit/implicit folder).
+    ///
+    /// Rejects moves into the current parent, moves into a file, missing destinations, folder
+    /// cycles (self or descendant), depth/length overflows, and ASCII case-insensitive collisions.
+    /// Preserves non-root source parent folders in `self.folders` when moving out their last
+    /// remaining child (provided the parent satisfies [`validate_folder_path`]) so the parent
+    /// folder never vanishes unexpectedly.
+    pub fn move_item(
+        &mut self,
+        kind: ManifestItemKind,
+        source_path: &str,
+        destination_folder_path: &str,
+    ) -> Result<ManifestMoveResult, ManifestMutationError> {
+        validate_existing_item_path(source_path)?;
+        if destination_folder_path != "/" {
+            validate_folder_path_for_mutation(destination_folder_path)?;
+        }
+
+        let all_folders = self.collect_all_folders();
+        self.ensure_item_exists(kind, source_path, &all_folders)?;
+
+        let source_parent = parent_folder(source_path).unwrap_or("/");
+        if destination_folder_path == source_parent {
+            return Err(ManifestMutationError::InvalidMoveTarget);
+        }
+        if kind == ManifestItemKind::Folder
+            && is_path_or_descendant(destination_folder_path, source_path)
+        {
+            return Err(ManifestMutationError::InvalidMoveTarget);
+        }
+
+        if destination_folder_path != "/" {
+            if self
+                .entries
+                .keys()
+                .any(|entry| entry.eq_ignore_ascii_case(destination_folder_path))
+            {
+                return Err(ManifestMutationError::InvalidMoveTarget);
+            }
+            if !all_folders.contains(destination_folder_path) {
+                return Err(ManifestMutationError::NotFound);
+            }
+        }
+
+        let name = leaf_name(source_path);
+        let destination_path = if destination_folder_path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{destination_folder_path}/{name}")
+        };
+
+        let mut staged = self.clone();
+        let (moved_files, moved_folders) = match kind {
+            ManifestItemKind::File => {
+                staged.relocate_file_staged(source_path, &destination_path, &all_folders)?
+            }
+            ManifestItemKind::Folder => staged.rewrite_folder_subtree_staged(
+                source_path,
+                &destination_path,
+                &all_folders,
+            )?,
+        };
+        staged.preserve_parent_folder(source_path)?;
+
+        staged
+            .validate()
+            .map_err(|_| ManifestMutationError::ValidationFailed)?;
+        *self = staged;
+
+        Ok(ManifestMoveResult {
+            source_path: source_path.to_owned(),
+            destination_path,
+            moved_files,
+            moved_folders,
+        })
+    }
+
+    /// Atomically deletes a file or folder (empty or recursive) from the manifest.
+    ///
+    /// Rejects deleting `"/"`. For non-empty folders when `recursive == false`, returns
+    /// [`ManifestMutationError::FolderNotEmpty`] with exact descendant file and folder counts
+    /// without mutating `self`. Preserves non-root parent folders in `self.folders` when deleting
+    /// their last remaining child (provided the parent satisfies [`validate_folder_path`]) and
+    /// computes deduplicated `unreferenced_blobs` (removed blobs no longer referenced by any
+    /// remaining manifest entry).
+    pub fn delete_item(
+        &mut self,
+        kind: ManifestItemKind,
+        target_path: &str,
+        recursive: bool,
+    ) -> Result<ManifestDeleteResult, ManifestMutationError> {
+        validate_existing_item_path(target_path)?;
+
+        let mut staged = self.clone();
+        let result = match kind {
+            ManifestItemKind::File => staged.delete_file_staged(target_path)?,
+            ManifestItemKind::Folder => staged.delete_folder_staged(target_path, recursive)?,
+        };
+
+        staged
+            .validate()
+            .map_err(|_| ManifestMutationError::ValidationFailed)?;
+        *self = staged;
+        Ok(result)
+    }
+
+    fn ensure_item_exists(
+        &self,
+        kind: ManifestItemKind,
+        path: &str,
+        all_folders: &BTreeSet<String>,
+    ) -> Result<(), ManifestMutationError> {
+        let exists = match kind {
+            ManifestItemKind::File => self.entries.contains_key(path),
+            ManifestItemKind::Folder => all_folders.contains(path),
+        };
+        if exists {
+            Ok(())
+        } else {
+            Err(ManifestMutationError::NotFound)
+        }
+    }
+
+    fn preserve_parent_folder(&mut self, child_path: &str) -> Result<(), ManifestMutationError> {
+        let Some(parent) = parent_folder(child_path) else {
+            return Ok(());
+        };
+        if self.folders.contains(parent) {
+            return Ok(());
+        }
+        // Only promote an implicit parent into `self.folders` when moving or deleting its last
+        // remaining child. If other child files or child folders remain, `parent` is already
+        // preserved implicitly without consuming a folder slot or upgrading V1 -> V3.
+        let has_remaining_children = self
+            .entries
+            .keys()
+            .any(|path| is_strict_descendant(path, parent))
+            || self
+                .folders
+                .iter()
+                .any(|folder| is_strict_descendant(folder, parent));
+        if has_remaining_children {
+            return Ok(());
+        }
+        // Valid pre-Story-#181 manifests may contain entries inside implicit folders that violate
+        // `validate_folder_path` (e.g. `/CON/doc.md` or >200-byte segments). Skip inserting such
+        // legacy parents into `self.folders` so deleting or moving files out of them succeeds.
+        if validate_folder_path(parent).is_err() {
+            return Ok(());
+        }
+        if self.folders.len() >= MAX_WORKSPACE_MANIFEST_FOLDERS {
+            return Err(ManifestMutationError::FolderCountExceeded);
+        }
+        self.folders.insert(parent.to_owned());
+        Ok(())
+    }
+
+    fn migrate_resource_attributes_2phase(
+        custom_attributes: &mut BTreeMap<String, String>,
+        rewrites: &[(String, String)],
+    ) {
+        // Phase 1: remove all old `res:<old_path>` keys first so overlapping or case-only
+        // renames never clobber a newly written sibling key.
+        let mut to_insert = Vec::with_capacity(rewrites.len());
+        for (old_path, new_path) in rewrites {
+            let old_key = format!("{MANIFEST_RESOURCE_ATTR_PREFIX}{old_path}");
+            if let Some(resource_id) = custom_attributes.remove(&old_key) {
+                to_insert.push((
+                    format!("{MANIFEST_RESOURCE_ATTR_PREFIX}{new_path}"),
+                    resource_id,
+                ));
+            }
+        }
+        // Phase 2: insert all migrated `res:<new_path>` keys.
+        for (new_key, resource_id) in to_insert {
+            custom_attributes.insert(new_key, resource_id);
+        }
+    }
+
+    fn cleanup_deleted_resource_attributes(
+        custom_attributes: &mut BTreeMap<String, String>,
+        deleted_files: &[(String, OpaqueBlobName)],
+    ) {
+        let mut removed_resource_ids = BTreeSet::new();
+        for (deleted_path, _) in deleted_files {
+            let res_key = format!("{MANIFEST_RESOURCE_ATTR_PREFIX}{deleted_path}");
+            if let Some(resource_id) = custom_attributes.remove(&res_key) {
+                removed_resource_ids.insert(resource_id);
+            }
+        }
+        if removed_resource_ids.is_empty() {
+            return;
+        }
+        let still_referenced: BTreeSet<String> = custom_attributes
+            .iter()
+            .filter(|(k, _)| k.starts_with(MANIFEST_RESOURCE_ATTR_PREFIX))
+            .map(|(_, v)| v.clone())
+            .collect();
+        for resource_id in removed_resource_ids {
+            if !still_referenced.contains(&resource_id) {
+                custom_attributes.remove(&format!("{MANIFEST_SHARES_ATTR_PREFIX}{resource_id}"));
+            }
+        }
+    }
+
+    fn count_restricted_files(&self, files: &[(String, OpaqueBlobName)]) -> usize {
+        files
+            .iter()
+            .filter(|(file_path, _)| {
+                self.custom_attributes
+                    .get(&format!("{MANIFEST_RESOURCE_ATTR_PREFIX}{file_path}"))
+                    .and_then(|res_id| {
+                        self.custom_attributes
+                            .get(&format!("{MANIFEST_SHARES_ATTR_PREFIX}{res_id}"))
+                    })
+                    .is_some_and(|raw| raw.split(',').any(|entry| !entry.trim().is_empty()))
+            })
+            .count()
+    }
+
+    fn relocate_file_staged(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+        all_folders: &BTreeSet<String>,
+    ) -> Result<(PathRewritePairs, PathRewritePairs), ManifestMutationError> {
+        validate_file_path_for_mutation(new_path)?;
+        if self
+            .entries
+            .keys()
+            .any(|k| k != old_path && k.eq_ignore_ascii_case(new_path))
+            || all_folders.iter().any(|f| f.eq_ignore_ascii_case(new_path))
+        {
+            return Err(ManifestMutationError::Conflict);
+        }
+        let Some(blob) = self.entries.remove(old_path) else {
+            return Err(ManifestMutationError::NotFound);
+        };
+        self.entries.insert(new_path.to_owned(), blob);
+        let moved_files = vec![(old_path.to_owned(), new_path.to_owned())];
+        Self::migrate_resource_attributes_2phase(&mut self.custom_attributes, &moved_files);
+        Ok((moved_files, Vec::new()))
+    }
+
+    fn rewrite_folder_subtree_staged(
+        &mut self,
+        old_prefix: &str,
+        new_prefix: &str,
+        all_folders: &BTreeSet<String>,
+    ) -> Result<(PathRewritePairs, PathRewritePairs), ManifestMutationError> {
+        validate_folder_path_for_mutation(new_prefix)?;
+        if self
+            .entries
+            .keys()
+            .any(|k| !is_path_or_descendant(k, old_prefix) && k.eq_ignore_ascii_case(new_prefix))
+            || all_folders.iter().any(|f| {
+                !is_path_or_descendant(f, old_prefix) && f.eq_ignore_ascii_case(new_prefix)
+            })
+        {
+            return Err(ManifestMutationError::Conflict);
+        }
+
+        let mut moved_files = Vec::new();
+        let affected_files: Vec<(String, OpaqueBlobName)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| is_strict_descendant(k, old_prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (old_file, _) in &affected_files {
+            self.entries.remove(old_file);
+        }
+        for (old_file, blob) in affected_files {
+            let Some(rewritten_file) = rewrite_prefix(&old_file, old_prefix, new_prefix) else {
+                return Err(ManifestMutationError::ValidationFailed);
+            };
+            validate_file_path_for_mutation(&rewritten_file)?;
+            self.entries.insert(rewritten_file.clone(), blob);
+            moved_files.push((old_file, rewritten_file));
+        }
+        Self::migrate_resource_attributes_2phase(&mut self.custom_attributes, &moved_files);
+
+        let mut moved_folders = Vec::new();
+        for old_folder in all_folders
+            .iter()
+            .filter(|f| is_path_or_descendant(f, old_prefix))
+        {
+            let Some(rewritten_folder) = rewrite_prefix(old_folder, old_prefix, new_prefix) else {
+                return Err(ManifestMutationError::ValidationFailed);
+            };
+            if self.folders.contains(old_folder) {
+                validate_folder_path_for_mutation(&rewritten_folder)?;
+            } else {
+                validate_file_path_for_mutation(&rewritten_folder)?;
+            }
+            moved_folders.push((old_folder.clone(), rewritten_folder));
+        }
+
+        let explicit_affected: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|f| is_path_or_descendant(f, old_prefix))
+            .cloned()
+            .collect();
+        for old_explicit in &explicit_affected {
+            self.folders.remove(old_explicit);
+        }
+        for old_explicit in explicit_affected {
+            let Some(rewritten_explicit) = rewrite_prefix(&old_explicit, old_prefix, new_prefix)
+            else {
+                return Err(ManifestMutationError::ValidationFailed);
+            };
+            self.folders.insert(rewritten_explicit);
+        }
+        if !self.folders.contains(new_prefix) {
+            if self.folders.len() >= MAX_WORKSPACE_MANIFEST_FOLDERS {
+                return Err(ManifestMutationError::FolderCountExceeded);
+            }
+            self.folders.insert(new_prefix.to_owned());
+        }
+
+        Ok((moved_files, moved_folders))
+    }
+
+    fn delete_file_staged(
+        &mut self,
+        target_path: &str,
+    ) -> Result<ManifestDeleteResult, ManifestMutationError> {
+        let Some(removed_blob) = self.entries.remove(target_path) else {
+            return Err(ManifestMutationError::NotFound);
+        };
+        let deleted_files = vec![(target_path.to_owned(), removed_blob.clone())];
+        Self::cleanup_deleted_resource_attributes(&mut self.custom_attributes, &deleted_files);
+        self.preserve_parent_folder(target_path)?;
+
+        let still_referenced = self
+            .entries
+            .values()
+            .any(|blob| blob.as_str() == removed_blob.as_str());
+        let unreferenced_blobs = if still_referenced {
+            Vec::new()
+        } else {
+            vec![removed_blob]
+        };
+
+        Ok(ManifestDeleteResult {
+            deleted_path: target_path.to_owned(),
+            deleted_files,
+            deleted_folders: Vec::new(),
+            unreferenced_blobs,
+        })
+    }
+
+    fn delete_folder_staged(
+        &mut self,
+        target_path: &str,
+        recursive: bool,
+    ) -> Result<ManifestDeleteResult, ManifestMutationError> {
+        let all_folders = self.collect_all_folders();
+        if !all_folders.contains(target_path) {
+            return Err(ManifestMutationError::NotFound);
+        }
+
+        let deleted_files: Vec<(String, OpaqueBlobName)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| is_strict_descendant(k, target_path))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let descendant_folders: Vec<String> = all_folders
+            .iter()
+            .filter(|f| is_strict_descendant(f, target_path))
+            .cloned()
+            .collect();
+
+        let child_file_count = deleted_files.len();
+        let child_folder_count = descendant_folders.len();
+        if (child_file_count > 0 || child_folder_count > 0) && !recursive {
+            let restricted_file_count = self.count_restricted_files(&deleted_files);
+            return Err(ManifestMutationError::FolderNotEmpty {
+                child_file_count,
+                child_folder_count,
+                restricted_file_count,
+            });
+        }
+
+        for (file_path, _) in &deleted_files {
+            self.entries.remove(file_path);
+        }
+        Self::cleanup_deleted_resource_attributes(&mut self.custom_attributes, &deleted_files);
+        let folders_to_remove: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|f| is_path_or_descendant(f, target_path))
+            .cloned()
+            .collect();
+        for folder in folders_to_remove {
+            self.folders.remove(&folder);
+        }
+        self.preserve_parent_folder(target_path)?;
+
+        let remaining_blobs: BTreeSet<&str> =
+            self.entries.values().map(OpaqueBlobName::as_str).collect();
+        let mut seen_unreferenced = BTreeSet::new();
+        let mut unreferenced_blobs = Vec::new();
+        for (_, blob) in &deleted_files {
+            if !remaining_blobs.contains(blob.as_str()) && seen_unreferenced.insert(blob.as_str()) {
+                unreferenced_blobs.push(blob.clone());
+            }
+        }
+
+        let mut deleted_folders = Vec::with_capacity(1 + descendant_folders.len());
+        deleted_folders.push(target_path.to_owned());
+        deleted_folders.extend(descendant_folders);
+
+        Ok(ManifestDeleteResult {
+            deleted_path: target_path.to_owned(),
+            deleted_files,
+            deleted_folders,
+            unreferenced_blobs,
+        })
     }
 
     /// Validates and records a [`WrappedWorkspaceKeyLink`] in `self.key_chain`, deduplicating
@@ -1223,7 +2213,8 @@ impl WorkspaceManifest {
         Ok(())
     }
 
-    /// Immediately scrubs all sensitive fields, timestamps, entries, custom attributes, and key chain links.
+    /// Immediately scrubs all sensitive fields, timestamps, entries, folders, custom attributes,
+    /// and key chain links.
     pub fn purge(&mut self) {
         self.zeroize();
     }
@@ -1235,6 +2226,7 @@ impl WorkspaceManifest {
         self.display_name.is_empty()
             && self.revision == 0
             && self.entries.is_empty()
+            && self.folders.is_empty()
             && self.custom_attributes.is_empty()
             && self.key_chain.is_empty()
     }
@@ -1249,6 +2241,9 @@ impl Zeroize for WorkspaceManifest {
         while let Some((mut path, mut blob)) = self.entries.pop_first() {
             path.zeroize();
             blob.0.zeroize();
+        }
+        while let Some(mut folder) = self.folders.pop_first() {
+            folder.zeroize();
         }
         while let Some((mut key, mut val)) = self.custom_attributes.pop_first() {
             key.zeroize();
@@ -1287,6 +2282,7 @@ impl fmt::Debug for WorkspaceManifest {
             .field("created_at", &self.created_at)
             .field("modified_at", &self.modified_at)
             .field("entries_count", &self.entries.len())
+            .field("folders_count", &self.folders.len())
             .field("custom_attributes_count", &self.custom_attributes.len())
             .field("key_chain_count", &self.key_chain.len())
             .finish()
@@ -2023,6 +3019,7 @@ fn serialize_and_pad_metadata(
 
 const INNER_WORKSPACE_MANIFEST_VERSION_V1: u8 = 1;
 const INNER_WORKSPACE_MANIFEST_VERSION_V2: u8 = 2;
+const INNER_WORKSPACE_MANIFEST_VERSION_V3: u8 = 3;
 // format_version (2) + parent_wk_version (4) + wrapped_wk_version (4) + wrap_cipher_suite (1)
 // + nonce (12) + wrapped_wk_ciphertext (32 + 16)
 const ENCODED_KEY_CHAIN_LINK_LEN: usize = 2 + 4 + 4 + 1 + NONCE_LEN + KEY_LEN + TAG_LEN;
@@ -2069,7 +3066,7 @@ fn unpad_and_deserialize_metadata(padded: &[u8]) -> Result<DocumentMetadata, Cry
 fn encoded_workspace_manifest_binary_len(
     manifest: &WorkspaceManifest,
 ) -> Result<usize, CryptoError> {
-    let mut total = 1usize; // INNER_WORKSPACE_MANIFEST_VERSION_V1 or V2
+    let mut total = 1usize; // INNER_WORKSPACE_MANIFEST_VERSION_V1, V2, or V3
     for field in [
         manifest.workspace_id.as_str(),
         manifest.display_name.as_str(),
@@ -2119,7 +3116,10 @@ fn encoded_workspace_manifest_binary_len(
             })?;
     }
 
-    if !manifest.key_chain.is_empty() {
+    let has_folders = !manifest.folders.is_empty();
+    let include_key_chain = has_folders || !manifest.key_chain.is_empty();
+
+    if include_key_chain {
         if manifest.key_chain.len() > MAX_WORKSPACE_KEY_CHAIN_LINKS {
             return Err(CryptoError::InvalidMetadata(format!(
                 "workspace manifest key_chain exceeds maximum allowed links ({MAX_WORKSPACE_KEY_CHAIN_LINKS})"
@@ -2140,9 +3140,33 @@ fn encoded_workspace_manifest_binary_len(
         })?;
     }
 
+    if has_folders {
+        if manifest.folders.len() > MAX_WORKSPACE_MANIFEST_FOLDERS {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "workspace manifest folders count ({}) exceeds maximum ({MAX_WORKSPACE_MANIFEST_FOLDERS})",
+                manifest.folders.len()
+            )));
+        }
+        let _ = u32::try_from(manifest.folders.len()).map_err(|_| {
+            CryptoError::InvalidMetadata("workspace manifest folder count overflows u32".to_owned())
+        })?;
+        total = total.checked_add(4).ok_or_else(|| {
+            CryptoError::InvalidMetadata("serialized workspace manifest length overflow".to_owned())
+        })?;
+        for folder in &manifest.folders {
+            let folder_len = encoded_len_prefixed_str(folder)?;
+            total = total.checked_add(folder_len).ok_or_else(|| {
+                CryptoError::InvalidMetadata(
+                    "serialized workspace manifest length overflow".to_owned(),
+                )
+            })?;
+        }
+    }
+
     Ok(total)
 }
 
+#[allow(clippy::too_many_lines)]
 fn serialize_and_pad_workspace_manifest(
     manifest: &WorkspaceManifest,
     policy: MemoryLockPolicy,
@@ -2172,10 +3196,12 @@ fn serialize_and_pad_workspace_manifest(
     let dst = padded.as_mut_slice();
     let mut offset = 0usize;
 
-    let inner_version = if manifest.key_chain.is_empty() {
-        INNER_WORKSPACE_MANIFEST_VERSION_V1
-    } else {
+    let inner_version = if !manifest.folders.is_empty() {
+        INNER_WORKSPACE_MANIFEST_VERSION_V3
+    } else if !manifest.key_chain.is_empty() {
         INNER_WORKSPACE_MANIFEST_VERSION_V2
+    } else {
+        INNER_WORKSPACE_MANIFEST_VERSION_V1
     };
 
     write_slice_bytes(dst, &mut offset, &payload_len_u32.to_be_bytes())?;
@@ -2222,7 +3248,9 @@ fn serialize_and_pad_workspace_manifest(
         write_len_prefixed_str_to_slice(dst, &mut offset, val)?;
     }
 
-    if !manifest.key_chain.is_empty() {
+    if inner_version == INNER_WORKSPACE_MANIFEST_VERSION_V2
+        || inner_version == INNER_WORKSPACE_MANIFEST_VERSION_V3
+    {
         let link_count = u32::try_from(manifest.key_chain.len()).map_err(|_| {
             CryptoError::InvalidMetadata("workspace key_chain count overflows u32".to_owned())
         })?;
@@ -2238,6 +3266,16 @@ fn serialize_and_pad_workspace_manifest(
         }
     }
 
+    if inner_version == INNER_WORKSPACE_MANIFEST_VERSION_V3 {
+        let folder_count = u32::try_from(manifest.folders.len()).map_err(|_| {
+            CryptoError::InvalidMetadata("workspace manifest folder count overflows u32".to_owned())
+        })?;
+        write_slice_bytes(dst, &mut offset, &folder_count.to_be_bytes())?;
+        for folder in &manifest.folders {
+            write_len_prefixed_str_to_slice(dst, &mut offset, folder)?;
+        }
+    }
+
     debug_assert_eq!(offset, unpadded_len);
     Ok(padded)
 }
@@ -2245,7 +3283,10 @@ fn serialize_and_pad_workspace_manifest(
 #[allow(clippy::too_many_lines)]
 fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManifest, CryptoError> {
     let ver = read_exact_slice(&mut cursor, 1)?[0];
-    if ver != INNER_WORKSPACE_MANIFEST_VERSION_V1 && ver != INNER_WORKSPACE_MANIFEST_VERSION_V2 {
+    if ver != INNER_WORKSPACE_MANIFEST_VERSION_V1
+        && ver != INNER_WORKSPACE_MANIFEST_VERSION_V2
+        && ver != INNER_WORKSPACE_MANIFEST_VERSION_V3
+    {
         return Err(CryptoError::UnsupportedFormat(format!(
             "unsupported inner workspace manifest encoding v{ver}"
         )));
@@ -2263,6 +3304,7 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
         created_at: DateTime::UNIX_EPOCH,
         modified_at: DateTime::UNIX_EPOCH,
         entries: BTreeMap::new(),
+        folders: BTreeSet::new(),
         custom_attributes: BTreeMap::new(),
         key_chain: Vec::new(),
     };
@@ -2316,7 +3358,7 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
         }
     }
 
-    if ver == INNER_WORKSPACE_MANIFEST_VERSION_V2 {
+    if ver == INNER_WORKSPACE_MANIFEST_VERSION_V2 || ver == INNER_WORKSPACE_MANIFEST_VERSION_V3 {
         let link_count = read_u32_be(&mut cursor)?;
         let link_count_usize = usize::try_from(link_count).map_err(|_| {
             CryptoError::MalformedStream(
@@ -2359,6 +3401,31 @@ fn decode_workspace_manifest_binary(mut cursor: &[u8]) -> Result<WorkspaceManife
                 )));
             }
             manifest.key_chain.push(link);
+        }
+    }
+
+    if ver == INNER_WORKSPACE_MANIFEST_VERSION_V3 {
+        let folder_count = read_u32_be(&mut cursor)?;
+        let folder_count_usize = usize::try_from(folder_count).map_err(|_| {
+            CryptoError::MalformedStream(
+                "workspace manifest folder_count overflows usize".to_owned(),
+            )
+        })?;
+        if folder_count_usize > MAX_WORKSPACE_MANIFEST_FOLDERS {
+            return Err(CryptoError::MalformedStream(format!(
+                "workspace manifest folder count ({folder_count_usize}) exceeds maximum ({MAX_WORKSPACE_MANIFEST_FOLDERS})"
+            )));
+        }
+        for _ in 0..folder_count_usize {
+            let mut folder_path = Zeroizing::new(read_len_prefixed_string(&mut cursor)?);
+            validate_folder_path(&folder_path)?;
+            if manifest.folders.contains(folder_path.as_str()) {
+                return Err(CryptoError::MalformedStream(
+                    "duplicate folder path in workspace manifest".to_owned(),
+                ));
+            }
+            let owned_folder = core::mem::take(&mut *folder_path);
+            manifest.folders.insert(owned_folder);
         }
     }
 
@@ -2549,6 +3616,364 @@ fn validate_virtual_path(path: &str) -> Result<(), CryptoError> {
         }
     }
     Ok(())
+}
+
+const fn is_forbidden_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Returns `true` if `value` contains any ASCII/Unicode control character or forbidden
+/// Unicode bidirectional/BOM format character (`U+061C`, `U+200E`, `U+200F`,
+/// `U+202A..=U+202E`, `U+2066..=U+2069`, `U+FEFF`).
+#[must_use]
+pub fn contains_forbidden_control_or_bidi(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() || is_forbidden_bidi_or_format_char(ch))
+}
+
+const fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn contains_encoded_traversal_or_separator(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
+}
+
+fn percent_decode_once(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Performs strict, bounded (up to 4 rounds) percent-decoding of a path or segment,
+/// failing closed on backslashes, control characters, percent-encoded `.`/`/`/`\`/NUL,
+/// invalid UTF-8 sequences, or non-converging nested percent-encoding.
+///
+/// Error messages never echo decrypted input text.
+pub fn decode_percent_strict_bounded(raw: &str) -> Result<String, CryptoError> {
+    if raw.contains('\\') || raw.chars().any(char::is_control) {
+        return Err(CryptoError::InvalidMetadata(
+            "path contains forbidden backslash or control characters".to_owned(),
+        ));
+    }
+    if contains_encoded_traversal_or_separator(raw) {
+        return Err(CryptoError::InvalidMetadata(
+            "path contains forbidden percent-encoded traversal or separator".to_owned(),
+        ));
+    }
+    let mut cur = raw.to_owned();
+    let mut converged = false;
+    for _ in 0..4 {
+        let decoded = percent_decode_once(&cur).ok_or_else(|| {
+            CryptoError::InvalidMetadata("path contains invalid UTF-8 percent-encoding".to_owned())
+        })?;
+        if decoded.contains('\\')
+            || decoded.chars().any(char::is_control)
+            || contains_encoded_traversal_or_separator(&decoded)
+        {
+            return Err(CryptoError::InvalidMetadata(
+                "decoded path contains forbidden characters or encoded traversal".to_owned(),
+            ));
+        }
+        if decoded == cur {
+            converged = true;
+            break;
+        }
+        cur = decoded;
+    }
+    if !converged {
+        let next = percent_decode_once(&cur).ok_or_else(|| {
+            CryptoError::InvalidMetadata("path contains invalid UTF-8 percent-encoding".to_owned())
+        })?;
+        if next != cur || contains_encoded_traversal_or_separator(&next) {
+            return Err(CryptoError::InvalidMetadata(
+                "path contains excessive nested percent-encoding".to_owned(),
+            ));
+        }
+    }
+    Ok(cur)
+}
+
+/// Returns `true` if `name` collides with a reserved Veil workspace manifest identifier
+/// or internal manifest filename.
+#[must_use]
+pub fn is_reserved_manifest_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "res_workspace_manifest"
+            | "__workspace_manifest__"
+            | "res_workspace_manifest.vblob"
+            | "__workspace_manifest__.vblob"
+            | "manifest.vblob"
+            | ".veil-manifest"
+            | "__veil_manifest__"
+    )
+}
+
+/// Returns `true` if `segment` matches a Windows reserved device name whether bare (`CON`),
+/// with an extension (`CON.txt`, `NUL.tar.gz`), with an NTFS Alternate Data Stream (`CON:ads`),
+/// or with trailing whitespace before `.` or `:` (`CON .txt`).
+#[must_use]
+pub fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim();
+    let base = trimmed
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end();
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validates a single folder path segment or renamed/created workspace item name.
+///
+/// Canonical cross-crate validator enforcing:
+/// - non-empty, trimmed (`segment == segment.trim()`), UTF-8 length `<= MAX_FOLDER_SEGMENT_BYTES` (200 bytes)
+/// - strict bounded percent-decoding rejecting encoded traversal/separators/control/Bidi/reserved forms
+/// - no `.` or `..`, no leading `.`, no trailing `.`, no trailing whitespace before `.`, no `/`, `\`, `:`, or NUL
+/// - no ASCII/Unicode control characters or Unicode Bidi/BOM format characters
+/// - no Windows reserved device names (bare, with extensions, or with `:ads`)
+/// - no reserved Veil workspace manifest names
+///
+/// Error messages never echo decrypted segment text.
+pub fn validate_folder_segment(segment: &str) -> Result<(), CryptoError> {
+    if segment.is_empty()
+        || segment.trim().is_empty()
+        || segment != segment.trim()
+        || segment.len() > MAX_FOLDER_SEGMENT_BYTES
+    {
+        return Err(CryptoError::InvalidMetadata(format!(
+            "folder segment must be non-empty, trimmed, and <= {MAX_FOLDER_SEGMENT_BYTES} bytes"
+        )));
+    }
+    if contains_forbidden_control_or_bidi(segment) {
+        return Err(CryptoError::InvalidMetadata(
+            "folder segment contains forbidden control or directional format characters".to_owned(),
+        ));
+    }
+    let decoded = decode_percent_strict_bounded(segment)?;
+    let decoded_trimmed = decoded.trim();
+    if decoded_trimmed.is_empty()
+        || decoded_trimmed == "."
+        || decoded_trimmed == ".."
+        || decoded_trimmed.starts_with('.')
+        || decoded != decoded_trimmed
+    {
+        return Err(CryptoError::InvalidMetadata(
+            "folder segment contains forbidden decoded whitespace, traversal, or leading-dot characters"
+                .to_owned(),
+        ));
+    }
+    for candidate in [segment, decoded.as_str()] {
+        if candidate.is_empty()
+            || candidate == "."
+            || candidate == ".."
+            || candidate.starts_with('.')
+            || candidate.ends_with('.')
+            || candidate.trim_end_matches('.').trim_end() != candidate
+            || candidate.contains('/')
+            || candidate.contains('\\')
+            || candidate.contains(':')
+            || candidate.contains('\0')
+            || contains_forbidden_control_or_bidi(candidate)
+        {
+            return Err(CryptoError::InvalidMetadata(
+                "folder segment contains forbidden traversal, separator, dot, colon, control, or directional format characters"
+                    .to_owned(),
+            ));
+        }
+        if is_reserved_manifest_name(candidate) {
+            return Err(CryptoError::InvalidMetadata(
+                "folder segment uses a reserved workspace manifest name".to_owned(),
+            ));
+        }
+        if is_windows_reserved_device_name(candidate) {
+            return Err(CryptoError::InvalidMetadata(
+                "folder segment uses a reserved device name".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a canonical explicit folder path stored in [`WorkspaceManifest::folders`].
+///
+/// Requires a leading `/`, rejects `"/"` (root is implicit and never stored), forbids trailing
+/// `/`, empty segments (`//`), and backslashes, enforces `<= MAX_VIRTUAL_PATH_BYTES` (4096) and
+/// `1..=MAX_FOLDER_PATH_SEGMENTS` (64), and validates every segment with
+/// [`validate_folder_segment`]. Error messages never echo decrypted path text.
+pub fn validate_folder_path(path: &str) -> Result<(), CryptoError> {
+    if !path.starts_with('/') || path.len() < 2 {
+        return Err(CryptoError::InvalidMetadata(
+            "folder path must start with `/` and must not be root".to_owned(),
+        ));
+    }
+    if path.len() > MAX_VIRTUAL_PATH_BYTES {
+        return Err(CryptoError::InvalidMetadata(format!(
+            "folder path length ({}) exceeds maximum ({MAX_VIRTUAL_PATH_BYTES} bytes)",
+            path.len()
+        )));
+    }
+    if path.ends_with('/') || path.contains('\0') || path.contains('\\') {
+        return Err(CryptoError::InvalidMetadata(
+            "folder path must not contain backslashes, NUL bytes, or trailing `/`".to_owned(),
+        ));
+    }
+    let mut segment_count = 0_usize;
+    for segment in path[1..].split('/') {
+        segment_count = segment_count.saturating_add(1);
+        if segment_count > MAX_FOLDER_PATH_SEGMENTS {
+            return Err(CryptoError::InvalidMetadata(format!(
+                "folder path segment count exceeds maximum ({MAX_FOLDER_PATH_SEGMENTS})"
+            )));
+        }
+        validate_folder_segment(segment)?;
+    }
+    Ok(())
+}
+
+fn validate_existing_item_path(path: &str) -> Result<(), ManifestMutationError> {
+    validate_virtual_path(path).map_err(|_| ManifestMutationError::InvalidPath)
+}
+
+fn validate_folder_path_for_mutation(path: &str) -> Result<(), ManifestMutationError> {
+    if !path.starts_with('/')
+        || path.len() < 2
+        || path.len() > MAX_VIRTUAL_PATH_BYTES
+        || path.ends_with('/')
+        || path.contains('\0')
+        || path.contains('\\')
+    {
+        return Err(ManifestMutationError::InvalidPath);
+    }
+    let mut segment_count = 0_usize;
+    for segment in path[1..].split('/') {
+        validate_folder_segment(segment).map_err(|_| ManifestMutationError::InvalidPath)?;
+        segment_count = segment_count.saturating_add(1);
+    }
+    if segment_count > MAX_FOLDER_PATH_SEGMENTS {
+        return Err(ManifestMutationError::DepthExceeded);
+    }
+    Ok(())
+}
+
+fn validate_file_path_for_mutation(path: &str) -> Result<(), ManifestMutationError> {
+    if !path.starts_with('/')
+        || path.len() < 2
+        || path.len() > MAX_VIRTUAL_PATH_BYTES
+        || path.ends_with('/')
+        || path.contains('\0')
+        || path.contains('\\')
+    {
+        return Err(ManifestMutationError::InvalidPath);
+    }
+    let mut segment_count = 0_usize;
+    for segment in path[1..].split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.len() > MAX_VIRTUAL_PATH_SEGMENT_BYTES
+        {
+            return Err(ManifestMutationError::InvalidPath);
+        }
+        segment_count = segment_count.saturating_add(1);
+    }
+    if segment_count > MAX_VIRTUAL_PATH_SEGMENTS {
+        return Err(ManifestMutationError::DepthExceeded);
+    }
+    validate_virtual_path(path).map_err(|_| ManifestMutationError::InvalidPath)
+}
+
+fn strict_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').skip(1).map(|(idx, _)| &path[..idx])
+}
+
+fn ancestors_inclusive(path: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = strict_ancestors(path).collect();
+    out.push(path);
+    out
+}
+
+fn parent_folder(path: &str) -> Option<&str> {
+    path.rfind('/')
+        .and_then(|idx| if idx == 0 { None } else { Some(&path[..idx]) })
+}
+
+fn leaf_name(path: &str) -> &str {
+    path.rfind('/').map_or(path, |idx| &path[idx + 1..])
+}
+
+fn is_path_or_descendant(candidate: &str, prefix: &str) -> bool {
+    candidate == prefix || is_strict_descendant(candidate, prefix)
+}
+
+fn is_strict_descendant(candidate: &str, prefix: &str) -> bool {
+    candidate.len() > prefix.len()
+        && candidate.starts_with(prefix)
+        && candidate.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+fn rewrite_prefix(path: &str, old_prefix: &str, new_prefix: &str) -> Option<String> {
+    if path == old_prefix {
+        Some(new_prefix.to_owned())
+    } else if is_strict_descendant(path, old_prefix) {
+        Some(format!("{new_prefix}{}", &path[old_prefix.len()..]))
+    } else {
+        None
+    }
 }
 
 fn validate_mime_hint(mime: &str) -> Result<(), CryptoError> {
@@ -3554,5 +4979,1587 @@ mod tests {
             manifest.record_entry("/d/overflow", blob),
             Err(CryptoError::InvalidMetadata(_))
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn workspace_manifest_folders_v3_binary_json_zeroize_and_debug_redaction() {
+        use crate::envelope::{WrappedWorkspaceKeyLink, generate_symmetric_key};
+
+        let policy = MemoryLockPolicy::BestEffort;
+        let ws_id = WorkspaceId::random();
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let key = PayloadKey::generate().unwrap();
+        let aad = b"manifest-v3-aad";
+
+        // 1. Empty folders keeps V1 (no key_chain) and omits `"folders"` in JSON.
+        let base_v1 = WorkspaceManifest::new(ws_id.clone(), "Boardroom", 1, now, now).unwrap();
+        let v1_padded = serialize_and_pad_workspace_manifest(&base_v1, policy).unwrap();
+        assert_eq!(v1_padded.as_slice()[4], INNER_WORKSPACE_MANIFEST_VERSION_V1);
+        let v1_json = serde_json::to_string(&base_v1).unwrap();
+        assert!(!v1_json.contains("\"folders\""));
+
+        // Legacy JSON without `"folders"` deserializes cleanly with empty BTreeSet.
+        let from_legacy_json: WorkspaceManifest = serde_json::from_str(&v1_json).unwrap();
+        assert_eq!(from_legacy_json, base_v1);
+        assert!(from_legacy_json.folders.is_empty());
+
+        // 2. Empty folders with key_chain keeps V2 byte-identically.
+        let wk1 = generate_symmetric_key(policy).unwrap();
+        let wk2 = generate_symmetric_key(policy).unwrap();
+        let link =
+            WrappedWorkspaceKeyLink::wrap(&wk1, &wk2, ws_id.as_str(), 1, 2, CipherSuite::Aes256Gcm)
+                .unwrap();
+        let mut base_v2 = WorkspaceManifest::new(ws_id.clone(), "Boardroom", 2, now, now).unwrap();
+        base_v2.record_wkek_link(link.clone()).unwrap();
+        let v2_padded = serialize_and_pad_workspace_manifest(&base_v2, policy).unwrap();
+        assert_eq!(v2_padded.as_slice()[4], INNER_WORKSPACE_MANIFEST_VERSION_V2);
+        let decoded_v2 = unpad_and_deserialize_workspace_manifest(v2_padded.as_slice()).unwrap();
+        assert_eq!(decoded_v2, base_v2);
+
+        // 3. Non-empty folders emits V3 both with empty key_chain and populated key_chain.
+        for with_key_chain in [false, true] {
+            let mut manifest =
+                WorkspaceManifest::new(ws_id.clone(), "Secret M&A Deal", 3, now, now).unwrap();
+            manifest
+                .record_entry("/Finance/2026/Budget.xlsx", OpaqueBlobName::random())
+                .unwrap();
+            manifest.add_folder("/Finance/2026/Q4").unwrap();
+            manifest.add_folder("/Confidential_Empty_Folder").unwrap();
+            if with_key_chain {
+                manifest.record_wkek_link(link.clone()).unwrap();
+            }
+
+            let v3_padded = serialize_and_pad_workspace_manifest(&manifest, policy).unwrap();
+            assert_eq!(v3_padded.as_slice()[4], INNER_WORKSPACE_MANIFEST_VERSION_V3);
+
+            for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
+                let sealed =
+                    EncryptedWorkspaceManifest::seal(&ws_id, &manifest, suite, &key, aad).unwrap();
+                let wire = sealed.to_bytes().unwrap();
+                assert!(!contains_subsequence(&wire, b"Confidential_Empty_Folder"));
+                assert!(!contains_subsequence(&wire, b"Finance"));
+                let parsed = EncryptedWorkspaceManifest::from_bytes(&wire).unwrap();
+                let opened = parsed.open(&ws_id, &key, aad).unwrap();
+                assert_eq!(opened, manifest);
+            }
+
+            // JSON round-trip includes `"folders"` when non-empty.
+            let json = serde_json::to_string(&manifest).unwrap();
+            assert!(json.contains("\"folders\""));
+            let json_back: WorkspaceManifest = serde_json::from_str(&json).unwrap();
+            assert_eq!(json_back, manifest);
+
+            // Redacted Debug shows count only and NEVER leaks plaintext folder names.
+            let dbg = format!("{manifest:?}");
+            assert!(dbg.contains("folders_count: 4"));
+            assert!(!dbg.contains("Confidential_Empty_Folder"));
+            assert!(!dbg.contains("Finance"));
+            assert!(!dbg.contains("Secret M&A Deal"));
+
+            // Zeroize & is_purged() cover folders.
+            let mut scrubbed = manifest;
+            assert!(!scrubbed.is_purged());
+            scrubbed.purge();
+            assert!(scrubbed.is_purged());
+            assert!(scrubbed.folders.is_empty());
+        }
+
+        // `is_purged()` returns false if only `folders` is non-empty.
+        let mut only_folders = WorkspaceManifest::new(ws_id, "Tmp", 1, now, now).unwrap();
+        only_folders.purge();
+        assert!(only_folders.is_purged());
+        only_folders.folders.insert("/Residual".to_owned());
+        assert!(!only_folders.is_purged());
+        only_folders.zeroize();
+        assert!(only_folders.is_purged());
+    }
+
+    #[test]
+    fn workspace_manifest_binary_v3_decoder_rejects_malformed_inputs() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+
+        let build_v3_prefix = |version: u8, entries: &[(&str, &OpaqueBlobName)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.push(version);
+            let ws_bytes = ws_id.as_str().as_bytes();
+            buf.extend_from_slice(&u32::try_from(ws_bytes.len()).unwrap().to_be_bytes());
+            buf.extend_from_slice(ws_bytes);
+            let name = b"Manifest";
+            buf.extend_from_slice(&u32::try_from(name.len()).unwrap().to_be_bytes());
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(&1u64.to_be_bytes());
+            buf.extend_from_slice(&now.timestamp().to_be_bytes());
+            buf.extend_from_slice(&now.timestamp_subsec_nanos().to_be_bytes());
+            buf.extend_from_slice(&now.timestamp().to_be_bytes());
+            buf.extend_from_slice(&now.timestamp_subsec_nanos().to_be_bytes());
+            buf.extend_from_slice(&u32::try_from(entries.len()).unwrap().to_be_bytes());
+            for (path, blob) in entries {
+                buf.extend_from_slice(&u32::try_from(path.len()).unwrap().to_be_bytes());
+                buf.extend_from_slice(path.as_bytes());
+                let b = blob.as_str().as_bytes();
+                buf.extend_from_slice(&u32::try_from(b.len()).unwrap().to_be_bytes());
+                buf.extend_from_slice(b);
+            }
+            buf.extend_from_slice(&0u32.to_be_bytes()); // attr_count = 0
+            buf.extend_from_slice(&0u32.to_be_bytes()); // key_chain link_count = 0
+            buf
+        };
+
+        // 1. Unknown versions (0 and 4) rejected.
+        for bad_ver in [0u8, 4u8] {
+            let mut raw = build_v3_prefix(bad_ver, &[]);
+            raw.extend_from_slice(&0u32.to_be_bytes());
+            assert!(matches!(
+                decode_workspace_manifest_binary(&raw),
+                Err(CryptoError::UnsupportedFormat(_))
+            ));
+        }
+
+        // 2. folder_count > MAX_WORKSPACE_MANIFEST_FOLDERS rejected immediately.
+        let mut over_count = build_v3_prefix(INNER_WORKSPACE_MANIFEST_VERSION_V3, &[]);
+        over_count.extend_from_slice(
+            &u32::try_from(MAX_WORKSPACE_MANIFEST_FOLDERS + 1)
+                .unwrap()
+                .to_be_bytes(),
+        );
+        assert!(matches!(
+            decode_workspace_manifest_binary(&over_count),
+            Err(CryptoError::MalformedStream(ref m)) if m.contains("folder count")
+        ));
+
+        // 3. Duplicate folder path rejected.
+        let mut dup = build_v3_prefix(INNER_WORKSPACE_MANIFEST_VERSION_V3, &[]);
+        dup.extend_from_slice(&2u32.to_be_bytes());
+        for f in ["/Reports", "/Reports"] {
+            dup.extend_from_slice(&u32::try_from(f.len()).unwrap().to_be_bytes());
+            dup.extend_from_slice(f.as_bytes());
+        }
+        assert!(matches!(
+            decode_workspace_manifest_binary(&dup),
+            Err(CryptoError::MalformedStream(ref m)) if m.contains("duplicate folder")
+        ));
+
+        // 4. Invalid folder paths rejected with zero plaintext path leakage.
+        for bad_folder in [
+            "/",
+            "/SecretA/../B",
+            "/SecretB/CON",
+            "/SecretC/",
+            "/SecretD\\B",
+            "/SecretE\u{202E}Dir",
+        ] {
+            let mut invalid = build_v3_prefix(INNER_WORKSPACE_MANIFEST_VERSION_V3, &[]);
+            invalid.extend_from_slice(&1u32.to_be_bytes());
+            invalid.extend_from_slice(&u32::try_from(bad_folder.len()).unwrap().to_be_bytes());
+            invalid.extend_from_slice(bad_folder.as_bytes());
+            let err = decode_workspace_manifest_binary(&invalid).unwrap_err();
+            assert!(matches!(err, CryptoError::InvalidMetadata(_)));
+            assert!(!err.to_string().contains("Secret"));
+        }
+
+        // 5. Trailing bytes rejected.
+        let mut trailing = build_v3_prefix(INNER_WORKSPACE_MANIFEST_VERSION_V3, &[]);
+        trailing.extend_from_slice(&1u32.to_be_bytes());
+        let ok_folder = b"/Valid";
+        trailing.extend_from_slice(&u32::try_from(ok_folder.len()).unwrap().to_be_bytes());
+        trailing.extend_from_slice(ok_folder);
+        trailing.push(0xFF);
+        assert!(matches!(
+            decode_workspace_manifest_binary(&trailing),
+            Err(CryptoError::MalformedStream(ref m)) if m.contains("trailing")
+        ));
+
+        // 6. Colliding file & folder in V3 stream rejected by manifest.validate().
+        let blob = OpaqueBlobName::random();
+        let mut collide =
+            build_v3_prefix(INNER_WORKSPACE_MANIFEST_VERSION_V3, &[("/Clash", &blob)]);
+        collide.extend_from_slice(&1u32.to_be_bytes());
+        let f = b"/Clash/Sub";
+        collide.extend_from_slice(&u32::try_from(f.len()).unwrap().to_be_bytes());
+        collide.extend_from_slice(f);
+        assert!(matches!(
+            decode_workspace_manifest_binary(&collide),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn folder_validation_enforces_segments_bidi_control_windows_reserved_depth_length_and_collisions()
+     {
+        // Valid segments including internal spaces and multi-byte UTF-8 within 200 bytes.
+        assert!(validate_folder_segment("Reports").is_ok());
+        assert!(validate_folder_segment("Project Reports 2026").is_ok());
+        assert!(validate_folder_segment("CONSOLE").is_ok());
+        assert!(validate_folder_segment("COM10").is_ok());
+        assert!(validate_folder_segment("LPT0").is_ok());
+        assert!(validate_folder_segment(&"a".repeat(MAX_FOLDER_SEGMENT_BYTES)).is_ok());
+        // 66 * 3 = 198 UTF-8 bytes accepted; 67 * 3 = 201 UTF-8 bytes rejected.
+        assert!(validate_folder_segment(&"€".repeat(66)).is_ok());
+        assert!(validate_folder_segment(&"€".repeat(67)).is_err());
+        assert!(validate_folder_segment(&"a".repeat(MAX_FOLDER_SEGMENT_BYTES + 1)).is_err());
+
+        // Traversal, separators, empty/whitespace-only, control chars.
+        for bad_seg in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "bad\0name",
+            "line\nbreak",
+            "tab\there",
+            "ctrl\x1fchar",
+            "del\x7fchar",
+            "nel\u{0085}char",
+        ] {
+            let err = validate_folder_segment(bad_seg).unwrap_err();
+            assert!(
+                matches!(err, CryptoError::InvalidMetadata(_)),
+                "expected InvalidMetadata for `{bad_seg:?}`"
+            );
+        }
+
+        // All required Unicode Bidi/format characters.
+        let bidi_chars = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}',
+        ];
+        for ch in bidi_chars {
+            let seg = format!("secret{ch}folder");
+            let err = validate_folder_segment(&seg).unwrap_err();
+            assert!(
+                matches!(err, CryptoError::InvalidMetadata(_)),
+                "expected Bidi char U+{:04X} to be rejected",
+                u32::from(ch)
+            );
+            assert!(!err.to_string().contains("secret"));
+        }
+
+        // Windows reserved device names (bare, mixed case, extensions, trailing spaces).
+        let mut windows_reserved = vec![
+            "CON".to_owned(),
+            "PRN".to_owned(),
+            "AUX".to_owned(),
+            "NUL".to_owned(),
+            "con".to_owned(),
+            "NuL".to_owned(),
+            "CON.txt".to_owned(),
+            "NUL.tar.gz".to_owned(),
+            "CON .txt".to_owned(),
+            "CON   ".to_owned(),
+            "NUL.".to_owned(),
+            "  prn.docx ".to_owned(),
+        ];
+        for n in 1..=9 {
+            windows_reserved.push(format!("COM{n}"));
+            windows_reserved.push(format!("com{n}.pdf"));
+            windows_reserved.push(format!("LPT{n}"));
+            windows_reserved.push(format!("lpt{n} .txt"));
+        }
+        for reserved in &windows_reserved {
+            let err = validate_folder_segment(reserved).unwrap_err();
+            assert!(
+                matches!(err, CryptoError::InvalidMetadata(_)),
+                "expected Windows reserved name `{reserved}` to be rejected"
+            );
+            assert!(!err.to_string().contains(reserved.trim()));
+        }
+
+        // Folder path structural checks.
+        for bad_path in [
+            "",
+            "/",
+            "Relative/Path",
+            "/Trailing/",
+            "/Double//Slash",
+            "/Back\\Slash",
+            "/Dot/.",
+            "/DotDot/..",
+            "/Zero\0Byte",
+            "/Secret/CON.txt",
+        ] {
+            let err = validate_folder_path(bad_path).unwrap_err();
+            assert!(
+                matches!(err, CryptoError::InvalidMetadata(_)),
+                "expected `{bad_path:?}` to fail validate_folder_path"
+            );
+            assert!(!err.to_string().contains("Secret"));
+        }
+
+        // Exact depth boundary: 64 accepted, 65 rejected.
+        let depth_64 = format!(
+            "/{}",
+            (0..MAX_FOLDER_PATH_SEGMENTS)
+                .map(|i| format!("d{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        assert!(validate_folder_path(&depth_64).is_ok());
+        let depth_65 = format!("{depth_64}/extra");
+        assert!(matches!(
+            validate_folder_path(&depth_65),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        // Exact total path byte boundary: 4096 accepted, 4097 rejected.
+        // 20 segments of 200 bytes + 20 slashes = 4020 bytes; + "/"+75 bytes = 4096 bytes.
+        let mut exact_4096 = String::new();
+        for _ in 0..20 {
+            exact_4096.push('/');
+            exact_4096.push_str(&"a".repeat(200));
+        }
+        exact_4096.push('/');
+        exact_4096.push_str(&"b".repeat(75));
+        assert_eq!(exact_4096.len(), MAX_VIRTUAL_PATH_BYTES);
+        assert!(validate_folder_path(&exact_4096).is_ok());
+        let over_4096 = format!("{exact_4096}c");
+        assert_eq!(over_4096.len(), MAX_VIRTUAL_PATH_BYTES + 1);
+        assert!(matches!(
+            validate_folder_path(&over_4096),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+
+        // WorkspaceManifest::validate() collision & folder-count enforcement.
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let blob = OpaqueBlobName::random();
+
+        // Folder as ancestor of file is VALID.
+        let mut valid = WorkspaceManifest::new(ws_id.clone(), "Team", 1, now, now).unwrap();
+        valid.folders.insert("/Reports".to_owned());
+        valid
+            .entries
+            .insert("/Reports/Q4.pdf".to_owned(), blob.clone());
+        assert!(valid.validate().is_ok());
+
+        // Exact file == folder collision is INVALID (zero path leak).
+        let mut exact_clash = WorkspaceManifest::new(ws_id.clone(), "Team", 1, now, now).unwrap();
+        exact_clash
+            .entries
+            .insert("/SecretDoc".to_owned(), blob.clone());
+        exact_clash.folders.insert("/SecretDoc".to_owned());
+        let err = exact_clash.validate().unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidMetadata(_)));
+        assert!(!err.to_string().contains("SecretDoc"));
+
+        // File as ancestor of folder is INVALID.
+        let mut file_ancestor_folder =
+            WorkspaceManifest::new(ws_id.clone(), "Team", 1, now, now).unwrap();
+        file_ancestor_folder
+            .entries
+            .insert("/SecretFile".to_owned(), blob.clone());
+        file_ancestor_folder
+            .folders
+            .insert("/SecretFile/Sub".to_owned());
+        let err = file_ancestor_folder.validate().unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidMetadata(_)));
+        assert!(!err.to_string().contains("SecretFile"));
+
+        // File as ancestor of another file is INVALID.
+        let mut file_ancestor_file =
+            WorkspaceManifest::new(ws_id.clone(), "Team", 1, now, now).unwrap();
+        file_ancestor_file
+            .entries
+            .insert("/SecretFile".to_owned(), blob.clone());
+        file_ancestor_file
+            .entries
+            .insert("/SecretFile/Child.txt".to_owned(), blob);
+        let err = file_ancestor_file.validate().unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidMetadata(_)));
+        assert!(!err.to_string().contains("SecretFile"));
+
+        // Folder count > MAX_WORKSPACE_MANIFEST_FOLDERS is INVALID.
+        let mut over_folders = WorkspaceManifest::new(ws_id, "Team", 1, now, now).unwrap();
+        for i in 0..=MAX_WORKSPACE_MANIFEST_FOLDERS {
+            over_folders.folders.insert(format!("/f{i}"));
+        }
+        assert!(matches!(
+            over_folders.validate(),
+            Err(CryptoError::InvalidMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn workspace_manifest_add_folder_semantics_and_errors() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let mut manifest = WorkspaceManifest::new(ws_id, "Team", 1, now, now).unwrap();
+
+        // Single folder.
+        let res = manifest.add_folder("/Reports").unwrap();
+        assert_eq!(res.folder_path, "/Reports");
+        assert_eq!(res.created_folders, vec!["/Reports"]);
+        assert!(manifest.folders.contains("/Reports"));
+
+        // Nested folder creates all missing ancestors in deterministic top-down order.
+        let nested = manifest.add_folder("/Finance/2026/Q4").unwrap();
+        assert_eq!(nested.folder_path, "/Finance/2026/Q4");
+        assert_eq!(
+            nested.created_folders,
+            vec!["/Finance", "/Finance/2026", "/Finance/2026/Q4"]
+        );
+
+        // Sibling under existing ancestor only creates the leaf.
+        let sibling = manifest.add_folder("/Finance/2026/Q3").unwrap();
+        assert_eq!(sibling.created_folders, vec!["/Finance/2026/Q3"]);
+
+        // Implicit ancestor from legacy entry.
+        manifest
+            .record_entry("/Legacy/Note.md", OpaqueBlobName::random())
+            .unwrap();
+        assert_eq!(
+            manifest.add_folder("/Legacy"),
+            Err(ManifestMutationError::AlreadyExists)
+        );
+        assert_eq!(
+            manifest.add_folder("/legacy"),
+            Err(ManifestMutationError::AlreadyExists)
+        );
+        let under_implicit = manifest.add_folder("/Legacy/Sub").unwrap();
+        assert_eq!(under_implicit.folder_path, "/Legacy/Sub");
+        assert_eq!(
+            under_implicit.created_folders,
+            vec!["/Legacy", "/Legacy/Sub"]
+        );
+        assert!(manifest.folders.contains("/Legacy"));
+        assert!(manifest.folders.contains("/Legacy/Sub"));
+
+        // Duplicate explicit folder (exact & ASCII case-insensitive).
+        assert_eq!(
+            manifest.add_folder("/Reports"),
+            Err(ManifestMutationError::AlreadyExists)
+        );
+        assert_eq!(
+            manifest.add_folder("/reports"),
+            Err(ManifestMutationError::AlreadyExists)
+        );
+        // Case-mismatched ancestor collision.
+        assert_eq!(
+            manifest.add_folder("/reports/2026"),
+            Err(ManifestMutationError::Conflict)
+        );
+
+        // File collisions (exact, case-insensitive, and intermediate ancestor).
+        manifest
+            .record_entry("/Plan.docx", OpaqueBlobName::random())
+            .unwrap();
+        assert_eq!(
+            manifest.add_folder("/Plan.docx"),
+            Err(ManifestMutationError::Conflict)
+        );
+        assert_eq!(
+            manifest.add_folder("/plan.docx"),
+            Err(ManifestMutationError::Conflict)
+        );
+        assert_eq!(
+            manifest.add_folder("/Plan.docx/Nested"),
+            Err(ManifestMutationError::Conflict)
+        );
+
+        // Depth 64 accepted, depth 65 rejected with DepthExceeded.
+        let depth_64 = format!(
+            "/{}",
+            (0..MAX_FOLDER_PATH_SEGMENTS)
+                .map(|i| format!("p{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let depth_65 = format!("{depth_64}/too_deep");
+        assert_eq!(
+            manifest.add_folder(&depth_65),
+            Err(ManifestMutationError::DepthExceeded)
+        );
+        assert!(manifest.add_folder(&depth_64).is_ok());
+
+        // Invalid paths.
+        assert_eq!(
+            manifest.add_folder("/"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(
+            manifest.add_folder("/CON"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(
+            manifest.add_folder("/Bad/"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+
+        // FolderCountExceeded leaves manifest atomically unchanged even on nested add.
+        let mut full = WorkspaceManifest::new(WorkspaceId::random(), "Full", 1, now, now).unwrap();
+        for i in 0..(MAX_WORKSPACE_MANIFEST_FOLDERS - 1) {
+            full.folders.insert(format!("/f{i}"));
+        }
+        let snapshot = full.clone();
+        assert_eq!(
+            full.add_folder("/One/Two"),
+            Err(ManifestMutationError::FolderCountExceeded)
+        );
+        assert_eq!(full, snapshot);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn workspace_manifest_rename_item_semantics_atomicity_and_edge_cases() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let mut manifest = WorkspaceManifest::new(ws_id, "Team", 1, now, now).unwrap();
+        let blob_a = OpaqueBlobName::random();
+        let blob_b = OpaqueBlobName::random();
+        let blob_sib = OpaqueBlobName::random();
+        let blob_imp = OpaqueBlobName::random();
+
+        manifest.add_folder("/Alpha/Sub/Empty").unwrap();
+        manifest.add_folder("/Alpha2").unwrap();
+        manifest
+            .record_entry("/Alpha/Sub/Doc.md", blob_a.clone())
+            .unwrap();
+        manifest
+            .record_entry("/Alpha2/Sibling.md", blob_sib.clone())
+            .unwrap();
+        manifest
+            .record_entry("/ImplicitOnly/Deep/File.txt", blob_imp.clone())
+            .unwrap();
+        manifest
+            .record_entry("/report.docx", blob_b.clone())
+            .unwrap();
+
+        // 1. Rename file (case-only self-rename succeeds!).
+        let file_res = manifest
+            .rename_item(ManifestItemKind::File, "/report.docx", "Report.docx")
+            .unwrap();
+        assert_eq!(file_res.old_path, "/report.docx");
+        assert_eq!(file_res.new_path, "/Report.docx");
+        assert_eq!(
+            file_res.renamed_files,
+            vec![("/report.docx".to_owned(), "/Report.docx".to_owned())]
+        );
+        assert_eq!(file_res.renamed_folders, Vec::<(String, String)>::new());
+        assert_eq!(manifest.entries.get("/Report.docx"), Some(&blob_b));
+        assert!(!manifest.entries.contains_key("/report.docx"));
+
+        // 2. Rename explicit folder subtree; sibling `/Alpha2` must remain untouched!
+        let folder_res = manifest
+            .rename_item(ManifestItemKind::Folder, "/Alpha", "Beta")
+            .unwrap();
+        assert_eq!(folder_res.old_path, "/Alpha");
+        assert_eq!(folder_res.new_path, "/Beta");
+        assert_eq!(
+            folder_res.renamed_files,
+            vec![(
+                "/Alpha/Sub/Doc.md".to_owned(),
+                "/Beta/Sub/Doc.md".to_owned()
+            )]
+        );
+        assert_eq!(
+            folder_res.renamed_folders,
+            vec![
+                ("/Alpha".to_owned(), "/Beta".to_owned()),
+                ("/Alpha/Sub".to_owned(), "/Beta/Sub".to_owned()),
+                ("/Alpha/Sub/Empty".to_owned(), "/Beta/Sub/Empty".to_owned()),
+            ]
+        );
+        assert!(manifest.folders.contains("/Beta"));
+        assert!(manifest.folders.contains("/Beta/Sub/Empty"));
+        assert!(!manifest.folders.contains("/Alpha"));
+        assert!(manifest.folders.contains("/Alpha2"));
+        assert_eq!(manifest.entries.get("/Alpha2/Sibling.md"), Some(&blob_sib));
+        assert_eq!(manifest.entries.get("/Beta/Sub/Doc.md"), Some(&blob_a));
+
+        // 3. Case-only folder self-rename (`/Beta` -> `/beta`) succeeds!
+        let case_folder = manifest
+            .rename_item(ManifestItemKind::Folder, "/Beta", "beta")
+            .unwrap();
+        assert_eq!(case_folder.new_path, "/beta");
+        assert!(manifest.folders.contains("/beta/Sub/Empty"));
+        assert_eq!(manifest.entries.get("/beta/Sub/Doc.md"), Some(&blob_a));
+
+        // 4. Rename implicit folder materializes it and rewrites descendants.
+        let imp_res = manifest
+            .rename_item(ManifestItemKind::Folder, "/ImplicitOnly", "ExplicitNow")
+            .unwrap();
+        assert_eq!(
+            imp_res.renamed_files,
+            vec![(
+                "/ImplicitOnly/Deep/File.txt".to_owned(),
+                "/ExplicitNow/Deep/File.txt".to_owned()
+            )]
+        );
+        assert_eq!(
+            imp_res.renamed_folders,
+            vec![
+                ("/ImplicitOnly".to_owned(), "/ExplicitNow".to_owned()),
+                (
+                    "/ImplicitOnly/Deep".to_owned(),
+                    "/ExplicitNow/Deep".to_owned()
+                ),
+            ]
+        );
+        assert!(manifest.folders.contains("/ExplicitNow"));
+        assert_eq!(
+            manifest.entries.get("/ExplicitNow/Deep/File.txt"),
+            Some(&blob_imp)
+        );
+
+        // 5. Error cases & zero partial mutation.
+        let before_errors = manifest.clone();
+        assert_eq!(
+            manifest.rename_item(ManifestItemKind::Folder, "/beta", "beta"),
+            Err(ManifestMutationError::AlreadyExists)
+        );
+        assert_eq!(
+            manifest.rename_item(ManifestItemKind::Folder, "/beta", "alpha2"),
+            Err(ManifestMutationError::Conflict)
+        );
+        assert_eq!(
+            manifest.rename_item(ManifestItemKind::File, "/Report.docx", "ALPHA2"),
+            Err(ManifestMutationError::Conflict)
+        );
+        assert_eq!(
+            manifest.rename_item(ManifestItemKind::Folder, "/Missing", "New"),
+            Err(ManifestMutationError::NotFound)
+        );
+        assert_eq!(
+            manifest.rename_item(ManifestItemKind::File, "/Missing.txt", "New.txt"),
+            Err(ManifestMutationError::NotFound)
+        );
+        assert_eq!(
+            manifest.rename_item(ManifestItemKind::Folder, "/", "Root"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(
+            manifest.rename_item(ManifestItemKind::Folder, "/beta", "bad/name"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(
+            manifest.rename_item(ManifestItemKind::File, "/Report.docx", "CON.docx"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(manifest, before_errors);
+
+        // 6. Total path length overflow (> 4096 bytes) during folder rename fails atomically.
+        let mut long_manifest =
+            WorkspaceManifest::new(WorkspaceId::random(), "Long", 1, now, now).unwrap();
+        let mut deep_path = "/a".to_owned();
+        for _ in 0..20 {
+            deep_path.push('/');
+            deep_path.push_str(&"x".repeat(199));
+        }
+        assert!(deep_path.len() <= MAX_VIRTUAL_PATH_BYTES);
+        long_manifest.add_folder(&deep_path).unwrap();
+        let long_before = long_manifest.clone();
+        assert_eq!(
+            long_manifest.rename_item(ManifestItemKind::Folder, "/a", &"y".repeat(200)),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(long_manifest, long_before);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn workspace_manifest_move_item_semantics_atomicity_and_edge_cases() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let mut manifest = WorkspaceManifest::new(ws_id, "Team", 1, now, now).unwrap();
+        let blob_1 = OpaqueBlobName::random();
+        let blob_2 = OpaqueBlobName::random();
+
+        manifest.add_folder("/Archive").unwrap();
+        manifest.add_folder("/Alpha/Sub").unwrap();
+        manifest.add_folder("/Alpha2").unwrap();
+        manifest
+            .record_entry("/Projects/Solo.md", blob_1.clone())
+            .unwrap();
+        manifest
+            .record_entry("/Alpha/Sub/Deep/Report.pdf", blob_2.clone())
+            .unwrap();
+
+        // 1. Move sole file out of implicit `/Projects` to `/Archive` -> `/Projects` preserved!
+        let file_move = manifest
+            .move_item(ManifestItemKind::File, "/Projects/Solo.md", "/Archive")
+            .unwrap();
+        assert_eq!(file_move.source_path, "/Projects/Solo.md");
+        assert_eq!(file_move.destination_path, "/Archive/Solo.md");
+        assert_eq!(
+            file_move.moved_files,
+            vec![(
+                "/Projects/Solo.md".to_owned(),
+                "/Archive/Solo.md".to_owned()
+            )]
+        );
+        assert!(manifest.folders.contains("/Projects"));
+        assert_eq!(manifest.entries.get("/Archive/Solo.md"), Some(&blob_1));
+
+        // 2. Move file back to root `"/"`.
+        let to_root = manifest
+            .move_item(ManifestItemKind::File, "/Archive/Solo.md", "/")
+            .unwrap();
+        assert_eq!(to_root.destination_path, "/Solo.md");
+        assert!(manifest.entries.contains_key("/Solo.md"));
+        assert!(manifest.folders.contains("/Archive"));
+
+        // 3. Move folder subtree `/Alpha` into sibling `/Alpha2` (must NOT falsely trigger cycle!).
+        let into_sibling = manifest
+            .move_item(ManifestItemKind::Folder, "/Alpha", "/Alpha2")
+            .unwrap();
+        assert_eq!(into_sibling.destination_path, "/Alpha2/Alpha");
+        assert_eq!(
+            into_sibling.moved_files,
+            vec![(
+                "/Alpha/Sub/Deep/Report.pdf".to_owned(),
+                "/Alpha2/Alpha/Sub/Deep/Report.pdf".to_owned()
+            )]
+        );
+        assert_eq!(
+            into_sibling.moved_folders,
+            vec![
+                ("/Alpha".to_owned(), "/Alpha2/Alpha".to_owned()),
+                ("/Alpha/Sub".to_owned(), "/Alpha2/Alpha/Sub".to_owned()),
+                (
+                    "/Alpha/Sub/Deep".to_owned(),
+                    "/Alpha2/Alpha/Sub/Deep".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            manifest.entries.get("/Alpha2/Alpha/Sub/Deep/Report.pdf"),
+            Some(&blob_2)
+        );
+
+        // 4. Move nested folder `/Alpha2/Alpha` back to root `"/"` -> `/Alpha2` preserved.
+        let folder_to_root = manifest
+            .move_item(ManifestItemKind::Folder, "/Alpha2/Alpha", "/")
+            .unwrap();
+        assert_eq!(folder_to_root.destination_path, "/Alpha");
+        assert!(manifest.folders.contains("/Alpha2"));
+        assert!(manifest.folders.contains("/Alpha/Sub"));
+
+        // 5. Rejections: cycles, current parent no-op, file dest, missing dest/source, collision.
+        let snapshot = manifest.clone();
+        // Cycle: self and descendant.
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Alpha", "/Alpha"),
+            Err(ManifestMutationError::InvalidMoveTarget)
+        );
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Alpha", "/Alpha/Sub"),
+            Err(ManifestMutationError::InvalidMoveTarget)
+        );
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Alpha", "/Alpha/Sub/Deep"),
+            Err(ManifestMutationError::InvalidMoveTarget)
+        );
+        // No-op move into current parent.
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::File, "/Solo.md", "/"),
+            Err(ManifestMutationError::InvalidMoveTarget)
+        );
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Alpha/Sub", "/Alpha"),
+            Err(ManifestMutationError::InvalidMoveTarget)
+        );
+        // Move into a file target.
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Alpha", "/Solo.md"),
+            Err(ManifestMutationError::InvalidMoveTarget)
+        );
+        // Nonexistent destination or source.
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Alpha", "/DoesNotExist"),
+            Err(ManifestMutationError::NotFound)
+        );
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Missing", "/Archive"),
+            Err(ManifestMutationError::NotFound)
+        );
+        // Root source rejected.
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/", "/Archive"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        // Case-insensitive collision at destination.
+        manifest.add_folder("/Archive/alpha").unwrap();
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Alpha", "/Archive"),
+            Err(ManifestMutationError::Conflict)
+        );
+        manifest.folders.remove("/Archive/alpha");
+        assert_eq!(manifest, snapshot);
+
+        // 6. Depth overflow on subtree move fails atomically with DepthExceeded.
+        let mut deep_manifest =
+            WorkspaceManifest::new(WorkspaceId::random(), "Deep", 1, now, now).unwrap();
+        let depth_63 = format!(
+            "/{}",
+            (0..63)
+                .map(|i| format!("d{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        deep_manifest.add_folder(&depth_63).unwrap();
+        deep_manifest.add_folder("/MoveMe/Child").unwrap();
+        let deep_before = deep_manifest.clone();
+        assert_eq!(
+            deep_manifest.move_item(ManifestItemKind::Folder, "/MoveMe", &depth_63),
+            Err(ManifestMutationError::DepthExceeded)
+        );
+        assert_eq!(deep_manifest, deep_before);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn workspace_manifest_delete_item_semantics_blob_refcounting_and_zero_leakage() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let mut manifest = WorkspaceManifest::new(ws_id, "Team", 1, now, now).unwrap();
+
+        let blob_unique = OpaqueBlobName::random();
+        let blob_shared = OpaqueBlobName::random();
+        let blob_dup_inside = OpaqueBlobName::random();
+        let blob_keep = OpaqueBlobName::random();
+
+        // Root rejection.
+        assert_eq!(
+            manifest.delete_item(ManifestItemKind::Folder, "/", false),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(
+            manifest.delete_item(ManifestItemKind::File, "/", false),
+            Err(ManifestMutationError::InvalidPath)
+        );
+
+        // File delete: preserves non-root parent & respects shared blob references.
+        manifest
+            .record_entry("/Docs/Unique.md", blob_unique.clone())
+            .unwrap();
+        manifest
+            .record_entry("/Docs/SharedA.md", blob_shared.clone())
+            .unwrap();
+        manifest
+            .record_entry("/Keep/SharedB.md", blob_shared.clone())
+            .unwrap();
+
+        let del_shared = manifest
+            .delete_item(ManifestItemKind::File, "/Docs/SharedA.md", false)
+            .unwrap();
+        assert_eq!(del_shared.unreferenced_blobs, Vec::<OpaqueBlobName>::new());
+        // `/Docs/Unique.md` still remains, so `/Docs` stays implicit without upgrading to V3.
+        assert!(!manifest.folders.contains("/Docs"));
+
+        let del_unique = manifest
+            .delete_item(ManifestItemKind::File, "/Docs/Unique.md", false)
+            .unwrap();
+        assert_eq!(del_unique.unreferenced_blobs, vec![blob_unique]);
+        // Deleting the last child preserves `/Docs` explicitly in `manifest.folders`.
+        assert!(manifest.folders.contains("/Docs"));
+
+        // Empty folder delete succeeds with recursive = false and preserves non-root parent.
+        manifest.add_folder("/Docs/EmptyChild").unwrap();
+        let del_empty = manifest
+            .delete_item(ManifestItemKind::Folder, "/Docs/EmptyChild", false)
+            .unwrap();
+        assert_eq!(del_empty.deleted_folders, vec!["/Docs/EmptyChild"]);
+        assert_eq!(
+            del_empty.deleted_files,
+            Vec::<(String, OpaqueBlobName)>::new()
+        );
+        assert!(manifest.folders.contains("/Docs"));
+        assert!(!manifest.folders.contains("/Docs/EmptyChild"));
+
+        // Non-empty folder with mixed explicit & implicit descendants.
+        manifest.add_folder("/Alpha/ExplicitEmpty").unwrap();
+        manifest.add_folder("/Alpha2").unwrap();
+        manifest
+            .record_entry("/Alpha/ImplicitSub/One.md", blob_dup_inside.clone())
+            .unwrap();
+        manifest
+            .record_entry("/Alpha/ImplicitSub/Two.md", blob_dup_inside.clone())
+            .unwrap();
+        manifest
+            .record_entry("/Alpha/SharedRef.md", blob_shared.clone())
+            .unwrap();
+        manifest
+            .record_entry("/Alpha2/Safe.md", blob_keep.clone())
+            .unwrap();
+
+        // Non-recursive delete fails closed with exact counts and ZERO mutation.
+        let before_non_recursive = manifest.clone();
+        assert_eq!(
+            manifest.delete_item(ManifestItemKind::Folder, "/Alpha", false),
+            Err(ManifestMutationError::FolderNotEmpty {
+                child_file_count: 3,
+                child_folder_count: 2, // /Alpha/ExplicitEmpty + /Alpha/ImplicitSub
+                restricted_file_count: 0,
+            })
+        );
+        assert_eq!(manifest, before_non_recursive);
+
+        // Recursive delete removes subtree, deduplicates unreferenced blobs, keeps shared & sibling!
+        let del_rec = manifest
+            .delete_item(ManifestItemKind::Folder, "/Alpha", true)
+            .unwrap();
+        assert_eq!(del_rec.deleted_path, "/Alpha");
+        assert_eq!(del_rec.deleted_files.len(), 3);
+        assert_eq!(
+            del_rec.deleted_folders,
+            vec!["/Alpha", "/Alpha/ExplicitEmpty", "/Alpha/ImplicitSub"]
+        );
+        // `blob_dup_inside` appears twice in deleted_files -> deduplicated once;
+        // `blob_shared` is still referenced by `/Keep/SharedB.md` -> NOT in unreferenced_blobs!
+        assert_eq!(del_rec.unreferenced_blobs, vec![blob_dup_inside]);
+        assert!(manifest.folders.contains("/Alpha2"));
+        assert_eq!(manifest.entries.get("/Alpha2/Safe.md"), Some(&blob_keep));
+        assert_eq!(manifest.entries.get("/Keep/SharedB.md"), Some(&blob_shared));
+
+        // Missing items return NotFound.
+        assert_eq!(
+            manifest.delete_item(ManifestItemKind::Folder, "/Alpha", true),
+            Err(ManifestMutationError::NotFound)
+        );
+        assert_eq!(
+            manifest.delete_item(ManifestItemKind::File, "/NoSuch.md", false),
+            Err(ManifestMutationError::NotFound)
+        );
+
+        // Serde snake_case check for ManifestItemKind.
+        assert_eq!(
+            serde_json::to_string(&ManifestItemKind::Folder).unwrap(),
+            "\"folder\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ManifestItemKind::File).unwrap(),
+            "\"file\""
+        );
+
+        // Zero plaintext leakage in ManifestMutationError Display and Debug.
+        let errors = [
+            ManifestMutationError::InvalidPath,
+            ManifestMutationError::NotFound,
+            ManifestMutationError::AlreadyExists,
+            ManifestMutationError::Conflict,
+            ManifestMutationError::DepthExceeded,
+            ManifestMutationError::FolderCountExceeded,
+            ManifestMutationError::InvalidMoveTarget,
+            ManifestMutationError::FolderNotEmpty {
+                child_file_count: 3,
+                child_folder_count: 2,
+                restricted_file_count: 1,
+            },
+            ManifestMutationError::ValidationFailed,
+        ];
+        for err in errors {
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert_ne!(disp, "");
+            assert!(!disp.contains('/'));
+            assert!(!dbg.contains('/'));
+        }
+    }
+
+    #[test]
+    fn validate_folder_segment_rejects_space_padded_dot_segments_without_false_positives() {
+        for bad in [
+            ".",
+            "..",
+            " .",
+            ". ",
+            " . ",
+            " ..",
+            ".. ",
+            " .. ",
+            "\u{00A0}.",
+            ".\u{2003}",
+            "\u{3000}..",
+            ".gitignore",
+            "..hidden",
+            "foo.",
+            "foo .",
+            "...",
+            " .gitignore ",
+            "Reports ",
+            " Reports",
+            "CON:ads",
+            "NUL:foo",
+            "aux:stream",
+            "foo:bar",
+            "%2e%2e",
+            "%2f",
+            "%5c",
+            "%00",
+            "%E2%80%AEreport",
+            "%20Leading",
+            "Trailing%20",
+            "CON%2etxt",
+            "Report%2e",
+            "res_workspace_manifest",
+            "__workspace_manifest__",
+            "manifest.vblob",
+        ] {
+            let err = validate_folder_segment(bad).unwrap_err();
+            assert!(
+                matches!(err, CryptoError::InvalidMetadata(_)),
+                "expected invalid segment `{bad:?}` to be rejected"
+            );
+            let bad_path = format!("/Safe/{bad}");
+            assert!(
+                validate_folder_path(&bad_path).is_err(),
+                "expected path `{bad_path:?}` to be rejected"
+            );
+        }
+
+        for good in [
+            "Reports",
+            "2026-Q4",
+            "Budget_Final.xlsx",
+            "Quarterly Review 2026",
+            "CON_Archive",
+            "v1.2.3-notes.md",
+            "财务报告",
+        ] {
+            assert!(
+                validate_folder_segment(good).is_ok(),
+                "expected legitimate segment `{good:?}` to be accepted"
+            );
+            assert!(
+                validate_folder_path(&format!("/Safe/{good}")).is_ok(),
+                "expected path with legitimate segment `{good:?}` to be accepted"
+            );
+        }
+
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let mut manifest = WorkspaceManifest::new(ws_id, "Team", 1, now, now).unwrap();
+        manifest.add_folder("/Safe").unwrap();
+        for bad in [" .", ". ", " . ", " ..", ".. ", " .. ", "CON:ads", "foo."] {
+            assert_eq!(
+                manifest.add_folder(&format!("/{bad}")),
+                Err(ManifestMutationError::InvalidPath)
+            );
+            assert_eq!(
+                manifest.rename_item(ManifestItemKind::Folder, "/Safe", bad),
+                Err(ManifestMutationError::InvalidPath)
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn workspace_manifest_legacy_implicit_folders_never_deadlock_crud() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let long_dir = format!("/{}", "d".repeat(220));
+        let legacy_dirs = [
+            "/CON".to_owned(),
+            "/aux".to_owned(),
+            long_dir,
+            "/dir\tname".to_owned(),
+            "/\u{FEFF}Imported".to_owned(),
+        ];
+
+        for legacy_dir in &legacy_dirs {
+            let file_path = format!("{legacy_dir}/doc.md");
+            let blob = OpaqueBlobName::random();
+
+            // 1. Deleting sole file inside a legacy implicit folder succeeds cleanly.
+            let mut del_file_manifest =
+                WorkspaceManifest::new(ws_id.clone(), "Legacy", 1, now, now).unwrap();
+            del_file_manifest
+                .record_entry(&file_path, blob.clone())
+                .unwrap();
+            assert!(del_file_manifest.validate().is_ok());
+
+            let del_res = del_file_manifest
+                .delete_item(ManifestItemKind::File, &file_path, false)
+                .unwrap();
+            assert_eq!(del_res.deleted_path, file_path);
+            assert_eq!(del_res.unreferenced_blobs, vec![blob.clone()]);
+            assert!(del_file_manifest.entries.is_empty());
+            assert!(del_file_manifest.folders.is_empty());
+            assert!(del_file_manifest.validate().is_ok());
+
+            // 2. Moving sole file out of a legacy implicit folder to root and to `/Safe` succeeds.
+            for dest in ["/", "/Safe"] {
+                let mut move_file_manifest =
+                    WorkspaceManifest::new(ws_id.clone(), "Legacy", 1, now, now).unwrap();
+                move_file_manifest
+                    .record_entry(&file_path, blob.clone())
+                    .unwrap();
+                if dest != "/" {
+                    move_file_manifest.add_folder(dest).unwrap();
+                }
+                let expected_dest = if dest == "/" {
+                    "/doc.md".to_owned()
+                } else {
+                    format!("{dest}/doc.md")
+                };
+                let mv = move_file_manifest
+                    .move_item(ManifestItemKind::File, &file_path, dest)
+                    .unwrap();
+                assert_eq!(mv.destination_path, expected_dest);
+                assert_eq!(move_file_manifest.entries.get(&expected_dest), Some(&blob));
+                assert!(!move_file_manifest.folders.contains(legacy_dir));
+                assert!(move_file_manifest.validate().is_ok());
+            }
+
+            // 3. Renaming the legacy implicit folder to a safe name succeeds.
+            let mut rename_manifest =
+                WorkspaceManifest::new(ws_id.clone(), "Legacy", 1, now, now).unwrap();
+            rename_manifest
+                .record_entry(&file_path, blob.clone())
+                .unwrap();
+            let ren = rename_manifest
+                .rename_item(ManifestItemKind::Folder, legacy_dir, "SafeFolder")
+                .unwrap();
+            assert_eq!(ren.old_path, *legacy_dir);
+            assert_eq!(ren.new_path, "/SafeFolder");
+            assert_eq!(
+                ren.renamed_files,
+                vec![(file_path.clone(), "/SafeFolder/doc.md".to_owned())]
+            );
+            assert!(rename_manifest.folders.contains("/SafeFolder"));
+            assert_eq!(
+                rename_manifest.entries.get("/SafeFolder/doc.md"),
+                Some(&blob)
+            );
+            assert!(rename_manifest.validate().is_ok());
+
+            // 4. Non-recursive delete reports FolderNotEmpty; recursive delete succeeds cleanly.
+            let mut del_folder_manifest =
+                WorkspaceManifest::new(ws_id.clone(), "Legacy", 1, now, now).unwrap();
+            del_folder_manifest
+                .record_entry(&file_path, blob.clone())
+                .unwrap();
+            let key = PayloadKey::generate().unwrap();
+            let sealed_legacy = EncryptedWorkspaceManifest::seal(
+                &ws_id,
+                &del_folder_manifest,
+                CipherSuite::Aes256Gcm,
+                &key,
+                b"legacy-ctx",
+            )
+            .unwrap();
+            let reopened_legacy = sealed_legacy.open(&ws_id, &key, b"legacy-ctx").unwrap();
+            assert_eq!(reopened_legacy, del_folder_manifest);
+
+            assert_eq!(
+                del_folder_manifest.delete_item(ManifestItemKind::Folder, legacy_dir, false),
+                Err(ManifestMutationError::FolderNotEmpty {
+                    child_file_count: 1,
+                    child_folder_count: 0,
+                    restricted_file_count: 0,
+                })
+            );
+            let del_dir = del_folder_manifest
+                .delete_item(ManifestItemKind::Folder, legacy_dir, true)
+                .unwrap();
+            assert_eq!(del_dir.deleted_folders, vec![legacy_dir.clone()]);
+            assert_eq!(del_dir.unreferenced_blobs, vec![blob]);
+            assert!(del_folder_manifest.entries.is_empty());
+            assert!(del_folder_manifest.folders.is_empty());
+            assert!(del_folder_manifest.validate().is_ok());
+        }
+
+        // Nested legacy implicit folders (`/CON/aux/doc.md` and `/CON/Sub/note.md`):
+        // - Moving `/CON` directly into `/Archive` is rejected (reserved name at destination).
+        // - Moving `/CON/Sub` into `/Archive` succeeds without inserting `/CON` into `folders`.
+        // - Renaming `/CON` -> `SafeRoot` succeeds even while nested `/CON/aux/doc.md` exists,
+        //   allowing subsequent remediation of `/SafeRoot/aux` -> `SafeAux`.
+        let mut nested = WorkspaceManifest::new(ws_id, "LegacyNested", 1, now, now).unwrap();
+        let blob_aux = OpaqueBlobName::random();
+        let blob_sub = OpaqueBlobName::random();
+        nested.add_folder("/Archive").unwrap();
+        nested
+            .record_entry("/CON/aux/doc.md", blob_aux.clone())
+            .unwrap();
+        nested
+            .record_entry("/CON/Sub/note.md", blob_sub.clone())
+            .unwrap();
+        assert!(nested.validate().is_ok());
+
+        let snapshot = nested.clone();
+        assert_eq!(
+            nested.move_item(ManifestItemKind::Folder, "/CON", "/Archive"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(nested, snapshot);
+
+        let moved_sub = nested
+            .move_item(ManifestItemKind::Folder, "/CON/Sub", "/Archive")
+            .unwrap();
+        assert_eq!(moved_sub.destination_path, "/Archive/Sub");
+        assert_eq!(nested.entries.get("/Archive/Sub/note.md"), Some(&blob_sub));
+        assert!(!nested.folders.contains("/CON"));
+        assert!(nested.validate().is_ok());
+
+        let ren_con = nested
+            .rename_item(ManifestItemKind::Folder, "/CON", "SafeRoot")
+            .unwrap();
+        assert_eq!(ren_con.new_path, "/SafeRoot");
+        assert!(nested.folders.contains("/SafeRoot"));
+        assert!(!nested.folders.contains("/SafeRoot/aux"));
+        assert_eq!(nested.entries.get("/SafeRoot/aux/doc.md"), Some(&blob_aux));
+        assert!(nested.validate().is_ok());
+
+        let ren_aux = nested
+            .rename_item(ManifestItemKind::Folder, "/SafeRoot/aux", "SafeAux")
+            .unwrap();
+        assert_eq!(ren_aux.new_path, "/SafeRoot/SafeAux");
+        assert!(nested.folders.contains("/SafeRoot/SafeAux"));
+        assert_eq!(
+            nested.entries.get("/SafeRoot/SafeAux/doc.md"),
+            Some(&blob_aux)
+        );
+        assert!(nested.validate().is_ok());
+    }
+
+    #[test]
+    fn workspace_manifest_preserves_parent_only_on_last_child_and_avoids_spurious_v3_upgrade() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let blob_a = OpaqueBlobName::random();
+        let blob_b = OpaqueBlobName::random();
+        let blob_c = OpaqueBlobName::random();
+
+        // 1. V1 manifest (`folders` empty): moving 1 of 2 files out of implicit `/Src` keeps
+        //    `folders` empty (no V1 -> V3 upgrade); moving the LAST file preserves `/Src`.
+        let mut v1_move = WorkspaceManifest::new(ws_id.clone(), "V1Move", 1, now, now).unwrap();
+        v1_move.record_entry("/Src/a.md", blob_a.clone()).unwrap();
+        v1_move.record_entry("/Src/b.md", blob_b.clone()).unwrap();
+        v1_move.record_entry("/Dst/c.md", blob_c.clone()).unwrap();
+
+        v1_move
+            .move_item(ManifestItemKind::File, "/Src/a.md", "/Dst")
+            .unwrap();
+        assert!(v1_move.folders.is_empty());
+
+        v1_move
+            .move_item(ManifestItemKind::File, "/Src/b.md", "/Dst")
+            .unwrap();
+        assert!(v1_move.folders.contains("/Src"));
+        assert_eq!(v1_move.folders.len(), 1);
+
+        // 2. When an implicit parent still has a remaining child folder, removing its last file
+        //    does NOT insert the parent into `folders`.
+        let mut has_child_folder =
+            WorkspaceManifest::new(ws_id.clone(), "ChildFolder", 1, now, now).unwrap();
+        has_child_folder.folders.insert("/Src/Sub".to_owned());
+        has_child_folder
+            .record_entry("/Src/only.md", blob_a.clone())
+            .unwrap();
+        has_child_folder
+            .delete_item(ManifestItemKind::File, "/Src/only.md", false)
+            .unwrap();
+        assert!(!has_child_folder.folders.contains("/Src"));
+        assert!(has_child_folder.folders.contains("/Src/Sub"));
+
+        // 3. At `MAX_WORKSPACE_MANIFEST_FOLDERS`, moving/deleting 1 of 2 files out of implicit
+        //    `/Src` succeeds without `FolderCountExceeded`; moving/deleting the last file fails
+        //    atomically with `FolderCountExceeded`.
+        let mut full_move = WorkspaceManifest::new(ws_id.clone(), "FullMove", 1, now, now).unwrap();
+        full_move.folders.insert("/Dst".to_owned());
+        for i in 1..MAX_WORKSPACE_MANIFEST_FOLDERS {
+            full_move.folders.insert(format!("/f{i}"));
+        }
+        assert_eq!(full_move.folders.len(), MAX_WORKSPACE_MANIFEST_FOLDERS);
+        full_move
+            .record_entry("/Src/first.md", blob_a.clone())
+            .unwrap();
+        full_move
+            .record_entry("/Src/second.md", blob_b.clone())
+            .unwrap();
+
+        full_move
+            .move_item(ManifestItemKind::File, "/Src/first.md", "/Dst")
+            .unwrap();
+        assert_eq!(full_move.entries.get("/Dst/first.md"), Some(&blob_a));
+        assert!(!full_move.folders.contains("/Src"));
+
+        let snapshot_move = full_move.clone();
+        assert_eq!(
+            full_move.move_item(ManifestItemKind::File, "/Src/second.md", "/Dst"),
+            Err(ManifestMutationError::FolderCountExceeded)
+        );
+        assert_eq!(full_move, snapshot_move);
+
+        let mut full_del = WorkspaceManifest::new(ws_id, "FullDel", 1, now, now).unwrap();
+        for i in 0..MAX_WORKSPACE_MANIFEST_FOLDERS {
+            full_del.folders.insert(format!("/f{i}"));
+        }
+        full_del.record_entry("/Src/first.md", blob_a).unwrap();
+        full_del.record_entry("/Src/second.md", blob_b).unwrap();
+
+        full_del
+            .delete_item(ManifestItemKind::File, "/Src/first.md", false)
+            .unwrap();
+        assert!(!full_del.folders.contains("/Src"));
+
+        let snapshot_del = full_del.clone();
+        assert_eq!(
+            full_del.delete_item(ManifestItemKind::File, "/Src/second.md", false),
+            Err(ManifestMutationError::FolderCountExceeded)
+        );
+        assert_eq!(full_del, snapshot_del);
+    }
+
+    #[test]
+    fn workspace_manifest_move_item_rejects_cycles_before_destination_existence_check() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let mut manifest = WorkspaceManifest::new(ws_id, "Cycle", 1, now, now).unwrap();
+        manifest.add_folder("/A/B").unwrap();
+        let snapshot = manifest.clone();
+
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/A/B", "/A/B/NonExistentChild"),
+            Err(ManifestMutationError::InvalidMoveTarget)
+        );
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/A/B", "/A/B/C/D"),
+            Err(ManifestMutationError::InvalidMoveTarget)
+        );
+        // Source existence still takes precedence over destination checks.
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/Missing", "/Missing/Child"),
+            Err(ManifestMutationError::NotFound)
+        );
+        // Destination path syntax validation still takes precedence.
+        assert_eq!(
+            manifest.move_item(ManifestItemKind::Folder, "/A/B", "/A/B/bad/"),
+            Err(ManifestMutationError::InvalidPath)
+        );
+        assert_eq!(manifest, snapshot);
+    }
+
+    #[test]
+    fn pr186_review_atomic_res_shares_migration_restricted_count_and_redaction() {
+        fn attr<'a>(m: &'a WorkspaceManifest, k: &str) -> Option<&'a str> {
+            m.custom_attributes.get(k).map(String::as_str)
+        }
+
+        let now = Utc::now();
+        let blob_shared = OpaqueBlobName::random();
+        let mut manifest =
+            WorkspaceManifest::new(WorkspaceId::random(), "Team", 1, now, now).unwrap();
+        manifest.add_folder("/Finance/Q4").unwrap();
+        manifest.add_folder("/Archive").unwrap();
+        for (p, b) in [
+            ("/Finance/Q4/Budget.md", OpaqueBlobName::random()),
+            ("/Finance/Q4/Private.md", OpaqueBlobName::random()),
+            ("/Finance/Q4/Shared.md", blob_shared.clone()),
+            ("/Archive/SharedMirror.md", blob_shared),
+        ] {
+            manifest.record_entry(p, b).unwrap();
+        }
+        for (k, v) in [
+            ("res:/Finance/Q4/Budget.md", "res_budget"),
+            ("res:/Finance/Q4/Private.md", "res_private"),
+            ("shares:res_private", "usr_alice,usr_bob"),
+            ("res:/Finance/Q4/Shared.md", "res_shared"),
+            ("res:/Archive/SharedMirror.md", "res_shared"),
+            ("shares:res_shared", "usr_carol"),
+        ] {
+            manifest
+                .custom_attributes
+                .insert(k.to_owned(), v.to_owned());
+        }
+
+        // [M-2] Non-recursive delete reports restricted_file_count = 2 (Private.md + Shared.md).
+        assert_eq!(
+            manifest.delete_item(ManifestItemKind::Folder, "/Finance", false),
+            Err(ManifestMutationError::FolderNotEmpty {
+                child_file_count: 3,
+                child_folder_count: 1,
+                restricted_file_count: 2,
+            })
+        );
+
+        // Case-only folder rename migrates `res:` atomically in 2 phases without clobbering.
+        let ren = manifest
+            .rename_item(ManifestItemKind::Folder, "/Finance", "finance")
+            .unwrap();
+        assert_eq!(
+            attr(&manifest, "res:/finance/Q4/Budget.md"),
+            Some("res_budget")
+        );
+        assert_eq!(attr(&manifest, "res:/Finance/Q4/Budget.md"), None);
+        assert_eq!(
+            attr(&manifest, "res:/finance/Q4/Private.md"),
+            Some("res_private")
+        );
+        let ren_dbg = format!("{ren:?}");
+        assert!(
+            !ren_dbg.contains("Finance")
+                && !ren_dbg.contains("finance")
+                && !ren_dbg.contains("Budget")
+        );
+
+        // Move single file migrates `res:` atomically.
+        let mv = manifest
+            .move_item(ManifestItemKind::File, "/finance/Q4/Budget.md", "/Archive")
+            .unwrap();
+        assert_eq!(
+            attr(&manifest, "res:/Archive/Budget.md"),
+            Some("res_budget")
+        );
+        assert_eq!(attr(&manifest, "res:/finance/Q4/Budget.md"), None);
+        let mv_dbg = format!("{mv:?}");
+        assert!(!mv_dbg.contains("Archive") && !mv_dbg.contains("Budget"));
+
+        // Recursive folder delete cleans `res:` + unreferenced `shares:res_private`,
+        // while preserving `shares:res_shared` still referenced by `/Archive/SharedMirror.md`.
+        let del = manifest
+            .delete_item(ManifestItemKind::Folder, "/finance", true)
+            .unwrap();
+        assert_eq!(attr(&manifest, "res:/finance/Q4/Private.md"), None);
+        assert_eq!(attr(&manifest, "shares:res_private"), None);
+        assert_eq!(attr(&manifest, "res:/finance/Q4/Shared.md"), None);
+        assert_eq!(attr(&manifest, "shares:res_shared"), Some("usr_carol"));
+        let del_dbg = format!("{del:?}");
+        assert!(!del_dbg.contains("finance") && !del_dbg.contains("Private"));
+    }
+
+    #[test]
+    fn pr186_review_serde_ci_validation_and_record_entry_collisions() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let blob_a = OpaqueBlobName::random();
+        let blob_b = OpaqueBlobName::random();
+
+        // 1. [M-3] JSON Deserialize enforces `WorkspaceManifest::validate()`.
+        let bad_json = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "folders": ["/CON:ads"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&bad_json).is_err());
+
+        // 2. [M-4] ASCII case-insensitive duplicate folders & file/folder collisions rejected in validate() and Deserialize.
+        let ci_dup_folders_json = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "folders": ["/Reports", "/reports"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&ci_dup_folders_json).is_err());
+
+        let ci_file_folder_json = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "entries": { "/reports": blob_a.as_str() },
+            "folders": ["/Reports"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&ci_file_folder_json).is_err());
+
+        let ci_ancestor_json = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "entries": { "/reports": blob_a.as_str() },
+            "folders": ["/Reports/Q4"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&ci_ancestor_json).is_err());
+
+        let ci_entry_ancestor_folder_json = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "entries": { "/reports/q4.md": blob_a.as_str() },
+            "folders": ["/Reports"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&ci_entry_ancestor_folder_json).is_err());
+
+        // 3. Low: `record_entry()` rejects exact & case-insensitive file/folder & ancestor collisions.
+        let mut rec_m = WorkspaceManifest::new(ws_id, "Record", 1, now, now).unwrap();
+        let add_res = rec_m.add_folder("/Docs/Sub").unwrap();
+        assert!(!format!("{add_res:?}").contains("Docs"));
+        assert!(rec_m.record_entry("/Docs", blob_a.clone()).is_err());
+        assert!(rec_m.record_entry("/docs", blob_a.clone()).is_err());
+        assert!(rec_m.record_entry("/Docs/Sub", blob_a.clone()).is_err());
+        assert!(rec_m.record_entry("/docs/file.md", blob_a.clone()).is_err());
+        rec_m.record_entry("/Docs/file.md", blob_a).unwrap();
+        assert!(
+            rec_m
+                .record_entry("/Docs/file.md/child.md", blob_b.clone())
+                .is_err()
+        );
+        assert!(
+            rec_m
+                .record_entry("/docs/FILE.MD/child.md", blob_b)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pr186_review_folder_ancestor_case_collisions() {
+        let ws_id = WorkspaceId::random();
+        let now = Utc::now();
+        let blob_a = OpaqueBlobName::random();
+
+        for folders in [
+            vec!["/Reports", "/reports/Q4"],
+            vec!["/Reports/Q4", "/reports/Q3"],
+        ] {
+            let json = serde_json::json!({
+                "workspace_id": ws_id.as_str(),
+                "display_name": "Team",
+                "revision": 1,
+                "created_at": now,
+                "modified_at": now,
+                "entries": {},
+                "folders": folders
+            })
+            .to_string();
+            assert!(serde_json::from_str::<WorkspaceManifest>(&json).is_err());
+        }
+
+        let entry_vs_folder_anc = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "entries": { "/reports/a.md": blob_a.as_str() },
+            "folders": ["/Reports/Q4"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&entry_vs_folder_anc).is_err());
+
+        let valid_nested = serde_json::json!({
+            "workspace_id": ws_id.as_str(),
+            "display_name": "Team",
+            "revision": 1,
+            "created_at": now,
+            "modified_at": now,
+            "entries": {},
+            "folders": ["/Reports", "/Reports/Q4"]
+        })
+        .to_string();
+        assert!(serde_json::from_str::<WorkspaceManifest>(&valid_nested).is_ok());
+
+        let mut rec_m = WorkspaceManifest::new(ws_id, "Record", 1, now, now).unwrap();
+        rec_m.folders.insert("/Reports/Q4".to_owned());
+        assert!(rec_m.record_entry("/reports/a.md", blob_a.clone()).is_err());
+        rec_m.record_entry("/Reports/a.md", blob_a).unwrap();
     }
 }

@@ -442,6 +442,158 @@ export function getFolderChildrenAtPath(
   };
 }
 
+export interface FolderHierarchyNode {
+  path: string;
+  label: string;
+  depth: number;
+  fileCount: number;
+  children: FolderHierarchyNode[];
+}
+
+export type MoveDestinationBlockReason = "same_parent" | "self" | "descendant";
+
+export interface MoveDestinationClassification {
+  allowed: boolean;
+  reason?: MoveDestinationBlockReason;
+}
+
+export interface FolderSubtreeCounts {
+  fileCount: number;
+  folderCount: number;
+  totalCount: number;
+}
+
+function collectFolderHierarchyChildren(
+  nodes: WorkspaceTreeNodeDto[],
+  depth: number,
+): FolderHierarchyNode[] {
+  const { folders } = splitFolderAndFiles(nodes);
+  return folders.map((folder) => ({
+    path: normalizeFolderPath(folder.path),
+    label: folder.name,
+    depth,
+    fileCount: folder.file_count,
+    children: collectFolderHierarchyChildren(folder.children, depth + 1),
+  }));
+}
+
+export function collectFolderHierarchy(
+  tree: WorkspaceTreeDto,
+): FolderHierarchyNode {
+  return {
+    path: "/",
+    label: tree.display_name.trim() || "Workspace",
+    depth: 0,
+    fileCount: tree.total_files,
+    children: collectFolderHierarchyChildren(tree.nodes, 1),
+  };
+}
+
+export function classifyMoveDestination(
+  source: { kind: "folder" | "file"; virtualPath: string },
+  destinationPath: string,
+): MoveDestinationClassification {
+  const sourcePath = normalizeFolderPath(source.virtualPath);
+  const destPath = normalizeFolderPath(destinationPath);
+  if (source.kind === "folder") {
+    if (sourcePath === "/" || destPath === sourcePath) {
+      return { allowed: false, reason: "self" };
+    }
+    if (destPath.startsWith(`${sourcePath}/`)) {
+      return { allowed: false, reason: "descendant" };
+    }
+  }
+  const currentParent = extractParentFolder(sourcePath);
+  if (destPath === currentParent) {
+    return { allowed: false, reason: "same_parent" };
+  }
+  return { allowed: true };
+}
+
+function countNodesRecursive(nodes: WorkspaceTreeNodeDto[]): {
+  fileCount: number;
+  folderCount: number;
+} {
+  let fileCount = 0;
+  let folderCount = 0;
+  for (const node of nodes) {
+    if (node.kind === "folder") {
+      folderCount += 1;
+      const nested = countNodesRecursive(node.children);
+      fileCount += nested.fileCount;
+      folderCount += nested.folderCount;
+    } else {
+      fileCount += 1;
+    }
+  }
+  return { fileCount, folderCount };
+}
+
+export function countFolderSubtreeItems(
+  tree: WorkspaceTreeDto,
+  folderPath: string,
+): FolderSubtreeCounts {
+  const normalized = normalizeFolderPath(folderPath);
+  if (normalized === "/") {
+    const counts = countNodesRecursive(tree.nodes);
+    const fileCount = Math.max(counts.fileCount, Math.max(0, tree.total_files));
+    return {
+      fileCount,
+      folderCount: counts.folderCount,
+      totalCount: fileCount + counts.folderCount,
+    };
+  }
+  const folder = findFolderNodeByPath(tree.nodes, normalized);
+  if (!folder) {
+    return { fileCount: 0, folderCount: 0, totalCount: 0 };
+  }
+  const counts = countNodesRecursive(folder.children);
+  const fileCount = Math.max(counts.fileCount, Math.max(0, folder.file_count));
+  return {
+    fileCount,
+    folderCount: counts.folderCount,
+    totalCount: fileCount + counts.folderCount,
+  };
+}
+
+export function rewritePathAfterRenameOrMove(
+  path: string,
+  oldPrefix: string,
+  newPrefix: string,
+  itemKind: "folder" | "file",
+): string | null {
+  const normPath = normalizeFolderPath(path);
+  const normOld = normalizeFolderPath(oldPrefix);
+  const normNew = normalizeFolderPath(newPrefix);
+  if (normOld === "/") {
+    return null;
+  }
+  if (normPath === normOld) {
+    return normNew;
+  }
+  if (itemKind === "folder" && normPath.startsWith(`${normOld}/`)) {
+    const suffix = normPath.slice(normOld.length);
+    return normNew === "/"
+      ? normalizeFolderPath(suffix)
+      : `${normNew}${suffix}`;
+  }
+  return null;
+}
+
+export function resolveSurvivingFolderPath(
+  tree: WorkspaceTreeDto,
+  desiredPath: string,
+): string {
+  let candidate = normalizeFolderPath(desiredPath);
+  while (candidate !== "/") {
+    if (findFolderNodeByPath(tree.nodes, candidate) !== null) {
+      return candidate;
+    }
+    candidate = extractParentFolder(candidate);
+  }
+  return "/";
+}
+
 function effectiveEntrySyncStatus(
   opaqueBlobId: string,
   entrySyncStatus: string,
@@ -555,6 +707,15 @@ function buildFolderHubItem(
       ? "capability_editable"
       : "capability_view_only";
   const normalizedPath = normalizeFolderPath(folder.path);
+  const directSubfolderCount = folder.children.filter(
+    (child) => child.kind === "folder",
+  ).length;
+  const sizeText =
+    folder.file_count === 0 && folder.children.length === 0
+      ? "Empty folder (0 items)"
+      : folder.file_count === 0 && folder.children.length > 0
+        ? `${directSubfolderCount || folder.children.length} ${(directSubfolderCount || folder.children.length) === 1 ? "folder" : "folders"}`
+        : `${folder.file_count} item${folder.file_count === 1 ? "" : "s"}`;
   return {
     key: `folder:${normalizedPath}`,
     kind: "folder",
@@ -572,7 +733,7 @@ function buildFolderHubItem(
     hasConflict: folder.conflict_count > 0,
     isOpen: false,
     modifiedText: folder.conflict_count > 0 ? "Conflict" : "—",
-    sizeText: `${folder.file_count} item${folder.file_count === 1 ? "" : "s"}`,
+    sizeText,
     accessLabel: formatAccessLabel(effectivePermission),
     accessTooltip: formatAccessTooltip(effectivePermission, permissionReason),
   };

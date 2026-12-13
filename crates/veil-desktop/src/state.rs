@@ -1551,6 +1551,10 @@ type DocumentLossHook = Arc<dyn Fn() -> usize + Send + Sync>;
 /// the number of cleared subsystem records.
 type DocumentCloseHook = Arc<dyn Fn(Uuid) -> usize + Send + Sync>;
 
+/// Callback invoked when an open active document session's virtual path and filename are
+/// synchronized after a workspace rename or move (`(document_session_id, virtual_path, original_filename)`).
+type DocumentPathSyncHook = Arc<dyn Fn(Uuid, &str, &str) -> bool + Send + Sync>;
+
 /// Active decrypted document sessions plus monotonic workspace-switch epoch,
 /// display-protection purge epoch, and active workspace scope protected by
 /// `DesktopAppState::active_documents` (always acquired AFTER `DesktopAppState::session`
@@ -1584,6 +1588,7 @@ pub struct DesktopAppState {
     sandbox_posture: Mutex<Arc<SandboxPostureManager>>,
     watermark_state: Mutex<Arc<WatermarkState>>,
     document_close_hooks: Mutex<Vec<DocumentCloseHook>>,
+    document_path_sync_hooks: Mutex<Vec<DocumentPathSyncHook>>,
     document_loss_hooks: Mutex<Vec<DocumentLossHook>>,
     window_close_approved: std::sync::atomic::AtomicBool,
     login_generation: std::sync::atomic::AtomicU64,
@@ -1660,6 +1665,7 @@ impl DesktopAppState {
             sandbox_posture: Mutex::new(sandbox_posture),
             watermark_state: Mutex::new(watermark_state),
             document_close_hooks: Mutex::new(Vec::new()),
+            document_path_sync_hooks: Mutex::new(Vec::new()),
             document_loss_hooks: Mutex::new(Vec::new()),
             window_close_approved: std::sync::atomic::AtomicBool::new(false),
             login_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1788,6 +1794,18 @@ impl DesktopAppState {
         F: Fn(Uuid) -> usize + Send + Sync + 'static,
     {
         lock_unpoisoned(&self.document_close_hooks).push(Arc::new(hook));
+    }
+
+    /// Registers a subsystem synchronization hook invoked whenever an open active document
+    /// session's `(virtual_path, original_filename)` is updated after a rename or move.
+    ///
+    /// Hooks are strictly invoked AFTER releasing `DesktopAppState::session` and
+    /// `DesktopAppState::active_documents` locks.
+    pub fn register_document_path_sync_hook<F>(&self, hook: F)
+    where
+        F: Fn(Uuid, &str, &str) -> bool + Send + Sync + 'static,
+    {
+        lock_unpoisoned(&self.document_path_sync_hooks).push(Arc::new(hook));
     }
 
     /// Returns the current UTC timestamp from the configured clock.
@@ -3444,6 +3462,7 @@ impl DesktopAppState {
                 manifest_blob_id: retrieved.current_blob_id.clone(),
                 access_mode,
                 entries,
+                folders: m.folders.iter().cloned().collect(),
                 unindexed_blobs,
             }
         });
@@ -3622,8 +3641,6 @@ impl DesktopAppState {
                 Err(err) => return Err(err.into()),
             }
         };
-        resolved_keypair.release_if_ephemeral();
-
         let cipher_suite = unwrapped.cipher_suite;
         let is_workspace_wrapped = unwrapped.mode.is_workspace_wrapped();
         let wrapped_wk_version = unwrapped.mode.wk_version();
@@ -3635,7 +3652,7 @@ impl DesktopAppState {
         let storage_ws_id = core_ws_id.to_storage_id()?;
         let blob_name = OpaqueBlobName::parse(&retrieved.current_blob_id)?;
         let blob_id = BlobId::new(blob_name.as_str())?;
-        let blob_addr = BlobAddress::new(storage_ws_id, blob_id);
+        let blob_addr = BlobAddress::new(storage_ws_id.clone(), blob_id);
 
         let (ciphertext_bytes, blob_meta) = backend
             .get_blob(&blob_addr)
@@ -3643,14 +3660,46 @@ impl DesktopAppState {
             .into_bytes_bounded(MAX_DOCUMENT_BLOB_BYTES)
             .await?;
         let sealed = SealedBlob {
-            workspace_id: crypto_ws_id,
-            blob_name,
+            workspace_id: crypto_ws_id.clone(),
+            blob_name: blob_name.clone(),
             bytes: ciphertext_bytes,
         };
 
-        let (doc_meta, plaintext) =
+        let (mut doc_meta, plaintext) =
             dek_handle.with_lock(|key| sealed.open(key, resource_id.as_str().as_bytes()))?;
         dek_handle.purge_now();
+
+        // Reconcile authoritative `(virtual_path, original_filename)` from WorkspaceManifest so
+        // zero-copy renames/moves heal `ActiveDocumentSession`, format detection, wiki link
+        // resolution, and subsequent saves' `DocumentMetadata`.
+        let reconciled_manifest_path = if self.is_authenticated_session(expected_session_id)
+            && !resolved_keypair.handle().is_purged()
+        {
+            crate::editor_io::resolve_authoritative_manifest_path_for_open(
+                self,
+                &op_registry,
+                &session_handle,
+                &core_ws_id,
+                &storage_ws_id,
+                &crypto_ws_id,
+                &device_id,
+                resolved_keypair.handle(),
+                backend.as_ref(),
+                &blob_name,
+                resource_id.as_str(),
+                &doc_meta.virtual_path,
+            )
+            .await
+        } else {
+            Err(DesktopError::SessionLocked(
+                "desktop session locked, logged out, or switched during document open".to_owned(),
+            ))
+        };
+        resolved_keypair.release_if_ephemeral();
+        if let Some((live_path, live_filename)) = reconciled_manifest_path? {
+            doc_meta.virtual_path = live_path;
+            doc_meta.original_filename = live_filename;
+        }
 
         // Register the decrypted DocumentMetadata and ZeroizingPlaintext inside a
         // dedicated per-document PurgeRegistry owned strictly by Rust state.
@@ -5411,6 +5460,20 @@ impl DesktopAppState {
         cleared
     }
 
+    fn notify_document_path_synced(
+        &self,
+        doc_id: Uuid,
+        virtual_path: &str,
+        original_filename: &str,
+    ) {
+        // Executed strictly with ZERO `DesktopAppState` session/active_documents locks held.
+        let hooks: Vec<DocumentPathSyncHook> =
+            lock_unpoisoned(&self.document_path_sync_hooks).clone();
+        for hook in hooks {
+            let _ = hook(doc_id, virtual_path, original_filename);
+        }
+    }
+
     fn purge_drained_documents(&self, drained: Vec<ActiveDocumentSession>) -> PurgeSummary {
         let purged_document_sessions = drained.len();
         let mut purged_secret_targets = 0usize;
@@ -6556,6 +6619,165 @@ impl DesktopAppState {
         closed_count
     }
 
+    /// Closes and purges all open decrypted Rust document sessions in `workspace_id` whose
+    /// virtual path (in `summary` or inner `DocumentMetadata`) OR `opaque_blob_id` matches
+    /// any entry in `deleted_files`, then fires all registered per-document close hooks
+    /// (`EditorRuntimeManager`, `EditorIoService`, `LokBridgeManager`, `Viewer`, `Watermark`)
+    /// strictly AFTER releasing `active_documents`.
+    #[allow(clippy::used_underscore_binding)]
+    pub(crate) fn close_document_sessions_for_paths(
+        &self,
+        workspace_id: &str,
+        deleted_files: &[(String, String)],
+    ) -> usize {
+        if deleted_files.is_empty() {
+            return 0;
+        }
+        let deleted_paths: BTreeSet<&str> = deleted_files
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        let deleted_blobs: BTreeSet<&str> = deleted_files
+            .iter()
+            .map(|(_, blob_id)| blob_id.as_str())
+            .collect();
+
+        let matching_docs: Vec<(Uuid, ActiveDocumentSession)> = {
+            let mut docs_state = lock_unpoisoned(&self.active_documents);
+            let matching_ids: Vec<Uuid> = docs_state
+                .docs
+                .iter()
+                .filter(|(_, doc)| {
+                    if doc.summary.workspace_id != workspace_id {
+                        return false;
+                    }
+                    deleted_paths.contains(doc.summary.virtual_path.as_str())
+                        || deleted_blobs.contains(doc.summary.opaque_blob_id.as_str())
+                        || doc
+                            ._metadata_handle
+                            .with_lock(|meta| deleted_paths.contains(meta.virtual_path.as_str()))
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let mut removed = Vec::with_capacity(matching_ids.len());
+            for doc_id in matching_ids {
+                if let Some(doc) = docs_state.docs.remove(&doc_id) {
+                    removed.push((doc_id, doc));
+                }
+            }
+            removed
+        };
+
+        let closed_count = matching_docs.len();
+        for (doc_id, doc_session) in matching_docs {
+            let _ = doc_session.purge_and_close();
+            drop(doc_session);
+            let _ = self.notify_document_closed(doc_id);
+        }
+        closed_count
+    }
+
+    /// Synchronizes `virtual_path` and `original_filename` on any open
+    /// [`ActiveDocumentSession`] matching `workspace_id` and a source path in `renames`
+    /// while strictly enforcing canonical lock order (`session` -> `active_documents`),
+    /// then notifies registered subsystem path-sync hooks (such as [`EditorRuntimeManager`])
+    /// strictly AFTER releasing locks.
+    ///
+    /// Updates both `summary` and the inner [`DocumentMetadata`] inside `_metadata_handle`
+    /// so subsequent saves or key rotations always write to the renamed/moved virtual path
+    /// and never resurrect stale paths.
+    #[allow(clippy::used_underscore_binding)]
+    pub(crate) fn sync_open_document_paths_for_session(
+        &self,
+        expected_session_id: Uuid,
+        workspace_id: &str,
+        renames: &[(String, String)],
+    ) -> Result<usize, DesktopError> {
+        let now = self.now();
+        let mut slot = lock_unpoisoned(&self.session);
+        match &*slot {
+            SessionSlot::Authenticated {
+                session_id,
+                access_expires_at,
+                ..
+            } if *session_id == expected_session_id => {
+                if now >= *access_expires_at {
+                    let drained = self.transition_expired_session_locked(&mut slot);
+                    drop(slot);
+                    self.finalize_expired_session_purge(drained);
+                    return Err(DesktopError::SessionLocked(
+                        "desktop session expired while syncing open document paths".to_owned(),
+                    ));
+                }
+            }
+            SessionSlot::Unauthenticated => {
+                return Err(DesktopError::NotAuthenticated(
+                    "desktop session ended while syncing open document paths".to_owned(),
+                ));
+            }
+            SessionSlot::PendingTotp { .. } => {
+                return Err(DesktopError::TotpRequired(
+                    "TOTP verification required while syncing open document paths".to_owned(),
+                ));
+            }
+            _ => {
+                return Err(DesktopError::SessionLocked(
+                    "desktop session changed or locked while syncing open document paths"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        if renames.is_empty() {
+            return Ok(0);
+        }
+
+        let rename_map: BTreeMap<&str, &str> = renames
+            .iter()
+            .map(|(old_path, new_path)| (old_path.as_str(), new_path.as_str()))
+            .collect();
+
+        let synced_docs: Vec<(Uuid, String, String)> = {
+            let mut docs_state = lock_unpoisoned(&self.active_documents);
+            let mut synced = Vec::new();
+            for (&doc_id, doc) in &mut docs_state.docs {
+                if doc.summary.workspace_id != workspace_id {
+                    continue;
+                }
+                let matched_new_path = rename_map
+                    .get(doc.summary.virtual_path.as_str())
+                    .copied()
+                    .or_else(|| {
+                        doc._metadata_handle
+                            .with_lock(|meta| rename_map.get(meta.virtual_path.as_str()).copied())
+                    });
+                let Some(new_path) = matched_new_path else {
+                    continue;
+                };
+                let new_leaf = new_path
+                    .rsplit('/')
+                    .next()
+                    .filter(|seg| !seg.is_empty())
+                    .unwrap_or(new_path);
+                new_path.clone_into(&mut doc.summary.virtual_path);
+                new_leaf.clone_into(&mut doc.summary.original_filename);
+                doc._metadata_handle.with_lock(|meta| {
+                    new_path.clone_into(&mut meta.virtual_path);
+                    new_leaf.clone_into(&mut meta.original_filename);
+                });
+                synced.push((doc_id, new_path.to_owned(), new_leaf.to_owned()));
+            }
+            synced
+        };
+        drop(slot);
+
+        let updated_count = synced_docs.len();
+        for (doc_id, new_path, new_leaf) in synced_docs {
+            self.notify_document_path_synced(doc_id, &new_path, &new_leaf);
+        }
+        Ok(updated_count)
+    }
+
     /// Atomically installs updated metadata, swap-pinned plaintext, `opaque_blob_id`,
     /// `key_version`, and `blob_version` into an active [`ActiveDocumentSession`] after
     /// storage commit while purging the superseded handles.
@@ -6637,6 +6859,12 @@ impl DesktopAppState {
             "restricted_device_envelopes".to_owned()
         });
         doc.summary.wk_version = commit.wrapped_wk_version;
+        doc.summary
+            .virtual_path
+            .clone_from(&commit.metadata.virtual_path);
+        doc.summary
+            .original_filename
+            .clone_from(&commit.metadata.original_filename);
         doc.summary.document_version = commit.metadata.version;
         doc.summary.plaintext_bytes = commit.plaintext_bytes;
         doc.summary.plaintext_sha256 = commit.plaintext_sha256;
